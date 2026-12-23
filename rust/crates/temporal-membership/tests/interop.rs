@@ -188,7 +188,11 @@ impl Cluster {
                 let view: String = view.chars().take(2000).collect();
                 (ids, view)
             });
-            let _ = write!(problem, "different views: {:#?} ", views.collect::<Vec<_>>());
+            let _ = write!(
+                problem,
+                "different views: {:#?} ",
+                views.collect::<Vec<_>>()
+            );
         }
         for (service, port) in [("history", HISTORY), ("matching", MATCHING)] {
             let expected: BTreeSet<_> = nodes
