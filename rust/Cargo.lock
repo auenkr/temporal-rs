@@ -2869,16 +2869,28 @@ dependencies = [
 name = "temporal-matching"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
+ "chrono",
+ "futures-util",
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "serde",
+ "serde_json",
  "sha2",
  "temporal-common",
+ "temporal-dynamicconfig",
  "temporal-membership",
+ "temporal-namespace",
  "temporal-proto",
+ "temporal-streambatcher",
+ "thiserror",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
