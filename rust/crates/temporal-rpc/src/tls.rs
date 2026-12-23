@@ -310,11 +310,13 @@ impl Drop for TlsProvider {
     }
 }
 
+type HostConfig = (Arc<CertStore>, Arc<ServerConfig>);
+
 /// What a listener needs.
 #[derive(Clone)]
 pub struct ServerSide {
     config: Arc<ServerConfig>,
-    hosts: Arc<BTreeMap<String, (Arc<CertStore>, Arc<ServerConfig>)>>,
+    hosts: Arc<BTreeMap<String, HostConfig>>,
 }
 
 impl ServerSide {
