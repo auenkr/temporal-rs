@@ -10,7 +10,7 @@ mod parse;
 use std::fmt;
 
 use super::Value;
-use parse::{Command, Expr, Node, Pipeline};
+use parse::{Expr, Node, Pipeline};
 
 #[derive(Debug, thiserror::Error)]
 #[error("template: {name}:{line}: {message}")]
@@ -162,7 +162,7 @@ impl Run<'_> {
 
     fn command(
         &mut self,
-        command: &Command,
+        command: &[Expr],
         piped: Option<Value>,
         line: usize,
         dot: &Value,
