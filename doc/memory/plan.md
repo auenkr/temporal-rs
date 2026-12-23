@@ -11,7 +11,7 @@ Strategy: replace one service at a time and test it against the remaining Go ser
 | M0 | Workspace, protobuf codegen, CI, eval harness | Rust workspace is green; harness passes on an all-Go cluster running as four separate processes | done, see [ci-and-evals.md](ci-and-evals.md) |
 | M1 | Membership (TChannel + ringpop) | A Rust node joins a Go ring; both report the same members and owners | todo |
 | M2 | Config, dynamic config, RPC, errors, logging, metrics, auth | Differential tests against Go pass | todo |
-| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | todo |
+| M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | in progress: SQL stores ported; managers, visibility and Cassandra missing, see [persistence.md](persistence.md) |
 | M4 | Matching | Go cluster with Rust matching passes evals and Go functional tests | todo |
 | M5 | Frontend | Same, with Rust frontend | todo |
 | M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | todo |
