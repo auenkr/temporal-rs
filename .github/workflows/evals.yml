@@ -25,6 +25,10 @@ on:
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
+      only_if_needed:
+        description: Skip if the branch changes nothing that the server is built from
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -35,7 +39,31 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: check
+        env:
+          # Always on main, and when somebody starts the evals by hand.
+          ALWAYS: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !inputs.only_if_needed) }}
+        run: |
+          if [ "$ALWAYS" = true ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            .github/scripts/evals-needed.py origin/main | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
   evals:
+    needs: changes
+    if: needs.changes.outputs.needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:

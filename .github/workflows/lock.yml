@@ -1,8 +1,17 @@
-# Nothing runs on development machines, so this is how lock files and formatting are produced:
+# Nothing runs on development machines, so this is how lock files and formatting are produced. Runs by
+# itself when a worker branch changes a manifest; otherwise:
 #   gh workflow run lock.yml --ref <branch>
 name: Update lock files and formatting
 
 on:
+  push:
+    branches: ["worker/**"]
+    # The commit made below changes no manifest, except through `go mod tidy`, and pushes made with
+    # GITHUB_TOKEN trigger nothing, so this cannot loop.
+    paths:
+      - rust/Cargo.toml
+      - rust/crates/*/Cargo.toml
+      - evals/go.mod
   workflow_dispatch:
     inputs:
       upgrade:
@@ -60,4 +69,4 @@ jobs:
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
           gh workflow run ci.yml --ref "$BRANCH"
-          gh workflow run evals.yml --ref "$BRANCH"
+          gh workflow run evals.yml --ref "$BRANCH" -f only_if_needed=true

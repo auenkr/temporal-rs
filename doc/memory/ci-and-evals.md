@@ -5,19 +5,36 @@ Nothing runs on development machines. All commands below use `gh`.
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml` | pushes to `main` and `worker/**`, pull requests, dispatch | `lint` (API pin, fmt, clippy with warnings denied), `test`, `proto-compat` |
-| `evals.yml` | same | Go baseline, candidate, comparison, negative check |
-| `lock.yml` | dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts the other two |
+| `evals.yml` | same, skipped on branches that cannot change the result | Go baseline, candidate, comparison, negative check |
+| `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts the other two |
 
-After changing dependencies, or when unsure about formatting:
+A push that changes a manifest starts `lock.yml` by itself. If it commits something, it starts CI and
+evals for that commit, which cancels the runs of the original push. Pull before you push again:
 
-    gh workflow run lock.yml --ref <branch>
     git pull --rebase
+
+For formatting alone, start it by hand with `gh workflow run lock.yml --ref <branch>`.
 
 Then check a run, including that the tests really ran:
 
     gh run list --branch <branch>
-    gh run watch <id> --exit-status
+    gh run watch <id> --interval 60 --exit-status
     gh run view <id> --log | grep 'test result'
+
+All workers share one GitHub API limit of 5000 requests per hour. Poll every 60 seconds or slower, with
+one watch per worker. When the limit is used up, every `gh` command fails with HTTP 403 until the time
+that `gh api rate_limit` shows; `git push` and `git fetch` still work.
+
+### When evals are skipped
+
+On worker branches and pull requests, the `changes` job compares the branch with its merge base on
+main (`.github/scripts/evals-needed.py`). The evals are skipped if only these differ: `doc/`, `*.md`,
+`ci.yml`, `lock.yml`, crates that `temporal-server` does not depend on, and `Cargo.lock` entries the
+server does not use. A skipped run is green, so look at its summary before calling the evals green.
+Runs on main and runs started by hand are never skipped.
+
+The comparison is with main and not with the previous push, because a docs-only push would otherwise
+hide a failed run of the push before it.
 
 ## Evals
 
