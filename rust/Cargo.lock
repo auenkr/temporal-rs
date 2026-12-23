@@ -1424,6 +1424,9 @@ dependencies = [
 [[package]]
 name = "temporal-server"
 version = "0.1.0"
+dependencies = [
+ "temporal-config",
+]
 
 [[package]]
 name = "temporal-tchannel"
