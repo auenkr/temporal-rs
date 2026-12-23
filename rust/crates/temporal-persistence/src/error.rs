@@ -145,7 +145,9 @@ impl From<PersistenceError> for ServiceError {
             E::InvalidArgument(_) => Self::invalid_argument(msg),
             E::FailedPrecondition(_) => Self::failed_precondition(msg),
             E::Unimplemented(_) => Self::unimplemented(msg),
-            E::ResourceExhausted { cause, scope, .. } => Self::resource_exhausted(cause, scope, msg),
+            E::ResourceExhausted { cause, scope, .. } => {
+                Self::resource_exhausted(cause, scope, msg)
+            }
             E::DataLoss(_) => Self::data_loss(msg),
             E::DeadlineExceeded(_) => Self::deadline_exceeded(msg),
             E::InvalidPersistenceRequest(_)
