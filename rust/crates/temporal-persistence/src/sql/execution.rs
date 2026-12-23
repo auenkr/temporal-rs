@@ -590,7 +590,8 @@ impl ExecutionStore for SqlExecutionStore {
         &self,
         request: &ConflictResolveWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.append_all(&request.current_workflow_new_events).await?;
+        self.append_all(&request.current_workflow_new_events)
+            .await?;
         self.append_all(&request.reset_workflow_new_events).await?;
         self.append_all(&request.new_workflow_new_events).await?;
         shard_locked!(self, "ConflictResolveWorkflowExecution", request, |tx| {
