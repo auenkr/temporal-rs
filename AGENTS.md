@@ -13,7 +13,10 @@ You are allow to use unlimited compute there.
 2. All learning should goes into ./doc/memory/ dir, so other worker can use this learning
 and proced further.
 
-3. Make evals/ that compare go and rust version.
+Make evals/ that compare go and rust version.
+All Rust code for temporal should be in rust/ dir
 
-3. You act as orchestrator, let worker do the works.
+3. Keep remote repo in sync with local repo. (Push all other worktree or branch to remote repo)
+
+4. You act as orchestrator, let worker do the works.
 No of worker is control by user ask. Default 1 worker.
