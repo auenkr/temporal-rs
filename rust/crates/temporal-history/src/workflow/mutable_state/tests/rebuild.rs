@@ -341,7 +341,11 @@ async fn termination_without_its_batch() {
         .unwrap();
     let (_, events) = write(&mut state);
     let lost = loader(Vec::new(), Vec::new());
-    let missing = |name| Err(Error::internal(format!("unable to get workflow {name} event")));
+    let missing = |name| {
+        Err(Error::internal(format!(
+            "unable to get workflow {name} event"
+        )))
+    };
     assert_eq!(lost.completion_event(&state).await, missing("completion"));
     assert_eq!(lost.start_event(&state).await, missing("start"));
 
