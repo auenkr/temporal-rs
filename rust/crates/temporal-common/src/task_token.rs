@@ -47,12 +47,20 @@ pub fn rebuild_workflow_task_token(
 }
 
 /// Identifies a task in the reports of workers.
-pub fn workflow_worker_task_id(namespace_id: &str, run_id: &str, scheduled_event_id: i64) -> String {
+pub fn workflow_worker_task_id(
+    namespace_id: &str,
+    run_id: &str,
+    scheduled_event_id: i64,
+) -> String {
     format!("workflow/{namespace_id}/{run_id}/{scheduled_event_id}")
 }
 
 /// Identifies a task in the reports of workers.
-pub fn activity_worker_task_id(namespace_id: &str, run_id: &str, scheduled_event_id: i64) -> String {
+pub fn activity_worker_task_id(
+    namespace_id: &str,
+    run_id: &str,
+    scheduled_event_id: i64,
+) -> String {
     format!("activity/{namespace_id}/{run_id}/{scheduled_event_id}")
 }
 
@@ -96,8 +104,14 @@ mod tests {
 
     #[test]
     fn worker_task_ids() {
-        assert_eq!(workflow_worker_task_id("ns", "run", 42), "workflow/ns/run/42");
-        assert_eq!(activity_worker_task_id("ns", "run", 42), "activity/ns/run/42");
+        assert_eq!(
+            workflow_worker_task_id("ns", "run", 42),
+            "workflow/ns/run/42"
+        );
+        assert_eq!(
+            activity_worker_task_id("ns", "run", 42),
+            "activity/ns/run/42"
+        );
         assert_eq!(query_worker_task_id("ns", "id"), "query/ns/id");
         assert_eq!(nexus_worker_task_id("ns", "id"), "nexus/ns/id");
     }

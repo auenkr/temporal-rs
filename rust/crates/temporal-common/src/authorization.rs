@@ -332,11 +332,15 @@ impl Gate {
         match result {
             Ok(Decision::Allow(principal)) => Ok(principal),
             Ok(Decision::Deny(reason)) => {
-                defs::SERVICE_ERR_UNAUTHORIZED_COUNTER.with(&metrics).record(1);
+                defs::SERVICE_ERR_UNAUTHORIZED_COUNTER
+                    .with(&metrics)
+                    .record(1);
                 Err(unauthorized(reason))
             }
             Err(AuthorizerError::NotFound(e)) => {
-                defs::SERVICE_ERR_UNAUTHORIZED_COUNTER.with(&metrics).record(1);
+                defs::SERVICE_ERR_UNAUTHORIZED_COUNTER
+                    .with(&metrics)
+                    .record(1);
                 Err(e)
             }
             Err(AuthorizerError::Failed(e)) => {

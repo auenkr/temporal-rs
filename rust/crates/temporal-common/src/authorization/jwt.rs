@@ -158,9 +158,7 @@ fn check_time(claims: &Map<String, Value>, now: i64) -> Result<(), &'static str>
     // Whole seconds, like the original.
     let time = |name| match claims.get(name) {
         None => Some(None),
-        Some(value) => value
-            .as_f64()
-            .map(|t| Some(t.trunc()).filter(|_| t != 0.0)),
+        Some(value) => value.as_f64().map(|t| Some(t.trunc()).filter(|_| t != 0.0)),
     };
     let now = now as f64;
     if !time("exp").is_some_and(|t| t.is_none_or(|t| now < t)) {
@@ -224,7 +222,10 @@ mod tests {
             }
             claims
         };
-        let claims = map("", &["temporal-system:Read", "a:write", "a:worker", "b:x", "c"]);
+        let claims = map(
+            "",
+            &["temporal-system:Read", "a:write", "a:worker", "b:x", "c"],
+        );
         assert_eq!(claims.system, Role::READER);
         assert_eq!(claims.namespaces["a"], Role::WRITER | Role::WORKER);
         assert_eq!(claims.namespaces["b"], Role::UNDEFINED);
@@ -234,6 +235,9 @@ mod tests {
         assert_eq!(claims.namespaces["a"], Role::ADMIN);
         assert_eq!(claims.namespaces.len(), 1);
         // Ignored, because a group is missing.
-        assert_eq!(map(r"(?P<role>\w+)", &["a:admin"]).namespaces["a"], Role::ADMIN);
+        assert_eq!(
+            map(r"(?P<role>\w+)", &["a:admin"]).namespaces["a"],
+            Role::ADMIN
+        );
     }
 }

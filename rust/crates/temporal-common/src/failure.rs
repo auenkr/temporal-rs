@@ -79,7 +79,10 @@ pub fn truncate_with_depth(failure: &Failure, max_size: usize, max_depth: usize)
     let source = shorten(&failure.source, &mut left);
     let message = shorten(&failure.message, &mut left);
     let stack_trace = shorten(&failure.stack_trace, &mut left);
-    let cause = failure.cause.as_deref().filter(|_| left > 4 && max_depth > 0);
+    let cause = failure
+        .cause
+        .as_deref()
+        .filter(|_| left > 4 && max_depth > 0);
     Failure {
         failure_info,
         source,

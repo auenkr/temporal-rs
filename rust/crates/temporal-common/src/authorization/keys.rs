@@ -224,8 +224,12 @@ fn add_keys(json: &[u8], keys: &mut Keys) -> Result<(), KeyError> {
 }
 
 fn base64url(value: Option<&String>) -> Result<Vec<u8>, &'static str> {
-    let value = value.filter(|value| !value.is_empty()).ok_or("a value is missing")?;
-    URL_SAFE_NO_PAD.decode(value).map_err(|_| "a value is not base64url")
+    let value = value
+        .filter(|value| !value.is_empty())
+        .ok_or("a value is missing")?;
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .map_err(|_| "a value is not base64url")
 }
 
 fn trim_zeros(number: &[u8]) -> &[u8] {
@@ -247,14 +251,21 @@ fn add_key(key: &JsonKey, id: &str, keys: &mut Keys) -> Result<bool, &'static st
         let (_, certificate) = x509_parser::certificate::X509Certificate::from_der(&certificate)
             .map_err(|_| "the certificate is invalid")?;
         let key = certificate.public_key().parsed();
-        Some(match key.map_err(|_| "the key of the certificate is invalid")? {
-            CertificateKey::RSA(key) => [trim_zeros(key.modulus), trim_zeros(key.exponent)].concat(),
-            CertificateKey::EC(point) => point.data().to_vec(),
-            _ => Vec::new(),
-        })
+        Some(
+            match key.map_err(|_| "the key of the certificate is invalid")? {
+                CertificateKey::RSA(key) => {
+                    [trim_zeros(key.modulus), trim_zeros(key.exponent)].concat()
+                }
+                CertificateKey::EC(point) => point.data().to_vec(),
+                _ => Vec::new(),
+            },
+        )
     };
-    let matches_certificate =
-        |key: &[u8]| certificate.as_deref().is_none_or(|certificate| certificate == key);
+    let matches_certificate = |key: &[u8]| {
+        certificate
+            .as_deref()
+            .is_none_or(|certificate| certificate == key)
+    };
     let mismatch = "the public keys in key and x5c fields do not match";
 
     match key.kty.as_deref().unwrap_or_default() {

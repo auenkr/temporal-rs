@@ -49,7 +49,10 @@ impl Signer {
     fn token(&self, header: Value, claims: Value) -> String {
         let encode = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
         let message = format!("{}.{}", encode(header), encode(claims));
-        let signature = self.0.sign(&SystemRandom::new(), message.as_bytes()).unwrap();
+        let signature = self
+            .0
+            .sign(&SystemRandom::new(), message.as_bytes())
+            .unwrap();
         format!("Bearer {message}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 }
@@ -193,9 +196,9 @@ async fn commands_for_other_namespaces() {
         };
         let request = RespondWorkflowTaskCompletedRequest {
             commands: vec![Command {
-                attributes: Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(
-                    attributes,
-                )),
+                attributes: Some(
+                    Attributes::SignalExternalWorkflowExecutionCommandAttributes(attributes),
+                ),
                 ..Default::default()
             }],
             ..Default::default()
@@ -204,7 +207,9 @@ async fn commands_for_other_namespaces() {
             request: Some(&request),
             ..target(COMPLETE, "ns")
         };
-        gate.check(&mut with_token(&token), None, &target).await.is_ok()
+        gate.check(&mut with_token(&token), None, &target)
+            .await
+            .is_ok()
     };
     assert!(complete("friend").await && complete("").await);
     assert!(!complete("stranger").await);
