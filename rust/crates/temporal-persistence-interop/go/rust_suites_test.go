@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sync"
@@ -221,7 +222,7 @@ const (
 )
 
 // contend runs attempt concurrently from Go and Rust. In every round exactly one attempt must
-// succeed and the others must fail with an error that lost accepts. It returns the wins of each.
+// succeed and the others must fail with an error that lost accepts.
 func contend(t *testing.T, round func(round int) (attempt func(useGo bool, writer int) error), lost func(error) bool) {
 	wins := map[bool]int{}
 	for i := range contentionRounds {
@@ -234,6 +235,10 @@ func contend(t *testing.T, round func(round int) (attempt func(useGo bool, write
 			useGo := writer%2 == 0
 			wg.Go(func() {
 				<-start
+				if useGo && i%2 == 1 {
+					// Calls to Rust take a detour through its process. Let both sides win some rounds.
+					time.Sleep(time.Duration(rand.Int63n(int64(5 * time.Millisecond))))
+				}
 				err := attempt(useGo, writer)
 				mu.Lock()
 				defer mu.Unlock()
@@ -250,6 +255,8 @@ func contend(t *testing.T, round func(round int) (attempt func(useGo bool, write
 		require.Equal(t, 1, winners, "winners in round %d", i)
 	}
 	t.Logf("%d rounds: Go won %d, Rust won %d", contentionRounds, wins[true], wins[false])
+	require.Positive(t, wins[true])
+	require.Positive(t, wins[false])
 }
 
 func isError[T error](err error) bool {

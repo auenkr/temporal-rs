@@ -11,7 +11,7 @@ use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, SecondsFormat, Utc};
 use prost::Message as _;
 use serde_json::{Map, Value, json};
-use temporal_persistence::tasks::{Category, Key};
+use temporal_persistence::tasks::{Category, CategoryType, Key};
 use temporal_persistence::types::*;
 use temporal_persistence::wire::{HistoryBranch, HistoryBranchRange};
 use temporal_persistence::{DataBlob, EncodingType, PersistenceError};
@@ -322,6 +322,9 @@ fn category(text: &str) -> Category {
         Category::ARCHIVAL,
         Category::MEMORY_TIMER,
         Category::OUTBOUND,
+        // Defined by Go's execution_mutable_state_task.go.
+        Category::new(1234, CategoryType::Immediate, "fake-immediate"),
+        Category::new(2345, CategoryType::Scheduled, "fake-scheduled"),
     ]
     .into_iter()
     .find(|c| c.name == name)

@@ -96,7 +96,6 @@ impl ShardStore for SqlShardStore {
                 &mut tx,
                 request.shard_id,
                 request.previous_range_id,
-                request.range_id,
             )
             .await?;
             let rows = tx
@@ -142,7 +141,6 @@ async fn write_lock_shard(
     tx: &mut Tx<'_>,
     shard_id: i32,
     old_range_id: i64,
-    new_range_id: i64,
 ) -> Result<()> {
     let sql = format!(
         "SELECT range_id FROM shards WHERE shard_id = ?{}",
@@ -158,7 +156,7 @@ async fn write_lock_shard(
             shard_id,
             msg: format!(
                 "Failed to update shard. Previous range ID: {old_range_id}; new range ID: \
-                 {new_range_id}"
+                 {current}"
             ),
         });
     }

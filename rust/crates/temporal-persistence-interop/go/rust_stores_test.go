@@ -389,13 +389,16 @@ func (s *rustShardStore) GetOrCreateShard(ctx context.Context, r *p.InternalGetO
 		return s.ShardStore.GetOrCreateShard(ctx, r)
 	}
 	args := map[string]any{"ShardID": r.ShardID}
-	if r.CreateShardInfo != nil {
-		rangeID, info, err := r.CreateShardInfo()
-		if err != nil {
-			return nil, err
-		}
-		args["RangeID"], args["ShardInfo"] = rangeID, info
+	response, err := fetch[p.InternalGetOrCreateShardResponse](ctx, s.rustServer, "Shard.GetOrCreateShard", args)
+	if !isError[*serviceerror.NotFound](err) || r.CreateShardInfo == nil {
+		return response, err
 	}
+	// CreateShardInfo modifies the caller's shard info, so it may only be called for a missing shard.
+	rangeID, info, err := r.CreateShardInfo()
+	if err != nil {
+		return nil, err
+	}
+	args["RangeID"], args["ShardInfo"] = rangeID, info
 	return fetch[p.InternalGetOrCreateShardResponse](ctx, s.rustServer, "Shard.GetOrCreateShard", args)
 }
 

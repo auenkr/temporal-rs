@@ -27,7 +27,7 @@ pub struct Category {
 }
 
 impl Category {
-    const fn new(id: i32, category_type: CategoryType, name: &'static str) -> Self {
+    pub const fn new(id: i32, category_type: CategoryType, name: &'static str) -> Self {
         Self {
             id,
             category_type,
