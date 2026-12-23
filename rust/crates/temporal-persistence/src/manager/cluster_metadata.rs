@@ -152,7 +152,12 @@ impl ClusterMetadataManager {
         self.calls
             .run(Call::new("SaveClusterMetadata"), || async {
                 match self.store.get_cluster_metadata(cluster_name).await {
-                    Ok(old) if immutable_fields_changed(&*convert(&old)?.metadata, &metadata.metadata) => {
+                    Ok(old)
+                        if immutable_fields_changed(
+                            &*convert(&old)?.metadata,
+                            &metadata.metadata,
+                        ) =>
+                    {
                         return Ok(false);
                     }
                     Ok(_) | Err(PersistenceError::NotFound(_)) => {}

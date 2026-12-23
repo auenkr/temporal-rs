@@ -14,9 +14,7 @@ use super::history_branch::{self, begin_node_id, parse_history_branch, sort_ance
 use super::{Call, ExecutionManager};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
-use crate::serialization::{
-    FIRST_EVENT_ID, Stored, decode, deserialize_events, serialize_events,
-};
+use crate::serialization::{FIRST_EVENT_ID, Stored, decode, deserialize_events, serialize_events};
 use crate::token::{self, HistoryPagingToken};
 use crate::types::{self, DeleteHistoryBranchRange, HistoryNode, PageRequest};
 
@@ -361,10 +359,7 @@ impl ExecutionManager {
             reverse: false,
         };
         let mut by_transaction = HashMap::new();
-        let mut next = Some(first_page(
-            FIRST_EVENT_ID - 1,
-            DEFAULT_LAST_TRANSACTION_ID,
-        ));
+        let mut next = Some(first_page(FIRST_EVENT_ID - 1, DEFAULT_LAST_TRANSACTION_ID));
         while let Some(mut token) = next {
             let nodes = self.read_nodes(&read, &mut token).await?;
             let range = token.current_range_index as usize;
@@ -382,17 +377,16 @@ impl ExecutionManager {
             next = advance(token, false);
         }
 
-        let nodes =
-            match nodes_to_trim(request.node_id, request.transaction_id, &by_transaction) {
-                Ok(nodes) => nodes,
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        "unable to trim history branch due to existing history node not fully onboarded"
-                    );
-                    return Ok(());
-                }
-            };
+        let nodes = match nodes_to_trim(request.node_id, request.transaction_id, &by_transaction) {
+            Ok(nodes) => nodes,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "unable to trim history branch due to existing history node not fully onboarded"
+                );
+                return Ok(());
+            }
+        };
         for node in nodes {
             let owner = pb::HistoryBranch {
                 tree_id: branch.tree_id.clone(),
@@ -417,10 +411,7 @@ impl ExecutionManager {
         request: &ReadHistoryBranchRequest,
     ) -> Result<ReadHistoryBranchResponse> {
         let call = Call::new("ReadHistoryBranch").shard(request.shard_id);
-        let batches = self
-            .calls
-            .run(call, || self.read_batches(request))
-            .await?;
+        let batches = self.calls.run(call, || self.read_batches(request)).await?;
         Ok(ReadHistoryBranchResponse {
             history_events: batches.history.into_iter().flat_map(|h| h.events).collect(),
             next_page_token: batches.next_page_token,
@@ -897,7 +888,10 @@ fn ranges_to_delete(
         }
     }
     let mut result = Vec::new();
-    for range in history_branch::ranges(branch, LAST_EVENT_ID).into_iter().rev() {
+    for range in history_branch::ranges(branch, LAST_EVENT_ID)
+        .into_iter()
+        .rev()
+    {
         let used_until = used.get(range.branch_id.as_str()).copied();
         if used_until != Some(LAST_EVENT_ID) {
             result.push(DeleteHistoryBranchRange {
@@ -1026,7 +1020,12 @@ mod tests {
 
     #[test]
     fn filters_stale_nodes() {
-        let nodes = vec![node(1, 10, 0), node(1, 5, 0), node(3, 7, 5), node(3, 12, 10)];
+        let nodes = vec![
+            node(1, 10, 0),
+            node(1, 5, 0),
+            node(3, 7, 5),
+            node(3, 12, 10),
+        ];
         // Within a node ID the highest transaction comes first, so this order is not real.
         let ids = |nodes: Vec<HistoryNode>| -> Vec<i64> {
             nodes.iter().map(|n| n.transaction_id).collect()
@@ -1035,7 +1034,12 @@ mod tests {
         assert!(valid_nodes(3, 1, vec![node(2, 5, 0)]).is_err());
         assert!(valid_nodes(3, 1, vec![node(3, 5, 0)]).is_err());
 
-        let nodes = vec![node(3, 7, 5), node(3, 12, 10), node(1, 5, 0), node(1, 10, 0)];
+        let nodes = vec![
+            node(3, 7, 5),
+            node(3, 12, 10),
+            node(1, 5, 0),
+            node(1, 10, 0),
+        ];
         assert_eq!(ids(valid_nodes_reverse(0, 12, nodes).unwrap()), [12, 10]);
     }
 
@@ -1047,7 +1051,13 @@ mod tests {
             transaction_id: n.transaction_id,
             prev_transaction_id: n.prev_transaction_id,
         };
-        let nodes = [node(1, 1, 0), node(3, 5, 1), node(3, 9, 1), node(3, 4, 1), node(6, 7, 5)];
+        let nodes = [
+            node(1, 1, 0),
+            node(3, 5, 1),
+            node(3, 9, 1),
+            node(3, 4, 1),
+            node(6, 7, 5),
+        ];
         let all: HashMap<_, _> = nodes
             .map(|n| (n.transaction_id, metadata(n)))
             .into_iter()

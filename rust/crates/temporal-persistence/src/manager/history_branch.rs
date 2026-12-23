@@ -27,8 +27,9 @@ pub fn new_history_branch(
 }
 
 pub fn parse_history_branch(token: &[u8]) -> Result<Stored<pb::HistoryBranch>> {
-    Stored::from_blob(&DataBlob::proto3(token))
-        .map_err(|e| PersistenceError::InvalidArgument(format!("unable to parse branch token: {e}")))
+    Stored::from_blob(&DataBlob::proto3(token)).map_err(|e| {
+        PersistenceError::InvalidArgument(format!("unable to parse branch token: {e}"))
+    })
 }
 
 /// The first node that belongs to the branch itself and not to an ancestor.

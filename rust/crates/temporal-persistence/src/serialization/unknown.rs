@@ -377,7 +377,9 @@ fn carry_elements<'a>(
         let element = old.get(*index).copied().unwrap_or_default();
         let free = |i: &usize| carried[*i].is_none() && new[*i] == element;
         // Prefer the original order, which matters if there are equal elements.
-        let position = (from..new.len()).find(free).or_else(|| (0..from).find(free));
+        let position = (from..new.len())
+            .find(free)
+            .or_else(|| (0..from).find(free));
         let Some(position) = position else {
             return Err(MergeError::ElementChanged(number));
         };

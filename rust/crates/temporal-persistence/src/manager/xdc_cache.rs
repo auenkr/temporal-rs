@@ -164,7 +164,11 @@ pub fn version_history_of_event(
     info: &WorkflowExecutionInfo,
     event_id: i64,
     version: i64,
-) -> Result<(Vec<VersionHistoryItem>, bytes::Bytes, Option<BaseExecutionInfo>)> {
+) -> Result<(
+    Vec<VersionHistoryItem>,
+    bytes::Bytes,
+    Option<BaseExecutionInfo>,
+)> {
     let empty = VersionHistories::default();
     let histories = info.version_histories.as_ref().unwrap_or(&empty);
     let item = version_history::item(event_id, version);

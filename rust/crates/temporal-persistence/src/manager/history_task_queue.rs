@@ -117,7 +117,11 @@ impl HistoryTaskQueueManager {
     }
 
     /// Go's `ReadRawTasks`.
-    pub async fn read_tasks(&self, key: &QueueKey, page: &PageRequest) -> Result<ReadTasksResponse> {
+    pub async fn read_tasks(
+        &self,
+        key: &QueueKey,
+        page: &PageRequest,
+    ) -> Result<ReadTasksResponse> {
         if page.page_size <= 0 {
             return Err(PersistenceError::Other(format!(
                 "page size to read history tasks must be positive: {}",
@@ -153,11 +157,7 @@ impl HistoryTaskQueueManager {
     }
 
     /// Returns the number of deleted tasks.
-    pub async fn delete_tasks(
-        &self,
-        key: &QueueKey,
-        inclusive_max_message_id: i64,
-    ) -> Result<i64> {
+    pub async fn delete_tasks(&self, key: &QueueKey, inclusive_max_message_id: i64) -> Result<i64> {
         let deleted = self
             .queue
             .range_delete_messages(key.queue_type, &key.queue_name(), inclusive_max_message_id)
