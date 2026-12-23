@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"runtime"
 	"time"
 
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/quotas/calculator"
 	"golang.org/x/time/rate"
@@ -207,6 +210,9 @@ func (c *cases) limiterTree() {
 			index := c.IntN(len(l.single))
 			caller = fmt.Sprint(index)
 			l.single[index].SetRateBurst(limit, n)
+			// SetRateBurst leaves the limiter at the real time. Back to the time of the test,
+			// otherwise the next change adds the tokens of the real time in between.
+			l.single[index].ReserveN(t, 0)
 		default:
 			op = 8
 		}
@@ -222,4 +228,97 @@ func (c *cases) limiterTree() {
 		out = append(out, []any{result, delays, states})
 	}
 	c.emit("limiter_tree", []any{spec, ops}, out)
+}
+
+// limiterWait runs a sequence of steps in which at most one request waits for tokens. The clock is
+// far in the future, so that no deadline passes in real time.
+func (c *cases) limiterWait() {
+	limit, burst := c.rate(), c.IntN(6)
+	source := clock.NewEventTimeSource()
+	source.Update(time.Unix(4e9, 0))
+	limiter := quotas.NewClockedRateLimiter(rate.NewLimiter(rate.Limit(limit), burst), source)
+	at := func(t time.Time) []any { return []any{t.Unix(), t.Nanosecond()} }
+
+	var done chan error
+	var cancel context.CancelFunc
+	n := 0
+	var steps, out []any
+	for range 1 + c.IntN(20) {
+		var deadline any
+		status := any("idle")
+		step := pick(c, "wait", "wait", "next", "advance", "recycle", "cancel")
+		if step == "wait" && done != nil {
+			step = "next"
+		}
+		finish := func(err error) {
+			status = "done"
+			if err != nil {
+				status = err.Error()
+			}
+			cancel()
+			done = nil
+		}
+		switch step {
+		case "wait":
+			n = pick(c, 0, 1, 1, 1, c.IntN(8))
+			ctx := context.Background()
+			ctx, cancel = context.WithCancel(ctx)
+			if c.chance(2) {
+				t := source.Now().Add(time.Duration(pick(c, 0, -1, 1e9, c.Int64N(1e9), c.Int64N(1e11))))
+				deadline = at(t)
+				cancelParent := cancel
+				var cancelDeadline context.CancelFunc
+				ctx, cancelDeadline = context.WithDeadline(ctx, t)
+				cancel = func() { cancelDeadline(); cancelParent() }
+			}
+			result, tokens := make(chan error, 1), n
+			done = result
+			go func() { result <- limiter.WaitN(ctx, tokens) }()
+			for done != nil && source.NumTimers() == 0 {
+				select {
+				case err := <-done:
+					finish(err)
+				default:
+					runtime.Gosched()
+				}
+			}
+		case "next":
+			source.AdvanceNext()
+		case "advance":
+			source.Advance(time.Duration(pick(c, 1, c.Int64N(1e9), c.Int64N(1e10))))
+		case "recycle":
+			// Without effect until the request listens, and for more than one token.
+			for done != nil && n <= 1 {
+				select {
+				case err := <-done:
+					finish(err)
+				default:
+					limiter.RecycleToken()
+					runtime.Gosched()
+				}
+			}
+			limiter.RecycleToken()
+		case "cancel":
+			if done != nil {
+				cancel()
+				<-done
+				done = nil
+			}
+		}
+		if done != nil {
+			if source.NumTimers() == 0 {
+				finish(<-done)
+			} else {
+				status = "waiting"
+			}
+		}
+		now := source.Now()
+		steps = append(steps, []any{step, n, deadline, at(now)})
+		out = append(out, []any{status, limiter.TokensAt(now)})
+	}
+	if done != nil {
+		cancel()
+		<-done
+	}
+	c.emit("limiter_wait", []any{floatBits(limit), burst, steps}, out)
 }

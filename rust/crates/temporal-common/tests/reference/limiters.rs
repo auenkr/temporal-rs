@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use chrono::DateTime;
 use serde_json::{Value as Json, json};
+use temporal_common::clock::EventTimeSource;
 use temporal_common::quotas::calculator::{MemberCounter, cluster_aware_quota};
 use temporal_common::quotas::{
     ForRequests, INCOMING_BURST_RATIO, MapRequestRateLimiter, MultiRateLimiter,
@@ -172,7 +174,10 @@ pub fn tree(input: &Json) -> Json {
             6 => reservations[index()].cancel_at(time),
             7 => {
                 let single = limiters.single.lock().unwrap();
-                single[caller.parse::<usize>().unwrap()].set_rate_burst(number(&argument), n);
+                let single = &single[caller.parse::<usize>().unwrap()];
+                single.set_rate_burst(number(&argument), n);
+                // From the real time, which the limiter used, back to the time of the test.
+                single.reserve_n(time, 0);
             }
             _ => {}
         }
@@ -186,6 +191,42 @@ pub fn tree(input: &Json) -> Json {
             list(delays.collect()),
             list(states.collect())
         ]));
+    }
+    out.into()
+}
+
+/// One request at a time waits for tokens. It is polled by hand after every step.
+pub fn wait(input: &Json) -> Json {
+    type Time = (i64, u32);
+    type Step = (String, i64, Option<Time>, Time);
+    let (rate, burst, steps): (String, i64, Vec<Step>) = parse(input);
+    let time = |(seconds, nanos)| DateTime::from_timestamp(seconds, nanos).unwrap();
+    let source = EventTimeSource::new();
+    source.update(time((4_000_000_000, 0)));
+    let limiter =
+        SimpleRateLimiter::with_time_source(number(&rate), burst, Arc::new(source.clone()));
+
+    let mut waiting = None;
+    let mut out = Vec::new();
+    for (step, tokens, deadline, now) in steps {
+        match step.as_str() {
+            "wait" => waiting = Some(limiter.wait_n(tokens, deadline.map(time))),
+            "recycle" => limiter.recycle_token(),
+            "cancel" => waiting = None,
+            // "next" and "advance"
+            _ => source.update(time(now)),
+        }
+        let mut status = "idle".to_owned();
+        if let Some(request) = &mut waiting {
+            match request.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Pending => status = "waiting".to_owned(),
+                Poll::Ready(result) => {
+                    status = result.map_or_else(|error| error.to_string(), |()| "done".to_owned());
+                    waiting = None;
+                }
+            }
+        }
+        out.push(json!([status, limiter.tokens_at(time(now))]));
     }
     out.into()
 }

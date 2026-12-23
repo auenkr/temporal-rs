@@ -114,6 +114,7 @@ fn messages_match_go() {
         ("token_bucket", 5_000),
         ("quota", 5_000),
         ("limiter_tree", 5_000),
+        ("limiter_wait", 5_000),
         ("authorize", 3_000),
         ("claims", 6_000),
         ("claims_text", 300),
@@ -123,6 +124,7 @@ fn messages_match_go() {
         "claims" | "claims_text" => authorization::claims(input),
         "quota" => limiters::quota(input),
         "limiter_tree" => limiters::tree(input),
+        "limiter_wait" => limiters::wait(input),
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);

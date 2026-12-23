@@ -59,6 +59,7 @@ func generateMessages(args []string) {
 		c.tokenBucket()
 		c.quota()
 		c.limiterTree()
+		c.limiterWait()
 	}
 	c.authorization()
 }

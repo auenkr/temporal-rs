@@ -57,14 +57,19 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | token bucket (`rate.Limiter`): allow, reserve, cancel, new limits | zero, infinite and changing limits |
 | rate and burst from configured limits, share of a cluster-wide quota | negative, huge, infinite and NaN limits |
 | random trees of rate limiters: single, multi, routing, per caller, priority, shared limit | delays of all reservations and the tokens of every limiter after each step |
+| waiting for a rate limiter on a simulated clock | deadlines that have passed or are too early, cancelled waits, recycled tokens |
+| log lines, a scrape of the Prometheus endpoint, StatsD packets (command `output`) | every kind of field; odd names and tags |
 | default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, permission patterns; every form of a time and of a JSON text (`claims_text`) |
 
 The test orders the fields of a `Failure` before it compares a newly made status: Go writes them in another
 order than prost, which has no meaning.
 
-**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: waiting
-for a rate limiter, metric and log output, rendered configurations.
-M5 compares rendered configurations in its evals.
+**Unit tests only**, so not yet proven equal to Go: waiting for several limits at once, which uses the
+real time. There Go's error texts also differ (`rate: Wait(n=1) would exceed context deadline`); Rust has the
+texts of the single limiter everywhere.
+
+The evals compare rendered configurations (`evals/scripts/compare-render-config.sh`): every file in
+`go/config`, byte for byte.
 
 ## Farm hash
 
