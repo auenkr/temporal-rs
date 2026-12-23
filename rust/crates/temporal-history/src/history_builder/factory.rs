@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 
 use temporal_proto::temporal::api::command::v1 as command;
+use temporal_proto::temporal::api::common::v1::callback::Variant;
 use temporal_proto::temporal::api::common::v1::{
     Memo, Payload, SearchAttributes, TimeSkippingConfig, TimeSkippingStatePropagation,
     WorkflowExecution,
 };
-use temporal_proto::temporal::api::common::v1::callback::Variant;
 use temporal_proto::temporal::api::deployment::v1::{Deployment, WorkerDeploymentVersion};
 use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
@@ -391,8 +391,14 @@ mod tests {
                 deployment_name: name.to_owned(),
             })
         };
-        assert_eq!(version_from_string("dep.build:1"), version("dep", "build:1"));
-        assert_eq!(version_from_string("dep:build.1"), version("dep", "build.1"));
+        assert_eq!(
+            version_from_string("dep.build:1"),
+            version("dep", "build:1")
+        );
+        assert_eq!(
+            version_from_string("dep:build.1"),
+            version("dep", "build.1")
+        );
         for invalid in ["", "__unversioned__", "dep", ".build", "dep."] {
             assert_eq!(version_from_string(invalid), None, "{invalid}");
         }
