@@ -203,7 +203,10 @@ fn activity_timeouts() {
     let late = failure::timeout("late", TimeoutType::StartToClose);
     let timed_out =
         state.add_activity_task_timed_out(SCHEDULED, EMPTY_EVENT_ID, late, RetryState::Timeout);
-    assert_eq!(timed_out, Err(invalid_action("add-activitytask-timed-event")));
+    assert_eq!(
+        timed_out,
+        Err(invalid_action("add-activitytask-timed-event"))
+    );
     let late = failure::timeout("late", TimeoutType::ScheduleToClose);
     let timed_out =
         state.add_activity_task_timed_out(SCHEDULED, EMPTY_EVENT_ID, late, RetryState::Timeout);
@@ -289,7 +292,10 @@ fn paused_activity() {
     assert!(!ai.paused);
     assert_eq!(ai.stamp, 2);
     let task = last_task(&state, Category::TIMER);
-    assert!(matches!(task.kind, TaskKind::ActivityRetry { stamp: 2, .. }));
+    assert!(matches!(
+        task.kind,
+        TaskKind::ActivityRetry { stamp: 2, .. }
+    ));
     assert_eq!(task.visibility_time, state.now());
     let search_attributes = &state.execution_info().search_attributes;
     assert!(!search_attributes.contains_key(attributes::PAUSE_INFO));
@@ -423,7 +429,10 @@ fn child_workflow() {
         version: 0,
     };
     assert_eq!(last_task(&state, Category::TRANSFER).kind, expected);
-    assert_eq!(state.pending.child(id).unwrap().create_request_id, "run:5:0");
+    assert_eq!(
+        state.pending.child(id).unwrap().create_request_id,
+        "run:5:0"
+    );
     assert_pending_size(&state);
 
     let child = WorkflowExecution {
@@ -442,8 +451,13 @@ fn child_workflow() {
     assert_eq!(state.pending.child(id).unwrap().started_run_id, "child-run");
     assert_pending_size(&state);
     let again = state.add_child_workflow_started(id, child.clone(), None, None, None);
-    assert_eq!(again, Err(invalid_action("add-childworkflow-started-event")));
-    state.add_child_workflow_completed(id, child, result).unwrap();
+    assert_eq!(
+        again,
+        Err(invalid_action("add-childworkflow-started-event"))
+    );
+    state
+        .add_child_workflow_completed(id, child, result)
+        .unwrap();
     assert_eq!(state.pending.size(), 0);
 }
 
@@ -472,9 +486,7 @@ fn target_namespace_by_name() {
 
     let (mut state, _) = run_after_first_task();
     let missing = ServiceError::namespace_not_found("target");
-    state
-        .provide_namespace(key, Err(missing.clone()))
-        .unwrap();
+    state.provide_namespace(key, Err(missing.clone())).unwrap();
     assert_eq!(start(&mut state), Err(missing.into()));
 }
 

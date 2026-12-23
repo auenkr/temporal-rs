@@ -4,7 +4,8 @@
 use temporal_proto::temporal::api::command::v1::{
     ModifyWorkflowPropertiesCommandAttributes, RecordMarkerCommandAttributes,
     RequestCancelExternalWorkflowExecutionCommandAttributes,
-    SignalExternalWorkflowExecutionCommandAttributes, UpsertWorkflowSearchAttributesCommandAttributes,
+    SignalExternalWorkflowExecutionCommandAttributes,
+    UpsertWorkflowSearchAttributesCommandAttributes,
 };
 use temporal_proto::temporal::api::common::v1::{Link, WorkflowExecution};
 use temporal_proto::temporal::api::enums::v1::{

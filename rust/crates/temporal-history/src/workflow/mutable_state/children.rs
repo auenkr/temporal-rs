@@ -110,8 +110,7 @@ impl MutableState {
             ))
         })?;
         let kind = TaskKind::StartChildExecution {
-            target_namespace_id: self
-                .target_namespace_id(&child.namespace, &child.namespace_id)?,
+            target_namespace_id: self.target_namespace_id(&child.namespace, &child.namespace_id)?,
             target_workflow_id: child.started_workflow_id.clone(),
             initiated_event_id: child.initiated_event_id,
             version: child.version,

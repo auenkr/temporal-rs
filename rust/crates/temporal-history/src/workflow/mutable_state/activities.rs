@@ -34,9 +34,7 @@ use crate::tasks::TaskKind;
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, to_proto_timestamp,
 };
-use crate::workflow::activity::{
-    clear_started_state, state, timer_task_status, update_for_retry,
-};
+use crate::workflow::activity::{clear_started_state, state, timer_task_status, update_for_retry};
 use crate::workflow::pending::missing;
 use crate::workflow::retry::{is_retryable, next_backoff, requested_delay};
 
@@ -554,7 +552,10 @@ impl MutableState {
 
         let failure = failure?;
         let size = failure.encoded_len();
-        let current = ai.retry_last_failure.as_ref().map_or(0, Message::encoded_len);
+        let current = ai
+            .retry_last_failure
+            .as_ref()
+            .map_or(0, Message::encoded_len);
         let others = self.pending.activity_failure_size() - current as i64;
         let total_limit = self.settings.activity_failure_total_size_limit_error;
         if total_limit > 0 && size as i64 + others > total_limit as i64 {
@@ -739,13 +740,13 @@ impl MutableState {
         change: impl FnOnce(&mut ActivityInfo) -> Reschedule,
     ) -> Result<()> {
         self.pending_activity(scheduled_event_id)?;
-        let (pause_changed, scheduled, reschedule) = self
-            .pending
-            .change_and_sync_activity(scheduled_event_id, |ai| {
-                let was_paused = ai.paused;
-                let reschedule = change(ai);
-                (ai.paused != was_paused, ai.scheduled_time, reschedule)
-            })?;
+        let (pause_changed, scheduled, reschedule) =
+            self.pending
+                .change_and_sync_activity(scheduled_event_id, |ai| {
+                    let was_paused = ai.paused;
+                    let reschedule = change(ai);
+                    (ai.paused != was_paused, ai.scheduled_time, reschedule)
+                })?;
         let time = match reschedule {
             Reschedule::No => None,
             Reschedule::AsBefore => Some(from_proto_timestamp(scheduled.as_ref())),

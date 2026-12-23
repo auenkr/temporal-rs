@@ -122,9 +122,10 @@ impl MutableState {
             return Ok(false);
         };
         let event_id = timer.event_id;
-        let info = self.pending.timer_by_event_id(event_id).ok_or_else(|| {
-            Error::internal(format!("unable to load timer info {event_id}"))
-        })?;
+        let info = self
+            .pending
+            .timer_by_event_id(event_id)
+            .ok_or_else(|| Error::internal(format!("unable to load timer info {event_id}")))?;
         let timer_id = info.timer_id.clone();
         self.pending
             .set_timer_status(&timer_id, USER_TIMER_TASK_CREATED)?;
@@ -140,9 +141,10 @@ impl MutableState {
             return Ok(false);
         };
         let event_id = timer.event_id;
-        let ai = self.pending.activity(event_id).ok_or_else(|| {
-            Error::internal(format!("unable to load activity info {event_id}"))
-        })?;
+        let ai = self
+            .pending
+            .activity(event_id)
+            .ok_or_else(|| Error::internal(format!("unable to load activity info {event_id}")))?;
         let stamp = ai.stamp;
         let status = ai.timer_task_status | timer_mask(timer.timeout_type);
         let heartbeat = (timer.timeout_type == TimeoutType::Heartbeat).then_some(timer.time);
