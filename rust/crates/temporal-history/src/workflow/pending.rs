@@ -359,6 +359,18 @@ impl Pending {
         Ok(result)
     }
 
+    /// Sets the ID of the started event of an activity or child workflow once it is known, because
+    /// the event was buffered before. Like Go, does not count the change in the size.
+    pub fn set_started_event_id(&mut self, scheduled_event_id: i64, started_event_id: i64) {
+        if let Some(ai) = self.activities.items.get_mut(&scheduled_event_id) {
+            ai.started_event_id = started_event_id;
+            self.activities.mark(scheduled_event_id);
+        } else if let Some(child) = self.children.items.get_mut(&scheduled_event_id) {
+            child.started_event_id = started_event_id;
+            self.children.mark(scheduled_event_id);
+        }
+    }
+
     /// Records for which timers of an activity a task exists. This is local to the cluster and not
     /// counted in the size.
     pub fn set_activity_timer_status(

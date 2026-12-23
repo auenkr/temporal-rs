@@ -1,0 +1,631 @@
+//! Mutable state of a workflow run (`mutable_state_impl.go`).
+//!
+//! `add_*` methods append an event to the history and apply it; `apply_*` methods only apply an
+//! event that exists already. All methods are synchronous. After an error the state may be changed
+//! halfway, so the caller must drop it and load the run again.
+
+mod start;
+mod sticky;
+mod tasks;
+#[cfg(test)]
+mod tests;
+mod versioning;
+mod workflow_task;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use temporal_chasm::transition_history;
+use temporal_proto::temporal::api::common::v1::Payload;
+use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
+use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::server::api::clock::v1::VectorClock;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
+use temporal_proto::temporal::server::api::history::v1::VersionHistory;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    Checksum, ExecutionStats, RequestIdInfo, VersionedTransition, WorkflowExecutionInfo,
+    WorkflowExecutionState,
+};
+
+pub use self::sticky::StickyClearReason;
+pub use self::workflow_task::{
+    ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,
+    WorkflowTaskFailure, WorkflowTaskStart,
+};
+use super::checksum;
+use super::pending::Pending;
+use super::state_status::set_state_status;
+use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
+use crate::error::{Error, Result};
+use crate::history_builder::{BufferedEventIds, HistoryBuilder};
+pub use crate::shared::namespace::Namespace;
+use crate::shared::persistence::{Stored, WorkflowMutableState};
+use crate::shared::version_history;
+use crate::tasks::{Category, Key, Task, WorkflowKey};
+use crate::time::{Duration, Time, from_proto_timestamp, to_proto_duration, to_proto_timestamp};
+
+/// Request ID of a workflow task that has not started.
+const EMPTY_UUID: &str = "emptyUuid";
+
+/// What mutable state needs from the shard that owns the run.
+pub trait Shard: Send + Sync {
+    fn now(&self) -> Time;
+    fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>>;
+    /// Advances the clock of the shard.
+    fn new_vector_clock(&self) -> Result<VectorClock>;
+    fn current_vector_clock(&self) -> VectorClock;
+    /// Puts the timeout of a speculative workflow task into the memory queue.
+    fn add_speculative_workflow_task_timeout_task(&self, task: Task) -> Result<()>;
+    fn cache_event(&self, workflow: &WorkflowKey, event: &HistoryEvent);
+    /// A random number in `0.0..1.0`.
+    fn random(&self) -> f64;
+}
+
+/// Dynamic configuration for the namespace of the run. The default is Go's default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub maximum_event_batch_size_in_bytes: usize,
+    pub history_size_suggest_continue_as_new: i64,
+    pub history_count_suggest_continue_as_new: i64,
+    pub workflow_task_retry_max_interval: Duration,
+    pub enable_workflow_task_stamp_increment_on_failure: bool,
+    pub discard_speculative_workflow_task_maximum_events_count: i64,
+    /// Percentage of the loaded records whose checksum is verified.
+    pub checksum_verify_probability: i64,
+    /// Checksums of records written before this time, in seconds since 1970, are ignored.
+    pub checksum_invalidate_before: i64,
+    pub search_attributes_size_of_value_limit: usize,
+    /// 0 turns the search attribute off.
+    pub consecutive_workflow_task_problems_to_trigger_search_attribute: i32,
+    pub enable_send_target_version_changed: bool,
+    pub enable_workflow_execution_timeout_timer: bool,
+    pub enable_transition_history: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            maximum_event_batch_size_in_bytes: 0,
+            history_size_suggest_continue_as_new: 4 << 20,
+            history_count_suggest_continue_as_new: 4096,
+            workflow_task_retry_max_interval: Duration::from_mins(10),
+            enable_workflow_task_stamp_increment_on_failure: false,
+            discard_speculative_workflow_task_maximum_events_count: 10,
+            checksum_verify_probability: 0,
+            checksum_invalidate_before: 0,
+            search_attributes_size_of_value_limit: 2048,
+            consecutive_workflow_task_problems_to_trigger_search_attribute: 5,
+            enable_send_target_version_changed: true,
+            enable_workflow_execution_timeout_timer: true,
+            enable_transition_history: true,
+        }
+    }
+}
+
+pub struct MutableState {
+    shard: Arc<dyn Shard>,
+    settings: Settings,
+    namespace: Arc<Namespace>,
+
+    execution_info: Stored<WorkflowExecutionInfo>,
+    execution_state: Stored<WorkflowExecutionState>,
+    pending: Pending,
+    /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
+    base_size: i64,
+
+    history: HistoryBuilder,
+    /// Failover version of new events and transitions.
+    current_version: i64,
+    transition_history_enabled: bool,
+
+    // The database record that this state was loaded from.
+    buffered_events_in_db: Vec<Stored<HistoryEvent>>,
+    state_in_db: State,
+    next_event_id_in_db: i64,
+    db_record_version: i64,
+    checksum: Option<Checksum>,
+
+    // Changes in the current transaction.
+    visibility_updated: bool,
+    execution_state_updated: bool,
+    workflow_task_updated: bool,
+    insert_tasks: BTreeMap<Category, Vec<Task>>,
+    /// Timers that are no longer needed. They would do nothing if they fired.
+    best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
+
+    /// The workflow tried to close, but could not because of new events.
+    workflow_close_attempted: bool,
+    speculative_timeout_task: Option<Task>,
+    schedule_to_start_timeout_task: Option<Task>,
+    start_to_close_timeout_task: Option<Task>,
+}
+
+impl MutableState {
+    /// A run that does not exist in the database.
+    pub fn new(
+        shard: Arc<dyn Shard>,
+        settings: Settings,
+        namespace: Arc<Namespace>,
+        workflow_id: &str,
+        run_id: &str,
+        start_time: Time,
+    ) -> Self {
+        let start_time = Some(to_proto_timestamp(start_time));
+        let execution_info = Stored::new(WorkflowExecutionInfo {
+            namespace_id: namespace.id().to_owned(),
+            workflow_id: workflow_id.to_owned(),
+            workflow_task_request_id: EMPTY_UUID.to_owned(),
+            workflow_task_timeout: Some(to_proto_duration(Duration::ZERO)),
+            workflow_task_attempt: 1,
+            start_time,
+            execution_time: start_time,
+            version_histories: Some(version_history::new_histories(VersionHistory::default())),
+            execution_stats: Some(ExecutionStats::default()),
+            task_generation_shard_clock_timestamp: shard.current_vector_clock().clock,
+            ..Default::default()
+        });
+        let mut execution_state = WorkflowExecutionState {
+            run_id: run_id.to_owned(),
+            start_time,
+            ..Default::default()
+        };
+        execution_state.set_state(State::Created);
+        execution_state.set_status(Status::Running);
+        let execution_state = Stored::new(execution_state);
+
+        let current_version = namespace.failover_version();
+        let history = history_builder(
+            &shard,
+            &settings,
+            current_version,
+            FIRST_EVENT_ID,
+            Vec::new(),
+        );
+        Self {
+            base_size: size_of(&execution_info, &execution_state),
+            execution_info,
+            execution_state,
+            pending: Pending::default(),
+            history,
+            current_version,
+            transition_history_enabled: settings.enable_transition_history,
+            buffered_events_in_db: Vec::new(),
+            state_in_db: State::Void,
+            next_event_id_in_db: FIRST_EVENT_ID,
+            db_record_version: 1,
+            checksum: None,
+            visibility_updated: false,
+            execution_state_updated: false,
+            workflow_task_updated: false,
+            insert_tasks: BTreeMap::new(),
+            best_effort_delete_tasks: BTreeMap::new(),
+            workflow_close_attempted: false,
+            speculative_timeout_task: None,
+            schedule_to_start_timeout_task: None,
+            start_to_close_timeout_task: None,
+            shard,
+            settings,
+            namespace,
+        }
+    }
+
+    /// A run from the database. Call [`Self::update_current_version`] before adding events.
+    pub fn from_record(
+        shard: Arc<dyn Shard>,
+        settings: Settings,
+        namespace: Arc<Namespace>,
+        mut record: WorkflowMutableState,
+        db_record_version: i64,
+    ) -> Result<Self> {
+        check_ported(&record)?;
+        let pending = Pending::take_from(&mut record);
+        let execution_info = record.execution_info;
+        let mut execution_state = record.execution_state;
+        let state_in_db = match State::try_from(execution_state.state) {
+            Ok(State::Unspecified) | Err(_) => {
+                let state = execution_state.state;
+                return Err(Error::internal(format!("unknown workflow state: {state}")));
+            }
+            Ok(state) => state,
+        };
+        if execution_state.first_execution_run_id.is_empty() {
+            execution_state.first_execution_run_id = execution_info.first_execution_run_id.clone();
+        }
+        let base_size = size_of(&execution_info, &execution_state);
+        if execution_state.start_time.is_none() {
+            execution_state.start_time = execution_info.start_time;
+        }
+
+        let mut checksum = record.checksum;
+        if let Some(stored) = checksum.take_if(|checksum| !checksum.value.is_empty()) {
+            let updated = from_proto_timestamp(execution_info.last_update_time.as_ref());
+            let invalidate_before = settings.checksum_invalidate_before;
+            if invalidate_before <= 0 || updated.timestamp() >= invalidate_before {
+                if shard.random() * 100.0 < settings.checksum_verify_probability as f64 {
+                    let content = checksum::Content {
+                        info: &execution_info,
+                        state: execution_state.state,
+                        next_event_id: record.next_event_id,
+                        pending: &pending,
+                        chasm_node_paths: &[],
+                    };
+                    if let Err(error) = checksum::verify(content, &stored) {
+                        tracing::error!(%error, "mutable state checksum mismatch");
+                    }
+                }
+                checksum = Some(stored);
+            }
+        }
+
+        let history = history_builder(
+            &shard,
+            &settings,
+            EMPTY_VERSION,
+            record.next_event_id,
+            record.buffered_events.clone(),
+        );
+        // The remaining fields are the same as for a new run.
+        let new = Self::new(shard, settings, namespace, "", "", crate::time::ZERO);
+        Ok(Self {
+            base_size,
+            execution_info,
+            execution_state,
+            pending,
+            history,
+            current_version: EMPTY_VERSION,
+            buffered_events_in_db: record.buffered_events,
+            state_in_db,
+            next_event_id_in_db: record.next_event_id,
+            db_record_version,
+            checksum,
+            ..new
+        })
+    }
+
+    /// `CloneToProto`: the state as a database record. Events of the current transaction that are
+    /// still buffered are not part of it.
+    pub fn to_record(&self) -> WorkflowMutableState {
+        let mut record = WorkflowMutableState {
+            execution_info: self.execution_info.clone(),
+            execution_state: self.execution_state.clone(),
+            next_event_id: self.next_event_id(),
+            buffered_events: self.buffered_events_in_db.clone(),
+            checksum: self.checksum.clone(),
+            ..Default::default()
+        };
+        self.pending.copy_to(&mut record);
+        record
+    }
+
+    pub fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    pub fn execution_info(&self) -> &WorkflowExecutionInfo {
+        &self.execution_info
+    }
+
+    pub fn execution_state(&self) -> &WorkflowExecutionState {
+        &self.execution_state
+    }
+
+    pub fn pending(&self) -> &Pending {
+        &self.pending
+    }
+
+    pub fn workflow_key(&self) -> WorkflowKey {
+        WorkflowKey::new(
+            self.execution_info.namespace_id.as_str(),
+            self.execution_info.workflow_id.as_str(),
+            self.execution_state.run_id.as_str(),
+        )
+    }
+
+    /// Current time of the run.
+    pub fn now(&self) -> Time {
+        self.shard.now()
+    }
+
+    /// Without buffered events, which `GetApproximatePersistedSize` adds in some cases.
+    pub fn approximate_size(&self) -> i64 {
+        self.base_size + self.pending.size()
+    }
+
+    // Events
+
+    pub fn next_event_id(&self) -> i64 {
+        self.history.next_event_id()
+    }
+
+    pub fn has_buffered_events(&self) -> bool {
+        self.history.has_buffer_events()
+    }
+
+    /// Moves buffered events to the history unless a worker is processing a workflow task.
+    pub fn flush_buffered_events(&mut self) {
+        if !self.has_started_workflow_task() {
+            self.flush_buffer_to_current_batch();
+        }
+    }
+
+    fn flush_buffer_to_current_batch(&mut self) {
+        let ids = self.history.flush_buffer_to_current_batch();
+        update_pending_event_ids(&mut self.pending, &mut self.execution_state, ids);
+    }
+
+    fn cache_event(&self, event: &HistoryEvent) {
+        self.shard.cache_event(&self.workflow_key(), event);
+    }
+
+    /// `next_event_id` and version of the record that the next write expects in the database.
+    pub fn update_condition(&self) -> (i64, i64) {
+        (self.next_event_id_in_db, self.db_record_version)
+    }
+
+    pub fn set_update_condition(&mut self, next_event_id_in_db: i64, db_record_version: i64) {
+        self.next_event_id_in_db = next_event_id_in_db;
+        self.db_record_version = db_record_version;
+    }
+
+    // Versions
+
+    /// Sets the version of new events to that of the last write, or to `version` if that is higher
+    /// or `force` is set. Drops the events of the current transaction.
+    pub fn update_current_version(&mut self, version: i64, force: bool) -> Result<()> {
+        if let Some(last) = self.current_versioned_transition() {
+            self.current_version = last.namespace_failover_version;
+        } else if let Some(item) = self.current_version_history()?.items.last() {
+            self.current_version = item.version;
+        }
+        if force || version > self.current_version {
+            self.current_version = version;
+        }
+        self.history = history_builder(
+            &self.shard,
+            &self.settings,
+            self.current_version,
+            self.next_event_id_in_db,
+            self.buffered_events_in_db.clone(),
+        );
+        Ok(())
+    }
+
+    fn current_version_history(&self) -> Result<&VersionHistory> {
+        let histories = self.execution_info.version_histories.as_ref();
+        histories
+            .ok_or_else(|| Error::internal("version histories index is out of range."))
+            .and_then(version_history::current)
+    }
+
+    /// The latest state transition, if transition history is enabled.
+    pub fn current_versioned_transition(&self) -> Option<&VersionedTransition> {
+        self.transition_history_enabled
+            .then(|| transition_history::last(&self.execution_info.transition_history))
+            .flatten()
+    }
+
+    pub fn current_version(&self) -> i64 {
+        let known = self.execution_info.version_histories.is_some()
+            || self.current_versioned_transition().is_some();
+        if known {
+            self.current_version
+        } else {
+            EMPTY_VERSION
+        }
+    }
+
+    pub fn next_transition_count(&self) -> i64 {
+        if !self.transition_history_enabled {
+            return 0;
+        }
+        self.current_versioned_transition()
+            .map_or(1, |last| last.transition_count + 1)
+    }
+
+    pub fn start_version(&self) -> Result<i64> {
+        if self.execution_info.version_histories.is_some()
+            && let Some(first) = self.current_version_history()?.items.first()
+        {
+            return Ok(first.version);
+        }
+        let first = self.execution_info.transition_history.first();
+        Ok(first
+            .filter(|_| self.transition_history_enabled)
+            .map_or(EMPTY_VERSION, |first| first.namespace_failover_version))
+    }
+
+    pub fn close_version(&self) -> Result<i64> {
+        match self.execution_state.state() {
+            State::Zombie => return self.last_write_version(),
+            State::Completed => {}
+            state => {
+                return Err(Error::internal(format!(
+                    "workflow still running, current state: {state:?}"
+                )));
+            }
+        }
+        if let Some(version) = self.history.last_event_version() {
+            return Ok(version);
+        }
+        if self.execution_info.version_histories.is_some()
+            && !self.current_version_history()?.items.is_empty()
+        {
+            return self.last_event_version();
+        }
+        if !self.transition_history_enabled {
+            return Ok(EMPTY_VERSION);
+        }
+        if self.execution_state_updated {
+            return Ok(self.current_version());
+        }
+        let updated = self.execution_state.last_update_versioned_transition;
+        Ok(updated.map_or(EMPTY_VERSION, |t| t.namespace_failover_version))
+    }
+
+    pub fn last_write_version(&self) -> Result<i64> {
+        match self.current_versioned_transition() {
+            Some(last) => Ok(last.namespace_failover_version),
+            None => self.last_event_version(),
+        }
+    }
+
+    pub fn last_event_version(&self) -> Result<i64> {
+        if self.execution_info.version_histories.is_none() {
+            return Ok(EMPTY_VERSION);
+        }
+        Ok(version_history::last_item(self.current_version_history()?)?.version)
+    }
+
+    // State and status
+
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.execution_state.state(),
+            State::Created | State::Running
+        )
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.execution_state.status() == Status::Paused
+    }
+
+    /// Whether the record in the database is certainly the current run of the workflow ID.
+    pub fn is_current_run_guaranteed(&self) -> bool {
+        matches!(self.state_in_db, State::Created | State::Running)
+    }
+
+    /// Whether the run in the database is certainly not the current run of the workflow ID.
+    pub fn is_non_current_run_guaranteed(&self) -> bool {
+        matches!(self.state_in_db, State::Void | State::Zombie)
+    }
+
+    /// Returns whether anything changed.
+    pub fn update_state_status(&mut self, state: State, status: Status) -> Result<bool> {
+        let (old_state, old_status) = (self.execution_state.state(), self.execution_state.status());
+        if (state, status) == (old_state, old_status) {
+            return Ok(false);
+        }
+        if state != State::Zombie && old_state != State::Zombie {
+            self.execution_state_updated = true;
+            self.visibility_updated |= status != old_status;
+        }
+        set_state_status(&mut self.execution_state, state, status)?;
+        Ok(true)
+    }
+
+    pub fn is_workflow_close_attempted(&self) -> bool {
+        self.workflow_close_attempted
+    }
+
+    /// Whether anything changed that other clusters must see.
+    pub fn is_state_dirty(&self) -> bool {
+        self.history.is_dirty()
+            || self.pending.is_user_data_dirty()
+            || self.visibility_updated
+            || self.execution_state_updated
+            || self.workflow_task_updated
+    }
+
+    fn check_mutability(&self, action: &str) -> Result<()> {
+        if self.is_running() {
+            return Ok(());
+        }
+        tracing::warn!(action, "invalid history builder state for action");
+        Err(Error::internal(
+            "invalid mutable state action: mutation after finish",
+        ))
+    }
+
+    /// Records which event a client request led to, so that the request can be repeated.
+    pub fn attach_request_id(&mut self, request_id: &str, event_type: EventType, event_id: i64) {
+        let before = self.execution_state.encoded_len() as i64;
+        let info = RequestIdInfo {
+            event_type: event_type as i32,
+            event_id,
+            ..Default::default()
+        };
+        let state = &mut *self.execution_state;
+        state.request_ids.insert(request_id.to_owned(), info);
+        if event_type == EventType::WorkflowExecutionStarted {
+            state.create_request_id = request_id.to_owned();
+        }
+        self.base_size += self.execution_state.encoded_len() as i64 - before;
+    }
+
+    /// Merges the values into the search attributes. An empty payload deletes one.
+    fn update_search_attributes(&mut self, values: impl IntoIterator<Item = (String, Payload)>) {
+        temporal_common::payload::merge(&mut self.execution_info.search_attributes, values);
+        self.visibility_updated = true;
+    }
+}
+
+fn invalid_action(action: &str) -> Error {
+    tracing::warn!(action, "invalid history builder state for action");
+    Error::internal(format!("{action} operation failed"))
+}
+
+fn size_of(info: &Stored<WorkflowExecutionInfo>, state: &Stored<WorkflowExecutionState>) -> i64 {
+    (info.encoded_len() + state.encoded_len()) as i64
+}
+
+fn history_builder(
+    shard: &Arc<dyn Shard>,
+    settings: &Settings,
+    version: i64,
+    next_event_id: i64,
+    buffered_events: Vec<Stored<HistoryEvent>>,
+) -> HistoryBuilder {
+    let (clock, task_ids) = (Arc::clone(shard), Arc::clone(shard));
+    HistoryBuilder::new(
+        Arc::new(move || clock.now()),
+        Arc::new(move |count| task_ids.generate_task_ids(count)),
+        version,
+        next_event_id,
+        buffered_events,
+        settings.maximum_event_batch_size_in_bytes,
+    )
+}
+
+/// Parts of a record that would be ignored, and therefore lost or never executed.
+fn check_ported(record: &WorkflowMutableState) -> Result<()> {
+    let info = &record.execution_info;
+    let mut machines = info.sub_state_machines_by_type.values();
+    if !record.chasm_nodes.is_empty() {
+        return Err(Error::NotPorted("a run with CHASM nodes"));
+    }
+    if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
+        return Err(Error::NotPorted("a run with state machines (HSM)"));
+    }
+    if info.time_skipping_info.is_some() {
+        return Err(Error::NotPorted("a run with time skipping"));
+    }
+    Ok(())
+}
+
+/// Replaces the ID of buffered events by the ID that they got when they were flushed.
+fn update_pending_event_ids(
+    pending: &mut Pending,
+    state: &mut WorkflowExecutionState,
+    ids: &BufferedEventIds,
+) {
+    for (scheduled_event_id, started_event_id) in &ids.scheduled_to_started {
+        pending.set_started_event_id(*scheduled_event_id, *started_event_id);
+    }
+    let buffered = |info: &&mut RequestIdInfo| info.event_id == BUFFERED_EVENT_ID;
+    for (request_id, event_id) in &ids.request_to_event {
+        let info = state.request_ids.get_mut(request_id).filter(buffered);
+        if let Some(info) = info.filter(|info| info.buffered_event_position == 0) {
+            info.event_id = *event_id;
+        }
+    }
+    for (key, event_id) in &ids.callback_mirrors {
+        let info = state.request_ids.get_mut(&key.request_id).filter(buffered);
+        if let Some(info) = info.filter(|info| {
+            info.buffered_event_position == key.buffered_event_index + 1
+                && info.event_type == key.event_type
+        }) {
+            info.event_id = *event_id;
+            info.buffered_event_position = 0;
+        }
+    }
+}

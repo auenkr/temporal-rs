@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod checksum;
+pub mod mutable_state;
 pub mod pending;
 pub mod retry;
 pub mod state_status;
