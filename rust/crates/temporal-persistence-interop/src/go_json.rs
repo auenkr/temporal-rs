@@ -114,7 +114,7 @@ impl<'a> Go<'a> {
             0 => EncodingType::Unspecified,
             1 => EncodingType::Proto3,
             2 => EncodingType::Json,
-            other => panic!("the Rust stores cannot represent encoding type {other}"),
+            other => panic!("no such encoding type: {other}"),
         };
         DataBlob::new(self.bytes("data"), encoding)
     }
