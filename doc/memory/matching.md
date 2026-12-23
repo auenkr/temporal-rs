@@ -172,6 +172,13 @@ Decisions that differ from Go:
   database. Here an async mutex serialises conditional writes, and a short sync mutex protects the
   values in memory. Two consequences: metadata has a change number, and a write marks only the number
   it copied as written (invariant 8); a backlog count reset keeps the tasks of a write in progress.
+- **No task is `Ok(None)`**, where Go returns `errNoTasks`. Response trailers with limiter hints are
+  fields of the result (`Added`, `Offered`), because there is no context to collect them in.
+- **Forwarders and the validator look at the stop token between tasks and inside of calls**, never
+  while they own a matched task that is not finished.
+- **`match_poller_immediately` never hands out a poll forwarder's call.** Go leaves the poller in a
+  state where that could corrupt its list.
+- **The validator tells tasks apart by address**, as Go does, and keeps them alive while it does so.
 - **Lock order:** subqueue list, reader, matcher or database values. Callbacks into the partition
   manager run without a reader lock.
 - **Background work belongs to a `CancellationToken` and a `TaskTracker`** per physical queue, so stop
@@ -229,8 +236,9 @@ Background work in matching sets its own caller, as Go does. A task-local does n
 
 Done, with the Go tests ported: queue names and keys, fairness levels and counters, task tracking
 and ack levels, backlog age, version sets and rules, user data merging, poller history, liveness,
-rate limits, partition scaling decisions, flow control.
+rate limits, partition scaling decisions, flow control, the matcher with its forwarder, the task
+validator.
 
-Missing: the matcher, backlog managers and persistence, partition manager, engine,
-forwarding, RPC handlers. Nothing is wired into `temporal-server`. See the M4 row in
+Missing: backlog managers and persistence, partition manager, engine, RPC handlers. The traits in
+`client.rs` have no implementation that sends requests yet. Nothing is wired into `temporal-server`. See the M4 row in
 [plan.md](plan.md).
