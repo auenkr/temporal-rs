@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use prost::Message;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
@@ -16,7 +15,8 @@ use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use super::attributes::EventAttributes;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_EVENT_ID, EMPTY_EVENT_TASK_ID, FIRST_EVENT_ID};
 use crate::error::{Error, Result};
-use crate::time::{Time, to_proto};
+use crate::shared::persistence::Stored;
+use crate::time::{Time, to_proto_timestamp};
 
 /// Allocates the given number of shard-unique, increasing task ids.
 pub type TaskIdGenerator = Arc<dyn Fn(usize) -> Result<Vec<i64>> + Send + Sync>;
@@ -36,13 +36,13 @@ enum State {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HistoryMutation {
     /// Batches to append to the history branch.
-    pub db_events_batches: Vec<Vec<HistoryEvent>>,
+    pub db_events_batches: Vec<Vec<Stored<HistoryEvent>>>,
     /// Whether the buffered events in the database must be deleted.
     pub db_clear_buffer: bool,
     /// Events to add to the buffered events in the database.
-    pub db_buffer_batch: Vec<HistoryEvent>,
+    pub db_buffer_batch: Vec<Stored<HistoryEvent>>,
     /// All buffered events, to keep in memory for the next transaction.
-    pub mem_buffer_batch: Vec<HistoryEvent>,
+    pub mem_buffer_batch: Vec<Stored<HistoryEvent>>,
     pub buffered_event_ids: BufferedEventIds,
 }
 
@@ -87,12 +87,12 @@ pub struct HistoryBuilder {
     /// Zero disables splitting.
     max_batch_bytes: usize,
 
-    db_buffer_batch: Vec<HistoryEvent>,
+    db_buffer_batch: Vec<Stored<HistoryEvent>>,
     db_clear_buffer: bool,
-    mem_events_batches: Vec<Vec<HistoryEvent>>,
-    mem_latest_batch: Vec<HistoryEvent>,
+    mem_events_batches: Vec<Vec<Stored<HistoryEvent>>>,
+    mem_latest_batch: Vec<Stored<HistoryEvent>>,
     mem_latest_batch_bytes: usize,
-    mem_buffer_batch: Vec<HistoryEvent>,
+    mem_buffer_batch: Vec<Stored<HistoryEvent>>,
 
     buffered_event_ids: BufferedEventIds,
 }
@@ -103,7 +103,7 @@ impl HistoryBuilder {
         task_ids: TaskIdGenerator,
         version: i64,
         next_event_id: i64,
-        db_buffer_batch: Vec<HistoryEvent>,
+        db_buffer_batch: Vec<Stored<HistoryEvent>>,
         max_batch_bytes: usize,
     ) -> Self {
         Self {
@@ -116,7 +116,7 @@ impl HistoryBuilder {
     }
 
     /// Holds events that already exist, which must be contiguous and not empty.
-    pub fn immutable(batches: Vec<Vec<HistoryEvent>>) -> Result<Self> {
+    pub fn immutable(batches: Vec<Vec<Stored<HistoryEvent>>>) -> Result<Self> {
         let last = batches
             .last()
             .and_then(|batch| batch.last())
@@ -234,16 +234,16 @@ impl HistoryBuilder {
 
         if is_buffered(event_type) {
             event.event_id = BUFFERED_EVENT_ID;
-            self.mem_buffer_batch.push(event.clone());
+            self.mem_buffer_batch.push(Stored::new(event.clone()));
             return (event, EMPTY_EVENT_ID);
         }
         event.event_id = self.allocate_event_id();
-        self.append_to_latest_batch(event.clone());
+        self.append_to_latest_batch(Stored::new(event.clone()));
         let batch_id = self.latest_event_batch_id();
         (event, batch_id)
     }
 
-    fn append_to_latest_batch(&mut self, event: HistoryEvent) {
+    fn append_to_latest_batch(&mut self, event: Stored<HistoryEvent>) {
         let size = event.encoded_len();
         // The first batch is never split: it must hold everything a workflow starts with.
         let splittable = self
@@ -262,7 +262,10 @@ impl HistoryBuilder {
 
     /// All buffered events, oldest first.
     pub fn buffered_events(&self) -> impl DoubleEndedIterator<Item = &HistoryEvent> {
-        self.db_buffer_batch.iter().chain(&self.mem_buffer_batch)
+        self.db_buffer_batch
+            .iter()
+            .chain(&self.mem_buffer_batch)
+            .map(|event| &**event)
     }
 
     pub fn has_buffer_events(&self) -> bool {
@@ -274,7 +277,11 @@ impl HistoryBuilder {
     }
 
     pub fn size_in_bytes_of_buffered_events(&self) -> usize {
-        self.buffered_events().map(Message::encoded_len).sum()
+        self.db_buffer_batch
+            .iter()
+            .chain(&self.mem_buffer_batch)
+            .map(Stored::encoded_len)
+            .sum()
     }
 
     /// Position among all buffered events of the event that was buffered last in this transaction.
@@ -365,7 +372,7 @@ impl HistoryBuilder {
         })
     }
 
-    fn assign_task_ids(&self, batches: &mut [Vec<HistoryEvent>]) -> Result<()> {
+    fn assign_task_ids(&self, batches: &mut [Vec<Stored<HistoryEvent>>]) -> Result<()> {
         let Some(task_ids) = &self.task_ids else {
             // Existing events keep their task ids.
             return Ok(());
@@ -373,7 +380,7 @@ impl HistoryBuilder {
         let count = batches.iter().map(Vec::len).sum();
         let ids = task_ids(count)?;
         if ids.len() != count {
-            return Err(Error::Internal(format!(
+            return Err(Error::internal(format!(
                 "asked for {count} task ids, got {}",
                 ids.len()
             )));
@@ -443,7 +450,7 @@ impl HistoryBuilder {
         }
     }
 
-    fn report_out_of_order_events(&self, buffer: &[HistoryEvent]) {
+    fn report_out_of_order_events(&self, buffer: &[Stored<HistoryEvent>]) {
         let Some(observer) = &self.observer else {
             return;
         };
@@ -465,7 +472,9 @@ impl HistoryBuilder {
     /// Whether the activity completed, failed, timed out or was canceled in this transaction or in
     /// a buffered event.
     pub fn has_activity_finish_event(&self, scheduled_event_id: i64) -> bool {
-        self.buffered_events()
+        self.db_buffer_batch
+            .iter()
+            .chain(&self.mem_buffer_batch)
             .chain(&self.mem_latest_batch)
             .chain(self.mem_events_batches.iter().flatten())
             .any(|event| {
@@ -481,10 +490,10 @@ impl HistoryBuilder {
             history::TimerFiredEventAttributes::get(event).is_some_and(|a| a.timer_id == timer_id)
         };
         for batch in [&mut self.db_buffer_batch, &mut self.mem_buffer_batch] {
-            if let Some(index) = batch.iter().position(is_match) {
+            if let Some(index) = batch.iter().position(|event| is_match(event)) {
                 // Go also sets this if the event never reached the database.
                 self.db_clear_buffer = true;
-                return Some(batch.remove(index));
+                return Some(batch.remove(index).into_message());
             }
         }
         None
@@ -568,7 +577,7 @@ pub(super) fn create_event(
         A::TYPE
     }
     HistoryEvent {
-        event_time: Some(to_proto(time)),
+        event_time: Some(to_proto_timestamp(time)),
         event_type: typed(&attributes) as i32,
         version,
         task_id: EMPTY_EVENT_TASK_ID,

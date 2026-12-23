@@ -2126,13 +2126,14 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32fast",
- "farmhash",
  "prost",
  "prost-types",
  "temporal-chasm",
+ "temporal-common",
  "temporal-proto",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
