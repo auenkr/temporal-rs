@@ -55,6 +55,7 @@ Not ported: all visibility stores including Elasticsearch, Cassandra.
   message, whose ID is 0, and passes the real one through the context.
 - `DlqMetricsEmitter` takes a closure that tells whether this host owns the key `"1"` in the history ring,
   so that this crate does not depend on membership. The history service must run it.
+- `ManagerFactory::new` takes the metrics handler as its fifth argument; the replication queue gauges use it.
 - `serialization::count_conflicts_in` must be called once at startup, with the server's metrics handler.
 - The visibility manager trait is in its own crate, `temporal-persistence-visibility-manager`, without
   implementations, to avoid a dependency cycle with search attributes.
