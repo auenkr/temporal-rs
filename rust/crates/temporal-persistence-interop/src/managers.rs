@@ -963,7 +963,7 @@ async fn task(manager: &TaskManager, method: &str, a: Go<'_>) -> Result<Value> {
                 })
                 .collect();
             let tasks: Vec<_> = a
-                .messages("Tasks")
+                .messages::<pb::AllocatedTaskInfo>("Tasks")
                 .into_iter()
                 .enumerate()
                 .map(|(i, task)| NewTask {
