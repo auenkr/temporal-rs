@@ -1,0 +1,408 @@
+//! Checks of requests that start workflows (`chasm/lib/workflow/validator.go`).
+
+use std::sync::Arc;
+
+use prost_types::Duration;
+use temporal_common::{
+    error::ServiceError,
+    retry_policy::{self, DefaultRetrySettings},
+    timestamp::validate_and_cap,
+    tqid,
+};
+use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
+use temporal_proto::temporal::api::{
+    common::v1::{RetryPolicy, SearchAttributes},
+    enums::v1::{WorkflowIdConflictPolicy, WorkflowIdReusePolicy},
+    workflowservice::v1::SignalWithStartWorkflowExecutionRequest,
+};
+use uuid::Uuid;
+
+use crate::{defaults, len, links, priorities, time_skipping};
+
+/// Replaces the aliases of search attributes with field names, and checks types and sizes.
+///
+/// TODO(shared): replace with `temporal-searchattribute`.
+pub trait SearchAttributeRules: Send + Sync {
+    fn unalias_and_validate(
+        &self,
+        attributes: Option<SearchAttributes>,
+        namespace: &str,
+    ) -> Result<Option<SearchAttributes>, ServiceError>;
+}
+
+/// Refuses all search attributes, rather than storing them unchecked.
+pub struct NoSearchAttributes;
+
+impl SearchAttributeRules for NoSearchAttributes {
+    fn unalias_and_validate(
+        &self,
+        attributes: Option<SearchAttributes>,
+        _: &str,
+    ) -> Result<Option<SearchAttributes>, ServiceError> {
+        match attributes {
+            Some(attributes) if !attributes.indexed_fields.is_empty() => Err(
+                ServiceError::unimplemented("search attributes are not supported yet"),
+            ),
+            attributes => Ok(attributes),
+        }
+    }
+}
+
+pub struct RequestValidator {
+    max_id_length: Property<i64, Global>,
+    default_retry_policy: Property<keys::DefaultRetrySettings, Namespace>,
+    time_skipping: time_skipping::Limits,
+    search_attributes: Arc<dyn SearchAttributeRules>,
+    links: links::Validator,
+}
+
+impl RequestValidator {
+    pub fn new(
+        config: &Arc<Collection>,
+        search_attributes: Arc<dyn SearchAttributeRules>,
+        links: links::Validator,
+    ) -> Self {
+        Self {
+            max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
+            default_retry_policy: keys::DEFAULT_WORKFLOW_RETRY_POLICY.get(config),
+            time_skipping: time_skipping::Limits::new(config),
+            search_attributes,
+            links,
+        }
+    }
+
+    /// `what` begins the error message.
+    fn check_length(&self, what: &str, value: &str) -> Result<(), ServiceError> {
+        let (length, max) = (len(value.len()), self.max_id_length.get());
+        if length > max {
+            return Err(ServiceError::invalid_argument(format!(
+                "{what} exceeds maximum allowed length ({length}/{max})"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_workflow_id(&self, id: &str) -> Result<(), ServiceError> {
+        if id.is_empty() {
+            return Err(ServiceError::invalid_argument(
+                "WorkflowId is not set on request.",
+            ));
+        }
+        self.check_length("WorkflowId", id)
+    }
+
+    /// Fills in defaults. Without a policy, workflows are not retried.
+    pub fn validate_retry_policy(
+        &self,
+        namespace: &str,
+        policy: Option<&mut RetryPolicy>,
+    ) -> Result<(), ServiceError> {
+        let Some(policy) = policy else {
+            return Ok(());
+        };
+        let defaults = self.default_retry_policy.value(namespace);
+        let defaults = DefaultRetrySettings {
+            initial_interval: defaults.initial_interval,
+            maximum_interval_coefficient: defaults.maximum_interval_coefficient,
+            backoff_coefficient: defaults.backoff_coefficient,
+            maximum_attempts: defaults.maximum_attempts,
+        };
+        retry_policy::ensure_defaults(policy, &defaults);
+        retry_policy::validate(Some(policy))
+    }
+
+    pub fn unaliased_search_attributes(
+        &self,
+        attributes: Option<SearchAttributes>,
+        namespace: &str,
+    ) -> Result<Option<SearchAttributes>, ServiceError> {
+        self.search_attributes
+            .unalias_and_validate(attributes, namespace)
+    }
+
+    /// Checks the request and fills in defaults.
+    pub fn validate_signal_with_start(
+        &self,
+        request: &mut SignalWithStartWorkflowExecutionRequest,
+    ) -> Result<(), ServiceError> {
+        let invalid = |message: &str| Err(ServiceError::invalid_argument(message));
+        self.time_skipping
+            .validate_workflow(request.time_skipping_config.as_mut(), &request.namespace)?;
+        self.validate_workflow_id(&request.workflow_id)?;
+        if request.signal_name.is_empty() {
+            return invalid("signal not set");
+        }
+        self.check_length("signal name", &request.signal_name)?;
+        let workflow_type = request.workflow_type.as_ref();
+        let workflow_type = workflow_type.map_or("", |t| &t.name);
+        if workflow_type.is_empty() {
+            return invalid("workflow type not set");
+        }
+        self.check_length("workflow type name", workflow_type)?;
+        tqid::normalize_and_validate_user_defined(
+            request.task_queue.as_mut(),
+            "",
+            "",
+            self.max_id_length.get(),
+        )?;
+        if request.request_id.is_empty() {
+            // For direct use of the API. Clients that retry must set it.
+            request.request_id = Uuid::new_v4().to_string();
+        }
+        self.check_length("Request ID", &request.request_id)?;
+        validate_timeouts(
+            request.workflow_execution_timeout.as_mut(),
+            request.workflow_run_timeout.as_mut(),
+            request.workflow_task_timeout.as_mut(),
+        )?;
+        self.validate_retry_policy(&request.namespace, request.retry_policy.as_mut())?;
+        validate_start_delay(
+            &request.cron_schedule,
+            request.workflow_start_delay.as_mut(),
+        )?;
+        validate_id_policies(
+            request.workflow_id_reuse_policy,
+            request.workflow_id_conflict_policy,
+        )?;
+        if request.workflow_id_conflict_policy == WorkflowIdConflictPolicy::Fail as i32 {
+            return invalid(
+                "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported for this operation.",
+            );
+        }
+        defaults::workflow_id_policies(
+            &mut request.workflow_id_reuse_policy,
+            &mut request.workflow_id_conflict_policy,
+            WorkflowIdConflictPolicy::UseExisting,
+        );
+        request.search_attributes = self
+            .unaliased_search_attributes(request.search_attributes.take(), &request.namespace)?;
+        priorities::validate(request.priority.as_ref())?;
+        self.links.validate(&request.namespace, &request.links, &[])
+    }
+}
+
+fn check_duration(name: &str, duration: Option<&mut Duration>) -> Result<(), ServiceError> {
+    validate_and_cap(duration).map_err(|cause| {
+        ServiceError::invalid_argument(format!(
+            "An invalid {name} is set on request. cause: {cause}"
+        ))
+    })
+}
+
+/// Also lowers timeouts that are too long to be stored.
+pub fn validate_timeouts(
+    execution: Option<&mut Duration>,
+    run: Option<&mut Duration>,
+    task: Option<&mut Duration>,
+) -> Result<(), ServiceError> {
+    check_duration("WorkflowExecutionTimeoutSeconds", execution)?;
+    check_duration("WorkflowRunTimeoutSeconds", run)?;
+    check_duration("WorkflowTaskTimeoutSeconds", task)
+}
+
+pub fn validate_start_delay(
+    cron_schedule: &str,
+    delay: Option<&mut Duration>,
+) -> Result<(), ServiceError> {
+    if !cron_schedule.is_empty() && delay.is_some() {
+        return Err(ServiceError::invalid_argument(
+            "CronSchedule and WorkflowStartDelay may not be used together.",
+        ));
+    }
+    check_duration("WorkflowStartDelaySeconds", delay)
+}
+
+/// Rejects policies that contradict each other.
+pub fn validate_id_policies(reuse: i32, conflict: i32) -> Result<(), ServiceError> {
+    if conflict != 0 && reuse == defaults::TERMINATE_IF_RUNNING {
+        return Err(ServiceError::invalid_argument(
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy",
+        ));
+    }
+    if conflict == WorkflowIdConflictPolicy::TerminateExisting as i32
+        && reuse == WorkflowIdReusePolicy::RejectDuplicate as i32
+    {
+        return Err(ServiceError::invalid_argument(
+            "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use temporal_common::error::ErrorKind;
+    use temporal_dynamicconfig::{Constraints, Value};
+    use temporal_proto::temporal::api::{
+        common::v1::{Payload, TimeSkippingConfig, WorkflowType},
+        taskqueue::v1::TaskQueue,
+    };
+
+    use super::*;
+    use crate::testing::config;
+
+    /// Workflows may skip time in the namespace `ns1`.
+    fn validator() -> RequestValidator {
+        let namespace = Constraints {
+            namespace: "ns1".into(),
+            ..Default::default()
+        };
+        let config = config([(
+            "system.workflowtimeskippingenabled",
+            vec![(namespace, Value::from(true))],
+        )]);
+        let links = links::Validator::new(&config);
+        RequestValidator::new(&config, Arc::new(NoSearchAttributes), links)
+    }
+
+    fn request() -> SignalWithStartWorkflowExecutionRequest {
+        SignalWithStartWorkflowExecutionRequest {
+            workflow_id: "test-workflow-id".into(),
+            signal_name: "test-signal".into(),
+            workflow_type: Some(WorkflowType {
+                name: "test-workflow-type".into(),
+            }),
+            task_queue: Some(TaskQueue {
+                name: "test-task-queue".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fills_in_defaults() {
+        let mut request = request();
+        request.retry_policy = Some(RetryPolicy::default());
+        validator().validate_signal_with_start(&mut request).unwrap();
+        assert!(Uuid::parse_str(&request.request_id).is_ok());
+        assert_eq!(request.workflow_id_reuse_policy, 1);
+        assert_eq!(request.workflow_id_conflict_policy, 2);
+        assert_eq!(request.retry_policy.unwrap().backoff_coefficient, 2.0);
+    }
+
+    #[test]
+    fn rejects_invalid_requests() {
+        type Change = fn(&mut SignalWithStartWorkflowExecutionRequest);
+        let cases: [(Change, &str); 16] = [
+            (|r| r.workflow_id.clear(), "WorkflowId is not set on request."),
+            (
+                |r| r.workflow_id = "a".repeat(1001),
+                "WorkflowId exceeds maximum allowed length (1001/1000)",
+            ),
+            (|r| r.signal_name.clear(), "signal not set"),
+            (
+                |r| r.signal_name = "s".repeat(1001),
+                "signal name exceeds maximum allowed length (1001/1000)",
+            ),
+            (|r| r.workflow_type = None, "workflow type not set"),
+            (
+                |r| r.workflow_type.as_mut().unwrap().name = "t".repeat(1001),
+                "workflow type name exceeds maximum allowed length (1001/1000)",
+            ),
+            (|r| r.task_queue = None, "taskQueue is not set"),
+            (
+                |r| r.request_id = "r".repeat(1001),
+                "Request ID exceeds maximum allowed length (1001/1000)",
+            ),
+            (
+                |r| {
+                    r.workflow_run_timeout = Some(Duration {
+                        seconds: -1,
+                        nanos: 0,
+                    });
+                },
+                "An invalid WorkflowRunTimeoutSeconds is set on request. cause: negative duration",
+            ),
+            (
+                |r| {
+                    r.workflow_start_delay = Some(Duration {
+                        seconds: -1,
+                        nanos: 0,
+                    });
+                },
+                "An invalid WorkflowStartDelaySeconds is set on request. cause: negative duration",
+            ),
+            (
+                |r| {
+                    r.cron_schedule = "0 * * * *".into();
+                    r.workflow_start_delay = Some(Duration {
+                        seconds: 5,
+                        nanos: 0,
+                    });
+                },
+                "CronSchedule and WorkflowStartDelay may not be used together.",
+            ),
+            (
+                |r| r.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::Fail),
+                "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported for this operation.",
+            ),
+            (
+                |r| {
+                    r.workflow_id_reuse_policy = defaults::TERMINATE_IF_RUNNING;
+                    r.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::UseExisting);
+                },
+                "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING cannot be used together with a WorkflowIDConflictPolicy",
+            ),
+            (
+                |r| {
+                    r.set_workflow_id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate);
+                    r.set_workflow_id_conflict_policy(WorkflowIdConflictPolicy::TerminateExisting);
+                },
+                "Invalid WorkflowIDReusePolicy: WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE cannot be used together with WorkflowIdConflictPolicy WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING",
+            ),
+            (
+                |r| {
+                    r.priority = Some(Default::default());
+                    r.priority.as_mut().unwrap().priority_key = -1;
+                },
+                "priority key can't be negative",
+            ),
+            (|r| r.links = vec![Default::default()], "unsupported link variant"),
+        ];
+        for (change, expected) in cases {
+            let mut request = request();
+            change(&mut request);
+            let error = validator().validate_signal_with_start(&mut request);
+            let error = error.unwrap_err();
+            assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
+            assert_eq!(error.message(), expected);
+        }
+    }
+
+    #[test]
+    fn checks_time_skipping() {
+        for (namespace, enabled, valid) in [
+            ("ns2", None, true),
+            ("ns2", Some(false), false),
+            ("ns2", Some(true), false),
+            ("ns1", Some(true), true),
+        ] {
+            let mut request = request();
+            request.namespace = namespace.into();
+            request.time_skipping_config = enabled.map(|enabled| TimeSkippingConfig {
+                enabled,
+                ..Default::default()
+            });
+            let result = validator().validate_signal_with_start(&mut request);
+            assert_eq!(result.is_ok(), valid);
+            if let (true, Some(config)) = (valid, request.time_skipping_config) {
+                assert_eq!(config.max_session_skip_count, 200);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_search_attributes_for_now() {
+        let mut request = request();
+        let mut attributes = SearchAttributes::default();
+        request.search_attributes = Some(attributes.clone());
+        validator().validate_signal_with_start(&mut request).unwrap();
+        assert_eq!(request.search_attributes, Some(attributes.clone()));
+        let field = ("CustomKeywordField".to_owned(), Payload::default());
+        attributes.indexed_fields.extend([field]);
+        request.search_attributes = Some(attributes);
+        let error = validator().validate_signal_with_start(&mut request);
+        assert_eq!(*error.unwrap_err().kind(), ErrorKind::Unimplemented);
+    }
+}
