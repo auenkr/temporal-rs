@@ -788,7 +788,8 @@ async fn history_ring() -> Option<BTreeSet<String>> {
 
 /// The server's own record of the cluster, which determines the app name.
 fn cluster_metadata(database: &str) -> ClusterMetadata {
-    let query = "SELECT encode(data, 'hex') FROM cluster_metadata_info WHERE data_encoding = 'Proto3'";
+    let query =
+        "SELECT encode(data, 'hex') FROM cluster_metadata_info WHERE data_encoding = 'Proto3'";
     let mut psql = StdCommand::new("psql");
     let output = psql.args([database, "-AtX", "-c", query]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
