@@ -25,7 +25,11 @@ pub fn map_shard(source_count: i32, target_count: i32, source_shard: i32) -> Vec
     let source = source_shard.wrapping_sub(1);
     if source_count < target_count {
         (0..target_count.wrapping_div(source_count))
-            .map(|i| source.wrapping_add(i.wrapping_mul(source_count)).wrapping_add(1))
+            .map(|i| {
+                source
+                    .wrapping_add(i.wrapping_mul(source_count))
+                    .wrapping_add(1)
+            })
             .collect()
     } else {
         vec![source.wrapping_rem(target_count).wrapping_add(1)]
