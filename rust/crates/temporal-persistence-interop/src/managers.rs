@@ -422,7 +422,10 @@ impl Managers {
                     version: a.i64("Version"),
                 };
                 let name = metadata.metadata.cluster_name.clone();
-                Ok(manager.save_cluster_metadata(&name, &metadata).await?.into())
+                Ok(manager
+                    .save_cluster_metadata(&name, &metadata)
+                    .await?
+                    .into())
             }
             "DeleteClusterMetadata" => done(manager.delete_cluster_metadata(name).await),
             _ => panic!("unknown method {method}"),
@@ -770,7 +773,10 @@ impl Managers {
     async fn read_modify_write(&self, entity: &str, a: Go<'_>) -> Result<Value> {
         match entity {
             "Shard" => {
-                let mut info = self.shard.get_or_create_shard(a.i32("ShardID"), None).await?;
+                let mut info = self
+                    .shard
+                    .get_or_create_shard(a.i32("ShardID"), None)
+                    .await?;
                 let range_id = info.range_id;
                 info.range_id += 1;
                 done(self.shard.update_shard(&mut info, range_id).await)
@@ -950,7 +956,11 @@ async fn task(manager: &TaskManager, method: &str, a: Go<'_>) -> Result<Value> {
             };
             let subqueues: Vec<u32> = a
                 .list("Subqueues")
-                .map(|s| s.0.as_u64().and_then(|s| s.try_into().ok()).expect("subqueue"))
+                .map(|s| {
+                    s.0.as_u64()
+                        .and_then(|s| s.try_into().ok())
+                        .expect("subqueue")
+                })
                 .collect();
             let tasks: Vec<_> = a
                 .messages("Tasks")
