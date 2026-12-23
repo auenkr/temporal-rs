@@ -24,7 +24,9 @@ Strategy: replace one service at a time and test it against the remaining Go ser
 - Unported behaviour must fail loudly (`UNIMPLEMENTED`) and be listed here. No silent stubs.
 - Skipped tests are listed here with a reason. A milestone with unexplained skips is not done.
 - Each worker uses its own worktree and its own `worker/*` branch, commits in small steps and pushes
-  after every commit. It merges to `main` (rebase, then fast-forward) only when CI and evals are green.
+  after every commit. When behind, it merges `origin/main` into its branch: rebasing pushed commits
+  would need a force-push, which is not allowed. When CI and evals are green on the branch, it
+  fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
 ## Known gaps
