@@ -12,6 +12,7 @@ use std::time::Duration as StdDuration;
 use super::prometheus::{Boundaries, TALLY_VERSION, tally_cardinality};
 use super::registry::{Kind, Registry, Series};
 use super::{Definition, Recorder, StatsdConfig, TagSet, Unit};
+use crate::go::strconv::decimal;
 use crate::go::{Duration, f64_to_i64};
 
 pub(super) struct Statsd {
@@ -219,7 +220,7 @@ impl Recorder for Statsd {
             });
         } else {
             let ms = value.as_nanos() as f64 / 1e6;
-            self.send(&self.name(metric.name, tags), &ms.to_string(), "ms");
+            self.send(&self.name(metric.name, tags), &decimal(ms), "ms");
         }
     }
 
