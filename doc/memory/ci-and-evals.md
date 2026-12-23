@@ -91,3 +91,10 @@ New scenarios go into `evals/internal/scenarios`.
   (now ignored), and were once committed as broken submodules.
 - `go/go.mod` replaces `go.temporal.io/testx` with a local path. Go ignores that in dependent modules,
   so `evals/go.mod` repeats it.
+- When the GitHub API answers 403, read the message and the `retry-after` and `x-ratelimit-*` headers
+  (`gh api -i rate_limit`). A secondary limit, caused by many requests in a short time, clears within
+  minutes, much sooner than the hourly limit. Poll a run every 60 seconds or slower, with one watch per
+  worker: `gh run watch <id> --interval 60 --exit-status`.
+- The evals step "Compare rendered configurations" requires byte-identical `render-config` output.
+  `temporal_common::go::yaml::to_string` therefore follows the style selection of `yaml.v3`
+  (`emitterc.go`), including its uneven indentation inside list items.
