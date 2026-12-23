@@ -135,7 +135,7 @@ impl<L: LimiterTx> Tx<L> {
             entry.limiter.commit(deadline)
         }))
         .await;
-        let result = results.into_iter().collect();
+        let result: Result<()> = results.into_iter().collect();
         if result.is_err() {
             self.rollback();
         }
@@ -245,6 +245,13 @@ impl Handle {
             priority,
             kind: Kind::Local(params),
         }
+    }
+}
+
+#[cfg(test)]
+impl RealLimiterTx {
+    pub(super) fn key(&self) -> super::readiness::LimiterKey {
+        self.limiter.key()
     }
 }
 

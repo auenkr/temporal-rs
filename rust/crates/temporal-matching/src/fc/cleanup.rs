@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use temporal_common::go::Duration;
+use temporal_dynamicconfig::Collection;
 use temporal_dynamicconfig::keys::{CleanupOptions, matching_flow_control};
 use tokio::task::JoinHandle;
 
@@ -63,7 +64,9 @@ impl Readiness {
         if is_valid(&options) {
             options
         } else {
-            matching_flow_control::READINESS_CLEANUP_OPTIONS.default_value()
+            matching_flow_control::READINESS_CLEANUP_OPTIONS
+                .get(&Collection::noop())
+                .get()
         }
     }
 
