@@ -1,0 +1,217 @@
+//! Physical task queues: the queues of a partition, each with its own backlog in the database.
+//! Port of `physical_task_queue_key.go`.
+
+use std::sync::Arc;
+
+use base64::Engine;
+use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use temporal_proto::temporal::api::deployment::v1::Deployment;
+use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersion;
+
+use crate::tqid::{NON_ROOT_PREFIX, Partition, PartitionKind};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum QueueVersion {
+    #[default]
+    Unversioned,
+    /// The first generation of versioning.
+    VersionSet(Arc<str>),
+    /// The second generation of versioning.
+    BuildId(Arc<str>),
+    /// A pinned queue of a worker deployment version.
+    Deployment { name: Arc<str>, build_id: Arc<str> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueueKey {
+    pub partition: Partition,
+    pub version: QueueVersion,
+}
+
+impl QueueVersion {
+    /// An empty ID is the unversioned queue.
+    pub fn version_set(id: &str) -> Self {
+        if id.is_empty() {
+            Self::Unversioned
+        } else {
+            Self::VersionSet(id.into())
+        }
+    }
+
+    /// An empty ID is the unversioned queue.
+    pub fn build_id(id: &str) -> Self {
+        if id.is_empty() {
+            Self::Unversioned
+        } else {
+            Self::BuildId(id.into())
+        }
+    }
+
+    /// Without a deployment name this is the queue of the build ID.
+    pub fn deployment(name: &str, build_id: &str) -> Self {
+        if name.is_empty() {
+            Self::build_id(build_id)
+        } else {
+            Self::Deployment {
+                name: name.into(),
+                build_id: build_id.into(),
+            }
+        }
+    }
+
+    pub fn is_versioned(&self) -> bool {
+        match self {
+            Self::Unversioned => false,
+            // As in Go, where only the build ID is looked at.
+            Self::Deployment { build_id, .. } => !build_id.is_empty(),
+            _ => true,
+        }
+    }
+
+    pub fn to_deployment(&self) -> Option<Deployment> {
+        match self {
+            Self::Deployment { name, build_id } => Some(Deployment {
+                series_name: name.to_string(),
+                build_id: build_id.to_string(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn to_deployment_version(&self) -> Option<WorkerDeploymentVersion> {
+        match self {
+            Self::Deployment { name, build_id } => Some(WorkerDeploymentVersion {
+                deployment_name: name.to_string(),
+                build_id: build_id.to_string(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The build ID of a second generation queue, otherwise empty.
+    pub fn v2_build_id(&self) -> &str {
+        match self {
+            Self::BuildId(id) => id,
+            _ => "",
+        }
+    }
+
+    /// The version set of a first generation queue, otherwise empty.
+    pub fn version_set_id(&self) -> &str {
+        match self {
+            Self::VersionSet(id) => id,
+            _ => "",
+        }
+    }
+
+    /// The build ID metric tag.
+    pub fn metric_tag(&self) -> String {
+        match self {
+            Self::Unversioned => String::new(),
+            Self::VersionSet(id) | Self::BuildId(id) => id.to_string(),
+            Self::Deployment { name, build_id } => format!("{name}:{build_id}"),
+        }
+    }
+}
+
+impl QueueKey {
+    pub fn unversioned(partition: Partition) -> Self {
+        Self::new(partition, QueueVersion::Unversioned)
+    }
+
+    pub fn new(partition: Partition, version: QueueVersion) -> Self {
+        Self { partition, version }
+    }
+
+    /// The name in the database, which Go nodes have to agree on:
+    ///
+    /// ```text
+    /// sticky                <sticky name>
+    /// unversioned, root     <name>
+    /// unversioned           /_sys/<name>/<partition>
+    /// deployment version    /_sys/<name>/<deployment>|<build ID>#<partition>
+    /// build ID              /_sys/<name>/<build ID>#<partition>
+    /// version set           /_sys/<name>/<version set>:<partition>
+    /// ```
+    ///
+    /// Deployments and build IDs are in URL-safe base64, which is padded only in the build ID form.
+    pub fn persistence_name(&self) -> String {
+        let PartitionKind::Normal(id) = self.partition.kind else {
+            return self.partition.rpc_name();
+        };
+        let name = &self.partition.task_queue.name;
+        match &self.version {
+            QueueVersion::Unversioned => self.partition.rpc_name(),
+            QueueVersion::VersionSet(set) => format!("{NON_ROOT_PREFIX}{name}/{set}:{id}"),
+            QueueVersion::BuildId(build_id) => {
+                format!(
+                    "{NON_ROOT_PREFIX}{name}/{}#{id}",
+                    URL_SAFE.encode(&**build_id)
+                )
+            }
+            QueueVersion::Deployment {
+                name: deployment,
+                build_id,
+            } => format!(
+                "{NON_ROOT_PREFIX}{name}/{}|{}#{id}",
+                URL_SAFE_NO_PAD.encode(&**deployment),
+                URL_SAFE_NO_PAD.encode(&**build_id)
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tqid::TaskQueue;
+    use temporal_proto::temporal::api::enums::v1::TaskQueueType;
+
+    fn queue(partition: i32, version: QueueVersion) -> QueueKey {
+        let queue = TaskQueue::new_unchecked("ns", "tq", TaskQueueType::Workflow);
+        QueueKey::new(queue.partition(partition), version)
+    }
+
+    #[test]
+    fn persistence_names() {
+        let q = |partition, version| queue(partition, version).persistence_name();
+        assert_eq!(q(0, QueueVersion::Unversioned), "tq");
+        assert_eq!(q(2, QueueVersion::Unversioned), "/_sys/tq/2");
+        assert_eq!(q(0, QueueVersion::version_set("abc3")), "/_sys/tq/abc3:0");
+        assert_eq!(q(2, QueueVersion::build_id("abc3")), "/_sys/tq/YWJjMw==#2");
+        assert_eq!(
+            q(2, QueueVersion::deployment("my_app", "abc3")),
+            "/_sys/tq/bXlfYXBw|YWJjMw#2"
+        );
+
+        let queue = TaskQueue::new_unchecked("ns", "tq", TaskQueueType::Workflow);
+        assert_eq!(
+            QueueKey::unversioned(queue.sticky("s")).persistence_name(),
+            "s"
+        );
+        let name = "/temporal-sys/worker-commands/ns/key";
+        let queue = TaskQueue::new_unchecked("ns", name, TaskQueueType::Nexus);
+        let key = QueueKey::unversioned(queue.worker_commands());
+        assert_eq!(key.persistence_name(), name);
+    }
+
+    #[test]
+    fn versions() {
+        let v = QueueVersion::version_set("abc3");
+        assert_eq!((v.version_set_id(), v.v2_build_id()), ("abc3", ""));
+        assert_eq!((v.to_deployment(), v.is_versioned()), (None, true));
+
+        let v = QueueVersion::build_id("abc3");
+        assert_eq!((v.version_set_id(), v.v2_build_id()), ("", "abc3"));
+        assert_eq!((v.to_deployment(), v.is_versioned()), (None, true));
+
+        let v = QueueVersion::deployment("my_app", "abc");
+        assert_eq!((v.version_set_id(), v.v2_build_id()), ("", ""));
+        assert_eq!(v.to_deployment().unwrap().series_name, "my_app");
+        assert_eq!(v.to_deployment_version().unwrap().build_id, "abc");
+        assert_eq!(v.metric_tag(), "my_app:abc");
+
+        assert_eq!(QueueVersion::deployment("", ""), QueueVersion::Unversioned);
+        assert!(!QueueVersion::Unversioned.is_versioned());
+    }
+}

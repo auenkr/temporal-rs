@@ -9,7 +9,10 @@ use std::{
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::sync::{Notify, oneshot};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::AbortHandle,
+};
 
 use crate::go::Duration;
 
@@ -90,40 +93,54 @@ struct RealTimer {
 #[derive(Default)]
 struct RealTimerState {
     generation: u64,
-    active: bool,
+    /// The task that waits to call back. `None` when the timer is not active.
+    waiting: Option<AbortHandle>,
+}
+
+impl RealTimerState {
+    /// Ends the waiting task, which would otherwise keep the callback for as long as it was to
+    /// sleep. Returns whether there was one.
+    fn cancel(&mut self) -> bool {
+        let waiting = self.waiting.take();
+        if let Some(task) = &waiting {
+            task.abort();
+        }
+        waiting.is_some()
+    }
 }
 
 impl RealTimer {
     fn start(&self, state: &mut RealTimerState, d: Duration) {
         state.generation += 1;
-        state.active = true;
         let generation = state.generation;
         let shared = self.state.clone();
         let callback = self.callback.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tokio::time::sleep(d.to_std()).await;
             {
+                // Aborting has no effect on a task that has got here.
                 let mut state = lock(&shared);
-                if !state.active || state.generation != generation {
+                if state.generation != generation || state.waiting.take().is_none() {
                     return;
                 }
-                state.active = false;
             }
+            // Without the lock, and out of reach of `cancel`: it may use its own timer.
             callback();
         });
+        state.waiting = Some(task.abort_handle());
     }
 }
 
 impl Timer for RealTimer {
     fn reset(&self, d: Duration) -> bool {
         let mut state = lock(&self.state);
-        let was_active = state.active;
+        let was_active = state.cancel();
         self.start(&mut state, d);
         was_active
     }
 
     fn stop(&self) -> bool {
-        std::mem::take(&mut lock(&self.state).active)
+        lock(&self.state).cancel()
     }
 }
 
@@ -397,6 +414,77 @@ mod tests {
         assert!(timer.stop());
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// Lets aborted tasks go away.
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replaced_timers_leave_nothing_behind() {
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+        let before = tasks();
+        let (count, callback) = counter();
+        let captured = Arc::downgrade(&count);
+        drop(count);
+        let timer = RealTimeSource.after_func(Duration::MAX, callback);
+        for _ in 0..1000 {
+            assert!(timer.reset(Duration::MAX));
+        }
+        settle().await;
+        assert_eq!(tasks(), before + 1);
+        for _ in 0..1000 {
+            assert!(timer.stop());
+            assert!(!timer.reset(Duration::MAX));
+        }
+        settle().await;
+        assert_eq!(tasks(), before + 1);
+        assert!(timer.stop());
+        settle().await;
+        assert_eq!(tasks(), before);
+        assert_eq!(captured.upgrade().unwrap().load(Ordering::SeqCst), 0);
+        drop(timer);
+        assert!(captured.upgrade().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_timers_fire() {
+        let (count, callback) = counter();
+        drop(RealTimeSource.after_func(Duration::SECOND, callback));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // The callback is released.
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callbacks_can_use_their_own_timer() {
+        type Slot = Arc<Mutex<Option<Arc<dyn Timer>>>>;
+        let slot = Slot::default();
+        let finished = Arc::new(AtomicU32::new(0));
+        let callback = {
+            let (slot, finished) = (slot.clone(), finished.clone());
+            move || {
+                let timer = lock(&slot).clone().unwrap();
+                assert!(!timer.stop());
+                if finished.load(Ordering::SeqCst) < 2 {
+                    assert!(!timer.reset(Duration::SECOND));
+                    assert!(timer.reset(Duration::SECOND));
+                }
+                finished.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let timer = RealTimeSource.after_func(Duration::SECOND, Box::new(callback));
+        *lock(&slot) = Some(Arc::from(timer));
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(finished.load(Ordering::SeqCst), 3);
+        // Breaks the cycle.
+        lock(&slot).take();
     }
 
     #[test]
