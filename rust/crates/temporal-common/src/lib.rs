@@ -1,11 +1,14 @@
 //! Libraries shared by the Temporal services, with the observable behaviour of `common/` in the Go
 //! server. See `doc/memory/common.md` for the Go packages covered here.
 
+pub mod api;
+pub mod authorization;
 pub mod backoff;
 pub mod cache;
 pub mod clock;
 pub mod enums;
 pub mod error;
+pub mod failure;
 pub mod farm;
 pub mod go;
 pub mod headers;
@@ -17,5 +20,6 @@ pub mod primitives;
 pub mod quotas;
 pub mod retry_policy;
 pub mod shard;
+pub mod task_token;
 pub mod timestamp;
 pub mod tqid;

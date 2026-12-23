@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs = "1"
 async-trait = { workspace = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -16,6 +17,8 @@ libyaml-safer = "0.3"
 prost = { workspace = true }
 prost-types = { workspace = true }
 rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "system-proxy"] }
 semver = "1"
 serde = { workspace = true }
 serde_json = "1"
@@ -25,6 +28,8 @@ tonic = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "tracing-log"] }
+url = "2"
+x509-parser = "0.18"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
