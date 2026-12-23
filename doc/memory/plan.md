@@ -29,6 +29,19 @@ Strategy: replace one service at a time and test it against the remaining Go ser
   fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
+## Landing on main when main has moved
+
+A branch needs a complete green run of its own first. If main moved after that run:
+
+1. Merge origin/main. If anything but `Cargo.lock` or `doc/` conflicts, run everything again.
+2. No new run is needed if the commits that arrived on main and the commits you are landing are
+   independent: neither side changes a crate that the other side changes or depends on, directly or
+   indirectly. Changes to `rust/Cargo.toml`, the toolchain, `.github/`, `evals/`, `temporal-proto` or
+   `temporal-server` never count as independent. Changes under `doc/` always do.
+3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it and wait for a CI build.
+4. After landing, watch the run on main. If it is red because of your landing, revert or fix it at once,
+   before other work. Nobody lands on a red main except to fix it.
+
 ## Ownership of shared Go packages
 
 Ask the orchestrator before porting a shared package that is not listed here. Until a package is on
