@@ -226,7 +226,7 @@ mod tests {
             assert_eq!((shard_id, branch_token), (10, &b"store_token"[..]));
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.batch.is_empty() {
-                return Err(Error::Unavailable("persistence failure".to_owned()));
+                return Err(Error::unavailable("persistence failure"));
             }
             let range = min_event_id..max_event_id;
             let events = self.batch.iter();
@@ -326,7 +326,7 @@ mod tests {
         let f = fixture(vec![], 1000, false);
         assert_eq!(
             f.get(&key(14)).await,
-            Err(Error::Unavailable("persistence failure".to_owned()))
+            Err(Error::unavailable("persistence failure"))
         );
     }
 

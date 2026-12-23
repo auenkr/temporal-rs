@@ -194,7 +194,10 @@ A violation corrupts data or loses work, often without an error.
    is Go's `trimShardInfo`, which removes replication readers of clusters that are gone.
 6. Preserve everything in a loaded record. Rust drops unknown protobuf fields by default, see
    [protobuf.md](protobuf.md); a Go server of the same version writes only fields known here, but a
-   newer one may not. M3 is adding support for unknown fields.
+   newer one may not. So everything that is read, changed and written back stays in `Stored<T>`
+   (M3): execution info and state, pending items, buffered events, CHASM metadata, and events
+   that are applied and stored again. Change the message in place; a message taken out of `Stored`
+   may be read but not stored.
 7. Reject a record that cannot be handled before changing it. Return an error; never write back a
    partial state.
 8. Clear the cached state after every failed or uncertain write.
@@ -203,6 +206,34 @@ A violation corrupts data or loses work, often without an error.
 11. Checksums, sizes and the record version must match, or the other implementation reports
     corruption or refuses the write.
 12. Use the same hashes: workflow ID to shard, CHASM type IDs, limiter and outbound groups.
+
+## Namespace lookups
+
+Go reads namespaces inside mutable state with `GetNamespaceByID`, which goes to the database if the
+cache misses. Mutable state is synchronous in Rust, and `Registry::cached` cannot tell "not cached"
+from "does not exist". A miss must therefore never be treated as "not found": the default retention
+would delete a closed workflow too early. The rule for all lookups below: the async caller loads the
+entry with `by_id` or `by_name` before the operation and passes it in. If it is missing, the operation
+fails with a retryable error of its own and the caller starts again from clean state.
+
+| Lookup in Go | Used for | If it does not exist |
+|---|---|---|
+| `task_generator.go` `getRetention` | delay until a closed workflow is deleted | default retention, only after a real `NamespaceNotFound` |
+| `task_generator.go` `getTargetNamespaceID` | tasks for child, cancel and signal targets, by name | error |
+| `mutable_state_impl.go` `closeTransactionHandleWorkflowResetTask` | bad binaries for auto-reset | error |
+| `mutable_state_rebuilder.go` | parent namespace ID in old start events | error |
+| `transaction_impl.go` (4), `context.go` (3) | metrics, notifications, limits; async code, can call `by_id` | see each call |
+
+Go's registry reports every failed lookup as not found. The Rust registry reports the real error on
+purpose, so that a database outage does not select the default retention.
+
+## Caller of background work
+
+Persistence rate limits depend on the caller name, type and origin, which travel in the task-local
+scope of `temporal_common::headers` (M2). Do not add caller parameters. Code that does not run for
+a request (shard controller and shard tasks, queue readers and executors, timers, replication) must
+set its own caller where Go calls `headers.SetCallerInfo`; this applies to M6.2, M6.4 to M6.9. The
+scope does not cross `tokio::spawn`; use M2's helper if a spawned task acts for the same request.
 
 ## Stages
 
@@ -256,6 +287,7 @@ Marked `TODO(shared)` in the source. Remove each when its replacement is on main
 | `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
+| `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
 | `events/cache.rs`: the `Lru` type | `temporal_common::cache` | M2 |
 | `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
 
@@ -268,6 +300,7 @@ encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
 |---|---|
 | `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
 | `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
+| `workflow` | partial: state transitions, storage usage, checksum, pending items, timer order, retry backoff |
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.

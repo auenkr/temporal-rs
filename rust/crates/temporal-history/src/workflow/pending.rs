@@ -11,12 +11,12 @@ use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo,
-    WorkflowMutableState,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
 use super::activity::timer_task_status;
 use crate::error::{Error, Result};
+use crate::shared::persistence::{Stored, WorkflowMutableState};
 use crate::time::Time;
 
 /// Stands for the unknown time of a heartbeat timer whose task was created before the state was
@@ -57,7 +57,7 @@ fn failure_size(failure: Option<&Failure>) -> i64 {
 /// A map of the database record together with its changes since the last transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tracked<K: Ord, V> {
-    items: BTreeMap<K, V>,
+    items: BTreeMap<K, Stored<V>>,
     /// Items to write. Each of them exists.
     updated: BTreeSet<K>,
     /// The updated items with changes that other clusters must see, unlike the status of timer
@@ -74,7 +74,7 @@ impl<K: Ord, V> Default for Tracked<K, V> {
 }
 
 impl<K: Ord, V> Tracked<K, V> {
-    fn load(items: BTreeMap<K, V>) -> Self {
+    fn load(items: BTreeMap<K, Stored<V>>) -> Self {
         Self {
             items,
             updated: BTreeSet::new(),
@@ -83,7 +83,7 @@ impl<K: Ord, V> Tracked<K, V> {
         }
     }
 
-    pub fn items(&self) -> &BTreeMap<K, V> {
+    pub fn items(&self) -> &BTreeMap<K, Stored<V>> {
         &self.items
     }
 
@@ -91,7 +91,7 @@ impl<K: Ord, V> Tracked<K, V> {
         &self.deleted
     }
 
-    pub fn updated(&self) -> impl Iterator<Item = (&K, &V)> {
+    pub fn updated(&self) -> impl Iterator<Item = (&K, &Stored<V>)> {
         self.updated.iter().map(|key| (key, &self.items[key]))
     }
 
@@ -118,7 +118,7 @@ impl<K: Ord, V> Tracked<K, V> {
 
 impl<K: PendingKey, V: Message> Tracked<K, V> {
     fn size(&self) -> i64 {
-        let item_size = |(key, value): (&K, &V)| key.size() + size_of(value);
+        let item_size = |(key, value): (&K, &Stored<V>)| key.size() + size_of(&**value);
         self.items.iter().map(item_size).sum()
     }
 
@@ -130,7 +130,7 @@ impl<K: PendingKey, V: Message> Tracked<K, V> {
     /// Returns the growth.
     fn insert(&mut self, key: K, value: V) -> i64 {
         let growth = key.size() + size_of(&value);
-        self.items.insert(key.clone(), value);
+        self.items.insert(key.clone(), Stored::new(value));
         self.mark(key);
         growth
     }
@@ -138,21 +138,27 @@ impl<K: PendingKey, V: Message> Tracked<K, V> {
     /// Returns the growth and the result of `change`, or `None` if the item does not exist.
     fn update<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<(i64, R)> {
         let item = self.items.get_mut(key)?;
-        let before = size_of(item);
+        let before = size_of(&**item);
         let result = change(item);
-        let growth = size_of(item) - before;
+        let growth = size_of(&**item) - before;
         self.mark(key.clone());
         Some((growth, result))
     }
 
     /// Marks the item as deleted even if it does not exist. Go then only logs the inconsistency,
     /// so that the execution can go on.
-    fn remove(&mut self, key: &K) -> Option<(i64, V)> {
+    fn remove(&mut self, key: &K) -> Option<(i64, Stored<V>)> {
         self.updated.remove(key);
         self.user_data_updated.remove(key);
         self.deleted.insert(key.clone());
         let item = self.items.remove(key)?;
-        Some((-(key.size() + size_of(&item)), item))
+        Some((-(key.size() + size_of(&*item)), item))
+    }
+}
+
+impl<V> Tracked<i64, V> {
+    pub fn ids(&self) -> Vec<i64> {
+        self.items.keys().copied().collect()
     }
 }
 
@@ -199,9 +205,7 @@ impl Pending {
             request_cancels: Tracked::load(std::mem::take(&mut record.request_cancel_infos)),
             signals: Tracked::load(std::mem::take(&mut record.signal_infos)),
             signal_requests: SignalRequests {
-                ids: std::mem::take(&mut record.signal_requested_ids)
-                    .into_iter()
-                    .collect(),
+                ids: std::mem::take(&mut record.signal_requested_ids),
                 ..Default::default()
             },
             ..Default::default()
@@ -244,7 +248,7 @@ impl Pending {
         record.child_execution_infos = self.children.items.clone();
         record.request_cancel_infos = self.request_cancels.items.clone();
         record.signal_infos = self.signals.items.clone();
-        record.signal_requested_ids = self.signal_requests.ids.iter().cloned().collect();
+        record.signal_requested_ids = self.signal_requests.ids.clone();
     }
 
     /// Part of the approximate size of the execution.
@@ -374,6 +378,7 @@ impl Pending {
         let Some((growth, ai)) = self.activities.remove(&scheduled_event_id) else {
             return log_missing("activity", &scheduled_event_id);
         };
+        let ai = ai.into_message();
         self.size += growth;
         self.activity_failure_size -= failure_size(ai.retry_last_failure.as_ref());
         self.released_limiters

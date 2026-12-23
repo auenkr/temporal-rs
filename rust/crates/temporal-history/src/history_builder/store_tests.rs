@@ -31,7 +31,7 @@ fn builder_with(db_buffer: Vec<HistoryEvent>, max_batch_bytes: usize) -> History
         task_ids,
         VERSION,
         NEXT_EVENT_ID,
-        db_buffer,
+        db_buffer.into_iter().map(Stored::new).collect(),
         max_batch_bytes,
     )
 }
@@ -90,12 +90,12 @@ fn signal(size: usize) -> history::WorkflowExecutionSignaledEventAttributes {
     }
 }
 
-fn ids(events: &[HistoryEvent]) -> Vec<i64> {
+fn ids(events: &[Stored<HistoryEvent>]) -> Vec<i64> {
     events.iter().map(|event| event.event_id).collect()
 }
 
-fn types(events: &[HistoryEvent]) -> Vec<EventType> {
-    events.iter().map(HistoryEvent::event_type).collect()
+fn types(events: &[Stored<HistoryEvent>]) -> Vec<EventType> {
+    events.iter().map(|event| event.event_type()).collect()
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn started_event_copies_request() {
         "original".to_owned(),
     );
     assert_eq!(event.event_id, NEXT_EVENT_ID);
-    assert_eq!(event.event_time, Some(to_proto(start)));
+    assert_eq!(event.event_time, Some(to_proto_timestamp(start)));
     assert_eq!(event.version, VERSION);
     assert_eq!(event.task_id, EMPTY_EVENT_TASK_ID);
     assert_eq!(event.links, links);
@@ -214,9 +214,9 @@ fn time_skipping_target_is_clamped() {
             history::WorkflowExecutionTimeSkippingTransitionedEventAttributes::of(&event),
             Ok(
                 &history::WorkflowExecutionTimeSkippingTransitionedEventAttributes {
-                    target_time: expected.map(to_proto),
+                    target_time: expected.map(to_proto_timestamp),
                     disabled_after_fast_forward: true,
-                    wall_clock_time: Some(to_proto(now())),
+                    wall_clock_time: Some(to_proto_timestamp(now())),
                 }
             )
         );
@@ -312,8 +312,8 @@ fn finish_keeps_or_flushes_buffers() {
             assert_eq!(mutation.mem_buffer_batch, []);
         } else {
             assert_eq!(ids(&mutation.db_events_batches[0]), [100]);
-            assert_eq!(mutation.db_buffer_batch, std::slice::from_ref(&in_memory));
-            assert_eq!(mutation.mem_buffer_batch, [in_db, in_memory]);
+            assert_eq!(mutation.db_buffer_batch, [Stored::new(in_memory.clone())]);
+            assert_eq!(mutation.mem_buffer_batch, [in_db, in_memory].map(Stored::new));
         }
     }
 }
@@ -454,6 +454,7 @@ fn immutable_builder_keeps_events() {
         task_id: 55,
         ..event_of_type(EventType::MarkerRecorded)
     };
+    let event = Stored::new(event);
     let mut builder = HistoryBuilder::immutable(vec![vec![event.clone()]]).unwrap();
     assert_eq!(builder.next_event_id(), 10);
     assert_eq!(builder.version(), 3);

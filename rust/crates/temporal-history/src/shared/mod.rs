@@ -3,5 +3,6 @@
 //! `doc/memory/history.md` lists them.
 
 pub(crate) mod payload;
+pub mod persistence;
 pub(crate) mod version_history;
 pub(crate) mod worker_versioning;

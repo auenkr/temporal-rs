@@ -8,7 +8,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{ActivityInfo, Timer
 
 use super::activity::timer_task_status;
 use crate::constants::EMPTY_EVENT_ID;
-use crate::time::{Time, duration_value, time_value};
+use crate::time::{Time, add, from_proto_duration, time_value};
 
 /// `TimerInfo.task_status` if a task exists for the user timer. Persisted.
 pub const USER_TIMER_TASK_CREATED: i64 = 1;
@@ -98,12 +98,12 @@ pub fn activity_timer(ai: &ActivityInfo, timeout_type: TimeoutType) -> Option<Ti
         ),
         TimeoutType::Unspecified => return None,
     };
-    let timeout = duration_value(timeout.as_ref());
+    let timeout = from_proto_duration(timeout.as_ref());
     if !applies || timeout.is_zero() {
         return None;
     }
     Some(Timer {
-        time: since + timeout,
+        time: add(since, timeout),
         event_id: ai.scheduled_event_id,
         timeout_type,
         task_created: ai.timer_task_status & timer_mask(timeout_type) != 0,
@@ -135,7 +135,7 @@ pub fn changed_timers(before: &ActivityInfo, after: &ActivityInfo) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::time::{duration_to_proto, to_proto};
+    use crate::time::{Duration, to_proto_duration, to_proto_timestamp};
     use chrono::{TimeDelta, TimeZone, Utc};
     use timer_task_status as status;
 
@@ -145,11 +145,11 @@ mod tests {
 
     /// Timeouts as in the Go tests: 10 s, 1000 s, 100 s and 1 s.
     fn activity() -> ActivityInfo {
-        let seconds = |s| Some(duration_to_proto(TimeDelta::seconds(s)));
+        let seconds = |s| Some(to_proto_duration(Duration::from_secs(s)));
         ActivityInfo {
             scheduled_event_id: 234,
-            scheduled_time: Some(to_proto(at(0))),
-            first_scheduled_time: Some(to_proto(at(0))),
+            scheduled_time: Some(to_proto_timestamp(at(0))),
+            first_scheduled_time: Some(to_proto_timestamp(at(0))),
             schedule_to_start_timeout: seconds(10),
             schedule_to_close_timeout: seconds(1000),
             start_to_close_timeout: seconds(100),
@@ -162,7 +162,7 @@ mod tests {
     fn started() -> ActivityInfo {
         ActivityInfo {
             started_event_id: 345,
-            started_time: Some(to_proto(at(200))),
+            started_time: Some(to_proto_timestamp(at(200))),
             ..activity()
         }
     }
@@ -181,7 +181,7 @@ mod tests {
     fn user_timers_are_sorted() {
         let info = |event_id, millis, task_status| TimerInfo {
             started_event_id: event_id,
-            expiry_time: Some(to_proto(at(millis))),
+            expiry_time: Some(to_proto_timestamp(at(millis))),
             task_status,
             ..Default::default()
         };
@@ -233,10 +233,10 @@ mod tests {
         assert_eq!(summary(&ai)[0], (TimeoutType::Heartbeat, at(1200), true));
         assert_eq!(summary(&ai)[1..], rest);
 
-        ai.last_heartbeat_update_time = Some(to_proto(at(400)));
+        ai.last_heartbeat_update_time = Some(to_proto_timestamp(at(400)));
         assert_eq!(summary(&ai)[0], (TimeoutType::Heartbeat, at(1400), true));
         // A heartbeat of an earlier attempt does not count.
-        ai.last_heartbeat_update_time = Some(to_proto(at(100)));
+        ai.last_heartbeat_update_time = Some(to_proto_timestamp(at(100)));
         assert_eq!(summary(&ai)[0], (TimeoutType::Heartbeat, at(1200), true));
 
         ai.heartbeat_timeout = None;
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn schedule_to_close_covers_all_attempts() {
         let mut ai = activity();
-        ai.scheduled_time = Some(to_proto(at(5000)));
+        ai.scheduled_time = Some(to_proto_timestamp(at(5000)));
         let time = |ai: &ActivityInfo| activity_timer(ai, TimeoutType::ScheduleToClose).unwrap();
         assert_eq!(time(&ai).time, at(1_000_000));
         ai.first_scheduled_time = None;
