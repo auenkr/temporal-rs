@@ -42,7 +42,8 @@ fn service_names_match_go() {
 
 #[test]
 fn descriptor_set_covers_all_sources() {
-    let set = prost_types::FileDescriptorSet::decode(FILE_DESCRIPTOR_SET).expect("valid descriptors");
+    let set =
+        prost_types::FileDescriptorSet::decode(FILE_DESCRIPTOR_SET).expect("valid descriptors");
     for name in [
         "temporal/api/workflowservice/v1/service.proto",
         "temporal/server/api/historyservice/v1/service.proto",

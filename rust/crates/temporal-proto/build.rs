@@ -68,7 +68,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Adds the import name of every `.proto` file below `dir`.
-fn collect_protos(include: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Box<dyn Error>> {
+fn collect_protos(
+    include: &Path,
+    dir: &Path,
+    files: &mut Vec<String>,
+) -> Result<(), Box<dyn Error>> {
     for entry in fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))? {
         let path = entry?.path();
         if path.is_dir() {
@@ -97,7 +101,12 @@ fn registry(descriptors: &FileDescriptorSet) -> String {
             .collect::<Vec<_>>()
             .join("::");
         for message in &file.message_type {
-            register(&mut out, package, &format!("temporal_proto::{module}"), message);
+            register(
+                &mut out,
+                package,
+                &format!("temporal_proto::{module}"),
+                message,
+            );
         }
     }
     out.push(']');

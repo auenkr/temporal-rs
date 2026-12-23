@@ -15,4 +15,5 @@ include!(concat!(env!("OUT_DIR"), "/includes.rs"));
 
 /// Encoded `google.protobuf.FileDescriptorSet` of every compiled file and its imports, including
 /// custom options.
-pub const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.binpb"));
+pub const FILE_DESCRIPTOR_SET: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.binpb"));
