@@ -1,17 +1,19 @@
 [package]
 name = "temporal-persistence"
-version = "0.1.0"
-edition = "2021"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 farmhash = "1.1"
-prost = "0.13"
-prost-types = "0.13"
-serde = { version = "1", features = ["derive"] }
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
 serde_json = "1"
 sqlx = { version = "0.8.6", default-features = false, features = [
     "runtime-tokio",
@@ -21,10 +23,13 @@ sqlx = { version = "0.8.6", default-features = false, features = [
     "sqlite",
     "chrono",
 ] }
-thiserror = "2"
-tokio = { version = "1", features = ["sync", "time", "rt"] }
-tracing = "0.1"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+tracing.workspace = true
 uuid = { version = "1", features = ["v4", "v7"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
