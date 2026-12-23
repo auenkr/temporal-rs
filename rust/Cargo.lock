@@ -2789,6 +2789,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-frontend"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "prost",
+ "prost-reflect",
+ "temporal-proto",
+]
+
+[[package]]
 name = "temporal-history"
 version = "0.1.0"
 dependencies = [
@@ -2891,6 +2901,9 @@ dependencies = [
 [[package]]
 name = "temporal-server"
 version = "0.1.0"
+dependencies = [
+ "temporal-config",
+]
 
 [[package]]
 name = "temporal-streambatcher"

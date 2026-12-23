@@ -351,7 +351,7 @@ pub const UNSPECIFIED_ARCHETYPE_ID: ArchetypeId = 0;
 
 /// `chasm.WorkflowArchetypeID`.
 pub fn workflow_archetype_id() -> ArchetypeId {
-    farmhash::fingerprint32(b"workflow.workflow")
+    temporal_common::farm::fingerprint32(b"workflow.workflow")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
