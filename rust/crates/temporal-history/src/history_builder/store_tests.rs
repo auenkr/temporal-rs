@@ -2,6 +2,7 @@
 
 use std::sync::Mutex;
 
+use prost::Message;
 use temporal_proto::temporal::api::common::v1::{Callback, Link, Payloads, callback, link};
 use temporal_proto::temporal::api::update::v1::{Meta, Request};
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest as Start;

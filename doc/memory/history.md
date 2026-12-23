@@ -197,7 +197,10 @@ A violation corrupts data or loses work, often without an error.
    newer one may not. So everything that is read, changed and written back stays in `Stored<T>`
    (M3): execution info and state, pending items, buffered events, CHASM metadata, and events
    that are applied and stored again. Change the message in place; a message taken out of `Stored`
-   may be read but not stored.
+   may be read but not stored. Measure it with `Stored::encoded_len`, which counts unknown fields
+   like Go; the message inside does not. `Stored::to_blob` fails if a repeated element with unknown
+   fields was changed or removed. The transaction must then be aborted and the stored record left
+   as it is.
 7. Reject a record that cannot be handled before changing it. Return an error; never write back a
    partial state.
 8. Clear the cached state after every failed or uncertain write.
@@ -306,7 +309,10 @@ encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
 - Metrics are missing: activity payload size, event cache, notifier.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
-  Such an entry makes sizes, and so storage usage, differ slightly.
+  Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow
+  for exactly this cause, not for a general tolerance.
+- The size limit for activity failures does not count unknown fields inside a failure, because
+  `Stored` measures only whole records.
 - `go/tests/testdata` does not exist. Recorded histories for tests are in
   `go/service/worker/scheduler/testdata/` and
   `go/service/worker/workerdeployment/replaytester/testdata/`.
@@ -318,4 +324,4 @@ encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
 - Namespace lookup at workflow close that fails (for example, database unavailable): the real error is
   returned. Only a real `NamespaceNotFound` selects the default retention.
 - When M3's crate is on main: a record with unknown fields survives a full read, change and write of
-  mutable state.
+  mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.

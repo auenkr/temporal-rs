@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use prost::Message;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
@@ -278,7 +277,11 @@ impl HistoryBuilder {
     }
 
     pub fn size_in_bytes_of_buffered_events(&self) -> usize {
-        self.buffered_events().map(Message::encoded_len).sum()
+        self.db_buffer_batch
+            .iter()
+            .chain(&self.mem_buffer_batch)
+            .map(Stored::encoded_len)
+            .sum()
     }
 
     /// Position among all buffered events of the event that was buffered last in this transaction.

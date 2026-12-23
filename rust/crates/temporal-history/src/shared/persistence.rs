@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
+use prost::Message;
 use temporal_proto::temporal::api::common::v1::DataBlob;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -24,6 +25,14 @@ impl<T> Stored<T> {
     /// The message alone. Unknown fields are lost, so do not store the result.
     pub fn into_message(self) -> T {
         self.0
+    }
+}
+
+impl<T: Message> Stored<T> {
+    /// Go's `proto.Size`. The replacement also counts the unknown fields, so do not measure the
+    /// message inside instead.
+    pub fn encoded_len(&self) -> usize {
+        self.0.encoded_len()
     }
 }
 

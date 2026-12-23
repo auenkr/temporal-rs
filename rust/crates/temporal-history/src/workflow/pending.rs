@@ -50,6 +50,10 @@ fn size_of(message: &impl Message) -> i64 {
     message.encoded_len() as i64
 }
 
+fn stored_size(message: &Stored<impl Message>) -> i64 {
+    message.encoded_len() as i64
+}
+
 fn failure_size(failure: Option<&Failure>) -> i64 {
     failure.map_or(0, size_of)
 }
@@ -118,7 +122,7 @@ impl<K: Ord, V> Tracked<K, V> {
 
 impl<K: PendingKey, V: Message> Tracked<K, V> {
     fn size(&self) -> i64 {
-        let item_size = |(key, value): (&K, &Stored<V>)| key.size() + size_of(&**value);
+        let item_size = |(key, value): (&K, &Stored<V>)| key.size() + stored_size(value);
         self.items.iter().map(item_size).sum()
     }
 
@@ -138,9 +142,9 @@ impl<K: PendingKey, V: Message> Tracked<K, V> {
     /// Returns the growth and the result of `change`, or `None` if the item does not exist.
     fn update<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<(i64, R)> {
         let item = self.items.get_mut(key)?;
-        let before = size_of(&**item);
+        let before = stored_size(item);
         let result = change(item);
-        let growth = size_of(&**item) - before;
+        let growth = stored_size(item) - before;
         self.mark(key.clone());
         Some((growth, result))
     }
@@ -152,7 +156,7 @@ impl<K: PendingKey, V: Message> Tracked<K, V> {
         self.user_data_updated.remove(key);
         self.deleted.insert(key.clone());
         let item = self.items.remove(key)?;
-        Some((-(key.size() + size_of(&*item)), item))
+        Some((-(key.size() + stored_size(&item)), item))
     }
 }
 
