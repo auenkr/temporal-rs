@@ -74,7 +74,11 @@ pub fn activity_timer(ai: &ActivityInfo, timeout_type: TimeoutType) -> Option<Ti
         TimeoutType::ScheduleToClose => (
             true,
             &ai.schedule_to_close_timeout,
-            time_value(ai.first_scheduled_time.as_ref().or(ai.scheduled_time.as_ref())),
+            time_value(
+                ai.first_scheduled_time
+                    .as_ref()
+                    .or(ai.scheduled_time.as_ref()),
+            ),
         ),
         TimeoutType::ScheduleToStart => (
             !started,

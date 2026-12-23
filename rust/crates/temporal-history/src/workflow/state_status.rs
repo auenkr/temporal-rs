@@ -7,9 +7,17 @@ use temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionSta
 use crate::error::{Error, Result};
 
 /// Sets both values, or returns an error and changes nothing.
-pub fn set_state_status(execution: &mut ExecutionState, state: State, status: Status) -> Result<()> {
+pub fn set_state_status(
+    execution: &mut ExecutionState,
+    state: State,
+    status: Status,
+) -> Result<()> {
     let open = matches!(status, Status::Running | Status::Paused);
-    let unknown = || Err(Error::internal(format!("unknown workflow state: {state:?}")));
+    let unknown = || {
+        Err(Error::internal(format!(
+            "unknown workflow state: {state:?}"
+        )))
+    };
     let current = match State::try_from(execution.state) {
         Ok(State::Unspecified | State::Corrupted) | Err(_) => return unknown(),
         Ok(current) => current,

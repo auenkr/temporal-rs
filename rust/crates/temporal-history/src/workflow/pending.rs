@@ -208,7 +208,9 @@ impl Pending {
         };
         for ai in pending.activities.items.values() {
             let event_id = ai.scheduled_event_id;
-            pending.activity_ids.insert(ai.activity_id.clone(), event_id);
+            pending
+                .activity_ids
+                .insert(ai.activity_id.clone(), event_id);
             pending.activity_failure_size += failure_size(ai.retry_last_failure.as_ref());
             if ai.timer_task_status & timer_task_status::HEARTBEAT != 0 {
                 pending
@@ -465,7 +467,10 @@ impl Pending {
     pub fn delete_request_cancel(&mut self, initiated_event_id: i64) {
         match self.request_cancels.remove(&initiated_event_id) {
             Some((growth, _)) => self.size += growth,
-            None => log_missing("request to cancel an external workflow", &initiated_event_id),
+            None => log_missing(
+                "request to cancel an external workflow",
+                &initiated_event_id,
+            ),
         }
     }
 
@@ -702,9 +707,6 @@ mod tests {
             .unwrap();
         assert_eq!(pending.released_limiters(), [slot("a")]);
         pending.delete_activity(5);
-        assert_eq!(
-            pending.released_limiters(),
-            [slot("a"), slot("c")]
-        );
+        assert_eq!(pending.released_limiters(), [slot("a"), slot("c")]);
     }
 }

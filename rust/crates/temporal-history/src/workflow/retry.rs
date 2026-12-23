@@ -117,10 +117,7 @@ mod tests {
         let unlimited = policy(2, 2.0, 1800, 0);
         assert_eq!(next(10, &unlimited, 60), Err(RetryState::Timeout));
         assert_eq!(next(10, &unlimited, 0), Err(RetryState::Timeout));
-        assert_eq!(
-            next(1, &policy(0, 2.0, 0, 0), 60),
-            Err(RetryState::Timeout)
-        );
+        assert_eq!(next(1, &policy(0, 2.0, 0, 0), 60), Err(RetryState::Timeout));
     }
 
     #[test]

@@ -5,12 +5,7 @@ use temporal_proto::temporal::server::api::persistence::v1::StorageUsage;
 use crate::time::{Time, is_zero};
 
 /// Usage between two transactions. `last` is zero if there was no earlier transaction.
-pub fn delta(
-    mutable_state_bytes: i64,
-    history_bytes: i64,
-    last: Time,
-    now: Time,
-) -> StorageUsage {
+pub fn delta(mutable_state_bytes: i64, history_bytes: i64, last: Time, now: Time) -> StorageUsage {
     if is_zero(last) || now <= last {
         return StorageUsage::default();
     }
@@ -51,7 +46,10 @@ mod tests {
         let base = Utc.with_ymd_and_hms(2026, 10, 26, 0, 0, 0).unwrap();
         let after = |millis| base + TimeDelta::milliseconds(millis);
         assert_eq!(delta(1000, 5000, ZERO, base), usage(0, 0));
-        assert_eq!(delta(1000, 5000, base, after(10_000)), usage(10_000, 50_000));
+        assert_eq!(
+            delta(1000, 5000, base, after(10_000)),
+            usage(10_000, 50_000)
+        );
         assert_eq!(delta(1000, 0, base, after(1500)), usage(1500, 0));
         assert_eq!(delta(1000, 5000, base, after(-5000)), usage(0, 0));
         assert_eq!(delta(0, 0, base, after(3_600_000)), usage(0, 0));
@@ -60,6 +58,9 @@ mod tests {
     #[test]
     fn sums() {
         assert_eq!(add(None, &usage(1, 2)), usage(1, 2));
-        assert_eq!(add(Some(&usage(100, 200)), &usage(1500, 0)), usage(1600, 200));
+        assert_eq!(
+            add(Some(&usage(100, 200)), &usage(1500, 0)),
+            usage(1600, 200)
+        );
     }
 }
