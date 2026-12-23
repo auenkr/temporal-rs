@@ -4440,7 +4440,7 @@ pub mod hsm_nexus_operation {
 
     pub static CALLBACK_URL_TEMPLATE: Setting<String, Global> = Setting::new(
         "component.nexusoperations.callback.endpoint.template",
-        "unset".to_owned,
+        || "unset".to_owned(),
         "Controls the template for generating callback URLs included in Nexus operation requests, which are used to deliver asynchronous completion.\nThe template can be used to interpolate the {{.NamepaceName}} and {{.NamespaceID}} parameters to construct a publicly accessible URL.\nMust be set in order to use Nexus Operations.",
     );
     pub static DISALLOWED_OPERATION_HEADERS: Setting<Vec<String>, Global> = Setting::with_converter(

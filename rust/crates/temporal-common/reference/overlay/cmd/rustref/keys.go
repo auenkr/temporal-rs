@@ -47,6 +47,8 @@ var typeNames = map[string]string{
 	"health.Group":            "HealthGroup",
 	"health.Thresholds":       "HealthThresholds",
 	"internal.WorkerOptions":  "SdkWorkerOptions",
+	"client.AWSIAMRoleRequest": "AwsIamRoleRequest",
+	"client.GCPIAMServiceAccountRequest": "GcpIamServiceAccountRequest",
 }
 
 // custom has the settings whose conversion is written by hand in Rust.
@@ -254,7 +256,7 @@ func (g *keyGenerator) value(v reflect.Value) string {
 // function returns a function that makes a default.
 func (g *keyGenerator) function(v reflect.Value) string {
 	expr := g.value(v)
-	if f, ok := strings.CutSuffix(expr, "()"); ok && strings.Count(expr, "(") == 1 {
+	if f, ok := strings.CutSuffix(expr, "()"); ok && strings.Count(expr, "(") == 1 && expr[0] != '"' {
 		return f
 	}
 	return "|| " + expr
