@@ -165,6 +165,7 @@ impl MutableState {
             initiated_event_batch_id: batch_id,
             initiated_event_id: event.event_id,
             cancel_request_id,
+            last_update_versioned_transition: None,
         });
         self.execution_info.request_cancel_external_count += 1;
         self.cache_event(event);
@@ -288,6 +289,7 @@ impl MutableState {
             initiated_event_batch_id: batch_id,
             initiated_event_id: event.event_id,
             request_id: signal_request_id,
+            last_update_versioned_transition: None,
         });
         self.execution_info.signal_external_count += 1;
         self.cache_event(event);
