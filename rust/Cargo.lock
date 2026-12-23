@@ -2169,6 +2169,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-namespace"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-proto",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "temporal-proto"
 version = "0.1.0"
 dependencies = [
