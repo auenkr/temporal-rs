@@ -44,9 +44,14 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           workers=$(cd ../go && go list -m -f '{{.Dir}}' go.temporal.io/auto-scaled-workers)
-          "$RUNNER_TEMP/rustref" keys ../go "$workers" > "$RUNNER_TEMP/keys.rs"
-          cp "$RUNNER_TEMP/keys.rs" crates/temporal-dynamicconfig/src/keys.rs
-          cargo fmt --package temporal-dynamicconfig
+          generate() {
+            "$RUNNER_TEMP/rustref" "${@:2}" > "$RUNNER_TEMP/generated.rs"
+            cp "$RUNNER_TEMP/generated.rs" "$1"
+          }
+          generate crates/temporal-dynamicconfig/src/keys.rs keys ../go "$workers"
+          generate crates/temporal-common/src/metrics/defs.rs metrics ../go
+          generate crates/temporal-common/src/log/tags.rs tags ../go
+          cargo fmt --package temporal-common --package temporal-dynamicconfig
       - name: Commit on worker branches
         if: startsWith(github.ref, 'refs/heads/worker/')
         env:

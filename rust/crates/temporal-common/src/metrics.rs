@@ -6,6 +6,7 @@
 
 mod build;
 mod config;
+pub mod defs;
 mod exposition;
 mod prometheus;
 mod registry;

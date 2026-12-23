@@ -21,6 +21,7 @@ thiserror = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "tracing-log"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

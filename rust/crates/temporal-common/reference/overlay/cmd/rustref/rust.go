@@ -149,3 +149,8 @@ func variables(file *ast.File, f func(name string, call *ast.CallExpr)) {
 		}
 	}
 }
+
+// toScreaming converts a snake case name.
+func toScreaming(name string) string {
+	return strings.ToUpper(strings.TrimPrefix(name, "r#"))
+}
