@@ -327,7 +327,10 @@ fn token_bucket(input: &Json) -> Json {
                 }
             }
         }
-        out.push(json!([result, bucket.tokens_at(time).to_bits().to_string()]));
+        out.push(json!([
+            result,
+            bucket.tokens_at(time).to_bits().to_string()
+        ]));
     }
     json!(out)
 }
