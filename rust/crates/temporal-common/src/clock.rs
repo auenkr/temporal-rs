@@ -423,7 +423,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn replaced_timers_leave_nothing_behind() {
-        let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
         let before = tasks();
         let (count, callback) = counter();
         let captured = Arc::downgrade(&count);
