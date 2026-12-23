@@ -196,7 +196,7 @@ mod tests {
         assert_eq!(config.services["frontend"].rpc.grpc_port, 7233);
         let yaml = config.to_masked_yaml();
         assert!(
-            yaml.contains("password: \"******\"") && !yaml.contains("secret"),
+            yaml.contains("password: '******'") && !yaml.contains("secret"),
             "{yaml}"
         );
     }
