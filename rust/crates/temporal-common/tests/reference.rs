@@ -115,11 +115,12 @@ fn messages_match_go() {
         ("authorize", 3_000),
         ("claims", 6_000),
     ];
-    cases::check("MESSAGES_CASES", &expected, |kind, input| match kind {
+    let run = |kind: &str, input: &Json| match kind {
         "authorize" => authorization::authorize(input),
         "claims" => authorization::claims(input),
         _ => messages::run(kind, input),
-    });
+    };
+    cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

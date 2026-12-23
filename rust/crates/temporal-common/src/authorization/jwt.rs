@@ -6,7 +6,10 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::{AuthInfo, ClaimMapper, Claims, KeySet, Role};
-use crate::{error::ServiceError, go::regexp};
+use crate::{
+    error::ServiceError,
+    go::{regexp, strconv::f64_to_i64},
+};
 
 /// Like Go this ignores unused bits at the end.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -161,12 +164,16 @@ fn parse(
 
 /// Fields that are missing or zero are not checked.
 fn check_time(claims: &Map<String, Value>, now: i64) -> Result<(), &'static str> {
-    // Whole seconds, like the original.
+    // Whole seconds since the year 1, like the original. This makes times that are far too large
+    // very early ones, so an expiry of 1e300 has passed.
+    let internal = |seconds: i64| seconds.wrapping_add(62_135_596_800);
     let time = |name| match claims.get(name) {
         None => Some(None),
-        Some(value) => value.as_f64().map(|t| (t != 0.0).then_some(t.trunc())),
+        Some(value) => value
+            .as_f64()
+            .map(|t| (t != 0.0).then_some(internal(f64_to_i64(t)))),
     };
-    let now = now as f64;
+    let now = internal(now);
     if !time("exp").is_some_and(|t| t.is_none_or(|t| now < t)) {
         return Err("Token is expired");
     }
@@ -207,6 +214,8 @@ mod tests {
         assert!(!check(json!({"exp": 100})));
         assert!(!check(json!({"iat": 101})));
         assert!(!check(json!({"nbf": 101})));
+        assert!(!check(json!({"exp": 1e300})) && !check(json!({"exp": 9.2233720368e18})));
+        assert!(check(json!({"iat": 1e300, "nbf": 1e300})));
         assert!(!check(json!({"exp": "101"})) && !check(json!({"exp": null})));
     }
 

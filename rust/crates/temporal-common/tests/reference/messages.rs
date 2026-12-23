@@ -15,6 +15,7 @@ use temporal_proto::temporal::api::common::v1::{
     Memo, Payload, Principal, SearchAttributes, WorkflowExecution,
 };
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
+use temporal_proto::temporal::api::errordetails::v1::QueryFailedFailure;
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::errordetails::v1::CurrentBranchChangedFailure;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -108,6 +109,25 @@ fn base64(bytes: &[u8]) -> Json {
 
 fn encode(message: &impl Message) -> Json {
     base64(&message.encode_to_vec())
+}
+
+/// Go writes the fields of a `Failure` in another order, and those of maps in a random one.
+pub fn normalize(kind: &str, out: &mut Json) {
+    let Some(sent) = out.get_mut("sent").filter(|_| kind == "status") else {
+        return;
+    };
+    let mut status = RpcStatus::decode(&*bytes(sent)).unwrap();
+    for detail in &mut status.details {
+        if detail.type_url.ends_with(".QueryFailedFailure") {
+            let sorted = QueryFailedFailure::decode(&*detail.value)
+                .unwrap()
+                .encode_to_vec();
+            // Nothing got lost.
+            assert_eq!(sorted.len(), detail.value.len());
+            detail.value = sorted;
+        }
+    }
+    *sent = encode(&status);
 }
 
 fn status(input: &Json) -> Json {
@@ -299,9 +319,11 @@ fn task_token(input: &Json) -> Json {
     ])
 }
 
+type Operation = (i32, i64, i64, String);
+
 fn token_bucket(input: &Json) -> Json {
     let number = |bits: &str| f64::from_bits(bits.parse().unwrap());
-    let (limit, burst, ops): (String, i64, Vec<(i32, i64, i64, String)>) = parse(input);
+    let (limit, burst, ops): (String, i64, Vec<Operation>) = parse(input);
     let bucket = Bucket::new(number(&limit), burst);
     let mut reservations = Vec::new();
     let mut out = Vec::new();

@@ -1,5 +1,9 @@
 //! Go's `strconv`, where its accepted syntax differs from Rust's.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// Go's conversion from `float64` to `int64`. Out-of-range input is implementation-defined in Go;
 /// this follows amd64, which yields the minimum value.
 pub fn f64_to_i64(f: f64) -> i64 {
@@ -185,10 +189,11 @@ pub fn quote(s: &str) -> String {
     out
 }
 
-/// Approximates `strconv.IsPrint` using the escaping rules of Rust's `Debug`, which are built from
-/// the same Unicode categories.
+/// `strconv.IsPrint`, except for the space, which `quote` handles itself.
 fn is_printable(c: char) -> bool {
-    !c.is_whitespace() && c.escape_debug().count() == 1
+    static PRINTABLE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{L}\p{M}\p{N}\p{P}\p{S}]").expect("a valid pattern"));
+    PRINTABLE.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 #[cfg(test)]

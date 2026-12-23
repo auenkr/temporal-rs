@@ -51,11 +51,18 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | `time.Duration`: arithmetic, text, parsing, conversion from floats and messages; `math.Pow` | numbers near the limits, malformed text |
 | `backoff`: retry intervals and delays, cron; `retrypolicy` validation and defaults | overflowing policies, time zones with DST |
 | hybrid logical clock: next, order | counters and clocks at their limits |
+| `serviceerror`: every detail type from and to a status, classification, texts | unknown and damaged details, statuses without details |
+| headers: client version check, propagation, caller info, principal, experiments | malformed versions and ranges, missing and repeated values |
+| payload helpers, failure truncation, task tokens | odd encodings, limits inside a character |
+| token bucket (`rate.Limiter`): allow, reserve, cancel, new limits | zero, infinite and changing limits |
+| default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, odd times and audiences, permission patterns |
 
-**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: service error
-details and status conversion, quotas, headers, task tokens, payload and failure helpers,
-authorization decisions, metric and log output, rendered configurations. M5 compares
-rendered configurations in the evals of `worker/m5-frontend`.
+The test orders the fields of a `Failure` before it compares a newly made status: Go writes them in another
+order than prost, which has no meaning.
+
+**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: rate limiters
+above the token bucket (priority, multi, request), metric and log output, rendered configurations.
+M5 compares rendered configurations in its evals.
 
 ## Farm hash
 
@@ -111,3 +118,10 @@ Tokio task-local instead.
 - Dynamic config defaults with constraints beat configured values that are less specific.
 - `testing.failpointRules` is rejected when set, because failpoints are not ported.
 - `chasm.tests.*` keys exist only in Go builds with the tag `test_dep` and are left out.
+- Go patterns from users go through `go::regexp::compile`: `\d`, `\s`, `\w` and `\b` are ASCII only in Go.
+- Go's base64 decoder ignores unused bits at the end, the crate `base64` rejects them by default. Tokens
+  that Go accepts depend on it.
+- `escape_debug` escapes combining marks, `strconv.Quote` does not. Use `go::strconv::quote`.
+- Versions of clients are read by `go::semver`, not the crate `semver`, which has other error texts and
+  does not know the odd inputs that Go accepts.
+- A token whose `exp` does not fit an int64 has expired, as in Go on amd64 (`go::strconv::f64_to_i64`).

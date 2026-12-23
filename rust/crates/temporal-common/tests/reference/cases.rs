@@ -25,10 +25,13 @@ fn same(a: &Json, b: &Json) -> bool {
 
 fn shorten(json: &Json) -> String {
     let text = json.to_string();
-    if text.chars().count() <= 1500 {
+    if text.len() <= 2500 {
         return text;
     }
-    text.chars().take(1500).chain("...".chars()).collect()
+    // Both ends, because long inputs start with the part that all cases share.
+    let end = text.floor_char_boundary(text.len() - 2000);
+    let start = text.floor_char_boundary(500);
+    format!("{}...{}", &text[..start], &text[end..])
 }
 
 /// Keeps the reports of several tests apart, and guards the panic hook.
@@ -38,6 +41,16 @@ static RUNNING: Mutex<()> = Mutex::new(());
 /// least number of cases of each kind, so that a broken generator does not pass. A panic of `run`
 /// counts as a difference and does not end the check.
 pub fn check(variable: &str, expected: &[(&str, usize)], run: impl Fn(&str, &Json) -> Json) {
+    check_with(variable, expected, |_, _| {}, run);
+}
+
+/// Like [`check`]; `normalize` removes differences from the output of Go that have no meaning.
+pub fn check_with(
+    variable: &str,
+    expected: &[(&str, usize)],
+    normalize: impl Fn(&str, &mut Json),
+    run: impl Fn(&str, &Json) -> Json,
+) {
     let _running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
     let path = std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
     let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -45,8 +58,10 @@ pub fn check(variable: &str, expected: &[(&str, usize)], run: impl Fn(&str, &Jso
     let hook = take_hook();
     set_hook(Box::new(|_| {}));
     for line in BufReader::new(file).lines() {
-        let case: Json = serde_json::from_str(&line.unwrap()).unwrap();
-        let kind = case["kind"].as_str().unwrap();
+        let mut case: Json = serde_json::from_str(&line.unwrap()).unwrap();
+        let kind = case["kind"].as_str().unwrap().to_owned();
+        let kind = kind.as_str();
+        normalize(kind, &mut case["out"]);
         let actual =
             catch_unwind(AssertUnwindSafe(|| run(kind, &case["in"]))).unwrap_or_else(|panic| {
                 let message = panic

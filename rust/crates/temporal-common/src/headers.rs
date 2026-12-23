@@ -273,8 +273,7 @@ pub fn check_client_version(metadata: &MetadataMap) -> Result<(), ServiceError> 
                 "Unable to parse supported server versions: {e}"
             ))
         })?;
-        let version =
-            Version::parse(SERVER_VERSION).map_err(|e| ServiceError::internal(e.to_string()))?;
+        let version = Version::parse(SERVER_VERSION).map_err(ServiceError::internal)?;
         if !range.contains(&version) {
             return Err(ServiceError::server_version_not_supported(
                 SERVER_VERSION,
