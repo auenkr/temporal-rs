@@ -1,0 +1,29 @@
+[package]
+name = "temporal-tchannel"
+description = "The subset of TChannel that ringpop uses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+crc32c = "0.6"
+crc32fast = "1"
+rand = "0.9"
+serde = { workspace = true }
+serde_json = "1"
+socket2 = "0.6"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-util = "0.7"
+tracing = { workspace = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true
