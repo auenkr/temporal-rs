@@ -121,6 +121,11 @@ fn scheduled_run() -> (MutableState, Arc<TestShard>) {
     let (mut state, event, shard) = started_run(Settings::default());
     let scheduled = state.add_first_workflow_task_scheduled(None, &event, false);
     assert_eq!(scheduled.unwrap(), 2);
+    // The first transaction would write this.
+    state.execution_info.transition_history = vec![VersionedTransition {
+        namespace_failover_version: 0,
+        transition_count: 1,
+    }];
     (state, shard)
 }
 
