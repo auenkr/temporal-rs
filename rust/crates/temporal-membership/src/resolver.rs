@@ -101,6 +101,7 @@ pub struct RingpopResolver {
 
 #[derive(Default)]
 struct Refresh {
+    stopped: bool,
     last_change: Option<Instant>,
     /// When a scheduled join or leave takes effect.
     next: Option<Nanos>,
@@ -223,7 +224,17 @@ impl RingpopResolver {
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(view);
     }
 
-    /// Loads the hosts and keeps them up to date until `stop` is cancelled. The view is empty afterwards.
+    /// Forgets all hosts and listeners. Nothing is reported from then on.
+    pub(crate) fn stop(&self) {
+        {
+            let mut refresh = lock(&self.refresh);
+            refresh.stopped = true;
+            self.set_view(View::default());
+        }
+        lock(&self.listeners).clear();
+    }
+
+    /// Loads the hosts and keeps them up to date until `stop` is cancelled.
     pub(crate) fn start(self: &Arc<Self>, node: Arc<Node>, stop: CancellationToken) {
         let mut changes = node.changes();
         self.refresh(&node);
@@ -247,8 +258,7 @@ impl RingpopResolver {
                     _ = ticker.tick() => resolver.refresh_lazily(&node),
                 }
             }
-            lock(&resolver.listeners).clear();
-            resolver.set_view(View::default());
+            resolver.stop();
         });
     }
 
@@ -262,6 +272,9 @@ impl RingpopResolver {
     fn refresh(&self, node: &Node) {
         let event = {
             let mut refresh = lock(&self.refresh);
+            if refresh.stopped {
+                return;
+            }
             let Some(hosts) = self.reachable_hosts(node) else {
                 // Keep what we have.
                 refresh.next = None;

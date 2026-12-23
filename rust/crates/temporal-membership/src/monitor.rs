@@ -438,6 +438,10 @@ impl Monitor for RingpopMonitor {
             state.evicted = true;
             (state.node.clone(), state.joined)
         };
+        // Before leaving, so that this host does not report its own removal to its listeners.
+        for resolver in self.resolvers.values() {
+            resolver.stop();
+        }
         let Some(node) = node else {
             return;
         };
