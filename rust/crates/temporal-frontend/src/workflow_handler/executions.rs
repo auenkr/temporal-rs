@@ -8,7 +8,7 @@ use temporal_proto::temporal::{
     },
     server::api::historyservice::v1 as history,
 };
-use temporal_validation::{defaults, priorities};
+use temporal_validation::{defaults, priorities, size};
 use tonic::Status;
 
 use super::{Context, WorkflowHandler, validate_execution};
@@ -74,7 +74,7 @@ impl WorkflowHandler {
             "SignalWorkflowExecution",
             (&request.namespace, &namespace_id),
             execution,
-            request.input.as_ref(),
+            size::optional_payloads(request.input.as_ref()),
         )?;
         let request = history::SignalWorkflowExecutionRequest {
             namespace_id,
@@ -126,13 +126,12 @@ impl WorkflowHandler {
             return Err(errors::request_id_too_long().into());
         }
         validate_execution(request.workflow_execution.as_ref())?;
-        defaults::reset_reapply_type(&mut request.reset_reapply_type);
-        if ResetReapplyType::try_from(request.reset_reapply_type).is_err() {
-            return Err(ServiceError::internal(format!(
-                "unknown reset reapply type: {}",
-                request.reset_reapply_type
-            ))
-            .into());
+        #[allow(deprecated)]
+        let reapply_type = &mut request.reset_reapply_type;
+        defaults::reset_reapply_type(reapply_type);
+        if ResetReapplyType::try_from(*reapply_type).is_err() {
+            let message = format!("unknown reset reapply type: {reapply_type}");
+            return Err(ServiceError::internal(message).into());
         }
         for operation in &mut request.post_reset_operations {
             if let Some(Variant::UpdateWorkflowOptions(update)) = &mut operation.variant {
@@ -262,6 +261,7 @@ impl WorkflowHandler {
             .await?;
         Ok(UpdateWorkflowExecutionOptionsResponse {
             workflow_execution_options: response.into_inner().workflow_execution_options,
+            ..Default::default()
         })
     }
 

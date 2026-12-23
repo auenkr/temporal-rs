@@ -34,6 +34,10 @@ pub fn payloads(payloads: &Payloads) -> usize {
     payloads.payloads.iter().map(|p| field(1, payload(p))).sum()
 }
 
+pub fn optional_payloads(message: Option<&Payloads>) -> usize {
+    message.map_or(0, payloads)
+}
+
 pub fn header(header: &Header) -> usize {
     let fields = header.fields.iter();
     fields

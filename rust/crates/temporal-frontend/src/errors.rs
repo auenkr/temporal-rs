@@ -11,9 +11,13 @@ macro_rules! invalid_arguments {
 }
 
 invalid_arguments! {
+    activity_id_not_set: "ActivityId is not set on request.",
     activity_not_set: "Either Activity.Id or Activity.Type should be set on request.",
+    application_failure_info_not_set: "Failure must have ApplicationFailureInfo.",
     blob_size_exceeds_limit: "Blob data size exceeds limit.",
+    deserializing_token: "Error deserializing task token.",
     execution_not_set: "Execution is not set on request.",
+    identity_too_long: "Identity length exceeds limit.",
     invalid_run_id: "Invalid RunId.",
     multi_operation_cron_schedule: "CronSchedule is not allowed.",
     multi_operation_eager_workflow: "RequestEagerExecution is not supported.",
@@ -50,4 +54,8 @@ permissions_denied! {
     updates_not_allowed: "UpdateWorkflowExecution operation is disabled on this namespace.",
     updates_waiting_for_acceptance_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update accepted is disabled on this namespace.",
     updates_waiting_for_admission_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.",
+}
+
+pub fn standalone_activities_disabled() -> ServiceError {
+    ServiceError::unimplemented("Standalone activity is disabled")
 }

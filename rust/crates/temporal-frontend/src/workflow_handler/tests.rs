@@ -20,6 +20,7 @@ use temporal_proto::temporal::{
 };
 use temporal_validation::workflow::NoSearchAttributes;
 
+mod activities;
 mod start;
 mod updates;
 
@@ -53,6 +54,10 @@ struct Requests {
     terminate: Vec<history::TerminateWorkflowExecutionRequest>,
     delete: Vec<history::DeleteWorkflowExecutionRequest>,
     pause: Vec<history::PauseActivityRequest>,
+    heartbeat: Vec<history::RecordActivityTaskHeartbeatRequest>,
+    activity_completed: Vec<history::RespondActivityTaskCompletedRequest>,
+    activity_failed: Vec<history::RespondActivityTaskFailedRequest>,
+    activity_canceled: Vec<history::RespondActivityTaskCanceledRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -137,6 +142,18 @@ history! {
     terminate_workflow_execution, terminate: TerminateWorkflowExecutionRequest => TerminateWorkflowExecutionResponse {};
     delete_workflow_execution, delete: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse {};
     pause_activity, pause: PauseActivityRequest => PauseActivityResponse {};
+    record_activity_task_heartbeat, heartbeat: RecordActivityTaskHeartbeatRequest
+        => RecordActivityTaskHeartbeatResponse {
+            cancel_requested: false,
+            activity_paused: true,
+            activity_reset: true,
+        };
+    respond_activity_task_completed, activity_completed: RespondActivityTaskCompletedRequest
+        => RespondActivityTaskCompletedResponse {};
+    respond_activity_task_failed, activity_failed: RespondActivityTaskFailedRequest
+        => RespondActivityTaskFailedResponse {};
+    respond_activity_task_canceled, activity_canceled: RespondActivityTaskCanceledRequest
+        => RespondActivityTaskCanceledResponse {};
 }
 
 /// The handler as a service, because its own methods have the names of those of the service.
@@ -445,6 +462,7 @@ async fn resets() {
         ..valid.clone()
     });
     assert_invalid(result.await, "RequestId is not set on request.");
+    #[allow(deprecated)]
     let result = send(ResetWorkflowExecutionRequest {
         reset_reapply_type: 99,
         ..valid.clone()
@@ -508,7 +526,7 @@ fn delete(run_id: &str) -> Request<DeleteWorkflowExecutionRequest> {
 #[tokio::test]
 async fn deletes() {
     let (handler, history) = handler(&[]);
-    let result = handler.delete_workflow_execution(Request::default()).await;
+    let result = handler.delete_workflow_execution(Request::new(Default::default())).await;
     assert_invalid(result, "Execution is not set on request.");
     let empty = Request::new(DeleteWorkflowExecutionRequest {
         workflow_execution: Some(WorkflowExecution::default()),
@@ -559,7 +577,7 @@ async fn deletes_only_on_the_active_cluster() {
 #[tokio::test]
 async fn checks_commands_for_activities() {
     let (handler, history) = handler(&[]);
-    let result = handler.pause_activity(Request::default()).await;
+    let result = handler.pause_activity(Request::new(Default::default())).await;
     assert_invalid(result, "WorkflowId is not set on request.");
     let mut request = PauseActivityRequest {
         namespace: NAMESPACE.into(),

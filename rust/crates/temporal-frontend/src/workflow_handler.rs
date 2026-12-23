@@ -2,6 +2,7 @@
 //! in defaults and call the service that has the data. Methods that are not here answer
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
+mod activities;
 mod executions;
 mod start;
 #[cfg(test)]
@@ -26,13 +27,13 @@ use temporal_dynamicconfig::{
 use temporal_namespace::Registry;
 use temporal_proto::temporal::{
     api::{
-        common::v1::{Payloads, WorkflowExecution},
+        common::v1::WorkflowExecution,
         workflowservice::v1::*,
     },
     server::api::historyservice::v1::history_service_server::HistoryService,
 };
 use temporal_validation::{
-    callbacks, links, size, time_skipping,
+    callbacks, links, time_skipping,
     workflow::{RequestValidator, SearchAttributeRules},
 };
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
@@ -47,6 +48,8 @@ struct Limits {
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
     enable_updates: Property<bool, Namespace>,
     enable_async_updates: Property<bool, Namespace>,
+    /// Activities without a workflow.
+    standalone_activities: Property<bool, Namespace>,
 }
 
 pub struct WorkflowHandler {
@@ -140,17 +143,23 @@ impl WorkflowHandler {
         i64::try_from(id.len()).unwrap_or(i64::MAX) > self.limits.max_id_length.get()
     }
 
-    /// Records the size of a payload for an event, and rejects it if it is too large.
+    fn validate_identity(&self, identity: &str) -> Result<(), ServiceError> {
+        if self.is_too_long(identity) {
+            return Err(errors::identity_too_long());
+        }
+        Ok(())
+    }
+
+    /// Records the encoded size of a part of an event, and rejects it if it is too large.
     fn check_blob_size(
         &self,
         context: &Context,
         operation: &'static str,
         namespace: (&str, &str),
         execution: &WorkflowExecution,
-        payloads: Option<&Payloads>,
+        size: usize,
     ) -> Result<(), ServiceError> {
         let (namespace, namespace_id) = namespace;
-        let size = payloads.map_or(0, size::payloads);
         let size = i64::try_from(size).unwrap_or(i64::MAX);
         let tags = [
             Tag::new("commandType", "Unspecified"),
@@ -219,9 +228,17 @@ handlers! {
     execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,
     poll_workflow_execution_update: PollWorkflowExecutionUpdateRequest => PollWorkflowExecutionUpdateResponse,
+    record_activity_task_heartbeat: RecordActivityTaskHeartbeatRequest => RecordActivityTaskHeartbeatResponse,
+    record_activity_task_heartbeat_by_id: RecordActivityTaskHeartbeatByIdRequest => RecordActivityTaskHeartbeatByIdResponse,
     request_cancel_workflow_execution: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse,
     reset_activity: ResetActivityRequest => ResetActivityResponse,
     reset_workflow_execution: ResetWorkflowExecutionRequest => ResetWorkflowExecutionResponse,
+    respond_activity_task_canceled: RespondActivityTaskCanceledRequest => RespondActivityTaskCanceledResponse,
+    respond_activity_task_canceled_by_id: RespondActivityTaskCanceledByIdRequest => RespondActivityTaskCanceledByIdResponse,
+    respond_activity_task_completed: RespondActivityTaskCompletedRequest => RespondActivityTaskCompletedResponse,
+    respond_activity_task_completed_by_id: RespondActivityTaskCompletedByIdRequest => RespondActivityTaskCompletedByIdResponse,
+    respond_activity_task_failed: RespondActivityTaskFailedRequest => RespondActivityTaskFailedResponse,
+    respond_activity_task_failed_by_id: RespondActivityTaskFailedByIdRequest => RespondActivityTaskFailedByIdResponse,
     signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
     signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,
     start_workflow_execution: StartWorkflowExecutionRequest => StartWorkflowExecutionResponse,
