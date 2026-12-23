@@ -14,7 +14,6 @@ prost-types = { workspace = true }
 rand = "0.9"
 sha2 = "0.10"
 temporal-common = { path = "../temporal-common" }
-temporal-membership = { path = "../temporal-membership" }
 temporal-proto = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

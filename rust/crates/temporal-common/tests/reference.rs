@@ -16,7 +16,6 @@ use serde_json::{Value as Json, json};
 use temporal_common::error::ServiceError;
 use temporal_common::tqid::{self, Partition, TaskQueueFamily};
 use temporal_common::{farm, shard};
-use temporal_membership::farm as ring;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue as TaskQueueProto;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueuePartition;
 use temporal_proto::temporal::server::api::taskqueue::v1::task_queue_partition::PartitionId;
@@ -40,9 +39,6 @@ fn routing_matches_go() {
     cases::check("ROUTING_CASES", &expected, |kind, input| match kind {
         "farm" => {
             let bytes = BASE64_STANDARD.decode(input.as_str().unwrap()).unwrap();
-            // Membership has a copy for the ring.
-            assert_eq!(ring::fingerprint32(&bytes), farm::fingerprint32(&bytes));
-            assert_eq!(ring::fingerprint64(&bytes), farm::fingerprint64(&bytes));
             json!([
                 farm::fingerprint32(&bytes),
                 farm::fingerprint64(&bytes).to_string(),

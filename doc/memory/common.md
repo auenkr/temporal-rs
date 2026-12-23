@@ -66,7 +66,8 @@ M5 compares rendered configurations in its evals.
 
 ## Farm hash
 
-`temporal_common::farm` is a port of `dgryski/go-farm`. Do not use the crate `farmhash` 1.1.5. It differs
+`temporal_common::farm` is a port of `dgryski/go-farm` and the only implementation in the workspace.
+CI fails if the crate `farmhash` comes back into `Cargo.lock`, even indirectly. Its version 1.1.5 differs
 from Go in three ways:
 
 - `fingerprint32` and `hash32` of 1 to 4 bytes are wrong if a byte is 0x80 or above.

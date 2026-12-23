@@ -8,7 +8,6 @@
 //!   startup. The persistence layer implements it.
 //! - [`swim`] is the gossip protocol, [`hashring`] the consistent hash ring.
 
-pub mod farm;
 #[cfg(test)]
 mod golden;
 mod gradual;
