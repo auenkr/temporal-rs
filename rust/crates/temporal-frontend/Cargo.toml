@@ -1,0 +1,19 @@
+[package]
+name = "temporal-frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+temporal-proto.workspace = true
+
+[build-dependencies]
+heck.workspace = true
+prost-reflect = "0.16.5"
+temporal-proto.workspace = true
+
+[lints]
+workspace = true
