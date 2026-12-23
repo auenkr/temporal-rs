@@ -36,9 +36,9 @@ jobs:
           workspaces: rust
           cache-on-failure: true
       # Not --locked, so that new dependencies do not need a round trip through lock.yml first.
-      - run: cargo clippy -p temporal-matching -p temporal-streambatcher --all-targets --keep-going -- -D warnings
+      - run: cargo clippy -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning --all-targets --keep-going -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p temporal-matching -p temporal-streambatcher
+        run: cargo test --no-fail-fast -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning
 
   # Values that nodes store, exchange or route by, over random inputs.
   reference:

@@ -732,8 +732,12 @@ async fn find_match() {
                 let task = f.new_backlog_task(1, Duration::ZERO, priority, |_, _| ());
                 state.add_task(limit(task), None);
             }
-            Sync => drop(state.add_task(limit(sync_task(None).0), call())),
-            Query => drop(state.add_task(limit(query_task().0), call())),
+            Sync => {
+                state.add_task(limit(sync_task(None).0), call());
+            }
+            Query => {
+                state.add_task(limit(query_task().0), call());
+            }
             Forwarder(kind) => {
                 let key = TaskKey {
                     effective_priority: POLL_FORWARDER_PRIORITY,
