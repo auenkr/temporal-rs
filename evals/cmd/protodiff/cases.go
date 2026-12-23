@@ -136,13 +136,13 @@ func namedCases() map[string]proto.Message {
 		"mutable-state": &persistencespb.WorkflowMutableState{
 			ActivityInfos: map[int64]*persistencespb.ActivityInfo{
 				5: {
-					ScheduledTime:            &timestamppb.Timestamp{Seconds: -1, Nanos: 500_000_000},
-					HeartbeatTimeout:         &durationpb.Duration{Seconds: -1, Nanos: -500_000_000},
-					ActivityId:               "a",
-					RetryBackoffCoefficient:  2,
-					RetryLastFailure:         failure,
-					BuildIdInfo:              &persistencespb.ActivityInfo_LastIndependentlyAssignedBuildId{LastIndependentlyAssignedBuildId: ""},
-					LastHeartbeatDetails:     &commonpb.Payloads{Payloads: []*commonpb.Payload{payload(`3`)}},
+					ScheduledTime:                 &timestamppb.Timestamp{Seconds: -1, Nanos: 500_000_000},
+					HeartbeatTimeout:              &durationpb.Duration{Seconds: -1, Nanos: -500_000_000},
+					ActivityId:                    "a",
+					RetryBackoffCoefficient:       2,
+					RetryLastFailure:              failure,
+					BuildIdInfo:                   &persistencespb.ActivityInfo_LastIndependentlyAssignedBuildId{LastIndependentlyAssignedBuildId: ""},
+					LastHeartbeatDetails:          &commonpb.Payloads{Payloads: []*commonpb.Payload{payload(`3`)}},
 					LastUpdateVersionedTransition: transition,
 				},
 			},
