@@ -310,3 +310,12 @@ encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
 - `go/tests/testdata` does not exist. Recorded histories for tests are in
   `go/service/worker/scheduler/testdata/` and
   `go/service/worker/workerdeployment/replaytester/testdata/`.
+
+### Open tests
+
+- Namespace lookup at workflow close, with the close tasks: a cache miss must give the retryable error
+  and no delete task, never the default retention.
+- Namespace lookup at workflow close that fails (for example, database unavailable): the real error is
+  returned. Only a real `NamespaceNotFound` selects the default retention.
+- When M3's crate is on main: a record with unknown fields survives a full read, change and write of
+  mutable state.
