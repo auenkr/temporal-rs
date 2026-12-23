@@ -396,7 +396,8 @@ pub(crate) mod tests {
             deployment_name: "prod-deployment".to_owned(),
             build_id: "v2.0.1".to_owned(),
         };
-        let message = not_in_task_queue_message(&version, "activity-queue", TaskQueueType::Activity);
+        let message =
+            not_in_task_queue_message(&version, "activity-queue", TaskQueueType::Activity);
         assert_eq!(
             message,
             "Pinned version 'prod-deployment:v2.0.1' is not present in task queue \

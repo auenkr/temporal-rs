@@ -50,8 +50,11 @@ pub fn should_skip_reactivation(
     deployment_name: &str,
     build_id: &str,
 ) -> (bool, i64) {
-    let skippable =
-        |s: i32| [Status::Current, Status::Ramping, Status::Draining].map(i32::from).contains(&s);
+    let skippable = |s: i32| {
+        [Status::Current, Status::Ramping, Status::Draining]
+            .map(i32::from)
+            .contains(&s)
+    };
     let version = Version {
         deployment_name: deployment_name.to_owned(),
         build_id: build_id.to_owned(),
@@ -145,16 +148,18 @@ impl VersioningInfo {
         for config in configs.filter_map(|d| d.routing_config.as_ref()) {
             let best = match &config.current_deployment_version {
                 None => Some(&mut unversioned_current),
-                Some(v) => has_version(data, &version::from_external(v))
-                    .then_some(&mut versioned_current),
+                Some(v) => {
+                    has_version(data, &version::from_external(v)).then_some(&mut versioned_current)
+                }
             };
             if let Some(best) = best {
                 latest(best, config, |c| c.current_version_changed_time);
             }
             let best = match &config.ramping_deployment_version {
                 None => Some(&mut unversioned_ramping),
-                Some(v) => has_version(data, &version::from_external(v))
-                    .then_some(&mut versioned_ramping),
+                Some(v) => {
+                    has_version(data, &version::from_external(v)).then_some(&mut versioned_ramping)
+                }
             };
             if let Some(best) = best {
                 latest(best, config, |c| c.ramping_version_percentage_changed_time);
@@ -163,10 +168,8 @@ impl VersioningInfo {
 
         // The same holds against a version in the old format.
         let has_old = |v: Option<&DeploymentVersionData>| v.is_some_and(|v| v.version.is_some());
-        let new_current =
-            versioned_current.or(unversioned_current.filter(|_| !has_old(current)));
-        let new_ramping =
-            versioned_ramping.or(unversioned_ramping.filter(|_| !has_old(ramping)));
+        let new_current = versioned_current.or(unversioned_current.filter(|_| !has_old(current)));
+        let new_ramping = versioned_ramping.or(unversioned_ramping.filter(|_| !has_old(ramping)));
         Self::pick(current, ramping, new_current, new_ramping)
     }
 
@@ -191,8 +194,7 @@ impl VersioningInfo {
         let current_update_time = timestamp(new_time.max(old_time));
 
         let old_time = time(old_ramping.and_then(|v| v.routing_update_time));
-        let new_time =
-            time(new_ramping.and_then(|c| c.ramping_version_percentage_changed_time));
+        let new_time = time(new_ramping.and_then(|c| c.ramping_version_percentage_changed_time));
         let ramping_update_time = timestamp(new_time.max(old_time));
         if new_time >= old_time {
             let version = new_ramping.and_then(|c| c.ramping_deployment_version.as_ref());
@@ -681,8 +683,13 @@ mod tests {
             (a, None, 0.0, true, a),
             (None, None, 0.0, true, None),
         ] {
-            let target =
-                target_version((current, 1), (ramping, 2), percentage, "my-wf-id", use_ramping);
+            let target = target_version(
+                (current, 1),
+                (ramping, 2),
+                percentage,
+                "my-wf-id",
+                use_ramping,
+            );
             assert_eq!(target.0, want);
         }
     }
@@ -795,7 +802,11 @@ mod tests {
             ),
         ] {
             let (cleaned, left) = clean_up(&versions, max);
-            assert_eq!((cleaned, left.iter().map(String::as_str).collect()), want, "{name}");
+            assert_eq!(
+                (cleaned, left.iter().map(String::as_str).collect()),
+                want,
+                "{name}"
+            );
         }
     }
 }

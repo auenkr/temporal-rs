@@ -119,10 +119,7 @@ pub fn validate_structure(o: &VersioningOverride) -> Result<(), ServiceError> {
             )
         }
         UNSPECIFIED => check(false, "override behavior is required"),
-        other => check(
-            false,
-            &format!("override behavior {other} not recognized"),
-        ),
+        other => check(false, &format!("override behavior {other} not recognized")),
     }
 }
 
@@ -134,10 +131,7 @@ pub fn validate(o: &VersioningOverride, max_id_length: i64) -> Result<(), Servic
         Some(Override::OneTime(o)) => o.target_deployment_version.as_ref(),
         Some(Override::AutoUpgrade(_)) | None => return Ok(()),
     };
-    version::validate(
-        version.map(version::from_external).as_ref(),
-        max_id_length,
-    )
+    version::validate(version.map(version::from_external).as_ref(), max_id_length)
 }
 
 /// Fills the deprecated fields for readers. Storage only has the v0.32 format.
@@ -209,7 +203,9 @@ pub(crate) mod tests {
         }))
     }
 
-    pub(crate) fn one_time(target_deployment_version: Option<ExternalVersion>) -> VersioningOverride {
+    pub(crate) fn one_time(
+        target_deployment_version: Option<ExternalVersion>,
+    ) -> VersioningOverride {
         v32(Override::OneTime(OneTimeOverride {
             target_deployment_version,
         }))
@@ -256,10 +252,7 @@ pub(crate) mod tests {
                 v32(Override::AutoUpgrade(false)),
                 "auto-upgrade override must be true",
             ),
-            (
-                pinned(None),
-                "must provide version if override is pinned.",
-            ),
+            (pinned(None), "must provide version if override is pinned."),
             (
                 without_behavior,
                 "must specify pinned override behavior if override is pinned.",

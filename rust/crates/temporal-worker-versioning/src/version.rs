@@ -4,9 +4,7 @@ use temporal_common::error::ServiceError;
 use temporal_common::go::strconv::quote;
 use temporal_proto::temporal::server::api::persistence::v1::VersioningData;
 
-use crate::{
-    Deployment, ExternalVersion, Version, WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,
-};
+use crate::{Deployment, ExternalVersion, Version, WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX};
 
 /// Stands for "unversioned" in the string formats.
 pub const UNVERSIONED: &str = "__unversioned__";
@@ -249,7 +247,10 @@ mod tests {
                 Ok(Some(version("my-deployment", "build-123:extra"))),
             ),
             (UNVERSIONED, Ok(None)),
-            ("", Err("expected delimiter ':' not found in version string ")),
+            (
+                "",
+                Err("expected delimiter ':' not found in version string "),
+            ),
             (":", Err("deployment name is empty in version string :")),
             (
                 "my-deployment-build-123",
