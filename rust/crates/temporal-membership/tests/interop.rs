@@ -707,4 +707,157 @@ async fn network_partition() {
         // An attempt to heal is expected every 10 seconds, and it takes two.
         cluster.agree_within(240, &mut nodes).await;
     }
+    drop(nodes);
+
+    // Go may have done all the healing so far.
+    let cluster = Cluster::new("network_partition_rust", "10.77.0");
+    let mut nodes = Vec::new();
+    for host in [1, 2] {
+        let namespace = format!("ring{host}");
+        let wrapper = [
+            "sudo", "ip", "netns", "exec", &namespace, "sudo", "-u", &user,
+        ];
+        let node = cluster.start_with(Rust, "history", host, json!({}), &wrapper);
+        nodes.push(node.await);
+    }
+    cluster.agree(&mut nodes).await;
+    route(1, "add", 2);
+    route(2, "add", 1);
+    for node in &mut nodes {
+        cluster.agree(std::slice::from_mut(node)).await;
+    }
+    route(1, "del", 2);
+    route(2, "del", 1);
+    cluster.agree_within(240, &mut nodes).await;
+}
+
+const SHARDS: usize = 64;
+const SERVER_HISTORY: &str = "127.0.0.1:7234";
+
+/// Starts one service of the real Go server.
+fn start_server(service: &str) -> Child {
+    let logs = PathBuf::from(env::var("INTEROP_DIR").unwrap()).join("real_server");
+    fs::create_dir_all(&logs).unwrap();
+    let log = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(logs.join(format!("server-{service}.log")))
+        .unwrap();
+    Command::new(env::var("TEMPORAL_SERVER").unwrap())
+        .args(["--allow-no-auth", "start", "--service", service])
+        .env("NUM_HISTORY_SHARDS", SHARDS.to_string())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// Asks the real server's frontend. `None` if it has no answer yet.
+async fn tdbg(args: &[&str]) -> Option<Value> {
+    let output = Command::new(env::var("TDBG").unwrap())
+        .args(["--address", "127.0.0.1:7233"])
+        .args(args)
+        .output()
+        .await
+        .unwrap();
+    if !output.status.success() {
+        return None;
+    }
+    let answer = serde_json::from_slice(&output.stdout);
+    Some(answer.unwrap_or_else(|err| panic!("{err}: {output:?}")))
+}
+
+/// The shards that the server's history host has loaded.
+async fn loaded_shards() -> Option<BTreeSet<u64>> {
+    let host = ["--history-address", SERVER_HISTORY, "--print-full"];
+    let answer = tdbg(&[&["history-host", "describe"], &host[..]].concat()).await?;
+    let shards = answer["shardIds"].as_array().cloned().unwrap_or_default();
+    Some(shards.iter().map(|id| id.as_u64().unwrap()).collect())
+}
+
+/// The history hosts that the server's frontend knows.
+async fn history_ring() -> Option<BTreeSet<String>> {
+    let rings = tdbg(&["membership", "list-gossip", "--role", "history"]).await?;
+    let members = rings[0]["members"].as_array().cloned().unwrap_or_default();
+    let ids = members.iter().map(|m| m["identity"].as_str().unwrap());
+    Some(ids.map(str::to_owned).collect())
+}
+
+/// A Rust node takes shards from the history service of a real Temporal server and gives them back. Its rows
+/// are in the server's own `cluster_membership` table.
+#[tokio::test]
+#[ignore = "needs a Temporal server and its database"]
+async fn real_server() {
+    async fn wait(what: &str, check: impl AsyncFn() -> bool) {
+        let start = Instant::now();
+        while !check().await {
+            assert!(start.elapsed() < Duration::from_secs(120), "never: {what}");
+            sleep(Duration::from_millis(500)).await;
+        }
+        println!("real_server: {what} after {:?}", start.elapsed());
+    }
+
+    // One at a time, because they race to initialize the database.
+    let _matching = start_server("matching");
+    sleep(Duration::from_secs(10)).await;
+    let mut history = start_server("history");
+    let _frontend = start_server("frontend");
+    let all: BTreeSet<u64> = (1..=SHARDS as u64).collect();
+    let owns_all = async || loaded_shards().await.is_some_and(|shards| shards == all);
+    wait("the Go host has all shards", &owns_all).await;
+
+    let mut cluster = Cluster::new("real_server", "127.0.0");
+    cluster.store = env::var("TEMPORAL_DATABASE").unwrap();
+    let mut rust = cluster.start(Rust, "history", 2).await;
+    let both = BTreeSet::from([SERVER_HISTORY.to_owned(), rust.address()]);
+    wait("the frontend sees both hosts", async || {
+        history_ring().await.as_ref() == Some(&both)
+    })
+    .await;
+    assert_eq!(rust.members("history").await.into_keys().collect::<BTreeSet<_>>(), both);
+    let matching = rust.members("matching").await;
+    assert_eq!(matching.into_keys().collect::<Vec<_>>(), ["127.0.0.1:7235"]);
+
+    // Both sides agree on membership in detail, too.
+    let ours = cluster.stats(&rust).await;
+    let server = "127.0.0.1:6934";
+    let request = json!({});
+    let limit = Duration::from_secs(5);
+    let stats = cluster
+        .channel
+        .call_json(server, "ringpop", "/admin/stats", &request, limit);
+    let theirs: Value = stats.await.unwrap();
+    assert_eq!(ours["membership"], theirs["membership"]);
+    assert_eq!(ours["membership"]["members"].as_array().unwrap().len(), 4);
+
+    let shards: Vec<_> = all.iter().map(u64::to_string).collect();
+    let owners = rust.lookup("history", shards, 1).await;
+    let expected: BTreeSet<_> = all
+        .iter()
+        .zip(owners.as_array().unwrap())
+        .filter(|(_, owner)| owner["hosts"][0] == SERVER_HISTORY)
+        .map(|(shard, _)| *shard)
+        .collect();
+    assert!(expected.len() > 10 && expected.len() < SHARDS - 10);
+    println!("real_server: the Go host should keep {expected:?}");
+    wait("the Go host has exactly its shards", async || {
+        loaded_shards().await.as_ref() == Some(&expected)
+    })
+    .await;
+
+    // The server crashes and comes back.
+    rust.events().await;
+    history.kill().await.unwrap();
+    assert_eq!(rust.change_of(SERVER_HISTORY).await, "removed");
+    history = start_server("history");
+    assert_eq!(rust.change_of(SERVER_HISTORY).await, "added");
+    wait("the restarted Go host has exactly its shards", async || {
+        loaded_shards().await.as_ref() == Some(&expected)
+    })
+    .await;
+
+    rust.leave().await;
+    wait("the Go host has all shards again", &owns_all).await;
+    drop(history);
 }

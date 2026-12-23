@@ -27,6 +27,18 @@ jobs:
   interop:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,12 +75,38 @@ jobs:
           sudo rust/crates/temporal-membership/interop/namespaces.sh
           ping -c1 10.77.0.1
           sudo ip netns exec ring1 ping -c1 10.77.0.2
+      - name: Build the Go server and its tools
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o ../bin/ ./cmd/server ./cmd/tools/sql ./cmd/tools/tdbg
+      - name: Install the database schema
+        env:
+          SQL_TOOL: ${{ github.workspace }}/bin/sql
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: "5432"
+          SQL_USER: temporal
+          SQL_PASSWORD: temporal
+        run: evals/scripts/setup-postgres.sh temporal_membership temporal_membership_visibility
       - name: Test rings of Go and Rust nodes
         working-directory: rust
         env:
           RINGNODE_GO: ${{ github.workspace }}/bin/ringnode-go
           RINGNODE_RUST: ${{ github.workspace }}/rust/target/debug/examples/ringnode
           INTEROP_DIR: ${{ runner.temp }}/interop
+          TEMPORAL_SERVER: ${{ github.workspace }}/bin/server
+          TDBG: ${{ github.workspace }}/bin/tdbg
+          TEMPORAL_DATABASE: postgres://temporal:temporal@127.0.0.1:5432/temporal_membership
+          DB: postgres12
+          DB_PORT: "5432"
+          POSTGRES_SEEDS: 127.0.0.1
+          POSTGRES_USER: temporal
+          POSTGRES_PWD: temporal
+          DBNAME: temporal_membership
+          VISIBILITY_DBNAME: temporal_membership_visibility
+          BIND_ON_IP: 127.0.0.1
+          TEMPORAL_BROADCAST_ADDRESS: 127.0.0.1
+          DYNAMIC_CONFIG_FILE_PATH: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
         run: >-
           cargo test --locked -p temporal-membership --test interop --
           --ignored --nocapture --test-threads 4
