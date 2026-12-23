@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, Db, DbError, Tx};
+use super::db::{Db, DbError, Tx, args};
 use crate::error::{PersistenceError, Result};
 use crate::store::NexusEndpointStore;
 use crate::token::{self, NexusEndpointToken};
@@ -22,10 +22,7 @@ fn parse_id(id: &str) -> Result<Vec<u8>> {
 }
 
 /// The table version row also serializes writers.
-async fn increment_table_version(
-    tx: &mut Tx<'_>,
-    last_known: i64,
-) -> Result<Result<(), DbError>> {
+async fn increment_table_version(tx: &mut Tx<'_>, last_known: i64) -> Result<Result<(), DbError>> {
     let rows = if last_known == 0 {
         tx.exec(
             "INSERT INTO nexus_endpoints_partition_status (version) VALUES (1)",
@@ -209,9 +206,9 @@ impl NexusEndpointStore for SqlNexusEndpointStore {
                 })
             })
             .map_err(|e| match e {
-                DbError::NoRows => PersistenceError::NotFound(format!(
-                    "Nexus endpoint with ID `{id}` not found"
-                )),
+                DbError::NoRows => {
+                    PersistenceError::NotFound(format!("Nexus endpoint with ID `{id}` not found"))
+                }
                 e => PersistenceError::Unavailable(e.to_string()),
             })
     }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, Db, DbError, Row, Tx};
+use super::db::{Db, DbError, Row, Tx, args};
 use crate::error::{PersistenceError, Result};
 use crate::store::MetadataStore;
 use crate::types::*;
@@ -23,11 +23,7 @@ impl SqlMetadataStore {
         Self { db }
     }
 
-    async fn update(
-        &self,
-        op: &str,
-        request: &UpdateNamespaceRequest,
-    ) -> Result<()> {
+    async fn update(&self, op: &str, request: &UpdateNamespaceRequest) -> Result<()> {
         let id = uuid_bytes::parse(&request.id)?;
         let mut tx = self.db.begin(op).await?;
         let result = async {
@@ -147,10 +143,9 @@ impl MetadataStore for SqlMetadataStore {
             )
             .await
             .map_err(|e| match e {
-                DbError::Dup(_) => PersistenceError::NamespaceAlreadyExists(format!(
-                    "name: {}",
-                    request.name
-                )),
+                DbError::Dup(_) => {
+                    PersistenceError::NamespaceAlreadyExists(format!("name: {}", request.name))
+                }
                 e => e.into(),
             })?;
             update_metadata(&mut tx, version).await
@@ -170,8 +165,7 @@ impl MetadataStore for SqlMetadataStore {
             (id, "") => ("id", uuid_bytes::parse(id)?.into(), id),
             _ => {
                 return Err(PersistenceError::InvalidArgument(
-                    "GetNamespace operation failed.  Both ID and Name specified in request."
-                        .into(),
+                    "GetNamespace operation failed.  Both ID and Name specified in request.".into(),
                 ));
             }
         };

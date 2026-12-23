@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::db::{args, placeholders, values, Db, DbError, Dialect, Tx, Value};
+use super::db::{Db, DbError, Dialect, Tx, Value, args, placeholders, values};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
 use crate::types::ChasmNode;
@@ -346,9 +346,7 @@ pub(super) async fn insert_buffered_events(
     .await
     .map(|_| ())
     .map_err(|e| {
-        PersistenceError::Unavailable(format!(
-            "updateBufferedEvents operation failed. Error: {e}"
-        ))
+        PersistenceError::Unavailable(format!("updateBufferedEvents operation failed. Error: {e}"))
     })
 }
 
@@ -385,10 +383,7 @@ pub(super) async fn clear_chasm_nodes(tx: &mut Tx<'_>, run: &RunKey) -> Result<(
 /// Deletes a run from every table, in Go's order.
 pub(super) async fn delete_run(tx: &mut Tx<'_>, run: &RunKey) -> Result<()> {
     for (table, name) in [
-        (
-            CHILD_EXECUTIONS.name,
-            "DeleteAllFromChildExecutionInfoMaps",
-        ),
+        (CHILD_EXECUTIONS.name, "DeleteAllFromChildExecutionInfoMaps"),
         (ACTIVITIES.name, "DeleteAllFromActivityInfoMaps"),
         (REQUEST_CANCELS.name, "DeleteAllFromRequestCancelInfoMaps"),
         (SIGNALS.name, "DeleteAllFromSignalInfoMaps"),

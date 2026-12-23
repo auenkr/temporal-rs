@@ -3,11 +3,11 @@
 //! `history_node.txn_id` holds the negated transaction ID, so that ascending order puts the latest
 //! write of a node first.
 
-use super::db::{args, Db, DbError, Dialect, Tx, Value};
+use super::db::{Db, DbError, Dialect, Tx, Value, args};
 use super::execution::SqlExecutionStore;
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
-use crate::token::{decode_json, encode_json, HistoryNodeToken, HistoryTreeBranchToken};
+use crate::token::{HistoryNodeToken, HistoryTreeBranchToken, decode_json, encode_json};
 use crate::types::*;
 use crate::uuid_bytes;
 use crate::wire::{self, HistoryBranch};
@@ -263,8 +263,7 @@ impl SqlExecutionStore {
                 last_txn_id: MIN_TXN_ID,
             }
         };
-        let (sql, args) =
-            read_nodes_query(self.db.dialect(), request, tree_id, branch_id, &cursor);
+        let (sql, args) = read_nodes_query(self.db.dialect(), request, tree_id, branch_id, &cursor);
         let nodes = read_nodes(&self.db, &sql, args, request.metadata_only).await?;
         let next_page_token = match nodes.last() {
             Some(last) if nodes.len() as i64 >= i64::from(request.page_size) => {

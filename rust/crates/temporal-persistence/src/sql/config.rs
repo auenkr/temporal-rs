@@ -55,7 +55,11 @@ pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
         "postgres12" | "postgres12_pgx" if cfg.database_name.is_empty() => {
             let mut errors = Vec::new();
             for name in DEFAULT_POSTGRES_DATABASES {
-                match open(cfg, Connector::Postgres(pg_pool(cfg)?, postgres(cfg, name)?.into())).await
+                match open(
+                    cfg,
+                    Connector::Postgres(pg_pool(cfg)?, postgres(cfg, name)?.into()),
+                )
+                .await
                 {
                     Ok(db) => return Ok(db),
                     Err(e) => errors.push(e.to_string()),
@@ -106,7 +110,8 @@ fn max_connections(cfg: &Sql, default: u32) -> Result<u32> {
     if cfg.max_conns <= 0 {
         return Ok(default);
     }
-    u32::try_from(cfg.max_conns).map_err(|_| other(format!("maxConns {} is too large", cfg.max_conns)))
+    u32::try_from(cfg.max_conns)
+        .map_err(|_| other(format!("maxConns {} is too large", cfg.max_conns)))
 }
 
 fn max_lifetime(cfg: &Sql) -> Option<Duration> {
@@ -328,8 +333,13 @@ fn mysql(kind: DbKind, cfg: &Sql) -> Result<(MySqlConnectOptions, String)> {
                 ));
             }
             // Go sets these itself, or they only tune its driver.
-            "allowNativePasswords" | "checkConnLiveness" | "clientFoundRows"
-            | "interpolateParams" | "multiStatements" | "parseTime" | "rejectReadOnly" => options,
+            "allowNativePasswords"
+            | "checkConnLiveness"
+            | "clientFoundRows"
+            | "interpolateParams"
+            | "multiStatements"
+            | "parseTime"
+            | "rejectReadOnly" => options,
             "charset" => options.charset(value),
             "collation" => options.collation(value),
             "allowCleartextPasswords" => options.enable_cleartext_plugin(parse(key, value)?),
@@ -393,7 +403,9 @@ fn mysql_tls(cfg: &Sql, mode: &str, options: MySqlConnectOptions) -> Result<MySq
             }
             Ok(options)
         }
-        (mode, _) => Err(other(format!("invalid value / unknown config name: {mode}"))),
+        (mode, _) => Err(other(format!(
+            "invalid value / unknown config name: {mode}"
+        ))),
     }
 }
 
@@ -598,10 +610,7 @@ mod tests {
             ..Tls::default()
         };
         assert!(matches!(open(&[], verify), Ok(PgSslMode::VerifyFull)));
-        assert!(matches!(
-            open(&[], Tls::default()),
-            Ok(PgSslMode::Require)
-        ));
+        assert!(matches!(open(&[], Tls::default()), Ok(PgSslMode::Require)));
         let ca = Tls {
             ca_file: "ca".into(),
             ..Tls::default()

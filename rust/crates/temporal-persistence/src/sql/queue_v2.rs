@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, Db, DbError, Dialect, Row, Tx};
+use super::db::{Db, DbError, Dialect, Row, Tx, args};
 use crate::blob::{DataBlob, EncodingType};
 use crate::error::{PersistenceError, Result};
 use crate::queue_v2_util as util;
@@ -305,8 +305,9 @@ impl QueueV2 for SqlQueueV2 {
         let messages = rows
             .into_iter()
             .map(|(id, data, encoding)| {
-                let encoding_type = EncodingType::parse(&encoding)
-                    .ok_or_else(|| PersistenceError::Deserialization(unknown_encoding(&encoding)))?;
+                let encoding_type = EncodingType::parse(&encoding).ok_or_else(|| {
+                    PersistenceError::Deserialization(unknown_encoding(&encoding))
+                })?;
                 Ok(QueueV2Message {
                     id,
                     data: DataBlob::new(data, encoding_type),
@@ -364,11 +365,7 @@ impl QueueV2 for SqlQueueV2 {
         tx.finish(OP, result).await
     }
 
-    async fn list_queues(
-        &self,
-        queue_type: i32,
-        page: &PageRequest,
-    ) -> Result<ListQueuesResponse> {
+    async fn list_queues(&self, queue_type: i32, page: &PageRequest) -> Result<ListQueuesResponse> {
         if page.page_size <= 0 {
             return Err(PersistenceError::InvalidPersistenceRequest(
                 "non-positive page size for listing queues".into(),

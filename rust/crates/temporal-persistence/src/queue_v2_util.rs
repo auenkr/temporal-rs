@@ -151,7 +151,11 @@ pub struct DeleteRange {
 
 /// `None` when there is nothing to delete. The last message is never deleted, because its ID is
 /// where the next enqueue continues from.
-pub fn delete_range(last_to_delete: i64, min_existing: i64, max_existing: i64) -> Option<DeleteRange> {
+pub fn delete_range(
+    last_to_delete: i64,
+    min_existing: i64,
+    max_existing: i64,
+) -> Option<DeleteRange> {
     if last_to_delete < min_existing {
         return None;
     }

@@ -1,7 +1,12 @@
 //! Row keys of the matching tables (`go/common/persistence/sql/task_util.go`).
 
 /// The `task_queue_id` column and its `range_hash`. Subqueue 0 holds the lease.
-pub fn id_and_hash(namespace_id: &[u8], name: &str, task_type: i32, subqueue: u32) -> (Vec<u8>, u32) {
+pub fn id_and_hash(
+    namespace_id: &[u8],
+    name: &str,
+    task_type: i32,
+    subqueue: u32,
+) -> (Vec<u8>, u32) {
     const HAS_SUBQUEUE: u8 = 0x80;
     let mut id = Vec::with_capacity(16 + name.len() + 4);
     id.extend_from_slice(namespace_id);

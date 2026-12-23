@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::current_execution::{assert_run_id_mismatch, CurrentKey, CurrentRow};
-use super::db::{args, Db, DbError, Tx, Value};
+use super::current_execution::{CurrentKey, CurrentRow, assert_run_id_mismatch};
+use super::db::{Db, DbError, Tx, Value, args};
 use super::execution_maps::{self as maps, RunKey};
 use super::execution_tasks::insert_tasks;
 use super::shard::read_lock_shard;
@@ -16,7 +16,7 @@ use crate::error::{PersistenceError, Result};
 use crate::store::ExecutionStore;
 use crate::types::*;
 use crate::uuid_bytes;
-use crate::wire::{self, workflow_state, WorkflowExecutionState};
+use crate::wire::{self, WorkflowExecutionState, workflow_state};
 
 pub struct SqlExecutionStore {
     pub(super) db: Arc<Db>,
@@ -193,8 +193,9 @@ impl ExecutionRow<'_> {
 /// Go returns these two as they are and wraps everything else.
 fn update_error(op: &'static str) -> impl FnOnce(PersistenceError) -> PersistenceError {
     move |e| match e {
-        PersistenceError::WorkflowConditionFailed { .. }
-        | PersistenceError::ConditionFailed(_) => e,
+        PersistenceError::WorkflowConditionFailed { .. } | PersistenceError::ConditionFailed(_) => {
+            e
+        }
         e => PersistenceError::Unavailable(format!(
             "{op} failed. Failed to update executions row. Erorr: {e}"
         )),
@@ -288,11 +289,7 @@ async fn apply_snapshot_as_reset(
     write_snapshot_maps(tx, &row.key, s, true).await
 }
 
-async fn apply_snapshot_as_new(
-    tx: &mut Tx<'_>,
-    shard_id: i32,
-    s: &WorkflowSnapshot,
-) -> Result<()> {
+async fn apply_snapshot_as_new(tx: &mut Tx<'_>, shard_id: i32, s: &WorkflowSnapshot) -> Result<()> {
     let row = snapshot_row(shard_id, s)?;
     row.insert(tx).await?;
     insert_tasks(tx, shard_id, &s.tasks).await?;
@@ -484,7 +481,9 @@ async fn update_tx(tx: &mut Tx<'_>, request: &UpdateWorkflowExecutionRequest) ->
                         new.last_write_version,
                     )?
                 }
-                None => CurrentRow::new(&state, &update.execution_state, update.last_write_version)?,
+                None => {
+                    CurrentRow::new(&state, &update.execution_state, update.last_write_version)?
+                }
             };
             key.assert_and_update(tx, &row, &run_id).await?;
         }
@@ -600,12 +599,9 @@ impl ExecutionStore for SqlExecutionStore {
             &request.new_workflow_new_events,
         ])
         .await?;
-        shard_locked!(
-            self,
-            "ConflictResolveWorkflowExecution",
-            request,
-            |tx| conflict_resolve_tx(tx, request)
-        )
+        shard_locked!(self, "ConflictResolveWorkflowExecution", request, |tx| {
+            conflict_resolve_tx(tx, request)
+        })
     }
 
     async fn set_workflow_execution(&self, request: &SetWorkflowExecutionRequest) -> Result<()> {

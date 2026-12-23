@@ -1,6 +1,6 @@
 //! `go/common/persistence/sql/task_user_data.go`.
 
-use super::db::{args, placeholders, values, Db, DbError, Tx};
+use super::db::{Db, DbError, Tx, args, placeholders, values};
 use crate::error::{PersistenceError, Result};
 use crate::token::{self, UserDataToken};
 use crate::types::*;
@@ -184,10 +184,7 @@ pub async fn by_build_id(db: &Db, namespace_id: &str, build_id: &str) -> Result<
             args![ns, build_id],
         )
         .await?;
-    Ok(rows
-        .iter()
-        .map(|r| r.string(0))
-        .collect::<Result<_, _>>()?)
+    Ok(rows.iter().map(|r| r.string(0)).collect::<Result<_, _>>()?)
 }
 
 pub async fn count_by_build_id(db: &Db, namespace_id: &str, build_id: &str) -> Result<i64> {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 
-use super::db::{args, convert_common_error, placeholders, Db, DbError, Dialect, Row};
+use super::db::{Db, DbError, Dialect, Row, args, convert_common_error, placeholders};
 use crate::error::{PersistenceError, Result};
 use crate::store::ClusterMetadataStore;
 use crate::time::{from_sql, to_sql};

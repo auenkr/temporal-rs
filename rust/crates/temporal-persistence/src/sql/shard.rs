@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, Db, DbError, Tx};
+use super::db::{Db, DbError, Tx, args};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
 use crate::store::ShardStore;
@@ -73,12 +73,7 @@ impl ShardStore for SqlShardStore {
                 .exec(
                     "INSERT INTO shards (shard_id, range_id, data, data_encoding) \
                      VALUES (?, ?, ?, ?)",
-                    args![
-                        shard_id,
-                        range_id,
-                        &info.data,
-                        info.encoding_type.as_str()
-                    ],
+                    args![shard_id, range_id, &info.data, info.encoding_type.as_str()],
                 )
                 .await;
             match inserted {
@@ -171,11 +166,7 @@ async fn write_lock_shard(
 }
 
 /// Every write to an execution starts with this, so that a host that lost the shard cannot commit.
-pub(super) async fn read_lock_shard(
-    tx: &mut Tx<'_>,
-    shard_id: i32,
-    range_id: i64,
-) -> Result<()> {
+pub(super) async fn read_lock_shard(tx: &mut Tx<'_>, shard_id: i32, range_id: i64) -> Result<()> {
     let sql = format!(
         "SELECT range_id FROM shards WHERE shard_id = ?{}",
         tx.dialect().for_share()

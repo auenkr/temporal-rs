@@ -470,7 +470,10 @@ impl Db {
             return;
         }
         tracing::warn!(database = %self.database_name, "reconnecting to the database");
-        let old = std::mem::replace(&mut *guard, (self.connector.connect(), Some(Instant::now())));
+        let old = std::mem::replace(
+            &mut *guard,
+            (self.connector.connect(), Some(Instant::now())),
+        );
         drop(guard);
         tokio::spawn(async move {
             match old.0 {
@@ -669,7 +672,10 @@ mod tests {
 
     #[test]
     fn renumbers_placeholders() {
-        assert_eq!(renumber("a = ? AND b IN (?, ?)"), "a = $1 AND b IN ($2, $3)");
+        assert_eq!(
+            renumber("a = ? AND b IN (?, ?)"),
+            "a = $1 AND b IN ($2, $3)"
+        );
         assert_eq!(values(2, 3), "(?, ?, ?), (?, ?, ?)");
     }
 

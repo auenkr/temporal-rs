@@ -1,12 +1,12 @@
 //! `go/common/persistence/sql/execution_tasks.go` and the task inserts of `execution_util.go`.
 
-use super::db::{args, values, Db, DbError, Dialect, Tx, Value};
+use super::db::{Db, DbError, Dialect, Tx, Value, args, values};
 use super::execution::SqlExecutionStore;
 use super::shard::read_lock_shard;
 use crate::error::{PersistenceError, Result};
 use crate::tasks::*;
 use crate::time::{from_sql, to_sql};
-use crate::token::{decode_i64, decode_json, encode_i64, encode_json, ScheduledTaskToken};
+use crate::token::{ScheduledTaskToken, decode_i64, decode_json, encode_i64, encode_json};
 use crate::types::*;
 
 /// Where the tasks of a category live. Four categories are older than the general tables and have
@@ -265,7 +265,9 @@ impl SqlExecutionStore {
         let table = TaskTable::of(request.task_category);
         let (filter, args) = table.filter(request.shard_id);
         if table.scheduled {
-            return self.get_scheduled_tasks(request, &table, filter, args).await;
+            return self
+                .get_scheduled_tasks(request, &table, filter, args)
+                .await;
         }
         let range = immediate_range(request)?;
         let tasks = select_immediate(
@@ -412,7 +414,10 @@ impl SqlExecutionStore {
         }
     }
 
-    pub(super) async fn put_dlq_task(&self, request: &PutReplicationTaskToDlqRequest) -> Result<()> {
+    pub(super) async fn put_dlq_task(
+        &self,
+        request: &PutReplicationTaskToDlqRequest,
+    ) -> Result<()> {
         let inserted = self
             .db
             .exec(

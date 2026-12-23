@@ -7,12 +7,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, convert_sql_error, values, Db, DbError, Dialect, Row, Tx, Value};
+use super::db::{Db, DbError, Dialect, Row, Tx, Value, args, convert_sql_error, values};
 use super::task_queue_id::{boundaries, id_and_hash, partition_of};
 use super::user_data;
 use crate::error::{PersistenceError, Result};
 use crate::store::TaskStore;
-use crate::token::{self, gob::TaskQueuePageToken, MatchingTaskToken};
+use crate::token::{self, MatchingTaskToken, gob::TaskQueuePageToken};
 use crate::types::*;
 use crate::uuid_bytes;
 
@@ -89,11 +89,7 @@ impl SqlTaskStore {
             Err(DbError::NoRows) => Err(PersistenceError::ConditionFailed(
                 "Task queue does not exists".into(),
             )),
-            Err(e) => Err(convert_sql_error(
-                "lockTaskQueue",
-                "",
-                e,
-            )),
+            Err(e) => Err(convert_sql_error("lockTaskQueue", "", e)),
         }
     }
 
@@ -327,8 +323,8 @@ impl TaskStore for SqlTaskStore {
         let mut after = token.min_task_queue_id;
         let mut rows = Vec::new();
         let (mut first_hash, mut last_hash) = (0, 0);
-        for partition in partition_of(token.min_range_hash, self.scan_partitions)
-            ..self.scan_partitions
+        for partition in
+            partition_of(token.min_range_hash, self.scan_partitions)..self.scan_partitions
         {
             (first_hash, last_hash) = boundaries(partition, self.scan_partitions);
             first_hash = first_hash.max(token.min_range_hash);

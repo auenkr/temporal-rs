@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use super::db::{args, Db, DbError, Dialect, Tx};
+use super::db::{Db, DbError, Dialect, Tx, args};
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
 use crate::store::Queue;

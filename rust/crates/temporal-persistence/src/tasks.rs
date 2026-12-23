@@ -42,8 +42,11 @@ impl Category {
         CategoryType::Immediate,
         "replication",
     );
-    pub const VISIBILITY: Self =
-        Self::new(CATEGORY_ID_VISIBILITY, CategoryType::Immediate, "visibility");
+    pub const VISIBILITY: Self = Self::new(
+        CATEGORY_ID_VISIBILITY,
+        CategoryType::Immediate,
+        "visibility",
+    );
     pub const ARCHIVAL: Self = Self::new(CATEGORY_ID_ARCHIVAL, CategoryType::Scheduled, "archival");
     pub const MEMORY_TIMER: Self = Self::new(
         CATEGORY_ID_MEMORY_TIMER,

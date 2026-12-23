@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use super::db::{args, Db, DbError, Dialect, Row, Tx, Value};
+use super::db::{Db, DbError, Dialect, Row, Tx, Value, args};
 use crate::blob::DataBlob;
 use crate::error::{CurrentWorkflowConditionFailed, PersistenceError, Result};
 use crate::time::{self, Time};

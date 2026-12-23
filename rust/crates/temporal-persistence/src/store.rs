@@ -34,10 +34,8 @@ pub trait TaskStore: Send + Sync {
     async fn create_tasks(&self, request: &CreateTasksRequest) -> Result<CreateTasksResponse>;
     async fn get_tasks(&self, request: &GetTasksRequest) -> Result<GetTasksResponse>;
     /// The number of rows deleted, or `UNKNOWN_NUM_ROWS_AFFECTED`.
-    async fn complete_tasks_less_than(
-        &self,
-        request: &CompleteTasksLessThanRequest,
-    ) -> Result<i64>;
+    async fn complete_tasks_less_than(&self, request: &CompleteTasksLessThanRequest)
+    -> Result<i64>;
     async fn get_task_queue_user_data(
         &self,
         namespace_id: &str,
@@ -248,8 +246,7 @@ pub trait QueueV2: Send + Sync {
         queue_name: &str,
         inclusive_max_message_id: i64,
     ) -> Result<Option<i64>>;
-    async fn list_queues(&self, queue_type: i32, page: &PageRequest)
-    -> Result<ListQueuesResponse>;
+    async fn list_queues(&self, queue_type: i32, page: &PageRequest) -> Result<ListQueuesResponse>;
 }
 
 #[async_trait]

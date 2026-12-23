@@ -1,7 +1,7 @@
 //! Page tokens. A client may send a token from a Go node to a Rust node and back, so the bytes
 //! follow Go: little-endian integers, `encoding/json` and `encoding/gob`.
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::error::{PersistenceError, Result};
 use crate::time::{self, Time};
@@ -27,8 +27,8 @@ pub fn decode_json<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
 
 /// `[]byte` in Go JSON: standard base64, or null.
 mod go_bytes {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&STANDARD.encode(v))
@@ -43,8 +43,8 @@ mod go_bytes {
 }
 
 mod go_time {
-    use super::{time, Time};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use super::{Time, time};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(v: &Time, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&time::to_rfc3339_nano(*v))
@@ -314,7 +314,12 @@ pub mod gob {
 
         #[test]
         fn page_token_round_trip() {
-            for (hash, id) in [(0, vec![]), (0, vec![1]), (u32::MAX, vec![]), (7, vec![9; 300])] {
+            for (hash, id) in [
+                (0, vec![]),
+                (0, vec![1]),
+                (u32::MAX, vec![]),
+                (7, vec![9; 300]),
+            ] {
                 let token = TaskQueuePageToken {
                     min_range_hash: hash,
                     min_task_queue_id: id,

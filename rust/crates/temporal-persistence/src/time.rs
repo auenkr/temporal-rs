@@ -40,11 +40,7 @@ pub fn to_sql(t: Time) -> Time {
 }
 
 pub fn from_sql(t: Time) -> Time {
-    if t == min_sql() {
-        zero()
-    } else {
-        t
-    }
+    if t == min_sql() { zero() } else { t }
 }
 
 /// `time.RFC3339Nano` in UTC, which drops trailing zeros, as Go's JSON encoder writes it.
