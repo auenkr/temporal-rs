@@ -296,7 +296,10 @@ impl Pending {
     }
 
     pub fn activity(&self, scheduled_event_id: i64) -> Option<&ActivityInfo> {
-        self.activities.items.get(&scheduled_event_id).map(|ai| &**ai)
+        self.activities
+            .items
+            .get(&scheduled_event_id)
+            .map(|ai| &**ai)
     }
 
     pub fn activity_by_id(&self, activity_id: &str) -> Option<&ActivityInfo> {
