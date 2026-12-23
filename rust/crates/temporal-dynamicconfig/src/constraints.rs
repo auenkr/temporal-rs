@@ -75,7 +75,7 @@ impl Constraints {
 }
 
 impl ConstraintsRef<'_> {
-    pub fn to_owned(self) -> Constraints {
+    pub fn into_owned(self) -> Constraints {
         Constraints {
             namespace: self.namespace.to_owned(),
             namespace_id: self.namespace_id.to_owned(),
@@ -128,7 +128,8 @@ macro_rules! precedences {
             const NAME: &'static str = stringify!($name);
             const COMBINATIONS: &'static [u8] = &[$($fields),*];
 
-            fn constraints<$lt>($pattern: $args) -> Self::List<$lt> {
+            fn constraints<$lt>(args: Self::Args<$lt>) -> Self::List<$lt> {
+                let $pattern: $args = args;
                 [$(ConstraintsRef { $($field: $value,)* ..ConstraintsRef::default() }),*]
             }
         })*

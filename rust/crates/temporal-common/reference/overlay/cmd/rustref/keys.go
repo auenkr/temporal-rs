@@ -31,7 +31,6 @@ var modules = map[string]string{
 	"chasm/lib/namespacereplication":    "namespace_replication",
 	"chasm/lib/nexusoperation":          "nexus_operation",
 	"chasm/lib/scheduler":               "scheduler",
-	"chasm/lib/tests":                   "chasm_tests",
 	"chasm/lib/worker":                  "worker",
 	"chasm/lib/workflow":                "workflow",
 	"service/history/configs":           "history",
@@ -286,6 +285,9 @@ type variable struct{ module, name string }
 func settingVariables(roots []string) map[string]variable {
 	found := map[string]variable{}
 	visit := func(dir string, file *ast.File) {
+		if dir == "chasm/lib/tests" {
+			return // only in builds with the tag test_dep
+		}
 		variables(file, func(name string, call *ast.CallExpr) {
 			f := callee(call)
 			if !strings.HasPrefix(f, "New") || !strings.Contains(f, "Setting") || len(call.Args) < 3 {

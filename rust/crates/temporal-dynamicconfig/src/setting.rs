@@ -311,7 +311,7 @@ impl<T: SettingType, P: Precedence> Property<T, P> {
                 let precedence = P::constraints(args)
                     .as_ref()
                     .iter()
-                    .map(|c| c.to_owned())
+                    .map(|c| c.into_owned())
                     .collect();
                 collection.subscribe(*setting, precedence, callback)
             }
