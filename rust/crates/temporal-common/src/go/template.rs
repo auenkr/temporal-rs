@@ -2,12 +2,13 @@
 //!
 //! Supported actions are `if`, `else if`, `else with`, `with`, `range`, variables, pipelines and
 //! comments. Anything else, including the many sprig functions that are not listed in
-//! [`functions::NAMES`], is a parse error rather than a silent difference.
+//! [`functions::SPRIG`], is a parse error rather than a silent difference.
 
 mod functions;
 mod parse;
 
 use std::fmt;
+use std::sync::Arc;
 
 use super::Value;
 use parse::{Expr, Node, Pipeline};
@@ -28,9 +29,10 @@ pub fn render(name: &str, text: &str, env: &dyn Fn(&str) -> String) -> Result<St
         line,
         message,
     };
-    let nodes = parse::parse(text).map_err(error)?;
+    let nodes = parse::parse(text, true).map_err(error)?;
     let mut run = Run {
         env,
+        data: None,
         variables: vec![("$".to_owned(), Value::Null)],
         out: String::new(),
     };
@@ -38,10 +40,69 @@ pub fn render(name: &str, text: &str, env: &dyn Fn(&str) -> String) -> Result<St
     Ok(run.out)
 }
 
+/// A parsed template without sprig functions.
+#[derive(Clone, Debug)]
+pub struct Template {
+    name: &'static str,
+    text: String,
+    nodes: Arc<Vec<Node>>,
+}
+
+impl Template {
+    pub fn parse(name: &'static str, text: &str) -> Result<Self, Error> {
+        let nodes = parse::parse(text, false).map_err(|(line, message)| Error {
+            name: name.to_owned(),
+            line,
+            message,
+        })?;
+        Ok(Self {
+            name,
+            text: text.to_owned(),
+            nodes: Arc::new(nodes),
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Renders with a struct that has these string fields.
+    pub fn execute(&self, fields: &[(&str, &str)]) -> Result<String, Error> {
+        let data = Value::Map(
+            fields
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.into()))
+                .collect(),
+        );
+        let mut run = Run {
+            env: &|_| String::new(),
+            data: Some(&data),
+            variables: vec![("$".to_owned(), data.clone())],
+            out: String::new(),
+        };
+        match run.nodes(&self.nodes, &data) {
+            Ok(()) => Ok(run.out),
+            Err((line, message)) => Err(Error {
+                name: self.name.to_owned(),
+                line,
+                message,
+            }),
+        }
+    }
+}
+
+impl PartialEq for Template {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
 type Result<T, E = (usize, String)> = std::result::Result<T, E>;
 
 struct Run<'a> {
     env: &'a dyn Fn(&str) -> String,
+    /// A struct, which unlike a map must have the fields that the template uses.
+    data: Option<&'a Value>,
     variables: Vec<(String, Value)>,
     out: String,
 }
@@ -226,6 +287,11 @@ impl Run<'_> {
             Expr::Pipeline(pipeline) => self.pipeline(pipeline, dot),
             Expr::Field(base, name) => match self.expr(base, line, dot)? {
                 // The only maps functions return are `map[string]string`.
+                Value::Map(map)
+                    if !map.contains_key(name) && self.data == Some(&Value::Map(map.clone())) =>
+                {
+                    Err((line, format!("can't evaluate field {name}")))
+                }
                 Value::Map(mut map) => Ok(map.remove(name).unwrap_or_else(|| "".into())),
                 Value::Null => Err((line, format!("nil data; no entry for key \"{name}\""))),
                 other => Err((
@@ -345,6 +411,19 @@ mod tests {
             "[,]",
         );
         check(r#"{{ (split "," (env "LIST"))._1 }}"#, " b");
+    }
+
+    #[test]
+    fn templates_with_fields() {
+        let render = |text| {
+            Template::parse("t", text)?.execute(&[("NamespaceName", "ns"), ("NamespaceID", "id")])
+        };
+        assert_eq!(
+            render("http://{{.NamespaceName}}/{{ $.NamespaceID }}").unwrap(),
+            "http://ns/id"
+        );
+        assert!(render("{{.NamepaceName}}").is_err());
+        assert!(render("{{ lower .NamespaceName }}").is_err());
     }
 
     #[test]
