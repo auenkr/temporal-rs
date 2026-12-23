@@ -929,10 +929,7 @@ async fn metrics_of_offered_tasks() {
         (TaskSource::History, Some(DropReason::NotFound), 0),
         (TaskSource::DbBacklog, Some(DropReason::ExpiredMemory), 0),
     ] {
-        let f = Setup::new(root())
-            .records_dispatch_latency()
-            .start()
-            .await;
+        let f = Setup::new(root()).records_dispatch_latency().start().await;
         let poll = f.start_poll(PollMetadata::default(), call(None));
         settle().await;
         let offer = f.start_offer(forwarded_from_child(source)).await;
