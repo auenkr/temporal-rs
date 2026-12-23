@@ -37,8 +37,8 @@ pub enum SwimError {
     NotBootstrapped,
     #[error("node destroyed while attempting to join cluster")]
     Destroyed,
-    #[error("joining the cluster took longer than {0:?}")]
-    JoinTimeout(Duration),
+    #[error("joining the cluster took longer than {limit:?}, last error: {last}")]
+    JoinTimeout { limit: Duration, last: String },
     #[error("ringpop is already executing a self-eviction")]
     SelfEvictionInProgress,
     #[error("label operation exceeds configured label limits")]

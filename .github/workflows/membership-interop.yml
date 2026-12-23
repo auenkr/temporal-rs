@@ -1,0 +1,118 @@
+name: Membership interop
+
+on:
+  push:
+    branches: [main, "worker/**"]
+    paths:
+      - .github/workflows/membership-interop.yml
+      - go
+      - rust/Cargo.toml
+      - rust/Cargo.lock
+      - rust/rust-toolchain.toml
+      - rust/crates/temporal-membership/**
+      - rust/crates/temporal-tchannel/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: membership-interop-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build the Go node
+        run: rust/crates/temporal-membership/interop/prepare.sh go "$RUNNER_TEMP/ringnode" bin/ringnode-go
+      - name: Generate test vectors
+        run: bin/ringnode-go vectors > vectors.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vectors
+          path: vectors.jsonl
+          if-no-files-found: error
+      - name: Compare test vectors with the committed ones
+        run: diff -q rust/crates/temporal-membership/testdata/vectors.jsonl vectors.jsonl
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust node and the tests
+        working-directory: rust
+        run: |
+          cargo build --locked -p temporal-membership --example ringnode
+          cargo test --locked -p temporal-membership --test interop --no-run
+      - name: Set up network namespaces
+        run: |
+          sudo rust/crates/temporal-membership/interop/namespaces.sh
+          ping -c1 10.77.0.1
+          sudo ip netns exec ring1 ping -c1 10.77.0.2
+      - name: Build the Go server and its tools
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o ../bin/ ./cmd/server ./cmd/tools/sql ./cmd/tools/tdbg
+      - name: Install the database schema
+        env:
+          SQL_TOOL: ${{ github.workspace }}/bin/sql
+          SQL_HOST: 127.0.0.1
+          SQL_PORT: "5432"
+          SQL_USER: temporal
+          SQL_PASSWORD: temporal
+        run: evals/scripts/setup-postgres.sh temporal_membership temporal_membership_visibility
+      - name: Test rings of Go and Rust nodes
+        working-directory: rust
+        env:
+          RINGNODE_GO: ${{ github.workspace }}/bin/ringnode-go
+          RINGNODE_RUST: ${{ github.workspace }}/rust/target/debug/examples/ringnode
+          INTEROP_DIR: ${{ runner.temp }}/interop
+          TEMPORAL_SERVER: ${{ github.workspace }}/bin/server
+          TDBG: ${{ github.workspace }}/bin/tdbg
+          TEMPORAL_DATABASE: postgres://temporal:temporal@127.0.0.1:5432/temporal_membership
+          DB: postgres12
+          DB_PORT: "5432"
+          POSTGRES_SEEDS: 127.0.0.1
+          POSTGRES_USER: temporal
+          POSTGRES_PWD: temporal
+          DBNAME: temporal_membership
+          VISIBILITY_DBNAME: temporal_membership_visibility
+          BIND_ON_IP: 127.0.0.1
+          TEMPORAL_BROADCAST_ADDRESS: 127.0.0.1
+          DYNAMIC_CONFIG_FILE_PATH: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+        run: >-
+          cargo test --locked -p temporal-membership --test interop --
+          --ignored --nocapture --test-threads 4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: node-logs
+          path: ${{ runner.temp }}/interop/**/*.log
+          if-no-files-found: ignore
