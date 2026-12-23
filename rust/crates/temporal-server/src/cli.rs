@@ -1,0 +1,455 @@
+//! Command line of `go/cmd/server/main.go`.
+
+use std::fmt::Write as _;
+
+use crate::flags::{self, Env, Flag, Kind, Parsed};
+
+/// Version of the Go server being ported (`go/common/headers/version_checker.go`).
+pub const SERVER_VERSION: &str = "1.34.0";
+
+/// `temporal.Services` in `go/temporal/server.go`.
+const SERVICES: &[&str] = &[
+    "frontend",
+    "internal-frontend",
+    "history",
+    "matching",
+    "worker",
+];
+
+/// Services that have a Rust implementation. Extended as milestones M4 to M7 land.
+const IMPLEMENTED_SERVICES: &[&str] = &[];
+
+const HELP_FLAG: Flag = Flag {
+    names: &["help", "h"],
+    kind: Kind::Bool,
+    default: &["false"],
+    env: &[],
+    usage: "show help",
+    hidden: false,
+};
+
+static GLOBAL_FLAGS: &[Flag] = &[
+    Flag {
+        names: &["root", "r"],
+        kind: Kind::String,
+        default: &["."],
+        env: &["TEMPORAL_ROOT"],
+        usage: "root directory of execution environment (deprecated)",
+        hidden: false,
+    },
+    Flag {
+        names: &["config", "c"],
+        kind: Kind::String,
+        default: &["config"],
+        env: &["TEMPORAL_CONFIG_DIR"],
+        usage: "config dir path relative to root (deprecated)",
+        hidden: false,
+    },
+    Flag {
+        names: &["env", "e"],
+        kind: Kind::String,
+        default: &["development"],
+        env: &["TEMPORAL_ENVIRONMENT"],
+        usage: "runtime environment (deprecated)",
+        hidden: false,
+    },
+    Flag {
+        names: &["zone", "az"],
+        kind: Kind::String,
+        default: &[],
+        // The second name is a historical typo that Go still accepts.
+        env: &["TEMPORAL_AVAILABILITY_ZONE", "TEMPORAL_AVAILABILTY_ZONE"],
+        usage: "availability zone (deprecated)",
+        hidden: false,
+    },
+    Flag {
+        names: &["config-file"],
+        kind: Kind::String,
+        default: &[],
+        env: &["TEMPORAL_SERVER_CONFIG_FILE_PATH"],
+        usage: "path to config file (absolute or relative to current working directory)",
+        hidden: false,
+    },
+    Flag {
+        names: &["allow-no-auth"],
+        kind: Kind::Bool,
+        default: &["false"],
+        env: &["TEMPORAL_ALLOW_NO_AUTH"],
+        usage: "allow no authorizer",
+        hidden: false,
+    },
+    HELP_FLAG,
+    Flag {
+        names: &["version", "v"],
+        kind: Kind::Bool,
+        default: &["false"],
+        env: &[],
+        usage: "print the version",
+        hidden: false,
+    },
+];
+
+static START_FLAGS: &[Flag] = &[
+    Flag {
+        names: &["services", "s"],
+        kind: Kind::String,
+        default: &[],
+        env: &[],
+        usage: "comma separated list of services to start. Deprecated",
+        hidden: true,
+    },
+    Flag {
+        names: &["service", "svc"],
+        kind: Kind::StringSlice,
+        default: &["frontend", "history", "matching", "worker"],
+        env: &["TEMPORAL_SERVICES"],
+        usage: "service(s) to start",
+        hidden: false,
+    },
+    HELP_FLAG,
+];
+
+static HELP_ONLY: &[Flag] = &[HELP_FLAG];
+
+const COMMANDS: &[(&str, &str)] = &[
+    (
+        "validate-dynamic-config",
+        "Validate a dynamic config file[s] with known keys and types",
+    ),
+    ("render-config", "Render server config template"),
+    ("start", "Start Temporal server"),
+    ("help", "Shows a list of commands or help for one command"),
+];
+
+/// What the process should print and return.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: u8,
+}
+
+impl Outcome {
+    fn print(stdout: String) -> Self {
+        Self {
+            stdout,
+            ..Self::default()
+        }
+    }
+
+    fn fail(stderr: impl Into<String>, code: u8) -> Self {
+        Self {
+            stderr: stderr.into(),
+            code,
+            ..Self::default()
+        }
+    }
+
+    fn usage_error(err: &str, help: &str) -> Self {
+        Self {
+            stdout: format!("Incorrect Usage: {err}\n\n{help}"),
+            stderr: err.to_owned(),
+            code: 1,
+        }
+    }
+}
+
+fn flag_help(flags: &[Flag]) -> String {
+    let mut out = String::new();
+    for flag in flags.iter().filter(|flag| !flag.hidden) {
+        let names: Vec<String> = flag
+            .names
+            .iter()
+            .map(|name| format!("{}{name}", if name.len() == 1 { "-" } else { "--" }))
+            .collect();
+        let _ = write!(out, "   {}  {}", names.join(", "), flag.usage);
+        if flag.kind != Kind::Bool && !flag.default.is_empty() {
+            let _ = write!(out, " (default: {})", flag.default.join(", "));
+        }
+        if !flag.env.is_empty() {
+            let _ = write!(out, " [${}]", flag.env.join(", $"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn app_help() -> String {
+    let mut out = format!(
+        "NAME:\n   temporal - Temporal server\n\nUSAGE:\n   temporal [global options] command [command options]\n\nVERSION:\n   {SERVER_VERSION}\n\nCOMMANDS:\n"
+    );
+    for (name, usage) in COMMANDS {
+        let _ = writeln!(out, "   {name}  {usage}");
+    }
+    let _ = write!(out, "\nGLOBAL OPTIONS:\n{}", flag_help(GLOBAL_FLAGS));
+    out
+}
+
+fn command_help(name: &str, flags: &[Flag]) -> String {
+    let usage = COMMANDS
+        .iter()
+        .find(|(command, _)| *command == name)
+        .map_or("", |(_, usage)| usage);
+    format!(
+        "NAME:\n   temporal {name} - {usage}\n\nUSAGE:\n   temporal {name} [command options]\n\nOPTIONS:\n{}",
+        flag_help(flags)
+    )
+}
+
+fn command_flags(name: &str) -> Option<&'static [Flag]> {
+    match name {
+        "start" => Some(START_FLAGS),
+        "render-config" | "validate-dynamic-config" => Some(HELP_ONLY),
+        _ => None,
+    }
+}
+
+fn help_topic(topic: Option<&String>) -> Outcome {
+    let Some(topic) = topic else {
+        return Outcome::print(app_help());
+    };
+    match command_flags(topic) {
+        Some(flags) => Outcome::print(command_help(topic, flags)),
+        None => Outcome::fail(format!("No help topic for '{topic}'"), 3),
+    }
+}
+
+/// Runs the CLI. `args` excludes the program name.
+pub fn run(args: &[String], env: Env<'_>) -> Outcome {
+    let global = match flags::parse(GLOBAL_FLAGS, args, env) {
+        Ok(parsed) => parsed,
+        Err(err) => return Outcome::usage_error(&err, &app_help()),
+    };
+    if global.bool("help") {
+        return Outcome::print(app_help());
+    }
+    if global.bool("version") {
+        return Outcome::print(format!("temporal version {SERVER_VERSION}\n"));
+    }
+    let Some((command, rest)) = global.args.split_first() else {
+        return Outcome::print(app_help());
+    };
+    if command == "help" || command == "h" {
+        return help_topic(rest.first());
+    }
+    let Some(command_flags) = command_flags(command) else {
+        return help_topic(Some(command));
+    };
+    let local = match flags::parse(command_flags, rest, env) {
+        Ok(parsed) => parsed,
+        Err(err) => return Outcome::usage_error(&err, &command_help(command, command_flags)),
+    };
+    if local.bool("help") {
+        return Outcome::print(command_help(command, command_flags));
+    }
+    if command == "start" {
+        start(&global, &local)
+    } else {
+        Outcome::fail(
+            format!("command {command:?} is not implemented in the Rust server"),
+            1,
+        )
+    }
+}
+
+fn start(global: &Parsed, local: &Parsed) -> Outcome {
+    if !local.args.is_empty() {
+        return Outcome::fail(
+            "ERROR: start command doesn't support arguments. Use --service flag instead.",
+            1,
+        );
+    }
+    let legacy = ["config", "env", "zone", "root"];
+    if global.is_set("config-file") && legacy.iter().any(|name| global.is_set(name)) {
+        return Outcome::fail(
+            "ERROR: can not use --config, --env, --zone, or --root with --config-file",
+            1,
+        );
+    }
+
+    let mut stderr = String::new();
+    let services: Vec<String> = if local.is_set("services") {
+        stderr.push_str(
+            "WARNING: --services flag is deprecated. Specify multiply --service flags instead.\n",
+        );
+        local
+            .string("services")
+            .split(',')
+            .map(str::to_owned)
+            .collect()
+    } else {
+        local.strings("service").to_vec()
+    };
+
+    if let Some(unknown) = services.iter().find(|s| !SERVICES.contains(&s.as_str())) {
+        let _ = write!(
+            stderr,
+            "Unable to create server. Error: invalid service {unknown:?} in service list {services:?}."
+        );
+        return Outcome::fail(stderr, 1);
+    }
+
+    let missing: Vec<&str> = services
+        .iter()
+        .map(String::as_str)
+        .filter(|service| !IMPLEMENTED_SERVICES.contains(service))
+        .collect();
+    let _ = write!(
+        stderr,
+        "Unable to start server. Error: not implemented in the Rust server: {}",
+        missing.join(", ")
+    );
+    Outcome::fail(stderr, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_with(args: &[&str], env: &[(&str, &str)]) -> Outcome {
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let lookup = |name: &str| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        run(&args, &lookup)
+    }
+
+    #[track_caller]
+    fn assert_missing(outcome: &Outcome, services: &str) {
+        assert_eq!(outcome.code, 1);
+        assert!(
+            outcome.stderr.ends_with(&format!(
+                "not implemented in the Rust server: {services}"
+            )),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn starts_default_services() {
+        assert_missing(&run_with(&["start"], &[]), "frontend, history, matching, worker");
+    }
+
+    #[test]
+    fn service_flag_spellings() {
+        for args in [
+            ["start", "--service", "history"].as_slice(),
+            &["start", "-service", "history"],
+            &["start", "--svc=history"],
+            &["start", "-svc", "history"],
+        ] {
+            assert_missing(&run_with(args, &[]), "history");
+        }
+        assert_missing(
+            &run_with(&["start", "--service", "history, worker", "--service=matching"], &[]),
+            "history, worker, matching",
+        );
+    }
+
+    #[test]
+    fn command_line_services_replace_environment() {
+        let env = [("TEMPORAL_SERVICES", "history,matching")];
+        assert_missing(&run_with(&["start"], &env), "history, matching");
+        assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
+    }
+
+    #[test]
+    fn deprecated_services_flag_wins() {
+        let outcome = run_with(
+            &["start", "--service", "worker", "--services", "frontend,history"],
+            &[],
+        );
+        assert!(outcome.stderr.starts_with("WARNING: --services flag is deprecated."));
+        assert_missing(&outcome, "frontend, history");
+    }
+
+    #[test]
+    fn unknown_service_is_rejected() {
+        let outcome = run_with(&["start", "--service", "nope"], &[]);
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.stderr.contains("invalid service \"nope\""));
+    }
+
+    #[test]
+    fn start_rejects_arguments() {
+        let outcome = run_with(&["start", "history"], &[]);
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.stderr.contains("doesn't support arguments"));
+    }
+
+    #[test]
+    fn config_file_conflicts_with_legacy_flags() {
+        for name in ["config", "env", "zone", "root"] {
+            let flag = format!("--{name}");
+            let outcome = run_with(&["--config-file", "a.yaml", &flag, "x", "start"], &[]);
+            assert!(outcome.stderr.contains("can not use --config"), "{name}");
+        }
+        let outcome = run_with(
+            &["start"],
+            &[
+                ("TEMPORAL_SERVER_CONFIG_FILE_PATH", "a.yaml"),
+                ("TEMPORAL_AVAILABILTY_ZONE", "z"),
+            ],
+        );
+        assert!(outcome.stderr.contains("can not use --config"));
+    }
+
+    #[test]
+    fn allow_no_auth_environment_must_be_boolean() {
+        let outcome = run_with(&["start"], &[("TEMPORAL_ALLOW_NO_AUTH", "maybe")]);
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.stdout.starts_with("Incorrect Usage: could not parse \"maybe\""));
+        assert_missing(
+            &run_with(&["start", "--service=worker"], &[("TEMPORAL_ALLOW_NO_AUTH", "")]),
+            "worker",
+        );
+    }
+
+    #[test]
+    fn go_flag_syntax_errors() {
+        for (args, want) in [
+            (["--nope", "start"].as_slice(), "flag provided but not defined: -nope"),
+            (&["--config"], "flag needs an argument: -config"),
+            (&["---x"], "bad flag syntax: ---x"),
+            (
+                &["--allow-no-auth=x"],
+                "invalid boolean value \"x\" for -allow-no-auth: parse error",
+            ),
+            (
+                &["-c", "a", "--config", "b"],
+                "Cannot use two forms of the same flag: config c",
+            ),
+        ] {
+            let outcome = run_with(args, &[]);
+            assert_eq!((outcome.code, outcome.stderr.as_str()), (1, want));
+        }
+    }
+
+    #[test]
+    fn help_and_version() {
+        assert!(run_with(&[], &[]).stdout.contains("COMMANDS:"));
+        assert!(run_with(&["start", "-h"], &[]).stdout.contains("--service, --svc"));
+        assert_eq!(
+            run_with(&["-v"], &[]).stdout,
+            format!("temporal version {SERVER_VERSION}\n")
+        );
+        assert_eq!(run_with(&["bogus"], &[]).code, 3);
+    }
+
+    #[test]
+    fn unported_commands_fail() {
+        for command in ["render-config", "validate-dynamic-config"] {
+            let outcome = run_with(&[command], &[]);
+            assert_eq!(outcome.code, 1);
+            assert!(outcome.stderr.contains("not implemented"));
+        }
+    }
+
+    #[test]
+    fn version_matches_go_reference() {
+        let go = include_str!("../../../../go/common/headers/version_checker.go");
+        assert!(go.contains(&format!("ServerVersion = \"{SERVER_VERSION}\"")));
+    }
+}
