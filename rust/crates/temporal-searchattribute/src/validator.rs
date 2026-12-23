@@ -455,8 +455,10 @@ mod tests {
             assert_eq!(is_non_empty_list(&json(data)), expected, "{data}");
         }
         assert!(!is_non_empty_list(&payload::from_bytes(*b"[1,2]")));
-        let mut untyped = Payload::default();
-        untyped.data = "[1,2]".into();
+        let untyped = Payload {
+            data: "[1,2]".into(),
+            ..Default::default()
+        };
         assert!(!is_non_empty_list(&untyped));
     }
 
