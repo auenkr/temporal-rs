@@ -358,11 +358,11 @@ impl Parser<'_> {
     }
 
     fn order_by(&mut self) -> Result<(Vec<Order>, usize)> {
-        let mut orders = Vec::new();
         if !self.take_word("order") {
-            return Ok((orders, 0));
+            return Ok((Vec::new(), 0));
         }
         self.expect_word("by")?;
+        let mut orders = Vec::new();
         loop {
             let Node { value, height } = self.expr()?;
             let descending = self.take_word("desc");
