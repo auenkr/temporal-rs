@@ -37,10 +37,17 @@ A branch needs a complete green run of its own first. If main moved after that r
 2. No new run is needed if the commits that arrived on main and the commits you are landing are
    independent: neither side changes a crate that the other side changes or depends on, directly or
    indirectly. Changes to `rust/Cargo.toml`, the toolchain, `.github/`, `evals/`, `temporal-proto` or
-   `temporal-server` never count as independent. Changes under `doc/` always do.
+   `temporal-server` never count as independent. Changes under `doc/` always do. Exception: a workflow
+   file that tests only one component (`membership-interop.yml`, `persistence.yml`, `matching.yml`,
+   `common-compat.yml`) counts as part of the crates it tests. `ci.yml`, `evals.yml` and `lock.yml`
+   stay shared.
 3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it and wait for a CI build.
 4. After landing, watch the run on main. If it is red because of your landing, revert or fix it at once,
    before other work. Nobody lands on a red main except to fix it.
+5. Branches that change `temporal-common`, `temporal-config` or `temporal-dynamicconfig` make almost
+   everyone run again. Collect such changes, and land them after the component branches that already
+   have a final run in progress. Do not add commits to a branch while its final run is in progress;
+   put new work on another branch.
 
 ## Ownership of shared Go packages
 

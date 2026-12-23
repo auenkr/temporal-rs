@@ -2182,13 +2182,14 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32fast",
- "farmhash",
  "prost",
  "prost-types",
  "temporal-chasm",
+ "temporal-common",
  "temporal-proto",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2276,6 +2277,18 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-worker-versioning"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "prost-types",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-proto",
+ "tokio",
 ]
 
 [[package]]
