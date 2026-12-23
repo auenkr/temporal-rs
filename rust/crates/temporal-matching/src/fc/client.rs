@@ -230,6 +230,8 @@ mod tests {
 
     struct FakeClient {
         requests: Mutex<Vec<(BatchRequest, Option<Instant>)>>,
+        /// The names of the callers of `requests`.
+        callers: Mutex<Vec<String>>,
         respond: Respond,
     }
 
@@ -242,6 +244,7 @@ mod tests {
         ) -> Result<BatchResponse> {
             let response = (self.respond)(&request);
             lock(&self.requests).push((request, deadline));
+            lock(&self.callers).push(headers::current_caller().name);
             response
         }
 
@@ -255,6 +258,7 @@ mod tests {
     ) -> Arc<FakeClient> {
         Arc::new(FakeClient {
             requests: Mutex::default(),
+            callers: Mutex::default(),
             respond: Box::new(respond),
         })
     }
@@ -403,21 +407,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uses_the_latest_deadline() {
+    async fn acts_for_the_caller_with_the_latest_deadline() {
         let now = Instant::now();
-        let (early, late) = (
-            now + Duration::from_secs(60),
-            now + Duration::from_secs(3600),
-        );
-        for (second, expected) in [(Some(late), Some(late)), (None, None)] {
+        let early = Some(now + Duration::from_secs(60));
+        let late = Some(now + Duration::from_secs(3600));
+        for (deadlines, expected) in [
+            ([early, late], (late, "second")),
+            ([late, early], (late, "first")),
+            ([early, None], (None, "second")),
+            ([None, late], (None, "first")),
+        ] {
             let client = fake(succeed);
-            let items = [Some(early), second].map(|deadline| Item {
-                request: BatchRequest::default(),
-                deadline,
+            let names = deadlines.iter().zip(["first", "second"]);
+            let items = names.map(|(deadline, name)| {
+                let mut headers = MetadataMap::new();
+                headers::set(&mut headers, headers::CALLER_NAME, name);
+                Item {
+                    request: BatchRequest::default(),
+                    deadline: *deadline,
+                    headers: headers.into(),
+                }
             });
-            let results = apply(&client, items.into()).await;
+            let results = apply(&client, items.collect()).await;
             assert!(results.iter().all(Result::is_ok));
-            assert_eq!(lock(&client.requests)[0].1, expected);
+            assert_eq!(lock(&client.requests)[0].1, expected.0);
+            assert_eq!(*lock(&client.callers), [expected.1]);
         }
     }
 
