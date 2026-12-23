@@ -63,6 +63,40 @@ accepts all four. The per-API exceptions and the handover allowlist (keyed by fu
 same file. Rate limit priorities are in `service/frontend/configs/quotas.go`, which also has
 pseudo-methods for long polls (`PollWorkflowExecutionHistory`, `PollActivityExecutionDescription`).
 
+### The chain in Rust
+
+`rust/crates/temporal-frontend/src/chain.rs` has the whole chain as one `Chain`, not as a list of
+interceptors. `Intercepted<T>` wraps the implementation of a service, and `build.rs` generates its
+methods. Handlers find the namespace, claims and deadline in the `RequestInfo` extension of a request.
+
+| Module | Content |
+|---|---|
+| `chain.rs` | order, authorization, health, caller info, retries, masking and truncation of errors, panics |
+| `chain/namespaces.rs` | name from task token, state check, waiting for the end of a handover |
+| `chain/redirect.rs` | redirection policies, calls to other clusters |
+| `chain/limits.rs` | rate per host and namespace, concurrent long polls |
+| `chain/telemetry.rs` | request, error and action metrics, error log |
+| `chain/sdk_versions.rs` | versions of SDKs seen |
+
+Not ported yet:
+
+- User latency and context metadata, which history sends in trailers.
+- Workflow tags in logs, except the workflow ID if it is a field of the request.
+- The certificate thumbprint in the debug log; fault injection and custom interceptors.
+- The CHASM visibility and health aggregator interceptors.
+
+Known differences from Go:
+
+- If a client cancels, tonic drops the request, so its latency and error are not recorded.
+- Errors of a stream after it was opened are not counted.
+- The resource-exhausted headers come in a response with trailers only. Go clients see them as trailers.
+- The message of every panic starts with `panic: `. Go leaves that out if the value is an error.
+- Go recognizes errors of its own limits by identity. Rust compares values, and received errors never
+  equal local ones.
+- A failed namespace lookup returns its real error, see `namespace.md`.
+
+There is no test of the log of slow requests.
+
 ## Tokens
 
 Messages of `temporal.server.api.token.v1`, plain proto bytes with no envelope or version
