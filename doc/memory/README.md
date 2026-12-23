@@ -8,6 +8,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [protobuf.md](protobuf.md): where protos come from, generated code, unknown fields
 - [ci-and-evals.md](ci-and-evals.md): how to run CI and evals, and pitfalls
 - [membership.md](membership.md): TChannel and ringpop wire formats, SWIM rules, hash ring, Temporal labels
+- [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status

@@ -1,7 +1,7 @@
 //! Which APIs may be forwarded to the cluster in which a namespace is active
 //! (`common/rpc/interceptor/{redirection,dc_redirection_policy}.go`).
 
-use crate::api;
+use temporal_common::api;
 
 /// `false` in this header turns redirection off for a request.
 pub const CONTEXT_HEADER: &str = "xdc-redirection";

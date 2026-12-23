@@ -1,0 +1,22 @@
+[package]
+name = "temporal-persistence-interop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Serves the Rust persistence stores to Go's own persistence test suites"
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+prost.workspace = true
+serde_json = "1"
+temporal-common = { path = "../temporal-common" }
+temporal-config = { path = "../temporal-config" }
+temporal-persistence = { path = "../temporal-persistence" }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+
+[lints]
+workspace = true
