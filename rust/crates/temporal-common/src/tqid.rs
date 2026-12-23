@@ -316,7 +316,7 @@ impl Partition {
         if degree < 1 {
             return Err(ParentError::InvalidDegree);
         }
-        let parent = (self.partition_id() + degree - 1) / degree - 1;
+        let parent = (self.partition_id().wrapping_add(degree - 1) / degree).wrapping_sub(1);
         Ok(self.task_queue.normal_partition(parent))
     }
 
