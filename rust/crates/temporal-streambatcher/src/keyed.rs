@@ -9,12 +9,14 @@ use tokio::time::Instant;
 
 use crate::{Batcher, NoResult, Options, lock};
 
+type NewBatcher<K, T, R> = Box<dyn Fn(&K) -> Batcher<T, R> + Send + Sync>;
+
 /// One independent [`Batcher`] for each key.
 ///
 /// With a clear interval, `add` forgets all batchers from time to time, so that those of unused
 /// keys are freed. Batches of one key can overlap around that moment.
 pub struct KeyedBatcher<K, T, R> {
-    new_batcher: Box<dyn Fn(&K) -> Batcher<T, R> + Send + Sync>,
+    new_batcher: NewBatcher<K, T, R>,
     clear_interval: Duration,
     state: Mutex<State<K, T, R>>,
 }

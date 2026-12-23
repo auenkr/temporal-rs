@@ -36,6 +36,6 @@ jobs:
           workspaces: rust
           cache-on-failure: true
       # Not --locked, so that new dependencies do not need a round trip through lock.yml first.
-      - run: cargo clippy -p temporal-matching -p temporal-streambatcher --all-targets -- -D warnings
+      - run: cargo clippy -p temporal-matching -p temporal-streambatcher --all-targets --keep-going -- -D warnings
       - if: ${{ !cancelled() }}
-        run: cargo test -p temporal-matching -p temporal-streambatcher
+        run: cargo test --no-fail-fast -p temporal-matching -p temporal-streambatcher

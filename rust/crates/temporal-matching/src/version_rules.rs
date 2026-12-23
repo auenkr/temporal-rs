@@ -308,7 +308,7 @@ pub fn commit_build_id(
 /// The active rules, with `clock` as the conflict token.
 pub fn timestamped_rules(data: &VersioningData, clock: &Clock) -> GetWorkerVersioningRulesResponse {
     let create_time = |clock: Option<&Clock>| {
-        let nanos = hlc::unix_nanos(clock?);
+        let nanos = hlc::unix_nanos(Some(clock?));
         Some(prost_types::Timestamp {
             seconds: nanos.div_euclid(NANOS_PER_SECOND),
             nanos: nanos.rem_euclid(NANOS_PER_SECOND) as i32,
