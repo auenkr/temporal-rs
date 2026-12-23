@@ -27,7 +27,9 @@ use temporal_proto::temporal::server::api::enums::v1::{
     WorkflowExecutionState as State, WorkflowTaskType,
 };
 use temporal_proto::temporal::server::api::history::v1::TransientWorkflowTaskInfo;
-use temporal_proto::temporal::server::api::persistence::v1::LastNotifiedTargetVersion;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    LastNotifiedTargetVersion, WorkflowExecutionInfo,
+};
 use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
 use temporal_worker_versioning::{capabilities, version};
@@ -85,6 +87,36 @@ pub struct WorkflowTask {
 }
 
 impl WorkflowTask {
+    /// The workflow task in the execution info.
+    pub(super) fn from_info(info: &WorkflowExecutionInfo, task_queue: Option<TaskQueue>) -> Self {
+        Self {
+            version: info.workflow_task_version,
+            scheduled_event_id: info.workflow_task_scheduled_event_id,
+            started_event_id: info.workflow_task_started_event_id,
+            request_id: info.workflow_task_request_id.clone(),
+            timeout: from_proto_duration(info.workflow_task_timeout.as_ref()),
+            attempt: info.workflow_task_attempt,
+            attempts_since_last_success: info.workflow_task_attempts_since_last_success,
+            scheduled_time: from_proto_timestamp(info.workflow_task_scheduled_time.as_ref()),
+            started_time: from_proto_timestamp(info.workflow_task_started_time.as_ref()),
+            started_clock: info.workflow_task_started_clock,
+            worker_control_queue: info.workflow_task_worker_control_queue.clone(),
+            task_queue,
+            original_scheduled_time: from_proto_timestamp(
+                info.workflow_task_original_scheduled_time.as_ref(),
+            ),
+            kind: info.workflow_task_type(),
+            suggest_continue_as_new: info.workflow_task_suggest_continue_as_new,
+            suggest_continue_as_new_reasons: info
+                .workflow_task_suggest_continue_as_new_reasons
+                .clone(),
+            history_size_bytes: info.workflow_task_history_size_bytes,
+            build_id: info.workflow_task_build_id.clone(),
+            build_id_redirect_counter: info.workflow_task_build_id_redirect_counter,
+            stamp: info.workflow_task_stamp,
+        }
+    }
+
     /// Stands for no workflow task.
     fn none() -> Self {
         Self {
@@ -228,38 +260,12 @@ impl MutableState {
     }
 
     fn workflow_task(&self) -> WorkflowTask {
-        let info = &self.execution_info;
-        WorkflowTask {
-            version: info.workflow_task_version,
-            scheduled_event_id: info.workflow_task_scheduled_event_id,
-            started_event_id: info.workflow_task_started_event_id,
-            request_id: info.workflow_task_request_id.clone(),
-            timeout: from_proto_duration(info.workflow_task_timeout.as_ref()),
-            attempt: info.workflow_task_attempt,
-            attempts_since_last_success: info.workflow_task_attempts_since_last_success,
-            scheduled_time: from_proto_timestamp(info.workflow_task_scheduled_time.as_ref()),
-            started_time: from_proto_timestamp(info.workflow_task_started_time.as_ref()),
-            started_clock: info.workflow_task_started_clock,
-            worker_control_queue: info.workflow_task_worker_control_queue.clone(),
-            task_queue: Some(self.current_task_queue()),
-            original_scheduled_time: from_proto_timestamp(
-                info.workflow_task_original_scheduled_time.as_ref(),
-            ),
-            kind: info.workflow_task_type(),
-            suggest_continue_as_new: info.workflow_task_suggest_continue_as_new,
-            suggest_continue_as_new_reasons: info
-                .workflow_task_suggest_continue_as_new_reasons
-                .clone(),
-            history_size_bytes: info.workflow_task_history_size_bytes,
-            build_id: info.workflow_task_build_id.clone(),
-            build_id_redirect_counter: info.workflow_task_build_id_redirect_counter,
-            stamp: info.workflow_task_stamp,
-        }
+        WorkflowTask::from_info(&self.execution_info, Some(self.current_task_queue()))
     }
 
     /// Does not write the stamp, which only changes together with new tasks. Times that are
     /// [`time::ZERO`] keep the old value, except the original scheduled time.
-    fn set_workflow_task(&mut self, task: &WorkflowTask) {
+    pub(super) fn set_workflow_task(&mut self, task: &WorkflowTask) {
         if self.has_started_workflow_task() && task.started_event_id == EMPTY_EVENT_ID {
             self.workflow_close_attempted = false;
         }
@@ -1119,7 +1125,7 @@ impl MutableState {
         Ok(())
     }
 
-    fn delete_workflow_task(&mut self) {
+    pub(super) fn delete_workflow_task(&mut self) {
         self.record_timeout_tasks_for_deletion();
         self.schedule_to_start_timeout_task = None;
         self.start_to_close_timeout_task = None;

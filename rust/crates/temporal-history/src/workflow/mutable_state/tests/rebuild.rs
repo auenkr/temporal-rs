@@ -18,9 +18,9 @@ use crate::events::{EventCache, HistoryReader};
 use crate::history_builder::EventAttributes;
 use crate::workflow::event_loader::EventLoader;
 
-type Batches = Vec<Vec<Stored<HistoryEvent>>>;
+pub(super) type Batches = Vec<Vec<Stored<HistoryEvent>>>;
 
-fn write(state: &mut MutableState) -> (WorkflowSnapshot, Batches) {
+pub(super) fn write(state: &mut MutableState) -> (WorkflowSnapshot, Batches) {
     with_namespace(state);
     let closed = state.close_transaction_as_snapshot(TransactionPolicy::Active, None);
     let (snapshot, batches) = closed.unwrap();
@@ -60,14 +60,14 @@ fn event(event_id: i64, attributes: impl EventAttributes) -> Stored<HistoryEvent
     Stored::new(event)
 }
 
-fn kinds(tasks: &BTreeMap<Category, Vec<Task>>, category: Category) -> Vec<TaskKind> {
+pub(super) fn kinds(tasks: &BTreeMap<Category, Vec<Task>>, category: Category) -> Vec<TaskKind> {
     let tasks = tasks.get(&category).into_iter().flatten();
     tasks.map(|task| task.kind.clone()).collect()
 }
 
 /// A run with an activity that has ended, one that runs, a timer, a request to cancel another
 /// workflow, a signal and a workflow task.
-fn busy_run() -> MutableState {
+pub(super) fn busy_run() -> MutableState {
     let mut state = run_with_activity(None);
     let started = start_activity(&mut state).unwrap();
     flush(&mut state, &started);
@@ -250,7 +250,7 @@ impl HistoryReader for Store {
     }
 }
 
-fn loader(events: Batches, last_batch: Batches) -> EventLoader {
+pub(super) fn loader(events: Batches, last_batch: Batches) -> EventLoader {
     let messages = |batches: Batches| {
         let events = batches.into_iter().flatten();
         events.map(Stored::into_message).collect()

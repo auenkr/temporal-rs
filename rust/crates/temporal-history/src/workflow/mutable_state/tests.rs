@@ -3,6 +3,7 @@ mod changes;
 mod close;
 mod pending;
 mod rebuild;
+mod state_sync;
 mod transaction;
 
 use std::sync::Mutex;
@@ -81,6 +82,10 @@ impl Shard for TestShard {
             "active"
         };
         cluster.to_owned()
+    }
+
+    fn is_version_from_same_cluster(&self, a: i64, b: i64) -> bool {
+        (a - b) % 10 == 0
     }
 
     fn new_history_branch(

@@ -15,6 +15,7 @@ mod rebuild;
 mod refresh;
 mod replication;
 mod start;
+mod state_sync;
 mod sticky;
 mod tasks;
 #[cfg(test)]
@@ -87,6 +88,7 @@ pub trait Shard: Send + Sync {
     /// The cluster that writes events with this version. Local namespaces are always active in the
     /// current cluster.
     fn cluster_name_for_failover_version(&self, is_global: bool, version: i64) -> String;
+    fn is_version_from_same_cluster(&self, a: i64, b: i64) -> bool;
     /// The token of a new history branch without ancestors, in a tree of its own.
     fn new_history_branch(
         &self,
@@ -213,6 +215,8 @@ pub struct MutableState {
     visibility_updated: bool,
     execution_state_updated: bool,
     workflow_task_updated: bool,
+    /// Whether information about a reset changed.
+    reset_state_updated: bool,
     /// IDs of the changed `update_infos`.
     updated_updates: BTreeSet<String>,
     insert_tasks: BTreeMap<Category, Vec<Task>>,
@@ -286,6 +290,7 @@ impl MutableState {
             visibility_updated: false,
             execution_state_updated: false,
             workflow_task_updated: false,
+            reset_state_updated: false,
             updated_updates: BTreeSet::new(),
             insert_tasks: BTreeMap::new(),
             best_effort_delete_tasks: BTreeMap::new(),
@@ -683,6 +688,7 @@ impl MutableState {
             || self.visibility_updated
             || self.execution_state_updated
             || self.workflow_task_updated
+            || self.reset_state_updated
             || !self.updated_updates.is_empty()
     }
 

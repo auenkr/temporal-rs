@@ -483,6 +483,11 @@ impl MutableState {
                 state_machine_tombstones: tombstones,
             });
         }
+        self.limit_tombstones();
+    }
+
+    pub(super) fn limit_tombstones(&mut self) {
+        let batches = &mut self.execution_info.sub_state_machine_tombstone_batches;
         let mut total: usize = batches
             .iter()
             .map(|batch| batch.state_machine_tombstones.len())
@@ -549,6 +554,7 @@ impl MutableState {
         self.visibility_updated = false;
         self.execution_state_updated = false;
         self.workflow_task_updated = false;
+        self.reset_state_updated = false;
         self.insert_tasks.clear();
         self.best_effort_delete_tasks.clear();
         self.namespaces.clear();

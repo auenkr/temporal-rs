@@ -230,7 +230,7 @@ impl MutableState {
         self.apply_activity_build_id_redirect(id, build_id, attributes.build_id_redirect_counter)
     }
 
-    fn apply_activity_build_id_redirect(
+    pub(super) fn apply_activity_build_id_redirect(
         &mut self,
         scheduled_event_id: i64,
         build_id: &str,
