@@ -21,8 +21,10 @@ modes described under [Tests](#tests).
 | Nexus endpoints | tested | tested | tested | not ported |
 | Visibility | not ported | not ported | not ported | not applicable |
 
-Not ported: the manager layer (serialization, history branches, size limits, retry, rate limit, metric
-and health wrappers), all visibility stores including Elasticsearch, Cassandra.
+The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported but not tested
+yet. Its rate limit, metric and health wrappers are not ported; `Interceptor` is the place for them.
+
+Not ported: all visibility stores including Elasticsearch, Cassandra.
 
 ## Design
 
@@ -36,6 +38,48 @@ and health wrappers), all visibility stores including Elasticsearch, Cassandra.
   the same rows. Check them against Go when changing a statement.
 - `queue_v2` metadata is a protobuf that the store itself modifies. If it contains unknown fields the
   store refuses to rewrite it.
+
+## Managers
+
+- Each manager is a struct over `Arc<dyn XStore>`. Every operation goes through `Calls::run`, which retries
+  (50 ms, factor 2, 2 attempts, on `Unavailable` and `DataLoss`) and calls the `Interceptor`.
+- Tasks are passed in and out serialized (`HistoryTasks`): the history service owns the task types.
+- Errors convert to `ServiceError` with `From`. Types of Go's persistence package become `Unknown`, as in
+  Go. The history service must convert those first, like `convertError` in `go/service/history/handler.go`.
+- The visibility manager trait is in its own crate, `temporal-persistence-visibility-manager`, without
+  implementations, to avoid a dependency cycle with search attributes.
+
+### Unknown fields
+
+prost drops fields that it does not know; Go keeps them. Whatever is read to be written back must stay in
+`Stored<T>`, which puts them back in `to_blob`.
+
+- Never write back the result of `into_message()` or `decode()`: it erases what a newer server wrote.
+- Unknown fields of a singular message or map value stay with the field or key, also if it was replaced.
+- An element of a repeated field that has unknown fields must stay unchanged, otherwise `to_blob` fails.
+- `Stored::encoded_len()` counts unknown fields, like `proto.Size`. `Message::encoded_len` does not.
+- JSON blobs must be canonical protobuf JSON without unknown fields. `TEMPORAL_TEST_DATA_ENCODING` is not
+  supported.
+- prost omits default keys and values in map entries and Go writes them, so sizes can differ by a few bytes.
+
+### Conditional updates
+
+- Namespace: call `get_metadata()` first, then `get_namespace`, and pass the version from `get_metadata()` as
+  `notification_version` to `update_namespace`. The version in the namespace's own row is that of its last
+  change and is not the expected version. A conflict is reported as `Unavailable`, as in Go.
+- Cluster metadata: `save_cluster_metadata` takes the version that was read, and returns false if an
+  immutable field would change.
+- Nexus endpoints: a version conflict that leaves the transaction is `Unavailable`.
+- Workflows: `db_record_version` is the version read plus one; `range_id` is that of the shard. The history
+  size in the request is increased only if the write succeeds.
+
+### Namespace and cluster metadata for `temporal-namespace`
+
+| Trait method | Manager call |
+|---|---|
+| `get_namespace(lookup)` | `MetadataManager::get_namespace`, with exactly one of `id` and `name`; a missing row is `NamespaceNotFound` |
+| `list_namespaces(size, token)` | `MetadataManager::list_namespaces(&PageRequest, true)`; the token is empty after the last page |
+| `list_cluster_metadata` | `ClusterMetadataManager::list_cluster_metadata(&PageRequest)` |
 
 ## Differences from Go
 
@@ -54,6 +98,9 @@ Behaviour that differs on purpose:
 - A new branch without tree info, and invalid UUIDs, return errors; Go panics.
 - A CHASM node with NULL data is read as `None`; Go returns an empty blob.
 - An encoding other than Proto3 and Json is an error on read. Go can write others, for example -1.
+- Managers return errors where Go panics: empty workflow event batches, version histories, a cycle of
+  history nodes, page tokens out of range.
+- CHASM nodes in Cassandra's single-blob format are `Unimplemented`.
 
 Configuration (`sql/config.rs`):
 
