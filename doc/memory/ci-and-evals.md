@@ -4,20 +4,62 @@ Nothing runs on development machines. All commands below use `gh`.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pushes to `main` and `worker/**`, pull requests, dispatch | `lint` (API pin, fmt, clippy with warnings denied), `test`, `proto-compat` |
-| `evals.yml` | same | Go baseline, candidate, comparison, negative check |
-| `lock.yml` | dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts the other two |
+| `ci.yml`, job `check` | pushes to `main` and `worker/**`, pull requests, dispatch | API pin, fmt, clippy with warnings denied, tests, protobuf comparison with Go |
+| `ci.yml`, job `evals` | after a green `check` | Calls `evals.yml`: Go baseline, candidate, comparison, negative check |
+| `evals.yml` | dispatch | The same by hand, with a choice of Go or Rust per service |
+| `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts CI |
 
-After changing dependencies, or when unsure about formatting:
+A push that changes a manifest starts `lock.yml` by itself. If it commits something, it starts CI for
+that commit, which cancels the run of the original push. Pull before you push again:
 
-    gh workflow run lock.yml --ref <branch>
     git pull --rebase
+
+For formatting alone, start it by hand with `gh workflow run lock.yml --ref <branch>`.
 
 Then check a run, including that the tests really ran:
 
     gh run list --branch <branch>
-    gh run watch <id> --exit-status
+    gh run watch <id> --interval 60 --exit-status
     gh run view <id> --log | grep 'test result'
+
+All workers share the runners and one GitHub API limit of 5000 requests per hour. Poll every 60 seconds
+or slower, with one watch per worker. On HTTP 403, read the message and the `retry-after` and
+`x-ratelimit-*` headers (`gh api -i rate_limit`): a secondary limit, caused by many requests in a short
+time, clears much sooner than the hourly one. `git push` and `git fetch` still work meanwhile.
+
+### What a run checks
+
+Runs on `main` check everything. Runs on other branches compare the branch with its merge base on main
+(`.github/scripts/affected.py`) and check:
+
+- clippy and tests of the crates that differ, also through `Cargo.lock` or `[workspace.dependencies]`,
+  and of all crates that depend on them;
+- the protobuf comparison and the harness tests if `temporal-proto` or `evals/` is affected;
+- the evals if `temporal-server`, `evals/` or `evals.yml` is affected;
+- everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
+
+A crate that reads files outside its own directory, other than from `go/` and `rust/third_party/`, needs
+a dependency on the crate that owns them or a rule in the script.
+
+The comparison is with main and not with the previous push, because a small push would otherwise replace
+a failed run with a green one that checked less.
+
+Pushes that only change `doc/` or `*.md` start no run on any branch.
+
+### When a commit may go to main
+
+**A commit needs a complete green run of everything relevant before it reaches main. Skipped is not
+passed.**
+
+- The branch must contain the current `origin/main`. Otherwise the crates that the run left out were
+  never tested together with it.
+- The summary of the run lists what it checked. A job or step shown as skipped, and a crate that is not
+  listed, has no result from this run. That is fine only if the branch does not affect it.
+- `evals` is also skipped when `check` fails. The run is green only if `check` is.
+- A commit without a run, because its push only changed docs, has the result of the closest ancestor
+  with a run, if only `doc/` and `*.md` differ between the two (`git diff --stat <tested> HEAD`).
+- Branches test only a part of the workspace, with only the crate features that this part turns on. Look
+  at the run on main after landing. If it fails, fixing it comes before other work.
 
 ## Evals
 
@@ -30,7 +72,7 @@ To run with Rust services:
 
     gh workflow run evals.yml --ref <branch> -f matching=rust -f iterations=20
 
-The baseline is always Go. On pushes the candidate is Go too, which shows the noise between two
+The baseline is always Go. In CI the candidate is Go too, which shows the noise between two
 identical runs. Results are in the job summary and in the `evals` artifact: `baseline.json`,
 `candidate.json`, `negative/<service>/result.json` and a log per server process.
 
@@ -60,7 +102,7 @@ New scenarios go into `evals/internal/scenarios`.
 - The gRPC health check names of history, matching and worker are not their service names: Go registers
   `temporal.api.workflowservice.v1.HistoryService`, `...MatchingService` and `...WorkerService`.
   Rust must register the same names.
-- Pushes made with `GITHUB_TOKEN` do not trigger workflows, so `lock.yml` dispatches CI and evals.
+- Pushes made with `GITHUB_TOKEN` do not trigger workflows, so `lock.yml` dispatches CI.
 - A workflow can only be dispatched on a branch that contains its file; rebase older branches first.
 - On `main`, a running workflow is not cancelled by a newer push, but a queued one is replaced. A
   commit in the middle of several quick pushes may therefore have no result of its own.

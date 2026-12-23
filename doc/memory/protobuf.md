@@ -17,7 +17,7 @@ generated from temporalio/api, which temporalio/api-go pins as its submodule `pr
 `v1.64.6-0.20261214192202-870a9983c75f` this is temporalio/api
 `13ddbfdd06c1d987be9e07c2820150f6500b5655`.
 
-After moving the `go/` submodule, run `.github/scripts/check-api-pin.sh` in CI (the lint job does).
+After moving the `go/` submodule, run `.github/scripts/check-api-pin.sh` in CI (every run does).
 If it fails, it prints the temporalio/api commit to check out in the submodule.
 
 ## Generated code
@@ -71,7 +71,7 @@ Recommended approach (a proposal, not implemented):
 ## Differential test
 
 `evals/cmd/protodiff` (Go) and `rust/crates/temporal-proto/tests/go_compat.rs`, run by the
-`proto-compat` job in CI:
+step "Compare protobuf encodings with Go" in CI:
 
 1. Go encodes generated messages of every Temporal message type (empty, zero values with explicit
    presence, all fields with every top-level oneof alternative, random subsets) and hand-written cases.

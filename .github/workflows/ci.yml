@@ -1,9 +1,12 @@
+# See doc/memory/ci-and-evals.md for what a green run means.
 name: CI
 
 on:
   push:
     branches: [main, "worker/**"]
+    paths-ignore: ["doc/**", "**.md"]
   pull_request:
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -22,45 +25,12 @@ defaults:
     working-directory: rust
 
 jobs:
-  lint:
+  # One job, because each further one pays again for a runner, the checkout and the cache.
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - name: Check that the API protos match go.mod
-        run: ../.github/scripts/check-api-pin.sh
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - run: rustup toolchain install --no-self-update
-      - run: cargo fmt --all --check
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - run: cargo build --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
-        # A hanging test must not hold up the queue on main.
-        timeout-minutes: 10
-
-  proto-compat:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    outputs:
+      evals: ${{ steps.affected.outputs.evals }}
     env:
       PROTODIFF_DIR: ${{ github.workspace }}/protodiff
     steps:
@@ -68,25 +38,81 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - run: rustup toolchain install --no-self-update
+      - name: Find out what the branch affects
+        id: affected
+        working-directory: .
+        env:
+          LIMITED: ${{ github.ref != 'refs/heads/main' }}
+        run: |
+          set -o pipefail
+          base=
+          if [ "$LIMITED" = true ]; then
+            base=origin/main
+            git fetch --quiet --unshallow --no-recurse-submodules origin \
+              "$(git rev-parse HEAD)" +refs/heads/main:refs/remotes/origin/main
+          fi
+          .github/scripts/affected.py $base | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: "Temporary: decisions for past commits"
+        working-directory: .
+        run: |
+          for range in "d7c9a8f 4a83221" "4a83221 8828b1c" "8828b1c c6e9791" "a2ce3e6 8fdf65d" "f1afb80 436d61f"; do
+            echo "=== $range"; git diff --stat ${range/ /...} | tail -1
+            GITHUB_OUTPUT=/dev/stdout .github/scripts/affected.py $range
+          done
+      - name: Check that the API protos match go.mod
+        run: ../.github/scripts/check-api-pin.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Install the Rust toolchain
+        if: ${{ !cancelled() }}
+        run: rustup toolchain install --no-self-update
+      # From here on, a failure does not hide the results of the steps after it.
+      - name: Formatting
+        if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !cancelled() }}
         with:
           workspaces: rust
+      - name: Clippy
+        if: ${{ !cancelled() && steps.affected.outputs.packages != '' }}
+        env:
+          PACKAGES: ${{ steps.affected.outputs.packages }}
+        run: cargo clippy $PACKAGES --all-targets --locked -- -D warnings
+      - name: Build
+        id: build
+        if: ${{ !cancelled() && steps.affected.outputs.packages != '' }}
+        env:
+          PACKAGES: ${{ steps.affected.outputs.packages }}
+        run: cargo build $PACKAGES --all-targets --locked
+      - name: Test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          PACKAGES: ${{ steps.affected.outputs.packages }}
+        run: cargo test $PACKAGES --locked
+        # A hanging test must not hold up the queue on main.
+        timeout-minutes: 10
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
         with:
           go-version-file: evals/go.mod
           cache-dependency-path: evals/go.sum
       - name: Check and test the Go harness
+        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
         working-directory: evals
         run: |
           test -z "$(gofmt -l . | tee /dev/stderr)"
           go vet ./...
           go test -v ./...
-      - name: Encode messages with Go
-        working-directory: evals
-        run: go run ./cmd/protodiff generate -dir "$PROTODIFF_DIR"
-      - name: Decode with Rust, compare and encode
-        run: cargo test -p temporal-proto --test go_compat --locked -- --ignored --nocapture
-      - name: Decode the Rust encodings with Go and compare
-        working-directory: evals
-        run: go run ./cmd/protodiff verify -dir "$PROTODIFF_DIR"
+      - name: Compare protobuf encodings with Go
+        if: ${{ !cancelled() && steps.affected.outputs.proto == 'true' }}
+        run: |
+          (cd ../evals && go run ./cmd/protodiff generate -dir "$PROTODIFF_DIR")
+          cargo test -p temporal-proto --test go_compat --locked -- --ignored --nocapture
+          (cd ../evals && go run ./cmd/protodiff verify -dir "$PROTODIFF_DIR")
+
+  # Shown as skipped if the checks fail or the branch cannot change the result.
+  evals:
+    needs: check
+    if: needs.check.outputs.evals == 'true'
+    uses: ./.github/workflows/evals.yml
