@@ -72,6 +72,8 @@ mod tests {
     #[test]
     fn lists_methods() {
         assert_eq!(METHODS.len(), 123 + 15 + 52);
-        assert!(METHODS.contains(&"/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo"));
+        assert!(
+            METHODS.contains(&"/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo")
+        );
     }
 }
