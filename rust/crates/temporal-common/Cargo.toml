@@ -9,9 +9,22 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+farmhash = "1.1.5"
 libyaml-safer = "0.3"
+prost = { workspace = true }
+prost-types = { workspace = true }
+rand = "0.9"
 serde_json = "1"
+temporal-proto = { workspace = true }
 thiserror = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "tracing-log"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
