@@ -58,7 +58,8 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 |---|---|---|
 | `common/membership` | M1 | `temporal-membership`, `temporal-tchannel` |
 | `common/config`, `common/dynamicconfig` | M2 | `temporal-config`, `temporal-dynamicconfig` |
-| `common/{quotas,tqid,cache,locks,headers,tasktoken,payload,failure,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/{quotas,tqid,cache,locks,headers,tasktoken,payload,failure,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/rpc` | M2 | `temporal-rpc` |
 | `common/persistence` with `visibility/manager`, version histories, serialization | M3 | `temporal-persistence*` |
 | `common/namespace` with `nsregistry`, `common/cluster` | M5 | `temporal-namespace` |
 | `common/worker_versioning` | M4 | `temporal-worker-versioning` |
@@ -66,6 +67,8 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 | `common/searchattribute` with `sadefs` | M1, after membership | `temporal-searchattribute` |
 | `chasm` framework, `common/persistence/transitionhistory` | M6 | `temporal-chasm` |
 | `common/checksum` | M6 | `temporal-history` |
+| `common/{links,callbacks,priorities}`, defaults of `common/enums`, request and time-skipping validation of `chasm/lib/workflow` | M5 | `temporal-validation` |
+| `common/nexus` with `nexusrpc` | M5 | `temporal-nexus` |
 
 ## Work queue
 
@@ -93,3 +96,6 @@ Everything from M1 onward. In addition, from M0:
 - M3 skips in the Go persistence suites: `TestListConcreteExecutions` (Go's SQL stores do not implement it) and `TestRenameNamespaceCassandra` (Cassandra only). Suites that do not run at all are in [persistence.md](persistence.md).
 - Protobuf compatibility is tested on encoded messages, not yet with gRPC calls between Go and Rust.
 - Evals cover PostgreSQL only, with one process per service.
+- `temporal-namespace` always polls. The watch mode of Go's registry (`WatchNamespaces`) is not ported.
+  Behavior is the same as Go today: `metadataManagerImpl.WatchNamespaces`
+  (`go/common/persistence/metadata_manager.go:265`) always returns `ErrWatchNotSupported`, so Go polls too.

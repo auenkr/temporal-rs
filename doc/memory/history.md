@@ -129,6 +129,14 @@ The passive policy generates no events, no version history items and no replicat
   in between is safe because processing a task twice is safe.
 - Standby queues wait until replication has caught up, and give up after a delay.
 
+For the queue stage (M6.4), from the persistence layer (M3, on `wip/m3-persistence` when this was
+written, so check the names again; details in persistence.md):
+
+- `PersistenceError::UnknownFieldsConflict` is terminal: a stored message with unknown fields in a
+  repeated element could not be written back safely. Send the task to the DLQ and do not retry it. API
+  handlers return it as an error. Never drop the fields and continue.
+- The history service must run `DlqMetricsEmitter`.
+
 ## Workflow tasks
 
 - At most one is pending. States: none, scheduled, started. The attempt counts failures.
@@ -290,10 +298,20 @@ Marked `TODO(shared)` in the source. Remove each when its replacement is on main
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
 | `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
+| `shared/namespace.rs` | `temporal-namespace` | M5 |
+| `shared/search_attributes.rs` | `temporal-searchattribute` | M1 |
 | `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
 
-Mutable state will also need the names and the value encoding of `common/searchattribute` (M1,
-`temporal-searchattribute`).
+## Hashes
+
+Use `temporal_common::shard::workflow_shard` for shard IDs and `temporal_common::farm` for every other
+FarmHash, never the `farmhash` crate directly: version 1.1.5 differs from Go for some key lengths.
+Go uses `farm.Fingerprint32` in these places, all in later stages:
+
+- `chasm/registrable_component.go` (`GenerateTypeID`): component and task type IDs. They are
+  **persisted**, so they must match exactly.
+- `service/history/replication/fx.go` (slot of a low priority task) and `sequential_queue.go`.
+- `service/history/notification/timeskipping_notifier.go`.
 
 ## Status and gaps
 
@@ -305,7 +323,7 @@ Mutable state will also need the names and the value encoding of `common/searcha
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
-- Metrics are missing: activity payload size, notifier.
+- Metrics are missing: activity payload size, notifier, everything in mutable state.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
   Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow
   for exactly this cause, not for a general tolerance.
@@ -323,3 +341,5 @@ Mutable state will also need the names and the value encoding of `common/searcha
   returned. Only a real `NamespaceNotFound` selects the default retention.
 - When M3's crate is on main: a record with unknown fields survives a full read, change and write of
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
+- With the CHASM registry: compare the type IDs of all registered components and tasks between Go and
+  Rust.

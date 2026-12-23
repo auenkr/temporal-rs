@@ -13,6 +13,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 crc32fast = "1"
 prost = { workspace = true }
 prost-types = { workspace = true }
+serde = { workspace = true }
 temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
 temporal-proto = { workspace = true }
