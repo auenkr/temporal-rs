@@ -29,6 +29,20 @@ Strategy: replace one service at a time and test it against the remaining Go ser
   fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
+## Work queue
+
+Six workers run in parallel. The orchestrator checks a finished worker's CI logs, then assigns the
+first item whose dependencies are met. If none is ready, split a running milestone by crate.
+
+1. History: shard controller, engine and API handlers (after the M6 core and M3 PostgreSQL)
+2. History: queue processing and the transfer, timer, visibility, outbound and archival executors
+3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework in M6
+4. M7 worker: evaluate the Rust SDK for system workflows and replay of Go histories, then port them
+5. M8 tools: schema tools and `tdbg`
+6. History: NDC and replication, then multi-cluster evals
+7. Archivers (`go/common/archiver`)
+8. Full 16-combination matrix, Go functional tests, load and failure tests, performance comparison
+
 ## Known gaps
 
 Everything from M1 onward. In addition, from M0:
