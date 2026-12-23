@@ -22,6 +22,9 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+#[path = "../../temporal-tchannel/tests/limit/mod.rs"]
+mod limit;
+
 const SERVICE: ServiceName = ServiceName::Matching;
 const GRPC_PORT: u16 = 7235;
 
@@ -167,6 +170,7 @@ async fn soon<T>(future: impl Future<Output = T>) -> T {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hosts_drain_and_leave() {
+    let _limit = limit::seconds(120);
     let store = Store::open();
     let a = Host::started([127, 20, 0, 1], &store).await;
     let b = Host::started([127, 20, 0, 2], &store).await;
@@ -219,6 +223,7 @@ async fn hosts_drain_and_leave() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hosts_join_and_leave_as_scheduled() {
+    let _limit = limit::seconds(120);
     let store = Store::open();
     let a = Host::started([127, 20, 1, 1], &store).await;
     let align = Duration::from_secs(4);
@@ -284,6 +289,7 @@ async fn hosts_join_and_leave_as_scheduled() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn eviction_before_the_start_prevents_joining() {
+    let _limit = limit::seconds(120);
     let store = Store::open();
     let a = Host::started([127, 20, 2, 1], &store).await;
     let b = Host::new([127, 20, 2, 2], &store, |_| {}).await;
@@ -310,6 +316,7 @@ async fn during_bootstrap(net: u8) -> (Host, Host, Arc<Store>, tokio::task::Join
 
 #[tokio::test(flavor = "multi_thread")]
 async fn eviction_during_bootstrap_prevents_joining() {
+    let _limit = limit::seconds(120);
     let (a, b, store, start) = during_bootstrap(3).await;
     let leave = SystemTime::now() + Duration::from_secs(1);
     let wait = b.monitor.evict_self_at(leave, Duration::ZERO).await;
@@ -335,6 +342,7 @@ async fn eviction_during_bootstrap_prevents_joining() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_during_bootstrap_ends_the_start() {
+    let _limit = limit::seconds(120);
     let (a, b, _store, start) = during_bootstrap(4).await;
     b.stop().await;
     soon(start).await.unwrap();
@@ -347,6 +355,7 @@ async fn stopping_during_bootstrap_ends_the_start() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bootstrapping_is_retried() {
+    let _limit = limit::seconds(120);
     let store = Store::open();
     let gone = Host::new([127, 20, 5, 9], &store, |_| {}).await;
     // The only other host in the table does not answer, and one answer is required.

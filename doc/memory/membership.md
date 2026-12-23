@@ -147,3 +147,6 @@ Not ported:
 - Go returns ring members in map order: compare them as a set.
 - Seen on CI: a graceful leave reaches every node in about 1 s, a crash in about 5 s, and a partition heals in 0.5
   to 18 s, since healing is random.
+- Network tests start with `let _limit = limit::seconds(n);` (`temporal-tchannel/tests/limit/`), which ends the test
+  process with a message when a test hangs. When a test plays the peer by hand, wait first for the side that can
+  report an error: a TChannel test once hung waiting for a frame after the call that should have sent it had failed.

@@ -29,6 +29,9 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 
+#[path = "../../temporal-tchannel/tests/limit/mod.rs"]
+mod limit;
+
 const MEMBERSHIP_PORT: u16 = 6934;
 const HISTORY: u16 = 7234;
 const MATCHING: u16 = 7235;
@@ -325,6 +328,7 @@ fn incarnation(stats: &Value, ip: &str) -> i64 {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn rust_joins_go() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("rust_joins_go", "127.30.1");
     let mut nodes = vec![cluster.start(Go, "history", 1).await];
     nodes.push(cluster.start(Rust, "history", 2).await);
@@ -334,6 +338,7 @@ async fn rust_joins_go() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn go_joins_rust() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("go_joins_rust", "127.30.2");
     let mut nodes = vec![cluster.start(Rust, "history", 1).await];
     nodes.push(cluster.start(Go, "history", 2).await);
@@ -343,6 +348,7 @@ async fn go_joins_rust() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn separate_app_name() {
+    let _limit = limit::seconds(600);
     let mut cluster = Cluster::new("separate_app_name", "127.30.3");
     cluster.settings = json!({"cluster_id": "e2a4c1a8"});
     let mut nodes = vec![cluster.start(Go, "matching", 1).await];
@@ -353,6 +359,7 @@ async fn separate_app_name() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn leaving_crashing_and_restarting() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("leaving_crashing_and_restarting", "127.30.4");
     // All at once, so they find each other in any order.
     let mut nodes = join_all([
@@ -409,6 +416,7 @@ async fn leaving_crashing_and_restarting() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn hanging_nodes_return() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("hanging_nodes_return", "127.30.5");
     let mut nodes = Vec::new();
     for (host, kind) in [(1, Go), (2, Rust), (3, Go), (4, Rust)] {
@@ -434,6 +442,7 @@ async fn hanging_nodes_return() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn draining() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("draining", "127.30.6");
     let mut nodes = Vec::new();
     for (host, kind) in [(1, Go), (2, Rust), (3, Go), (4, Rust)] {
@@ -516,6 +525,7 @@ async fn follow(nodes: &mut [Node], address: &str) -> usize {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn gradual_changes() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("gradual_changes", "127.30.7");
     let mut nodes = Vec::new();
     for (host, kind) in [(1, Go), (2, Rust)] {
@@ -589,6 +599,7 @@ fn certificates(dir: &std::path::Path) -> TlsOptions {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn tls() {
+    let _limit = limit::seconds(600);
     let mut cluster = Cluster::new("tls", "127.30.8");
     let options = ChannelOptions {
         tls: Some(certificates(&cluster.dir)),
@@ -614,6 +625,7 @@ async fn tls() {
 #[tokio::test]
 #[ignore = "needs the Go node"]
 async fn large_membership() {
+    let _limit = limit::seconds(600);
     let cluster = Cluster::new("large_membership", "127.30.9");
     let mut nodes = Vec::new();
     for (host, kind) in [(1, Go), (2, Rust)] {
@@ -665,6 +677,7 @@ async fn large_membership() {
 #[tokio::test]
 #[ignore = "needs the Go node and network namespaces"]
 async fn network_partition() {
+    let _limit = limit::seconds(600);
     let user = env::var("USER").unwrap();
     let route = |host: u8, action: &str, to: u8| {
         let namespace = format!("ring{host}");
@@ -806,6 +819,7 @@ fn cluster_metadata(database: &str) -> ClusterMetadata {
 #[tokio::test]
 #[ignore = "needs a Temporal server and its database"]
 async fn real_server() {
+    let _limit = limit::seconds(600);
     async fn wait(what: &str, check: impl AsyncFn() -> bool) {
         let start = Instant::now();
         while !check().await {
