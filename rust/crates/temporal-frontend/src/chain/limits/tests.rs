@@ -146,7 +146,11 @@ async fn limits_namespaces_separately() {
     assert!(!check(START, "a").await);
     assert!(check(START, "b").await);
     let list = "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions";
+    // Even a limit of zero has a burst of one, as in Go.
+    assert!(check(list, "c").await);
     assert!(!check(list, "c").await);
+    // Other APIs have their own limit.
+    assert!(check(START, "c").await);
     for _ in 0..3 {
         assert!(check(START, "").await);
     }

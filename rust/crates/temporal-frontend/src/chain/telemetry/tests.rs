@@ -31,7 +31,7 @@ fn actions(method: &str, request: &dyn ApiRequest, response: &dyn Any) -> Vec<St
     capture
         .named("action")
         .into_iter()
-        .map(|r| r.tags["action"].clone())
+        .map(|r| r.tags["action_type"].clone())
         .collect()
 }
 

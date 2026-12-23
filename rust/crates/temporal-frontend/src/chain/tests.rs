@@ -47,8 +47,10 @@ async fn present(
 }
 
 fn no_mask() -> (&'static str, temporal_dynamicconfig::Value) {
-    (keys::FRONTEND_MASK_INTERNAL_ERROR_DETAILS.key(),
-        temporal_dynamicconfig::Value::Bool(false))
+    (
+        keys::FRONTEND_MASK_INTERNAL_ERROR_DETAILS.key(),
+        temporal_dynamicconfig::Value::Bool(false),
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -219,8 +221,19 @@ async fn keeps_details_of_exhausted_resources() {
             0.into(),
         ),
     ];
-    // This one is from the rate limit itself.
-    let limited = present(&settings, ServiceError::internal("not called")).await;
+    // This one is from the rate limit itself, which lets one request through.
+    let (chain, _) = Setup {
+        config: config(&settings),
+        ..Default::default()
+    }
+    .chain();
+    let start = || {
+        chain.unary(START, start_request(), |_| async {
+            Ok(Response::new(StartWorkflowExecutionResponse::default()))
+        })
+    };
+    start().await.unwrap();
+    let limited = start().await.unwrap_err();
     let long = "long resource exhausted message ".repeat(10);
     let truncated = present(&settings[..1], exhausted(&long)).await;
     assert_eq!(limited.message(), "namespace rate limit exceeded");
