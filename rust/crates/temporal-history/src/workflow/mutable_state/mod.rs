@@ -5,6 +5,7 @@
 //! halfway, so the caller must drop it and load the run again.
 
 mod activities;
+mod chain;
 mod children;
 mod close;
 mod external;
@@ -25,6 +26,7 @@ mod workflow_task;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use temporal_chasm::transition_history;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_proto::temporal::api::common::v1::Payload;
@@ -41,6 +43,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 pub use temporal_namespace::Namespace;
 
 pub use self::activities::ActivityStart;
+pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
 pub use self::sticky::StickyClearReason;
 pub use self::transaction::TransactionPolicy;
@@ -80,6 +83,14 @@ pub trait Shard: Send + Sync {
     /// The cluster that writes events with this version. Local namespaces are always active in the
     /// current cluster.
     fn cluster_name_for_failover_version(&self, is_global: bool, version: i64) -> String;
+    /// The token of a new history branch without ancestors, in a tree of its own.
+    fn new_history_branch(
+        &self,
+        workflow: &WorkflowKey,
+        run_timeout: Duration,
+        execution_timeout: Duration,
+        retention: Duration,
+    ) -> Result<Bytes>;
     /// A random number in `0.0..1.0`.
     fn random(&self) -> f64;
 }
@@ -123,6 +134,7 @@ pub struct Settings {
     pub replication_multiple_batches: bool,
     pub enable_principal_propagation: bool,
     pub external_payloads_enabled: bool,
+    pub workflow_id_reuse_minimal_interval: Duration,
 }
 
 impl Default for Settings {
@@ -157,6 +169,7 @@ impl Default for Settings {
             replication_multiple_batches: false,
             enable_principal_propagation: false,
             external_payloads_enabled: true,
+            workflow_id_reuse_minimal_interval: Duration::from_secs(1),
         }
     }
 }

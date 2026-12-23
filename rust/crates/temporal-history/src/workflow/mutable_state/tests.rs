@@ -1,3 +1,4 @@
+mod chain;
 mod changes;
 mod close;
 mod pending;
@@ -75,6 +76,16 @@ impl Shard for TestShard {
     fn cluster_name_for_failover_version(&self, _: bool, version: i64) -> String {
         let cluster = if version % 10 == 2 { "standby" } else { "active" };
         cluster.to_owned()
+    }
+
+    fn new_history_branch(
+        &self,
+        workflow: &WorkflowKey,
+        _: Duration,
+        _: Duration,
+        _: Duration,
+    ) -> Result<Bytes> {
+        Ok(format!("branch of {}", workflow.run_id).into())
     }
 
     fn random(&self) -> f64 {
