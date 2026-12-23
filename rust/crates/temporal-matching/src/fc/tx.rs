@@ -283,7 +283,7 @@ impl LimiterTx for RealLimiterTx {
             } => {
                 let slot_id = slot_id.clone();
                 self.limiter
-                    .reserve(slot_id, owner.clone(), config.clone(), deadline)
+                    .reserve(slot_id, owner.clone(), *config, deadline)
                     .await
             }
             Kind::Local(_) => Ok(()),

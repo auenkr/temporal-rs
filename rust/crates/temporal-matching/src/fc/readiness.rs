@@ -201,7 +201,7 @@ impl Readiness {
                     match &limiter.config {
                         LimiterConfig::Concurrency(config) => handle.concurrency_tx(
                             priority,
-                            config.clone().map(|c| (c, limiter.config_version)),
+                            config.map(|c| (c, limiter.config_version)),
                             task.slot_owner(),
                         ),
                         LimiterConfig::LocalRate(params) => handle.local_tx(priority, *params),
