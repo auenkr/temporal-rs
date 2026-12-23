@@ -23,6 +23,8 @@ sqlx = { version = "0.8.6", default-features = false, features = [
     "sqlite",
     "chrono",
 ] }
+temporal-common = { path = "../temporal-common" }
+temporal-config = { path = "../temporal-config" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }
 tracing.workspace = true

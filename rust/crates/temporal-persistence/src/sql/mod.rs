@@ -1,11 +1,13 @@
 //! The SQL stores (`go/common/persistence/sql`), shared by PostgreSQL, MySQL and SQLite.
 
 mod cluster_metadata;
+mod config;
 mod current_execution;
-mod db;
+pub mod db;
 mod execution;
 mod execution_maps;
 mod execution_tasks;
+mod factory;
 mod history;
 mod namespace;
 mod nexus;
@@ -15,3 +17,6 @@ mod shard;
 mod task;
 mod task_queue_id;
 mod user_data;
+
+pub use config::{DbKind, connect};
+pub use factory::SqlFactory;
