@@ -977,7 +977,73 @@ impl Decode for AnyMap {
     }
 }
 
-/// Renders a decoded value as JSON keyed by YAML names, for comparison with Go.
+/// Writes JSON data as block-style YAML with the four-space indentation Go uses. The result decodes
+/// to the same values as Go's output, although quoting may differ.
+pub fn to_string(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_block(&mut out, value, 0);
+    out
+}
+
+fn write_block(out: &mut String, value: &serde_json::Value, indent: usize) {
+    use serde_json::Value as Json;
+    let nested = |v: &Json| match v {
+        Json::Array(l) => !l.is_empty(),
+        Json::Object(m) => !m.is_empty(),
+        _ => false,
+    };
+    let pad = " ".repeat(indent);
+    match value {
+        Json::Object(m) if !m.is_empty() => {
+            for (key, value) in m {
+                out.push_str(&pad);
+                out.push_str(&plain_or_quoted(key));
+                out.push(':');
+                if nested(value) {
+                    out.push('\n');
+                    write_block(out, value, indent + 4);
+                } else {
+                    out.push(' ');
+                    write_block(out, value, 0);
+                }
+            }
+        }
+        Json::Array(l) if !l.is_empty() => {
+            for value in l {
+                out.push_str(&pad);
+                out.push('-');
+                if nested(value) {
+                    let mut item = String::new();
+                    write_block(&mut item, value, indent + 2);
+                    out.push(' ');
+                    out.push_str(&item[indent + 2..]);
+                } else {
+                    out.push(' ');
+                    write_block(out, value, 0);
+                }
+            }
+        }
+        Json::String(s) => {
+            out.push_str(&plain_or_quoted(s));
+            out.push('\n');
+        }
+        other => {
+            out.push_str(&other.to_string());
+            out.push('\n');
+        }
+    }
+}
+
+fn plain_or_quoted(s: &str) -> String {
+    let plain = s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+        && matches!(resolve("", s), Ok((tag, _)) if tag == "!!str")
+        // Booleans of YAML 1.1, which Go also quotes.
+        && !["y", "n", "yes", "no", "on", "off"].contains(&s.to_ascii_lowercase().as_str());
+    if plain { s.to_owned() } else { serde_json::Value::from(s).to_string() }
+}
+
+/// Renders a decoded value as JSON with the names and duration format of Go's YAML output.
 pub trait ToJson {
     fn to_json(&self) -> serde_json::Value;
 }
@@ -996,7 +1062,7 @@ to_json!(bool, String, i32, i64, u32, u64, f64);
 
 impl ToJson for Duration {
     fn to_json(&self) -> serde_json::Value {
-        self.0.into()
+        self.to_string().into()
     }
 }
 
@@ -1194,6 +1260,18 @@ mod tests {
                 wait: Duration::ZERO
             }
         );
+    }
+
+    #[test]
+    fn writes_yaml_that_reads_back() {
+        let json = serde_json::json!({
+            "a": {"b": [1, "2", "yes", "x: y", "", "10s"], "empty": {}, "none": null},
+            "list": [{"k": "v", "l": [true, 1.5]}, [1, [2]], []],
+            "1": "line\nbreak \"q\" #",
+        });
+        let text = to_string(&json);
+        assert!(text.contains("\na:\n    b:\n        - 1\n"), "{text}");
+        assert_eq!(from_str::<Value>(&text).unwrap().to_json(), json, "{text}");
     }
 
     #[test]

@@ -223,14 +223,14 @@ pub fn parse(text: &str) -> Result<Vec<Node>> {
     };
     let (nodes, end) = parser.nodes()?;
     match end {
-        End::Eof => Ok(nodes),
-        End::End => Err((parser.line, "unexpected {{end}}".to_owned())),
-        End::Else(_) => Err((parser.line, "unexpected {{else}}".to_owned())),
+        Terminator::Eof => Ok(nodes),
+        Terminator::End => Err((parser.line, "unexpected {{end}}".to_owned())),
+        Terminator::Else(_) => Err((parser.line, "unexpected {{else}}".to_owned())),
     }
 }
 
 /// What terminated a list of nodes.
-enum End {
+enum Terminator {
     Eof,
     End,
     /// Tokens after `else`.
@@ -249,7 +249,7 @@ impl Parser {
         Err((self.line, message.into()))
     }
 
-    fn nodes(&mut self) -> Result<(Vec<Node>, End)> {
+    fn nodes(&mut self) -> Result<(Vec<Node>, Terminator)> {
         let mut nodes = Vec::new();
         while let Some(item) = self.items.next() {
             let (tokens, line) = match item {
@@ -270,9 +270,9 @@ impl Parser {
                 _ => String::new(),
             };
             match keyword.as_str() {
-                "end" if tokens.len() == 1 => return Ok((nodes, End::End)),
+                "end" if tokens.len() == 1 => return Ok((nodes, Terminator::End)),
                 "end" => return self.error("unexpected token in end"),
-                "else" => return Ok((nodes, End::Else(tokens.into_iter().skip(1).collect()))),
+                "else" => return Ok((nodes, Terminator::Else(tokens.into_iter().skip(1).collect()))),
                 "if" | "with" | "range" => {
                     nodes.push(self.control(&keyword, tokens.into_iter().skip(1).collect())?);
                 }
@@ -282,7 +282,7 @@ impl Parser {
                 _ => nodes.push(Node::Action(self.pipeline(&tokens, false)?)),
             }
         }
-        Ok((nodes, End::Eof))
+        Ok((nodes, Terminator::Eof))
     }
 
     fn control(&mut self, keyword: &str, tokens: Vec<Lexed>) -> Result<Node> {
@@ -292,17 +292,17 @@ impl Parser {
         let (then, end) = self.nodes()?;
         let mut otherwise = Vec::new();
         match end {
-            End::Eof => return Err((line, format!("unexpected EOF: {keyword} has no end"))),
-            End::End => {}
-            End::Else(tokens) if tokens.is_empty() => {
+            Terminator::Eof => return Err((line, format!("unexpected EOF: {keyword} has no end"))),
+            Terminator::End => {}
+            Terminator::Else(tokens) if tokens.is_empty() => {
                 let (nodes, end) = self.nodes()?;
-                if !matches!(end, End::End) {
+                if !matches!(end, Terminator::End) {
                     return self.error("expected end; found another else or EOF");
                 }
                 otherwise = nodes;
             }
             // `{{else if}}` nests in the else branch and shares its `{{end}}`.
-            End::Else(mut tokens) => {
+            Terminator::Else(mut tokens) => {
                 let nested = match &tokens[0].token {
                     Token::Word(word) if word == keyword && keyword != "range" => word.clone(),
                     _ => return self.error("unexpected token in else"),

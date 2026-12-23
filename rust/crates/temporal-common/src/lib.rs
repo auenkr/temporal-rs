@@ -1,6 +1,7 @@
-//! Shared building blocks for the Rust Temporal services: the port of `go/common`.
-//!
-//! `doc/memory/common.md` lists which Go packages live here, which were replaced by a crate, and
-//! which are still missing.
+//! Libraries shared by the Temporal services, with the observable behaviour of `common/` in the Go
+//! server. See `doc/memory/common.md` for the Go packages covered here.
 
 pub mod go;
+pub mod log;
+pub mod metrics;
+pub mod primitives;
