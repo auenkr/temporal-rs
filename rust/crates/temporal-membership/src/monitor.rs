@@ -438,6 +438,10 @@ impl Monitor for RingpopMonitor {
             state.evicted = true;
             (state.node.clone(), state.joined)
         };
+        // Before leaving, so that this host does not report its own removal to its listeners.
+        for resolver in self.resolvers.values() {
+            resolver.stop();
+        }
         let Some(node) = node else {
             return;
         };
@@ -553,7 +557,7 @@ pub(crate) fn with_port(address: &str, port: i64) -> Option<String> {
 }
 
 /// The first multiple of `align` since the epoch that is after `time`.
-fn next_aligned(time: SystemTime, align: Duration) -> SystemTime {
+pub(crate) fn next_aligned(time: SystemTime, align: Duration) -> SystemTime {
     let align = align.as_nanos();
     let elapsed = unix_nanos(time).max(0) as u128;
     let next = (elapsed / align + 1) * align;

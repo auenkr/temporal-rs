@@ -1,0 +1,42 @@
+package ringpop
+
+import (
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/membership"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/encryption"
+)
+
+// InteropMonitor builds a monitor in the same way as MembershipModule does.
+func InteropMonitor(
+	cfg *config.Membership,
+	service primitives.ServiceName,
+	ports config.ServicePortMap,
+	logger log.Logger,
+	store persistence.ClusterMetadataManager,
+	rpc *config.RPC,
+	tls encryption.TLSConfigProvider,
+	dc *dynamicconfig.Collection,
+) (m membership.Monitor, stop func(), err error) {
+	f, err := newFactory(factoryParams{
+		Config:          cfg,
+		ServiceName:     service,
+		ServicePortMap:  ports,
+		Logger:          logger,
+		MetadataManager: store,
+		RPCConfig:       rpc,
+		TLSFactory:      tls,
+		DC:              dc,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	mon := f.getMonitor()
+	return mon, func() {
+		mon.Stop()
+		f.closeTChannel()
+	}, nil
+}
