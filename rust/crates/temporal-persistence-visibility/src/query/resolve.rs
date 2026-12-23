@@ -67,3 +67,169 @@ pub fn resolve_alias(
         ))),
     }
 }
+
+/// The cases of `resolve_test.go`.
+#[cfg(test)]
+mod tests {
+    use IndexedValueType::{Bool, Datetime, Int, Keyword, KeywordList};
+    use temporal_common::error::ServiceError;
+    use temporal_searchattribute::{
+        NoopMapper,
+        testing::{TestMapper, name_type_map},
+    };
+
+    use super::*;
+
+    /// Knows all names, and has the same field for each.
+    struct MapAll;
+
+    impl Mapper for MapAll {
+        fn alias(&self, field: &str, _: &str) -> std::result::Result<String, ServiceError> {
+            Ok(field.to_owned())
+        }
+        fn field_name(&self, _: &str, _: &str) -> std::result::Result<String, ServiceError> {
+            Ok("Int01".into())
+        }
+    }
+
+    struct TestChasm(Vec<(&'static str, &'static str)>, TypeMap);
+
+    impl ChasmMapper for TestChasm {
+        fn field(&self, alias: &str) -> Option<String> {
+            let found = self.0.iter().find(|(_, a)| *a == alias);
+            found.map(|(field, _)| (*field).to_owned())
+        }
+        fn alias(&self, field: &str) -> Option<String> {
+            let found = self.0.iter().find(|(f, _)| *f == field);
+            found.map(|(_, alias)| (*alias).to_owned())
+        }
+        fn type_map(&self) -> &TypeMap {
+            &self.1
+        }
+        fn overridden_system_fields(&self) -> &TypeMap {
+            unreachable!()
+        }
+    }
+
+    fn check(
+        alias: &str,
+        mapper: Option<&dyn Mapper>,
+        chasm: Option<&dyn ChasmMapper>,
+        archetype_id: u32,
+        expected: Option<(&str, IndexedValueType)>,
+    ) {
+        let types = name_type_map();
+        let found = resolve_alias(alias, "test-namespace", mapper, &types, chasm, archetype_id);
+        match expected {
+            Some((field, value_type)) => {
+                assert_eq!(found.unwrap(), (field.to_owned(), value_type), "{alias}");
+            }
+            None => assert_eq!(
+                found.unwrap_err().to_string(),
+                format!("invalid search attribute: {alias}")
+            ),
+        }
+    }
+
+    #[test]
+    fn finds_fields() {
+        let test = TestMapper::default();
+        let schedule = TestMapper {
+            with_custom_schedule_id: true,
+            ..TestMapper::default()
+        };
+        for (mapper, alias, expected) in [
+            (&test as &dyn Mapper, "StartTime", Some(("StartTime", Datetime))),
+            (&test, "WorkflowId", Some(("WorkflowId", Keyword))),
+            (&test, "BuildIds", Some(("BuildIds", KeywordList))),
+            (&test, "TemporalBuildIds", Some(("BuildIds", KeywordList))),
+            (
+                &test,
+                "TemporalWorkerDeployment",
+                Some(("TemporalWorkerDeployment", Keyword)),
+            ),
+            (
+                &test,
+                "WorkerDeployment",
+                Some(("TemporalWorkerDeployment", Keyword)),
+            ),
+            (&test, "AliasForInt01", Some(("Int01", Int))),
+            (&NoopMapper, "Int01", Some(("Int01", Int))),
+            (&MapAll, "WorkflowId", Some(("WorkflowId", Keyword))),
+            (
+                &MapAll,
+                "TemporalSchedulePaused",
+                Some(("TemporalSchedulePaused", Bool)),
+            ),
+            (&test, "ScheduleId", Some(("WorkflowId", Keyword))),
+            (&test, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
+            (&schedule, "ScheduleId", Some(("Keyword10", Keyword))),
+            (&schedule, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
+            (&NoopMapper, "ScheduleId", Some(("WorkflowId", Keyword))),
+            (&NoopMapper, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
+            (&test, "Foo", None),
+            (&test, "AliasForFoo", None),
+            (&test, "TemporalFoo", None),
+            (&test, "", None),
+        ] {
+            check(alias, Some(mapper), None, 0, expected);
+        }
+    }
+
+    #[test]
+    fn schedulers_have_two_status_fields() {
+        let test = TestMapper::default();
+        let id = scheduler_archetype_id();
+        let status = "TemporalSystemExecutionStatus";
+        check("ScheduleId", Some(&test), None, id, Some(("WorkflowId", Keyword)));
+        check(status, Some(&test), None, id, Some(("ExecutionStatus", Keyword)));
+        check(status, Some(&test), None, 0, None);
+        check(status, Some(&test), None, id.wrapping_add(1), None);
+    }
+
+    #[test]
+    fn uses_field_names_without_a_mapper() {
+        for (alias, expected) in [
+            ("WorkflowId", Some(("WorkflowId", Keyword))),
+            ("TemporalBuildIds", Some(("BuildIds", KeywordList))),
+            ("Keyword01", Some(("Keyword01", Keyword))),
+            ("AliasForKeyword01", None),
+            ("Foo", None),
+        ] {
+            check(alias, None, None, 0, expected);
+        }
+    }
+
+    #[test]
+    fn chasm_attributes_hide_system_ones() {
+        let types = [
+            ("TemporalBool01", Bool),
+            ("TemporalKeyword01", Keyword),
+            ("TemporalKeyword02", Keyword),
+            ("TemporalKeyword03", Keyword),
+        ];
+        let chasm = TestChasm(
+            vec![
+                ("TemporalBool01", "ChasmCompleted"),
+                ("TemporalKeyword01", "ChasmStatus"),
+                ("TemporalKeyword02", "ExecutionStatus"),
+                ("TemporalKeyword03", "AliasForKeyword01"),
+            ],
+            types.map(|(name, t)| (name.to_owned(), t)).into(),
+        );
+        for (alias, expected) in [
+            ("ChasmCompleted", Some(("TemporalBool01", Bool))),
+            ("ChasmStatus", Some(("TemporalKeyword01", Keyword))),
+            (
+                "TemporalNamespaceDivision",
+                Some(("TemporalNamespaceDivision", Keyword)),
+            ),
+            ("ExecutionStatus", Some(("TemporalKeyword02", Keyword))),
+            // Custom attributes come first.
+            ("AliasForKeyword01", Some(("Keyword01", Keyword))),
+            ("NonExistentChasmAlias", None),
+        ] {
+            check(alias, Some(&TestMapper::default()), Some(&chasm), 0, expected);
+        }
+    }
+}

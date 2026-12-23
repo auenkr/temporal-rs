@@ -18,7 +18,7 @@ use temporal_common::{
 use temporal_dynamicconfig::{Global, Property};
 use temporal_persistence::{
     PersistenceError, Result,
-    time::{self, Time},
+    time,
 };
 use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
@@ -772,6 +772,7 @@ impl VisibilityManager for Manager {
 pub(crate) mod testing {
     use std::sync::Mutex;
 
+    use chrono::DateTime;
     use temporal_searchattribute::testing::{TestMapper, TestMapperProvider, TestProvider};
 
     use super::*;
@@ -977,7 +978,7 @@ pub(crate) mod testing {
     }
 
     pub fn execution(status: WorkflowExecutionStatus) -> ExecutionInfo {
-        let at = |seconds| Time::from_timestamp(1_700_000_000 + seconds, 0).unwrap();
+        let at = |seconds: i64| DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap();
         ExecutionInfo {
             namespace_id: "test-namespace-id".into(),
             workflow_id: "workflow".into(),

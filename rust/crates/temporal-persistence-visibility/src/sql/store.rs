@@ -129,7 +129,6 @@ impl SqlStore {
     }
 
     fn params(
-        &self,
         query: &Query,
         store: &SqlQueryConverter,
         converter: &mut QueryConverter<'_, SqlQueryConverter>,
@@ -435,7 +434,7 @@ impl Store for SqlStore {
             .and_then(|token| token.query_time)
             .unwrap_or_else(time::now);
         let mut converter = converter.with_query_time(query_time);
-        let params = self.params(query, &store, &mut converter)?;
+        let params = Self::params(query, &store, &mut converter)?;
         let (sql, args) = select_statement(&store, &params, page_size, token.as_ref());
 
         let rows = self
@@ -475,7 +474,7 @@ impl Store for SqlStore {
             .attributes
             .converter(&store, self.index_name(), query, &self.metrics)
             .await?;
-        let params = self.params(query, &store, &mut converter)?;
+        let params = Self::params(query, &store, &mut converter)?;
         let rows = self
             .db
             .query_uncached(&count_statement(&store, &params), Vec::new())
@@ -534,6 +533,7 @@ impl Store for SqlStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Division;
 
     #[test]
     fn keyword_lists_are_joined_for_sqlite() {
@@ -562,6 +562,97 @@ mod tests {
         let json = to_json(Dialect::MySql, values).unwrap();
         assert!(json.ends_with(r#""KeywordList01":["a","b"]}"#));
         assert_eq!(from_json(Dialect::MySql, json.as_bytes()), Ok(expected));
+    }
+
+    /// `TestBuildQueryParams` and `TestBuildQueryParams_AllNamespaces`
+    #[tokio::test]
+    async fn adds_the_namespace_and_division() {
+        let filter = async |dialect, namespace: &str, query: &str| -> Result<String> {
+            let sources = SearchAttributeSources {
+                types: Arc::new(sa::testing::TestProvider::Sql),
+                mappers: Arc::new(sa::testing::TestMapperProvider::new(
+                    sa::testing::TestMapper::default(),
+                )),
+            };
+            let query = Query {
+                operation: "Test",
+                namespace_id: match namespace {
+                    "" => String::new(),
+                    _ => "id".into(),
+                },
+                namespace: namespace.into(),
+                division: Division::Workflows,
+                query: query.into(),
+            };
+            let store = SqlQueryConverter::new(dialect);
+            let metrics = Handler::noop();
+            let (mut converter, _) = sources.converter(&store, "", &query, &metrics).await?;
+            let params = SqlStore::params(&query, &store, &mut converter)?;
+            Ok(params.filter.map(|f| f.to_string()).unwrap_or_default())
+        };
+        const DIVISION: &str = "TemporalNamespaceDivision";
+        for dialect in [Dialect::MySql, Dialect::Postgres, Dialect::Sqlite] {
+            for (namespace, query, expected) in [
+                (
+                    "test-namespace",
+                    "",
+                    format!("namespace_id = 'id' and {DIVISION} is null"),
+                ),
+                (
+                    "test-namespace",
+                    "AliasForKeyword01 = 'foo'",
+                    format!("namespace_id = 'id' and ({DIVISION} is null and Keyword01 = 'foo')"),
+                ),
+                (
+                    "test-namespace",
+                    "AliasForKeyword01 = 'foo' and AliasForInt01 = 123",
+                    format!(
+                        "namespace_id = 'id' and ({DIVISION} is null and (Keyword01 = 'foo' and \
+                         Int01 = 123))"
+                    ),
+                ),
+                (
+                    "test-namespace",
+                    "AliasForKeyword01 = 'foo' and TemporalNamespaceDivision = 'bar'",
+                    format!("namespace_id = 'id' and (Keyword01 = 'foo' and {DIVISION} = 'bar')"),
+                ),
+                ("", "", format!("{DIVISION} is null")),
+                (
+                    "",
+                    "Keyword01 = 'foo'",
+                    format!("{DIVISION} is null and Keyword01 = 'foo'"),
+                ),
+                (
+                    "",
+                    "Keyword01 = 'foo' and TemporalNamespaceDivision = 'bar'",
+                    format!("Keyword01 = 'foo' and {DIVISION} = 'bar'"),
+                ),
+            ] {
+                let actual = filter(dialect, namespace, query).await;
+                assert_eq!(actual, Ok(expected), "{query}");
+            }
+            for (namespace, query, expected) in [
+                (
+                    "test-namespace",
+                    "AliasForFoo = 'foo'",
+                    "invalid search attribute: AliasForFoo",
+                ),
+                (
+                    "test-namespace",
+                    "AliasForKeyword01 = 'foo' ORDER BY WorkflowType",
+                    "operation is not supported: 'ORDER BY' clause",
+                ),
+                // Without a namespace there is no mapper.
+                (
+                    "",
+                    "AliasForKeyword01 = 'foo'",
+                    "invalid search attribute: AliasForKeyword01",
+                ),
+            ] {
+                let error = filter(dialect, namespace, query).await.unwrap_err();
+                assert!(error.to_string().contains(expected), "{error}");
+            }
+        }
     }
 
     #[test]
