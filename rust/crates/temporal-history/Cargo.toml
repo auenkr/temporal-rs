@@ -1,0 +1,19 @@
+[package]
+name = "temporal-history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+farmhash = "1"
+prost = { workspace = true }
+prost-types = { workspace = true }
+temporal-proto = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
