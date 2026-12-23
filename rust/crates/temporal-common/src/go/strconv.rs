@@ -90,6 +90,51 @@ pub fn parse_float(s: &str) -> Option<f64> {
     Some(f)
 }
 
+/// The fewest digits that read back as `f`, and the position of the decimal point in them. If two
+/// numbers are equally close to `f`, Go takes the even one, but the formatting of Rust's standard
+/// library the larger one: 2047667600183414.25 ends in .2 or .3.
+fn shortest(f: f64) -> (String, i32) {
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(f.abs());
+    let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    let zeros = digits.len() - significant.len();
+    let point = whole.len() as i32 - zeros as i32 + exponent.parse::<i32>().unwrap_or(0);
+    match significant.trim_end_matches('0') {
+        "" => ("0".into(), 1),
+        significant => (significant.into(), point),
+    }
+}
+
+/// Mantissa and exponent of a finite number in scientific notation.
+pub(crate) fn scientific(f: f64) -> (String, i32) {
+    let (mut digits, point) = shortest(f);
+    if digits.len() > 1 {
+        digits.insert(1, '.');
+    }
+    if f.is_sign_negative() {
+        digits.insert(0, '-');
+    }
+    (digits, point - 1)
+}
+
+/// `strconv.FormatFloat(f, 'f', -1, 64)` of a finite number.
+pub(crate) fn decimal(f: f64) -> String {
+    let (digits, point) = shortest(f);
+    let sign = if f.is_sign_negative() { "-" } else { "" };
+    let length = digits.len() as i32;
+    if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(-point as usize))
+    } else if point >= length {
+        format!("{sign}{digits}{}", "0".repeat((point - length) as usize))
+    } else {
+        let (whole, fraction) = digits.split_at(point as usize);
+        format!("{sign}{whole}.{fraction}")
+    }
+}
+
 /// `strconv.FormatFloat(f, 'g', -1, 64)`, which is also what `%v` prints.
 pub fn format_float(f: f64) -> String {
     if f.is_nan() {
@@ -98,11 +143,9 @@ pub fn format_float(f: f64) -> String {
     if f.is_infinite() {
         return if f > 0.0 { "+Inf" } else { "-Inf" }.into();
     }
-    let scientific = format!("{f:e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let (mantissa, exponent) = scientific(f);
     if (-4..6).contains(&exponent) {
-        return format!("{f}");
+        return decimal(f);
     }
     let sign = if exponent < 0 { '-' } else { '+' };
     format!("{mantissa}e{sign}{:02}", exponent.abs())
@@ -232,6 +275,19 @@ mod tests {
         assert_eq!(format_float(1234567.0), "1.234567e+06");
         assert_eq!(format_float(0.00001), "1e-05");
         assert_eq!(format_float(2.5), "2.5");
+        for (f, text) in [
+            (2_047_667_600_183_414.25, "2047667600183414.2"),
+            (-0.0, "-0"),
+            (0.0, "0"),
+            (1e21, "1000000000000000000000"),
+            (-0.000_12, "-0.00012"),
+            (120.0, "120"),
+            (12.5, "12.5"),
+        ] {
+            assert_eq!(decimal(f), text);
+        }
+        assert_eq!(scientific(-1.25e-7), ("-1.25".into(), -7));
+        assert_eq!(scientific(5e-324), ("5".into(), -324));
     }
 
     #[test]
