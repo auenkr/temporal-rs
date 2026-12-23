@@ -6,11 +6,7 @@ use temporal_common::{
 };
 use temporal_proto::temporal::api::{common::v1::Payload, enums::v1::IndexedValueType};
 
-use crate::{
-    Any, Error,
-    json::Json,
-    sadefs, time,
-};
+use crate::{Any, Error, json::Json, sadefs, time};
 
 /// The value of a search attribute. Where a value can be missing, `None` means that the attribute
 /// is to be removed.
