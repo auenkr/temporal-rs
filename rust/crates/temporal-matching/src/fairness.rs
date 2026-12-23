@@ -67,8 +67,8 @@ pub fn merge_weight_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
     use crate::counter::{Counter, MapCounter};
+    use crate::error::ErrorKind;
     use std::collections::HashSet;
     use std::hash::RandomState;
 
