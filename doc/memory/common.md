@@ -16,17 +16,30 @@ not visible there.
 | `quotas`, `cache`, `locks`, `headers`, `tasktoken`, `failure`, `payload`, `tqid` | module of the same name (`task_token`) |
 | `authorization`, `api` | `authorization`, `api` |
 | `primitives` with `timestamp` | `primitives`, `timestamp` |
-| `util.go`: shard functions | `shard` |
+| `util.go`: shard functions; retry policies; error classes | `shard`; `backoff::policies`; methods of `ServiceError` |
+| `rpc` with `encryption`, `auth` | `temporal-rpc` |
+| `contextutil` metadata, `metrics` context | `baggage` |
+| building of the authorizer and claim mapper from the configuration | `temporal_config`, methods of `Authorization` |
 
 Replaced on purpose, do not port:
 
 - `future`, `goro`, `channel`, `locks.ConditionVariable`: Tokio (`watch`, `oneshot`, `JoinSet`, `Notify`)
 - `locks.PriorityMutex`, `locks.IDMutex`, `collection.SortedSetManager`: no user in the server
 - `collection` concurrent maps, queues, slice and map helpers: `Mutex<HashMap>`, `BinaryHeap`, iterators
+- `log.NewThrottledLogger`: keep a `DynamicRateLimiter::outgoing(rps)` (`history.throttledLogRPS` and so on) and
+  test `limiter.allow()` before the `tracing` event. Go never limits its fatal and panic levels.
+- `constants.go`: each constant is defined in the crate that uses it
 
-Not ported yet: `rpc` (TLS, client connections), the remaining gRPC interceptors, constructors of
-the authorizer and claim mapper from configuration, `collection.{PagingIterator, IndexedTakeList,
-OnceMap}`, throttled logging, remaining constants of `constants.go` and helpers of `util.go`.
+Not ported, and who needs it:
+
+| Go | Needed by |
+|---|---|
+| `rpc.CreateLocalFrontendHTTPClient`, `cluster.FrontendHTTPClientCache` | Nexus callbacks (M5, M6) |
+| `collection.{PagingIterator, IndexedTakeList, OnceMap}`, `circuitbreaker`, `effect`, `finalizer`, `predicates` | history (M6) |
+| `rpc/interceptor`: everything not in the RPC section below | frontend chain (M5) |
+| `util.go`: blob size limits, `GrantEagerDispatch`, merging and cloning of messages | the service that calls it |
+| `telemetry` (OpenTelemetry traces), `pprof`, `deadlock`, `wideevents`, `health`, `softassert` | operations; ask the orchestrator for an owner |
+| `rpc/{grpcfaults, httpfaults}`, failpoints | Go's own fault tests |
 
 ## Generated tables
 
