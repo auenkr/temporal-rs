@@ -4,18 +4,23 @@
 //! event that exists already. All methods are synchronous. After an error the state may be changed
 //! halfway, so the caller must drop it and load the run again.
 
+mod activities;
+mod children;
+mod external;
 mod start;
 mod sticky;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod timers;
 mod versioning;
 mod workflow_task;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use temporal_chasm::transition_history;
+use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
@@ -27,6 +32,10 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     WorkflowExecutionState,
 };
 
+pub use temporal_namespace::Namespace;
+
+pub use self::activities::ActivityStart;
+pub use self::external::ExternalWorkflow;
 pub use self::sticky::StickyClearReason;
 pub use self::workflow_task::{
     ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,
@@ -36,9 +45,8 @@ use super::checksum;
 use super::pending::Pending;
 use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
-use crate::error::{Error, Result};
+use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::namespace::Namespace;
 use crate::shared::persistence::{Stored, WorkflowMutableState};
 use crate::shared::version_history;
 use crate::tasks::{Category, Key, Task, WorkflowKey};
@@ -57,6 +65,10 @@ pub trait Shard: Send + Sync {
     /// Puts the timeout of a speculative workflow task into the memory queue.
     fn add_speculative_workflow_task_timeout_task(&self, task: Task) -> Result<()>;
     fn cache_event(&self, workflow: &WorkflowKey, event: &HistoryEvent);
+    fn current_cluster_name(&self) -> String;
+    /// The cluster that writes events with this version. Local namespaces are always active in the
+    /// current cluster.
+    fn cluster_name_for_failover_version(&self, is_global: bool, version: i64) -> String;
     /// A random number in `0.0..1.0`.
     fn random(&self) -> f64;
 }
@@ -80,6 +92,16 @@ pub struct Settings {
     pub enable_send_target_version_changed: bool,
     pub enable_workflow_execution_timeout_timer: bool,
     pub enable_transition_history: bool,
+    pub enable_activity_retry_stamp_increment: bool,
+    pub enable_cancel_activity_worker_command: bool,
+    pub activity_failure_size_limit_warn: usize,
+    pub activity_failure_size_limit_error: usize,
+    /// Limit for all pending activities of a run together. 0 turns it off.
+    pub activity_failure_total_size_limit_error: usize,
+    pub history_archival_configured: bool,
+    pub visibility_archival_configured: bool,
+    pub archival_processor_archive_delay: Duration,
+    pub retention_timer_jitter_duration: Duration,
 }
 
 impl Default for Settings {
@@ -98,6 +120,15 @@ impl Default for Settings {
             enable_send_target_version_changed: true,
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
+            enable_activity_retry_stamp_increment: false,
+            enable_cancel_activity_worker_command: true,
+            activity_failure_size_limit_warn: 2 << 10,
+            activity_failure_size_limit_error: 4 << 10,
+            activity_failure_total_size_limit_error: 4 << 20,
+            history_archival_configured: false,
+            visibility_archival_configured: false,
+            archival_processor_archive_delay: Duration::from_mins(5),
+            retention_timer_jitter_duration: Duration::from_mins(30),
         }
     }
 }
@@ -106,6 +137,9 @@ pub struct MutableState {
     shard: Arc<dyn Shard>,
     settings: Settings,
     namespace: Arc<Namespace>,
+    /// Results of namespace lookups for the current transaction, `None` if there is no such
+    /// namespace. See [`Self::provide_namespace`].
+    namespaces: BTreeMap<NamespaceKey, Option<Arc<Namespace>>>,
 
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
@@ -129,6 +163,8 @@ pub struct MutableState {
     visibility_updated: bool,
     execution_state_updated: bool,
     workflow_task_updated: bool,
+    /// IDs of the changed `update_infos`.
+    updated_updates: BTreeSet<String>,
     insert_tasks: BTreeMap<Category, Vec<Task>>,
     /// Timers that are no longer needed. They would do nothing if they fired.
     best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
@@ -197,6 +233,7 @@ impl MutableState {
             visibility_updated: false,
             execution_state_updated: false,
             workflow_task_updated: false,
+            updated_updates: BTreeSet::new(),
             insert_tasks: BTreeMap::new(),
             best_effort_delete_tasks: BTreeMap::new(),
             workflow_close_attempted: false,
@@ -206,6 +243,7 @@ impl MutableState {
             shard,
             settings,
             namespace,
+            namespaces: BTreeMap::new(),
         }
     }
 
@@ -319,6 +357,45 @@ impl MutableState {
             self.execution_info.workflow_id.as_str(),
             self.execution_state.run_id.as_str(),
         )
+    }
+
+    /// Records the result of a lookup in the namespace registry, after an operation failed with
+    /// [`Error::NamespaceNotLoaded`]. Only a real "not found" may be recorded as such; all other
+    /// errors are returned.
+    pub fn provide_namespace(
+        &mut self,
+        key: NamespaceKey,
+        found: std::result::Result<Arc<Namespace>, ServiceError>,
+    ) -> Result<()> {
+        let found = match found {
+            Ok(namespace) => Some(namespace),
+            Err(error) if matches!(error.kind(), ErrorKind::NamespaceNotFound { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.namespaces.insert(key, found);
+        Ok(())
+    }
+
+    /// `None` if there is certainly no such namespace.
+    fn look_up_namespace(&self, key: NamespaceKey) -> Result<Option<&Arc<Namespace>>> {
+        match self.namespaces.get(&key) {
+            Some(found) => Ok(found.as_ref()),
+            None => Err(Error::NamespaceNotLoaded(key)),
+        }
+    }
+
+    /// The ID of the namespace that a command refers to. Old events only have the name.
+    fn target_namespace_id(&self, name: &str, id: &str) -> Result<String> {
+        if !id.is_empty() {
+            return Ok(id.to_owned());
+        }
+        if name.is_empty() {
+            return Ok(self.execution_info.namespace_id.clone());
+        }
+        let found = self.look_up_namespace(NamespaceKey::Name(name.to_owned()))?;
+        found
+            .map(|namespace| namespace.id().to_owned())
+            .ok_or_else(|| ServiceError::namespace_not_found(name).into())
     }
 
     /// Current time of the run.
@@ -524,6 +601,7 @@ impl MutableState {
             || self.visibility_updated
             || self.execution_state_updated
             || self.workflow_task_updated
+            || !self.updated_updates.is_empty()
     }
 
     fn check_mutability(&self, action: &str) -> Result<()> {
@@ -552,6 +630,11 @@ impl MutableState {
         self.base_size += self.execution_state.encoded_len() as i64 - before;
     }
 
+    fn update_memo(&mut self, values: impl IntoIterator<Item = (String, Payload)>) {
+        temporal_common::payload::merge(&mut self.execution_info.memo, values);
+        self.visibility_updated = true;
+    }
+
     /// Merges the values into the search attributes. An empty payload deletes one.
     fn update_search_attributes(&mut self, values: impl IntoIterator<Item = (String, Payload)>) {
         temporal_common::payload::merge(&mut self.execution_info.search_attributes, values);
@@ -562,6 +645,14 @@ impl MutableState {
 fn invalid_action(action: &str) -> Error {
     tracing::warn!(action, "invalid history builder state for action");
     Error::internal(format!("{action} operation failed"))
+}
+
+/// For errors that a client caused.
+fn caller_error(action: &str, details: &str) -> Error {
+    tracing::warn!(action, details, "invalid history builder state for action");
+    Error::invalid_argument(format!(
+        "invalid history builder state for action: {action}, {details}"
+    ))
 }
 
 fn size_of(info: &Stored<WorkflowExecutionInfo>, state: &Stored<WorkflowExecutionState>) -> i64 {

@@ -1,3 +1,5 @@
+mod pending;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -13,6 +15,9 @@ use temporal_proto::temporal::api::workflowservice::v1::{
 };
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    NamespaceConfig, NamespaceDetail, NamespaceInfo,
+};
 
 use super::*;
 use crate::shared::search_attributes::{self as attributes, decode_keyword_list};
@@ -58,6 +63,14 @@ impl Shard for TestShard {
 
     fn cache_event(&self, _: &WorkflowKey, _: &HistoryEvent) {}
 
+    fn current_cluster_name(&self) -> String {
+        "active".to_owned()
+    }
+
+    fn cluster_name_for_failover_version(&self, _: bool, _: i64) -> String {
+        "active".to_owned()
+    }
+
     fn random(&self) -> f64 {
         0.0
     }
@@ -81,12 +94,19 @@ fn queue(name: &str) -> TaskQueue {
 /// A started run without a workflow task.
 fn started_run(settings: Settings) -> (MutableState, HistoryEvent, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
-    let namespace = Arc::new(Namespace {
-        id: "namespace-id".to_owned(),
-        name: "namespace".to_owned(),
-        retention: Duration::HOUR,
+    let detail = NamespaceDetail {
+        info: Some(NamespaceInfo {
+            id: "namespace-id".to_owned(),
+            name: "namespace".to_owned(),
+            ..Default::default()
+        }),
+        config: Some(NamespaceConfig {
+            retention: Some(to_proto_duration(Duration::HOUR)),
+            ..Default::default()
+        }),
         ..Default::default()
-    });
+    };
+    let namespace = Arc::new(Namespace::new(detail, false, 0));
     let execution = execution();
     let mut state = MutableState::new(
         Arc::clone(&shard) as Arc<dyn Shard>,

@@ -16,6 +16,7 @@ prost-types = { workspace = true }
 serde = { workspace = true }
 temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
+temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }

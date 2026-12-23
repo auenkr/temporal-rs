@@ -291,6 +291,11 @@ queues do not run stops all its workflows.
 
 Marked `TODO(shared)` in the source. Remove each when its replacement is on main.
 
+`common/links`, `common/callbacks`, `common/priorities`, `common/enums` and the validation of requests
+and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common/nexus` goes to
+`temporal-nexus` (both M5). Do not port them here. In return, M5 needs `NexusCompletionHandlerURL` and
+`UnpackNexusCallbackToken` from the CHASM framework, so port those first in M6.1c.
+
 | File in `temporal-history/src` | Replacement | Owner |
 |---|---|---|
 | `shared/worker_versioning.rs` | `temporal-worker-versioning` | M4 |
@@ -298,7 +303,6 @@ Marked `TODO(shared)` in the source. Remove each when its replacement is on main
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
 | `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
-| `shared/namespace.rs` | `temporal-namespace` | M5 |
 | `shared/search_attributes.rs` | `temporal-searchattribute` | M1 |
 | `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
 
@@ -319,10 +323,12 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 |---|---|
 | `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
 | `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
-| `workflow` | partial: state transitions, storage usage, checksum, pending items, timer order, retry backoff |
+| `workflow` | partial: start, workflow tasks, versioning, activities, timers, child workflows, external workflows, signals, memo and search attributes. Missing: closes, updates, options, pause, continue-as-new, transactions, rebuild, task refresh, cache |
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
+- Workflow rules are not ported: an activity retry in a namespace that has any fails with
+  `Error::NotPorted`.
 - Metrics are missing: activity payload size, notifier, everything in mutable state.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
   Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow

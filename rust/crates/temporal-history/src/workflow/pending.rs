@@ -265,6 +265,11 @@ impl Pending {
         self.activity_failure_size
     }
 
+    /// Counts a change of an activity twice, where Go does so.
+    pub fn repeat_growth(&mut self, growth: i64) {
+        self.size += growth;
+    }
+
     /// Forgets what changed, after a transaction.
     pub fn clear_changes(&mut self) {
         self.activities.clear_changes();
