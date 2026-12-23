@@ -6,17 +6,20 @@ use std::sync::Arc;
 
 use prost::{Message, Name};
 use serde_json::{Map, Value, json};
+use temporal_common::metrics::Handler;
 use temporal_persistence::manager::cluster_metadata::VersionedClusterMetadata;
 use temporal_persistence::manager::execution::*;
 use temporal_persistence::manager::history::*;
+use temporal_persistence::manager::history_task_queue::QueueKey;
 use temporal_persistence::manager::metadata::Namespace;
 use temporal_persistence::manager::stats::MutableStateStatistics;
 use temporal_persistence::manager::task::{
     NewTask, PersistedTaskQueueInfo, UserDataUpdate, VersionedUserData,
 };
 use temporal_persistence::manager::{
-    Calls, ClusterMetadataManager, ExecutionManager, ExecutionOptions, ManagerFactory,
-    MetadataManager, NexusEndpointManager, ShardManager, TaskManager,
+    Calls, ClusterMetadataManager, ExecutionManager, ExecutionOptions, HistoryTaskQueueManager,
+    ManagerFactory, MetadataManager, NamespaceReplicationQueue, NexusEndpointManager, ShardManager,
+    TaskManager,
 };
 use temporal_persistence::store::DataStoreFactory;
 use temporal_persistence::types::{
@@ -30,8 +33,10 @@ use temporal_persistence::types::{
 use temporal_persistence::{DataBlob, Result, Stored};
 use temporal_proto::temporal::api::common::v1 as commonpb;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
+use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+use tokio::sync::OnceCell;
 
-use crate::dispatch::{done, members, members_request, membership};
+use crate::dispatch::{done, members, members_request, membership, queues};
 use crate::go_json::{Go, base64, bytes, category, time};
 
 /// These messages hold others that are `Stored`. Reading them with the generated types would lose
@@ -279,12 +284,17 @@ pub struct Managers {
     cluster: ClusterMetadataManager,
     execution: ExecutionManager,
     nexus: NexusEndpointManager,
+    history_tasks: HistoryTaskQueueManager,
+    /// Creating it writes to the database, so only the tests that need it do.
+    replication: OnceCell<NamespaceReplicationQueue>,
+    factory: ManagerFactory,
 }
 
 impl Managers {
     pub fn new(stores: Arc<dyn DataStoreFactory>, cluster_name: &str) -> Result<Self> {
         let options = ExecutionOptions::default();
-        let factory = ManagerFactory::new(stores, cluster_name, Calls::default(), options);
+        let metrics = Handler::noop();
+        let factory = ManagerFactory::new(stores, cluster_name, Calls::default(), options, metrics);
         Ok(Self {
             shard: factory.shard_manager()?,
             task: factory.task_manager()?,
@@ -293,6 +303,9 @@ impl Managers {
             cluster: factory.cluster_metadata_manager()?,
             execution: factory.execution_manager()?,
             nexus: factory.nexus_endpoint_manager()?,
+            history_tasks: factory.history_task_queue_manager()?,
+            replication: OnceCell::new(),
+            factory,
         })
     }
 
@@ -308,6 +321,8 @@ impl Managers {
             "MetadataManager" => Box::pin(self.metadata(method, a)).await,
             "ClusterMetadataManager" => Box::pin(self.cluster_metadata(method, a)).await,
             "ExecutionManager" => Box::pin(self.execution(method, a)).await,
+            "HistoryTaskQueueManager" => Box::pin(self.history_task_queue(method, a)).await,
+            "NamespaceReplicationQueue" => Box::pin(self.replication_queue(method, a)).await,
             "ReadModifyWrite" => Box::pin(self.read_modify_write(method, a)).await,
             _ => return None,
         })
@@ -770,6 +785,98 @@ impl Managers {
 
     /// Reads a record, changes one field and writes it back. Go checks that nothing else changed,
     /// also not the fields that only it knows.
+    async fn history_task_queue(&self, method: &str, a: Go<'_>) -> Result<Value> {
+        let manager = &self.history_tasks;
+        let key = || {
+            let key = a.get("QueueKey");
+            QueueKey {
+                queue_type: key.i32("QueueType"),
+                category: key.category("Category"),
+                source_cluster: key.string("SourceCluster"),
+                target_cluster: key.string("TargetCluster"),
+            }
+        };
+        match method {
+            "EnqueueTask" => {
+                let task: commonpb::DataBlob = raw(a.get("Blob"));
+                let id = manager
+                    .enqueue_task(&key(), a.i32("SourceShardID"), task.try_into()?)
+                    .await?;
+                Ok(json!({ "Metadata": { "ID": id } }))
+            }
+            "ReadRawTasks" => {
+                let page = a.page("NextPageToken");
+                let response = manager.read_tasks(&key(), &page).await?;
+                let tasks = response.tasks.into_iter().map(|task| {
+                    json!({
+                        "MessageMetadata": { "ID": task.message_id },
+                        "Payload": encoded(&pb::HistoryTask {
+                            shard_id: task.shard_id,
+                            blob: task.blob.map(Into::into),
+                        }),
+                    })
+                });
+                Ok(json!({
+                    "Tasks": tasks.collect::<Value>(),
+                    "NextPageToken": bytes(&response.next_page_token),
+                }))
+            }
+            "CreateQueue" => {
+                manager.create_queue(&key()).await?;
+                Ok(json!({}))
+            }
+            "DeleteTasks" => {
+                let max = a.get("InclusiveMaxMessageMetadata").i64("ID");
+                Ok(json!({ "MessagesDeleted": manager.delete_tasks(&key(), max).await? }))
+            }
+            "ListQueues" => {
+                let page = a.page("NextPageToken");
+                let response = manager.list_queues(a.i32("QueueType"), &page).await?;
+                Ok(queues(&response))
+            }
+            _ => panic!("unknown method {method}"),
+        }
+    }
+
+    async fn replication_queue(&self, method: &str, a: Go<'_>) -> Result<Value> {
+        let queue = self
+            .replication
+            .get_or_try_init(|| self.factory.namespace_replication_queue())
+            .await?;
+        let (first, last) = (a.i64("FirstMessageID"), a.i64("LastMessageID"));
+        let task = || a.message::<ReplicationTask>("Task");
+        match method {
+            "Publish" => {
+                let mut task = task();
+                queue.publish(&mut task).await?;
+                stored(&task)
+            }
+            "GetReplicationMessages" => {
+                let (tasks, last) = queue
+                    .get_replication_messages(last, a.i32("PageSize"))
+                    .await?;
+                Ok(json!({ "Tasks": stored_list(&tasks)?, "LastMessageID": last }))
+            }
+            "UpdateAckLevel" => done(queue.update_ack_level(last, a.str("ClusterName")).await),
+            "GetAckLevels" => Ok(json!(queue.get_ack_levels().await?)),
+            "DeleteMessagesBefore" => done(queue.delete_messages_before(last).await),
+            "PublishToDLQ" => Ok(queue.publish_to_dlq(&task()).await?.into()),
+            "GetMessagesFromDLQ" => {
+                let (tasks, token) = queue
+                    .get_messages_from_dlq(first, last, a.i32("PageSize"), &a.bytes("PageToken"))
+                    .await?;
+                Ok(json!({ "Tasks": stored_list(&tasks)?, "NextPageToken": bytes(&token) }))
+            }
+            "UpdateDLQAckLevel" => done(queue.update_dlq_ack_level(last).await),
+            "GetDLQAckLevel" => Ok(queue.get_dlq_ack_level().await?.into()),
+            "RangeDeleteMessagesFromDLQ" => {
+                done(queue.range_delete_messages_from_dlq(first, last).await)
+            }
+            "DeleteMessageFromDLQ" => done(queue.delete_message_from_dlq(last).await),
+            _ => panic!("unknown method {method}"),
+        }
+    }
+
     async fn read_modify_write(&self, entity: &str, a: Go<'_>) -> Result<Value> {
         match entity {
             "Shard" => {

@@ -67,6 +67,20 @@ fn queue_messages(messages: &[QueueMessage]) -> Value {
         .collect()
 }
 
+pub fn queues(response: &ListQueuesResponse) -> Value {
+    let queues = response.queues.iter().map(|q| {
+        json!({
+            "QueueName": q.queue_name,
+            "MessageCount": q.message_count,
+            "LastMessageID": q.last_message_id,
+        })
+    });
+    json!({
+        "Queues": queues.collect::<Value>(),
+        "NextPageToken": bytes(&response.next_page_token),
+    })
+}
+
 fn queue_metadata(m: &QueueMetadata) -> Value {
     json!({ "Blob": blob(&m.blob), "Version": m.version })
 }
@@ -602,17 +616,7 @@ impl Stores {
             "ListQueues" => {
                 let page = a.page("NextPageToken");
                 let response = queue.list_queues(queue_type, &page).await?;
-                let queues = response.queues.iter().map(|q| {
-                    json!({
-                        "QueueName": q.queue_name,
-                        "MessageCount": q.message_count,
-                        "LastMessageID": q.last_message_id,
-                    })
-                });
-                Ok(json!({
-                    "Queues": queues.collect::<Value>(),
-                    "NextPageToken": bytes(&response.next_page_token),
-                }))
+                Ok(queues(&response))
             }
             _ => panic!("unknown method {method}"),
         }

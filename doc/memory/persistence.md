@@ -51,6 +51,11 @@ Not ported: all visibility stores including Elasticsearch, Cassandra.
 - Tasks are passed in and out serialized (`HistoryTasks`): the history service owns the task types.
 - Errors convert to `ServiceError` with `From`. Types of Go's persistence package become `Unknown`, as in
   Go. The history service must convert those first, like `convertError` in `go/service/history/handler.go`.
+- `NamespaceReplicationQueue::publish_to_dlq` returns the real message ID. Go returns 1 for the first
+  message, whose ID is 0, and passes the real one through the context.
+- `DlqMetricsEmitter` takes a closure that tells whether this host owns the key `"1"` in the history ring,
+  so that this crate does not depend on membership. The history service must run it.
+- `serialization::count_conflicts_in` must be called once at startup, with the server's metrics handler.
 - The visibility manager trait is in its own crate, `temporal-persistence-visibility-manager`, without
   implementations, to avoid a dependency cycle with search attributes.
 

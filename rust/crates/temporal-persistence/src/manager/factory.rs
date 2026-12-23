@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use temporal_common::metrics::Handler;
+
 use super::execution::ExecutionOptions;
 use super::{
     Calls, ClusterMetadataManager, ExecutionManager, HistoryTaskQueueManager, MetadataManager,
@@ -18,6 +20,7 @@ pub struct ManagerFactory {
     cluster_name: String,
     calls: Calls,
     options: ExecutionOptions,
+    metrics: Handler,
 }
 
 impl ManagerFactory {
@@ -26,12 +29,14 @@ impl ManagerFactory {
         cluster_name: impl Into<String>,
         calls: Calls,
         options: ExecutionOptions,
+        metrics: Handler,
     ) -> Self {
         Self {
             stores,
             cluster_name: cluster_name.into(),
             calls,
             options,
+            metrics,
         }
     }
 
@@ -71,7 +76,7 @@ impl ManagerFactory {
     pub async fn namespace_replication_queue(&self) -> Result<NamespaceReplicationQueue> {
         let queue = self.stores.new_queue(NAMESPACE_REPLICATION_QUEUE_TYPE)?;
         let calls = self.calls.with_retry(RetryPolicy::NAMESPACE_QUEUE);
-        NamespaceReplicationQueue::new(queue, calls).await
+        NamespaceReplicationQueue::new(queue, calls, self.metrics.clone()).await
     }
 
     pub fn cluster_metadata_manager(&self) -> Result<ClusterMetadataManager> {

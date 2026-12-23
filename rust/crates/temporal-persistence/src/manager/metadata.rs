@@ -344,7 +344,7 @@ mod tests {
             ),
             (
                 Err(PersistenceError::NotFound("other".into())),
-                ErrorKind::NotFound,
+                ErrorKind::NotFound(Default::default()),
             ),
             // Does not decode, and has no info.
             (row(&[0xff]), ErrorKind::Unknown),

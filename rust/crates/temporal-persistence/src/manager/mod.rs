@@ -10,6 +10,7 @@
 pub mod calls;
 pub mod client;
 pub mod cluster_metadata;
+pub mod dlq_metrics;
 pub mod execution;
 pub mod factory;
 pub mod health;
@@ -29,6 +30,7 @@ pub mod xdc_cache;
 pub use calls::{Call, Calls, Interceptor, RetryPolicy};
 pub use client::ClientInterceptor;
 pub use cluster_metadata::ClusterMetadataManager;
+pub use dlq_metrics::DlqMetricsEmitter;
 pub use execution::{ExecutionManager, ExecutionOptions};
 pub use factory::ManagerFactory;
 pub use health::{HealthOptions, HealthSignals};

@@ -11,6 +11,9 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	p "go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/service/history/tasks"
@@ -713,4 +716,196 @@ func (s *rustExecutionManager) TrimHistoryBranch(ctx context.Context, r *p.TrimH
 
 func (s *rustExecutionManager) GetAllHistoryTreeBranches(ctx context.Context, r *p.GetAllHistoryTreeBranchesRequest) (*p.GetAllHistoryTreeBranchesResponse, error) {
 	return routed(ctx, s.m, "GetAllHistoryTreeBranches", r, p.ExecutionManager.GetAllHistoryTreeBranches)
+}
+
+// Queues of history tasks
+
+type rustHistoryTaskQueueManager struct {
+	p.HistoryTaskQueueManager
+	m rustManager[p.HistoryTaskQueueManager]
+}
+
+func (f *rustFactory) historyTaskQueueManager() (p.HistoryTaskQueueManager, error) {
+	serializer := serialization.NewSerializer()
+	m, err := newRustManager(f, "HistoryTaskQueueManager", serializer, func() (p.HistoryTaskQueueManager, error) {
+		queue, err := f.goFactory.NewQueueV2()
+		return p.NewHistoryTaskQueueManager(queue, serializer), err
+	})
+	return &rustHistoryTaskQueueManager{m: m}, err
+}
+
+func (s *rustHistoryTaskQueueManager) Close() {}
+
+func (s *rustHistoryTaskQueueManager) EnqueueTask(ctx context.Context, r *p.EnqueueTaskRequest) (*p.EnqueueTaskResponse, error) {
+	if s.m.routing.goes("EnqueueTask") {
+		return s.m.goManager.EnqueueTask(ctx, r)
+	}
+	blob, err := s.m.serializer.SerializeTask(r.Task)
+	if err != nil {
+		return nil, err
+	}
+	return rust[*p.EnqueueTaskResponse](ctx, s.m, "EnqueueTask", map[string]any{
+		"QueueKey": p.QueueKey{
+			QueueType:     r.QueueType,
+			Category:      r.Task.GetCategory(),
+			SourceCluster: r.SourceCluster,
+			TargetCluster: r.TargetCluster,
+		},
+		"SourceShardID": r.SourceShardID,
+		"Blob":          blob,
+	})
+}
+
+func (s *rustHistoryTaskQueueManager) ReadRawTasks(ctx context.Context, r *p.ReadRawTasksRequest) (*p.ReadRawTasksResponse, error) {
+	return routed(ctx, s.m, "ReadRawTasks", r, p.HistoryTaskQueueManager.ReadRawTasks)
+}
+
+// ReadTasks decodes the tasks here, because the Rust manager leaves that to the history service.
+func (s *rustHistoryTaskQueueManager) ReadTasks(ctx context.Context, r *p.ReadTasksRequest) (*p.ReadTasksResponse, error) {
+	raw, err := s.ReadRawTasks(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	response := &p.ReadTasksResponse{NextPageToken: raw.NextPageToken}
+	for _, item := range raw.Tasks {
+		task, err := s.m.serializer.DeserializeTask(r.QueueKey.Category, item.Payload.Blob)
+		if err != nil {
+			return nil, err
+		}
+		response.Tasks = append(response.Tasks, p.HistoryTask{MessageMetadata: item.MessageMetadata, Task: task})
+	}
+	return response, nil
+}
+
+func (s *rustHistoryTaskQueueManager) CreateQueue(ctx context.Context, r *p.CreateQueueRequest) (*p.CreateQueueResponse, error) {
+	return routed(ctx, s.m, "CreateQueue", r, p.HistoryTaskQueueManager.CreateQueue)
+}
+
+func (s *rustHistoryTaskQueueManager) DeleteTasks(ctx context.Context, r *p.DeleteTasksRequest) (*p.DeleteTasksResponse, error) {
+	return routed(ctx, s.m, "DeleteTasks", r, p.HistoryTaskQueueManager.DeleteTasks)
+}
+
+func (s *rustHistoryTaskQueueManager) ListQueues(ctx context.Context, r *p.ListQueuesRequest) (*p.ListQueuesResponse, error) {
+	return routed(ctx, s.m, "ListQueues", r, p.HistoryTaskQueueManager.ListQueues)
+}
+
+// Namespace replication queue
+
+type rustReplicationQueue struct {
+	p.NamespaceReplicationQueue
+	m rustManager[p.NamespaceReplicationQueue]
+}
+
+func (f *rustFactory) replicationQueue(clusterName string, logger log.Logger) (p.NamespaceReplicationQueue, error) {
+	serializer := serialization.NewSerializer()
+	m, err := newRustManager(f, "NamespaceReplicationQueue", serializer, func() (p.NamespaceReplicationQueue, error) {
+		queue, err := f.goFactory.NewQueue(p.NamespaceReplicationQueueType)
+		if err != nil {
+			return nil, err
+		}
+		return p.NewNamespaceReplicationQueue(queue, serializer, clusterName, metrics.NoopMetricsHandler, logger)
+	})
+	return &rustReplicationQueue{m: m}, err
+}
+
+func (s *rustReplicationQueue) Close() {}
+
+func (s *rustReplicationQueue) Publish(ctx context.Context, task *replicationspb.ReplicationTask) error {
+	if s.m.routing.goes("Publish") {
+		return s.m.goManager.Publish(ctx, task)
+	}
+	published, err := rust[[]byte](ctx, s.m, "Publish", map[string]any{"Task": task})
+	if err != nil {
+		return err
+	}
+	return replace(task, published)
+}
+
+type replicationTaskPage struct {
+	Tasks         []*replicationspb.ReplicationTask
+	LastMessageID int64
+	NextPageToken []byte
+}
+
+func (s *rustReplicationQueue) GetReplicationMessages(ctx context.Context, lastMessageID int64, maxCount int) ([]*replicationspb.ReplicationTask, int64, error) {
+	if s.m.routing.goes("GetReplicationMessages") {
+		return s.m.goManager.GetReplicationMessages(ctx, lastMessageID, maxCount)
+	}
+	page, err := rust[replicationTaskPage](ctx, s.m, "GetReplicationMessages", map[string]any{"LastMessageID": lastMessageID, "PageSize": maxCount})
+	if err != nil {
+		return nil, lastMessageID, err
+	}
+	return page.Tasks, page.LastMessageID, nil
+}
+
+func (s *rustReplicationQueue) UpdateAckLevel(ctx context.Context, lastProcessedMessageID int64, clusterName string) error {
+	if s.m.routing.goes("UpdateAckLevel") {
+		return s.m.goManager.UpdateAckLevel(ctx, lastProcessedMessageID, clusterName)
+	}
+	_, err := rust[struct{}](ctx, s.m, "UpdateAckLevel", map[string]any{"LastMessageID": lastProcessedMessageID, "ClusterName": clusterName})
+	return err
+}
+
+func (s *rustReplicationQueue) GetAckLevels(ctx context.Context) (map[string]int64, error) {
+	if s.m.routing.goes("GetAckLevels") {
+		return s.m.goManager.GetAckLevels(ctx)
+	}
+	return rust[map[string]int64](ctx, s.m, "GetAckLevels", nil)
+}
+
+func (s *rustReplicationQueue) DeleteMessagesBefore(ctx context.Context, exclusiveMessageID int64) error {
+	if s.m.routing.goes("DeleteMessagesBefore") {
+		return s.m.goManager.DeleteMessagesBefore(ctx, exclusiveMessageID)
+	}
+	_, err := rust[struct{}](ctx, s.m, "DeleteMessagesBefore", map[string]any{"LastMessageID": exclusiveMessageID})
+	return err
+}
+
+func (s *rustReplicationQueue) PublishToDLQ(ctx context.Context, task *replicationspb.ReplicationTask) error {
+	if s.m.routing.goes("PublishToDLQ") {
+		return s.m.goManager.PublishToDLQ(ctx, task)
+	}
+	_, err := rust[int64](ctx, s.m, "PublishToDLQ", map[string]any{"Task": task})
+	return err
+}
+
+func (s *rustReplicationQueue) GetMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64, pageSize int, pageToken []byte) ([]*replicationspb.ReplicationTask, []byte, error) {
+	if s.m.routing.goes("GetMessagesFromDLQ") {
+		return s.m.goManager.GetMessagesFromDLQ(ctx, firstMessageID, lastMessageID, pageSize, pageToken)
+	}
+	page, err := rust[replicationTaskPage](ctx, s.m, "GetMessagesFromDLQ", map[string]any{
+		"FirstMessageID": firstMessageID, "LastMessageID": lastMessageID, "PageSize": pageSize, "PageToken": pageToken,
+	})
+	return page.Tasks, page.NextPageToken, err
+}
+
+func (s *rustReplicationQueue) UpdateDLQAckLevel(ctx context.Context, lastProcessedMessageID int64) error {
+	if s.m.routing.goes("UpdateDLQAckLevel") {
+		return s.m.goManager.UpdateDLQAckLevel(ctx, lastProcessedMessageID)
+	}
+	_, err := rust[struct{}](ctx, s.m, "UpdateDLQAckLevel", map[string]any{"LastMessageID": lastProcessedMessageID})
+	return err
+}
+
+func (s *rustReplicationQueue) GetDLQAckLevel(ctx context.Context) (int64, error) {
+	if s.m.routing.goes("GetDLQAckLevel") {
+		return s.m.goManager.GetDLQAckLevel(ctx)
+	}
+	return rust[int64](ctx, s.m, "GetDLQAckLevel", nil)
+}
+
+func (s *rustReplicationQueue) RangeDeleteMessagesFromDLQ(ctx context.Context, firstMessageID int64, lastMessageID int64) error {
+	if s.m.routing.goes("RangeDeleteMessagesFromDLQ") {
+		return s.m.goManager.RangeDeleteMessagesFromDLQ(ctx, firstMessageID, lastMessageID)
+	}
+	_, err := rust[struct{}](ctx, s.m, "RangeDeleteMessagesFromDLQ", map[string]any{"FirstMessageID": firstMessageID, "LastMessageID": lastMessageID})
+	return err
+}
+
+func (s *rustReplicationQueue) DeleteMessageFromDLQ(ctx context.Context, messageID int64) error {
+	if s.m.routing.goes("DeleteMessageFromDLQ") {
+		return s.m.goManager.DeleteMessageFromDLQ(ctx, messageID)
+	}
+	_, err := rust[struct{}](ctx, s.m, "DeleteMessageFromDLQ", map[string]any{"LastMessageID": messageID})
+	return err
 }

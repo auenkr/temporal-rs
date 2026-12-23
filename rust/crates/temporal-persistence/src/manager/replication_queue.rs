@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use temporal_common::metrics::{GaugeDef, Handler, defs, tags};
 use temporal_proto::temporal::server::api::persistence::v1::QueueMetadata;
 use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
 
@@ -22,15 +23,28 @@ const DLQ_CLUSTER: &str = "namespaceReplication";
 pub struct NamespaceReplicationQueue {
     queue: Arc<dyn Queue>,
     calls: Calls,
+    metrics: Handler,
 }
 
 impl NamespaceReplicationQueue {
     /// Creates the queue in the store if necessary. `calls` should have
     /// [`RetryPolicy::NAMESPACE_QUEUE`](super::RetryPolicy::NAMESPACE_QUEUE).
-    pub async fn new(queue: Arc<dyn Queue>, calls: Calls) -> Result<Self> {
+    pub async fn new(queue: Arc<dyn Queue>, calls: Calls, metrics: Handler) -> Result<Self> {
         let blob = encode_queue_metadata(&QueueMetadata::default())?;
         calls.run(Call::new("Init"), || queue.init(&blob)).await?;
-        Ok(Self { queue, calls })
+        Ok(Self {
+            queue,
+            calls,
+            metrics,
+        })
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "metrics are floats, as in Go")]
+    fn gauge(&self, metric: GaugeDef, message_id: i64) {
+        metric.with(&self.metrics).record_with(
+            message_id as f64,
+            &[tags::operation("NamespaceReplicationQueue")],
+        );
     }
 
     /// Sets the visibility time if there is none.
@@ -92,17 +106,29 @@ impl NamespaceReplicationQueue {
             .run(Call::new("DeleteMessagesBefore"), || {
                 self.queue.delete_messages_before(exclusive_message_id)
             })
-            .await
+            .await?;
+        self.gauge(
+            defs::NAMESPACE_REPLICATION_TASK_ACK_LEVEL_GAUGE,
+            exclusive_message_id,
+        );
+        Ok(())
     }
 
-    /// Returns the ID of the message.
+    /// Returns the ID of the message. After an error other than of serialization, the message may
+    /// have been written nevertheless.
+    ///
+    /// Go returns 1 for the first message, whose ID is 0, and tells the ID through a
+    /// `NamespaceReplicationDLQWriteObservation` in the context.
     pub async fn publish_to_dlq(&self, task: &Stored<ReplicationTask>) -> Result<i64> {
         let blob = task.to_blob()?;
-        self.calls
+        let id = self
+            .calls
             .run(Call::new("EnqueueMessageToDLQ"), || {
                 self.queue.enqueue_message_to_dlq(&blob)
             })
-            .await
+            .await?;
+        self.gauge(defs::NAMESPACE_REPLICATION_DLQ_MAX_LEVEL_GAUGE, id);
+        Ok(id)
     }
 
     /// Tasks with IDs in `(first, last]`, and the next page token.

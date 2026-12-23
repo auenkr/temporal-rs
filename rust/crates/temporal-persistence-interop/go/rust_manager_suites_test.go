@@ -13,16 +13,22 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/client/history/historytest"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	p "go.temporal.io/server/common/persistence"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
+	"go.temporal.io/server/common/persistence/persistencetest"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/sql"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin"
 	"go.temporal.io/server/common/resolver"
+	"go.temporal.io/server/service/history/api/deletedlqtasks/deletedlqtaskstest"
+	"go.temporal.io/server/service/history/api/getdlqtasks/getdlqtaskstest"
+	"go.temporal.io/server/service/history/api/listqueues/listqueuestest"
+	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -123,6 +129,20 @@ func TestRustManagerSuites(t *testing.T) {
 			s.taskManager = taskManager(t, env, false)
 			suite.Run(t, s)
 		},
+		// Go's own suite also needs a manager on a store that fails.
+		"HistoryTaskQueue": func(t *testing.T, env *rustEnv) {
+			manager := open(t, env.factory.historyTaskQueueManager)
+			for name, run := range map[string]func(*testing.T, p.HistoryTaskQueueManager){
+				"ListQueues":     listqueuestest.TestInvoke,
+				"EnqueueTasks":   testHistoryTaskQueueManagerEnqueueTasks,
+				"DeleteTasks":    testDeleteHistoryTasks,
+				"GetDLQTasks":    getdlqtaskstest.TestInvoke,
+				"DeleteDLQTasks": deletedlqtaskstest.TestInvoke,
+				"Client":         historytest.TestClient,
+			} {
+				t.Run(name, func(t *testing.T) { run(t, manager) })
+			}
+		},
 	}
 	base := func(t *testing.T, routing routing) *persistencetests.TestBase {
 		b := persistencetests.NewTestBaseWithSQL(db.options())
@@ -141,6 +161,9 @@ func TestRustManagerSuites(t *testing.T) {
 		b.ClusterMetadataManager = open(t, func() (p.ClusterMetadataManager, error) {
 			return factory.clusterMetadataManager(clusterName, b.Logger)
 		})
+		b.NamespaceReplicationQueue = open(t, func() (p.NamespaceReplicationQueue, error) {
+			return factory.replicationQueue(clusterName, b.Logger)
+		})
 		return b
 	}
 	for _, routing := range routings {
@@ -156,7 +179,32 @@ func TestRustManagerSuites(t *testing.T) {
 		t.Run(string(routing)+"/ClusterMetadata", func(t *testing.T) {
 			suite.Run(t, &persistencetests.ClusterMetadataManagerSuite{TestBase: base(t, routing)})
 		})
+		t.Run(string(routing)+"/Queue", func(t *testing.T) {
+			suite.Run(t, &persistencetests.QueuePersistenceSuite{TestBase: base(t, routing)})
+		})
 	}
+}
+
+// testDeleteHistoryTasks is Go's testHistoryTaskQueueManagerDeleteTasks, which takes no interface.
+func testDeleteHistoryTasks(t *testing.T, manager p.HistoryTaskQueueManager) {
+	ctx := context.Background()
+	key := persistencetest.GetQueueKey(t)
+	_, err := manager.CreateQueue(ctx, &p.CreateQueueRequest{QueueKey: key})
+	require.NoError(t, err)
+	for i := range 2 {
+		_, err := enqueueTask(ctx, manager, key, &tasks.WorkflowTask{TaskID: int64(i + 1)})
+		require.NoError(t, err)
+	}
+	deleted, err := manager.DeleteTasks(ctx, &p.DeleteTasksRequest{
+		QueueKey:                    key,
+		InclusiveMaxMessageMetadata: p.MessageMetadata{ID: p.FirstQueueMessageID},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), deleted.MessagesDeleted)
+	response, err := manager.ReadTasks(ctx, &p.ReadTasksRequest{QueueKey: key, PageSize: 10})
+	require.NoError(t, err)
+	require.Len(t, response.Tasks, 1)
+	require.Equal(t, int64(2), response.Tasks[0].Task.GetTaskID())
 }
 
 // addUnknownFields adds a field that no version knows to a message and all messages in it, as if a
