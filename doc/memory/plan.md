@@ -37,9 +37,11 @@ Ask the orchestrator before porting a shared package that is not listed here.
 |---|---|---|
 | `common/membership` | M1 | `temporal-membership`, `temporal-tchannel` |
 | `common/config`, `common/dynamicconfig` | M2 | `temporal-config`, `temporal-dynamicconfig` |
-| `common/{quotas,tqid,cache,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
-| `common/persistence`, version histories, serialization | M3 | `temporal-persistence*` |
+| `common/{quotas,tqid,cache,locks,headers,tasktoken,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/persistence` with `visibility/manager`, version histories, serialization | M3 | `temporal-persistence*` |
 | `common/namespace` with `nsregistry`, `common/cluster` | M5 | `temporal-namespace` |
+| `common/worker_versioning` | M4 | `temporal-worker-versioning` |
+| `common/streambatcher` | M4 | `temporal-streambatcher` |
 | `chasm` framework | M6 | `temporal-chasm` |
 
 ## Work queue
