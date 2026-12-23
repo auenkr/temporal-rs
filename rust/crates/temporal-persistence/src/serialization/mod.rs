@@ -144,6 +144,20 @@ impl<T: Message + Default + Name> Stored<T> {
         )
         .map(DataBlob::proto3)
     }
+
+    /// The size of the encoded message with its unknown fields, like Go's `proto.Size`.
+    ///
+    /// This hides `Message::encoded_len`, which does not count unknown fields and is still what
+    /// `Message::encoded_len(&*stored)` calls. If [`Stored::to_blob`] fails, there is no encoding to
+    /// measure and this is the size of the known fields.
+    pub fn encoded_len(&self) -> usize {
+        if self.unknown.is_some()
+            && let Ok(blob) = self.to_blob()
+        {
+            return blob.data.len();
+        }
+        self.message.encoded_len()
+    }
 }
 
 impl<T> From<T> for Stored<T> {

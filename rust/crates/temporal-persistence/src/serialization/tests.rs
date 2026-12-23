@@ -135,6 +135,78 @@ fn repeated_messages_must_not_change() {
 }
 
 #[test]
+fn encoded_len_counts_unknown_fields() {
+    #[track_caller]
+    fn check<T: Message + Default + Name>(stored: &Stored<T>, blob: &DataBlob) {
+        assert_eq!(stored.encoded_len(), blob.data.len());
+        assert_eq!(stored.encoded_len(), stored.to_blob().unwrap().data.len());
+    }
+    // Long enough for the lengths of the enclosing messages to need another byte.
+    let long = "x".repeat(200);
+
+    let info = pb::ShardInfo {
+        shard_id: 3,
+        ..Default::default()
+    };
+    let plain = encode(&info);
+    check(&Stored::<pb::ShardInfo>::from_blob(&plain).unwrap(), &plain);
+    check(&Stored::new(info), &plain);
+
+    let blob = DataBlob::proto3(concat(&[&plain.data, &new_field(&long)]));
+    let mut stored = Stored::<pb::ShardInfo>::from_blob(&blob).unwrap();
+    check(&stored, &blob);
+    assert_eq!(
+        stored.encoded_len() - Message::encoded_len(&*stored),
+        new_field(&long).len()
+    );
+    stored.owner = "owner".into();
+    assert_eq!(stored.encoded_len(), blob.data.len() + 2 + "owner".len());
+
+    // In an element of a repeated field.
+    let range = pb::HistoryBranchRange {
+        branch_id: "a".into(),
+        begin_node_id: 1,
+        end_node_id: 2,
+    };
+    let blob = DataBlob::proto3(delimited(
+        3,
+        &concat(&[&range.encode_to_vec(), &new_field(&long)]),
+    ));
+    let mut stored = Stored::<pb::HistoryBranch>::from_blob(&blob).unwrap();
+    check(&stored, &blob);
+    stored.ancestors[0].end_node_id = 9;
+    assert!(stored.to_blob().is_err());
+    assert_eq!(stored.encoded_len(), Message::encoded_len(&*stored));
+
+    // In a map value, and in a map value of that.
+    let number = |encoded: Vec<u8>| {
+        prost::encoding::decode_key(&mut encoded.as_slice())
+            .unwrap()
+            .0
+    };
+    let states = number(
+        pb::ShardInfo {
+            queue_states: [(5, pb::QueueState::default())].into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let readers = number(
+        pb::QueueState {
+            reader_states: [(5, pb::QueueReaderState::default())].into(),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    );
+    let entry = |number, value: &[u8]| delimited(number, &concat(&[&[8, 5], &delimited(2, value)]));
+    let blob = DataBlob::proto3(entry(
+        states,
+        &concat(&[&entry(readers, &new_field(&long)), &new_field("state")]),
+    ));
+    check(&Stored::<pb::ShardInfo>::from_blob(&blob).unwrap(), &blob);
+}
+
+#[test]
 fn truncated_messages_are_errors() {
     let blob = encode(&pb::ShardInfo {
         owner: "owner".into(),

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
+use temporal_common::error::ServiceError;
+use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use thiserror::Error;
 
 use crate::wire::RequestIdInfo;
@@ -70,8 +72,12 @@ pub enum PersistenceError {
     FailedPrecondition(String),
     #[error("{0}")]
     Unimplemented(String),
-    #[error("{0}")]
-    ResourceExhausted(String),
+    #[error("{msg}")]
+    ResourceExhausted {
+        cause: ResourceExhaustedCause,
+        scope: ResourceExhaustedScope,
+        msg: String,
+    },
     #[error("{0}")]
     DataLoss(String),
 
@@ -120,5 +126,70 @@ impl PersistenceError {
 impl From<uuid::Error> for PersistenceError {
     fn from(e: uuid::Error) -> Self {
         Self::Other(e.to_string())
+    }
+}
+
+/// Go's service errors keep their type. The types of the persistence package have none, so they
+/// become `Unknown`, as in a Go service that returns them from a handler. The history service
+/// converts some of them first (`convertError` in `service/history/handler.go`).
+impl From<PersistenceError> for ServiceError {
+    fn from(error: PersistenceError) -> Self {
+        use PersistenceError as E;
+        let msg = error.to_string();
+        match error {
+            E::Unavailable(_) => Self::unavailable(msg),
+            E::NotFound(_) => Self::not_found(msg),
+            E::NamespaceNotFound(namespace) => Self::namespace_not_found(namespace),
+            E::NamespaceAlreadyExists(_) => Self::namespace_already_exists(msg),
+            E::Internal(_) => Self::internal(msg),
+            E::InvalidArgument(_) => Self::invalid_argument(msg),
+            E::FailedPrecondition(_) => Self::failed_precondition(msg),
+            E::Unimplemented(_) => Self::unimplemented(msg),
+            E::ResourceExhausted { cause, scope, .. } => Self::resource_exhausted(cause, scope, msg),
+            E::DataLoss(_) => Self::data_loss(msg),
+            E::DeadlineExceeded(_) => Self::deadline_exceeded(msg),
+            E::InvalidPersistenceRequest(_)
+            | E::AppendHistoryTimeout(_)
+            | E::CurrentWorkflowConditionFailed(_)
+            | E::WorkflowConditionFailed { .. }
+            | E::WorkflowRunAlreadyExists { .. }
+            | E::ConditionFailed(_)
+            | E::ShardAlreadyExist(_)
+            | E::ShardOwnershipLost { .. }
+            | E::Timeout(_)
+            | E::TransactionSizeLimit(_)
+            | E::QueueAlreadyExists(_)
+            | E::Deserialization(_)
+            | E::Serialization(_)
+            | E::Other(_) => Self::unknown(msg),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use temporal_common::error::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn service_errors_keep_their_kind() {
+        let missing: ServiceError = PersistenceError::NamespaceNotFound("ns".into()).into();
+        assert!(matches!(missing.kind(), ErrorKind::NamespaceNotFound(d) if d.namespace == "ns"));
+        assert_eq!(missing.message(), "Namespace ns is not found.");
+
+        let limited: ServiceError = PersistenceError::ResourceExhausted {
+            cause: ResourceExhaustedCause::PersistenceLimit,
+            scope: ResourceExhaustedScope::System,
+            msg: "System Persistence Max QPS Reached.".into(),
+        }
+        .into();
+        assert!(limited.is_system_resource_exhausted());
+
+        let conflict: ServiceError = PersistenceError::ConditionFailed("lost".into()).into();
+        assert_eq!(
+            (conflict.kind(), conflict.message()),
+            (&ErrorKind::Unknown, "lost")
+        );
     }
 }

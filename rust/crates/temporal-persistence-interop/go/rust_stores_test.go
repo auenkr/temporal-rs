@@ -202,6 +202,8 @@ type rustError struct {
 	NextEventID         int64
 	DBRecordVersion     int64
 	ShardID             int32
+	Cause               enumspb.ResourceExhaustedCause
+	Scope               enumspb.ResourceExhaustedScope
 }
 
 // detailedError has the message from Rust and matches a Go sentinel.
@@ -285,6 +287,10 @@ func (e *rustError) toGo() error {
 		return serviceerror.NewFailedPrecondition(e.Msg)
 	case "Unimplemented":
 		return serviceerror.NewUnimplemented(e.Msg)
+	case "DataLoss":
+		return serviceerror.NewDataLoss(e.Msg)
+	case "ResourceExhausted":
+		return &serviceerror.ResourceExhausted{Cause: e.Cause, Scope: e.Scope, Message: e.Msg}
 	case "Deserialization":
 		if strings.Contains(e.Msg, "unknown or unsupported encoding type") {
 			return serialization.NewUnknownEncodingTypeError(e.Msg)

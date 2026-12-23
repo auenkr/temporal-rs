@@ -33,10 +33,12 @@ func encodeRequest(v reflect.Value, serializer serialization.Serializer) (any, e
 	if (v.Kind() == reflect.Interface || v.Kind() == reflect.Pointer) && v.IsNil() {
 		return nil, nil
 	}
-	switch x := v.Interface().(type) {
-	case proto.Message:
+	// A struct that embeds a message has its methods, but is not one.
+	if x, ok := v.Interface().(proto.Message); ok && any(x.ProtoReflect().Interface()) == any(x) {
 		data, err := proto.Marshal(x)
 		return append([]byte{}, data...), err
+	}
+	switch x := v.Interface().(type) {
 	case tasks.Task:
 		blob, err := serializer.SerializeTask(x)
 		if err != nil {

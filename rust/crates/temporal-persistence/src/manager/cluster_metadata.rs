@@ -154,7 +154,7 @@ impl ClusterMetadataManager {
                 match self.store.get_cluster_metadata(cluster_name).await {
                     Ok(old)
                         if immutable_fields_changed(
-                            &*convert(&old)?.metadata,
+                            &convert(&old)?.metadata,
                             &metadata.metadata,
                         ) =>
                     {

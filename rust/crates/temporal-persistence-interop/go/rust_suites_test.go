@@ -91,7 +91,7 @@ type rustEnv struct {
 func (db rustDatabase) start(t *testing.T, routing routing) *rustEnv {
 	cfg, goFactory, tearDown := db.setUp(t)
 	t.Cleanup(tearDown)
-	server, err := startRustServer(cfg, "rust_test_cluster", routing)
+	server, err := startRustServer(cfg, rustTestCluster, routing)
 	require.NoError(t, err)
 	t.Cleanup(server.stop)
 	return &rustEnv{cfg, &rustFactory{server, goFactory}, log.NewNoopLogger()}
@@ -168,6 +168,8 @@ func (c rustCluster) Config() config.Persistence {
 // rustDataStores implements client.AbstractDataStoreFactory.
 type rustDataStores struct {
 	routing routing
+	// created, if set, gets the new factory and its cluster name.
+	created func(*rustFactory, string)
 }
 
 func (s rustDataStores) NewFactory(
@@ -184,6 +186,9 @@ func (s rustDataStores) NewFactory(
 	if err != nil {
 		panic(err)
 	}
+	if s.created != nil {
+		s.created(factory, clusterName)
+	}
 	return factory
 }
 
@@ -192,7 +197,7 @@ func TestRustManagers(t *testing.T) {
 	db := selectedDatabase(t)
 	base := func(routing routing) *persistencetests.TestBase {
 		b := persistencetests.NewTestBaseWithSQL(db.options())
-		b.AbstractDataStoreFactory = rustDataStores{routing}
+		b.AbstractDataStoreFactory = rustDataStores{routing: routing}
 		cluster := b.DefaultTestCluster
 		b.DefaultTestCluster = rustCluster{cluster}
 		b.Setup(nil)

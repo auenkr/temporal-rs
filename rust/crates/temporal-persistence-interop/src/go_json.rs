@@ -9,12 +9,12 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, SecondsFormat, Utc};
-use prost::Message as _;
+use prost::{Message, Name};
 use serde_json::{Map, Value, json};
 use temporal_persistence::tasks::{Category, CategoryType, Key};
 use temporal_persistence::types::*;
 use temporal_persistence::wire::{HistoryBranch, HistoryBranchRange};
-use temporal_persistence::{DataBlob, EncodingType, PersistenceError};
+use temporal_persistence::{DataBlob, EncodingType, PersistenceError, Stored};
 
 /// A Go value.
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ impl<'a> Go<'a> {
         Go(&self.0[key])
     }
 
-    fn set(self) -> Option<Self> {
+    pub fn set(self) -> Option<Self> {
         (!self.0.is_null()).then_some(self)
     }
 
@@ -64,6 +64,24 @@ impl<'a> Go<'a> {
 
     pub fn bytes(self, key: &str) -> Vec<u8> {
         BASE64_STANDARD.decode(self.str(key)).expect(key)
+    }
+
+    /// A message as the base64 of its encoding, which is how manager requests have them.
+    pub fn to_message<T: Message + Default + Name>(self) -> Stored<T> {
+        let bytes = BASE64_STANDARD.decode(self.0.as_str().unwrap_or_default());
+        Stored::from_blob(&DataBlob::proto3(bytes.expect("base64"))).expect("message")
+    }
+
+    pub fn message<T: Message + Default + Name>(self, key: &str) -> Stored<T> {
+        self.get(key).to_message()
+    }
+
+    pub fn opt_message<T: Message + Default + Name>(self, key: &str) -> Option<Stored<T>> {
+        self.get(key).set().map(Go::to_message)
+    }
+
+    pub fn messages<T: Message + Default + Name>(self, key: &str) -> Vec<Stored<T>> {
+        self.list(key).map(Go::to_message).collect()
     }
 
     pub fn list(self, key: &str) -> impl Iterator<Item = Go<'a>> {
@@ -334,6 +352,10 @@ pub fn category(text: &str) -> Category {
     .unwrap_or_else(|| panic!("unknown task category {text:?}"))
 }
 
+pub fn base64(data: impl AsRef<[u8]>) -> Value {
+    BASE64_STANDARD.encode(data).into()
+}
+
 /// Go reads an empty token as `[]byte{}`, but its stores return nil for "no more pages".
 pub fn bytes(data: &[u8]) -> Value {
     if data.is_empty() {
@@ -436,6 +458,10 @@ pub fn error(e: &PersistenceError) -> Value {
         E::WorkflowRunAlreadyExists { run_id, status, .. } => {
             fields["RunID"] = run_id.clone().into();
             fields["Status"] = (*status).into();
+        }
+        E::ResourceExhausted { cause, scope, .. } => {
+            fields["Cause"] = (*cause as i32).into();
+            fields["Scope"] = (*scope as i32).into();
         }
         E::ShardOwnershipLost { shard_id, .. } => fields["ShardID"] = (*shard_id).into(),
         E::NamespaceNotFound(name) => fields["Msg"] = name.clone().into(),
