@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, SystemError,
-    connection::{Connection, Exchange},
+    connection::{Connection, Exchange, Origin},
     handshake::{self, EPHEMERAL_HOST_PORT, LocalPeer, Stream, is_ephemeral},
     message::{CallReq, Tracing},
 };
@@ -140,7 +140,7 @@ impl Inner {
     }
 
     /// Makes a connection available for calls to `host_port` and to the address its peer advertised.
-    fn add(&self, connection: &Arc<Connection>, host_port: Option<&str>) {
+    pub(crate) fn add(&self, connection: &Arc<Connection>, host_port: Option<&str>) {
         let remote = connection.remote();
         let dialled = host_port.filter(|host_port| *host_port != remote);
         {
@@ -152,9 +152,6 @@ impl Inner {
         }
         if self.closed.is_cancelled() {
             connection.close_gracefully();
-        } else if !connection.is_active() {
-            // It closed before it was added.
-            self.forget(connection);
         }
     }
 
@@ -164,9 +161,8 @@ impl Inner {
             Some(tls) => Box::new(TlsAcceptor::from(tls.server.clone()).accept(stream).await?),
             None => Box::new(stream),
         };
-        let name = handshake::inbound(&mut *stream, &self.local(), remote).await?;
-        let connection = Connection::start(self.clone(), stream, name, 1);
-        self.add(&connection, None);
+        let (name, init_res) = handshake::inbound(&mut *stream, &self.local(), remote).await?;
+        Connection::start(self, stream, name, Origin::Accepted { init_res });
         Ok(())
     }
 
@@ -189,9 +185,8 @@ impl Inner {
             None => Box::new(stream),
         };
         let name = handshake::outbound(&mut *stream, &self.local(), remote).await?;
-        let connection = Connection::start(self.clone(), stream, name, 2);
-        self.add(&connection, Some(host_port));
-        Ok(connection)
+        let origin = Origin::Dialled { host_port };
+        Ok(Connection::start(self.clone(), stream, name, origin))
     }
 
     /// Starts an exchange on an existing connection to `host_port`.

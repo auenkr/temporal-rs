@@ -77,12 +77,17 @@ async fn reaches_a_caller_that_no_longer_accepts_through_its_connection() {
     let rest = usize::from(u16::from_be_bytes([header[0], header[1]])) - 16;
     socket.read_exact(&mut vec![0; rest]).await.unwrap();
 
-    let ping = tokio::spawn(async move { b.ping("127.0.0.1:1", LIMIT).await });
-    socket.read_exact(&mut header).await.unwrap();
-    assert_eq!((header[2], header[7]), (0xd0, 1));
-    header[2] = 0xd1;
-    socket.write_all(&header).await.unwrap();
-    ping.await.unwrap().unwrap();
+    // Having the init response is enough: the connection must be usable from here on.
+    let answer = tokio::spawn(async move {
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!((header[2], header[7]), (0xd0, 1));
+        header[2] = 0xd1;
+        socket.write_all(&header).await.unwrap();
+        socket
+    });
+    // Waiting for this first reports a failed ping instead of waiting for a frame that never comes.
+    b.ping("127.0.0.1:1", LIMIT).await.unwrap();
+    answer.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

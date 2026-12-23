@@ -53,6 +53,14 @@ enum Phase {
     Closed,
 }
 
+/// How a connection came about.
+pub enum Origin<'a> {
+    /// The peer connected and is waiting for this init response.
+    Accepted { init_res: Frame },
+    /// We connected to this host:port.
+    Dialled { host_port: &'a str },
+}
+
 enum Outbound {
     Call {
         assembler: Assembler,
@@ -142,16 +150,27 @@ impl Drop for RunningCall {
 }
 
 impl Connection {
-    /// Starts serving a connection whose handshake is done. `first_id` is the id of the first outbound
-    /// message; the side that connected has already used 1.
+    /// Registers a connection with its channel and starts serving it.
+    ///
+    /// The order matters: once a peer has the init response it may expect calls over this connection, so the
+    /// response is sent only after the connection can be found.
     pub fn start(
         channel: Arc<Inner>,
         stream: BoxStream,
         remote: String,
-        first_id: u32,
+        origin: Origin<'_>,
     ) -> Arc<Self> {
         let (reader, writer) = tokio::io::split(stream);
         let (sender, queue) = mpsc::channel(WRITE_QUEUE);
+        // The side that connected has already used message id 1.
+        let (first_id, dialled) = match origin {
+            Origin::Accepted { init_res } => {
+                // Cannot fail: the queue is empty and its receiver is alive.
+                let _ = sender.try_send(init_res);
+                (1, None)
+            }
+            Origin::Dialled { host_port } => (2, Some(host_port)),
+        };
         let connection = Arc::new(Self {
             channel,
             remote,
@@ -164,6 +183,7 @@ impl Connection {
             writer: sender,
             closed: CancellationToken::new(),
         });
+        connection.channel.add(&connection, dialled);
         tokio::spawn(connection.clone().write_loop(writer, queue));
         tokio::spawn(connection.clone().read_loop(reader));
         connection

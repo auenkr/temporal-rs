@@ -116,6 +116,8 @@ Deliberate differences from Go, none of which changes the wire format:
 - A pending suspect/faulty/tombstone timer is replaced when the member's incarnation is higher; Go ignores the
   new one.
 - The membership checksum is computed when the node is created; Go's is 0 until the first change.
+- An inbound connection is registered before the init response is sent. Go does it after, so a call to a peer that
+  has just connected can miss the connection and dial the peer instead, which fails if it does not listen.
 - Join group size is fixed at 1. Joins are answered as soon as the node exists.
 - Successful ping-req deliveries count towards dissemination; Go counts them on failure.
 - Invalid JSON gets a bad-request error; Go sends nothing and the caller times out.
