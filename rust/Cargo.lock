@@ -2170,6 +2170,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-namespace"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-proto",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "temporal-proto"
 version = "0.1.0"
 dependencies = [
@@ -2217,6 +2230,18 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-worker-versioning"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "prost-types",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-proto",
+ "tokio",
 ]
 
 [[package]]
