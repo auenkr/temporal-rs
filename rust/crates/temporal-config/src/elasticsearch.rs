@@ -2,7 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use temporal_common::go::Duration;
+use temporal_common::go::{
+    Duration,
+    yaml::{self, Decode, Decoder, JsonValue, NodeId, ToJson},
+};
 
 use crate::{Error, Tls};
 
@@ -28,6 +31,7 @@ temporal_common::yaml_struct! {
     pub struct Url {
         pub scheme: String = "scheme",
         pub opaque: String = "opaque",
+        pub user: Option<Userinfo> = "user",
         pub host: String = "host",
         pub path: String = "path",
         pub raw_path: String = "rawpath",
@@ -49,6 +53,26 @@ temporal_common::yaml_struct! {
         pub access_key_id: String = "accessKeyID",
         pub secret_access_key: String = "secretAccessKey",
         pub token: String = "token",
+    }
+}
+
+/// Go's `url.Userinfo`. It has no exported fields, so YAML can neither set nor show its content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Userinfo;
+
+impl Decode for Userinfo {
+    fn go_type() -> String {
+        "url.Userinfo".into()
+    }
+
+    fn decode_mapping(&mut self, d: &mut Decoder<'_>, node: NodeId) -> Result<bool, yaml::Error> {
+        d.struct_fields(node, self, |_, _, _, _| Ok(()))
+    }
+}
+
+impl ToJson for Userinfo {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Object(Default::default())
     }
 }
 

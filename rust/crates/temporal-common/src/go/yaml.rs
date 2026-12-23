@@ -977,14 +977,17 @@ impl Decode for AnyMap {
     }
 }
 
-/// Writes JSON data as block-style YAML with the four-space indentation Go uses. The result decodes
-/// to the same values as Go's output, although quoting may differ.
+/// Writes JSON data the way Go's `yaml.Marshal` writes the same data held in maps.
+///
+/// Keys keep the order of the JSON object. Go sorts them, comparing runs of digits as numbers, so
+/// the order can differ for keys such as `a2` and `a10`.
 pub fn to_string(value: &serde_json::Value) -> String {
     let mut out = String::new();
     write_block(&mut out, value, 0);
     out
 }
 
+/// `indent` is the column of the keys or dashes of a collection, or of the lines of a text block.
 fn write_block(out: &mut String, value: &serde_json::Value, indent: usize) {
     use serde_json::Value as Json;
     let nested = |v: &Json| match v {
@@ -995,36 +998,38 @@ fn write_block(out: &mut String, value: &serde_json::Value, indent: usize) {
     let pad = " ".repeat(indent);
     match value {
         Json::Object(m) if !m.is_empty() => {
+            // The next multiple of four, which is only two further inside a list item.
+            let child = (indent + 4) / 4 * 4;
             for (key, value) in m {
                 out.push_str(&pad);
-                out.push_str(&plain_or_quoted(key));
+                write_text(out, key, None);
                 out.push(':');
-                if nested(value) {
-                    out.push('\n');
-                    write_block(out, value, indent + 4);
-                } else {
-                    out.push(' ');
-                    write_block(out, value, 0);
-                }
+                out.push(if nested(value) { '\n' } else { ' ' });
+                write_block(out, value, child);
             }
         }
         Json::Array(l) if !l.is_empty() => {
             for value in l {
                 out.push_str(&pad);
-                out.push('-');
-                if nested(value) {
-                    let mut item = String::new();
-                    write_block(&mut item, value, indent + 2);
-                    out.push(' ');
-                    out.push_str(&item[indent + 2..]);
+                out.push_str("- ");
+                let mut item = String::new();
+                write_block(&mut item, value, indent + 2);
+                out.push_str(if nested(value) {
+                    &item[indent + 2..]
                 } else {
-                    out.push(' ');
-                    write_block(out, value, 0);
-                }
+                    &item
+                });
             }
         }
         Json::String(s) => {
-            out.push_str(&plain_or_quoted(s));
+            write_text(out, s, Some(if indent == 0 { 4 } else { indent }));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        Json::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap_or_default();
+            out.push_str(&strconv::format_float(f));
             out.push('\n');
         }
         other => {
@@ -1034,17 +1039,145 @@ fn write_block(out: &mut String, value: &serde_json::Value, indent: usize) {
     }
 }
 
-fn plain_or_quoted(s: &str) -> String {
-    let plain = s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
-        && matches!(resolve("", s), Ok((tag, _)) if tag == "!!str")
-        // Booleans of YAML 1.1, which Go also quotes.
-        && !["y", "n", "yes", "no", "on", "off"].contains(&s.to_ascii_lowercase().as_str());
-    if plain {
-        s.to_owned()
-    } else {
-        serde_json::Value::from(s).to_string()
+/// Writes a string in the style `yaml.v3` selects. `block_indent` is the indentation of a text block,
+/// or `None` for a mapping key, which cannot be one.
+fn write_text(out: &mut String, s: &str, block_indent: Option<usize>) {
+    // Line and paragraph separators are written escaped, unlike in Go.
+    let special = s
+        .chars()
+        .any(|c| c != '\t' && (!is_printable(c) || matches!(c, '\u{2028}' | '\u{2029}')));
+    if s.contains('\n') {
+        match block_indent {
+            Some(indent) if !special && !s.contains(" \n") && !s.ends_with(' ') => {
+                write_literal(out, s, indent);
+            }
+            _ => write_double_quoted(out, s),
+        }
+        return;
     }
+    let is_string = matches!(resolve("", s), Ok((tag, _)) if tag == "!!str");
+    if !is_string || is_base60_float(s) || is_old_bool(s) || special || s.contains('\t') {
+        write_double_quoted(out, s);
+    } else if s.starts_with(' ') || s.ends_with(' ') || has_block_indicator(s) {
+        out.push('\'');
+        out.push_str(&s.replace('\'', "''"));
+        out.push('\'');
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn write_literal(out: &mut String, s: &str, indent: usize) {
+    out.push('|');
+    if s.starts_with([' ', '\n']) {
+        // Go always writes its configured indentation here.
+        out.push('4');
+    }
+    if !s.ends_with('\n') {
+        out.push('-');
+    } else if s == "\n" || s.ends_with("\n\n") {
+        out.push('+');
+    }
+    out.push('\n');
+    for line in s.split_inclusive('\n') {
+        if line != "\n" {
+            out.push_str(&" ".repeat(indent));
+        }
+        out.push_str(line);
+    }
+}
+
+fn write_double_quoted(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        let escape = match c {
+            '\0' => "\\0",
+            '\x07' => "\\a",
+            '\x08' => "\\b",
+            '\t' => "\\t",
+            '\n' => "\\n",
+            '\x0b' => "\\v",
+            '\x0c' => "\\f",
+            '\r' => "\\r",
+            '\x1b' => "\\e",
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\u{85}' => "\\N",
+            '\u{2028}' => "\\L",
+            '\u{2029}' => "\\P",
+            c if is_printable(c) => {
+                out.push(c);
+                continue;
+            }
+            c => {
+                let code = u32::from(c);
+                out.push_str(&match code {
+                    0..=0xFF => format!("\\x{code:02X}"),
+                    0x100..=0xFFFF => format!("\\u{code:04X}"),
+                    _ => format!("\\U{code:08X}"),
+                });
+                continue;
+            }
+        };
+        out.push_str(escape);
+    }
+    out.push('"');
+}
+
+/// Characters outside the basic plane count as not printable in `yaml.v3`.
+fn is_printable(c: char) -> bool {
+    matches!(c, '\n' | ' '..='~' | '\u{A0}'..='\u{FFFD}') && c != '\u{FEFF}'
+}
+
+/// Whether a single-line string would be read as something else than plain text.
+fn has_block_indicator(s: &str) -> bool {
+    s.starts_with("---")
+        || s.starts_with("...")
+        || s.starts_with(|c: char| "#,[]{}&*!|>'\"%@`".contains(c))
+        || matches!(s, "?" | "-")
+        || s.starts_with("? ")
+        || s.starts_with("- ")
+        || s.contains(": ")
+        || s.ends_with(':')
+        || s.contains(" #")
+}
+
+/// Booleans of YAML 1.1, which Go still quotes.
+fn is_old_bool(s: &str) -> bool {
+    matches!(
+        s,
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "on"
+            | "On"
+            | "ON"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "off"
+            | "Off"
+            | "OFF"
+    )
+}
+
+/// `^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?$`, numbers of YAML 1.1 such as `1:30`.
+fn is_base60_float(s: &str) -> bool {
+    let digits = |s: &str| s.bytes().all(|c| c.is_ascii_digit() || c == b'_');
+    let s = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let Some((first, rest)) = whole.split_once(':') else {
+        return false;
+    };
+    first.starts_with(|c: char| c.is_ascii_digit())
+        && digits(first)
+        && digits(fraction)
+        && rest
+            .split(':')
+            .all(|part| matches!(part.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9']))
 }
 
 /// Renders a decoded value as JSON with the names and duration format of Go's YAML output.
@@ -1276,6 +1409,69 @@ mod tests {
         let text = to_string(&json);
         assert!(text.contains("\na:\n    b:\n        - 1\n"), "{text}");
         assert_eq!(from_str::<Value>(&text).unwrap().to_json(), json, "{text}");
+    }
+
+    #[test]
+    fn writes_strings_in_the_style_of_go() {
+        for (text, want) in [
+            ("localhost:7233", "localhost:7233"),
+            ("file:///tmp/a", "file:///tmp/a"),
+            ("./config/a.yaml", "./config/a.yaml"),
+            ("a b", "a b"),
+            ("-a", "-a"),
+            ("a#b", "a#b"),
+            ("<<", "<<"),
+            ("******", "'******'"),
+            ("- a", "'- a'"),
+            ("a: b", "'a: b'"),
+            ("a:", "'a:'"),
+            ("a #b", "'a #b'"),
+            (" a", "' a'"),
+            ("'a", "'''a'"),
+            ("--- a", "'--- a'"),
+            ("", r#""""#),
+            ("yes", r#""yes""#),
+            ("yEs", "yEs"),
+            ("true", r#""true""#),
+            ("10", r#""10""#),
+            ("1:30", r#""1:30""#),
+            ("1:60", "1:60"),
+            ("2020-01-01", r#""2020-01-01""#),
+            ("a\tb", r#""a\tb""#),
+            ("\u{1}\u{1F600}", r#""\x01\U0001F600""#),
+            ("\u{e9}", "\u{e9}"),
+        ] {
+            let written = to_string(&text.into());
+            assert_eq!(written, format!("{want}\n"));
+            assert_eq!(from_str::<Value>(&written).unwrap().to_json(), text);
+        }
+    }
+
+    #[test]
+    fn writes_text_blocks_and_indentation_like_go() {
+        let json = serde_json::json!({
+            "a": "x\n\ny",
+            "b": [{"c": {"d": "x\n"}, "e": [[1]]}, "x\ny\n\n"],
+            "f": "x \ny",
+        });
+        let text = to_string(&json);
+        assert_eq!(
+            text,
+            "a: |-\n    x\n\n    y\nb:\n    - c:\n        d: |\n            x\n      e:\n        - - 1\n    - |+\n      x\n      y\n\nf: \"x \\ny\"\n"
+        );
+        assert_eq!(from_str::<Value>(&text).unwrap().to_json(), json);
+    }
+
+    #[test]
+    fn writes_floats_like_go() {
+        for (f, want) in [
+            (0.0, "0"),
+            (0.5, "0.5"),
+            (100000.0, "100000"),
+            (1e6, "1e+06"),
+        ] {
+            assert_eq!(to_string(&f.into()), format!("{want}\n"));
+        }
     }
 
     #[test]

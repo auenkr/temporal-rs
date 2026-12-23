@@ -1,9 +1,8 @@
+# Started by ci.yml when its checks pass, or by hand.
 name: Evals
 
 on:
-  push:
-    branches: [main, "worker/**"]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
     inputs:
       frontend:
@@ -30,7 +29,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: evals-${{ github.ref }}
+  # The workflow is CI when that has started the run, so runs by hand are independent of it.
+  group: evals-${{ github.workflow }}-${{ github.ref }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
@@ -90,6 +90,8 @@ jobs:
       - name: Build the Rust server
         working-directory: rust
         run: cargo build --release -p temporal-server --locked
+      - name: Compare rendered configurations
+        run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
       - name: Install the schema
         run: |
           mkdir -p "$RESULTS"

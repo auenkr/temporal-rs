@@ -2766,7 +2766,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "farmhash",
  "libyaml-safer",
  "prost",
  "prost-types",
@@ -2776,6 +2775,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "temporal-membership",
  "temporal-proto",
  "thiserror",
  "tokio",
@@ -2804,10 +2804,22 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "regex",
+ "serde",
+ "serde_json",
  "temporal-common",
  "temporal-proto",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "temporal-frontend"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "prost",
+ "prost-reflect",
+ "temporal-proto",
 ]
 
 [[package]]
@@ -2929,6 +2941,9 @@ dependencies = [
 [[package]]
 name = "temporal-server"
 version = "0.1.0"
+dependencies = [
+ "temporal-config",
+]
 
 [[package]]
 name = "temporal-streambatcher"
