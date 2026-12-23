@@ -96,7 +96,11 @@ impl Limiters {
             "for_requests" => Arc::new(ForRequests(self.build(&spec[1]))),
             "unlimited" => Arc::new(Unlimited),
             "routing" => Arc::new(RoutingRateLimiter(
-                ["a", "b"].map(str::to_owned).into_iter().zip(parts()).collect(),
+                ["a", "b"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .zip(parts())
+                    .collect(),
             )),
             "multi_request" => Arc::new(MultiRequestRateLimiter::new(parts().collect())),
             "per_caller" => {
@@ -106,8 +110,7 @@ impl Limiters {
                 }))
             }
             "shared" => {
-                let [rate, ratio, operator] =
-                    [1, 2, 3].map(|i| number(spec[i].as_str().unwrap()));
+                let [rate, ratio, operator] = [1, 2, 3].map(|i| number(spec[i].as_str().unwrap()));
                 Arc::new(PriorityRateLimiter::with_shared_limit(
                     Arc::new(RateBurstFn::with_ratio(move || rate, move || ratio)),
                     move || operator,
@@ -178,7 +181,11 @@ pub fn tree(input: &Json) -> Json {
         let states = all
             .iter()
             .map(|l| json!([bits(l.rate()), l.burst(), l.tokens_at(time)]));
-        out.push(json!([result, list(delays.collect()), list(states.collect())]));
+        out.push(json!([
+            result,
+            list(delays.collect()),
+            list(states.collect())
+        ]));
     }
     out.into()
 }
