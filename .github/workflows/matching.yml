@@ -1,0 +1,41 @@
+# Compiles and tests only the matching crates, for quick feedback while they are being ported.
+# ci.yml remains the check that decides whether a commit may go to main.
+name: Matching
+
+on:
+  push:
+    branches: [worker/m4-matching]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matching-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      # Not --locked, so that new dependencies do not need a round trip through lock.yml first.
+      - run: cargo clippy -p temporal-matching -p temporal-streambatcher --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p temporal-matching -p temporal-streambatcher
