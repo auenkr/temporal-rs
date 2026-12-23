@@ -119,7 +119,10 @@ impl Duration {
                 return Err(invalid());
             }
 
-            let unit_len = s.iter().position(|&c| c == b'.' || c.is_ascii_digit()).unwrap_or(s.len());
+            let unit_len = s
+                .iter()
+                .position(|&c| c == b'.' || c.is_ascii_digit())
+                .unwrap_or(s.len());
             if unit_len == 0 {
                 return Err(ParseDurationError::MissingUnit(input.to_owned()));
             }
@@ -149,7 +152,10 @@ impl Duration {
                     return Err(invalid());
                 }
             }
-            total = total.checked_add(v).filter(|&t| t <= 1 << 63).ok_or_else(invalid)?;
+            total = total
+                .checked_add(v)
+                .filter(|&t| t <= 1 << 63)
+                .ok_or_else(invalid)?;
         }
         if neg {
             return Ok(Self((total as i64).wrapping_neg()));
@@ -304,7 +310,18 @@ mod tests {
         ] {
             assert_eq!(Duration::parse(input), Ok(Duration(want)), "{input}");
         }
-        for input in ["", "3", "-", "s", ".", ".s", "1d", "9223372036854775808ns", "1e3s", " 1s"] {
+        for input in [
+            "",
+            "3",
+            "-",
+            "s",
+            ".",
+            ".s",
+            "1d",
+            "9223372036854775808ns",
+            "1e3s",
+            " 1s",
+        ] {
             assert!(Duration::parse(input).is_err(), "{input}");
         }
     }

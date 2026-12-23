@@ -3,7 +3,11 @@
 /// Go's conversion from `float64` to `int64`. Out-of-range input is implementation-defined in Go;
 /// this follows amd64, which yields the minimum value.
 pub fn f64_to_i64(f: f64) -> i64 {
-    if f >= -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 { f as i64 } else { i64::MIN }
+    if f >= -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 {
+        f as i64
+    } else {
+        i64::MIN
+    }
 }
 
 /// `strconv.ParseBool`.
@@ -19,7 +23,11 @@ pub fn parse_bool(s: &str) -> Option<bool> {
 /// allows underscores between digits.
 pub fn parse_uint(s: &str, base: u32) -> Option<u64> {
     if base != 0 {
-        return if s.starts_with('+') { None } else { u64::from_str_radix(s, base).ok() };
+        return if s.starts_with('+') {
+            None
+        } else {
+            u64::from_str_radix(s, base).ok()
+        };
     }
     let bytes = s.as_bytes();
     let (base, digits, prefixed) = match bytes {
@@ -147,7 +155,16 @@ mod tests {
         assert_eq!(parse_int("1_000", 0), Some(1000));
         assert_eq!(parse_int("0_7", 0), Some(7));
         assert_eq!(parse_int("-9223372036854775808", 0), Some(i64::MIN));
-        for bad in ["", "08", "0x", "_1", "1_", "1__0", "+-1", "9223372036854775808"] {
+        for bad in [
+            "",
+            "08",
+            "0x",
+            "_1",
+            "1_",
+            "1__0",
+            "+-1",
+            "9223372036854775808",
+        ] {
             assert_eq!(parse_int(bad, 0), None, "{bad}");
         }
         assert_eq!(parse_uint("+1", 10), None);

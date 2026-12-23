@@ -24,7 +24,10 @@ pub struct Error {
 
 impl Error {
     pub fn new(problem: impl Into<String>) -> Self {
-        Self { problems: vec![problem.into()], type_errors: false }
+        Self {
+            problems: vec![problem.into()],
+            type_errors: false,
+        }
     }
 
     fn format(&self) -> String {
@@ -43,7 +46,9 @@ fn fail<T>(problem: impl fmt::Display) -> Result<T, Error> {
 /// Decodes the first document of `input` into `out`. An empty document leaves `out` unchanged.
 pub fn unmarshal<T: Decode>(input: &str, out: &mut T) -> Result<(), Error> {
     let document = Document::parse(input)?;
-    let Some(root) = document.root else { return Ok(()) };
+    let Some(root) = document.root else {
+        return Ok(());
+    };
     let mut decoder = Decoder::new(&document);
     decoder.unmarshal(root, out)?;
     decoder.finish()
@@ -98,11 +103,16 @@ impl Document {
         let mut parser = Parser::new();
         parser.set_input_string(&mut bytes);
 
-        let mut document = Self { nodes: Vec::new(), root: None };
+        let mut document = Self {
+            nodes: Vec::new(),
+            root: None,
+        };
         let mut anchors: HashMap<String, NodeId> = HashMap::new();
         let mut open: Vec<NodeId> = Vec::new();
         loop {
-            let event = parser.parse().map_err(|e| Error::new(format!("yaml: {e}")))?;
+            let event = parser
+                .parse()
+                .map_err(|e| Error::new(format!("yaml: {e}")))?;
             let line = event.start_mark.line + 1;
             let (node, anchor, container) = match event.data {
                 EventData::StreamStart { .. } | EventData::DocumentStart { .. } => continue,
@@ -127,7 +137,13 @@ impl Document {
                     };
                     (node, None, false)
                 }
-                EventData::Scalar { anchor, tag, value, style, .. } => {
+                EventData::Scalar {
+                    anchor,
+                    tag,
+                    value,
+                    style,
+                    ..
+                } => {
                     let quoted = !matches!(style, ScalarStyle::Any | ScalarStyle::Plain);
                     let tag = match tag.as_deref() {
                         Some(tag) if !tag.is_empty() && tag != "!" => short_tag(tag),
@@ -135,16 +151,27 @@ impl Document {
                         _ if value == "<<" => "!!merge".to_owned(),
                         _ => resolve("", &value)?.0,
                     };
-                    let node =
-                        Node { kind: Kind::Scalar, tag, value, quoted, line, children: Vec::new(), target: 0 };
+                    let node = Node {
+                        kind: Kind::Scalar,
+                        tag,
+                        value,
+                        quoted,
+                        line,
+                        children: Vec::new(),
+                        target: 0,
+                    };
                     (node, anchor, false)
                 }
-                EventData::SequenceStart { anchor, tag, .. } => {
-                    (Node::container(Kind::Sequence, tag, "!!seq", line), anchor, true)
-                }
-                EventData::MappingStart { anchor, tag, .. } => {
-                    (Node::container(Kind::Mapping, tag, "!!map", line), anchor, true)
-                }
+                EventData::SequenceStart { anchor, tag, .. } => (
+                    Node::container(Kind::Sequence, tag, "!!seq", line),
+                    anchor,
+                    true,
+                ),
+                EventData::MappingStart { anchor, tag, .. } => (
+                    Node::container(Kind::Mapping, tag, "!!map", line),
+                    anchor,
+                    true,
+                ),
             };
             let id = document.nodes.len();
             document.nodes.push(node);
@@ -181,13 +208,24 @@ impl Node {
             Some(tag) if !tag.is_empty() && tag != "!" => short_tag(tag),
             _ => default_tag.to_owned(),
         };
-        Self { kind, tag, value: String::new(), quoted: false, line, children: Vec::new(), target: 0 }
+        Self {
+            kind,
+            tag,
+            value: String::new(),
+            quoted: false,
+            line,
+            children: Vec::new(),
+            target: 0,
+        }
     }
 }
 
 /// The value of a plain scalar, with its short tag. Port of `resolve.go`.
 fn resolve(tag: &str, input: &str) -> Result<(String, Value), Error> {
-    if !matches!(tag, "" | "!!str" | "!!bool" | "!!int" | "!!float" | "!!null" | "!!timestamp") {
+    if !matches!(
+        tag,
+        "" | "!!str" | "!!bool" | "!!int" | "!!float" | "!!null" | "!!timestamp"
+    ) {
         return Ok((tag.to_owned(), Value::String(input.to_owned())));
     }
     let (resolved_tag, value) = resolve_untagged(tag, input);
@@ -197,7 +235,9 @@ fn resolve(tag: &str, input: &str) -> Result<(String, Value), Error> {
     if let ("!!float", Value::Int(i)) = (tag, &value) {
         return Ok(("!!float".to_owned(), Value::Float(*i as f64)));
     }
-    fail(format_args!("cannot decode {resolved_tag} `{input}` as a {tag}"))
+    fail(format_args!(
+        "cannot decode {resolved_tag} `{input}` as a {tag}"
+    ))
 }
 
 fn resolve_untagged(tag: &str, input: &str) -> (&'static str, Value) {
@@ -301,7 +341,10 @@ fn parse_timestamp(s: &str) -> Option<Time> {
         nanos = format!("{:0<9.9}", &after[..len]).parse().ok()?;
         rest = &after[len..];
     }
-    let naive = NaiveDateTime::new(date, NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)?);
+    let naive = NaiveDateTime::new(
+        date,
+        NaiveTime::from_hms_nano_opt(hour, minute, second, nanos)?,
+    );
     if separator == ' ' {
         return rest.is_empty().then(|| naive.and_utc().with_timezone(&utc));
     }
@@ -317,7 +360,11 @@ fn parse_timestamp(s: &str) -> Option<Time> {
             b'-' => -1,
             _ => return None,
         };
-        let two = |s: Option<&str>| s.filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?.parse::<i32>().ok();
+        let two = |s: Option<&str>| {
+            s.filter(|s| s.bytes().all(|c| c.is_ascii_digit()))?
+                .parse::<i32>()
+                .ok()
+        };
         let (h, m) = (two(rest.get(1..3))?, two(rest.get(4..6))?);
         if h > 24 || m > 60 {
             return None;
@@ -347,7 +394,13 @@ pub trait Decode {
         false
     }
 
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, _tag: &str, _value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        _tag: &str,
+        _value: Value,
+    ) -> Result<bool, Error> {
         d.type_error(node, &Self::go_type());
         Ok(false)
     }
@@ -393,7 +446,10 @@ impl<'a> Decoder<'a> {
         if self.errors.is_empty() {
             Ok(())
         } else {
-            Err(Error { problems: self.errors, type_errors: true })
+            Err(Error {
+                problems: self.errors,
+                type_errors: true,
+            })
         }
     }
 
@@ -411,7 +467,11 @@ impl<'a> Decoder<'a> {
     }
 
     /// Decodes a node into `out`, returning whether it was good.
-    pub fn unmarshal<T: Decode + ?Sized>(&mut self, node: NodeId, out: &mut T) -> Result<bool, Error> {
+    pub fn unmarshal<T: Decode + ?Sized>(
+        &mut self,
+        node: NodeId,
+        out: &mut T,
+    ) -> Result<bool, Error> {
         self.decode_count += 1;
         if self.alias_depth > 0 {
             self.alias_count += 1;
@@ -437,7 +497,8 @@ impl<'a> Decoder<'a> {
                     resolve(&n.tag, &n.value)?
                 };
                 if tag == "!!binary" {
-                    let Ok(data) = base64::engine::general_purpose::STANDARD.decode(n.value.replace(['\n', '\r'], ""))
+                    let Ok(data) = base64::engine::general_purpose::STANDARD
+                        .decode(n.value.replace(['\n', '\r'], ""))
                     else {
                         return fail("!!binary value contains invalid base64 data");
                     };
@@ -497,7 +558,10 @@ impl<'a> Decoder<'a> {
             }
             _ => format!(" `{}`", n.value),
         };
-        self.errors.push(format!("line {}: cannot unmarshal {}{value} into {go_type}", n.line, n.tag));
+        self.errors.push(format!(
+            "line {}: cannot unmarshal {}{value} into {go_type}",
+            n.line, n.tag
+        ));
     }
 
     /// The source text of a scalar.
@@ -511,7 +575,10 @@ impl<'a> Decoder<'a> {
         if node.kind != Kind::Mapping {
             return None;
         }
-        node.children.chunks_exact(2).find(|kv| self.document.nodes[kv[0]].value == key).map(|kv| kv[1])
+        node.children
+            .chunks_exact(2)
+            .find(|kv| self.document.nodes[kv[0]].value == key)
+            .map(|kv| kv[1])
     }
 
     /// Visits the entries of a mapping that decodes into a Go struct, then applies `<<`.
@@ -549,7 +616,12 @@ impl<'a> Decoder<'a> {
         Ok(true)
     }
 
-    fn merge<T: Decode>(&mut self, parent: NodeId, merge: NodeId, out: &mut T) -> Result<(), Error> {
+    fn merge<T: Decode>(
+        &mut self,
+        parent: NodeId,
+        merge: NodeId,
+        out: &mut T,
+    ) -> Result<(), Error> {
         let document = self.document;
         let outer = self.merged.clone();
         if self.merged.is_none() {
@@ -564,7 +636,11 @@ impl<'a> Decoder<'a> {
         }
         let is_map = |id: NodeId| {
             let node = &document.nodes[id];
-            let node = if node.kind == Kind::Alias { &document.nodes[node.target] } else { node };
+            let node = if node.kind == Kind::Alias {
+                &document.nodes[node.target]
+            } else {
+                node
+            };
             node.kind == Kind::Mapping
         };
         let sources = match document.nodes[merge].kind {
@@ -623,7 +699,13 @@ impl Decode for String {
         "string".into()
     }
 
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, tag: &str, value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        tag: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
         *self = match value {
             Value::String(s) if tag == "!!binary" => s,
             _ => d.text(node).to_owned(),
@@ -637,11 +719,25 @@ impl Decode for bool {
         "bool".into()
     }
 
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, _: &str, value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        _: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
         *self = match value {
             Value::Bool(b) => b,
-            Value::String(s) if matches!(&*s, "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON") => true,
-            Value::String(s) if matches!(&*s, "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF") => false,
+            Value::String(s)
+                if matches!(&*s, "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON") =>
+            {
+                true
+            }
+            Value::String(s)
+                if matches!(&*s, "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF") =>
+            {
+                false
+            }
             _ => {
                 d.type_error(node, "bool");
                 return Ok(false);
@@ -688,7 +784,13 @@ impl Decode for f64 {
         "float64".into()
     }
 
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, _: &str, value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        _: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
         *self = match value {
             Value::Int(i) => i as f64,
             Value::Uint(u) => u as f64,
@@ -708,7 +810,13 @@ impl Decode for Duration {
     }
 
     /// Bare numbers are rejected, including `0`.
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, _: &str, value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        _: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
         if let Value::String(s) = &value
             && let Ok(parsed) = Self::parse(s)
         {
@@ -730,8 +838,15 @@ impl<T: Decode + Default> Decode for Option<T> {
         true
     }
 
-    fn decode_scalar(&mut self, d: &mut Decoder<'_>, node: NodeId, tag: &str, value: Value) -> Result<bool, Error> {
-        self.get_or_insert_default().decode_scalar(d, node, tag, value)
+    fn decode_scalar(
+        &mut self,
+        d: &mut Decoder<'_>,
+        node: NodeId,
+        tag: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
+        self.get_or_insert_default()
+            .decode_scalar(d, node, tag, value)
     }
 
     fn decode_sequence(&mut self, d: &mut Decoder<'_>, node: NodeId) -> Result<bool, Error> {
@@ -798,7 +913,13 @@ impl Decode for Value {
         true
     }
 
-    fn decode_scalar(&mut self, _: &mut Decoder<'_>, _: NodeId, _: &str, value: Value) -> Result<bool, Error> {
+    fn decode_scalar(
+        &mut self,
+        _: &mut Decoder<'_>,
+        _: NodeId,
+        _: &str,
+        value: Value,
+    ) -> Result<bool, Error> {
         *self = value;
         Ok(true)
     }
@@ -897,7 +1018,9 @@ impl<T: ToJson> ToJson for Vec<T> {
 
 impl<K: fmt::Display, V: ToJson> ToJson for BTreeMap<K, V> {
     fn to_json(&self) -> serde_json::Value {
-        self.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect()
+        self.iter()
+            .map(|(k, v)| (k.to_string(), v.to_json()))
+            .collect()
     }
 }
 
@@ -994,8 +1117,19 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        unmarshal("inner: {name: b}\npointer: {on: on}\nlist: [z]\nmap: {k: {on: true}}\nnumber:\n", &mut out).unwrap();
-        assert_eq!(out.inner, Inner { name: "b".into(), on: true, wait: Duration::MINUTE });
+        unmarshal(
+            "inner: {name: b}\npointer: {on: on}\nlist: [z]\nmap: {k: {on: true}}\nnumber:\n",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out.inner,
+            Inner {
+                name: "b".into(),
+                on: true,
+                wait: Duration::MINUTE
+            }
+        );
         assert_eq!(out.pointer.as_ref().unwrap().name, "p");
         assert!(out.pointer.as_ref().unwrap().on);
         assert_eq!(out.list, ["z"]);
@@ -1009,11 +1143,19 @@ mod tests {
 
     #[test]
     fn scalars_follow_go_rules() {
-        let out: Outer = from_str("inner: {name: 0x10}\nlist: [1, true, ~, 'n']\nnumber: 1e2").unwrap();
+        let out: Outer =
+            from_str("inner: {name: 0x10}\nlist: [1, true, ~, 'n']\nnumber: 1e2").unwrap();
         assert_eq!(out.inner.name, "0x10");
         assert_eq!(out.list, ["1", "true", "n"]);
         assert_eq!(out.number, 100);
-        for bad in ["inner: {on: 1}", "inner: {wait: 0}", "number: '1'", "number: 3000000000", "list: a", "inner: []"] {
+        for bad in [
+            "inner: {on: 1}",
+            "inner: {wait: 0}",
+            "number: '1'",
+            "number: 3000000000",
+            "list: a",
+            "inner: []",
+        ] {
             assert!(from_str::<Outer>(bad).is_err(), "{bad}");
         }
     }
@@ -1028,7 +1170,10 @@ mod tests {
         assert_eq!(value("yes"), Value::from("yes"));
         assert_eq!(value("!!str 12"), Value::from("12"));
         assert_eq!(value("!!float 12"), Value::Float(12.0));
-        assert!(matches!(value("2001-12-14t21:59:43.10-05:00"), Value::Time(_)));
+        assert!(matches!(
+            value("2001-12-14t21:59:43.10-05:00"),
+            Value::Time(_)
+        ));
         assert!(matches!(value("2001-1-2"), Value::Time(_)));
         assert!(matches!(value("{1: a, b: c}"), Value::AnyMap(m) if m.len() == 2));
         assert!(from_str::<Value>("!!int abc").is_err());
@@ -1039,7 +1184,14 @@ mod tests {
     fn merge_keys() {
         let out: Outer =
             from_str("map:\n  a: &a {name: x, on: true}\n  b:\n    <<: *a\n    name: y\n").unwrap();
-        assert_eq!(out.map["b"], Inner { name: "y".into(), on: true, wait: Duration::ZERO });
+        assert_eq!(
+            out.map["b"],
+            Inner {
+                name: "y".into(),
+                on: true,
+                wait: Duration::ZERO
+            }
+        );
     }
 
     #[test]

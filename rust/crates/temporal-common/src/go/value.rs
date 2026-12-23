@@ -62,11 +62,16 @@ impl Value {
             Self::Float(f) => serde_json::Number::from_f64(*f)
                 .map_or_else(|| Json::String(strconv::format_float(*f)), Json::Number),
             Self::String(s) => s.clone().into(),
-            Self::Time(t) => t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true).into(),
+            Self::Time(t) => t
+                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                .into(),
             Self::Duration(d) => d.0.into(),
             Self::List(l) => l.iter().map(Self::to_json).collect(),
             Self::Map(m) => m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect(),
-            Self::AnyMap(m) => m.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect(),
+            Self::AnyMap(m) => m
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_json()))
+                .collect(),
         }
     }
 }
