@@ -49,7 +49,7 @@ jobs:
             cp "$RUNNER_TEMP/generated.rs" "$1"
           }
           generate crates/temporal-dynamicconfig/src/keys.rs keys ../go "$workers"
-          generate crates/temporal-common/src/metrics/defs.rs metrics ../go
+          generate crates/temporal-common/src/metrics/defs.rs metrics ../go "$workers"
           generate crates/temporal-common/src/log/tags.rs tags ../go
           cargo fmt --package temporal-common --package temporal-dynamicconfig
       - name: Commit on worker branches
