@@ -181,17 +181,36 @@ Decisions that differ from Go:
 - Hash seeds of the fairness counters and the pass dither are random per process in Go. They do not
   need to agree.
 
-## Stand-ins
+## Shared crates
 
-To be removed when the owning crate provides them on `main`:
+Matching uses `temporal_common` for errors (`crate::error::Error` is its `ServiceError`), clocks,
+timers and hybrid clocks. `crate::hlc` only adds the comparisons for clocks that may be missing.
+
+Two shared packages were ported with matching because it needs them first:
+
+- `temporal-streambatcher` (`common/streambatcher`): `Batcher` and `KeyedBatcher`. Dropping the
+  future of `add` abandons the wait, as canceling the context does in Go.
+- `temporal-worker-versioning` (`common/worker_versioning`), on branch `worker/m4-versioning`.
+
+`temporal-namespace` has everything matching needs. `GetNamespaceName(id)` is `by_id(id)?.name()`,
+and `DisableReadthrough` is `cached`, which must stay synchronous because the engine calls it under
+its partition lock. The registry must update its cache before it runs callbacks.
+
+Still to be replaced when the owner's version is on `main`:
 
 | Module | Replaces | Owner |
 |---|---|---|
-| `hlc` | `common/clock/hybrid_logical_clock` | M2 |
 | `tqid` | `common/tqid` | M2 |
-| `compact8` | `common/number` | M2 |
-| `error` | `common/serviceerror` and API service errors | M2 |
+| `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
+
+`compact8` (`common/number`) stays here until another crate needs it.
 
 ## Status
 
-Nothing is wired into `temporal-server`. See the M4 row in [plan.md](plan.md).
+Done, with the Go tests ported: queue names and keys, fairness levels and counters, task tracking
+and ack levels, backlog age, version sets and rules, user data merging, poller history, liveness,
+rate limits, partition scaling decisions.
+
+Missing: flow control, the matcher, backlog managers and persistence, partition manager, engine,
+forwarding, RPC handlers. Nothing is wired into `temporal-server`. See the M4 row in
+[plan.md](plan.md).

@@ -25,7 +25,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     AssignmentRule, RedirectRule, VersioningData,
 };
 
-use crate::clock::{NANOS_PER_SECOND, TimeSource, duration_nanos};
+use crate::clock::{NANOS_PER_SECOND, TimeSource, duration_nanos, unix_nanos};
 use crate::error::{Error, Result};
 use crate::hlc::{self, Clock};
 use crate::version_sets::find_build_id;
@@ -249,7 +249,7 @@ pub fn cleanup_tombstones(
     retention: Duration,
     time: &dyn TimeSource,
 ) -> VersioningData {
-    let now = time.unix_nanos();
+    let now = unix_nanos(time);
     let keep = |deleted: Option<&Clock>| {
         let age = |c| now.saturating_sub(hlc::unix_nanos(Some(c)));
         deleted.is_none_or(|c| age(c) < duration_nanos(retention))
@@ -538,7 +538,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::clock::ManualTimeSource;
+    use crate::clock::EventTimeSource;
     use crate::version_sets::tests::initial_data;
 
     const NO_LIMIT: usize = 1000;
@@ -948,7 +948,8 @@ mod tests {
     #[test]
     fn cleans_up_tombstones() {
         const MINUTE: i64 = 60_000;
-        let time = ManualTimeSource::new(60 * MINUTE * 1_000_000);
+        let time = EventTimeSource::new();
+        time.advance(temporal_common::go::Duration::HOUR);
         let current = data(
             0,
             vec![stored(full("a"), 0, 0), stored(full("b"), 0, None)],

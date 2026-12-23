@@ -107,14 +107,14 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::{NANOS_PER_MILLI, SystemTimeSource, TimeSource};
+    use crate::clock::{NANOS_PER_MILLI, RealTimeSource, unix_nanos};
     use rand::Rng;
 
     const SECOND: Duration = Duration::from_secs(1);
     const DAY: i64 = 24 * 3600 * NANOS_PER_SECOND;
 
     fn now() -> i64 {
-        SystemTimeSource.unix_nanos()
+        unix_nanos(&RealTimeSource)
     }
 
     #[test]

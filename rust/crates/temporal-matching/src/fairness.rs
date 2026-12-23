@@ -67,6 +67,7 @@ pub fn merge_weight_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
     use crate::counter::{Counter, MapCounter};
     use std::collections::HashSet;
     use std::hash::RandomState;
@@ -136,7 +137,7 @@ mod tests {
     fn merge_enforces_the_limit_after_deletes() {
         let set = w([("a", 3.0), ("c", 4.0)]);
         let error = merge_weight_overrides(&w([("e", 1.0), ("b", 2.0)]), &set, &keys(["b"]), 2);
-        assert!(matches!(error, Err(Error::InvalidArgument(_))));
+        assert_eq!(error.unwrap_err().kind(), &ErrorKind::InvalidArgument);
         let merged = merge_weight_overrides(
             &w([("a", 1.0), ("b", 2.0)]),
             &w([("c", 5.0)]),

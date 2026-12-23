@@ -272,9 +272,7 @@ pub fn lookup_set_for_poll(data: &VersioningData, build_id: &str) -> Result<Poll
 
 fn check_is_latest(set: &CompatibleVersionSet, index: usize) -> Result<()> {
     match set.build_ids.last() {
-        Some(last) if index + 1 != set.build_ids.len() => Err(Error::NewerBuildExists {
-            default_build_id: last.id.clone(),
-        }),
+        Some(last) if index + 1 != set.build_ids.len() => Err(Error::newer_build_exists(&last.id)),
         _ => Ok(()),
     }
 }
@@ -316,7 +314,7 @@ pub fn check_sticky_add(data: &VersioningData, build_id: &str) -> Result<bool> {
         return Ok(true);
     };
     if index + 1 != data.version_sets[set].build_ids.len() {
-        return Err(Error::StickyWorkerUnavailable);
+        return Err(Error::sticky_worker_unavailable());
     }
     Ok(false)
 }
@@ -473,6 +471,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
+    use crate::error::ErrorKind;
 
     /// The clock `n` ticks after the zero clock of cluster 1.
     fn tick(n: i64) -> Clock {
@@ -663,7 +662,7 @@ pub(crate) mod tests {
         let data = initial_data(10, tick(0));
         for (sets, build_ids) in [(10, 0), (0, 10)] {
             let result = update_version_sets(&tick(0), &data, &new_default("10"), sets, build_ids);
-            assert!(matches!(result, Err(Error::FailedPrecondition(_))));
+            assert_eq!(result.unwrap_err().kind(), &ErrorKind::FailedPrecondition);
         }
         assert!(update_version_sets(&tick(0), &data, &new_default("10"), 11, 11).is_ok());
     }
@@ -735,10 +734,7 @@ pub(crate) mod tests {
             ),
         ];
         for result in invalid {
-            assert!(
-                matches!(result, Err(Error::InvalidArgument(_))),
-                "{result:?}"
-            );
+            assert_eq!(result.unwrap_err().kind(), &ErrorKind::InvalidArgument);
         }
         for request in [
             new_compatible("9.1", "9", false),
@@ -748,7 +744,8 @@ pub(crate) mod tests {
             merge_sets("2", "nope"),
         ] {
             let result = update(tick(1), &initial, &request);
-            assert!(matches!(result, Err(Error::NotFound(_))), "{result:?}");
+            let error = result.unwrap_err();
+            assert!(matches!(error.kind(), ErrorKind::NotFound(_)), "{error}");
         }
     }
 
@@ -895,9 +892,7 @@ pub(crate) mod tests {
             &new_compatible("0.1", "0", false),
         )
         .unwrap();
-        let newer = Error::NewerBuildExists {
-            default_build_id: "0.1".into(),
-        };
+        let newer = Error::newer_build_exists("0.1");
 
         let poll = lookup_set_for_poll(&data, "0.1").unwrap();
         assert_eq!(poll.set_id, hash_build_id("0"));
@@ -925,12 +920,12 @@ pub(crate) mod tests {
         assert_eq!(check_sticky_add(&data, "x"), Ok(true));
         assert_eq!(
             check_sticky_add(&data, "0"),
-            Err(Error::StickyWorkerUnavailable)
+            Err(Error::sticky_worker_unavailable())
         );
-        assert!(matches!(
-            check_sticky_add(&data, ""),
-            Err(Error::Internal(_))
-        ));
+        assert_eq!(
+            check_sticky_add(&data, "").unwrap_err().kind(),
+            &ErrorKind::Internal
+        );
     }
 
     /// A set whose ID is `set_id` and whose default time is that of its last build ID.
