@@ -22,8 +22,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::{
-    LazyConfigAcceptor, TlsConnector,
-    client, rustls,
+    LazyConfigAcceptor, TlsConnector, client, rustls,
     rustls::{
         ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
         SignatureScheme,
@@ -102,9 +101,7 @@ impl TlsProvider {
                 .iter()
                 .map(|(key, settings)| (key.clone(), group(settings)))
                 .collect(),
-            metrics: metrics.with_tags(&[metric_tags::operation(
-                defs::names::SERVER_TLS_SCOPE,
-            )]),
+            metrics: metrics.with_tags(&[metric_tags::operation(defs::names::SERVER_TLS_SCOPE)]),
             tasks: OnceLock::new(),
             crypto: crypto.clone(),
             settings,
@@ -602,7 +599,9 @@ fn is_client_enabled(client: &ClientTls) -> bool {
 /// Whether the workers have settings of their own instead of those of `frontend.client`.
 fn is_system_worker(settings: &RootTls) -> bool {
     let worker = &settings.system_worker;
-    !worker.cert_data.is_empty() || !worker.cert_file.is_empty() || is_client_enabled(&worker.client)
+    !worker.cert_data.is_empty()
+        || !worker.cert_file.is_empty()
+        || is_client_enabled(&worker.client)
 }
 
 /// An exact match, or the pattern with the most literal characters.

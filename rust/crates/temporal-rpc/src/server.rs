@@ -31,9 +31,7 @@ pub fn listen_ip(rpc: &Rpc) -> Result<IpAddr, String> {
         (true, _) => {
             Err("ListenIP failed, bindOnLocalHost and bindOnIP are mutually exclusive".into())
         }
-        (false, "") => {
-            temporal_config::listen_ip().map_err(|e| format!("ListenIP failed: {e}"))
-        }
+        (false, "") => temporal_config::listen_ip().map_err(|e| format!("ListenIP failed: {e}")),
         (false, ip) => ip
             .parse()
             .map_err(|_| format!("ListenIP failed, unable to parse bindOnIP value {ip}")),
@@ -56,8 +54,8 @@ fn localhost(configured: Option<&str>) -> IpAddr {
 
 /// Listens on the gRPC port of a service.
 pub async fn listen(rpc: &Rpc) -> Result<TcpListener, String> {
-    let port = u16::try_from(rpc.grpc_port)
-        .map_err(|_| format!("invalid grpcPort {}", rpc.grpc_port))?;
+    let port =
+        u16::try_from(rpc.grpc_port).map_err(|_| format!("invalid grpcPort {}", rpc.grpc_port))?;
     let address = SocketAddr::new(listen_ip(rpc)?, port);
     TcpListener::bind(address)
         .await

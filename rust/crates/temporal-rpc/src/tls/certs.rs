@@ -185,13 +185,19 @@ impl CertStore {
             decode(cert_data)
                 .map_err(|e| format!("TLS public certificate could not be decoded: {e}"))?
         } else {
-            tracing::info!({ tags::TLS_CERT_FILE } = cert_file, "loading certificate from file");
+            tracing::info!(
+                { tags::TLS_CERT_FILE } = cert_file,
+                "loading certificate from file"
+            );
             read(cert_file)?
         };
         let key = if key_file.is_empty() {
             decode(key_data).map_err(|e| format!("TLS private key could not be decoded: {e}"))?
         } else {
-            tracing::info!({ tags::TLS_KEY_FILE } = key_file, "loading private key from file");
+            tracing::info!(
+                { tags::TLS_KEY_FILE } = key_file,
+                "loading private key from file"
+            );
             read(key_file)?
         };
         let failed = |e: String| format!("loading tls certificate failed: {e}");

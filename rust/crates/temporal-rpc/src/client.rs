@@ -277,7 +277,11 @@ fn choose(addresses: &[Arc<Address>], turn: usize) -> Result<Arc<Address>, Statu
         }
     }
     ready.or(connecting).cloned().ok_or_else(|| {
-        Status::unavailable(error.as_deref().unwrap_or("there are no addresses to connect to"))
+        Status::unavailable(
+            error
+                .as_deref()
+                .unwrap_or("there are no addresses to connect to"),
+        )
     })
 }
 

@@ -146,7 +146,11 @@ pub(super) struct Address {
 
 impl Address {
     pub fn new(address: String, dialer: Arc<Dialer>) -> Result<Arc<Self>, String> {
-        let scheme = if dialer.tls.is_some() { "https" } else { "http" };
+        let scheme = if dialer.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let origin: Uri = format!("{scheme}://{}", dialer.authority)
             .parse()
             .map_err(|e| format!("invalid target {}: {e}", dialer.authority))?;

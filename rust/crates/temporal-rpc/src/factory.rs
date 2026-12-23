@@ -105,15 +105,23 @@ impl Factory {
     }
 
     fn internode(&self, address: &str, service: &str) -> Result<Connection, String> {
-        self.cached(address, |c| &mut c.internode, || {
-            let tls = self.tls.as_ref().map(|tls| tls.internode_client());
-            self.connect(address, service, tls.transpose()?.flatten(), None, 1)
-        })
+        self.cached(
+            address,
+            |c| &mut c.internode,
+            || {
+                let tls = self.tls.as_ref().map(|tls| tls.internode_client());
+                self.connect(address, service, tls.transpose()?.flatten(), None, 1)
+            },
+        )
     }
 
     /// For calls to another cluster.
     pub fn remote_frontend(&self, address: &str) -> Result<Connection, String> {
-        self.cached(address, |c| &mut c.remote, || self.connect_remote(address, 1))
+        self.cached(
+            address,
+            |c| &mut c.remote,
+            || self.connect_remote(address, 1),
+        )
     }
 
     /// Like [`Self::remote_frontend`], with as many connections as configured.
