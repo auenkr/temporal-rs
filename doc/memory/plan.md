@@ -41,7 +41,10 @@ A branch needs a complete green run of its own first. If main moved after that r
    file that tests only one component (`membership-interop.yml`, `persistence.yml`, `matching.yml`,
    `common-compat.yml`) counts as part of the crates it tests. `ci.yml`, `evals.yml` and `lock.yml`
    stay shared.
-3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it and wait for a CI build.
+3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it. If the two sides are
+   independent (rule 2) and the new lock file only adds packages compared with main, land as soon as
+   the lock workflow is green; the run on main checks the build. If it changes the version of a package
+   that main already has, wait for a CI build.
 4. After landing, watch the run on main. If it is red because of your landing, revert or fix it at once,
    before other work. Nobody lands on a red main except to fix it.
 5. Branches that change `temporal-common`, `temporal-config` or `temporal-dynamicconfig` make almost
