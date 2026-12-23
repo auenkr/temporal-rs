@@ -2,3 +2,6 @@
 	path = go
 	url = https://github.com/temporalio/temporal.git
 	branch = main
+[submodule "rust/third_party/temporal-api"]
+	path = rust/third_party/temporal-api
+	url = https://github.com/temporalio/api.git

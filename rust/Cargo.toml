@@ -11,12 +11,15 @@ publish = false
 
 # Shared versions. Crates use `dep = { workspace = true }`; add new shared dependencies here.
 [workspace.dependencies]
+temporal-proto = { path = "crates/temporal-proto" }
+
 anyhow = "1"
 async-trait = "0.1"
 bytes = "1"
 prost = "0.14.6"
 prost-types = "0.14.6"
 protox = "0.10.0"
+heck = "0.5"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tokio = "1"

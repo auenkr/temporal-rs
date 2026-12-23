@@ -29,6 +29,10 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Check that the API protos match go.mod
+        run: ../.github/scripts/check-api-pin.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
