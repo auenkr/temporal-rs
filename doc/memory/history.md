@@ -285,17 +285,15 @@ Marked `TODO(shared)` in the source. Remove each when its replacement is on main
 
 | File in `temporal-history/src` | Replacement | Owner |
 |---|---|---|
-| `shared/payload.rs` | `temporal_common::payload` | M2 |
 | `shared/worker_versioning.rs` | `temporal-worker-versioning` | M4 |
 | `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
 | `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
-| `events/cache.rs`: the `Lru` type | `temporal_common::cache` | M2 |
 | `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
 
-Mutable state will also need stand-ins for `common/failure` (M2, `temporal-common`) and the value
-encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
+Mutable state will also need the names and the value encoding of `common/searchattribute` (M1,
+`temporal-searchattribute`).
 
 ## Status and gaps
 
@@ -307,7 +305,7 @@ encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
-- Metrics are missing: activity payload size, event cache, notifier.
+- Metrics are missing: activity payload size, notifier.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
   Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow
   for exactly this cause, not for a general tolerance.

@@ -1,5 +1,6 @@
 //! Events whose attributes are not a plain copy of the caller's values (`event_factory.go`).
 
+use temporal_common::payload;
 use temporal_proto::temporal::api::command::v1 as command;
 use temporal_proto::temporal::api::common::v1::callback::Variant;
 use temporal_proto::temporal::api::common::v1::{
@@ -11,7 +12,6 @@ use temporal_proto::temporal::api::workflow::v1::ResetPoints;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
 
 use super::HistoryBuilder;
-use crate::shared::payload;
 use crate::shared::worker_versioning::override_to_v32;
 use crate::time::{self, Time, to_proto_timestamp};
 
