@@ -16,15 +16,11 @@ pub(super) const THROTTLE: Exponential = millis(1000)
 pub const PERSISTENCE_CLIENT: Exponential = millis(50).max_attempts(2);
 pub const FRONTEND_CLIENT: Exponential = millis(200).max_attempts(2);
 pub const MATCHING_CLIENT_LONG_POLL: Exponential = millis(1000);
-pub const FRONTEND_HANDLER: Exponential = millis(200)
-    .maximum(Duration::SECOND)
-    .max_attempts(2);
+pub const FRONTEND_HANDLER: Exponential = millis(200).maximum(Duration::SECOND).max_attempts(2);
 pub const HISTORY_HANDLER: Exponential = millis(50).max_attempts(2);
 pub const MATCHING_HANDLER: Exponential = millis(1000).max_attempts(2);
 pub const READ_TASK: Exponential = millis(50).maximum(Duration::SECOND).expiration(NEVER);
-pub const COMPLETE_TASK: Exponential = millis(100)
-    .maximum(Duration::SECOND)
-    .max_attempts(10);
+pub const COMPLETE_TASK: Exponential = millis(100).maximum(Duration::SECOND).max_attempts(10);
 pub const TASK_RESCHEDULE: Exponential = millis(1000)
     .coefficient(1.1)
     .maximum(Duration::from_mins(3))

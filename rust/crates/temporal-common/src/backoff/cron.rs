@@ -1,6 +1,8 @@
 //! Cron schedules of workflows, with the syntax and the search of `robfig/cron` v3.
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, NaiveDate, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc,
+};
 use chrono_tz::Tz;
 
 use crate::{clock, error::ServiceError, go::Duration};
@@ -140,7 +142,9 @@ impl Schedule {
             .or_else(|| spec.strip_prefix("CRON_TZ="));
         if let Some(rest) = zoned {
             // Go panics when nothing follows the zone.
-            let (name, rest) = rest.split_once(' ').ok_or("missing fields after the zone")?;
+            let (name, rest) = rest
+                .split_once(' ')
+                .ok_or("missing fields after the zone")?;
             zone = match name {
                 "" | "UTC" | "Local" => Tz::UTC,
                 _ => name
@@ -381,9 +385,21 @@ mod tests {
         for (spec, from, expected) in [
             ("* * * * *", "2024-01-01T00:00:00Z", "2024-01-01T00:01:00Z"),
             ("0 12 * * *", "2024-01-31T12:00:00Z", "2024-02-01T12:00:00Z"),
-            ("0 0 29 feb ?", "2024-03-01T00:00:00Z", "2028-02-29T00:00:00Z"),
-            ("30 4 1,15 * 5", "2024-01-02T00:00:00Z", "2024-01-05T04:30:00Z"),
-            ("@every 90s", "2024-01-01T00:00:00.5Z", "2024-01-01T00:01:30Z"),
+            (
+                "0 0 29 feb ?",
+                "2024-03-01T00:00:00Z",
+                "2028-02-29T00:00:00Z",
+            ),
+            (
+                "30 4 1,15 * 5",
+                "2024-01-02T00:00:00Z",
+                "2024-01-05T04:30:00Z",
+            ),
+            (
+                "@every 90s",
+                "2024-01-01T00:00:00.5Z",
+                "2024-01-01T00:01:30Z",
+            ),
             // 2:30 does not exist on 2024-03-10 in New York.
             (
                 "TZ=America/New_York 30 2 * * *",
@@ -399,8 +415,16 @@ mod tests {
     #[test]
     fn invalid() {
         for spec in [
-            "", "* * * *", "60 * * * *", "* * 0 * *", "*/0 * * * *", "1-2-3 * * * *",
-            "TZ=Nowhere * * * * *", "TZ=UTC", "@fortnightly", "5-1 * * * *",
+            "",
+            "* * * *",
+            "60 * * * *",
+            "* * 0 * *",
+            "*/0 * * * *",
+            "1-2-3 * * * *",
+            "TZ=Nowhere * * * * *",
+            "TZ=UTC",
+            "@fortnightly",
+            "5-1 * * * *",
         ] {
             assert!(Schedule::parse(spec).is_err(), "{spec}");
         }

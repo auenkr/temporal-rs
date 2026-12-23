@@ -63,7 +63,11 @@ impl Exponential {
 
     /// Zero means no maximum.
     pub const fn maximum(mut self, maximum: Duration) -> Self {
-        self.maximum = if maximum.is_zero() { None } else { Some(maximum) };
+        self.maximum = if maximum.is_zero() {
+            None
+        } else {
+            Some(maximum)
+        };
         self
     }
 

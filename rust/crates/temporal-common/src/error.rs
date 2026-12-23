@@ -287,7 +287,10 @@ impl ServiceError {
         Self::new(kind, message)
     }
 
-    pub fn multi_operation_execution(message: impl Into<String>, errors: Vec<Option<Self>>) -> Self {
+    pub fn multi_operation_execution(
+        message: impl Into<String>,
+        errors: Vec<Option<Self>>,
+    ) -> Self {
         Self::new(ErrorKind::MultiOperationExecution(errors), message)
     }
 

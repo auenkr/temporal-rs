@@ -66,7 +66,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Runs `future` until the time source passes `d`.
-pub async fn timeout<F: Future>(source: &dyn TimeSource, d: Duration, future: F) -> Option<F::Output> {
+pub async fn timeout<F: Future>(
+    source: &dyn TimeSource,
+    d: Duration,
+    future: F,
+) -> Option<F::Output> {
     tokio::select! {
         biased;
         output = future => Some(output),
@@ -188,10 +192,7 @@ impl EventTimeSource {
             let mut inner = lock(&self.0.inner);
             let out = change(&mut inner);
             let now = inner.now;
-            let due: Vec<_> = inner
-                .timers
-                .extract_if(.., |t| t.deadline <= now)
-                .collect();
+            let due: Vec<_> = inner.timers.extract_if(.., |t| t.deadline <= now).collect();
             (out, due)
         };
         for timer in due {
