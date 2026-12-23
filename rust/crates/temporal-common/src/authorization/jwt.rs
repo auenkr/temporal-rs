@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::{AuthInfo, ClaimMapper, Claims, KeySet, Role};
 use crate::{
     error::ServiceError,
-    go::{regexp, strconv::f64_to_i64},
+    go::{json, regexp, strconv::f64_to_i64},
 };
 
 /// Like Go this ignores unused bits at the end.
@@ -139,11 +139,10 @@ fn parse(
         return Err("token contains an invalid number of segments".into());
     };
     let decode = |part: &str| BASE64.decode(part).map_err(|e| e.to_string());
-    let object = |part: &str| -> Result<Map<String, Value>, String> {
-        serde_json::from_slice(&decode(part)?).map_err(|e| e.to_string())
-    };
-    let header_fields = object(header)?;
-    let claims_fields = object(claims)?;
+    let header_fields: Map<String, Value> =
+        json::from_slice(&decode(header)?).map_err(|e| e.to_string())?;
+    let claims_fields: Map<String, Value> =
+        json::from_start(&decode(claims)?).map_err(|e| e.to_string())?;
     let algorithm = header_fields
         .get("alg")
         .and_then(Value::as_str)

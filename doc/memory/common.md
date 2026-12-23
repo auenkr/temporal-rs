@@ -55,7 +55,7 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | headers: client version check, propagation, caller info, principal, experiments | malformed versions and ranges, missing and repeated values |
 | payload helpers, failure truncation, task tokens | odd encodings, limits inside a character |
 | token bucket (`rate.Limiter`): allow, reserve, cancel, new limits | zero, infinite and changing limits |
-| default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, odd times and audiences, permission patterns |
+| default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, permission patterns; every form of a time and of a JSON text (`claims_text`) |
 
 The test orders the fields of a `Failure` before it compares a newly made status: Go writes them in another
 order than prost, which has no meaning.
@@ -124,4 +124,9 @@ Tokio task-local instead.
 - `escape_debug` escapes combining marks, `strconv.Quote` does not. Use `go::strconv::quote`.
 - Versions of clients are read by `go::semver`, not the crate `semver`, which has other error texts and
   does not know the odd inputs that Go accepts.
-- A token whose `exp` does not fit an int64 has expired, as in Go on amd64 (`go::strconv::f64_to_i64`).
+- Times of a token (`exp`, `iat`, `nbf`) above about 9.22337197e18, 1e300 for example, count as long
+  ago, as in Go on amd64: such an `exp` has expired and such an `iat` or `nbf` is accepted. Go on arm64
+  should differ, because it limits the conversion instead (not tested). Run 51428802244 shows the inputs.
+- `encoding/json` replaces invalid UTF-8 and half surrogate pairs and `json.Decoder` ignores what follows
+  the value; `serde_json` rejects both. Use `go::json::from_slice` and `from_start` for data from users.
+  Known difference: `serde_json` allows 127 nested levels, Go 10000.

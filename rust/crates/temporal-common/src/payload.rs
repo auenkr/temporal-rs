@@ -76,7 +76,7 @@ fn encoding_of(payload: &Payload) -> Result<Cow<'_, str>, PayloadError> {
 pub fn decode<T: DeserializeOwned + Default>(payload: &Payload) -> Result<T, PayloadError> {
     match &*encoding_of(payload)? {
         encoding::NIL => Ok(T::default()),
-        encoding::JSON => serde_json::from_slice(&payload.data).map_err(PayloadError::Decode),
+        encoding::JSON => json::from_slice(&payload.data).map_err(PayloadError::Decode),
         other => Err(PayloadError::UnsupportedEncoding(other.into())),
     }
 }
