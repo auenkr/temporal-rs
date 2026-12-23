@@ -64,6 +64,10 @@ New scenarios go into `evals/internal/scenarios`.
 - A workflow can only be dispatched on a branch that contains its file; rebase older branches first.
 - On `main`, a running workflow is not cancelled by a newer push, but a queued one is replaced. A
   commit in the middle of several quick pushes may therefore have no result of its own.
+- A hanging test blocks later CI runs on `main`, so the test step is limited to 10 minutes. The log of a
+  job is only available after it ends; cancel the run to see which test hangs. Open case:
+  `reaches_a_caller_that_no_longer_accepts_through_its_connection` in `temporal-tchannel` hung in
+  https://github.com/auenkr/temporal-rs/actions/runs/51403229622 but passed in later runs of the same code.
 - History reports SERVING only about 5 seconds after it has acquired its shards
   (`go/service/history/service.go`), so every cluster start and history restart takes at least that long.
 - Do not use `git add -A` in the main checkout. Other workers' worktrees are in `.claude/worktrees/`

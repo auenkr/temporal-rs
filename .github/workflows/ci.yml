@@ -55,6 +55,8 @@ jobs:
           workspaces: rust
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+        # A hanging test must not hold up the queue on main.
+        timeout-minutes: 10
 
   proto-compat:
     runs-on: ubuntu-24.04
