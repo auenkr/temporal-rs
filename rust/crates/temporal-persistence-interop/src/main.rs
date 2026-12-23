@@ -1,0 +1,102 @@
+//! Serves the Rust stores on a Unix socket, so that Go's persistence test suites can run against
+//! them. See `go/rust_stores_test.go` for the other side.
+//!
+//! A connection carries one JSON object per line: `{"method", "args"}` is answered by `{"result"}`
+//! or `{"error"}`. `args` are Go's store requests in `encoding/json`'s default form. Closing the
+//! connection cancels its call, as cancelling a context does in Go.
+//!
+//! Usage: `temporal-persistence-interop <socket> <sql config as JSON> <cluster name>`
+
+mod dispatch;
+mod go_json;
+
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use serde_json::{Value, json};
+use temporal_config::{Sql, Tls};
+use temporal_persistence::sql::SqlFactory;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+use dispatch::Stores;
+
+/// Reads the fields of Go's `config.SQL` that the tests set.
+fn sql_config(json: &Value) -> Sql {
+    let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let number = |key: &str| json[key].as_i64().unwrap_or_default();
+    let tls = json["TLS"].is_object().then(|| {
+        let tls = &json["TLS"];
+        Tls {
+            enabled: tls["Enabled"].as_bool().unwrap_or_default(),
+            ca_file: text(tls, "CaFile"),
+            cert_file: text(tls, "CertFile"),
+            key_file: text(tls, "KeyFile"),
+            enable_host_verification: tls["EnableHostVerification"].as_bool().unwrap_or_default(),
+            server_name: text(tls, "ServerName"),
+            ..Tls::default()
+        }
+    });
+    let attributes = json["ConnectAttributes"].as_object();
+    Sql {
+        user: text(json, "User"),
+        password: text(json, "Password"),
+        plugin_name: text(json, "PluginName"),
+        database_name: text(json, "DatabaseName"),
+        connect_addr: text(json, "ConnectAddr"),
+        connect_protocol: text(json, "ConnectProtocol"),
+        connect_attributes: attributes
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+            .collect(),
+        max_conns: number("MaxConns"),
+        max_idle_conns: number("MaxIdleConns"),
+        task_scan_partitions: number("TaskScanPartitions"),
+        tls,
+        ..Sql::default()
+    }
+}
+
+async fn serve(stream: UnixStream, stores: Arc<Stores>) -> anyhow::Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Some(line) = lines.next_line().await? {
+        let request: Value = serde_json::from_str(&line)?;
+        let method = request["method"].as_str().context("no method")?;
+        let result = tokio::select! {
+            result = stores.call(method, &request["args"]) => result,
+            // The client sends nothing until it has the answer, so this is the end of the stream.
+            _ = lines.next_line() => return Ok(()),
+        };
+        let answer = match result {
+            Ok(result) => json!({ "result": result }),
+            Err(e) => json!({ "error": go_json::error(&e) }),
+        };
+        write.write_all(format!("{answer}\n").as_bytes()).await?;
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, socket, config, cluster_name] = args.as_slice() else {
+        anyhow::bail!("usage: temporal-persistence-interop <socket> <config> <cluster name>");
+    };
+    let config = sql_config(&serde_json::from_str(config)?);
+    let factory = SqlFactory::new(&config, cluster_name).await?;
+    let stores = Arc::new(Stores::new(&factory)?);
+    let listener = UnixListener::bind(socket)?;
+    // The client waits for this line.
+    println!("ready");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let stores = stores.clone();
+        tokio::spawn(async move {
+            if let Err(e) = serve(stream, stores).await {
+                eprintln!("connection failed: {e:#}");
+            }
+        });
+    }
+}
