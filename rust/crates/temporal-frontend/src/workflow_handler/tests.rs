@@ -153,7 +153,11 @@ async fn rejects_large_links() {
         links: links.clone(),
         ..Default::default()
     };
-    assert_link_too_large(handler.signal_workflow_execution(Request::new(signal)).await);
+    assert_link_too_large(
+        handler
+            .signal_workflow_execution(Request::new(signal))
+            .await,
+    );
     let terminate = TerminateWorkflowExecutionRequest {
         namespace: NAMESPACE.into(),
         workflow_execution: execution(""),
@@ -311,7 +315,9 @@ async fn sends_signals_with_start_with_defaults() {
     };
     assert_eq!(response, expected);
     let requests = lock(&history.requests);
-    let sent = requests.signal_with_start[0].signal_with_start_request.as_ref();
+    let sent = requests.signal_with_start[0]
+        .signal_with_start_request
+        .as_ref();
     let sent = sent.unwrap();
     let reuse = sent.workflow_id_reuse_policy();
     assert_eq!(reuse, WorkflowIdReusePolicy::AllowDuplicate);
@@ -341,14 +347,22 @@ async fn checks_whether_a_signal_may_skip_time() {
     assert_no_time_skipping(result.await);
 
     let settings = [
-        (keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(), Value::from(true)),
-        (keys::TIME_SKIPPING_MAX_SKIP_PER_SESSION.key(), Value::from(7)),
+        (
+            keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(),
+            Value::from(true),
+        ),
+        (
+            keys::TIME_SKIPPING_MAX_SKIP_PER_SESSION.key(),
+            Value::from(7),
+        ),
     ];
     let (enabled, history) = handler(&settings);
     let result = enabled.signal_with_start_workflow_execution(Request::new(request));
     result.await.unwrap();
     let requests = lock(&history.requests);
-    let sent = requests.signal_with_start[0].signal_with_start_request.as_ref();
+    let sent = requests.signal_with_start[0]
+        .signal_with_start_request
+        .as_ref();
     let config = sent.unwrap().time_skipping_config.as_ref().unwrap();
     assert!(config.enabled);
     assert_eq!(config.max_session_skip_count, 7);

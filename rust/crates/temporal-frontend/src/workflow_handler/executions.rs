@@ -3,10 +3,8 @@
 use temporal_common::{backoff::cron, error::ServiceError};
 use temporal_proto::temporal::{
     api::{
-        common::v1::WorkflowExecution,
-        enums::v1::ResetReapplyType,
-        workflow::v1::post_reset_operation::Variant,
-        workflowservice::v1::*,
+        common::v1::WorkflowExecution, enums::v1::ResetReapplyType,
+        workflow::v1::post_reset_operation::Variant, workflowservice::v1::*,
     },
     server::api::historyservice::v1 as history,
 };
