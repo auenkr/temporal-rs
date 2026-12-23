@@ -2051,6 +2051,7 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "temporal-common",
  "temporal-proto",
  "thiserror",
 ]

@@ -35,12 +35,12 @@ impl MutableState {
         origin: UpdateAdmittedEventOrigin,
     ) -> Result<HistoryEvent> {
         self.check_mutability(ADMITTED)?;
-        let (event, batch_id) = self
-            .history
-            .record(WorkflowExecutionUpdateAdmittedEventAttributes {
-                request: Some(request),
-                origin: origin as i32,
-            });
+        let (event, batch_id) =
+            self.history
+                .record(WorkflowExecutionUpdateAdmittedEventAttributes {
+                    request: Some(request),
+                    origin: origin as i32,
+                });
         self.apply_workflow_execution_update_admitted(batch_id, &event)?;
         Ok(event)
     }
