@@ -41,6 +41,8 @@ var metricModules = map[string]string{
 	"chasm/lib/callback":      "callback",
 	"chasm/lib/nexusoperation": "nexus_operation",
 	"common/persistence/visibility/store/query": "",
+	// In go.temporal.io/auto-scaled-workers.
+	"wci/metrics": "worker_controller",
 }
 
 type constant struct{ name, line string }
@@ -100,7 +102,7 @@ func generateMetrics(args []string) {
 	registered := metrics.RustDefinitions()
 	modules := map[string][]constant{}
 	var names []constant
-	sources(args[0], func(dir string, file *ast.File) {
+	visit := func(dir string, file *ast.File) {
 		if dir == "common/metrics" {
 			for _, c := range stringConstants(file) {
 				names = append(names, c)
@@ -135,7 +137,10 @@ func generateMetrics(args []string) {
 				"pub const %s: %s = %s::new(%s, %s, Unit::%s);",
 				screaming(name), typ, typ, rustString(d.Name), rustString(d.Description), unit)})
 		})
-	})
+	}
+	for _, root := range args {
+		sources(root, visit)
+	}
 	for name := range registered {
 		panic("no variable found for " + name)
 	}
@@ -150,7 +155,7 @@ func generateMetrics(args []string) {
 	}
 	slices.Sort(sorted)
 	for _, module := range sorted {
-		printModule("Metrics of the CHASM library of that name.", module, "use super::*;\n\n", modules[module])
+		printModule("Metrics of the Go library of that name.", module, "use super::*;\n\n", modules[module])
 	}
 	printModule("Constant tag names and values, including those of the `operation` tag.", "names", "", names)
 }
