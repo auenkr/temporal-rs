@@ -294,6 +294,7 @@ async fn validates_like_go() {
     let requests = request_validator();
 
     let mut counts = BTreeMap::<String, Count>::new();
+    let mut errors = BTreeMap::<String, usize>::new();
     let mut failed = 0;
     for line in cases.lines() {
         let case: Case = serde_json::from_str(line).unwrap();
@@ -312,6 +313,10 @@ async fn validates_like_go() {
                 println!("{line}\n  {}", diff.0.join("\n  "));
             }
         }
+        for error in [&case.error, &case.additions].into_iter().flatten() {
+            let start: String = error.message.chars().take(50).collect();
+            *errors.entry(start).or_default() += 1;
+        }
         let count = counts.entry(case.kind).or_default();
         if case.error.is_none() {
             count.accepted += 1;
@@ -319,7 +324,9 @@ async fn validates_like_go() {
             count.rejected += 1;
         }
     }
-    println!("{counts:#?}");
+    // To see in the log what the requests cover. Errors with generated text near the start are rare.
+    errors.retain(|_, count| *count >= 20);
+    println!("{counts:#?}\n{errors:#?}");
     assert_eq!(failed, 0, "cases differ from Go");
     assert_eq!(counts.len(), 5);
     for (kind, count) in counts {

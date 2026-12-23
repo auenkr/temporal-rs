@@ -138,6 +138,13 @@ func generateURL() string {
 	if chance(3) {
 		return pick("temporal://system", "temporal://internal", "temporal://system/", "temporal://SYSTEM", "*", "")
 	}
+	if chance(50) {
+		// Well-formed, so that the rules decide.
+		return pick("http://", "https://", "HTTP://") + pick("", "", "", "u:p@", "example.com@") +
+			pick("example.com", "a.example.com", "Example.COM", "example.com.evil.org", "evilexample.com", "localhost", "[::1]",
+				"\u00e9.com", "%c3%a9.com", "a,b:1", "a%0Ab", "example.com%0a", "%ff.com") +
+			pick("", "", ":80", ":7243", ":") + pick("", "/", "/callback?a=b", "?example.com", "#example.com")
+	}
 	host := pick("example.com", "example.com", "a.example.com", "Example.COM", "localhost", "127.1", "[::1]",
 		"[fe80::1%25en0]", "[fe80::1%25%20%41%2f]", "[1.2.3.4]", "[::ffff:1.2.3.4]", "[::1", "::1]", "%c3%a9.com", "%ff.com",
 		"\u00e9.com", "a%20b", "a%25b", "a b", "", "a<b>", "a\\b", "example.com.", "a,b:1", "a[::1]")
@@ -163,7 +170,7 @@ func generateRules() []rule {
 	for range random.Intn(4) {
 		rules = append(rules, rule{
 			Pattern: pick("*", "*", "example.com", "*.example.com", "*example.com*", "example.com:*", "[*", "a*b", "localhost",
-				"", ".*", "[::1]", "\u00e9.com", "*\u00e9*", "a,b:1", "(", "\\", "*:80", "exam*.c*m", "*\n*"),
+				"", ".*", "[::1]", "\u00e9.com", "*\u00e9*", "a,b:1", "(", "\\", "*:80", "exam*.c*m", "*\n*", "example.com*", "*:*"),
 			AllowInsecure: chance(50),
 		})
 	}
