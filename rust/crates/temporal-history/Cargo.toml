@@ -18,6 +18,7 @@ temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
+temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }

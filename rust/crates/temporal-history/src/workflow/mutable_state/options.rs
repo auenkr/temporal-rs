@@ -10,14 +10,12 @@ use temporal_proto::temporal::api::workflow::v1::VersioningOverride;
 use temporal_proto::temporal::api::workflow::v1::versioning_override::{
     Override, PinnedOverride, PinnedOverrideBehavior,
 };
+use temporal_worker_versioning::{overrides, version};
 
 use super::versioning::RescheduleReason;
 use super::{MutableState, StickyClearReason};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
-use crate::shared::worker_versioning::{
-    override_target, version_from_deployment, version_from_string,
-};
 use crate::time::Duration;
 
 const OPTIONS_UPDATED: &str = "add-workflow-options-updated-event";
@@ -85,7 +83,7 @@ impl MutableState {
                 r#override: current_override(source),
                 ..Default::default()
             };
-            if let Some(target) = override_target(&new) {
+            if let Some(target) = overrides::target_version(&new) {
                 info.worker_deployment_name = target.deployment_name;
             }
             info.versioning_info
@@ -131,9 +129,9 @@ fn current_override(source: &VersioningOverride) -> Option<Override> {
         }))
     };
     if !source.pinned_version.is_empty() {
-        pinned(version_from_string(&source.pinned_version))
+        pinned(version::external_from_string_v31(&source.pinned_version))
     } else if let Some(deployment) = &source.deployment {
-        pinned(Some(version_from_deployment(deployment)))
+        pinned(Some(version::external_from_deployment(deployment)))
     } else if source.behavior() == VersioningBehavior::AutoUpgrade {
         Some(Override::AutoUpgrade(true))
     } else {

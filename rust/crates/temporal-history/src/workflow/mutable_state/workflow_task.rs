@@ -30,16 +30,13 @@ use temporal_proto::temporal::server::api::history::v1::TransientWorkflowTaskInf
 use temporal_proto::temporal::server::api::persistence::v1::LastNotifiedTargetVersion;
 use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
+use temporal_worker_versioning::{capabilities, version};
 
 use super::versioning::RescheduleReason;
 use super::{EMPTY_UUID, MutableState, StickyClearReason, invalid_action};
 use crate::constants::{EMPTY_EVENT_ID, EMPTY_VERSION};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
-use crate::shared::worker_versioning::{
-    build_id_if_versioned, deployment_from_version, deployment_of_worker, version_from_deployment,
-    version_from_string, version_to_string_v31,
-};
 use crate::tasks::Category;
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, to_proto_duration,
@@ -673,7 +670,7 @@ impl MutableState {
             stamp: self.execution_info.workflow_task_stamp,
             ..scheduled
         };
-        let build_id = build_id_if_versioned(started.version_stamp.as_ref());
+        let build_id = capabilities::build_id_if_using_versioning(started.version_stamp.as_ref());
         if !build_id.is_empty() {
             if started.redirect_counter == 0 {
                 self.update_build_id_assignment(build_id)?;
@@ -715,7 +712,7 @@ impl MutableState {
             return;
         }
         let effective = self.effective_deployment();
-        let effective = effective.as_ref().map(version_from_deployment);
+        let effective = effective.as_ref().map(version::external_from_deployment);
         let info = &mut *self.execution_info;
         let notified = info.last_notified_target_version.as_ref();
         let declined = info.declined_target_version_upgrade.as_ref();
@@ -754,7 +751,7 @@ impl MutableState {
         start: &WorkflowTaskStart,
         task: &mut WorkflowTask,
     ) -> Result<(bool, i64)> {
-        let build_id = build_id_if_versioned(start.version_stamp.as_ref());
+        let build_id = capabilities::build_id_if_using_versioning(start.version_stamp.as_ref());
         let is_own_sticky_queue = start.task_queue.as_ref().is_some_and(|queue| {
             queue.kind() == TaskQueueKind::Sticky
                 && queue.name == self.execution_info.sticky_task_queue
@@ -812,7 +809,7 @@ impl MutableState {
         }
 
         let options = request.deployment_options.as_ref();
-        let deployment = deployment_of_worker(request.deployment.as_ref(), options);
+        let deployment = version::deployment_or_version(request.deployment.as_ref(), capabilities::deployment_version(options).as_ref());
         let name = options.map(|options| &options.deployment_name);
         let series = request.deployment.as_ref().map(|d| &d.series_name);
         let name = name.filter(|name| !name.is_empty()).or(series);
@@ -825,7 +822,7 @@ impl MutableState {
             sdk_metadata: request.sdk_metadata.clone(),
             metering_metadata: request.metering_metadata,
             worker_deployment_name: name.cloned().unwrap_or_default(),
-            deployment_version: deployment.as_ref().map(version_from_deployment),
+            deployment_version: deployment.as_ref().map(version::external_from_deployment),
             versioning_behavior: request.versioning_behavior,
             ..Default::default()
         });
@@ -885,10 +882,10 @@ impl MutableState {
 
         // Older servers wrote the deployment in other fields.
         let deployment = if let Some(version) = &attributes.deployment_version {
-            Some(deployment_from_version(version))
+            Some(version::deployment_from_external(version))
         } else if !attributes.worker_deployment_version.is_empty() {
-            let version = version_from_string(&attributes.worker_deployment_version);
-            version.as_ref().map(deployment_from_version)
+            let version = version::external_from_string_v31(&attributes.worker_deployment_version);
+            version.as_ref().map(version::deployment_from_external)
         } else {
             attributes.deployment.clone()
         };
@@ -909,7 +906,7 @@ impl MutableState {
         let is_new_point = self.add_reset_point(checksum, build_id, event.event_id, max_points);
         self.update_versioning_search_attributes(
             stamp,
-            deployment.as_ref().map(version_from_deployment).as_ref(),
+            deployment.as_ref().map(version::external_from_deployment).as_ref(),
             limits.max_search_attribute_value_size,
         )?;
         if is_new_point && !checksum.is_empty() {
@@ -942,18 +939,18 @@ impl MutableState {
             }
         } else {
             let info = versioning_info.get_or_insert_default();
-            let version = deployment.map(version_from_deployment);
+            let version = deployment.map(version::external_from_deployment);
             info.behavior = behavior;
             info.deployment = None;
             // For older servers.
-            info.version = version_to_string_v31(version.as_ref());
+            info.version = version::external_to_string_v31(version.as_ref());
             info.deployment_version = version;
         }
         if let Some(info) = versioning_info
             && let Some(versioning_override) = &info.versioning_override
             && let Some(Override::OneTime(one_time)) = &versioning_override.r#override
             && one_time.target_deployment_version.is_some()
-            && one_time.target_deployment_version == deployment.map(version_from_deployment)
+            && one_time.target_deployment_version == deployment.map(version::external_from_deployment)
         {
             info.versioning_override = None;
         }

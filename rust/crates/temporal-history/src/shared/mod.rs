@@ -5,4 +5,3 @@
 pub mod persistence;
 pub(crate) mod search_attributes;
 pub(crate) mod version_history;
-pub(crate) mod worker_versioning;

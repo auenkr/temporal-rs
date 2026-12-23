@@ -10,9 +10,9 @@ use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
 use temporal_proto::temporal::api::update::v1::Request;
 use temporal_proto::temporal::api::workflow::v1::ResetPoints;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
+use temporal_worker_versioning::overrides;
 
 use super::HistoryBuilder;
-use crate::shared::worker_versioning::override_to_v32;
 use crate::time::{self, Time, to_proto_timestamp};
 
 impl HistoryBuilder {
@@ -35,7 +35,7 @@ impl HistoryBuilder {
             .as_ref()
             .or(request.versioning_override.as_ref());
         let attributes = history::WorkflowExecutionStartedEventAttributes {
-            versioning_override: override_to_v32(versioning_override),
+            versioning_override: versioning_override.and_then(overrides::to_v32),
             workflow_type: req.workflow_type,
             task_queue: req.task_queue,
             header: req.header,
@@ -221,7 +221,7 @@ pub fn start_child_workflow_execution_initiated(
         priority: command.priority,
         time_skipping_config,
         time_skipping_state_propagation,
-        versioning_override: override_to_v32(command.versioning_override.as_ref()),
+        versioning_override: command.versioning_override.as_ref().and_then(overrides::to_v32),
     }
 }
 

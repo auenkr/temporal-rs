@@ -21,15 +21,13 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     ActivityInfo, ActivitySessionState, activity_session_state::Placement,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
+use temporal_worker_versioning::{capabilities, version};
 
 use super::{MutableState, caller_error, invalid_action};
 use crate::constants::{EMPTY_EVENT_ID, TRANSIENT_EVENT_ID};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
 use crate::shared::search_attributes::{self as attributes, encode_keyword_list};
-use crate::shared::worker_versioning::{
-    build_id_if_versioned, version_from_deployment, version_to_string_v31,
-};
 use crate::tasks::TaskKind;
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, to_proto_timestamp,
@@ -166,7 +164,7 @@ impl MutableState {
         let ai = self.pending_activity(id)?;
         let has_retry_policy = ai.has_retry_policy;
         let stamp = start.version_stamp.as_ref();
-        let build_id = build_id_if_versioned(stamp).to_owned();
+        let build_id = capabilities::build_id_if_using_versioning(stamp).to_owned();
         let uses_workflow_build_id = workflow_build_id_info(ai).is_some();
         let redirect_counter = if !build_id.is_empty() && uses_workflow_build_id {
             self.validate_build_id_redirect(stamp, start.redirect_info.as_ref())?
@@ -174,10 +172,10 @@ impl MutableState {
             0
         };
 
-        let version = start.deployment.as_ref().map(version_from_deployment);
+        let version = start.deployment.as_ref().map(version::external_from_deployment);
         self.pending.change_activity(id, |ai| {
             ai.last_worker_deployment_version = match &version {
-                Some(version) => version_to_string_v31(Some(version)),
+                Some(version) => version::external_to_string_v31(Some(version)),
                 None => String::new(),
             };
             ai.last_deployment_version = version;
@@ -224,7 +222,7 @@ impl MutableState {
             ai.request_id = attributes.request_id.clone();
             ai.started_time = event.event_time;
         })?;
-        let build_id = build_id_if_versioned(attributes.worker_version.as_ref());
+        let build_id = capabilities::build_id_if_using_versioning(attributes.worker_version.as_ref());
         self.apply_activity_build_id_redirect(id, build_id, attributes.build_id_redirect_counter)
     }
 

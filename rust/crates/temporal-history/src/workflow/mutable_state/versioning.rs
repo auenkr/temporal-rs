@@ -14,16 +14,14 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
+use temporal_worker_versioning::{overrides, search_attributes, version};
 
 use super::sticky::is_session_activity;
 use super::{MutableState, StickyClearReason};
 use crate::constants::EMPTY_EVENT_ID;
 use crate::error::{Error, Result};
 use crate::shared::search_attributes::{self as attributes, encode_keyword, encode_keyword_list};
-use crate::shared::worker_versioning::{
-    self, build_id_search_attribute, deployment_from_version, is_unversioned_or_assigned,
-    override_target, version_from_deployment, version_from_string, version_to_string,
-};
+use crate::workflow::versioning_info;
 use crate::time::{self, Duration, from_proto_timestamp, to_proto_timestamp};
 use crate::workflow::activity::timer_task_status;
 
@@ -43,17 +41,17 @@ impl MutableState {
     // Deployments
 
     pub fn effective_deployment(&self) -> Option<Deployment> {
-        worker_versioning::effective_deployment(self.execution_info.versioning_info.as_ref())
+        versioning_info::effective_deployment(self.execution_info.versioning_info.as_ref())
     }
 
     pub fn effective_versioning_behavior(&self) -> VersioningBehavior {
-        worker_versioning::effective_behavior(self.execution_info.versioning_info.as_ref())
+        versioning_info::effective_behavior(self.execution_info.versioning_info.as_ref())
     }
 
     /// The version for the search attributes, without a transition in progress.
     fn search_attribute_version(&self) -> Option<WorkerDeploymentVersion> {
         let info = self.execution_info.versioning_info.as_ref()?;
-        let target = info.versioning_override.as_ref().and_then(override_target);
+        let target = info.versioning_override.as_ref().and_then(overrides::target_version);
         target.or_else(|| info.deployment_version.clone())
     }
 
@@ -67,9 +65,9 @@ impl MutableState {
     pub fn worker_deployment_version_search_attribute(&self) -> String {
         let version = self.search_attribute_version().or_else(|| {
             let info = self.execution_info.versioning_info.as_ref()?;
-            version_from_string(&info.version)
+            version::external_from_string_v31(&info.version)
         });
-        version.as_ref().map(version_to_string).unwrap_or_default()
+        version::external_to_string(version.as_ref())
     }
 
     pub fn versioning_behavior_search_attribute(&self) -> VersioningBehavior {
@@ -81,7 +79,7 @@ impl MutableState {
             Some(o) if o.r#override == Some(Override::AutoUpgrade(true)) => {
                 VersioningBehavior::AutoUpgrade
             }
-            Some(o) if override_target(o).is_some() => VersioningBehavior::Pinned,
+            Some(o) if overrides::target_version(o).is_some() => VersioningBehavior::Pinned,
             Some(o) => o.behavior(),
         }
     }
@@ -93,9 +91,9 @@ impl MutableState {
             return info.deployment_transition.clone();
         };
         let version = transition.deployment_version.clone();
-        let version = version.or_else(|| version_from_string(&transition.version));
+        let version = version.or_else(|| version::external_from_string_v31(&transition.version));
         Some(DeploymentTransition {
-            deployment: version.as_ref().map(deployment_from_version),
+            deployment: version.as_ref().map(version::deployment_from_external),
         })
     }
 
@@ -120,7 +118,7 @@ impl MutableState {
         let info = self.execution_info.versioning_info.get_or_insert_default();
         info.deployment_transition = None;
         info.version_transition = Some(DeploymentVersionTransition {
-            deployment_version: deployment.map(version_from_deployment),
+            deployment_version: deployment.map(version::external_from_deployment),
             ..Default::default()
         });
         self.clear_sticky_task_queue(StickyClearReason::Versioning);
@@ -329,7 +327,7 @@ impl MutableState {
 
         let build_ids = self.add_build_id(&old_build_ids, stamp);
         let mut used = old_used.clone();
-        if let Some(version) = used_version.map(version_to_string)
+        if let Some(version) = used_version.map(|v| version::external_to_string(Some(v)))
             && !used.contains(&version)
         {
             used.push(version);
@@ -348,7 +346,7 @@ impl MutableState {
             // The first value says how the workflow is versioned now, so it goes last.
             let keep_first = build_ids
                 .first()
-                .is_some_and(|v| is_unversioned_or_assigned(v));
+                .is_some_and(|v| search_attributes::is_unversioned_or_assigned(v));
             let payload = trimmed_keyword_list(build_ids, keep_first, max_value_size)?;
             changes.push((attributes::BUILD_IDS, payload));
         }
@@ -390,19 +388,19 @@ impl MutableState {
         let mut values = Vec::new();
         if behavior == VersioningBehavior::Unspecified {
             if !stamp.is_some_and(|stamp| stamp.use_versioning) {
-                values.push(worker_versioning::UNVERSIONED.to_owned());
+                values.push(search_attributes::UNVERSIONED.to_owned());
             } else if !assigned.is_empty() {
-                values.push(format!("assigned:{assigned}"));
+                values.push(search_attributes::assigned(assigned));
             }
         } else if behavior == VersioningBehavior::Pinned {
             let version = self.worker_deployment_version_search_attribute();
             values.push(format!("{PINNED_PREFIX}{version}"));
         }
         let kept = existing.iter().filter(|value| {
-            !is_unversioned_or_assigned(value) && !value.starts_with(PINNED_PREFIX)
+            !search_attributes::is_unversioned_or_assigned(value) && !value.starts_with(PINNED_PREFIX)
         });
         values.extend(kept.cloned());
-        if let Some(build_id) = stamp.map(build_id_search_attribute)
+        if let Some(build_id) = stamp.map(|stamp| search_attributes::from_stamp(Some(stamp)))
             && !existing.contains(&build_id)
         {
             values.push(build_id);

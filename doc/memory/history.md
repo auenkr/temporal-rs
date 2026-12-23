@@ -308,7 +308,6 @@ and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common
 
 | File in `temporal-history/src` | Replacement | Owner |
 |---|---|---|
-| `shared/worker_versioning.rs` | `temporal-worker-versioning` | M4 |
 | `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
