@@ -3,6 +3,7 @@
 
 use temporal_common::backoff::{Exponential, Retrier};
 use temporal_common::go::Duration;
+use temporal_common::headers::{self, CallerInfo, caller_type};
 use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::taskqueue::v1::{LimiterHint, SlotOwner};
@@ -145,7 +146,7 @@ impl Handle {
         let timeout = self.readiness.config.cancel_reservation_timeout.get();
         let deadline = Instant::now() + timeout.to_std();
         let limiter = self.clone();
-        tokio::spawn(async move {
+        headers::scope::spawn(async move {
             let request = BatchRequest {
                 cancel_reservation_slots: vec![slot_id],
                 ..limiter.batch_request()
@@ -206,9 +207,10 @@ impl Handle {
     }
 
     /// Calls `Wait` until canceled, which happens when the last waiter is gone.
-    // TODO(shared): set the caller (type background high, name of the namespace) for the calls
-    // when temporal_common::headers is on main.
     pub(super) async fn wait_loop(self, cancel: CancellationToken) {
+        // Go sends the namespace ID instead of the name too.
+        let caller =
+            CallerInfo::background(&*self.key().namespace_id, caller_type::BACKGROUND_HIGH);
         let policy = Exponential {
             expiration: None,
             ..Exponential::new(Duration::SECOND).maximum(Duration::MINUTE)
@@ -255,7 +257,7 @@ impl Handle {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {}
-            () = run => {}
+            () = headers::scope::background(caller, run) => {}
         }
     }
 }

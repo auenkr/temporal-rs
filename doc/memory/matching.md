@@ -190,7 +190,7 @@ Two shared packages were ported with matching because it needs them first:
 
 - `temporal-streambatcher` (`common/streambatcher`): `Batcher` and `KeyedBatcher`. Dropping the
   future of `add` abandons the wait, as canceling the context does in Go.
-- `temporal-worker-versioning` (`common/worker_versioning`), on branch `worker/m4-versioning`.
+- `temporal-worker-versioning` (`common/worker_versioning`).
 
 `temporal-namespace` has everything matching needs. `GetNamespaceName(id)` is `by_id(id)?.name()`,
 and `DisableReadthrough` is `cached`, which must stay synchronous because the engine calls it under
@@ -200,7 +200,6 @@ Still to be replaced when the owner's version is on `main`:
 
 | Module | Replaces | Owner |
 |---|---|---|
-| `tqid` | `common/tqid` | M2 |
 | `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
 
 `compact8` (`common/number`) stays here until another crate needs it.

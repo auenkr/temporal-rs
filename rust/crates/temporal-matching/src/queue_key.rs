@@ -5,10 +5,12 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use temporal_common::tqid::{Partition, PartitionKind};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersion;
 
-use crate::tqid::{NON_ROOT_PREFIX, Partition, PartitionKind};
+/// Starts all names that are not the plain name of a queue.
+const PREFIX: &str = "/_sys/";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum QueueVersion {
@@ -136,16 +138,16 @@ impl QueueKey {
     ///
     /// Deployments and build IDs are in URL-safe base64, which is padded only in the build ID form.
     pub fn persistence_name(&self) -> String {
-        let PartitionKind::Normal(id) = self.partition.kind else {
+        let PartitionKind::Normal(id) = self.partition.partition_kind() else {
             return self.partition.rpc_name();
         };
-        let name = &self.partition.task_queue.name;
+        let name = self.partition.task_queue().name();
         match &self.version {
             QueueVersion::Unversioned => self.partition.rpc_name(),
-            QueueVersion::VersionSet(set) => format!("{NON_ROOT_PREFIX}{name}/{set}:{id}"),
+            QueueVersion::VersionSet(set) => format!("{PREFIX}{name}/{set}:{id}"),
             QueueVersion::BuildId(build_id) => {
                 format!(
-                    "{NON_ROOT_PREFIX}{name}/{}#{id}",
+                    "{PREFIX}{name}/{}#{id}",
                     URL_SAFE.encode(&**build_id)
                 )
             }
@@ -153,7 +155,7 @@ impl QueueKey {
                 name: deployment,
                 build_id,
             } => format!(
-                "{NON_ROOT_PREFIX}{name}/{}|{}#{id}",
+                "{PREFIX}{name}/{}|{}#{id}",
                 URL_SAFE_NO_PAD.encode(&**deployment),
                 URL_SAFE_NO_PAD.encode(&**build_id)
             ),
@@ -164,12 +166,16 @@ impl QueueKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tqid::TaskQueue;
+    use temporal_common::tqid::{TaskQueue, TaskQueueFamily};
     use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 
-    fn queue(partition: i32, version: QueueVersion) -> QueueKey {
-        let queue = TaskQueue::new_unchecked("ns", "tq", TaskQueueType::Workflow);
-        QueueKey::new(queue.partition(partition), version)
+    fn task_queue(name: &str, task_type: TaskQueueType) -> TaskQueue {
+        TaskQueueFamily::unchecked("ns", name).task_queue(task_type)
+    }
+
+    fn queue(partition: i64, version: QueueVersion) -> QueueKey {
+        let queue = task_queue("tq", TaskQueueType::Workflow);
+        QueueKey::new(queue.normal_partition(partition), version)
     }
 
     #[test]
@@ -184,14 +190,14 @@ mod tests {
             "/_sys/tq/bXlfYXBw|YWJjMw#2"
         );
 
-        let queue = TaskQueue::new_unchecked("ns", "tq", TaskQueueType::Workflow);
+        let queue = task_queue("tq", TaskQueueType::Workflow);
         assert_eq!(
-            QueueKey::unversioned(queue.sticky("s")).persistence_name(),
+            QueueKey::unversioned(queue.sticky_partition("s")).persistence_name(),
             "s"
         );
         let name = "/temporal-sys/worker-commands/ns/key";
-        let queue = TaskQueue::new_unchecked("ns", name, TaskQueueType::Nexus);
-        let key = QueueKey::unversioned(queue.worker_commands());
+        let queue = task_queue(name, TaskQueueType::Nexus);
+        let key = QueueKey::unversioned(queue.worker_commands_partition());
         assert_eq!(key.persistence_name(), name);
     }
 

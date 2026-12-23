@@ -5,11 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use prost::Message;
+use temporal_common::headers;
 use temporal_dynamicconfig::keys::BatcherOptions;
 use temporal_proto::temporal::server::api::persistence::v1::ChasmComponentRef;
 use temporal_proto::temporal::server::api::taskqueue::v1::SlotOwner;
 use temporal_streambatcher::{KeyedBatcher, Options};
 use tokio::time::{Instant, timeout_at};
+use tonic::metadata::MetadataMap;
 
 pub use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::{
     ConcurrencyServiceBatchRequest as BatchRequest,
@@ -35,6 +37,8 @@ pub(super) type HintHandler = Box<dyn Fn(&str, &str, i64, i32) + Send + Sync>;
 struct Item {
     request: BatchRequest,
     deadline: Option<Instant>,
+    /// Of the request that the caller works on.
+    headers: Arc<MetadataMap>,
 }
 
 /// Reports the limiter state in a response once, before any caller gets its result, so callers see
@@ -74,7 +78,12 @@ impl BatchingClient {
         deadline: Option<Instant>,
     ) -> Result<BatchResponse> {
         let key = (request.namespace_id.clone(), request.key.clone());
-        let result = self.batchers.add(key, Item { request, deadline });
+        let item = Item {
+            request,
+            deadline,
+            headers: headers::current(),
+        };
+        let result = self.batchers.add(key, item);
         before(deadline, async {
             result
                 .await
@@ -108,9 +117,15 @@ async fn apply_batch(
     key: String,
     items: Vec<Item>,
 ) -> Vec<Result<BatchResponse>> {
-    // The call may take as long as the most patient caller waits.
-    let deadlines: Option<Vec<_>> = items.iter().map(|i| i.deadline).collect();
-    let deadline = deadlines.and_then(|d| d.into_iter().max());
+    // The call is made for the most patient caller.
+    let callers = items.iter().map(|i| (i.deadline, i.headers.clone()));
+    let (deadline, headers) = callers
+        .reduce(|a, b| match (a.0, b.0) {
+            (Some(first), Some(second)) if first >= second => a,
+            (None, _) => a,
+            _ => b,
+        })
+        .unwrap_or_default();
 
     let mut merged = BatchRequest {
         namespace_id,
@@ -140,7 +155,8 @@ async fn apply_batch(
 
     let expected = (merged.reserve_slots.len(), merged.commit_slots.len());
     let (namespace_id, key) = (merged.namespace_id.clone(), merged.key.clone());
-    let result = before(deadline, client.batch(merged, deadline))
+    let call = headers::scope::scope(headers, client.batch(merged, deadline));
+    let result = before(deadline, call)
         .await
         .and_then(|r| {
             if (r.reserve_success.len(), r.commit_success.len()) == expected {
@@ -279,6 +295,7 @@ mod tests {
         Item {
             request,
             deadline: None,
+            headers: Arc::default(),
         }
     }
 
