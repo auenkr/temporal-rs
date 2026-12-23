@@ -1,11 +1,10 @@
 //! Namespace states in which an API may be called
 //! (`common/rpc/interceptor/namespace_validator.go`).
 
+use temporal_common::api;
 use temporal_proto::temporal::api::enums::v1::NamespaceState::{
     self, Deleted, Deprecated, Registered, SoftDeleted,
 };
-
-use crate::api;
 
 const ALL: &[NamespaceState] = &[Registered, Deprecated, Deleted, SoftDeleted];
 

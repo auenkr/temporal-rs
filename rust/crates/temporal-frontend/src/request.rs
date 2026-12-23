@@ -43,6 +43,7 @@ pub static METHODS: &[&str] = include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 
 #[cfg(test)]
 mod tests {
+    use temporal_common::api;
     use temporal_proto::temporal::api::workflowservice::v1::{
         GetSystemInfoRequest, RespondWorkflowTaskCompletedRequest,
     };
@@ -75,5 +76,12 @@ mod tests {
         assert!(
             METHODS.contains(&"/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo")
         );
+    }
+
+    #[test]
+    fn knows_the_metadata_of_every_method() {
+        for method in METHODS {
+            assert_ne!(api::metadata(method).scope, api::Scope::Unknown, "{method}");
+        }
     }
 }

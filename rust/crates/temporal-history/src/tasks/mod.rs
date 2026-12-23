@@ -93,6 +93,11 @@ impl CancelHandle {
         self.0.store(TaskState::Cancelled as u32, Ordering::SeqCst);
     }
 
+    /// Whether both belong to the same task. Go compares pointers.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst) == TaskState::Cancelled as u32
     }
