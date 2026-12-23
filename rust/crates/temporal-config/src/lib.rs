@@ -5,6 +5,7 @@
 //! [`Config::validate`] then checks relations between settings.
 
 mod archival;
+mod authorization;
 mod config;
 pub mod elasticsearch;
 mod fault_injection;

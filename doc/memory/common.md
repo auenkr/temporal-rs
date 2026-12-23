@@ -108,6 +108,30 @@ Tokio task-local instead.
   `scope::background` with a caller of its own for everything that outlives it. Otherwise background
   work would be billed to the rate limits of whichever request started it.
 
+## RPC (`temporal-rpc`)
+
+`Connection` takes the place of `grpc.ClientConn`, `Factory` of `RPCFactory`. Every unary call sends the
+current headers and adds the trailers it receives to `temporal_common::baggage`, Go's metrics context and
+`contextutil` in one. The history and matching services should
+
+- add `trailers::BaggageLayer` as the outermost layer, which sends `metrics-trailer-bin` and `contextmetadata-*`.
+  A Go frontend takes user latency and log tags from them. It runs outside `headers::scope`;
+- wrap handlers in `errors::respond`, which catches panics and shortens messages (`ServiceErrorInterceptor`);
+- call `Authorization::new_authorizer` and `new_claim_mapper` of `temporal-config` for the frontend's `Gate`.
+
+Different from Go, or not there yet:
+
+- No HTTP client for the local frontend, which Go uses for Nexus callbacks.
+- `hyper` has no limit for pings of clients (`keepAliveServerConfig.minTime`, `permitWithoutStream`) and no
+  maximum for idle connections.
+- `rustls` is stricter: it rejects X.509 v1 certificates and a CA certificate as the server's own. It does
+  not name accepted CAs to clients.
+- Clients notice new CA files, Go keeps the first ones.
+- Connections open with the first request. `close` lets requests in progress finish. A request that never
+  left is not repeated, as gRPC would do.
+- Streaming requests also carry the current headers.
+- Go's sampled log lines about context metadata in trailers are left out.
+
 ## Pitfalls
 
 - Go's integers wrap, Rust's panic in debug builds. Use `wrapping_*` for arithmetic on values from
