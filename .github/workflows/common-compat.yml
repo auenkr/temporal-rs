@@ -1,0 +1,70 @@
+# Compares temporal-common, temporal-config and temporal-dynamicconfig with the pinned Go server,
+# and regenerates the tables that are derived from its source.
+name: Common compatibility
+
+on:
+  push:
+    branches: [main, "worker/m2-*"]
+    paths:
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-config/**
+      - rust/crates/temporal-dynamicconfig/**
+      - .github/workflows/common-compat.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: common-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  generated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      # Pushes made with GITHUB_TOKEN do not trigger workflows.
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build the reference program
+        run: rust/crates/temporal-common/reference/build.sh "$RUNNER_TEMP/rustref"
+      - name: Generate
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          workers=$(cd ../go && go list -m -f '{{.Dir}}' go.temporal.io/auto-scaled-workers)
+          generate() {
+            "$RUNNER_TEMP/rustref" "${@:2}" > "$RUNNER_TEMP/generated.rs"
+            cp "$RUNNER_TEMP/generated.rs" "$1"
+          }
+          generate crates/temporal-dynamicconfig/src/keys.rs keys ../go "$workers"
+          generate crates/temporal-common/src/metrics/defs.rs metrics ../go "$workers"
+          generate crates/temporal-common/src/log/tags.rs tags ../go
+          cargo fmt --package temporal-common --package temporal-dynamicconfig
+      - name: Commit on worker branches
+        if: startsWith(github.ref, 'refs/heads/worker/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git add rust/crates
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Regenerate tables from the Go source"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
+          gh workflow run ci.yml --ref "$BRANCH"
+      - name: Check that generated files are current
+        run: git diff --exit-code --stat

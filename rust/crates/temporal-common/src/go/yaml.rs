@@ -1146,8 +1146,21 @@ fn has_block_indicator(s: &str) -> bool {
 fn is_old_bool(s: &str) -> bool {
     matches!(
         s,
-        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON"
-            | "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF"
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "on"
+            | "On"
+            | "ON"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "off"
+            | "Off"
+            | "OFF"
     )
 }
 
@@ -1162,9 +1175,9 @@ fn is_base60_float(s: &str) -> bool {
     first.starts_with(|c: char| c.is_ascii_digit())
         && digits(first)
         && digits(fraction)
-        && rest.split(':').all(|part| {
-            matches!(part.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9'])
-        })
+        && rest
+            .split(':')
+            .all(|part| matches!(part.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9']))
 }
 
 /// Renders a decoded value as JSON with the names and duration format of Go's YAML output.
@@ -1451,7 +1464,12 @@ mod tests {
 
     #[test]
     fn writes_floats_like_go() {
-        for (f, want) in [(0.0, "0"), (0.5, "0.5"), (100000.0, "100000"), (1e6, "1e+06")] {
+        for (f, want) in [
+            (0.0, "0"),
+            (0.5, "0.5"),
+            (100000.0, "100000"),
+            (1e6, "1e+06"),
+        ] {
             assert_eq!(to_string(&f.into()), format!("{want}\n"));
         }
     }

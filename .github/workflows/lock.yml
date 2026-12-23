@@ -69,4 +69,3 @@ jobs:
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
           gh workflow run ci.yml --ref "$BRANCH"
-          gh workflow run evals.yml --ref "$BRANCH" -f only_if_needed=true
