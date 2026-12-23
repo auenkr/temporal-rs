@@ -72,13 +72,19 @@ impl Config {
         self.persistence.validate()?;
         self.archival.validate(&self.namespace_defaults.archival)?;
         let client = &self.public_client;
-        if self.services.contains_key(primitives::service::INTERNAL_FRONTEND)
+        if self
+            .services
+            .contains_key(primitives::service::INTERNAL_FRONTEND)
             && *client != PublicClient::default()
         {
-            return Err(Error::new("when using internal-frontend, publicClient must be empty"));
+            return Err(Error::new(
+                "when using internal-frontend, publicClient must be empty",
+            ));
         }
         match client.force_tls_config.as_str() {
-            FORCE_TLS_CONFIG_AUTO | FORCE_TLS_CONFIG_INTERNODE | FORCE_TLS_CONFIG_FRONTEND => Ok(()),
+            FORCE_TLS_CONFIG_AUTO | FORCE_TLS_CONFIG_INTERNODE | FORCE_TLS_CONFIG_FRONTEND => {
+                Ok(())
+            }
             other => Err(Error::new(format!(
                 "invalid value for publicClient.forceTLSConfig: {}",
                 temporal_common::go::strconv::quote(other)

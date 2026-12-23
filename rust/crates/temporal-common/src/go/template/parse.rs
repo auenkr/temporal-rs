@@ -272,7 +272,12 @@ impl Parser {
             match keyword.as_str() {
                 "end" if tokens.len() == 1 => return Ok((nodes, Terminator::End)),
                 "end" => return self.error("unexpected token in end"),
-                "else" => return Ok((nodes, Terminator::Else(tokens.into_iter().skip(1).collect()))),
+                "else" => {
+                    return Ok((
+                        nodes,
+                        Terminator::Else(tokens.into_iter().skip(1).collect()),
+                    ));
+                }
                 "if" | "with" | "range" => {
                     nodes.push(self.control(&keyword, tokens.into_iter().skip(1).collect())?);
                 }

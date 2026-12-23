@@ -72,8 +72,14 @@ pub struct ClientKeepAlive {
 
 impl KeepAliveServerConfig {
     pub fn resolve(&self) -> ServerKeepAlive {
-        let parameters = self.keep_alive_server_parameters.clone().unwrap_or_default();
-        let enforcement = self.keep_alive_enforcement_policy.clone().unwrap_or_default();
+        let parameters = self
+            .keep_alive_server_parameters
+            .clone()
+            .unwrap_or_default();
+        let enforcement = self
+            .keep_alive_enforcement_policy
+            .clone()
+            .unwrap_or_default();
         ServerKeepAlive {
             max_connection_idle: parameters.max_connection_idle.unwrap_or(Duration::MAX),
             max_connection_age: parameters.max_connection_age.unwrap_or(Duration::MAX),

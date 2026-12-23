@@ -12,11 +12,20 @@ pub fn check(config: &Config) -> Result<(), Error> {
             missing.push(format!("{path}: zero value"));
         }
     };
-    require("persistence.defaultStore".into(), !persistence.default_store.is_empty());
-    require("persistence.numHistoryShards".into(), persistence.num_history_shards != 0);
+    require(
+        "persistence.defaultStore".into(),
+        !persistence.default_store.is_empty(),
+    );
+    require(
+        "persistence.numHistoryShards".into(),
+        persistence.num_history_shards != 0,
+    );
     for (name, store) in &persistence.data_stores {
         let mut require = |field: &str, value: &str| {
-            require(format!("persistence.datastores.{name}.{field}"), !value.is_empty());
+            require(
+                format!("persistence.datastores.{name}.{field}"),
+                !value.is_empty(),
+            );
         };
         if let Some(cassandra) = &store.cassandra {
             require("cassandra.hosts", &cassandra.hosts);
@@ -29,13 +38,31 @@ pub fn check(config: &Config) -> Result<(), Error> {
             require("sql.connectProtocol", &sql.connect_protocol);
         }
     }
-    if let Some(statsd) = config.global.metrics.as_ref().and_then(|m| m.statsd.as_ref()) {
-        require("global.metrics.statsd.hostPort".into(), !statsd.host_port.is_empty());
-        require("global.metrics.statsd.prefix".into(), !statsd.prefix.is_empty());
+    if let Some(statsd) = config
+        .global
+        .metrics
+        .as_ref()
+        .and_then(|m| m.statsd.as_ref())
+    {
+        require(
+            "global.metrics.statsd.hostPort".into(),
+            !statsd.host_port.is_empty(),
+        );
+        require(
+            "global.metrics.statsd.prefix".into(),
+            !statsd.prefix.is_empty(),
+        );
     }
     for (kind, count) in &config.visibility.persistence_custom_search_attributes {
-        const KINDS: [&str; 7] =
-            ["Text", "Keyword", "Int", "Double", "Bool", "Datetime", "KeywordList"];
+        const KINDS: [&str; 7] = [
+            "Text",
+            "Keyword",
+            "Int",
+            "Double",
+            "Bool",
+            "Datetime",
+            "KeywordList",
+        ];
         if !KINDS.contains(&kind.as_str()) || !(0..=99).contains(count) {
             missing.push(format!(
                 "visibility.persistenceCustomSearchAttributes: invalid entry {}: {count}",
@@ -43,5 +70,9 @@ pub fn check(config: &Config) -> Result<(), Error> {
             ));
         }
     }
-    if missing.is_empty() { Ok(()) } else { Err(Error::new(missing.join(", "))) }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::new(missing.join(", ")))
+    }
 }

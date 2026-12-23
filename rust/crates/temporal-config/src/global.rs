@@ -122,6 +122,8 @@ impl ClientTls {
 
 impl JwtKeyProvider {
     pub fn has_source_uris_configured(&self) -> bool {
-        self.key_source_uris.iter().any(|uri| !uri.trim().is_empty())
+        self.key_source_uris
+            .iter()
+            .any(|uri| !uri.trim().is_empty())
     }
 }

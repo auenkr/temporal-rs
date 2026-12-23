@@ -27,7 +27,8 @@ pub fn listen_ip() -> io::Result<IpAddr> {
             best = Some((score, ip));
         }
     }
-    best.map(|(_, ip)| ip).ok_or_else(|| io::Error::other("no addresses to listen on"))
+    best.map(|(_, ip)| ip)
+        .ok_or_else(|| io::Error::other("no addresses to listen on"))
 }
 
 fn score(flags: InterfaceFlags, ip: IpAddr) -> u32 {

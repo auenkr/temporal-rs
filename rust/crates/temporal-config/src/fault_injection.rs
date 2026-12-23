@@ -36,15 +36,27 @@ impl FaultInjection {
     pub fn default_faults() -> Self {
         let mut faults = Self::default();
         for (method, errors) in [
-            ("CreateWorkflowExecution", &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"][..]),
-            ("UpdateWorkflowExecution", &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"]),
+            (
+                "CreateWorkflowExecution",
+                &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"][..],
+            ),
+            (
+                "UpdateWorkflowExecution",
+                &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"],
+            ),
             ("GetWorkflowExecution", &["ResourceExhausted", "Timeout"]),
             ("GetCurrentExecution", &["ResourceExhausted", "Timeout"]),
-            ("AppendHistoryNodes", &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"]),
+            (
+                "AppendHistoryNodes",
+                &["ResourceExhausted", "Timeout", "ExecuteAndTimeout"],
+            ),
             ("ReadHistoryBranch", &["ResourceExhausted", "Timeout"]),
         ] {
             for error in errors {
-                faults.method(EXECUTION_STORE, method).errors.insert((*error).to_owned(), 0.01);
+                faults
+                    .method(EXECUTION_STORE, method)
+                    .errors
+                    .insert((*error).to_owned(), 0.01);
             }
         }
         faults
@@ -52,7 +64,11 @@ impl FaultInjection {
 
     /// The settings of a store method, created if missing.
     pub fn method(&mut self, store: &str, method: &str) -> &mut FaultInjectionMethod {
-        let store = self.targets.data_stores.entry(store.to_owned()).or_default();
+        let store = self
+            .targets
+            .data_stores
+            .entry(store.to_owned())
+            .or_default();
         store.methods.entry(method.to_owned()).or_default()
     }
 }

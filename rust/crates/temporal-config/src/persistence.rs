@@ -119,7 +119,11 @@ impl Persistence {
         if !self.secondary_visibility_store.is_empty() {
             self.validate_dual_visibility()?;
         }
-        for name in [&self.default_store, &self.visibility_store, &self.secondary_visibility_store] {
+        for name in [
+            &self.default_store,
+            &self.visibility_store,
+            &self.secondary_visibility_store,
+        ] {
             if name.is_empty() && !std::ptr::eq(name, &self.default_store) {
                 continue;
             }
@@ -136,8 +140,14 @@ impl Persistence {
 
     fn validate_dual_visibility(&self) -> Result<(), Error> {
         let none = DataStore::default();
-        let primary = self.data_stores.get(&self.visibility_store).unwrap_or(&none);
-        let secondary = self.data_stores.get(&self.secondary_visibility_store).unwrap_or(&none);
+        let primary = self
+            .data_stores
+            .get(&self.visibility_store)
+            .unwrap_or(&none);
+        let secondary = self
+            .data_stores
+            .get(&self.secondary_visibility_store)
+            .unwrap_or(&none);
         let custom = primary.custom_data_store_config.is_some()
             || secondary.custom_data_store_config.is_some();
         if !custom && primary.elasticsearch.is_some() != secondary.elasticsearch.is_some() {
@@ -164,7 +174,10 @@ impl Persistence {
     }
 
     pub fn visibility_store_config(&self) -> DataStore {
-        self.data_stores.get(&self.visibility_store).cloned().unwrap_or_default()
+        self.data_stores
+            .get(&self.visibility_store)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The secondary visibility store, which is either a separate store or a second index of the
@@ -181,8 +194,7 @@ impl Persistence {
         if let Some(es) = &mut store.elasticsearch {
             let index = es.secondary_visibility_index().to_owned();
             if !index.is_empty() {
-                es.indices =
-                    BTreeMap::from([(elasticsearch::VISIBILITY_INDEX.to_owned(), index)]);
+                es.indices = BTreeMap::from([(elasticsearch::VISIBILITY_INDEX.to_owned(), index)]);
                 return store;
             }
         }
@@ -190,14 +202,25 @@ impl Persistence {
     }
 
     pub fn is_sql_visibility_store(&self) -> bool {
-        [&self.visibility_store, &self.secondary_visibility_store].into_iter().any(|name| {
-            !name.is_empty() && self.data_stores.get(name).is_some_and(|store| store.sql.is_some())
-        })
+        [&self.visibility_store, &self.secondary_visibility_store]
+            .into_iter()
+            .any(|name| {
+                !name.is_empty()
+                    && self
+                        .data_stores
+                        .get(name)
+                        .is_some_and(|store| store.sql.is_some())
+            })
     }
 
     pub fn is_custom_visibility_store(&self) -> bool {
-        self.visibility_store_config().custom_data_store_config.is_some()
-            || self.secondary_visibility_store_config().custom_data_store_config.is_some()
+        self.visibility_store_config()
+            .custom_data_store_config
+            .is_some()
+            || self
+                .secondary_visibility_store_config()
+                .custom_data_store_config
+                .is_some()
     }
 
     /// `sql` or `nosql`, by the default store.
@@ -258,7 +281,15 @@ impl DataStore {
 impl CassandraConsistencySettings {
     fn validate(&self) -> Result<(), Error> {
         const LEVELS: [&str; 9] = [
-            "ANY", "ONE", "TWO", "THREE", "QUORUM", "ALL", "LOCAL_QUORUM", "EACH_QUORUM", "LOCAL_ONE",
+            "ANY",
+            "ONE",
+            "TWO",
+            "THREE",
+            "QUORUM",
+            "ALL",
+            "LOCAL_QUORUM",
+            "EACH_QUORUM",
+            "LOCAL_ONE",
         ];
         let level = self.consistency.to_uppercase();
         if !level.is_empty() && !LEVELS.contains(&level.as_str()) {
@@ -280,9 +311,13 @@ impl CassandraConsistencySettings {
 
 impl Sql {
     fn validate(&self) -> Result<(), Error> {
-        let Some(command) = &self.password_command else { return Ok(()) };
+        let Some(command) = &self.password_command else {
+            return Ok(());
+        };
         if !self.password.is_empty() {
-            return Err(Error::new("passwordCommand and password are mutually exclusive"));
+            return Err(Error::new(
+                "passwordCommand and password are mutually exclusive",
+            ));
         }
         if command.command.is_empty() {
             return Err(Error::new("passwordCommand.command must not be empty"));
@@ -316,7 +351,11 @@ impl PasswordCommand {
         const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
         let io = |e: std::io::Error| Error::new(e.to_string());
-        let timeout = if self.timeout.is_zero() { DEFAULT_TIMEOUT } else { self.timeout };
+        let timeout = if self.timeout.is_zero() {
+            DEFAULT_TIMEOUT
+        } else {
+            self.timeout
+        };
         let deadline = Instant::now() + timeout.to_std();
         let mut child = Command::new(&self.command)
             .args(&self.args)
@@ -368,8 +407,15 @@ mod tests {
 
     fn command(script: &str, timeout: Duration) -> Sql {
         let args = vec!["-c".to_owned(), script.to_owned()];
-        let command = PasswordCommand { command: "sh".into(), args, timeout };
-        Sql { password_command: Some(command), ..Sql::default() }
+        let command = PasswordCommand {
+            command: "sh".into(),
+            args,
+            timeout,
+        };
+        Sql {
+            password_command: Some(command),
+            ..Sql::default()
+        }
     }
 
     #[test]
@@ -379,9 +425,16 @@ mod tests {
         let error = run("echo oops >&2; exit 3").unwrap_err().to_string();
         assert!(error.contains("oops") && error.contains('3'), "{error}");
         let start = Instant::now();
-        assert!(command("exec sleep 60", Duration::from_millis(50)).resolve_password().is_err());
+        assert!(
+            command("exec sleep 60", Duration::from_millis(50))
+                .resolve_password()
+                .is_err()
+        );
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
-        let fixed = Sql { password: "p".into(), ..Sql::default() };
+        let fixed = Sql {
+            password: "p".into(),
+            ..Sql::default()
+        };
         assert_eq!(fixed.resolve_password().unwrap(), "p");
     }
 }

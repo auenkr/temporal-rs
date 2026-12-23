@@ -59,11 +59,15 @@ pub const SECONDARY_VISIBILITY_INDEX: &str = "secondary_visibility";
 
 impl Config {
     pub fn visibility_index(&self) -> &str {
-        self.indices.get(VISIBILITY_INDEX).map_or("", String::as_str)
+        self.indices
+            .get(VISIBILITY_INDEX)
+            .map_or("", String::as_str)
     }
 
     pub fn secondary_visibility_index(&self) -> &str {
-        self.indices.get(SECONDARY_VISIBILITY_INDEX).map_or("", String::as_str)
+        self.indices
+            .get(SECONDARY_VISIBILITY_INDEX)
+            .map_or("", String::as_str)
     }
 
     pub fn validate(&self) -> Result<(), Error> {

@@ -107,7 +107,10 @@ impl Decode for Connection {
             Ok(())
         })?;
         if self.kind != "grpc" {
-            return Err(yaml::Error::new(format!("unsupported connection kind: {:?}", self.kind)));
+            return Err(yaml::Error::new(format!(
+                "unsupported connection kind: {:?}",
+                self.kind
+            )));
         }
         if let Some(spec) = spec {
             d.unmarshal(spec, &mut self.spec)?;
@@ -135,7 +138,11 @@ impl Decode for Exporter {
             };
             Ok(())
         })?;
-        let ExporterKind { signal, model, protocol } = &self.kind;
+        let ExporterKind {
+            signal,
+            model,
+            protocol,
+        } = &self.kind;
         if !matches!(signal.as_str(), "trace" | "traces" | "metric" | "metrics")
             || model != "otlp"
             || protocol != "grpc"

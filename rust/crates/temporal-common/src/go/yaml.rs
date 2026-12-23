@@ -1040,7 +1040,11 @@ fn plain_or_quoted(s: &str) -> String {
         && matches!(resolve("", s), Ok((tag, _)) if tag == "!!str")
         // Booleans of YAML 1.1, which Go also quotes.
         && !["y", "n", "yes", "no", "on", "off"].contains(&s.to_ascii_lowercase().as_str());
-    if plain { s.to_owned() } else { serde_json::Value::from(s).to_string() }
+    if plain {
+        s.to_owned()
+    } else {
+        serde_json::Value::from(s).to_string()
+    }
 }
 
 /// Renders a decoded value as JSON with the names and duration format of Go's YAML output.
