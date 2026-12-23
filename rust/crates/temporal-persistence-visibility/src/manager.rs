@@ -16,10 +16,7 @@ use temporal_common::{
     timestamp::to_proto_duration,
 };
 use temporal_dynamicconfig::{Global, Property};
-use temporal_persistence::{
-    PersistenceError, Result,
-    time,
-};
+use temporal_persistence::{PersistenceError, Result, time};
 use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse,
     DeleteWorkflowExecutionRequest, GetWorkflowExecutionRequest, ListWorkflowExecutionsRequest,

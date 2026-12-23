@@ -2966,14 +2966,19 @@ name = "temporal-persistence-interop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "prost",
  "serde_json",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
  "temporal-persistence",
+ "temporal-persistence-visibility",
+ "temporal-persistence-visibility-manager",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
 ]
 

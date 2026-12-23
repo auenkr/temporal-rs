@@ -139,7 +139,11 @@ mod tests {
             ..TestMapper::default()
         };
         for (mapper, alias, expected) in [
-            (&test as &dyn Mapper, "StartTime", Some(("StartTime", Datetime))),
+            (
+                &test as &dyn Mapper,
+                "StartTime",
+                Some(("StartTime", Datetime)),
+            ),
             (&test, "WorkflowId", Some(("WorkflowId", Keyword))),
             (&test, "BuildIds", Some(("BuildIds", KeywordList))),
             (&test, "TemporalBuildIds", Some(("BuildIds", KeywordList))),
@@ -164,9 +168,17 @@ mod tests {
             (&test, "ScheduleId", Some(("WorkflowId", Keyword))),
             (&test, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
             (&schedule, "ScheduleId", Some(("Keyword10", Keyword))),
-            (&schedule, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
+            (
+                &schedule,
+                "TemporalScheduleId",
+                Some(("WorkflowId", Keyword)),
+            ),
             (&NoopMapper, "ScheduleId", Some(("WorkflowId", Keyword))),
-            (&NoopMapper, "TemporalScheduleId", Some(("WorkflowId", Keyword))),
+            (
+                &NoopMapper,
+                "TemporalScheduleId",
+                Some(("WorkflowId", Keyword)),
+            ),
             (&test, "Foo", None),
             (&test, "AliasForFoo", None),
             (&test, "TemporalFoo", None),
@@ -181,8 +193,20 @@ mod tests {
         let test = TestMapper::default();
         let id = scheduler_archetype_id();
         let status = "TemporalSystemExecutionStatus";
-        check("ScheduleId", Some(&test), None, id, Some(("WorkflowId", Keyword)));
-        check(status, Some(&test), None, id, Some(("ExecutionStatus", Keyword)));
+        check(
+            "ScheduleId",
+            Some(&test),
+            None,
+            id,
+            Some(("WorkflowId", Keyword)),
+        );
+        check(
+            status,
+            Some(&test),
+            None,
+            id,
+            Some(("ExecutionStatus", Keyword)),
+        );
         check(status, Some(&test), None, 0, None);
         check(status, Some(&test), None, id.wrapping_add(1), None);
     }
@@ -229,7 +253,13 @@ mod tests {
             ("AliasForKeyword01", Some(("Keyword01", Keyword))),
             ("NonExistentChasmAlias", None),
         ] {
-            check(alias, Some(&TestMapper::default()), Some(&chasm), 0, expected);
+            check(
+                alias,
+                Some(&TestMapper::default()),
+                Some(&chasm),
+                0,
+                expected,
+            );
         }
     }
 }

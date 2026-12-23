@@ -32,7 +32,9 @@ const NAME_PREFIX: &str = "namespace-";
 impl Namespaces for TestNamespaces {
     async fn id(&self, name: &str) -> std::result::Result<String, ServiceError> {
         let id = name.strip_prefix(NAME_PREFIX);
-        Ok(id.ok_or_else(|| ServiceError::namespace_not_found(name))?.to_owned())
+        Ok(id
+            .ok_or_else(|| ServiceError::namespace_not_found(name))?
+            .to_owned())
     }
 
     async fn name(&self, id: &str) -> std::result::Result<String, ServiceError> {
@@ -65,7 +67,11 @@ fn encoded(message: &impl Message) -> Value {
 fn opt_time(a: Go<'_>, key: &str) -> Option<DateTime<Utc>> {
     a.get(key).set()?;
     let time = a.time(key);
-    (time != "0001-01-01T00:00:00Z".parse::<DateTime<Utc>>().expect("time")).then_some(time)
+    (time
+        != "0001-01-01T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("time"))
+    .then_some(time)
 }
 
 fn base(a: Go<'_>) -> VisibilityRequestBase {
