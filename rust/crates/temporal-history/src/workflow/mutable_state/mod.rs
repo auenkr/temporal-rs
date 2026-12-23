@@ -6,13 +6,17 @@
 
 mod activities;
 mod children;
+mod close;
 mod external;
+mod options;
+mod pause;
 mod start;
 mod sticky;
 mod tasks;
 #[cfg(test)]
 mod tests;
 mod timers;
+mod updates;
 mod versioning;
 mod workflow_task;
 

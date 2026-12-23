@@ -20,7 +20,7 @@ use super::*;
 use crate::constants::{EMPTY_EVENT_ID, TRANSIENT_EVENT_ID};
 use crate::tasks::ExternalTarget;
 
-const SCHEDULED: i64 = 5;
+pub(super) const SCHEDULED: i64 = 5;
 
 fn attributes_of(id: &str, policy: Option<RetryPolicy>) -> ActivityTaskScheduledEventAttributes {
     let seconds = |seconds| Some(to_proto_duration(Duration::from_secs(seconds)));
@@ -48,7 +48,7 @@ fn policy() -> RetryPolicy {
 }
 
 /// A run with one scheduled activity, whose event ID is [`SCHEDULED`].
-fn run_with_activity(policy: Option<RetryPolicy>) -> MutableState {
+pub(super) fn run_with_activity(policy: Option<RetryPolicy>) -> MutableState {
     let (mut state, _) = run_after_first_task();
     let event = state.add_activity_task_scheduled(attributes_of("a", policy), false);
     assert_eq!(event.unwrap().event_id, SCHEDULED);
@@ -56,7 +56,7 @@ fn run_with_activity(policy: Option<RetryPolicy>) -> MutableState {
     state
 }
 
-fn start_activity(state: &mut MutableState) -> Option<HistoryEvent> {
+pub(super) fn start_activity(state: &mut MutableState) -> Option<HistoryEvent> {
     let start = ActivityStart {
         scheduled_event_id: SCHEDULED,
         request_id: "activity-request".to_owned(),
@@ -86,7 +86,7 @@ fn size_of_items<'a, T: prost::Message + 'a>(
     items.map(|item| item.encoded_len() + key(item)).sum()
 }
 
-fn last_task(state: &MutableState, category: Category) -> &Task {
+pub(super) fn last_task(state: &MutableState, category: Category) -> &Task {
     state.insert_tasks()[&category].last().unwrap()
 }
 
@@ -110,7 +110,8 @@ fn activity_without_retries() {
         ))
     );
 
-    assert_eq!(start_activity(&mut state).unwrap().event_id, 6);
+    let event = start_activity(&mut state).unwrap();
+    assert_eq!(flush(&mut state, &event), 6);
     let retry = state.retry_activity(SCHEDULED, Some(&failure::server("no", false)));
     assert_eq!(retry, Ok(RetryState::RetryPolicyNotSet));
     let mut completed = ActivityTaskCompletedEventAttributes {
@@ -125,7 +126,7 @@ fn activity_without_retries() {
     );
     completed.started_event_id = 6;
     let event = state.add_activity_task_completed(completed, None);
-    assert_eq!(event.unwrap().event_id, 7);
+    assert_eq!(flush(&mut state, &event.unwrap()), 7);
     assert!(state.pending.activity(SCHEDULED).is_none());
     assert_eq!(state.pending.size(), 0);
 }
@@ -170,7 +171,7 @@ fn activity_with_retries() {
     };
     // The started event is written now.
     let event = state.add_activity_task_failed(failed, None).unwrap();
-    assert_eq!(event.event_id, 7);
+    assert_eq!(flush(&mut state, &event), 7);
     assert_eq!(state.pending.size(), 0);
     assert_eq!(state.pending.activity_failure_size(), 0);
 }
@@ -210,7 +211,7 @@ fn activity_timeouts() {
     let late = failure::timeout("late", TimeoutType::ScheduleToClose);
     let timed_out =
         state.add_activity_task_timed_out(SCHEDULED, EMPTY_EVENT_ID, late, RetryState::Timeout);
-    assert_eq!(timed_out.unwrap().event_id, 6);
+    assert_eq!(flush(&mut state, &timed_out.unwrap()), 6);
     assert_eq!(state.pending.size(), 0);
 }
 
@@ -233,7 +234,8 @@ fn canceled_activity() {
             .add_activity_task_cancel_requested(4, SCHEDULED)
             .is_err()
     );
-    assert_eq!(cancel(&mut state).unwrap().event_id, 7);
+    let event = cancel(&mut state).unwrap();
+    assert_eq!(flush(&mut state, &event), 7);
     // The workflow does not know yet that the activity is canceled.
     assert!(
         state
@@ -350,7 +352,8 @@ fn user_timers() {
         state.now() + chrono::Duration::seconds(10)
     );
 
-    assert_eq!(state.add_timer_fired("early").unwrap().event_id, 7);
+    let fired = state.add_timer_fired("early").unwrap();
+    assert_eq!(flush(&mut state, &fired), 7);
     assert_eq!(
         state.add_timer_fired("early"),
         Err(invalid_action("add-timer-fired-event"))
@@ -526,7 +529,7 @@ fn cancel_of_another_workflow() {
         execution: execution(),
     };
     let done = state.add_external_workflow_cancel_requested(id, target.clone());
-    assert_eq!(done.unwrap().event_id, 6);
+    assert_eq!(flush(&mut state, &done.unwrap()), 6);
     assert_eq!(state.pending.size(), 0);
     assert_eq!(
         state.add_external_workflow_cancel_requested(id, target),

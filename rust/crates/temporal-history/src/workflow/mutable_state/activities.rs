@@ -71,7 +71,7 @@ fn activity_not_found() -> Error {
 }
 
 impl MutableState {
-    fn pending_activity(&self, scheduled_event_id: i64) -> Result<&ActivityInfo> {
+    pub(super) fn pending_activity(&self, scheduled_event_id: i64) -> Result<&ActivityInfo> {
         let ai = self.pending.activity(scheduled_event_id);
         ai.ok_or_else(activity_not_found)
     }
@@ -511,7 +511,7 @@ impl MutableState {
         self.generate_activity_retry_task(scheduled_event_id)
     }
 
-    fn generate_activity_retry_task(&mut self, scheduled_event_id: i64) -> Result<()> {
+    pub(super) fn generate_activity_retry_task(&mut self, scheduled_event_id: i64) -> Result<()> {
         let ai = self.pending_activity(scheduled_event_id)?;
         let time = from_proto_timestamp(ai.scheduled_time.as_ref());
         let kind = TaskKind::ActivityRetry {

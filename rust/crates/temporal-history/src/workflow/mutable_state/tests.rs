@@ -1,3 +1,5 @@
+mod changes;
+mod close;
 mod pending;
 
 use std::sync::Mutex;
@@ -198,6 +200,13 @@ fn assert_size(state: &MutableState) {
 
 fn schedule(state: &mut MutableState, kind: WorkflowTaskType) -> WorkflowTask {
     state.add_workflow_task_scheduled(false, kind).unwrap()
+}
+
+/// Writes an event that came from outside of a workflow task, and returns its ID.
+fn flush(state: &mut MutableState, event: &HistoryEvent) -> i64 {
+    assert_eq!(event.event_id, BUFFERED_EVENT_ID);
+    state.flush_buffered_events();
+    state.next_event_id() - 1
 }
 
 fn timers(state: &MutableState) -> usize {
