@@ -296,7 +296,7 @@ impl Pending {
     }
 
     pub fn activity(&self, scheduled_event_id: i64) -> Option<&ActivityInfo> {
-        self.activities.items.get(&scheduled_event_id)
+        self.activities.items.get(&scheduled_event_id).map(|ai| &**ai)
     }
 
     pub fn activity_by_id(&self, activity_id: &str) -> Option<&ActivityInfo> {
@@ -399,7 +399,7 @@ impl Pending {
     }
 
     pub fn timer(&self, timer_id: &str) -> Option<&TimerInfo> {
-        self.timers.items.get(timer_id)
+        self.timers.items.get(timer_id).map(|ti| &**ti)
     }
 
     pub fn timer_by_event_id(&self, started_event_id: i64) -> Option<&TimerInfo> {
@@ -439,7 +439,7 @@ impl Pending {
     }
 
     pub fn child(&self, initiated_event_id: i64) -> Option<&ChildExecutionInfo> {
-        self.children.items.get(&initiated_event_id)
+        self.children.items.get(&initiated_event_id).map(|ci| &**ci)
     }
 
     pub fn add_child(&mut self, child: ChildExecutionInfo) {
@@ -645,7 +645,7 @@ mod tests {
         assert_eq!(pending.sync_activities().len(), 1);
 
         pending.delete_activity(5);
-        assert_eq!(updated(&pending), []);
+        assert!(updated(&pending).is_empty());
         assert!(pending.sync_activities().is_empty());
         assert_eq!(pending.activities().deleted().len(), 1);
 

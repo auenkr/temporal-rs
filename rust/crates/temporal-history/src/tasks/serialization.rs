@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(
             serialize(&memory),
             Err(Error::internal(
-                "Unknown task category: memory-timer(id:6, type:Scheduled)".into()
+                "Unknown task category: memory-timer(id:6, type:Scheduled)"
             ))
         );
         let fake = task(TaskKind::Fake {
