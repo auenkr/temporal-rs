@@ -18,7 +18,7 @@ use crate::{
 };
 
 crate::structures! {
-    pub struct AwsiamRoleRequest {
+    pub struct AwsIamRoleRequest {
         pub role_arn: String = "RoleARN",
         pub role_session_name: String = "RoleSessionName",
         pub external_id: Option<String> = "ExternalID",
@@ -99,7 +99,7 @@ crate::structures! {
         pub threshold: f64 = "Threshold",
     }
 
-    pub struct GcpiamServiceAccountRequest {
+    pub struct GcpIamServiceAccountRequest {
         pub service_account_email: String = "ServiceAccountEmail",
     }
 
@@ -4789,7 +4789,7 @@ pub mod worker_controller {
     use super::*;
 
     pub static WORKER_CONTROLLER_AWS_INTERMEDIARY_ROLES: Setting<
-        Vec<Vec<AwsiamRoleRequest>>,
+        Vec<Vec<AwsIamRoleRequest>>,
         Global,
     > = Setting::structure(
         "workercontroller.compute_providers.aws.intermediary_roles",
@@ -4814,7 +4814,7 @@ pub mod worker_controller {
         "WorkerControllerGCPFirstDelegateAsBase controls how the first entry of the resolved GCP impersonation chain is treated. When true, the first delegate is the identity the pod's ambient Workload Identity can *directly* impersonate (roles/iam.workloadIdentityUser -> getAccessToken): it is used as the base credential of the chain, and the remaining delegates are passed as token-creator delegates to the target. When false, the entire chain is passed as token-creator delegates starting from the ambient ADC (default), which requires the ambient identity to hold implicitDelegation on the first delegate.",
     );
     pub static WORKER_CONTROLLER_GCP_INTERMEDIARY_SERVICE_ACCOUNTS: Setting<
-        Vec<Vec<GcpiamServiceAccountRequest>>,
+        Vec<Vec<GcpIamServiceAccountRequest>>,
         Global,
     > = Setting::structure(
         "workercontroller.compute_providers.gcp.intermediary_service_accounts",
