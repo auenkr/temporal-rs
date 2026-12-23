@@ -164,8 +164,9 @@ pub fn parse(flags: &'static [Flag], args: &[String], env: Env<'_>) -> Result<Pa
         match flag.kind {
             Kind::String => slot.values = vec![raw],
             Kind::Bool => {
-                let parsed = parse_bool(&raw)
-                    .map_err(|_| format!("invalid boolean value {raw:?} for -{name}: parse error"))?;
+                let parsed = parse_bool(&raw).map_err(|_| {
+                    format!("invalid boolean value {raw:?} for -{name}: parse error")
+                })?;
                 slot.values = vec![parsed.to_string()];
             }
             Kind::StringSlice => {

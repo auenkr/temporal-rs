@@ -320,16 +320,19 @@ mod tests {
     fn assert_missing(outcome: &Outcome, services: &str) {
         assert_eq!(outcome.code, 1);
         assert!(
-            outcome.stderr.ends_with(&format!(
-                "not implemented in the Rust server: {services}"
-            )),
+            outcome
+                .stderr
+                .ends_with(&format!("not implemented in the Rust server: {services}")),
             "{outcome:?}"
         );
     }
 
     #[test]
     fn starts_default_services() {
-        assert_missing(&run_with(&["start"], &[]), "frontend, history, matching, worker");
+        assert_missing(
+            &run_with(&["start"], &[]),
+            "frontend, history, matching, worker",
+        );
     }
 
     #[test]
@@ -343,7 +346,15 @@ mod tests {
             assert_missing(&run_with(args, &[]), "history");
         }
         assert_missing(
-            &run_with(&["start", "--service", "history, worker", "--service=matching"], &[]),
+            &run_with(
+                &[
+                    "start",
+                    "--service",
+                    "history, worker",
+                    "--service=matching",
+                ],
+                &[],
+            ),
             "history, worker, matching",
         );
     }
@@ -358,10 +369,20 @@ mod tests {
     #[test]
     fn deprecated_services_flag_wins() {
         let outcome = run_with(
-            &["start", "--service", "worker", "--services", "frontend,history"],
+            &[
+                "start",
+                "--service",
+                "worker",
+                "--services",
+                "frontend,history",
+            ],
             &[],
         );
-        assert!(outcome.stderr.starts_with("WARNING: --services flag is deprecated."));
+        assert!(
+            outcome
+                .stderr
+                .starts_with("WARNING: --services flag is deprecated.")
+        );
         assert_missing(&outcome, "frontend, history");
     }
 
@@ -400,9 +421,16 @@ mod tests {
     fn allow_no_auth_environment_must_be_boolean() {
         let outcome = run_with(&["start"], &[("TEMPORAL_ALLOW_NO_AUTH", "maybe")]);
         assert_eq!(outcome.code, 1);
-        assert!(outcome.stdout.starts_with("Incorrect Usage: could not parse \"maybe\""));
+        assert!(
+            outcome
+                .stdout
+                .starts_with("Incorrect Usage: could not parse \"maybe\"")
+        );
         assert_missing(
-            &run_with(&["start", "--service=worker"], &[("TEMPORAL_ALLOW_NO_AUTH", "")]),
+            &run_with(
+                &["start", "--service=worker"],
+                &[("TEMPORAL_ALLOW_NO_AUTH", "")],
+            ),
             "worker",
         );
     }
@@ -410,7 +438,10 @@ mod tests {
     #[test]
     fn go_flag_syntax_errors() {
         for (args, want) in [
-            (["--nope", "start"].as_slice(), "flag provided but not defined: -nope"),
+            (
+                ["--nope", "start"].as_slice(),
+                "flag provided but not defined: -nope",
+            ),
             (&["--config"], "flag needs an argument: -config"),
             (&["---x"], "bad flag syntax: ---x"),
             (
@@ -430,7 +461,11 @@ mod tests {
     #[test]
     fn help_and_version() {
         assert!(run_with(&[], &[]).stdout.contains("COMMANDS:"));
-        assert!(run_with(&["start", "-h"], &[]).stdout.contains("--service, --svc"));
+        assert!(
+            run_with(&["start", "-h"], &[])
+                .stdout
+                .contains("--service, --svc")
+        );
         assert_eq!(
             run_with(&["-v"], &[]).stdout,
             format!("temporal version {SERVER_VERSION}\n")
