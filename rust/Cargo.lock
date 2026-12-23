@@ -2184,6 +2184,7 @@ dependencies = [
  "crc32fast",
  "prost",
  "prost-types",
+ "serde",
  "temporal-chasm",
  "temporal-common",
  "temporal-proto",
@@ -2227,6 +2228,19 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "temporal-namespace"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-proto",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
