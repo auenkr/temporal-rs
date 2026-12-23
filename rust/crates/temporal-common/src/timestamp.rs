@@ -7,13 +7,18 @@ use crate::go::{Duration, ParseDurationError, strconv};
 
 const MAX_ALLOWED_DURATION: Duration = Duration::from_hours(100 * 365 * 24);
 
-/// `None` counts as zero; values out of range become the nearest one in range.
+/// `None` counts as zero; values out of range become the nearest one in range (`AsDuration`).
 pub fn from_proto_duration(d: Option<&prost_types::Duration>) -> Duration {
     let Some(d) = d else {
         return Duration::ZERO;
     };
-    let nanos = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
-    Duration(nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+    let nanos = (d.seconds.checked_mul(Duration::SECOND.0))
+        .and_then(|seconds| seconds.checked_add(d.nanos.into()));
+    match nanos {
+        Some(nanos) => Duration(nanos),
+        None if d.seconds < 0 => Duration(i64::MIN),
+        None => Duration::MAX,
+    }
 }
 
 pub fn to_proto_duration(d: Duration) -> prost_types::Duration {

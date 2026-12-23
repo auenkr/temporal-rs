@@ -48,9 +48,11 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | `tqid`: parsing, RPC names, routing and gradual change keys, parents, validation | malformed names, unknown kinds and types |
 | dynamic config: every key except `testing.failpointRules` | defaults, random files with constraints, invalid values, long lists; also the number of errors and warnings of the loader |
 | `GradualChange`, `RolloutAccepts` | around the switch time |
+| `time.Duration`: arithmetic, text, parsing, conversion from floats and messages; `math.Pow` | numbers near the limits, malformed text |
+| `backoff`: retry intervals and delays, cron; `retrypolicy` validation and defaults | overflowing policies, time zones with DST |
+| hybrid logical clock: next, order | counters and clocks at their limits |
 
-**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: retry
-intervals, cron and schedules in `backoff`, clocks including the hybrid logical clock, service error
+**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: service error
 details and status conversion, quotas, headers, task tokens, payload and failure helpers,
 authorization decisions, metric and log output, rendered configurations. M5 compares
 rendered configurations in the evals of `worker/m5-frontend`.
@@ -101,6 +103,8 @@ Tokio task-local instead.
 
 ## Pitfalls
 
+- Go's integers wrap, Rust's panic in debug builds. Use `wrapping_*` for arithmetic on values from
+  requests or configuration, and `go::f64_to_i64` instead of `as i64`, which saturates.
 - A trait with default methods that read the clock must be forwarded in full by `impl for Arc<L>`;
   otherwise the limiter's own clock is ignored without an error.
 - `serde_json` needs the feature `float_roundtrip` to parse floats as Go does.

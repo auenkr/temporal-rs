@@ -2,6 +2,8 @@
 
 #[path = "reference/cases.rs"]
 mod cases;
+#[path = "reference/numbers.rs"]
+mod numbers;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -70,6 +72,24 @@ fn routing_matches_go() {
         "task_queue_name" => task_queue_name(input),
         _ => panic!("unknown kind {kind}"),
     });
+}
+
+#[test]
+#[ignore = "needs cases from the Go server"]
+fn numbers_match_go() {
+    let expected = [
+        ("duration", 20_000),
+        ("duration_text", 20_000),
+        ("proto_duration", 20_000),
+        ("proto_timestamp", 20_000),
+        ("power", 20_000),
+        ("retry_interval", 10_000),
+        ("retry_delay", 10_000),
+        ("retry_policy", 10_000),
+        ("hybrid_clock", 10_000),
+        ("cron", 5_000),
+    ];
+    cases::check("NUMBERS_CASES", &expected, numbers::run);
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

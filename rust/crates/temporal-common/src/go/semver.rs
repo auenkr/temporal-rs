@@ -127,9 +127,9 @@ fn parse_condition(s: &str, parsed: &mut Vec<(Comparator, Version)>) -> Result<(
     let after = || {
         let parts: Vec<_> = version.split('.').collect();
         match (parts.len(), parts.last()) {
-            (2, Some(&"x")) => Ok(Version::new(first.major + 1, 0, 0)),
+            (2, Some(&"x")) => Ok(Version::new(first.major.wrapping_add(1), 0, 0)),
             // This includes `1.x.x`, which so becomes `<1.1.0`, as in the original.
-            (3, Some(&"x")) => Ok(Version::new(first.major, first.minor + 1, 0)),
+            (3, Some(&"x")) => Ok(Version::new(first.major, first.minor.wrapping_add(1), 0)),
             _ => Err(format!("Could not parse version {version:?} in {s:?}")),
         }
     };

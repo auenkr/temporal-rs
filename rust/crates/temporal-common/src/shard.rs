@@ -6,11 +6,11 @@ use crate::{error::ServiceError, farm::fingerprint32};
 /// The shard that owns a workflow. Shard ids start with 1.
 pub fn workflow_shard(namespace_id: &str, workflow_id: &str, shard_count: i32) -> i32 {
     let hash = fingerprint32(format!("{namespace_id}_{workflow_id}").as_bytes());
-    (hash % shard_count as u32) as i32 + 1
+    ((hash % shard_count as u32) as i32).wrapping_add(1)
 }
 
 fn compatible(a: i32, b: i32) -> bool {
-    a % b == 0 || b % a == 0
+    a.wrapping_rem(b) == 0 || b.wrapping_rem(a) == 0
 }
 
 /// The shards of a cluster with `target_count` shards that hold the workflows of `source_shard`.
@@ -22,13 +22,13 @@ pub fn map_shard(source_count: i32, target_count: i32, source_shard: i32) -> Vec
         compatible(source_count, target_count),
         "cannot map shard ID between source & target shard count: {source_count} vs {target_count}"
     );
-    let source = source_shard - 1;
+    let source = source_shard.wrapping_sub(1);
     if source_count < target_count {
-        (0..target_count / source_count)
-            .map(|i| source + i * source_count + 1)
+        (0..target_count.wrapping_div(source_count))
+            .map(|i| source.wrapping_add(i.wrapping_mul(source_count)).wrapping_add(1))
             .collect()
     } else {
-        vec![source % target_count + 1]
+        vec![source.wrapping_rem(target_count).wrapping_add(1)]
     }
 }
 
@@ -47,7 +47,7 @@ pub fn verify_shard_mapping(
         "cannot verify shard ID mapping between diff shard count: {this_count} vs {that_count}"
     );
     let count = this_count.min(that_count);
-    if this_shard % count == that_shard % count {
+    if this_shard.wrapping_rem(count) == that_shard.wrapping_rem(count) {
         return Ok(());
     }
     Err(ServiceError::internal(format!(

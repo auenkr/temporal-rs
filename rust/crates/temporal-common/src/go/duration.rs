@@ -33,19 +33,19 @@ impl Duration {
     }
 
     pub const fn from_millis(n: i64) -> Self {
-        Self(n * Self::MILLISECOND.0)
+        Self(n.wrapping_mul(Self::MILLISECOND.0))
     }
 
     pub const fn from_secs(n: i64) -> Self {
-        Self(n * Self::SECOND.0)
+        Self(n.wrapping_mul(Self::SECOND.0))
     }
 
     pub const fn from_mins(n: i64) -> Self {
-        Self(n * Self::MINUTE.0)
+        Self(n.wrapping_mul(Self::MINUTE.0))
     }
 
     pub const fn from_hours(n: i64) -> Self {
-        Self(n * Self::HOUR.0)
+        Self(n.wrapping_mul(Self::HOUR.0))
     }
 
     /// `time.Duration(f)`: truncates like Go on amd64 and arm64 for in-range values.
@@ -152,10 +152,11 @@ impl Duration {
                     return Err(invalid());
                 }
             }
-            total = total
-                .checked_add(v)
-                .filter(|&t| t <= 1 << 63)
-                .ok_or_else(invalid)?;
+            // Go does not notice when two halves of the range add up to zero.
+            total = total.wrapping_add(v);
+            if total > 1 << 63 {
+                return Err(invalid());
+            }
         }
         if neg {
             return Ok(Self((total as i64).wrapping_neg()));
@@ -281,7 +282,7 @@ impl Mul<i64> for Duration {
 impl Div<i64> for Duration {
     type Output = Self;
     fn div(self, rhs: i64) -> Self {
-        Self(self.0 / rhs)
+        Self(self.0.wrapping_div(rhs))
     }
 }
 
