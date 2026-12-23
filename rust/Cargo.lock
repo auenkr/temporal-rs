@@ -2838,10 +2838,12 @@ dependencies = [
  "temporal-dynamicconfig",
  "temporal-namespace",
  "temporal-proto",
+ "temporal-validation",
  "tokio",
  "tonic",
  "tonic-prost",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
