@@ -129,6 +129,14 @@ The passive policy generates no events, no version history items and no replicat
   in between is safe because processing a task twice is safe.
 - Standby queues wait until replication has caught up, and give up after a delay.
 
+For the queue stage (M6.4), from the persistence layer (M3, on `wip/m3-persistence` when this was
+written, so check the names again; details in persistence.md):
+
+- `PersistenceError::UnknownFieldsConflict` is terminal: a stored message with unknown fields in a
+  repeated element could not be written back safely. Send the task to the DLQ and do not retry it. API
+  handlers return it as an error. Never drop the fields and continue.
+- The history service must run `DlqMetricsEmitter`.
+
 ## Workflow tasks
 
 - At most one is pending. States: none, scheduled, started. The attempt counts failures.
