@@ -333,6 +333,7 @@ fn replication_tasks() {
 fn changed_activities_are_replicated() {
     let mut state = run_with_activity(None);
     state.namespace = Arc::new(replicated(1));
+    with_namespace(&mut state);
     state.settings.enable_transition_history = false;
     state.transition_history_enabled = false;
     let change = state.pending.change_and_sync_activity(SCHEDULED, |_| ());

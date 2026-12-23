@@ -152,8 +152,8 @@ fn terminated_during_a_workflow_task() {
         .unwrap();
     assert_eq!(state.next_event_id(), 6);
     assert_eq!(state.execution_state().status(), Status::Terminated);
-    // Nothing was written to the database yet, so all events are in one batch.
-    assert_eq!(state.execution_info().completion_event_batch_id, 1);
+    // The failure of the workflow task starts a new batch.
+    assert_eq!(state.execution_info().completion_event_batch_id, 4);
     assert!(!state.has_pending_workflow_task());
     let transfer = last_task(&state, Category::TRANSFER);
     let expected = TaskKind::CloseExecution {

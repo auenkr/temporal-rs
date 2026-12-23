@@ -128,7 +128,10 @@ fn activity_without_retries() {
     let event = state.add_activity_task_completed(completed, None);
     assert_eq!(flush(&mut state, &event.unwrap()), 7);
     assert!(state.pending.activity(SCHEDULED).is_none());
-    assert_eq!(state.pending.size(), 0);
+    // Go does not count that the ID of the started event got shorter when it left the buffer.
+    let id_size = |id| prost::encoding::int64::encoded_len(1, &id) as i64;
+    let drift = id_size(BUFFERED_EVENT_ID) - id_size(6);
+    assert_eq!(state.pending.size(), drift);
 }
 
 #[test]
@@ -360,7 +363,8 @@ fn user_timers() {
     );
     let canceled = state.add_timer_canceled(4, "late".to_owned(), String::new());
     assert_eq!(canceled.unwrap().event_id, 8);
-    assert_eq!(state.pending.size(), 0);
+    // Go counts the status of the timer with a task only when it removes the timer.
+    assert_eq!(state.pending.size(), -2);
     let unknown = state.add_timer_canceled(4, "late".to_owned(), String::new());
     assert!(unknown.is_err());
 }
