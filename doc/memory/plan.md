@@ -109,3 +109,8 @@ From M1, details in [membership.md](membership.md#rust-crates):
   from Temporal's configuration (M2); the `cluster_membership` store and cluster id lookup (M3).
 - The tests in `rust/crates/temporal-membership/tests/interop.rs` are ignored in a plain `cargo test` because
   they need Go binaries and network namespaces. `membership-interop.yml` runs them.
+
+From `temporal-searchattribute`, details in [searchattribute.md](searchattribute.md):
+
+- The adapter from the cluster metadata manager to `ClusterMetadataStore` is missing, because the manager is (M3).
+- `tests/go_compat.rs` is ignored in a plain `cargo test`. `searchattribute-compat.yml` runs it.

@@ -10,6 +10,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [membership.md](membership.md): TChannel and ringpop wire formats, SWIM rules, hash ring, Temporal labels
 - [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
+- [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps

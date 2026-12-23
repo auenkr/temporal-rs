@@ -18,7 +18,7 @@ use temporal_proto::temporal::api::{
 };
 
 use crate::{
-    MapperProvider, Provider, Value, decode_keyword_list, decode_value, sadefs, value::decode_any,
+    MapperProvider, Provider, Value, decode_keyword_list, decode_value, sadefs, value::describe,
 };
 
 /// What [`Validator`] needs from the visibility manager.
@@ -172,8 +172,7 @@ impl Validator {
             Ok(alias) => alias,
             Err(e) => return e,
         };
-        let value = decode_any(payload)
-            .map_or_else(|_| format!("value from <{payload:?}>"), |v| v.to_string());
+        let value = describe(payload).unwrap_or_else(|_| format!("value from <{payload:?}>"));
         let value_type = value_type.go_name();
         ServiceError::invalid_argument(format!(
             "invalid value for search attribute {alias} of type {value_type}: {value}"

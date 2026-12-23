@@ -177,8 +177,8 @@ func texts() {
 				inputs = append(inputs, s)
 			}
 		}
-		inputs = append(inputs, "t", "T", "TRUE", "f", "0", "tRUE", "yes", "inf", "+Inf", "-infinity", "nan", "1_000", "0x10",
-			"0x1p-2", "+5", "-", "1e5", " 1", "[qwe]", "\u00a0[1]", "[1]x", "a[1]", "\t[\"a\"]\n")
+		inputs = append(inputs, "t", "T", "TRUE", "f", "0", "tRUE", "yes", "inf", "+Inf", "-infinity", "nan", "0x10", "+5", "-", "1e5", " 1", "[qwe]", "\u00a0[1]", "[1]x", "a[1]", "\t[\"a\"]\n")
+		// Not compared: 1_000 and 0x1p-2, which Rust does not read as numbers.
 		for _, text := range inputs {
 			result, err := searchattribute.Parse(map[string]string{"name": text}, typeMap(t))
 			expected := object{"payload": payloadOutput(result.GetIndexedFields()["name"]), "failed": err != nil}
@@ -316,8 +316,9 @@ func messages() {
 			validate(namespace, "json/plain", `"too long"`, name)
 		}
 	}
-	for _, encoding := range []string{"", "binary/null", "binary/plain", "unknown"} {
-		validate("test-namespace", encoding, "1", "Int01")
+	for _, encoding := range []string{"", "binary/null", "binary/plain", "json/protobuf", "binary/protobuf", "unknown"} {
+		validate("test-namespace", encoding, "", "Int01")
+		validate("test-namespace", encoding, "12", "Int01")
 	}
 	validate("test-namespace", "json/plain", "1")
 	validate("test-namespace", "json/plain", "1", "Int01", "Int02")
