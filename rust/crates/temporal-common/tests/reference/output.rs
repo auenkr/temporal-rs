@@ -64,13 +64,16 @@ pub fn log(input: &Json) -> Json {
     }
     macro_rules! event {
         ($level:ident) => {
-            tracing::$level!(
+            tracing::event!(
                 target: "temporal",
-                "own-text" = own.0,
-                "own-int" = own.1,
-                "own-uint" = own.2,
-                "own-float" = own.3.as_deref().map(number),
-                "own-flag" = own.4,
+                tracing::Level::$level,
+                {
+                    "own-text" = own.0,
+                    "own-int" = own.1,
+                    "own-uint" = own.2,
+                    "own-float" = own.3.as_deref().map(number),
+                    "own-flag" = own.4,
+                },
                 "{message}"
             )
         };
@@ -79,10 +82,10 @@ pub fn log(input: &Json) -> Json {
         let _outer = span!(outer).entered();
         let _inner = span!(inner).entered();
         match at.as_str() {
-            "debug" => event!(debug),
-            "info" => event!(info),
-            "warn" => event!(warn),
-            _ => event!(error),
+            "debug" => event!(DEBUG),
+            "info" => event!(INFO),
+            "warn" => event!(WARN),
+            _ => event!(ERROR),
         }
     });
     let line = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
