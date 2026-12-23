@@ -22,7 +22,7 @@ modes described under [Tests](#tests).
 | Visibility | not ported | not ported | not ported | not applicable |
 
 The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported but not tested
-yet. Its rate limit, metric and health wrappers are not ported; `Interceptor` is the place for them.
+yet.
 
 Not ported: all visibility stores including Elasticsearch, Cassandra.
 
@@ -43,6 +43,11 @@ Not ported: all visibility stores including Elasticsearch, Cassandra.
 
 - Each manager is a struct over `Arc<dyn XStore>`. Every operation goes through `Calls::run`, which retries
   (50 ms, factor 2, 2 attempts, on `Unavailable` and `DataLoss`) and calls the `Interceptor`.
+- `ClientInterceptor` has Go's rate limits, metrics and health signals. It takes the caller from
+  `temporal_common::headers::scope`, so run requests in their scope, and start tasks with `scope::spawn`.
+- A call that is dropped before it ends (timeout, cancellation) is recorded as `context.Canceled` and
+  counts as unhealthy. Go distinguishes a passed deadline; a dropped future cannot.
+- Latency quantiles are exact, Go estimates them with t-digests.
 - Tasks are passed in and out serialized (`HistoryTasks`): the history service owns the task types.
 - Errors convert to `ServiceError` with `From`. Types of Go's persistence package become `Unknown`, as in
   Go. The history service must convert those first, like `convertError` in `go/service/history/handler.go`.

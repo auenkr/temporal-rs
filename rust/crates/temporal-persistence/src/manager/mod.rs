@@ -8,12 +8,15 @@
 //! fields written by newer servers.
 
 pub mod calls;
+pub mod client;
 pub mod cluster_metadata;
 pub mod execution;
 pub mod factory;
+pub mod health;
 pub mod history;
 pub mod history_branch;
 pub mod history_task_queue;
+pub mod limits;
 pub mod metadata;
 pub mod nexus_endpoint;
 pub mod replication_queue;
@@ -24,10 +27,13 @@ pub mod validate;
 pub mod xdc_cache;
 
 pub use calls::{Call, Calls, Interceptor, RetryPolicy};
+pub use client::ClientInterceptor;
 pub use cluster_metadata::ClusterMetadataManager;
 pub use execution::{ExecutionManager, ExecutionOptions};
 pub use factory::ManagerFactory;
+pub use health::{HealthOptions, HealthSignals};
 pub use history_task_queue::HistoryTaskQueueManager;
+pub use limits::{LimitOptions, PersistenceLimits};
 pub use metadata::MetadataManager;
 pub use nexus_endpoint::NexusEndpointManager;
 pub use replication_queue::NamespaceReplicationQueue;

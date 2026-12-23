@@ -99,6 +99,9 @@ pub enum PersistenceError {
     Other(String),
 }
 
+/// The message of Go's `context.Canceled`.
+const CANCELLED: &str = "context canceled";
+
 pub const NEXUS_TABLE_VERSION_CONFLICT: &str = "nexus endpoints table version mismatch";
 pub const NEXUS_ENDPOINT_VERSION_CONFLICT: &str = "nexus endpoint version mismatch";
 
@@ -109,6 +112,47 @@ impl PersistenceError {
 
     pub fn nexus_endpoint_version_conflict() -> Self {
         Self::FailedPrecondition(NEXUS_ENDPOINT_VERSION_CONFLICT.into())
+    }
+
+    pub fn cancelled() -> Self {
+        Self::DeadlineExceeded(CANCELLED.into())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::DeadlineExceeded(msg) if msg == CANCELLED)
+    }
+
+    /// The name of the Go type, as in metrics.
+    pub fn go_type_name(&self) -> &'static str {
+        match self {
+            Self::InvalidPersistenceRequest(_) => "persistence.InvalidPersistenceRequestError",
+            Self::AppendHistoryTimeout(_) => "persistence.AppendHistoryTimeoutError",
+            Self::CurrentWorkflowConditionFailed(_) => {
+                "persistence.CurrentWorkflowConditionFailedError"
+            }
+            Self::WorkflowConditionFailed { .. } => "persistence.WorkflowConditionFailedError",
+            Self::WorkflowRunAlreadyExists { .. } => "persistence.WorkflowRunAlreadyExistsError",
+            Self::ConditionFailed(_) => "persistence.ConditionFailedError",
+            Self::ShardAlreadyExist(_) => "persistence.ShardAlreadyExistError",
+            Self::ShardOwnershipLost { .. } => "persistence.ShardOwnershipLostError",
+            Self::Timeout(_) => "persistence.TimeoutError",
+            Self::TransactionSizeLimit(_) => "persistence.TransactionSizeLimitError",
+            Self::Unavailable(_) => "serviceerror.Unavailable",
+            Self::NotFound(_) => "serviceerror.NotFound",
+            Self::NamespaceNotFound(_) => "serviceerror.NamespaceNotFound",
+            Self::NamespaceAlreadyExists(_) => "serviceerror.NamespaceAlreadyExists",
+            Self::Internal(_) => "serviceerror.Internal",
+            Self::InvalidArgument(_) => "serviceerror.InvalidArgument",
+            Self::FailedPrecondition(_) => "serviceerror.FailedPrecondition",
+            Self::Unimplemented(_) => "serviceerror.Unimplemented",
+            Self::ResourceExhausted { .. } => "serviceerror.ResourceExhausted",
+            Self::DataLoss(_) => "serviceerror.DataLoss",
+            Self::Deserialization(_) => "serialization.DeserializationError",
+            Self::Serialization(_) => "serialization.SerializationError",
+            Self::DeadlineExceeded(_) if self.is_cancelled() => "context.Canceled",
+            Self::DeadlineExceeded(_) => "context.DeadlineExceeded",
+            Self::QueueAlreadyExists(_) | Self::Other(_) => "errors.errorString",
+        }
     }
 
     /// Go's `IsConflictErr`.

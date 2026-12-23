@@ -28,6 +28,7 @@ sqlx = { version = "0.8.6", default-features = false, features = [
 ] }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-proto.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt"] }

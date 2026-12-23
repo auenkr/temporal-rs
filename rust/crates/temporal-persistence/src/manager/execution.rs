@@ -540,8 +540,12 @@ impl ExecutionManager {
             new_workflow_new_events: batches.requests.clone(),
         };
         let check_here = request.check_run_already_exists && !store_checks;
+        let run = &store_request.new_workflow_snapshot;
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&run.workflow_id, &run.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || async {
+            .run(call, || async {
                 if check_here {
                     self.assert_run_not_exists(
                         request.shard_id,
@@ -608,8 +612,12 @@ impl ExecutionManager {
             new_workflow_new_events: new_batches.requests.clone(),
         };
         let check_here = request.check_run_already_exists && !store_checks;
+        let run = &store_request.update_workflow_mutation;
+        let call = Call::new(OPERATION)
+            .shard(shard_id)
+            .run(&run.workflow_id, &run.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(shard_id), || async {
+            .run(call, || async {
                 let archetype_id = store_request.archetype_id;
                 if let Some(new) = &store_request.new_workflow_snapshot
                     && check_here
@@ -750,8 +758,12 @@ impl ExecutionManager {
             archetype_id: archetype(request.archetype_id, OPERATION),
             set_workflow_snapshot: request.set_workflow_snapshot.serialize()?,
         };
+        let run = &store_request.set_workflow_snapshot;
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&run.workflow_id, &run.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || {
+            .run(call, || {
                 self.store.set_workflow_execution(&store_request)
             })
             .await
@@ -763,8 +775,11 @@ impl ExecutionManager {
     ) -> Result<GetWorkflowExecutionResponse> {
         const OPERATION: &str = "GetWorkflowExecution";
         let request = with_archetype(request, OPERATION);
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&request.workflow_id, &request.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || {
+            .run(call, || {
                 self.read_workflow_execution(&request)
             })
             .await
@@ -799,8 +814,11 @@ impl ExecutionManager {
     pub async fn delete_workflow_execution(&self, request: &WorkflowKeyRequest) -> Result<()> {
         const OPERATION: &str = "DeleteWorkflowExecution";
         let request = with_archetype(request, OPERATION);
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&request.workflow_id, &request.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || {
+            .run(call, || {
                 self.store.delete_workflow_execution(&request)
             })
             .await
@@ -813,8 +831,11 @@ impl ExecutionManager {
     ) -> Result<()> {
         const OPERATION: &str = "DeleteCurrentWorkflowExecution";
         let request = with_archetype(request, OPERATION);
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&request.workflow_id, &request.run_id);
         self.calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || {
+            .run(call, || {
                 self.store.delete_current_workflow_execution(&request)
             })
             .await
@@ -827,9 +848,12 @@ impl ExecutionManager {
     ) -> Result<GetCurrentExecutionResponse> {
         const OPERATION: &str = "GetCurrentExecution";
         let request = with_archetype(request, OPERATION);
+        let call = Call::new(OPERATION)
+            .shard(request.shard_id)
+            .run(&request.workflow_id, &request.run_id);
         let response = self
             .calls
-            .run(Call::new(OPERATION).shard(request.shard_id), || {
+            .run(call, || {
                 self.store.get_current_execution(&request)
             })
             .await

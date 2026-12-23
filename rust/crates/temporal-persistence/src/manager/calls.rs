@@ -15,21 +15,24 @@ use crate::tasks::{
 
 /// One operation of a manager.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Call {
+pub struct Call<'a> {
     /// The Go method name.
     pub operation: &'static str,
     /// `None` is Go's `CallerSegmentMissing`.
     pub shard_id: Option<i32>,
     /// Set for operations on history tasks. Go appends its name to the rate limited API.
     pub task_category: Option<Category>,
+    /// Workflow ID and run ID, for reports of lost data.
+    pub run: Option<(&'a str, &'a str)>,
 }
 
-impl Call {
+impl<'a> Call<'a> {
     pub const fn new(operation: &'static str) -> Self {
         Self {
             operation,
             shard_id: None,
             task_category: None,
+            run: None,
         }
     }
 
@@ -41,6 +44,19 @@ impl Call {
     pub const fn category(mut self, category: Category) -> Self {
         self.task_category = Some(category);
         self
+    }
+
+    pub const fn run(mut self, workflow_id: &'a str, run_id: &'a str) -> Self {
+        self.run = Some((workflow_id, run_id));
+        self
+    }
+
+    /// The name that rate limits know.
+    pub fn api(&self) -> Cow<'static, str> {
+        match self.task_category {
+            Some(category) => format!("{}{}", self.operation, category.name).into(),
+            None => self.operation.into(),
+        }
     }
 
     /// The value of Go's `operation` metric tag.
@@ -81,12 +97,12 @@ impl Call {
 /// implementation takes them from the context of the request, like Go's `headers.GetCallerInfo`.
 pub trait Interceptor: Send + Sync {
     /// Refuses an attempt with `ResourceExhausted` if a rate limit is exceeded.
-    fn admit(&self, _call: &Call) -> Result<()> {
+    fn admit(&self, _call: &Call<'_>) -> Result<()> {
         Ok(())
     }
 
-    /// Reports an attempt, including a refused one.
-    fn observe(&self, _call: &Call, _latency: Duration, _error: Option<&PersistenceError>) {}
+    /// Reports an attempt, including one that was refused or that the caller gave up on.
+    fn observe(&self, _call: &Call<'_>, _latency: Duration, _error: Option<&PersistenceError>) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +170,7 @@ impl Calls {
 
     /// Runs an operation. `attempt` is called again after a transient error, so it must not have
     /// effects of its own outside the store.
-    pub async fn run<T, F, Fut>(&self, call: Call, attempt: F) -> Result<T>
+    pub async fn run<T, F, Fut>(&self, call: Call<'_>, attempt: F) -> Result<T>
     where
         F: Fn() -> Fut + Send + Sync,
         Fut: Future<Output = Result<T>> + Send,
@@ -170,7 +186,7 @@ impl Calls {
         self.run_once(&call, &attempt).await
     }
 
-    async fn run_once<T, F, Fut>(&self, call: &Call, attempt: &F) -> Result<T>
+    async fn run_once<T, F, Fut>(&self, call: &Call<'_>, attempt: &F) -> Result<T>
     where
         F: Fn() -> Fut + Send + Sync,
         Fut: Future<Output = Result<T>> + Send,
@@ -178,13 +194,43 @@ impl Calls {
         let Some(interceptor) = &self.interceptor else {
             return attempt().await;
         };
-        let start = Instant::now();
+        let mut observation = Observation {
+            interceptor: &**interceptor,
+            call,
+            start: Instant::now(),
+            done: false,
+        };
         let result = match interceptor.admit(call) {
             Ok(()) => attempt().await,
             Err(e) => Err(e),
         };
-        interceptor.observe(call, start.elapsed(), result.as_ref().err());
+        observation.report(result.as_ref().err());
         result
+    }
+}
+
+/// Reports an attempt once. If its future is dropped, because the caller cancelled it or its time
+/// ran out, the attempt counts as cancelled.
+struct Observation<'a> {
+    interceptor: &'a dyn Interceptor,
+    call: &'a Call<'a>,
+    start: Instant,
+    done: bool,
+}
+
+impl Observation<'_> {
+    fn report(&mut self, error: Option<&PersistenceError>) {
+        self.done = true;
+        self.interceptor
+            .observe(self.call, self.start.elapsed(), error);
+    }
+}
+
+impl Drop for Observation<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.report(Some(&PersistenceError::cancelled()));
+        }
     }
 }
 

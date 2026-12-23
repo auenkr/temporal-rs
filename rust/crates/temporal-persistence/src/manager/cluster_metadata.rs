@@ -130,7 +130,7 @@ impl ClusterMetadataManager {
             .await
     }
 
-    async fn get(&self, call: Call, cluster_name: &str) -> Result<VersionedClusterMetadata> {
+    async fn get(&self, call: Call<'_'>, cluster_name: &str) -> Result<VersionedClusterMetadata> {
         let row = self
             .calls
             .run(call, || self.store.get_cluster_metadata(cluster_name))
