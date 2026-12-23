@@ -21,9 +21,9 @@ use super::{MutableState, StickyClearReason};
 use crate::constants::EMPTY_EVENT_ID;
 use crate::error::{Error, Result};
 use crate::shared::search_attributes::{self as attributes, encode_keyword, encode_keyword_list};
-use crate::workflow::versioning_info;
 use crate::time::{self, Duration, from_proto_timestamp, to_proto_timestamp};
 use crate::workflow::activity::timer_task_status;
+use crate::workflow::versioning_info;
 
 const PINNED_PREFIX: &str = "pinned:";
 
@@ -51,7 +51,10 @@ impl MutableState {
     /// The version for the search attributes, without a transition in progress.
     fn search_attribute_version(&self) -> Option<WorkerDeploymentVersion> {
         let info = self.execution_info.versioning_info.as_ref()?;
-        let target = info.versioning_override.as_ref().and_then(overrides::target_version);
+        let target = info
+            .versioning_override
+            .as_ref()
+            .and_then(overrides::target_version);
         target.or_else(|| info.deployment_version.clone())
     }
 
@@ -397,7 +400,8 @@ impl MutableState {
             values.push(format!("{PINNED_PREFIX}{version}"));
         }
         let kept = existing.iter().filter(|value| {
-            !search_attributes::is_unversioned_or_assigned(value) && !value.starts_with(PINNED_PREFIX)
+            !search_attributes::is_unversioned_or_assigned(value)
+                && !value.starts_with(PINNED_PREFIX)
         });
         values.extend(kept.cloned());
         if let Some(build_id) = stamp.map(|stamp| search_attributes::from_stamp(Some(stamp)))

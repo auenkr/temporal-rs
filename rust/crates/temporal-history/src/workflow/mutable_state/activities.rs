@@ -172,7 +172,10 @@ impl MutableState {
             0
         };
 
-        let version = start.deployment.as_ref().map(version::external_from_deployment);
+        let version = start
+            .deployment
+            .as_ref()
+            .map(version::external_from_deployment);
         self.pending.change_activity(id, |ai| {
             ai.last_worker_deployment_version = match &version {
                 Some(version) => version::external_to_string_v31(Some(version)),
@@ -222,7 +225,8 @@ impl MutableState {
             ai.request_id = attributes.request_id.clone();
             ai.started_time = event.event_time;
         })?;
-        let build_id = capabilities::build_id_if_using_versioning(attributes.worker_version.as_ref());
+        let build_id =
+            capabilities::build_id_if_using_versioning(attributes.worker_version.as_ref());
         self.apply_activity_build_id_redirect(id, build_id, attributes.build_id_redirect_counter)
     }
 

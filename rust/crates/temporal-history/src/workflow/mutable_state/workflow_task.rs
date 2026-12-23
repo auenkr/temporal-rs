@@ -809,7 +809,10 @@ impl MutableState {
         }
 
         let options = request.deployment_options.as_ref();
-        let deployment = version::deployment_or_version(request.deployment.as_ref(), capabilities::deployment_version(options).as_ref());
+        let deployment = version::deployment_or_version(
+            request.deployment.as_ref(),
+            capabilities::deployment_version(options).as_ref(),
+        );
         let name = options.map(|options| &options.deployment_name);
         let series = request.deployment.as_ref().map(|d| &d.series_name);
         let name = name.filter(|name| !name.is_empty()).or(series);
@@ -906,7 +909,10 @@ impl MutableState {
         let is_new_point = self.add_reset_point(checksum, build_id, event.event_id, max_points);
         self.update_versioning_search_attributes(
             stamp,
-            deployment.as_ref().map(version::external_from_deployment).as_ref(),
+            deployment
+                .as_ref()
+                .map(version::external_from_deployment)
+                .as_ref(),
             limits.max_search_attribute_value_size,
         )?;
         if is_new_point && !checksum.is_empty() {
@@ -950,7 +956,8 @@ impl MutableState {
             && let Some(versioning_override) = &info.versioning_override
             && let Some(Override::OneTime(one_time)) = &versioning_override.r#override
             && one_time.target_deployment_version.is_some()
-            && one_time.target_deployment_version == deployment.map(version::external_from_deployment)
+            && one_time.target_deployment_version
+                == deployment.map(version::external_from_deployment)
         {
             info.versioning_override = None;
         }

@@ -2860,6 +2860,7 @@ dependencies = [
  "temporal-common",
  "temporal-namespace",
  "temporal-proto",
+ "temporal-worker-versioning",
  "thiserror",
  "tokio",
  "tracing",
