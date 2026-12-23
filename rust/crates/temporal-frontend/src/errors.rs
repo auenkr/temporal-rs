@@ -20,4 +20,13 @@ invalid_arguments! {
     signal_name_not_set: "SignalName is not set on request.",
     signal_name_too_long: "SignalName length exceeds limit.",
     workflow_id_not_set: "WorkflowId is not set on request.",
+    workflow_type_not_set: "WorkflowType is not set on request.",
+    workflow_type_too_long: "WorkflowType length exceeds limit.",
+}
+
+pub fn time_skipping_state_propagation_not_internal() -> ServiceError {
+    ServiceError::permission_denied(
+        "Time skipping state propagation is reserved for internal Temporal services.",
+        "",
+    )
 }

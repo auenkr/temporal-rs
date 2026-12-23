@@ -3,6 +3,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod executions;
+mod start;
 #[cfg(test)]
 mod tests;
 
@@ -14,11 +15,13 @@ use temporal_common::{
     headers,
     log::tags as log_tags,
     metrics::{
-        Tag,
+        Handler, Tag,
         defs::{BLOB_SIZE_ERROR, EVENT_BLOB_SIZE},
     },
 };
-use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
+use temporal_dynamicconfig::{
+    Collection, Global, Namespace, Property, converters::CallbackKind, keys,
+};
 use temporal_namespace::Registry;
 use temporal_proto::temporal::{
     api::{
@@ -28,7 +31,7 @@ use temporal_proto::temporal::{
     server::api::historyservice::v1::history_service_server::HistoryService,
 };
 use temporal_validation::{
-    links, size, time_skipping,
+    callbacks, links, size, time_skipping,
     workflow::{RequestValidator, SearchAttributeRules},
 };
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
@@ -39,6 +42,8 @@ struct Limits {
     max_id_length: Property<i64, Global>,
     blob_size_error: Property<i64, Namespace>,
     blob_size_warn: Property<i64, Namespace>,
+    /// The kinds of callbacks that workflows may have.
+    callback_kinds: Property<Vec<CallbackKind>, Namespace>,
 }
 
 pub struct WorkflowHandler {
@@ -46,6 +51,7 @@ pub struct WorkflowHandler {
     current_cluster: String,
     history: Arc<dyn HistoryService>,
     limits: Limits,
+    callbacks: callbacks::Validator,
     links: links::Validator,
     time_skipping: time_skipping::Limits,
     requests: RequestValidator,
@@ -89,9 +95,12 @@ impl WorkflowHandler {
         current_cluster: impl Into<String>,
         history: Arc<dyn HistoryService>,
         search_attributes: Arc<dyn SearchAttributeRules>,
+        metrics: Handler,
     ) -> Self {
+        let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
+            callbacks: callbacks::Validator::new(callback_limits, registry.clone(), metrics),
             registry,
             current_cluster: current_cluster.into(),
             history,
@@ -99,6 +108,7 @@ impl WorkflowHandler {
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
+                callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),
@@ -196,6 +206,7 @@ handlers! {
     reset_workflow_execution: ResetWorkflowExecutionRequest => ResetWorkflowExecutionResponse,
     signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
     signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,
+    start_workflow_execution: StartWorkflowExecutionRequest => StartWorkflowExecutionResponse,
     terminate_workflow_execution: TerminateWorkflowExecutionRequest => TerminateWorkflowExecutionResponse,
     unpause_activity: UnpauseActivityRequest => UnpauseActivityResponse,
     update_activity_options: UpdateActivityOptionsRequest => UpdateActivityOptionsResponse,

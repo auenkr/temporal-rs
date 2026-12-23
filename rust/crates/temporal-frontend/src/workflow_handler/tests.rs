@@ -9,13 +9,18 @@ use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityOptions,
         common::v1::{Link, Payload, Priority, TimeSkippingConfig, WorkflowType, link},
-        enums::v1::{ResetReapplyType, WorkflowIdConflictPolicy, WorkflowIdReusePolicy},
+        enums::v1::{
+            ResetReapplyType, WorkflowExecutionStatus, WorkflowIdConflictPolicy,
+            WorkflowIdReusePolicy,
+        },
         taskqueue::v1::TaskQueue,
         workflow::v1::{PostResetOperation, WorkflowExecutionOptions, post_reset_operation},
     },
     server::api::historyservice::v1 as history,
 };
 use temporal_validation::workflow::NoSearchAttributes;
+
+mod start;
 
 use super::{
     executions::{DEFAULT_TERMINATE_IDENTITY, DEFAULT_TERMINATE_REASON},
@@ -35,6 +40,7 @@ struct History {
 
 #[derive(Default)]
 struct Requests {
+    start: Vec<history::StartWorkflowExecutionRequest>,
     cancel: Vec<history::RequestCancelWorkflowExecutionRequest>,
     signal: Vec<history::SignalWorkflowExecutionRequest>,
     signal_with_start: Vec<history::SignalWithStartWorkflowExecutionRequest>,
@@ -67,6 +73,15 @@ macro_rules! history {
 }
 
 history! {
+    start_workflow_execution, start: StartWorkflowExecutionRequest
+        => StartWorkflowExecutionResponse {
+            run_id: "run".into(),
+            first_execution_run_id: "first".into(),
+            started: true,
+            status: WorkflowExecutionStatus::Running.into(),
+            link: Some(large_link(1)),
+            ..Default::default()
+        };
     request_cancel_workflow_execution, cancel: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse {};
     signal_workflow_execution, signal: SignalWorkflowExecutionRequest
         => SignalWorkflowExecutionResponse { link: Some(large_link(1)) };
@@ -100,6 +115,7 @@ fn handler_for(
         CURRENT,
         history.clone(),
         Arc::new(NoSearchAttributes),
+        Handler::noop(),
     );
     (Arc::new(handler), history)
 }
