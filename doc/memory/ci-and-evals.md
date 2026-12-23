@@ -119,3 +119,6 @@ New scenarios go into `evals/internal/scenarios`.
   (now ignored), and were once committed as broken submodules.
 - `go/go.mod` replaces `go.temporal.io/testx` with a local path. Go ignores that in dependent modules,
   so `evals/go.mod` repeats it.
+- The evals step "Compare rendered configurations" requires byte-identical `render-config` output.
+  `temporal_common::go::yaml::to_string` therefore follows the style selection of `yaml.v3`
+  (`emitterc.go`), including its uneven indentation inside list items.
