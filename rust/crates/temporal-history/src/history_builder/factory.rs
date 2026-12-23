@@ -80,7 +80,7 @@ impl HistoryBuilder {
             inherited_auto_upgrade_info: request.inherited_auto_upgrade_info.clone(),
             declined_target_version_upgrade: request.declined_target_version_upgrade.clone(),
             time_skipping_config: req.time_skipping_config,
-            time_skipping_state_propagation: request.time_skipping_state_propagation.clone(),
+            time_skipping_state_propagation: request.time_skipping_state_propagation,
             propagated_nexus_serialization_context: req.propagated_nexus_serialization_context,
             inherited_session_info: request.inherited_session_info.clone(),
             parent_workflow_namespace_id: parent.namespace_id,

@@ -64,7 +64,7 @@ impl Key {
     }
 
     /// The distance between two keys. Panics if `subtrahend` is larger.
-    pub fn sub(self, subtrahend: Self) -> Self {
+    pub fn distance_from(self, subtrahend: Self) -> Self {
         let mut task_id = self.task_id - subtrahend.task_id;
         let mut nanos = self.unix_nanos();
         if task_id < 0 {
@@ -135,8 +135,8 @@ mod tests {
 
     #[test]
     fn sub() {
-        assert_eq!(Key::MAX.sub(key(0, MAX - 1)), key(MAX, 1));
-        assert_eq!(Key::MAX.sub(key(0, MAX)), key(MAX, 0));
-        assert_eq!(key(MAX, 1).sub(key(MAX, 0)), key(0, 1));
+        assert_eq!(Key::MAX.distance_from(key(0, MAX - 1)), key(MAX, 1));
+        assert_eq!(Key::MAX.distance_from(key(0, MAX)), key(MAX, 0));
+        assert_eq!(key(MAX, 1).distance_from(key(MAX, 0)), key(0, 1));
     }
 }
