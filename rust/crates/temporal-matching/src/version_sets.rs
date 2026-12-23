@@ -834,8 +834,8 @@ pub(crate) mod tests {
     #[test]
     fn merge_request() {
         let mut initial = initial_data(4, tick(0));
-        for i in 1..4 {
-            initial.version_sets[i].became_default_timestamp = Some(tick(i as i64));
+        for (i, set) in initial.version_sets.iter_mut().enumerate().skip(1) {
+            set.became_default_timestamp = Some(tick(i as i64));
         }
         let ids = |data: &VersioningData| -> Vec<Vec<String>> {
             data.version_sets

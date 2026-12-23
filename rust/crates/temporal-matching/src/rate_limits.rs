@@ -187,20 +187,6 @@ impl RateLimits {
 }
 
 #[cfg(test)]
-impl RateLimits {
-    /// Replaces both limits, as if the config said so.
-    pub(crate) fn set_for_test(&self, whole_queue: Params, per_key: Params) {
-        let mut state = lock(&self.state);
-        state.whole_queue = whole_queue;
-        state.per_key = per_key;
-    }
-
-    pub(crate) fn unlimited_for_test() -> Self {
-        Self::new(1e12, 1e12, 1, Arc::new(|| 1.0))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

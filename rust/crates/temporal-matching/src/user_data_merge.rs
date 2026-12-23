@@ -146,7 +146,7 @@ fn merge_deployment(
     for (build_id, other) in &other.versions {
         match base.versions.entry(build_id.clone()) {
             Entry::Vacant(entry) => {
-                entry.insert(other.clone());
+                entry.insert(*other);
             }
             Entry::Occupied(mut entry) => {
                 let base = entry.get_mut();
@@ -237,7 +237,7 @@ mod tests {
             routing_config,
             versions: versions
                 .iter()
-                .map(|(id, v)| ((*id).to_owned(), v.clone()))
+                .map(|(id, v)| ((*id).to_owned(), *v))
                 .collect(),
         }
     }
@@ -324,8 +324,8 @@ mod tests {
 
         let (x, y) = (version(0, Current), version(0, Ramping));
         check(
-            &user_data(&[("d", deployment(None, &[("x", x.clone())]))]),
-            &user_data(&[("d", deployment(None, &[("y", y.clone())]))]),
+            &user_data(&[("d", deployment(None, &[("x", x)]))]),
+            &user_data(&[("d", deployment(None, &[("y", y)]))]),
             &user_data(&[("d", deployment(None, &[("x", x), ("y", y)]))]),
         );
 
@@ -340,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn everything_else_comes_from_the_base() {
         let full = |name: &str, ramp_percentage: f32, wall_clock| {
             let mut data = user_data(&[(name, deployment(Some(routing(1, name)), &[]))]);
