@@ -110,7 +110,7 @@ func decodeResponse(raw json.RawMessage, v reflect.Value) error {
 		return nil
 	}
 	switch v.Interface().(type) {
-	case time.Time, []byte:
+	case time.Time, []byte, json.RawMessage, net.IP:
 		return json.Unmarshal(raw, v.Addr().Interface())
 	}
 	switch v.Kind() {
@@ -264,7 +264,13 @@ func (s *rustShardManager) Close()          {}
 func (s *rustShardManager) GetName() string { return "rust" }
 
 func (s *rustShardManager) GetOrCreateShard(ctx context.Context, r *p.GetOrCreateShardRequest) (*p.GetOrCreateShardResponse, error) {
-	return routed(ctx, s.m, "GetOrCreateShard", r, p.ShardManager.GetOrCreateShard)
+	response, err := routed(ctx, s.m, "GetOrCreateShard", r, p.ShardManager.GetOrCreateShard)
+	// When Go's manager creates the shard, it sets these fields in the request.
+	if initial := r.InitialShardInfo; err == nil && initial != nil && initial.RangeId == response.ShardInfo.RangeId {
+		initial.ShardId = response.ShardInfo.ShardId
+		initial.UpdateTime = response.ShardInfo.UpdateTime
+	}
+	return response, err
 }
 
 func (s *rustShardManager) UpdateShard(ctx context.Context, r *p.UpdateShardRequest) error {

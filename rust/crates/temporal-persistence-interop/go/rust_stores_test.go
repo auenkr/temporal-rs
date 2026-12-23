@@ -225,6 +225,8 @@ var rustSentinels = []error{
 	p.ErrNexusTableVersionConflict,
 	p.ErrNexusEndpointVersionConflict,
 	p.ErrQueueAlreadyExists,
+	p.ErrInvalidMembershipExpiry,
+	p.ErrIncompleteMembershipUpsert,
 }
 
 func (e *rustError) toGo() error {

@@ -162,7 +162,8 @@ func TestRustManagerSuites(t *testing.T) {
 // addUnknownFields adds a field that no version knows to a message and all messages in it, as if a
 // newer server had written them.
 func addUnknownFields(m protoreflect.Message) {
-	if m.Descriptor().ParentFile().Package() == "google.protobuf" {
+	// Some random oneofs hold a nil message.
+	if !m.IsValid() || m.Descriptor().ParentFile().Package() == "google.protobuf" {
 		return
 	}
 	m.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
