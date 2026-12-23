@@ -1,0 +1,72 @@
+name: Persistence
+
+on:
+  push:
+    branches: [main, "worker/**"]
+    paths:
+      - .github/workflows/persistence.yml
+      - go
+      - rust/Cargo.*
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-config/**
+      - rust/crates/temporal-persistence*/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: persistence-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  suites:
+    name: Go suites on ${{ matrix.database }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgresql, mysql, sqlite]
+    env:
+      COMPOSE_FILE: go/develop/github/docker-compose.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Start the database
+        if: matrix.database != 'sqlite'
+        run: docker compose up --detach --wait ${{ matrix.database }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust store server
+        working-directory: rust
+        run: cargo build -p temporal-persistence-interop --locked
+      - name: Run the suites
+        env:
+          RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
+        run: |
+          set -o pipefail
+          rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} 2>&1 | tee test.log
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.database }}"
+            echo "passed: $(grep -c -- '--- PASS' test.log), failed: $(grep -c -- '--- FAIL' test.log), skipped: $(grep -c -- '--- SKIP' test.log)"
+            grep -E 'Go won|--- SKIP' test.log || true
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: persistence-${{ matrix.database }}
+          path: test.log
