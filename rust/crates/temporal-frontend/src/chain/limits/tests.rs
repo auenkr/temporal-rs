@@ -25,8 +25,7 @@ const POLL_ACTIVITY: &str =
 const POLL_NEXUS: &str = "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue";
 const HISTORY: &str =
     "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory";
-const ACTIVITY: &str =
-    "/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution";
+const ACTIVITY: &str = "/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution";
 const NEXUS: &str =
     "/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution";
 
@@ -48,11 +47,7 @@ impl RequestRateLimiter for FakeLimiter {
         unreachable!()
     }
 
-    async fn wait(
-        &self,
-        _: &Request,
-        deadline: Option<DateTime<Utc>>,
-    ) -> Result<(), WaitError> {
+    async fn wait(&self, _: &Request, deadline: Option<DateTime<Utc>>) -> Result<(), WaitError> {
         self.seen.lock().unwrap().push("wait");
         let left = deadline.map(|d| (d - Utc::now()).to_std().unwrap_or_default());
         match (self.waits, left) {
@@ -126,7 +121,10 @@ async fn polls_can_wait_for_a_token() {
 #[tokio::test]
 async fn limits_namespaces_separately() {
     let config = config(&[
-        (keys::FRONTEND_MAX_NAMESPACE_RPS_PER_INSTANCE.key(), 1.into()),
+        (
+            keys::FRONTEND_MAX_NAMESPACE_RPS_PER_INSTANCE.key(),
+            1.into(),
+        ),
         (
             keys::FRONTEND_MAX_NAMESPACE_BURST_RATIO_PER_INSTANCE.key(),
             1.0.into(),

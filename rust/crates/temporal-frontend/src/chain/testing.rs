@@ -21,8 +21,7 @@ use super::*;
 pub const CURRENT: &str = "active";
 pub const OTHER: &str = "standby";
 pub const NAMESPACE: &str = "test-namespace";
-pub const START: &str =
-    "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution";
+pub const START: &str = "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution";
 
 /// A database with namespaces. It fails if there is an error.
 #[derive(Default)]
@@ -139,7 +138,9 @@ pub struct NoRemote;
 
 impl RemoteFrontends for NoRemote {
     fn channel(&self, cluster: &str) -> Result<Channel, ServiceError> {
-        Err(ServiceError::unavailable(format!("no client for {cluster}")))
+        Err(ServiceError::unavailable(format!(
+            "no client for {cluster}"
+        )))
     }
 }
 

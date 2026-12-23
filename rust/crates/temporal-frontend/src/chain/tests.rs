@@ -29,7 +29,10 @@ fn start_request() -> Request<StartWorkflowExecutionRequest> {
 }
 
 /// What a client gets when the handler fails with this error.
-async fn present(settings: &[(&str, temporal_dynamicconfig::Value)], error: ServiceError) -> Status {
+async fn present(
+    settings: &[(&str, temporal_dynamicconfig::Value)],
+    error: ServiceError,
+) -> Status {
     let (chain, _) = Setup {
         config: config(settings),
         ..Default::default()
@@ -196,7 +199,9 @@ fn exhausted(message: &str) -> ServiceError {
 fn retry_delay(error: &ServiceError) -> Option<i64> {
     error.status().details.iter().find_map(|detail| {
         let is_info = detail.type_url == "type.googleapis.com/google.rpc.RetryInfo";
-        let info: RetryInfo = is_info.then(|| prost::Message::decode(&*detail.value))?.unwrap();
+        let info: RetryInfo = is_info
+            .then(|| prost::Message::decode(&*detail.value))?
+            .unwrap();
         let delay = info.retry_delay.unwrap();
         Some(delay.seconds * 1_000_000_000 + i64::from(delay.nanos))
     })
@@ -209,7 +214,10 @@ async fn keeps_details_of_exhausted_resources() {
     let settings = [
         (keys::MAX_SERVICE_ERROR_MESSAGE_LENGTH.key(), 80.into()),
         (floor, "2s".into()),
-        (keys::FRONTEND_MAX_NAMESPACE_RPS_PER_INSTANCE.key(), 0.into()),
+        (
+            keys::FRONTEND_MAX_NAMESPACE_RPS_PER_INSTANCE.key(),
+            0.into(),
+        ),
     ];
     // This one is from the rate limit itself.
     let limited = present(&settings, ServiceError::internal("not called")).await;
@@ -407,7 +415,10 @@ impl WorkflowService for Frontend {
         &self,
         request: Request<GetSystemInfoRequest>,
     ) -> Result<Response<GetSystemInfoResponse>, Status> {
-        assert_eq!(request.extensions().get::<RequestInfo>().unwrap().namespace, "");
+        assert_eq!(
+            request.extensions().get::<RequestInfo>().unwrap().namespace,
+            ""
+        );
         Ok(Response::new(GetSystemInfoResponse {
             server_version: "test".into(),
             ..Default::default()

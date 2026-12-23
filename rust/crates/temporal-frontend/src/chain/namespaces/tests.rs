@@ -392,7 +392,10 @@ async fn deletes_workflows_of_deleted_namespaces() {
     let check = async |records: Vec<NamespaceRecord>| {
         namespaces(records, false).check(&method, &request).await
     };
-    assert_eq!(check(vec![in_state(NamespaceState::Registered)]).await, Ok(()));
+    assert_eq!(
+        check(vec![in_state(NamespaceState::Registered)]).await,
+        Ok(())
+    );
     assert_eq!(check(vec![]).await, Ok(()));
     let handover = Err(ServiceError::namespace_handover());
     assert_eq!(check(vec![in_handover()]).await, handover);
@@ -493,7 +496,11 @@ async fn waits_for_the_end_of_a_handover() {
     // These do not wait.
     let update = format!("{}UpdateNamespace", api::WORKFLOW_SERVICE);
     let admin = format!("{}DescribeMutableState", api::ADMIN_SERVICE);
-    for (method, name) in [(update.as_str(), NAMESPACE), (&admin, NAMESPACE), (START, "")] {
+    for (method, name) in [
+        (update.as_str(), NAMESPACE),
+        (&admin, NAMESPACE),
+        (START, ""),
+    ] {
         let result = namespaces.wait_for_handover(method, name, None).await;
         assert_eq!(result, (None, Ok(())));
     }

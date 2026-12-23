@@ -17,10 +17,7 @@ use tonic::{
 };
 
 use super::*;
-use crate::{
-    chain::testing::*,
-    request::METHODS,
-};
+use crate::{chain::testing::*, request::METHODS};
 
 const ALL: &str = "all-apis-forwarding";
 const SELECTED: &str = "selected-apis-forwarding";
@@ -323,7 +320,11 @@ async fn serves_requests_here_without_redirection() {
             .unwrap_err();
         assert_eq!(status.message(), "local");
         let names: Vec<_> = capture.recordings().iter().map(|r| r.name).collect();
-        assert!(!names.iter().any(|name| name.starts_with("client_redirection")));
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with("client_redirection"))
+        );
     }
 
     let (chain, _) = Setup {
