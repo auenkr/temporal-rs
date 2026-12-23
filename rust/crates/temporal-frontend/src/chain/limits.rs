@@ -473,10 +473,7 @@ impl ConcurrencyLimit {
 
         let internal = is_internal_poll(request);
         let counter = {
-            let mut counters = self
-                .counters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
             counters
                 .entry((namespace.to_owned(), method, internal))
                 .or_default()

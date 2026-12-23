@@ -46,11 +46,8 @@ use temporal_common::{
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
 use temporal_namespace::Registry;
 use tonic::{
-    Code, Extensions, Request, Response, Status,
-    client::Grpc,
-    codegen::http::uri::PathAndQuery,
-    metadata::MetadataMap,
-    transport::Channel,
+    Code, Extensions, Request, Response, Status, client::Grpc, codegen::http::uri::PathAndQuery,
+    metadata::MetadataMap, transport::Channel,
 };
 use tonic_prost::ProstCodec;
 
@@ -116,8 +113,7 @@ impl Call {
     }
 
     fn remaining(&self) -> Option<std::time::Duration> {
-        self.deadline
-            .map(|d| clock::sub(d, Utc::now()).to_std())
+        self.deadline.map(|d| clock::sub(d, Utc::now()).to_std())
     }
 }
 
@@ -319,11 +315,7 @@ impl Chain {
             namespace: Err(ServiceError::internal("namespace was not looked up")),
             claims: None,
         };
-        let result = catch_panic(
-            self.admit(&mut call, request, target),
-            Some(&self.metrics),
-        )
-        .await;
+        let result = catch_panic(self.admit(&mut call, request, target), Some(&self.metrics)).await;
         result.map_err(|error| self.present(&call, error))
     }
 
@@ -629,10 +621,7 @@ fn mask(method: &str, namespace: &str, error: &ServiceError) -> ServiceError {
     } else {
         ErrorKind::Internal
     };
-    ServiceError::new(
-        kind,
-        format!("something went wrong, please retry ({hash})"),
-    )
+    ServiceError::new(kind, format!("something went wrong, please retry ({hash})"))
 }
 
 /// Turns a panic into an error, and counts it if there are metrics.

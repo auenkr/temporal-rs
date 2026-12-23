@@ -2114,11 +2114,21 @@ dependencies = [
 name = "temporal-frontend"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "chrono",
+ "futures-util",
  "heck",
  "prost",
  "prost-reflect",
+ "prost-types",
  "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
  "temporal-proto",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+ "tracing",
 ]
 
 [[package]]

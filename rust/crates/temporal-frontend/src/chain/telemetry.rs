@@ -207,16 +207,16 @@ pub(super) fn type_name(error: &ServiceError) -> String {
 
 /// Whether this is a poll by a per-namespace worker of the server.
 pub(super) fn is_internal_poll(request: &dyn ApiRequest) -> bool {
-    let queue: Option<&TaskQueue> = if let Some(r) = downcast::<PollWorkflowTaskQueueRequest>(request)
-    {
-        r.task_queue.as_ref()
-    } else if let Some(r) = downcast::<PollActivityTaskQueueRequest>(request) {
-        r.task_queue.as_ref()
-    } else if let Some(r) = downcast::<PollNexusTaskQueueRequest>(request) {
-        r.task_queue.as_ref()
-    } else {
-        None
-    };
+    let queue: Option<&TaskQueue> =
+        if let Some(r) = downcast::<PollWorkflowTaskQueueRequest>(request) {
+            r.task_queue.as_ref()
+        } else if let Some(r) = downcast::<PollActivityTaskQueueRequest>(request) {
+            r.task_queue.as_ref()
+        } else if let Some(r) = downcast::<PollNexusTaskQueueRequest>(request) {
+            r.task_queue.as_ref()
+        } else {
+            None
+        };
     queue.is_some_and(|queue| {
         // Sticky queues have a generated name.
         let sticky = queue.kind() == TaskQueueKind::Sticky && !queue.normal_name.is_empty();

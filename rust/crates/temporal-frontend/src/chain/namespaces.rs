@@ -95,11 +95,7 @@ impl Namespaces {
     }
 
     /// Checks that the namespace exists and that its state permits the call.
-    pub async fn check(
-        &self,
-        method: &str,
-        request: &dyn ApiRequest,
-    ) -> Result<(), ServiceError> {
+    pub async fn check(&self, method: &str, request: &dyn ApiRequest) -> Result<(), ServiceError> {
         let Some(namespace) = self.find(request).await? else {
             return Ok(());
         };
@@ -120,10 +116,7 @@ impl Namespaces {
     }
 
     /// The namespace of the token, if there is one, otherwise the one of the request.
-    async fn find(
-        &self,
-        request: &dyn ApiRequest,
-    ) -> Result<Option<Arc<Namespace>>, ServiceError> {
+    async fn find(&self, request: &dyn ApiRequest) -> Result<Option<Arc<Namespace>>, ServiceError> {
         let Some(of_token) = self.from_token(request).await? else {
             return self.from_request(request).await;
         };
@@ -156,8 +149,8 @@ impl Namespaces {
         } else {
             Task::decode(token).map(|token| token.namespace_id)
         };
-        let id = id
-            .map_err(|_| ServiceError::invalid_argument("Error deserializing task token."))?;
+        let id =
+            id.map_err(|_| ServiceError::invalid_argument("Error deserializing task token."))?;
         if id.is_empty() {
             return Err(namespace_not_set());
         }
