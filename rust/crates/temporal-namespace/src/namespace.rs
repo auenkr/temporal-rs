@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use temporal_common::{error::ServiceError, go::Duration, timestamp};
 use temporal_proto::temporal::{
@@ -130,6 +130,8 @@ impl Namespace {
     }
 
     /// Local namespaces are active in every cluster.
+    ///
+    /// Must stay synchronous: matching calls it under a lock and in registry callbacks.
     pub fn is_active_in(&self, cluster: &str) -> bool {
         !self.is_global || self.active_cluster_name() == cluster
     }
@@ -202,8 +204,8 @@ impl Namespace {
 /// Translates between the names that users give to search attributes and database columns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CustomSearchAttributesMapper {
-    field_to_alias: HashMap<String, String>,
-    alias_to_field: HashMap<String, String>,
+    field_to_alias: BTreeMap<String, String>,
+    alias_to_field: BTreeMap<String, String>,
 }
 
 impl CustomSearchAttributesMapper {
@@ -231,7 +233,7 @@ impl CustomSearchAttributesMapper {
             })
     }
 
-    pub fn field_to_alias(&self) -> &HashMap<String, String> {
+    pub fn field_to_alias(&self) -> &BTreeMap<String, String> {
         &self.field_to_alias
     }
 }
@@ -308,12 +310,12 @@ mod tests {
     fn info_and_config() {
         let detail = NamespaceDetail {
             info: Some(NamespaceInfo {
-                data: HashMap::from([("foo".into(), "bar".into())]),
+                data: BTreeMap::from([("foo".into(), "bar".into())]),
                 ..Default::default()
             }),
             config: Some(NamespaceConfig {
                 retention: Some(timestamp::to_proto_duration(Duration::from_hours(7 * 24))),
-                custom_search_attribute_aliases: HashMap::from([("Int01".into(), "Age".into())]),
+                custom_search_attribute_aliases: BTreeMap::from([("Int01".into(), "Age".into())]),
                 ..Default::default()
             }),
             ..Default::default()

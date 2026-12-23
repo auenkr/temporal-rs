@@ -29,7 +29,10 @@ const REFRESH_FAILURES: CounterDef =
 const REFRESH_LATENCY: TimerDef =
     TimerDef::new("namespace_registry_refresh_latency", "", Unit::Milliseconds);
 
-/// A namespace as stored.
+/// A namespace as stored, for reading only.
+///
+/// Never write it or a [`Namespace`] back: fields added by a newer Go server are lost here. Updates must
+/// change the value that the persistence manager returns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NamespaceRecord {
     pub namespace: NamespaceDetail,
@@ -193,7 +196,8 @@ impl Registry {
         }
     }
 
-    /// The namespace with this name, from the database if it is not cached.
+    /// The namespace with this name, from the database if it is not cached. The error is
+    /// `NamespaceNotFound` only if there is no such namespace.
     pub async fn by_name(&self, name: &str) -> Result<Arc<Namespace>, ServiceError> {
         if name.is_empty() {
             return Err(ServiceError::invalid_argument("Namespace is empty."));
@@ -201,7 +205,8 @@ impl Registry {
         self.find(Lookup::Name(name)).await
     }
 
-    /// The namespace with this ID, from the database if it is not cached.
+    /// The namespace with this ID, from the database if it is not cached. The error is
+    /// `NamespaceNotFound` only if there is no such namespace.
     pub async fn by_id(&self, id: &str) -> Result<Arc<Namespace>, ServiceError> {
         if id.is_empty() {
             return Err(ServiceError::invalid_argument("NamespaceID is empty."));
@@ -210,6 +215,9 @@ impl Registry {
     }
 
     /// Only looks at the cache, so it misses namespaces that are very new.
+    ///
+    /// Must stay synchronous and callable from callbacks: matching and history use it under their own
+    /// locks, and matching relies on seeing every change that a callback was already told about.
     pub fn cached(&self, lookup: Lookup<'_>) -> Option<Arc<Namespace>> {
         self.read().find(lookup)
     }
@@ -244,6 +252,9 @@ impl Registry {
     /// Calls `callback` for all cached namespaces, and later for each one that is new, was deleted
     /// from the database, or changed its name, state, replication state or active cluster. It may get
     /// the same change twice and must not block. `name` is for the log.
+    ///
+    /// The cache is updated before callbacks run, and they run without a lock of the registry, so they
+    /// can call [`Self::cached`] and find the change there.
     pub fn register_callback(
         &self,
         name: &'static str,
@@ -309,8 +320,10 @@ impl Registry {
         Ok(namespace)
     }
 
-    /// As in Go, every failure is reported as a missing namespace, but only a missing one is
-    /// remembered.
+    /// Reports only a missing row as a missing namespace, and remembers only that.
+    ///
+    /// Go hides every failure behind that error, which it marks as a defect. History would then use the
+    /// default retention during a database outage, and delete closed workflows too early.
     async fn load(
         &self,
         lookup: Lookup<'_>,
@@ -327,7 +340,8 @@ impl Registry {
                     not_found.insert(lookup.key().to_owned(), Instant::now());
                 }
             }
-            Ok(Err(_)) | Err(_) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ServiceError::unavailable("Namespace lookup timed out")),
         }
         Err(ServiceError::namespace_not_found(lookup.key()))
     }

@@ -17,7 +17,10 @@ const UNKNOWN_CLUSTER_PREFIX: &str = "unknown-cluster-";
 /// The failover version of local namespaces.
 const EMPTY_VERSION: i64 = 0;
 
-/// Cluster metadata as stored.
+/// Cluster metadata as stored, for reading only.
+///
+/// Never write it back: fields added by a newer Go server are lost here. Updates must change the value
+/// that the persistence manager returns.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClusterMetadataRecord {
     pub metadata: ClusterMetadata,
@@ -113,7 +116,7 @@ impl From<ClusterMetadataRecord> for ClusterInformation {
             http_address: metadata.http_address,
             cluster_id: metadata.cluster_id,
             shard_count: metadata.history_shard_count,
-            tags: metadata.tags.into_iter().collect(),
+            tags: metadata.tags,
             replication_enabled: metadata.is_replication_enabled,
             version: record.version,
         }
@@ -317,6 +320,7 @@ impl Metadata {
         &self.master_cluster_name
     }
 
+    /// Must stay synchronous: matching calls it under a lock and in registry callbacks.
     pub fn current_cluster_name(&self) -> &str {
         &self.current_cluster_name
     }

@@ -30,5 +30,20 @@ Differences from Go:
 - Callbacks run without a lock held, so a callback may still be called once after it was unregistered.
 - `GetPingChecks`, the deadlock detector's hook, is not ported.
 
-Kept from Go on purpose: a lookup that fails for any reason, also a database error, reports that the
-namespace was not found. Only a namespace that is really missing is remembered as such for a second.
+Deliberate difference from Go: a lookup reports `NamespaceNotFound` only if the row is missing. Go
+reports every failure that way, for example a timeout, and marks this as a defect (`TODO` in
+`getNamespaceByIDPersistence`, `nsregistry/registry.go`). It can lose data: `getRetention` in
+`service/history/workflow/task_generator.go` uses the default retention for `NamespaceNotFound`, so a
+database outage could delete a closed workflow too early, and several transfer task executors treat
+that error as final. Rust returns the error of the database, and `Unavailable` after a timeout, so
+callers of the frontend see a retryable error during an outage. As in Go, only a missing row is
+remembered, for one second.
+
+Other crates rely on this, and tests cover it:
+
+- The registry updates its cache before it calls back, and holds no lock meanwhile. Matching reads
+  `cached` under its partitions lock and would otherwise miss a failover or deletion.
+- `Registry::cached`, `Namespace::is_active_in` and `Metadata::current_cluster_name` are synchronous.
+
+`NamespaceRecord`, `ClusterMetadataRecord` and `Namespace` are for reading only. They lose fields that a
+newer Go server wrote, so updates go through the persistence managers, which keep them.

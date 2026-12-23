@@ -1,6 +1,6 @@
 //! The cases of `nsregistry/registry_test.go`. Those of `registry_watch_test.go` do not apply.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::atomic::Ordering::Relaxed};
 
 use temporal_common::metrics::Capture;
 use temporal_proto::temporal::{
@@ -18,6 +18,7 @@ struct FakePersistence {
     records: Mutex<Vec<NamespaceRecord>>,
     get_error: Mutex<Option<ServiceError>>,
     lookups: Mutex<Vec<String>>,
+    hangs: std::sync::atomic::AtomicBool,
 }
 
 impl FakePersistence {
@@ -41,6 +42,9 @@ impl FakePersistence {
 impl NamespacePersistence for FakePersistence {
     async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord, ServiceError> {
         lock(&self.lookups).push(lookup.key().to_owned());
+        if self.hangs.load(Relaxed) {
+            std::future::pending::<()>().await;
+        }
         if let Some(error) = lock(&self.get_error).clone() {
             return Err(error);
         }
@@ -258,13 +262,71 @@ async fn remembers_missing_namespaces() {
     tokio::time::advance(NOT_FOUND_TTL).await;
     assert!(is_not_found(registry.by_name("one").await));
     assert_eq!(lock(&persistence.lookups).len(), 2);
+}
 
-    // Other errors look the same but are not remembered.
-    *lock(&persistence.get_error) = Some(ServiceError::unavailable("down"));
-    for _ in 0..2 {
-        assert!(is_not_found(registry.by_id("1").await));
+#[tokio::test(start_paused = true)]
+async fn reports_failed_lookups_and_recovers_at_once() {
+    for lookup in [Lookup::Id("1"), Lookup::Name("one")] {
+        let persistence = FakePersistence::refreshes(&[&[]]);
+        let registry = registry(persistence.clone());
+        let get = || async {
+            match lookup {
+                Lookup::Id(id) => registry.by_id(id).await,
+                Lookup::Name(name) => registry.by_name(name).await,
+            }
+        };
+        assert!(is_not_found(get().await));
+        tokio::time::advance(NOT_FOUND_TTL).await;
+
+        for error in [
+            ServiceError::unavailable("down"),
+            ServiceError::internal("broken"),
+        ] {
+            *lock(&persistence.get_error) = Some(error.clone());
+            assert_eq!(get().await.unwrap_err(), error);
+        }
+
+        persistence.hangs.store(true, Relaxed);
+        let start = Instant::now();
+        let error = get().await.unwrap_err();
+        assert_eq!(*error.kind(), ErrorKind::Unavailable);
+        assert_eq!(start.elapsed(), READTHROUGH_TIMEOUT);
+
+        persistence.hangs.store(false, Relaxed);
+        *lock(&persistence.get_error) = None;
+        lock(&persistence.records).push(record("1", "one", "active", 0));
+        assert_eq!(get().await.unwrap().name(), "one");
     }
-    assert_eq!(lock(&persistence.lookups).len(), 4);
+}
+
+/// Go's `TestCallbackSeesUpdatedCache`, for refreshes. A callback that ran under a lock of the registry
+/// would hang here.
+#[tokio::test(start_paused = true)]
+async fn callbacks_see_the_updated_cache() {
+    let registry = registry(FakePersistence::refreshes(&[
+        &[&record("1", "one", "active", 1)],
+        &[&record("1", "one", "standby", 2)],
+        &[],
+    ]));
+    // What the cache has during each call: whether the namespace is active here and its version.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (sink, weak) = (seen.clone(), Arc::downgrade(&registry));
+    registry.register_callback("test", move |ns, deleted| {
+        let cached = weak.upgrade().unwrap().cached(Lookup::Id(ns.id()));
+        let cached = cached.map(|ns| (ns.is_active_in("active"), ns.notification_version()));
+        lock(&sink).push((deleted, cached));
+    });
+    registry.start().await.unwrap();
+    next_refresh().await;
+    next_refresh().await;
+    assert_eq!(
+        *lock(&seen),
+        [
+            (false, Some((true, 1))),
+            (false, Some((false, 2))),
+            (true, None),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
