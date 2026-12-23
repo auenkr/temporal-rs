@@ -8,7 +8,7 @@ use temporal_proto::temporal::api::{common::v1::Payload, enums::v1::IndexedValue
 
 use crate::{
     Any, Error,
-    json::{Json, RawString},
+    json::Json,
     sadefs, time,
 };
 
@@ -174,12 +174,18 @@ pub fn decode_keyword_list(payload: &Payload) -> Result<Option<Vec<String>>, Err
         .map(Some)
 }
 
-/// Decodes a payload of any type.
-pub(crate) fn decode_any(payload: &Payload) -> Result<Any, Error> {
-    match json(payload)? {
-        Some(json) => Any::from_json(&json).map_err(Error::Decode),
-        None => Ok(Any::Null),
+/// The value of any type as `%v` prints it in Go. Bytes are printed as a list of numbers.
+pub(crate) fn describe(payload: &Payload) -> Result<String, Error> {
+    let encoding = payload.metadata.get(payload::ENCODING);
+    if encoding.is_some_and(|encoding| encoding == payload::encoding::BINARY) {
+        let bytes: Vec<_> = payload.data.iter().map(u8::to_string).collect();
+        return Ok(format!("[{}]", bytes.join(" ")));
     }
+    let value = match json(payload)? {
+        Some(json) => Any::from_json(&json).map_err(Error::Decode)?,
+        None => Any::Null,
+    };
+    Ok(value.to_string())
 }
 
 /// `None` for nil payloads.
@@ -335,8 +341,10 @@ impl FromJson for Time {
 
     fn from_json(json: &Json<'_>) -> Result<Self, String> {
         match json {
-            Json::String(text) => time::parse(RawString::raw(*text))
-                .ok_or_else(|| format!("{:?} is not a timestamp", text.unescape())),
+            Json::String(text) => {
+                let text = text.unescape();
+                time::parse(text.as_bytes()).ok_or_else(|| format!("{text:?} is not a timestamp"))
+            }
             other => Err(mismatch(other, "timestamp")),
         }
     }
@@ -517,8 +525,6 @@ mod tests {
             ("1", Type::Bool),
             ("1", Type::Datetime),
             ("\"2026-01-02\"", Type::Datetime),
-            // Go does not unescape timestamps.
-            ("\"2026-01-02T03:04:05\\u005a\"", Type::Datetime),
             ("{}", Type::Text),
             ("", Type::Text),
         ] {

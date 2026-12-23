@@ -1,7 +1,7 @@
 //! JSON as Go's `encoding/json` reads it.
 //!
-//! `serde_json` differs: it rejects lone surrogates and `-0` as an integer. Go also gives the raw
-//! text to `time.Time`, so a timestamp with escapes is invalid. Invalid UTF-8 becomes U+FFFD.
+//! `serde_json` differs: it rejects lone surrogates, invalid UTF-8 (both become U+FFFD) and `-0` as an
+//! integer.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -46,10 +46,6 @@ impl<'a> Json<'a> {
 }
 
 impl<'a> RawString<'a> {
-    pub fn raw(self) -> &'a [u8] {
-        self.0
-    }
-
     pub fn unescape(self) -> String {
         let mut out = String::with_capacity(self.0.len());
         let mut rest = self.0;
