@@ -24,8 +24,14 @@ fn errors() {
         ("select $ from t", "syntax error at position 9 near '$'"),
         ("select : from t", "syntax error at position 9 near ':'"),
         ("select 0xH from t", "syntax error at position 10 near '0x'"),
-        ("select x'78 from t", "syntax error at position 12 near '78'"),
-        ("select x'777' from t", "syntax error at position 14 near '777'"),
+        (
+            "select x'78 from t",
+            "syntax error at position 12 near '78'",
+        ),
+        (
+            "select x'777' from t",
+            "syntax error at position 14 near '777'",
+        ),
         (
             "select * from t where :1 = 2",
             "syntax error at position 24 near ':'",
@@ -62,12 +68,18 @@ fn errors() {
             "max ast depth reached",
         ),
         ("select database", "syntax error at position 16"),
-        ("select mod from t", "syntax error at position 16 near 'from'"),
+        (
+            "select mod from t",
+            "syntax error at position 16 near 'from'",
+        ),
         (
             "select 1 from t where div 5",
             "syntax error at position 26 near 'div'",
         ),
-        ("select 1 from t where binary", "syntax error at position 29"),
+        (
+            "select 1 from t where binary",
+            "syntax error at position 29",
+        ),
         (
             "select /* reserved keyword as unqualified column */ * from t where key = 'test'",
             "syntax error at position 71 near 'key'",

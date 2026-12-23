@@ -148,10 +148,7 @@ impl Parser<'_> {
     }
 
     fn peek_identifier(&mut self) -> bool {
-        matches!(
-            self.peek(),
-            Kind::Id | Kind::Keyword(_, Category::Free)
-        )
+        matches!(self.peek(), Kind::Id | Kind::Keyword(_, Category::Free))
     }
 
     /// `sql_id` and `table_id`
@@ -318,8 +315,16 @@ impl Parser<'_> {
         }
         let alias = self.alias()?;
         const OTHERS: &[&str] = &[
-            "cross", "force", "ignore", "inner", "join", "left", "natural", "right",
-            "straight_join", "use",
+            "cross",
+            "force",
+            "ignore",
+            "inner",
+            "join",
+            "left",
+            "natural",
+            "right",
+            "straight_join",
+            "use",
         ];
         let word = self.peek_word();
         if OTHERS.contains(&word) {
@@ -891,7 +896,12 @@ impl Parser<'_> {
         };
         self.bump();
         let literal = match self.peek() {
-            Kind::Str | Kind::Int | Kind::Float | Kind::Hex | Kind::HexNum | Kind::Bit
+            Kind::Str
+            | Kind::Int
+            | Kind::Float
+            | Kind::Hex
+            | Kind::HexNum
+            | Kind::Bit
             | Kind::ValueArg
             | Kind::Keyword("null", _) => self.operand()?,
             _ => return Err(self.syntax_error()),

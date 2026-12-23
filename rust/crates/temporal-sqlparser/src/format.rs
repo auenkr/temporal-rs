@@ -210,7 +210,11 @@ impl Display for Select {
         };
         let exprs = List(&self.exprs);
         let distinct = distinct(self.distinct);
-        write!(f, "{}{distinct}{hint}{exprs} from {}", self.cache, self.from)?;
+        write!(
+            f,
+            "{}{distinct}{hint}{exprs} from {}",
+            self.cache, self.from
+        )?;
         if !self.from_alias.is_empty() {
             write!(f, " as {}", Id(&self.from_alias))?;
         }
