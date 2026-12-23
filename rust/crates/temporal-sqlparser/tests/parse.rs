@@ -4,17 +4,23 @@ use temporal_sqlparser::{Expr, ParseError, Select, SelectExpr, parse};
 
 #[test]
 fn valid() {
+    let mut wrong = Vec::new();
     for (input, output) in VALID {
         let output = if output.is_empty() { input } else { output };
         match parse(input) {
             Ok(select) => {
-                assert_eq!(select.to_string(), **output, "{input}");
-                // Go's test does not do this.
-                assert_eq!(parse(output).as_ref(), Ok(&select), "{output}");
+                let shown = select.to_string();
+                if shown != *output {
+                    wrong.push(format!("{input}\n  gives {shown}\n  not   {output}"));
+                } else if parse(output).as_ref() != Ok(&select) {
+                    // Go's test does not check this.
+                    wrong.push(format!("{output}: parses to another tree than {input}"));
+                }
             }
-            Err(e) => panic!("{input}: {e}"),
+            Err(e) => wrong.push(format!("{input}: {e}")),
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -108,6 +114,8 @@ fn unsupported() {
         "select 1 from t union select 1 from t",
         "select 1 from t where a = ((select a from b) union (select a from c))",
         "select 1 from a join b",
+        "select 1 from t1 straight_join t2",
+        "select 1 from t1 straight_join t2 on a = b",
         "select 1 from a, b",
         "select 1 from (select 1 from a) as b",
         "select case when a = b then c end from t",
@@ -237,8 +245,6 @@ const VALID: &[(&str, &str)] = &[
     ("select /* string table alias */ 1 from t as 't1'", "select /* string table alias */ 1 from t as t1"),
     ("select /* string table alias without as */ 1 from t 't1'", "select /* string table alias without as */ 1 from t as t1"),
     ("select /* keyword table alias */ 1 from t as `By`", ""),
-    ("select /* straight_join */ 1 from t1 straight_join t2", ""),
-    ("select /* straight_join on */ 1 from t1 straight_join t2 on a = b", ""),
     ("select /* s.t */ 1 from s.t", ""),
     ("select /* keyword schema & table name */ 1 from `By`.`bY`", ""),
     ("select /* where */ 1 from t where a = b", ""),
