@@ -576,7 +576,9 @@ impl<'a> Decoder<'a> {
             return None;
         }
         node.children
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .find(|kv| self.document.nodes[kv[0]].value == key)
             .map(|kv| kv[1])
     }
@@ -593,7 +595,7 @@ impl<'a> Decoder<'a> {
         let document = self.document;
         let mut merged = self.merged.take();
         let mut merge = None;
-        for entry in document.nodes[node].children.chunks_exact(2) {
+        for entry in document.nodes[node].children.as_chunks::<2>().0 {
             if document.is_merge(entry[0]) {
                 merge = Some(entry[1]);
                 continue;
@@ -666,7 +668,7 @@ impl<'a> Decoder<'a> {
         let document = self.document;
         let mut merged = self.merged.take();
         let mut merge = None;
-        for entry in document.nodes[node].children.chunks_exact(2) {
+        for entry in document.nodes[node].children.as_chunks::<2>().0 {
             if document.is_merge(entry[0]) {
                 merge = Some(entry[1]);
                 continue;

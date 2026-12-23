@@ -3,7 +3,7 @@
 /// Go's conversion from `float64` to `int64`. Out-of-range input is implementation-defined in Go;
 /// this follows amd64, which yields the minimum value.
 pub fn f64_to_i64(f: f64) -> i64 {
-    if f >= -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 {
+    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
         f as i64
     } else {
         i64::MIN
@@ -104,6 +104,54 @@ pub fn format_float(f: f64) -> String {
     format!("{mantissa}e{sign}{:02}", exponent.abs())
 }
 
+/// Decodes the body of an interpreted Go string literal, without its surrounding quotes.
+pub fn unescape(s: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c != '\\' {
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let kind = rest.chars().next()?;
+        let (radix, start, len) = match kind {
+            'x' => (16, 1, 2),
+            'u' => (16, 1, 4),
+            'U' => (16, 1, 8),
+            '0'..='7' => (8, 0, 3),
+            _ => {
+                out.push(match kind {
+                    'a' => 7,
+                    'b' => 8,
+                    'f' => 12,
+                    'n' => b'\n',
+                    'r' => b'\r',
+                    't' => b'\t',
+                    'v' => 11,
+                    '\\' => b'\\',
+                    '"' => b'"',
+                    _ => return None,
+                });
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        let digits = rest.get(start..start + len)?;
+        if !digits.chars().all(|c| c.is_digit(radix)) {
+            return None;
+        }
+        let code = u32::from_str_radix(digits, radix).ok()?;
+        rest = &rest[start + len..];
+        if matches!(kind, 'u' | 'U') {
+            out.extend_from_slice(char::from_u32(code)?.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            out.push(u8::try_from(code).ok()?);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// `strconv.Quote`.
 pub fn quote(s: &str) -> String {
     use std::fmt::Write;
@@ -178,6 +226,14 @@ mod tests {
         assert_eq!(format_float(100000.0), "100000");
         assert_eq!(format_float(0.00001), "1e-05");
         assert_eq!(format_float(2.5), "2.5");
+    }
+
+    #[test]
+    fn unescaping() {
+        assert_eq!(unescape(r#"a\"\n\x41\101\u00e9"#).as_deref(), Some("a\"\nAA\u{e9}"));
+        for bad in [r"\", r"\q", r"\x4", r"\xff", r"\ud800", r"\x+1"] {
+            assert_eq!(unescape(bad), None, "{bad}");
+        }
     }
 
     #[test]

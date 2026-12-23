@@ -3,6 +3,7 @@
 
 mod duration;
 pub mod strconv;
+pub mod template;
 mod value;
 pub mod yaml;
 
