@@ -322,7 +322,11 @@ async fn eviction_during_bootstrap_prevents_joining() {
         a.monitor.reachable_members().unwrap().len() == 1
     })
     .await;
-    assert!(timeout(Duration::from_secs(1), events.recv()).await.is_err());
+    assert!(
+        timeout(Duration::from_secs(1), events.recv())
+            .await
+            .is_err()
+    );
     assert_eq!(a.members(), [a.address.as_str()]);
     let initialized = b.monitor.wait_until_initialized();
     let initialized = timeout(Duration::from_millis(100), initialized).await;

@@ -116,7 +116,11 @@ pub(crate) struct View {
 }
 
 impl View {
-    pub(crate) fn new(hosts: Vec<(HostInfo, Presence)>, replica_points: u32, previous: &Self) -> Self {
+    pub(crate) fn new(
+        hosts: Vec<(HostInfo, Presence)>,
+        replica_points: u32,
+        previous: &Self,
+    ) -> Self {
         let mut view = Self::default();
         for (host, presence) in hosts {
             let address = host.address().to_owned();
