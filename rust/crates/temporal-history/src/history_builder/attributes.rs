@@ -20,7 +20,7 @@ pub trait EventAttributes: Sized {
     /// The attributes of an event whose type says it must have them.
     fn of(event: &HistoryEvent) -> Result<&Self> {
         Self::get(event).ok_or_else(|| {
-            Error::Internal(format!(
+            Error::internal(format!(
                 "history event {} has no {} attributes",
                 event.event_id,
                 Self::TYPE.as_str_name()
