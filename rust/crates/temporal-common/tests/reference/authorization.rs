@@ -60,8 +60,8 @@ fn keys_uri(keys: &str) -> &'static str {
 }
 
 pub fn claims(input: &Json) -> Json {
-    let (keys, token, audience, claim, regex): (String, String, String, String, String) =
-        parse(input);
+    // The last one is the text of the claims, for people.
+    let [keys, token, audience, claim, regex, _]: [String; 6] = parse(input);
     let options = KeyOptions {
         uris: vec![keys_uri(&keys).into()],
         ..Default::default()

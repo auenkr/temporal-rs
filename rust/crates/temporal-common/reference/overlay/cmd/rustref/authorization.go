@@ -95,6 +95,27 @@ func (c *cases) authorization() {
 	file := filepath.Join(directory, "keys.json")
 	check(os.WriteFile(file, set, 0o600))
 
+	// The text of the claims is only there to be read in reports of differences.
+	emit := func(kind, header, audience, configured, pattern, text string) {
+		cfg := &config.Authorization{PermissionsClaimName: configured, PermissionsRegex: pattern,
+			JWTKeyProvider: config.JWTKeyProvider{KeySourceURIs: []string{"file://" + file}}}
+		logger := log.NewNoopLogger()
+		provider := authorization.NewDefaultTokenKeyProvider(cfg, logger)
+		result, err := authorization.NewDefaultJWTClaimMapper(provider, cfg, logger).GetClaims(
+			&authorization.AuthInfo{AuthToken: header, Audience: audience})
+		provider.Close()
+		var out any
+		if err == nil {
+			namespaces := object{}
+			for namespace, role := range result.Namespaces {
+				namespaces[namespace] = fmt.Sprintf("Role(%d)", role)
+			}
+			out = []any{result.AuthType, result.Subject, fmt.Sprintf("Role(%d)", result.System), namespaces}
+		}
+		c.emit(kind, []any{string(set), header, audience, configured, pattern, text}, out)
+	}
+	c.claimTexts(ec1, func(header, text string) { emit("claims_text", header, "", "", "", text) })
+
 	type signer struct {
 		id     string
 		method jwt.SigningMethod
@@ -171,22 +192,9 @@ func (c *cases) authorization() {
 			header = pick(c, "", text, "Basic "+text, "Bearer  "+text, "Bearer", "Bearer ", " Bearer "+text)
 		}
 		pattern := pick(c, patterns...)
-		cfg := &config.Authorization{PermissionsClaimName: configured, PermissionsRegex: pattern,
-			JWTKeyProvider: config.JWTKeyProvider{KeySourceURIs: []string{"file://" + file}}}
-		logger := log.NewNoopLogger()
-		provider := authorization.NewDefaultTokenKeyProvider(cfg, logger)
-		result, err := authorization.NewDefaultJWTClaimMapper(provider, cfg, logger).GetClaims(
-			&authorization.AuthInfo{AuthToken: header, Audience: audience})
-		provider.Close()
-		var out any
-		if err == nil {
-			namespaces := object{}
-			for namespace, role := range result.Namespaces {
-				namespaces[namespace] = fmt.Sprintf("Role(%d)", role)
-			}
-			out = []any{result.AuthType, result.Subject, fmt.Sprintf("Role(%d)", result.System), namespaces}
-		}
-		c.emit("claims", []any{string(set), header, audience, configured, pattern}, out)
+		readable, err := json.Marshal(claims)
+		check(err)
+		emit("claims", header, audience, configured, pattern, string(readable))
 	}
 }
 
@@ -206,5 +214,65 @@ func (c *cases) damage(token string) string {
 	default:
 		i := c.IntN(len(token))
 		return token[:i] + string(base64Digits[c.IntN(64)]) + token[i+1:]
+	}
+}
+
+// claimTexts signs claims that no Go program would write, with every form of a time.
+func (c *cases) claimTexts(key *ecdsa.PrivateKey, emit func(token, text string)) {
+	sign := func(header, claims string) {
+		text := jwt.EncodeSegment([]byte(header)) + "." + jwt.EncodeSegment([]byte(claims))
+		signature, err := jwt.SigningMethodES256.Sign(text, key)
+		check(err)
+		emit("Bearer "+text+"."+signature, header+" "+claims)
+	}
+	header := `{"alg":"ES256","kid":"ec1"}`
+	now := time.Now().Unix()
+	times := []string{
+		"0", "-0", "0.0", "-0.0", "0e5", "0.5", "-0.5", "1", "-1", "-1.5", "1e0", "5e-324", "1e-400",
+		fmt.Sprint(now + 7200), fmt.Sprint(now - 7200), fmt.Sprint(now+7200) + ".5", fmt.Sprint(now-7200) + ".5",
+		fmt.Sprint(now+7200) + "e0", fmt.Sprint(now-7200) + "0e-1", "4.1e9", "4.1E+9", "41e8", "4100000000.0", "1e9", "1.0E9",
+		"253402300799", "253402300800", "-62135596800", "-62135596801", "1e18", "9.2e18", "-9.2e18",
+		// Where Go's own epoch makes the sum wrap.
+		"9223371974719178000", "9223371974719179007", "9223371974719179008", "9223371974719180000", "9223371974719181000",
+		// Around the limits of int64 and uint64. The first is the last float64 below 2^63.
+		"9223372036854774784", "9223372036854775295", "9223372036854775296", "9223372036854775807", "9223372036854775808",
+		"9223372036854775809", "9223372036854777856", "9223372036854775807.5", "9.223372036854775807e18",
+		"-9223372036854774784", "-9223372036854775807", "-9223372036854775808", "-9223372036854775809", "-9223372036854777856",
+		"18446744073709551615", "18446744073709551616", "1e19", "-1e19", "1e20", "1e300", "-1e300",
+		"1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "1e309", "-1e309", "1e400", "-1e400",
+		`"1"`, `"4100000000"`, `"4.1e9"`, `"1e300"`, `"NaN"`, `"Infinity"`, `""`, `" "`,
+		"NaN", "nan", "Infinity", "-Infinity", "inf", "null", "true", "false", "[]", "{}", "[4100000000]",
+		"01", "-", "+1", ".5", "1.", "1e", "1e+", "0x10", "1_000", "--1", "",
+	}
+	for _, name := range []string{"exp", "iat", "nbf"} {
+		for _, value := range times {
+			sign(header, `{"sub":"me","`+name+`":`+value+`}`)
+		}
+		sign(header, `{"sub":"me","`+name+`":1,"`+name+`":4100000000}`)
+		sign(header, `{"sub":"me","`+name+`":4100000000,"`+name+`":1}`)
+		sign(header, `{"sub":"me","`+strings.ToUpper(name)+`":"x"}`)
+	}
+	for _, claims := range []string{
+		``, ` `, `null`, `[]`, `1`, `{}`, `{"sub":"me"}`, " \n\t{\"sub\" : \"me\"}\r ", "\ufeff{\"sub\":\"me\"}",
+		`{"sub":"me"}x`, `{"sub":"me"} {`, `{"sub":"me"}{"sub":"you"}`, `{"sub":"me",}`, `{"sub":"me"`, `{sub:"me"}`, `{'sub':'me'}`,
+		`{"sub":"me","sub":"you"}`, `{"sub":"me","SUB":"you"}`, `{"SUB":"me"}`, `{"s\u0075b":"me"}`,
+		`{"sub":"me","x":1e400}`, `{"sub":"me","x":{"y":[-1e400]}}`, `{"sub":"me","x":123456789012345678901234567890}`,
+		`{"sub":"me","x":01}`, `{"sub":"me","x":"\x"}`, `{"sub":"me","x":"\u12"}`, "{\"sub\":\"a\tb\"}", "{\"sub\":\"a\x7fb\"}",
+		`{"sub":"a\u0000b\/"}`, `{"sub":"\ud83d\ude00"}`, `{"sub":"a\ud800b"}`, `{"sub":"a\udc00\ud800"}`, `{"sub":"\ud800\u0041"}`,
+		`{"sub":"\ud800\ud83d\ude00"}`, `{"sub":"\\ud800"}`, `{"sub":"\ud800\n"}`, `{"sub":"\uD800\uDC0"}`,
+		"{\"sub\":\"a\xffb\"}", "{\"sub\":\"\xe2\x82\"}", "{\"sub\":\"\xed\xa0\x80\"}", "{\"sub\":\"\xf0\x9f\x98x\"}", "{\"sub\":\"me\"\xff}",
+		`{"sub":"me","permissions":["a:read"],"permissions":["b:write"]}`, `{"sub":"me","permissions":{"a":"read"}}`,
+		"{\"sub\":\"me\",\"permissions\":[\"\xff:read\",\"\\ud800:admin\"]}",
+		`{"sub":"me","x":` + strings.Repeat("[", 100) + strings.Repeat("]", 100) + `}`,
+		`{"sub":"me","x":` + strings.Repeat("[", 10001) + strings.Repeat("]", 10001) + `}`,
+	} {
+		sign(header, claims)
+	}
+	for _, header := range []string{
+		`{"alg":"ES256","kid":"ec1","x":1e400}`, `{"alg":"ES256","kid":"ec1"}x`, ` {"alg":"ES256","kid":"ec1"} `, `null`, `[]`, ``,
+		`{"alg":"RS256","alg":"ES256","kid":"ec1"}`, `{"ALG":"ES256","kid":"ec1"}`, `{"alg":"es256","kid":"ec1"}`,
+		"{\"alg\":\"ES256\",\"kid\":\"ec1\",\"x\":\"\xff\"}", `{"alg":"ES256","kid":"ec1","x":"\ud800"}`,
+	} {
+		sign(header, `{"sub":"me"}`)
 	}
 }

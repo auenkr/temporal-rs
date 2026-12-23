@@ -114,10 +114,11 @@ fn messages_match_go() {
         ("token_bucket", 5_000),
         ("authorize", 3_000),
         ("claims", 6_000),
+        ("claims_text", 300),
     ];
     let run = |kind: &str, input: &Json| match kind {
         "authorize" => authorization::authorize(input),
-        "claims" => authorization::claims(input),
+        "claims" | "claims_text" => authorization::claims(input),
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);

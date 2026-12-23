@@ -25,7 +25,7 @@ fn same(a: &Json, b: &Json) -> bool {
 
 fn shorten(json: &Json) -> String {
     let text = json.to_string();
-    if text.len() <= 2500 {
+    if text.len() <= 20_000 {
         return text;
     }
     // Both ends, because long inputs start with the part that all cases share.
@@ -74,7 +74,7 @@ pub fn check_with(
         *total += 1;
         if !same(&actual, &case["out"]) {
             *failed += 1;
-            if *failed <= 10 {
+            if *failed <= 60 {
                 println!(
                     "{kind} differs\n  in:   {}\n  Go:   {}\n  Rust: {}",
                     shorten(&case["in"]),
