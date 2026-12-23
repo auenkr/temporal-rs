@@ -65,7 +65,7 @@ impl MetadataManager {
 
     async fn create(
         &self,
-        call: Call<'_'>,
+        call: Call<'_>,
         detail: &Stored<NamespaceDetail>,
         is_global: bool,
     ) -> Result<()> {
