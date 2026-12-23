@@ -282,8 +282,7 @@ fn can_match(
     }
     // Tasks of draining queues have a better priority than any key, so they always pass.
     let min_priority = poller.min_priority();
-    min_priority <= 0
-        || effective_priority <= EFFECTIVE_PRIORITY_FACTOR.wrapping_mul(min_priority)
+    min_priority <= 0 || effective_priority <= EFFECTIVE_PRIORITY_FACTOR.wrapping_mul(min_priority)
 }
 
 impl MatcherData {

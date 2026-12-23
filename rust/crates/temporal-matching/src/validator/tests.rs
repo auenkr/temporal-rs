@@ -116,8 +116,7 @@ impl Fixture {
         });
         let time = Arc::new(EventTimeSource::new());
         time.advance(Duration::HOUR * 1000);
-        let validator =
-            HistoryValidator::new(config, "active", namespaces, history.clone(), time);
+        let validator = HistoryValidator::new(config, "active", namespaces, history.clone(), time);
         Self {
             validator,
             history,
@@ -161,7 +160,9 @@ impl Fixture {
 
     fn set_validated(&self, task: &Arc<AllocatedTaskInfo>, age: Duration) {
         let key = ByAddress(task.clone());
-        self.validator.validated.put(key, self.now() - age.as_nanos());
+        self.validator
+            .validated
+            .put(key, self.now() - age.as_nanos());
     }
 
     fn requests(&self) -> Vec<Request> {

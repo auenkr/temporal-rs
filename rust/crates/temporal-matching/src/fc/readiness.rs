@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, Weak};
 use temporal_common::go::Duration;
 use tokio_util::sync::CancellationToken;
 
-use super::client::{BatchingClient, ConcurrencyClient};
 use super::cleanup::Cleanup;
+use super::client::{BatchingClient, ConcurrencyClient};
 use super::concurrency::{ConcurrencyLimiter, Wait};
 use super::local::{LocalLimiter, on_timer};
 use super::{Callback, Config, FlowControlled, LimiterConfig, LimiterKind, Tx, WakePriority};
@@ -139,11 +139,7 @@ impl Readiness {
             };
             Self {
                 time,
-                client: BatchingClient::new(
-                    client,
-                    config.client_batcher.get(),
-                    Box::new(on_hint),
-                ),
+                client: BatchingClient::new(client, config.client_batcher.get(), Box::new(on_hint)),
                 config,
                 shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
                 hasher: RandomState::new(),

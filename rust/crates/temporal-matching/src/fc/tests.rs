@@ -60,8 +60,9 @@ fn callback() -> Callback {
     Calls::default().callback("ignored")
 }
 
-type Batch =
-    dyn Fn(BatchRequest, Option<Instant>) -> BoxFuture<'static, Result<BatchResponse>> + Send + Sync;
+type Batch = dyn Fn(BatchRequest, Option<Instant>) -> BoxFuture<'static, Result<BatchResponse>>
+    + Send
+    + Sync;
 
 /// Passes calls of `wait` to the test, which sees from the channel for the reply whether the call
 /// was canceled.

@@ -34,9 +34,7 @@ impl Default for LocalLimiter {
 impl LocalLimiter {
     /// Whether a new limiter would behave the same: it admits nothing, everything, or a full burst.
     pub(super) fn is_droppable(&self, now: i64) -> bool {
-        self.params.never()
-            || !self.params.limited()
-            || self.ready.delay(now) <= -self.params.burst
+        self.params.never() || !self.params.limited() || self.ready.delay(now) <= -self.params.burst
     }
 
     /// The number of waiters to wake, and if there are more, when to wake the next one. Does not

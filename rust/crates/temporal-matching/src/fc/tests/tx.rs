@@ -462,7 +462,14 @@ async fn limiters_are_sorted() {
         concurrency("b"),
         local_limiter("a", Params::NO_LIMIT),
     ];
-    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
         let task = TestTask {
             limiters: order.map(|i| limiters[i].clone()).to_vec(),
             ..concurrency_task()

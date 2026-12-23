@@ -146,10 +146,7 @@ impl QueueKey {
             QueueVersion::Unversioned => self.partition.rpc_name(),
             QueueVersion::VersionSet(set) => format!("{PREFIX}{name}/{set}:{id}"),
             QueueVersion::BuildId(build_id) => {
-                format!(
-                    "{PREFIX}{name}/{}#{id}",
-                    URL_SAFE.encode(&**build_id)
-                )
+                format!("{PREFIX}{name}/{}#{id}", URL_SAFE.encode(&**build_id))
             }
             QueueVersion::Deployment {
                 name: deployment,

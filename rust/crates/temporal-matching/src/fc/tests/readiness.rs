@@ -212,8 +212,7 @@ async fn callbacks_can_use_the_cache() {
 #[tokio::test]
 async fn stop_clears_registrations() {
     let (readiness, _) = with_events();
-    let limiters =
-        ["1", "2"].map(|ns| readiness.test_limiter(LimiterKind::Concurrency, ns, "key"));
+    let limiters = ["1", "2"].map(|ns| readiness.test_limiter(LimiterKind::Concurrency, ns, "key"));
     let waiter = callback();
     for limiter in &limiters {
         register(limiter, Some(&waiter), 10);

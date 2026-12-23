@@ -13,9 +13,7 @@ use tonic::metadata::{MetadataMap, MetadataValue};
 
 use crate::clock::{NANOS_PER_MILLI, proto_nanos};
 use crate::error::Result;
-use crate::fc::{
-    Callback, CheckError, FlowControlled, Limiter, LimiterConfig, Readiness, Tx,
-};
+use crate::fc::{Callback, CheckError, FlowControlled, Limiter, LimiterConfig, Readiness, Tx};
 use crate::limiter::Params;
 use crate::rate_limits::RateLimits;
 use crate::task::{EFFECTIVE_PRIORITY_FACTOR, Task};
@@ -105,7 +103,9 @@ impl FcManager {
         // tasks.
         if self.queue_type == TaskQueueType::Activity
             && task.event().is_some()
-            && task.event_data().is_none_or(|data| data.component_ref.is_empty())
+            && task
+                .event_data()
+                .is_none_or(|data| data.component_ref.is_empty())
             && let Some((limit, config_version)) = (self.concurrency_limit)()?
         {
             limiters.push(Limiter {
@@ -242,7 +242,12 @@ impl FcManager {
         let task_queue =
             TaskQueueFamily::unchecked("nsid", "tq").task_queue(TaskQueueType::Activity);
         let no_limit = Box::new(|| Ok(None));
-        Self::new(&task_queue.root_partition(), rate_limits, readiness, no_limit)
+        Self::new(
+            &task_queue.root_partition(),
+            rate_limits,
+            readiness,
+            no_limit,
+        )
     }
 }
 
@@ -403,7 +408,10 @@ mod tests {
         assert_eq!(configs, [4, 0]);
         let of_component = limiters(b"activity ref");
         assert_eq!(of_component.len(), 1);
-        assert!(matches!(of_component[0].config, LimiterConfig::LocalRate(_)));
+        assert!(matches!(
+            of_component[0].config,
+            LimiterConfig::LocalRate(_)
+        ));
 
         manager.concurrency_limit = Box::new(|| Err(Error::unavailable("no user data")));
         assert_eq!(manager.grant_eager_tokens(None, 1), 0);

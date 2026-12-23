@@ -46,7 +46,9 @@ fn some_error() -> Error {
     Error::internal("some error")
 }
 
-fn sync_task(forward_info: Option<TaskForwardInfo>) -> (Arc<Task>, oneshot::Receiver<TaskResponse>) {
+fn sync_task(
+    forward_info: Option<TaskForwardInfo>,
+) -> (Arc<Task>, oneshot::Receiver<TaskResponse>) {
     let (task, reply) = Task::for_sync_match(TaskInfo::default(), forward_info);
     (Arc::new(task), reply)
 }
@@ -801,7 +803,10 @@ async fn queries_do_not_acquire_sessions() {
 
 #[tokio::test(start_paused = true)]
 async fn poll_forwarders_skip_flow_control() {
-    for kind in [PollForwarderKind::Parent, PollForwarderKind::PriorityBacklog] {
+    for kind in [
+        PollForwarderKind::Parent,
+        PollForwarderKind::PriorityBacklog,
+    ] {
         let f = Fixture::new();
         f.limit_queue(0.0, 0);
         let forwarder = f.start_poll_forwarder(kind).await;
@@ -882,9 +887,8 @@ async fn random_operations() {
                             }
                         } else {
                             let poller = Poller::internal(PollerKind::ParentForwarder);
-                            let matched = data
-                                .enqueue_poller_and_wait(poller, stop.cancelled())
-                                .await;
+                            let matched =
+                                data.enqueue_poller_and_wait(poller, stop.cancelled()).await;
                             if let Ok(PollMatch::Task(task)) = matched {
                                 other.clock.sleep(delay).await;
                                 task.finish_forward(Ok(ForwardReply::None), &[]);

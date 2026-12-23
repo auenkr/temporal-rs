@@ -387,8 +387,7 @@ impl Matcher {
 
     fn drop_invalid(&self, matched: MatchedTask) {
         let info = matched.task().event();
-        let is_expired =
-            info.is_some_and(|info| validator::is_expired(info, &*self.parts.time));
+        let is_expired = info.is_some_and(|info| validator::is_expired(info, &*self.parts.time));
         matched.discard(if is_expired {
             DropReason::ExpiredMemory
         } else {
@@ -844,7 +843,11 @@ impl Matcher {
             call: (!is_local).then(|| call.clone()),
         };
         let matched = if no_wait {
-            self.data.match_poller_immediately(poller).ok().flatten().map(PollMatch::Task)
+            self.data
+                .match_poller_immediately(poller)
+                .ok()
+                .flatten()
+                .map(PollMatch::Task)
         } else {
             let has_ended = async {
                 tokio::select! {

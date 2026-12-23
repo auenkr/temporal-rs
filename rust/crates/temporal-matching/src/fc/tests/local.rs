@@ -1,4 +1,4 @@
-use temporal_common::clock::{self, Timer, TimeSource};
+use temporal_common::clock::{self, TimeSource, Timer};
 
 use super::*;
 

@@ -24,8 +24,11 @@ use crate::error::{Error, Result};
 /// The service that owns the slots of concurrency limiters. Dropping a future cancels the call.
 #[async_trait]
 pub trait ConcurrencyClient: Send + Sync {
-    async fn batch(&self, request: BatchRequest, deadline: Option<Instant>)
-    -> Result<BatchResponse>;
+    async fn batch(
+        &self,
+        request: BatchRequest,
+        deadline: Option<Instant>,
+    ) -> Result<BatchResponse>;
 
     /// A long poll that returns when some waiters should try to reserve.
     async fn wait(&self, request: WaitRequest) -> Result<WaitResponse>;
@@ -97,10 +100,7 @@ impl BatchingClient {
     }
 }
 
-async fn before<T>(
-    deadline: Option<Instant>,
-    call: impl Future<Output = Result<T>>,
-) -> Result<T> {
+async fn before<T>(deadline: Option<Instant>, call: impl Future<Output = Result<T>>) -> Result<T> {
     let Some(deadline) = deadline else {
         return call.await;
     };
@@ -156,15 +156,13 @@ async fn apply_batch(
     let expected = (merged.reserve_slots.len(), merged.commit_slots.len());
     let (namespace_id, key) = (merged.namespace_id.clone(), merged.key.clone());
     let call = headers::scope::scope(headers, client.batch(merged, deadline));
-    let result = before(deadline, call)
-        .await
-        .and_then(|r| {
-            if (r.reserve_success.len(), r.commit_success.len()) == expected {
-                Ok(r)
-            } else {
-                Err(invalid_response())
-            }
-        });
+    let result = before(deadline, call).await.and_then(|r| {
+        if (r.reserve_success.len(), r.commit_success.len()) == expected {
+            Ok(r)
+        } else {
+            Err(invalid_response())
+        }
+    });
     let response = match result {
         Ok(response) => response,
         Err(error) => return vec![Err(error); counts.len()],
@@ -403,7 +401,10 @@ mod tests {
         let returned = error.clone();
         let client = fake(move |_| Err(returned.clone()));
         let items = vec![item(BatchRequest::default()), item(BatchRequest::default())];
-        assert_eq!(apply(&client, items).await, [Err(error.clone()), Err(error)]);
+        assert_eq!(
+            apply(&client, items).await,
+            [Err(error.clone()), Err(error)]
+        );
     }
 
     #[tokio::test]
@@ -456,7 +457,10 @@ mod tests {
             .map(|(r, _)| (&*r.namespace_id, &*r.key))
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, [("ns", "first"), ("ns", "second"), ("other", "first")]);
+        assert_eq!(
+            keys,
+            [("ns", "first"), ("ns", "second"), ("other", "first")]
+        );
     }
 
     #[tokio::test]

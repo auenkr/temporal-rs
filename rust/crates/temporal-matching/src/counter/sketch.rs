@@ -118,11 +118,7 @@ impl CountMinSketch {
             .map(|(_, cell)| self.cells[*cell])
             .min()
             .unwrap_or(0);
-        let pass = base.max(
-            self.base
-                .wrapping_add(i64::from(lowest))
-                .wrapping_add(inc),
-        );
+        let pass = base.max(self.base.wrapping_add(i64::from(lowest)).wrapping_add(inc));
         self.raise(&cells, pass);
         pass
     }

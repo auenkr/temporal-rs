@@ -347,7 +347,10 @@ impl Task {
         let owner = if !data.component_ref.is_empty() {
             let stripped = strip_component_ref_namespace(&data.component_ref).ok()?;
             Owner::ComponentRef(stripped.into())
-        } else if matches!(queue_type, TaskQueueType::Activity | TaskQueueType::Workflow) {
+        } else if matches!(
+            queue_type,
+            TaskQueueType::Activity | TaskQueueType::Workflow
+        ) {
             Owner::WorkflowEvent(WorkflowEventOwner {
                 workflow_id: data.workflow_id.clone(),
                 run_id: data.run_id.clone(),
@@ -507,8 +510,8 @@ impl Drop for MatchedTask {
 
 #[cfg(test)]
 mod tests {
-    use prost::bytes::Bytes;
     use prost::Message;
+    use prost::bytes::Bytes;
     use temporal_common::clock::EventTimeSource;
     use temporal_proto::temporal::server::api::persistence::v1::{
         ChasmComponentRef, VersionedTransition,

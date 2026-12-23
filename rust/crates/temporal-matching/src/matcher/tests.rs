@@ -12,7 +12,9 @@ use temporal_common::headers::caller_type;
 use temporal_common::metrics::Capture;
 use temporal_common::tqid::TaskQueueFamily;
 use temporal_dynamicconfig::{Collection, MemoryClient, keys};
-use temporal_proto::temporal::api::common::v1::{Payload as DataPayload, Payloads, WorkflowExecution};
+use temporal_proto::temporal::api::common::v1::{
+    Payload as DataPayload, Payloads, WorkflowExecution,
+};
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentOptions;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use temporal_proto::temporal::api::session::v1::{SingleSessionOptions, WorkerSessionOptions};
@@ -394,11 +396,7 @@ impl Fixture {
         self.add_info(self.info(id, StdDuration::ZERO), done)
     }
 
-    fn add_info(
-        &self,
-        info: AllocatedTaskInfo,
-        done: &UnboundedSender<TaskOutcome>,
-    ) -> Arc<Task> {
+    fn add_info(&self, info: AllocatedTaskInfo, done: &UnboundedSender<TaskOutcome>) -> Arc<Task> {
         let done = done.clone();
         let task = Task::from_backlog(Arc::new(info), move |_, response| {
             let _ = done.send(response.outcome);
@@ -558,14 +556,22 @@ async fn validator_drops_with_a_reason() {
 #[tokio::test(start_paused = true)]
 async fn validator_batches_are_dropped_or_reprocessed() {
     // Neither needs nor uses tokens of the rate limit.
-    for (is_valid, rate) in [(false, None), (true, None), (false, Some(0.0)), (true, Some(1.0))] {
+    for (is_valid, rate) in [
+        (false, None),
+        (true, None),
+        (false, Some(0.0)),
+        (true, Some(1.0)),
+    ] {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let validator = TestValidator::new(move |_| {
             count.fetch_add(1, SeqCst);
             is_valid
         });
-        let f = Setup::new(root()).validator(validator).batch_size(3).build();
+        let f = Setup::new(root())
+            .validator(validator)
+            .batch_size(3)
+            .build();
         if let Some(rate) = rate {
             f.limit_rate(rate);
         }
@@ -766,7 +772,10 @@ async fn child_forwards_offers() {
         assert_eq!(info.origin_partition, child().rpc_name());
         assert_eq!(info.task_source(), TaskSource::History);
         let latencies = f.metrics.named("task_dispatch_latency");
-        assert_eq!(latencies.len(), usize::from(want == SyncMatchOutcome::Success));
+        assert_eq!(
+            latencies.len(),
+            usize::from(want == SyncMatchOutcome::Success)
+        );
         if let Some(latency) = latencies.first() {
             assert_eq!(latency.tags["forwarded"], "true");
             assert_eq!(latency.tags["source"], "History");
@@ -850,7 +859,10 @@ async fn root_waits_only_for_forwarded_backlog_tasks() {
     for forward_info in [None, forwarded_from_child(TaskSource::History)] {
         let f = Setup::new(root()).start().await;
         let offered = f.offer(forward_info).await;
-        assert_eq!(offered, Offered::not_matched(SyncMatchOutcome::NoPoller, None));
+        assert_eq!(
+            offered,
+            Offered::not_matched(SyncMatchOutcome::NoPoller, None)
+        );
     }
 
     let f = Setup::new(root()).start().await;
@@ -860,7 +872,10 @@ async fn root_waits_only_for_forwarded_backlog_tasks() {
     assert!(!offer.is_finished());
     f.poll().await.finish(Ok(()));
     let offered = offer.await.unwrap();
-    assert_eq!(offered, Offered::not_matched(SyncMatchOutcome::Success, None));
+    assert_eq!(
+        offered,
+        Offered::not_matched(SyncMatchOutcome::Success, None)
+    );
 
     // The errors of a request that ends and of a queue that closes.
     let (task, reply) = f.sync_task(backlog_task());
@@ -918,10 +933,19 @@ async fn metrics_of_offered_tasks() {
             None => matched.finish(Ok(())),
         }
         let offered = offer.await.unwrap();
-        assert_eq!(offered, Offered::not_matched(SyncMatchOutcome::Success, None));
-        assert_eq!(f.poll_successes(), (usize::from(dropped.is_none()), want_sync));
+        assert_eq!(
+            offered,
+            Offered::not_matched(SyncMatchOutcome::Success, None)
+        );
+        assert_eq!(
+            f.poll_successes(),
+            (usize::from(dropped.is_none()), want_sync)
+        );
         let drops = f.metrics.named("tasks_dropped");
-        let reasons: Vec<_> = drops.iter().map(|drop| drop.tags["reason"].clone()).collect();
+        let reasons: Vec<_> = drops
+            .iter()
+            .map(|drop| drop.tags["reason"].clone())
+            .collect();
         let want: Vec<_> = dropped.iter().map(|reason| reason.as_str()).collect();
         assert_eq!(reasons, want);
         assert_eq!(f.count("remote_to_local_matches"), 1);
@@ -1035,13 +1059,21 @@ async fn forwarders_back_off_independently() {
             let TaskOutcome::Forwarded(result) = outcome else {
                 panic!("{outcome:?}");
             };
-            let want = if round == 0 { Err(throttled()) } else { Ok(ForwardReply::None) };
+            let want = if round == 0 {
+                Err(throttled())
+            } else {
+                Ok(ForwardReply::None)
+            };
             assert_eq!(result, want);
         }
         // The first retry comes after at most a second.
         sleep(StdDuration::from_millis(1002)).await;
         settle().await;
-        assert_eq!(f.matcher.data.waiting(), (0, WORKERS + 1), "with the validator");
+        assert_eq!(
+            f.matcher.data.waiting(),
+            (0, WORKERS + 1),
+            "with the validator"
+        );
     }
 }
 
@@ -1086,7 +1118,8 @@ async fn polls_of_an_assigned_session_are_not_forwarded() {
         partition: 2,
         priority: 3,
     };
-    f.matcher.update_remote_priority_backlogs(HashSet::from([backlog]));
+    f.matcher
+        .update_remote_priority_backlogs(HashSet::from([backlog]));
     settle().await;
     assert_eq!(f.matcher.data.waiting(), (1, 0), "the forwarder waits");
 
@@ -1106,7 +1139,8 @@ async fn session_polls_that_do_not_wait_are_not_forwarded() {
             partition: 2,
             priority: 1,
         };
-        f.matcher.update_remote_priority_backlogs(HashSet::from([backlog]));
+        f.matcher
+            .update_remote_priority_backlogs(HashSet::from([backlog]));
         settle().await;
         assert_ne!(f.matcher.data.waiting().0, 0);
         let metadata = PollMetadata {
@@ -1336,7 +1370,11 @@ async fn polls_that_wait_for_an_acquisition_keep_their_deadline() {
             waiting.canceled.cancel();
         }
         assert!(waiter.await.unwrap().unwrap().is_none());
-        let want = if is_canceled { StdDuration::ZERO } else { limit };
+        let want = if is_canceled {
+            StdDuration::ZERO
+        } else {
+            limit
+        };
         assert_elapsed(start, want);
         if !is_assigned {
             assert!(!owner.is_finished());
@@ -1457,7 +1495,10 @@ async fn polls_go_to_backlogs_with_a_higher_priority() {
     f.matcher.update_remote_priority_backlogs(backlogs(&[2, 3]));
     assert_eq!(started_token(poll.await.unwrap()), b"token");
     let request = recv(&mut requests).await;
-    assert_eq!(request.poll_request.unwrap().task_queue.unwrap().name, "/_sys/tq/3");
+    assert_eq!(
+        request.poll_request.unwrap().task_queue.unwrap().name,
+        "/_sys/tq/3"
+    );
     assert_eq!(f.count("priority_backlog_forwarded"), 1);
 
     // Local tasks with the same priority go first.

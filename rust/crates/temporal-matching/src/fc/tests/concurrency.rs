@@ -1,8 +1,6 @@
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
-use temporal_proto::temporal::server::api::taskqueue::v1::slot_owner::{
-    Owner, WorkflowEventOwner,
-};
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
+use temporal_proto::temporal::server::api::taskqueue::v1::slot_owner::{Owner, WorkflowEventOwner};
 
 use super::*;
 use crate::error::{Error, ErrorKind};

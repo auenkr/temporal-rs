@@ -35,8 +35,11 @@ pub fn is_expired(task: &AllocatedTaskInfo, time: &dyn TimeSource) -> bool {
 pub trait TaskValidator: Send + Sync {
     /// Returns false if the task can be dropped, because it has expired, or was completed or timed
     /// out. Returns true if it is needed or that cannot be found out.
-    async fn maybe_validate(&self, task: &Arc<AllocatedTaskInfo>, queue_type: TaskQueueType)
-    -> bool;
+    async fn maybe_validate(
+        &self,
+        task: &Arc<AllocatedTaskInfo>,
+        queue_type: TaskQueueType,
+    ) -> bool;
 }
 
 /// Tells tasks apart that have the same ID, which come from different queues after a redirect.
