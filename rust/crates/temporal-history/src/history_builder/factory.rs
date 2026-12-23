@@ -1,5 +1,6 @@
 //! Events whose attributes are not a plain copy of the caller's values (`event_factory.go`).
 
+use temporal_common::payload;
 use temporal_proto::temporal::api::command::v1 as command;
 use temporal_proto::temporal::api::common::v1::callback::Variant;
 use temporal_proto::temporal::api::common::v1::{
@@ -11,9 +12,8 @@ use temporal_proto::temporal::api::workflow::v1::ResetPoints;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
 
 use super::HistoryBuilder;
-use crate::shared::payload;
 use crate::shared::worker_versioning::override_to_v32;
-use crate::time::{self, Time, to_proto};
+use crate::time::{self, Time, to_proto_timestamp};
 
 impl HistoryBuilder {
     /// `first_run_id` is the first run of the chain of continue-as-new, cron and retry runs.
@@ -132,9 +132,9 @@ impl HistoryBuilder {
             history::WorkflowExecutionTimeSkippingTransitionedEventAttributes {
                 target_time: target
                     .filter(|target| !time::is_zero(*target))
-                    .map(|target| to_proto(target.max(now))),
+                    .map(|target| to_proto_timestamp(target.max(now))),
                 disabled_after_fast_forward,
-                wall_clock_time: Some(to_proto(now)),
+                wall_clock_time: Some(to_proto_timestamp(now)),
             },
             now,
         );
