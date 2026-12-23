@@ -105,8 +105,17 @@ mod tests {
         let read = |json: &[u8]| from_slice::<String>(json).unwrap();
         assert_eq!(read(b"\"a\xff\xe2\x82\""), "a\u{fffd}\u{fffd}\u{fffd}");
         assert_eq!(read(br#""\ud83d\ude00\\ud800""#), "\u{1f600}\\ud800");
-        assert_eq!(read(br#""\ud800\ud83d\ude00\udc00\n""#), "\u{fffd}\u{1f600}\u{fffd}\n");
-        for invalid in [&br#""\"#[..], br#""\ud80"#, br#""\ud800"#, b"\"\\\xff\"", b"1x"] {
+        assert_eq!(
+            read(br#""\ud800\ud83d\ude00\udc00\n""#),
+            "\u{fffd}\u{1f600}\u{fffd}\n"
+        );
+        for invalid in [
+            &br#""\"#[..],
+            br#""\ud80"#,
+            br#""\ud800"#,
+            b"\"\\\xff\"",
+            b"1x",
+        ] {
             assert!(from_slice::<serde_json::Value>(invalid).is_err());
         }
         assert_eq!(from_start::<u8>(b" 1 x").unwrap(), 1);
