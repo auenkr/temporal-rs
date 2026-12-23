@@ -21,19 +21,16 @@ pub fn run(kind: &str, input: &Json) -> Json {
         "duration" => duration(input),
         "duration_text" => {
             let text = input.as_str().unwrap();
-            let parsers: [fn(&str) -> Result<Duration, ParseDurationError>; 4] = [
-                Duration::parse,
-                timestamp::parse_duration,
-                timestamp::parse_duration_default_days,
-                timestamp::parse_duration_default_seconds,
-            ];
-            parsers
-                .map(|parse| match parse(text) {
-                    Ok(duration) => json!(duration.0),
-                    Err(error) => json!(error.to_string()),
-                })
-                .into_iter()
-                .collect()
+            let describe = |result: Result<Duration, ParseDurationError>| match result {
+                Ok(duration) => json!(duration.0),
+                Err(error) => json!(error.to_string()),
+            };
+            json!([
+                describe(Duration::parse(text)),
+                describe(timestamp::parse_duration(text)),
+                describe(timestamp::parse_duration_default_days(text)),
+                describe(timestamp::parse_duration_default_seconds(text)),
+            ])
         }
         "proto_duration" => {
             let (seconds, nanos) = parse(input);
