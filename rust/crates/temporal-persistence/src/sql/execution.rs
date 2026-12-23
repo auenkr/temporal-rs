@@ -29,8 +29,8 @@ impl SqlExecutionStore {
 
     /// Go appends history before the transaction, so that a failed write leaves only garbage
     /// nodes, never missing ones.
-    async fn append_all(&self, batches: &[&[AppendHistoryNodesRequest]]) -> Result<()> {
-        for request in batches.iter().copied().flatten() {
+    async fn append_all(&self, requests: &[AppendHistoryNodesRequest]) -> Result<()> {
+        for request in requests {
             self.append_nodes(request).await?;
         }
         Ok(())
@@ -569,7 +569,7 @@ impl ExecutionStore for SqlExecutionStore {
         &self,
         request: &CreateWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.append_all(&[&request.new_workflow_new_events]).await?;
+        self.append_all(&request.new_workflow_new_events).await?;
         shard_locked!(self, "CreateWorkflowExecution", request, |tx| create_tx(
             tx, request
         ))
@@ -579,11 +579,8 @@ impl ExecutionStore for SqlExecutionStore {
         &self,
         request: &UpdateWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.append_all(&[
-            &request.update_workflow_new_events,
-            &request.new_workflow_new_events,
-        ])
-        .await?;
+        self.append_all(&request.update_workflow_new_events).await?;
+        self.append_all(&request.new_workflow_new_events).await?;
         shard_locked!(self, "UpdateWorkflowExecution", request, |tx| update_tx(
             tx, request
         ))
@@ -593,12 +590,9 @@ impl ExecutionStore for SqlExecutionStore {
         &self,
         request: &ConflictResolveWorkflowExecutionRequest,
     ) -> Result<()> {
-        self.append_all(&[
-            &request.current_workflow_new_events,
-            &request.reset_workflow_new_events,
-            &request.new_workflow_new_events,
-        ])
-        .await?;
+        self.append_all(&request.current_workflow_new_events).await?;
+        self.append_all(&request.reset_workflow_new_events).await?;
+        self.append_all(&request.new_workflow_new_events).await?;
         shard_locked!(self, "ConflictResolveWorkflowExecution", request, |tx| {
             conflict_resolve_tx(tx, request)
         })

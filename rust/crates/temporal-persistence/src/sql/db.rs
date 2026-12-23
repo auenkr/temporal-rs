@@ -177,7 +177,6 @@ macro_rules! __sql_args {
 }
 pub use crate::__sql_args as args;
 
-#[derive(Debug)]
 pub enum Row {
     Postgres(PgRow),
     MySql(MySqlRow),
