@@ -109,10 +109,7 @@ impl Chain {
         }
         let name = call.namespace.clone()?;
         let metrics = self.metrics.with_tags(&[
-            tags::operation(&format!(
-                "DCRedirection{}",
-                api::method_name(call.method)
-            )),
+            tags::operation(&format!("DCRedirection{}", api::method_name(call.method))),
             tags::service_role(DC_REDIRECTION_ROLE_TAG_VALUE),
         ]);
         let start = tokio::time::Instant::now();
@@ -123,9 +120,10 @@ impl Chain {
             follow: false,
         };
         if self.policy.mode != Mode::Off {
-            goal = self
-                .policy
-                .target(call.method, &*self.namespaces.registry.by_name(&name).await?);
+            goal = self.policy.target(
+                call.method,
+                &*self.namespaces.registry.by_name(&name).await?,
+            );
         }
         let mut result = self.send(call, request, target, &goal.cluster).await;
         if goal.follow
