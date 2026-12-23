@@ -3,9 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use temporal_common::go;
 use temporal_common::headers::current_caller;
 use temporal_common::metrics::{Handler, defs, tags};
-use temporal_common::go;
 use temporal_dynamicconfig::{Global, Property};
 
 use super::calls::{Call, Interceptor};
@@ -122,7 +122,9 @@ mod tests {
         let call = Call::new("AddHistoryTasks").shard(1).run("workflow", "run");
         let result: Result<()> = scope::with_caller(
             caller,
-            calls(&metrics).run(call, || async { Err(PersistenceError::DataLoss("lost".into())) }),
+            calls(&metrics).run(call, || async {
+                Err(PersistenceError::DataLoss("lost".into()))
+            }),
         )
         .await;
         assert!(result.is_err());

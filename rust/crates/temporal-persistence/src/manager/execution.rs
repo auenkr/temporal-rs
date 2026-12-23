@@ -763,9 +763,7 @@ impl ExecutionManager {
             .shard(request.shard_id)
             .run(&run.workflow_id, &run.run_id);
         self.calls
-            .run(call, || {
-                self.store.set_workflow_execution(&store_request)
-            })
+            .run(call, || self.store.set_workflow_execution(&store_request))
             .await
     }
 
@@ -779,9 +777,7 @@ impl ExecutionManager {
             .shard(request.shard_id)
             .run(&request.workflow_id, &request.run_id);
         self.calls
-            .run(call, || {
-                self.read_workflow_execution(&request)
-            })
+            .run(call, || self.read_workflow_execution(&request))
             .await
     }
 
@@ -818,9 +814,7 @@ impl ExecutionManager {
             .shard(request.shard_id)
             .run(&request.workflow_id, &request.run_id);
         self.calls
-            .run(call, || {
-                self.store.delete_workflow_execution(&request)
-            })
+            .run(call, || self.store.delete_workflow_execution(&request))
             .await
     }
 
@@ -853,9 +847,7 @@ impl ExecutionManager {
             .run(&request.workflow_id, &request.run_id);
         let response = self
             .calls
-            .run(call, || {
-                self.store.get_current_execution(&request)
-            })
+            .run(call, || self.store.get_current_execution(&request))
             .await
             .map_err(|e| match e {
                 PersistenceError::NotFound(_) => PersistenceError::NotFound(format!(
