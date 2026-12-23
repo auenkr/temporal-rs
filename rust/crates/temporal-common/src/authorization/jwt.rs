@@ -1,12 +1,18 @@
 //! Claims from JSON web tokens.
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine, alphabet, engine::GeneralPurpose, engine::general_purpose::NO_PAD};
 use chrono::Utc;
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::{AuthInfo, ClaimMapper, Claims, KeySet, Role};
-use crate::error::ServiceError;
+use crate::{error::ServiceError, go::regexp};
+
+/// Like Go this ignores unused bits at the end.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    NO_PAD.with_decode_allow_trailing_bits(true),
+);
 
 /// Reads permissions like `my-namespace:write` or `temporal-system:admin` from a claim of the
 /// token, which must have a valid signature.
@@ -21,7 +27,7 @@ impl JwtClaimMapper {
     /// otherwise must have groups named `namespace` and `role`; if not, it is ignored with a
     /// warning.
     pub fn new(keys: KeySet, permissions_claim: &str, permissions_regex: &str) -> Self {
-        let regex = match Regex::new(permissions_regex) {
+        let regex = match regexp::compile(permissions_regex) {
             _ if permissions_regex.is_empty() => None,
             Ok(regex) => {
                 let has = |group| regex.capture_names().flatten().any(|name| name == group);
@@ -129,7 +135,7 @@ fn parse(
     else {
         return Err("token contains an invalid number of segments".into());
     };
-    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|e| e.to_string());
+    let decode = |part: &str| BASE64.decode(part).map_err(|e| e.to_string());
     let object = |part: &str| -> Result<Map<String, Value>, String> {
         serde_json::from_slice(&decode(part)?).map_err(|e| e.to_string())
     };

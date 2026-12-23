@@ -1,7 +1,11 @@
 //! Compares with the Go server. `.github/workflows/common-compat.yml` creates the cases.
 
+#[path = "reference/authorization.rs"]
+mod authorization;
 #[path = "reference/cases.rs"]
 mod cases;
+#[path = "reference/messages.rs"]
+mod messages;
 #[path = "reference/numbers.rs"]
 mod numbers;
 
@@ -90,6 +94,32 @@ fn numbers_match_go() {
         ("cron", 5_000),
     ];
     cases::check("NUMBERS_CASES", &expected, numbers::run);
+}
+
+#[test]
+#[ignore = "needs cases from the Go server"]
+fn messages_match_go() {
+    let expected = [
+        ("status", 19_000),
+        ("error_text", 5_000),
+        ("client_version", 5_000),
+        ("experiment", 5_000),
+        ("propagate", 5_000),
+        ("principal", 5_000),
+        ("payload", 5_000),
+        ("payload_merge", 5_000),
+        ("json_value", 5_000),
+        ("truncate", 5_000),
+        ("task_token", 5_000),
+        ("token_bucket", 5_000),
+        ("authorize", 3_000),
+        ("claims", 6_000),
+    ];
+    cases::check("MESSAGES_CASES", &expected, |kind, input| match kind {
+        "authorize" => authorization::authorize(input),
+        "claims" => authorization::claims(input),
+        _ => messages::run(kind, input),
+    });
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

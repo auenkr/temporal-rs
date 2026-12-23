@@ -172,8 +172,11 @@ pub fn propagate(incoming: &MetadataMap, outgoing: &mut MetadataMap) {
             outgoing.insert(name, value);
         }
     }
-    // Never mixes parts of two principals.
-    if get_principal(outgoing).is_none() {
+    // Never mixes parts of two principals. Empty headers count too.
+    let has_principal = outgoing.contains_key(PRINCIPAL_TYPE)
+        || outgoing.contains_key(PRINCIPAL_NAME)
+        || outgoing.contains_key(PRINCIPAL_AUTH_CONTEXT);
+    if !has_principal {
         for name in [PRINCIPAL_TYPE, PRINCIPAL_NAME] {
             if let Some(value) = incoming.get(name) {
                 outgoing.insert(name, value.clone());
