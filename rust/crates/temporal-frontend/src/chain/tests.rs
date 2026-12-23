@@ -46,10 +46,10 @@ async fn present(
         .unwrap_err()
 }
 
-const NO_MASK: (&str, temporal_dynamicconfig::Value) = (
-    keys::FRONTEND_MASK_INTERNAL_ERROR_DETAILS.key(),
-    temporal_dynamicconfig::Value::Bool(false),
-);
+fn no_mask() -> (&'static str, temporal_dynamicconfig::Value) {
+    (keys::FRONTEND_MASK_INTERNAL_ERROR_DETAILS.key(),
+        temporal_dynamicconfig::Value::Bool(false))
+}
 
 #[tokio::test(start_paused = true)]
 async fn passes_requests_to_the_handler() {
@@ -313,7 +313,7 @@ async fn masks_unexpected_errors() {
     }
     let status = present(&[], ServiceError::not_found("Not found message")).await;
     assert_eq!(status.message(), "Not found message");
-    let status = present(&[NO_MASK], ServiceError::internal("Internal message")).await;
+    let status = present(&[no_mask()], ServiceError::internal("Internal message")).await;
     assert_eq!(status.message(), "Internal message");
 }
 
@@ -322,7 +322,7 @@ async fn masks_unexpected_errors() {
 async fn truncates_long_messages() {
     let limit = 4000;
     let settings = [
-        NO_MASK,
+        no_mask(),
         (keys::MAX_SERVICE_ERROR_MESSAGE_LENGTH.key(), 4000.into()),
     ];
     for message in ["short error".to_owned(), "a".repeat(limit)] {
@@ -344,7 +344,7 @@ async fn truncates_long_messages() {
 #[tokio::test]
 async fn turns_panics_into_errors() {
     let (chain, capture) = Setup {
-        config: config(&[NO_MASK]),
+        config: config(&[no_mask()]),
         ..Default::default()
     }
     .chain();

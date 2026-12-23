@@ -65,7 +65,10 @@ impl NamespacePersistence for Store {
                 }
             })
             .cloned()
-            .ok_or_else(|| ServiceError::namespace_not_found(lookup.key()))
+            .ok_or_else(|| {
+                let (Lookup::Id(key) | Lookup::Name(key)) = lookup;
+                ServiceError::namespace_not_found(key)
+            })
     }
 
     async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage, ServiceError> {
