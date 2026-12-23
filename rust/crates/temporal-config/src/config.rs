@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use temporal_common::go::yaml;
-use temporal_common::{log, metrics, primitives};
+use temporal_common::{log, primitives};
 use temporal_dynamicconfig::FileBasedClientConfig;
 
 use crate::*;
