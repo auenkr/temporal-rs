@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::{env, fs};
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
-use prost_reflect::{DescriptorPool, ExtensionDescriptor, Kind, MessageDescriptor, MethodDescriptor};
+use prost_reflect::{
+    DescriptorPool, ExtensionDescriptor, Kind, MessageDescriptor, MethodDescriptor,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -88,7 +90,8 @@ fn request(
         out.push_str("    fn task_token(&self) -> Option<&[u8]> { Some(&self.task_token) }\n");
     }
     if let Some(path) = resource_id_path(method, annotation)? {
-        let value = accessor(input, &path).map_err(|err| format!("{}: {err}", method.full_name()))?;
+        let value =
+            accessor(input, &path).map_err(|err| format!("{}: {err}", method.full_name()))?;
         let id = if path == "resource_id" {
             // The value is `prefix:<id>`.
             format!("{value}.split_once(':').map_or(\"\", |(_, id)| id)")

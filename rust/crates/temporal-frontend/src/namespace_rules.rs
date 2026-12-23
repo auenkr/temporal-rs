@@ -94,7 +94,10 @@ mod tests {
         let body = &GO[start..start + GO[start..].find("\n\t}").expect("end of map")];
         body.lines()
             .filter_map(|line| {
-                let (service, rest) = line.trim().strip_prefix("api.")?.split_once("Prefix + \"")?;
+                let (service, rest) = line
+                    .trim()
+                    .strip_prefix("api.")?
+                    .split_once("Prefix + \"")?;
                 let (name, value) = rest.split_once("\":")?;
                 let prefix = match service {
                     "WorkflowService" => api::WORKFLOW_SERVICE,
@@ -112,21 +115,20 @@ mod tests {
 
     #[test]
     fn states_match_go_reference() {
-        let go: BTreeMap<String, Vec<NamespaceState>> =
-            entries("allowedNamespaceStatesPerAPI = ")
-                .into_iter()
-                .map(|(method, value)| {
-                    let states = value
-                        .trim_matches(['{', '}', ','])
-                        .split(", ")
-                        .map(|state| {
-                            let name = state.trim_start_matches("enumspb.");
-                            NamespaceState::from_str_name(name).expect(name)
-                        })
-                        .collect();
-                    (method, states)
-                })
-                .collect();
+        let go: BTreeMap<String, Vec<NamespaceState>> = entries("allowedNamespaceStatesPerAPI = ")
+            .into_iter()
+            .map(|(method, value)| {
+                let states = value
+                    .trim_matches(['{', '}', ','])
+                    .split(", ")
+                    .map(|state| {
+                        let name = state.trim_start_matches("enumspb.");
+                        NamespaceState::from_str_name(name).expect(name)
+                    })
+                    .collect();
+                (method, states)
+            })
+            .collect();
         assert_eq!(go.len(), 11);
         for (method, states) in &go {
             assert_eq!(allowed_states(method), states, "{method}");

@@ -4,13 +4,18 @@
 // Names without a gRPC method behind them. Authorizers may see them too.
 pub const OPENAPI_V3: &str = "/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV3Docs";
 pub const OPENAPI_V2: &str = "/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV2Docs";
-pub const DISPATCH_NEXUS_BY_TASK_QUEUE: &str = "/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue";
-pub const DISPATCH_NEXUS_BY_ENDPOINT: &str = "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint";
-pub const COMPLETE_NEXUS_OPERATION: &str = "/temporal.api.nexusservice.v1.NexusService/CompleteNexusOperation";
+pub const DISPATCH_NEXUS_BY_TASK_QUEUE: &str =
+    "/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue";
+pub const DISPATCH_NEXUS_BY_ENDPOINT: &str =
+    "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint";
+pub const COMPLETE_NEXUS_OPERATION: &str =
+    "/temporal.api.nexusservice.v1.NexusService/CompleteNexusOperation";
 /// Stands for `GetWorkflowExecutionHistory` with `wait_new_event`.
-pub const POLL_WORKFLOW_HISTORY: &str = "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionHistory";
+pub const POLL_WORKFLOW_HISTORY: &str =
+    "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionHistory";
 /// Stands for `DescribeActivityExecution` with a long poll token.
-pub const POLL_ACTIVITY_DESCRIPTION: &str = "/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecutionDescription";
+pub const POLL_ACTIVITY_DESCRIPTION: &str =
+    "/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecutionDescription";
 /// Stands for `DescribeTaskQueue` with a request for reachability.
 pub const DESCRIBE_TASK_QUEUE_WITH_REACHABILITY: &str =
     "/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueueWithReachability";
@@ -18,177 +23,639 @@ pub const DESCRIBE_TASK_QUEUE_WITH_REACHABILITY: &str =
 /// Tokens that a call takes from the limit on concurrent long-running requests. Calls of other APIs,
 /// and of `GetWorkflowExecutionHistory` and the `Describe` APIs without long poll, take none.
 pub static CONCURRENCY_TOKENS: &[(&str, u32)] = &[
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation", 1),
-    ("/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue", 1),
-    ("/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint", 1),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation",
+        1,
+    ),
+    (
+        "/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue",
+        1,
+    ),
+    (
+        "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint",
+        1,
+    ),
 ];
 
 /// Priorities of APIs that neither use visibility nor cause namespace replication. 0 is the highest.
 pub static EXECUTION_PRIORITY: &[(&str, u32)] = &[
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetClusterInfo", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetSearchAttributes", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeNamespace", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListNamespaces", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeprecateNamespace", 0),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CreateSchedule", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/StartBatchOperation", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/StartActivityExecution", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/StartNexusOperationExecution", 1),
-    ("/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue", 1),
-    ("/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted", 1),
-    ("/temporal.api.nexusservice.v1.NexusService/CompleteNexusOperation", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RequestCancelWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/TerminateWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ResetWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateSchedule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PatchSchedule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteSchedule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/StopBatchOperation", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityOptions", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PauseActivity", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivity", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ResetActivity", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityExecutionOptions", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PauseActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ResetActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetCurrentDeployment", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetCurrentDeploymentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeployment", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeploymentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionComputeConfig", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentManager", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeployment", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionMetadata", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CreateWorkflowRule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowRule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowRule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowRules", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/TriggerWorkflowRule", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RequestCancelActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/TerminateActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteActivityExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RequestCancelNexusOperationExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/TerminateNexusOperationExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteNexusOperationExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PauseWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UnpauseWorkflowExecution", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowExecution", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueue", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkerBuildIdCompatibility", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkerVersioningRules", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListTaskQueuePartitions", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeSchedule", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListScheduleMatchingTimes", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeBatchOperation", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeDeployment", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetCurrentDeployment", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeploymentVersion", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeployment", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ValidateWorkerDeploymentVersionComputeConfig", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListWorkers", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeWorker", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CountWorkers", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceled", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceledById", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskFailed", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskFailed", 3),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecution", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ResetStickyTaskQueue", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ShutdownWorker", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistoryReverse", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/RecordWorkerHeartbeat", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/FetchWorkerConfig", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerConfig", 4),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionHistory", 5),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecutionDescription", 5),
-    ("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping", 5),
-    ("/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV3Docs", 5),
-    ("/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV2Docs", 5),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetClusterInfo",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetSystemInfo",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetSearchAttributes",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeNamespace",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListNamespaces",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeprecateNamespace",
+        0,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SignalWithStartWorkflowExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CreateSchedule",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/StartBatchOperation",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/StartActivityExecution",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/StartNexusOperationExecution",
+        1,
+    ),
+    (
+        "/temporal.api.nexusservice.v1.NexusService/DispatchByNamespaceAndTaskQueue",
+        1,
+    ),
+    (
+        "/temporal.api.nexusservice.v1.NexusService/DispatchByEndpoint",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeat",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordActivityTaskHeartbeatById",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted",
+        1,
+    ),
+    (
+        "/temporal.api.nexusservice.v1.NexusService/CompleteNexusOperation",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RequestCancelWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/TerminateWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateSchedule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PatchSchedule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteSchedule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/StopBatchOperation",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityOptions",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PauseActivity",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivity",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetActivity",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityExecutionOptions",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PauseActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetCurrentDeployment",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetCurrentDeploymentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeployment",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkerDeploymentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionComputeConfig",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentManager",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeployment",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerDeploymentVersionMetadata",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CreateWorkflowRule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowRule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowRule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowRules",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/TriggerWorkflowRule",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RequestCancelActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/TerminateActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteActivityExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RequestCancelNexusOperationExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/TerminateNexusOperationExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteNexusOperationExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PauseWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UnpauseWorkflowExecution",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowExecution",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeActivityExecution",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueue",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerBuildIdCompatibility",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerVersioningRules",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListTaskQueuePartitions",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/QueryWorkflow",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeSchedule",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListScheduleMatchingTimes",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeBatchOperation",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeDeployment",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetCurrentDeployment",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeploymentVersion",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkerDeployment",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ValidateWorkerDeploymentVersionComputeConfig",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkers",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorker",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CountWorkers",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceled",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCanceledById",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailed",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskFailedById",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskFailed",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskFailed",
+        3,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecution",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ResetStickyTaskQueue",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ShutdownWorker",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistoryReverse",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RecordWorkerHeartbeat",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/FetchWorkerConfig",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerConfig",
+        4,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionHistory",
+        5,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollActivityExecutionDescription",
+        5,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping",
+        5,
+    ),
+    (
+        "/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV3Docs",
+        5,
+    ),
+    (
+        "/temporal.api.openapi.v1.OpenAPIService/GetOpenAPIV2Docs",
+        5,
+    ),
 ];
 
 /// Priorities of APIs that use visibility.
 pub static VISIBILITY_PRIORITY: &[(&str, u32)] = &[
-    ("/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ScanWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListOpenWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListClosedWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListArchivedWorkflowExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CountActivityExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListActivityExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CountNexusOperationExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListNexusOperationExecutions", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetWorkerTaskReachability", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListSchedules", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/CountSchedules", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListBatchOperations", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueueWithReachability", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListDeployments", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/GetDeploymentReachability", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/ListWorkerDeployments", 1),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CountWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ScanWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListOpenWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListClosedWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListArchivedWorkflowExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CountActivityExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListActivityExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CountNexusOperationExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListNexusOperationExecutions",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerTaskReachability",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListSchedules",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/CountSchedules",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListBatchOperations",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DescribeTaskQueueWithReachability",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListDeployments",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/GetDeploymentReachability",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/ListWorkerDeployments",
+        1,
+    ),
 ];
 
 /// Priorities of APIs that may add to the namespace replication queue. They have their own limit so
 /// that they cannot delay a failover.
 pub static NAMESPACE_REPLICATION_PRIORITY: &[(&str, u32)] = &[
-    ("/temporal.api.workflowservice.v1.WorkflowService/RegisterNamespace", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateNamespace", 1),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerBuildIdCompatibility", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerVersioningRules", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion", 2),
-    ("/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig", 2),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/RegisterNamespace",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateNamespace",
+        1,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerBuildIdCompatibility",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerVersioningRules",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentCurrentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/SetWorkerDeploymentRampingVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkerDeploymentVersion",
+        2,
+    ),
+    (
+        "/temporal.api.workflowservice.v1.WorkflowService/UpdateTaskQueueConfig",
+        2,
+    ),
 ];
 
 /// Priorities of AdminService APIs, which are limited per host if `AdminEnablePodLevelRateLimit` is set.
 pub static ADMIN_PRIORITY: &[(&str, u32)] = &[
-    ("/temporal.server.api.adminservice.v1.AdminService/DescribeMutableState", 5),
-    ("/temporal.server.api.adminservice.v1.AdminService/GetWorkflowExecutionRawHistory", 5),
-    ("/temporal.server.api.adminservice.v1.AdminService/GetWorkflowExecutionRawHistoryV2", 5),
+    (
+        "/temporal.server.api.adminservice.v1.AdminService/DescribeMutableState",
+        5,
+    ),
+    (
+        "/temporal.server.api.adminservice.v1.AdminService/GetWorkflowExecutionRawHistory",
+        5,
+    ),
+    (
+        "/temporal.server.api.adminservice.v1.AdminService/GetWorkflowExecutionRawHistoryV2",
+        5,
+    ),
 ];
 
 /// Task polls, which may wait for the namespace rate limit instead of being rejected.
@@ -263,14 +730,26 @@ mod tests {
     fn tables_match_go_reference() {
         for (name, table, lowest) in [
             ("ExecutionAPICountLimitOverride", CONCURRENCY_TOKENS, 1),
-            ("APIToPriority", EXECUTION_PRIORITY, LOWEST_EXECUTION_PRIORITY),
-            ("VisibilityAPIToPriority", VISIBILITY_PRIORITY, LOWEST_VISIBILITY_PRIORITY),
+            (
+                "APIToPriority",
+                EXECUTION_PRIORITY,
+                LOWEST_EXECUTION_PRIORITY,
+            ),
+            (
+                "VisibilityAPIToPriority",
+                VISIBILITY_PRIORITY,
+                LOWEST_VISIBILITY_PRIORITY,
+            ),
             (
                 "NamespaceReplicationInducingAPIToPriority",
                 NAMESPACE_REPLICATION_PRIORITY,
                 LOWEST_NAMESPACE_REPLICATION_PRIORITY,
             ),
-            ("AdminAPIToPriority", ADMIN_PRIORITY, LOWEST_EXECUTION_PRIORITY),
+            (
+                "AdminAPIToPriority",
+                ADMIN_PRIORITY,
+                LOWEST_EXECUTION_PRIORITY,
+            ),
         ] {
             let rust: BTreeMap<String, u32> = table
                 .iter()

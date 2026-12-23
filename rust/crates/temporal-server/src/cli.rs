@@ -505,9 +505,7 @@ mod tests {
         let outcome = run_with_env(&["start"], &[]);
         assert_eq!(outcome.code, 1);
         assert!(
-            outcome
-                .stderr
-                .starts_with("Unable to load configuration: ")
+            outcome.stderr.starts_with("Unable to load configuration: ")
                 && outcome.stderr.contains("cassandra.hosts"),
             "{outcome:?}"
         );
@@ -549,7 +547,13 @@ mod tests {
     fn renders_configuration_with_masked_passwords() {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../go/config");
         let outcome = run_with(
-            &["--config", dir, "--env", "development-postgres12", "render-config"],
+            &[
+                "--config",
+                dir,
+                "--env",
+                "development-postgres12",
+                "render-config",
+            ],
             &[],
         );
         assert_eq!((outcome.code, outcome.stderr.as_str()), (0, ""));

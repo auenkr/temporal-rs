@@ -1391,6 +1391,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-frontend"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "prost",
+ "prost-reflect",
+ "temporal-proto",
+]
+
+[[package]]
 name = "temporal-membership"
 version = "0.1.0"
 dependencies = [
