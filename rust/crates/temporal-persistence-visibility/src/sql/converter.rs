@@ -283,8 +283,8 @@ impl StoreQueryConverter for SqlQueryConverter {
                 SqlExpr::simple(format!("{value} member of ({name})")).not_if(negate)
             }
             (Dialect::MySql, true) => {
-                let json = go::json::to_vec(&value.texts()?)
-                    .map_err(|e| Error::invalid(e.to_string()))?;
+                let json =
+                    go::json::to_vec(&value.texts()?).map_err(|e| Error::invalid(e.to_string()))?;
                 SqlExpr::simple(format!(
                     "json_overlaps({name}, cast('{}' as json))",
                     String::from_utf8_lossy(&json)
@@ -363,8 +363,15 @@ mod tests {
     #[test]
     fn writes_numbers_without_an_exponent() {
         let column = SaColumn::new("Double01", "Double01", IndexedValueType::Double);
-        for (value, text) in [(1e21, "1000000000000000000000"), (1.0, "1"), (-1e-7, "-0.0000001")] {
-            assert_eq!(Operand::new(&column, &Value::Float(value)).to_string(), text);
+        for (value, text) in [
+            (1e21, "1000000000000000000000"),
+            (1.0, "1"),
+            (-1e-7, "-0.0000001"),
+        ] {
+            assert_eq!(
+                Operand::new(&column, &Value::Float(value)).to_string(),
+                text
+            );
         }
     }
 

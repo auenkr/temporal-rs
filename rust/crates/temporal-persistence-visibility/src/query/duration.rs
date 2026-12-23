@@ -74,7 +74,15 @@ mod tests {
         ] {
             assert_eq!(parse_duration(text), Ok(Duration(nanos)), "{text}");
         }
-        for text in ["", "abc", "1:2", "01:60:00", "01:00:60", "-01:00:00", "1:x:2"] {
+        for text in [
+            "",
+            "abc",
+            "1:2",
+            "01:60:00",
+            "01:00:60",
+            "-01:00:00",
+            "1:x:2",
+        ] {
             assert!(parse_duration(text).is_err(), "{text}");
         }
     }

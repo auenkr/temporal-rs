@@ -152,8 +152,7 @@ mod tests {
         );
         assert_eq!(args.len(), 1);
 
-        let (sql, args) =
-            select_statement(&converter, &params, 10, Some(&PageToken::default()));
+        let (sql, args) = select_statement(&converter, &params, 10, Some(&PageToken::default()));
         assert!(sql.contains(&format!(
             " WHERE (namespace_id = 'ns') AND (({close} = ? AND start_time = ? AND run_id > ?) \
              OR ({close} = ? AND start_time < ?) OR {close} < ?) ORDER BY "

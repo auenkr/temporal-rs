@@ -145,10 +145,7 @@ impl<'a, S: StoreQueryConverter> QueryConverter<'a, S> {
         }
     }
 
-    pub fn with_interceptor(
-        mut self,
-        interceptor: impl SearchAttributeInterceptor + 'a,
-    ) -> Self {
+    pub fn with_interceptor(mut self, interceptor: impl SearchAttributeInterceptor + 'a) -> Self {
         self.interceptor = Box::new(interceptor);
         self
     }
@@ -316,10 +313,9 @@ impl<'a, S: StoreQueryConverter> QueryConverter<'a, S> {
         }
         match column.value_type {
             IndexedValueType::Keyword => self.store.keyword_comparison(operator, &column, &value),
-            IndexedValueType::KeywordList => {
-                self.store
-                    .keyword_list_comparison(operator, &column, &value)
-            }
+            IndexedValueType::KeywordList => self
+                .store
+                .keyword_list_comparison(operator, &column, &value),
             IndexedValueType::Text => self.store.text_comparison(operator, &column, &value),
             _ => self.store.comparison(operator, &column, &value),
         }
