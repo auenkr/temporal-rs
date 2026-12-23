@@ -1,31 +1,28 @@
-//! Errors of the history service, one variant per Go type that callers distinguish.
+//! Errors of the history service.
+
+use std::fmt;
 
 use temporal_chasm::transition_history::StalenessError;
+use temporal_common::error::ServiceError;
 use thiserror::Error;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum Error {
-    // go.temporal.io/api/serviceerror
-    #[error("{0}")]
-    Internal(String),
-    #[error("{0}")]
-    InvalidArgument(String),
-    #[error("{0}")]
-    NotFound(String),
-    #[error("{0}")]
-    FailedPrecondition(String),
-    #[error("{0}")]
-    Unavailable(String),
-    #[error("{0}")]
-    ResourceExhausted(String),
-    #[error("{0}")]
-    WorkflowNotReady(String),
-
+    /// An error that clients and other services can see.
+    #[error(transparent)]
+    Service(#[from] ServiceError),
     #[error(transparent)]
     Stale(#[from] StalenessError),
-
+    /// Mutable state needs a namespace that the caller did not provide. It is not known whether it
+    /// exists. Load it with the registry, provide it and repeat the operation from clean state.
+    #[error("namespace {0} has to be loaded before this operation")]
+    NamespaceNotLoaded(NamespaceKey),
+    /// Go's `serviceerrors.ObsoleteDispatchBuildId`: matching sent a task to a worker whose build
+    /// ID the workflow no longer uses.
+    #[error("{0}")]
+    ObsoleteDispatchBuildId(&'static str),
     /// A blob that cannot be decoded. Retrying does not help.
     #[error("{0}")]
     Deserialization(String),
@@ -34,16 +31,34 @@ pub enum Error {
     NotPorted(&'static str),
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum NamespaceKey {
+    Id(String),
+    Name(String),
+}
+
+impl fmt::Display for NamespaceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(value) | Self::Name(value) => f.write_str(value),
+        }
+    }
+}
+
 impl Error {
     pub fn internal(msg: impl Into<String>) -> Self {
-        Self::Internal(msg.into())
+        ServiceError::internal(msg).into()
     }
 
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
-        Self::InvalidArgument(msg.into())
+        ServiceError::invalid_argument(msg).into()
     }
 
     pub fn not_found(msg: impl Into<String>) -> Self {
-        Self::NotFound(msg.into())
+        ServiceError::not_found(msg).into()
+    }
+
+    pub fn unavailable(msg: impl Into<String>) -> Self {
+        ServiceError::unavailable(msg).into()
     }
 }

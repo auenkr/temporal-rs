@@ -1,0 +1,33 @@
+[package]
+name = "temporal-frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+prost = { workspace = true }
+prost-types = { workspace = true }
+temporal-common = { path = "../temporal-common" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-namespace = { path = "../temporal-namespace" }
+temporal-proto = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tonic = { workspace = true }
+tonic-prost = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
+
+[build-dependencies]
+heck.workspace = true
+prost-reflect = "0.16.5"
+temporal-proto.workspace = true
+
+[lints]
+workspace = true

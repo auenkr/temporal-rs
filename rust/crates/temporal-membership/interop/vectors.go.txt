@@ -1,0 +1,263 @@
+package ringpop
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/dgryski/go-farm"
+	"github.com/temporalio/ringpop-go/hashring"
+	rpmembership "github.com/temporalio/ringpop-go/membership"
+	"github.com/temporalio/ringpop-go/swim"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/util"
+)
+
+type vectorServer struct {
+	Address string `json:"address"`
+	ID      string `json:"identity"`
+}
+
+func (s vectorServer) GetAddress() string          { return s.Address }
+func (s vectorServer) Identity() string            { return s.ID }
+func (s vectorServer) Label(string) (string, bool) { return "", false }
+
+type object = map[string]any
+
+// InteropVectors writes what the Go implementation computes for made-up input, one JSON object per line.
+// The output is the same every time.
+func InteropVectors(w io.Writer) error {
+	out := json.NewEncoder(w)
+	random := rand.New(rand.NewSource(20))
+	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/.:"
+	text := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = letters[random.Intn(len(letters))]
+		}
+		return string(b)
+	}
+	emit := func(kind string, fields object) error {
+		fields["kind"] = kind
+		return out.Encode(fields)
+	}
+
+	inputs := []string{"\x00", "\u00e9\u20ac\U0001f980", "key", "10.0.0.1:69340"}
+	for n := 0; n <= 260; n++ {
+		inputs = append(inputs, text(n), text(n))
+	}
+	for _, n := range []int{511, 512, 513, 1000, 4096, 70001} {
+		inputs = append(inputs, text(n))
+	}
+	for _, s := range inputs {
+		if err := emit("hash", object{
+			"input": s,
+			"fp32":  farm.Fingerprint32([]byte(s)),
+			"fp64":  strconv.FormatUint(farm.Fingerprint64([]byte(s)), 10),
+		}); err != nil {
+			return err
+		}
+	}
+
+	addresses := func(n int, format string) []vectorServer {
+		var servers []vectorServer
+		for i := 1; i <= n; i++ {
+			address := fmt.Sprintf(format, i)
+			servers = append(servers, vectorServer{address, address})
+		}
+		return servers
+	}
+	// Without a separator, the points of ":1" and ":11" collide.
+	colliding := []vectorServer{
+		{"10.0.0.1:1", "10.0.0.1:1"},
+		{"10.0.0.1:11", "10.0.0.1:11"},
+		{"10.0.0.1:111", "10.0.0.1:111"},
+		{"10.0.0.1:2", "10.0.0.1:2"},
+	}
+	named := []vectorServer{
+		{"10.0.0.1:7234", "history-0"},
+		{"10.0.0.2:7234", "history-1"},
+		{"10.0.0.3:7234", "history-2"},
+		{"10.0.0.4:7234", "10.0.0.4:7234"},
+	}
+	rings := []struct {
+		servers []vectorServer
+		points  int
+	}{
+		{nil, 100},
+		{addresses(1, "10.0.0.%d:7234"), 100},
+		{addresses(2, "10.0.0.%d:7234"), 100},
+		{addresses(3, "10.0.0.%d:7234"), 100},
+		{addresses(3, "10.0.0.%d:7234"), 1},
+		{addresses(5, "[fd00::%d]:7234"), 100},
+		{addresses(7, "127.0.0.1:%d"), 100},
+		{addresses(40, "172.16.254.%d:7235"), 100},
+		{addresses(12, "10.1.0.%d:7235"), 333},
+		{colliding, 100},
+		{named, 100},
+	}
+	var keys []string
+	for shard := 1; shard <= 1024; shard++ {
+		keys = append(keys, strconv.Itoa(shard))
+	}
+	for i := range 1000 {
+		keys = append(keys, text(i%80))
+	}
+	if err := emit("keys", object{"keys": keys}); err != nil {
+		return err
+	}
+	for _, r := range rings {
+		ring := hashring.New(farm.Fingerprint32, r.points)
+		index := make(map[string]int)
+		var members []rpmembership.Member
+		for i, server := range r.servers {
+			index[server.Address] = i
+			members = append(members, server)
+		}
+		random.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
+		ring.AddMembers(members...)
+		var owners [][]int
+		for _, key := range keys {
+			found := []int{}
+			for _, address := range ring.LookupN(key, 3) {
+				found = append(found, index[address])
+			}
+			owners = append(owners, found)
+		}
+		servers := r.servers
+		if servers == nil {
+			servers = []vectorServer{}
+		}
+		if err := emit("ring", object{
+			"servers":         servers,
+			"replicaPoints":   r.points,
+			"checksum":        ring.Checksum(),
+			"replicaChecksum": ring.Checksums()["replica"],
+			"owners":          owners,
+		}); err != nil {
+			return err
+		}
+	}
+
+	statuses := []string{swim.Alive, swim.Suspect, swim.Faulty, swim.Leave, swim.Tombstone}
+	labels := func(n int) map[string]string {
+		m := make(map[string]string)
+		for range n {
+			m[text(1+random.Intn(20))] = text(random.Intn(40))
+		}
+		return m
+	}
+	for n := 1; n <= 40; n++ {
+		var members []swim.Member
+		for i := range n {
+			member := swim.Member{
+				Address:     fmt.Sprintf("10.0.%d.%d:6934", n, i),
+				Status:      statuses[random.Intn(len(statuses))],
+				Incarnation: 1_700_000_000_000 + random.Int63n(1e11),
+			}
+			if i%2 == 0 {
+				member.Labels = labels(random.Intn(4))
+			}
+			members = append(members, member)
+		}
+		if err := emit("membership", object{
+			"members":  members,
+			"checksum": swim.InteropChecksum(members),
+		}); err != nil {
+			return err
+		}
+	}
+	for n := range 10 {
+		l := labels(n)
+		if err := emit("labels", object{
+			"labels":   l,
+			"checksum": strconv.FormatUint(checksumLabels(l), 10),
+		}); err != nil {
+			return err
+		}
+	}
+
+	const start = 1_700_000_000
+	for round := range 60 {
+		var hosts []*hostInfo
+		input := []object{}
+		for i := range 1 + round%7 {
+			l := map[string]string{roleKey: "matching"}
+			at := func() string { return strconv.Itoa(start - 20 + random.Intn(40)) }
+			window := func() string {
+				return []string{"0", "-5", "7", "20", "30", "100", "9999", "x", "+9", ""}[random.Intn(10)]
+			}
+			if random.Intn(2) == 0 {
+				l[startAtKey] = at()
+			}
+			if random.Intn(2) == 0 {
+				l[startWindowKey] = window()
+			}
+			if random.Intn(2) == 0 {
+				l[stopAtKey] = at()
+			}
+			if random.Intn(2) == 0 {
+				l[stopWindowKey] = window()
+			}
+			if random.Intn(10) == 0 {
+				l[startAtKey] = "soon"
+			}
+			address := fmt.Sprintf("10.0.%d.%d:7235", round, i)
+			hosts = append(hosts, newHostInfo(address, l))
+			input = append(input, object{"address": address, "labels": l})
+		}
+		now := time.Unix(start, []int64{0, 1, 999_999_999, 123_456_789}[round%4])
+		kept, presences, next := filterMembersByTime(hosts, now)
+
+		// The same steps as in serviceResolver.refreshLocked.
+		resolver := newServiceResolver(primitives.MatchingService, 0, nil, 100, log.NewNoopLogger())
+		ring := newHashRing(100)
+		ring.AddMembers(util.MapSlice(kept, func(h *hostInfo) rpmembership.Member { return h })...)
+		byAddress := make(map[string]*hostInfo)
+		addresses := []string{}
+		for _, host := range kept {
+			byAddress[host.GetAddress()] = host
+			addresses = append(addresses, host.GetAddress())
+		}
+		sort.Strings(addresses)
+		resolver.ringAndHosts.Store(ringAndHosts{ring: ring, hosts: byAddress, presence: presences})
+		var lookups []object
+		for i := range 60 {
+			key, n := text(1+i%30), 1+i%3
+			at := now.Add(time.Duration(random.Int63n(int64(40 * time.Second))))
+			owners, _ := resolver.lookupN(key, n, at)
+			if owners == nil {
+				owners = []string{}
+			}
+			change := resolver.nextLookupChange(key, n, at)
+			var changeNanos int64
+			if !change.IsZero() {
+				changeNanos = change.UnixNano()
+			}
+			lookups = append(lookups, object{
+				"key": key, "n": n, "at": at.UnixNano(), "owners": owners, "change": changeNanos,
+			})
+		}
+		if err := emit("schedule", object{
+			"hosts": input, "now": now.UnixNano(), "kept": addresses, "next": next, "lookups": lookups,
+		}); err != nil {
+			return err
+		}
+	}
+
+	for range 50 {
+		now := time.Unix(start+random.Int63n(1000), random.Int63n(1e9))
+		align := time.Duration(1+random.Intn(30)) * time.Second
+		if err := emit("align", object{
+			"now": now.UnixNano(), "align": int64(align), "next": util.NextAlignedTime(now, align).UnixNano(),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

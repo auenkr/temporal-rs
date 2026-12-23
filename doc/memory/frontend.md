@@ -1,0 +1,350 @@
+# Frontend service
+
+Port of `go/service/frontend`. Go paths are relative to `go/`. Rust: `rust/crates/temporal-frontend`.
+
+Status values in the tables: **no** = returns UNIMPLEMENTED, **partial** = see the note in the row,
+**yes** = ported with its Go unit tests. Update the row in the commit that changes it.
+
+## Start and stop
+
+`service/frontend/service.go`, wiring in `fx.go`.
+
+- Registers health, WorkflowService, AdminService, OperatorService and gRPC reflection. Starts the
+  version checker, admin, operator and workflow handlers, then serves gRPC, then HTTP if the service has
+  an HTTP port, then joins membership (`membershipMonitor.Start()`).
+- Health names are not all the proto package names: `temporal.api.workflowservice.v1.WorkflowService`,
+  `temporal.api.operatorservice.v1.OperatorService`, `temporal.api.adminservice.v1.AdminService`.
+- Stop: health to NOT_SERVING, membership draining, sleep `ShutdownFailHealthCheckDuration`, stop
+  handlers, close visibility, graceful stop of gRPC and HTTP for at most
+  max(1s, `ShutdownDrainDuration`).
+- `internal-frontend` is the same service with the internode TLS and server options.
+
+## Unary interceptor chain
+
+`GrpcServerOptionsProvider` in `fx.go`. Outermost first. The HTTP API calls handlers in process through
+this same chain (`inlineClientConn` in `http_api_server.go`).
+
+| # | Interceptor | Behaviour that callers can see |
+|---|---|---|
+| 1 | MaskInternalErrorDetails | If enabled for the namespace, Unknown and Internal become `something went wrong, please retry (<hash>)` |
+| 2 | ServiceError | Catches panics; serialization errors become DataLoss; long messages are cut with `... <truncated>` |
+| 3 | FrontendServiceError | ShardOwnershipLost: Unavailable `shard unavailable, please backoff and retry`. DataLoss: Unavailable `internal history service error`, except Admin RefreshWorkflowTasks. ResourceExhausted sets `X-Resource-Exhausted-Cause` and `X-Resource-Exhausted-Scope` |
+| 4 | RoutingKey | WorkflowService only. Business ID from the `request_header` proto annotation (`routing_key_extractor_gen.go`), then fallbacks (ById requests, task token, multi-operation, worker requests) |
+| 5 | NamespaceValidator.NamespaceValidate | Resolves the namespace, from the task token where the request has none |
+| 6 | NamespaceLog | |
+| 7 | ServerMetricsContextInjector | |
+| 8 | Authorization | Drops inbound principal headers. `Request unauthorized.` Also authorizes target namespaces of cross-namespace commands in RespondWorkflowTaskCompleted |
+| 9 | NamespaceHandover | WorkflowService only. Waits for handover to end until 100 ms before the deadline |
+| 10 | Redirection | WorkflowService only. Headers `xdc-redirection`, `xdc-redirection-api`, `xdc-redirection-source-cell`; policies noop, selected-apis-forwarding, all-apis-forwarding |
+| 11 | RetryDelayFloor | Adds RetryInfo to the configured ResourceExhausted errors |
+| 12 | Telemetry | Operation tags have the prefix `Operator` or `Admin` for those services |
+| 13 | Health | WorkflowService and OperatorService: Unavailable `Frontend is not healthy yet` |
+| 14 | NamespaceValidator.StateValidation | Allowed namespace states per API; token and request must agree |
+| 15 | ConcurrentRequestLimit | `namespace concurrent poller limit exceeded` (CONCURRENT_LIMIT, NAMESPACE) |
+| 16 | NamespaceRateLimit | `namespace rate limit exceeded` (RPS_LIMIT, NAMESPACE); polls may wait for a token |
+| 17 | RateLimit | `service rate limit exceeded` (scope SYSTEM) |
+| 18 | SDKVersion | Records client names and versions, checks support |
+| 19 | CallerInfo | |
+| 20 | SlowRequestLogger | Skips polls |
+| 21 | ChasmVisibility | |
+| 22 | ContextMetadata | Trailers `contextmetadata-bin` and legacy `contextmetadata-<key>` when enabled |
+| 23 | custom interceptors, then optional fault injection | |
+| 24 | Retryable | Innermost: retries the handler |
+
+Streams: Authorization, Telemetry, custom, fault injection.
+
+Namespace validation errors (InvalidArgument), from `common/rpc/interceptor/namespace_validator.go`:
+`Namespace not set on request.`, `Only one of namespace name or Id should be set on request.`,
+`Namespace length exceeds limit.`, `Task token not set on request.`,
+`Operation requested with a token from a different namespace.`, `Error deserializing task token.`
+
+Default allowed states are REGISTERED and DEPRECATED; Start-type APIs need REGISTERED; AdminService
+accepts all four. The per-API exceptions and the handover allowlist (keyed by full method) are in the
+same file. Rate limit priorities are in `service/frontend/configs/quotas.go`, which also has
+pseudo-methods for long polls (`PollWorkflowExecutionHistory`, `PollActivityExecutionDescription`).
+
+### The chain in Rust
+
+`rust/crates/temporal-frontend/src/chain.rs` has the whole chain as one `Chain`, not as a list of
+interceptors. `Intercepted<T>` wraps the implementation of a service, and `build.rs` generates its
+methods. Handlers find the namespace, claims and deadline in the `RequestInfo` extension of a request.
+
+| Module | Content |
+|---|---|
+| `chain.rs` | order, authorization, health, caller info, retries, masking and truncation of errors, panics |
+| `chain/namespaces.rs` | name from task token, state check, waiting for the end of a handover |
+| `chain/redirect.rs` | redirection policies, calls to other clusters |
+| `chain/limits.rs` | rate per host and namespace, concurrent long polls |
+| `chain/telemetry.rs` | request, error and action metrics, error log |
+| `chain/sdk_versions.rs` | versions of SDKs seen |
+
+Not ported yet:
+
+- User latency and context metadata, which history sends in trailers.
+- Workflow tags in logs, except the workflow ID if it is a field of the request.
+- The certificate thumbprint in the debug log; fault injection and custom interceptors.
+- The CHASM visibility and health aggregator interceptors.
+
+Known differences from Go:
+
+- If a client cancels, tonic drops the request, so its latency and error are not recorded.
+- Errors of a stream after it was opened are not counted.
+- The resource-exhausted headers come in a response with trailers only. Go clients see them as trailers.
+- The message of every panic starts with `panic: `. Go leaves that out if the value is an error.
+- Go recognizes errors of its own limits by identity. Rust compares values, and received errors never
+  equal local ones.
+- A failed namespace lookup returns its real error, see `namespace.md`.
+
+There is no test of the log of slow requests.
+
+## Tokens
+
+Messages of `temporal.server.api.token.v1`, plain proto bytes with no envelope or version
+(`common/tasktoken/serializer.go`). Go and Rust frontends must read each other's tokens.
+
+| Token | Message | Used by |
+|---|---|---|
+| Workflow and activity task | `Task` | Respond\*, RecordActivityTaskHeartbeat |
+| Query task | `QueryTask` | RespondQueryTaskCompleted |
+| Nexus task | `NexusTask` | RespondNexusTaskCompleted, RespondNexusTaskFailed |
+| History page | `HistoryContinuation` | GetWorkflowExecutionHistory and its reverse |
+| Raw history page | `RawHistoryContinuation` | Admin GetWorkflowExecutionRawHistory(V2) |
+| Nexus callback | `NexusOperationCompletion` | callback header |
+
+Visibility, namespace and matching page tokens are opaque: pass them through unchanged.
+History tokens are built and read by the history service (`service/history/api`), so the frontend passes them through too.
+
+## HTTP API
+
+`http_api_server.go`. Same address and TLS as gRPC, port `httpPort`.
+
+- Each route below also exists under `/api/v1`. There, `/cluster/namespaces` is `/api/v1/namespaces`,
+  `/cluster/nexus/endpoints` is `/api/v1/nexus/endpoints`, and `/cluster` is `/api/v1/cluster-info`.
+  POST bodies map to the whole request (`body: "*"`).
+- Body limit 4 MB. `?pretty` and `?noPayloadShorthand` (any value) replace Accept with
+  `application/json+pretty`, `application/json+no-payload-shorthand` or
+  `application/json+pretty+no-payload-shorthand`. Shorthand payloads are the default.
+- Forwarded headers: the grpc-gateway defaults, `Authorization-Extras`, `X-Forwarded-For`, `client-name`,
+  `client-version` and `httpAdditionalForwardedHeaders` (a trailing `*` matches a prefix).
+  Default client name is `server-http` with the server version.
+- Hosts outside the allowed list get 403 `{"code": 7, "message": "Host not allowed"}`. Other errors are
+  the gRPC status as JSON with the grpc-gateway HTTP code.
+
+Routes outside the protos, tried before the proto routes:
+
+| Route | Status | Go source |
+|---|---|---|
+| `/namespaces/{namespace}/task-queues/{task_queue}/nexus-services/...` | no | `nexus_operation_http_handler.go` |
+| `/nexus/endpoints/{endpoint}/services/...` | no | `nexus_operation_http_handler.go` |
+| `/namespaces/{namespace}/nexus/callback` | no | `nexus_completion_http_handler.go` |
+| `/nexus/callback` | no | `nexus_completion_http_handler.go` |
+| GET `/swagger.json` (OpenAPI 2), GET `/openapi.yaml` (OpenAPI 3) | no | `openapi_http_handler.go`; 429 when rate limited |
+
+## RPCs and HTTP routes
+
+From the `service.proto` files at the pinned API version.
+
+### WorkflowService (123 RPCs, 216 HTTP bindings)
+
+| RPC | Status | HTTP |
+|---|---|---|
+| RegisterNamespace | no | POST `/cluster/namespaces` |
+| DescribeNamespace | no | GET `/cluster/namespaces/{namespace}` |
+| ListNamespaces | no | GET `/cluster/namespaces` |
+| UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
+| DeprecateNamespace | no |  |
+| StartWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
+| ExecuteMultiOperation | no |  |
+| GetWorkflowExecutionHistory | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history` |
+| GetWorkflowExecutionHistoryReverse | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history-reverse` |
+| PollWorkflowTaskQueue | no |  |
+| RespondWorkflowTaskCompleted | no |  |
+| RespondWorkflowTaskFailed | no |  |
+| PollActivityTaskQueue | no |  |
+| RecordActivityTaskHeartbeat | no | POST `/namespaces/{namespace}/activity-heartbeat` |
+| RecordActivityTaskHeartbeatById | no | POST `/namespaces/{namespace}/activities/{activity_id}/heartbeat`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/heartbeat` |
+| RespondActivityTaskCompleted | no | POST `/namespaces/{namespace}/activity-complete` |
+| RespondActivityTaskCompletedById | no | POST `/namespaces/{namespace}/activities/{activity_id}/complete`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/complete` |
+| RespondActivityTaskFailed | no | POST `/namespaces/{namespace}/activity-fail` |
+| RespondActivityTaskFailedById | no | POST `/namespaces/{namespace}/activities/{activity_id}/fail`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/fail` |
+| RespondActivityTaskCanceled | no | POST `/namespaces/{namespace}/activity-resolve-as-canceled` |
+| RespondActivityTaskCanceledById | no | POST `/namespaces/{namespace}/activities/{activity_id}/resolve-as-canceled`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/resolve-as-canceled` |
+| RequestCancelWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/cancel` |
+| SignalWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/signal/{signal_name}` |
+| SignalWithStartWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/signal-with-start/{signal_name}` |
+| ResetWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/reset` |
+| TerminateWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/terminate` |
+| DeleteWorkflowExecution | no |  |
+| ListOpenWorkflowExecutions | no |  |
+| ListClosedWorkflowExecutions | no |  |
+| ListWorkflowExecutions | no | GET `/namespaces/{namespace}/workflows` |
+| ListArchivedWorkflowExecutions | no | GET `/namespaces/{namespace}/archived-workflows` |
+| ScanWorkflowExecutions | no |  |
+| CountWorkflowExecutions | no | GET `/namespaces/{namespace}/workflow-count` |
+| GetSearchAttributes | no |  |
+| RespondQueryTaskCompleted | no |  |
+| ResetStickyTaskQueue | no |  |
+| ShutdownWorker | no |  |
+| QueryWorkflow | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/query/{query.query_type}` |
+| DescribeWorkflowExecution | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}` |
+| DescribeTaskQueue | no | GET `/namespaces/{namespace}/task-queues/{task_queue.name}` |
+| GetClusterInfo | no | GET `/cluster` |
+| GetSystemInfo | no | GET `/system-info` |
+| ListTaskQueuePartitions | no |  |
+| CreateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
+| DescribeSchedule | no | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
+| UpdateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
+| PatchSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/patch` |
+| ListScheduleMatchingTimes | no | GET `/namespaces/{namespace}/schedules/{schedule_id}/matching-times` |
+| DeleteSchedule | no | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
+| ListSchedules | no | GET `/namespaces/{namespace}/schedules` |
+| CountSchedules | no | GET `/namespaces/{namespace}/schedule-count` |
+| UpdateWorkerBuildIdCompatibility | no |  |
+| GetWorkerBuildIdCompatibility | no | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
+| UpdateWorkerVersioningRules | no |  |
+| GetWorkerVersioningRules | no | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
+| GetWorkerTaskReachability | no | GET `/namespaces/{namespace}/worker-task-reachability` |
+| DescribeDeployment | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
+| DescribeWorkerDeploymentVersion | no | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| ListDeployments | no | GET `/namespaces/{namespace}/deployments` |
+| GetDeploymentReachability | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}/reachability` |
+| GetCurrentDeployment | no | GET `/namespaces/{namespace}/current-deployment/{series_name}` |
+| SetCurrentDeployment | no | POST `/namespaces/{namespace}/current-deployment/{deployment.series_name}` |
+| SetWorkerDeploymentCurrentVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-current-version` |
+| DescribeWorkerDeployment | no | GET `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeployment | no | DELETE `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeploymentVersion | no | DELETE `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| SetWorkerDeploymentRampingVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-ramping-version` |
+| ListWorkerDeployments | no | GET `/namespaces/{namespace}/worker-deployments` |
+| CreateWorkerDeployment | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| CreateWorkerDeploymentVersion | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}` |
+| UpdateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-compute-config` |
+| ValidateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
+| UpdateWorkerDeploymentVersionMetadata | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
+| SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
+| UpdateWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
+| PollWorkflowExecutionUpdate | no |  |
+| StartBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
+| StopBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
+| DescribeBatchOperation | no | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
+| ListBatchOperations | no | GET `/namespaces/{namespace}/batch-operations` |
+| PollNexusTaskQueue | no |  |
+| RespondNexusTaskCompleted | no |  |
+| RespondNexusTaskFailed | no |  |
+| UpdateActivityOptions | no | POST `/namespaces/{namespace}/activities-deprecated/update-options` |
+| UpdateWorkflowExecutionOptions | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update-options` |
+| PauseActivity | no | POST `/namespaces/{namespace}/activities-deprecated/pause` |
+| UnpauseActivity | no | POST `/namespaces/{namespace}/activities-deprecated/unpause` |
+| ResetActivity | no | POST `/namespaces/{namespace}/activities-deprecated/reset` |
+| CreateWorkflowRule | no | POST `/namespaces/{namespace}/workflow-rules` |
+| DescribeWorkflowRule | no | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| DeleteWorkflowRule | no | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| ListWorkflowRules | no | GET `/namespaces/{namespace}/workflow-rules` |
+| TriggerWorkflowRule | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
+| RecordWorkerHeartbeat | no | POST `/namespaces/{namespace}/workers/heartbeat` |
+| ListWorkers | no | GET `/namespaces/{namespace}/workers` |
+| CountWorkers | no | GET `/namespaces/{namespace}/worker-count` |
+| UpdateTaskQueueConfig | no | POST `/namespaces/{namespace}/task-queues/{task_queue}/update-config` |
+| FetchWorkerConfig | no | POST `/namespaces/{namespace}/workers/fetch-config` |
+| UpdateWorkerConfig | no | POST `/namespaces/{namespace}/workers/update-config` |
+| DescribeWorker | no | GET `/namespaces/{namespace}/workers/describe/{worker_instance_key}` |
+| PauseWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
+| UnpauseWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
+| StartActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}` |
+| StartNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| DescribeActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}` |
+| DescribeNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| PollActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
+| PollNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
+| ListActivityExecutions | no | GET `/namespaces/{namespace}/activities` |
+| ListNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operations` |
+| CountActivityExecutions | no | GET `/namespaces/{namespace}/activity-count` |
+| CountNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operation-count` |
+| RequestCancelActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/cancel` |
+| RequestCancelNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
+| TerminateActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
+| DeleteActivityExecution | no |  |
+| PauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
+| ResetActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
+| UnpauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
+| UpdateActivityExecutionOptions | no | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
+| TerminateNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
+| DeleteNexusOperationExecution | no |  |
+| PollWorkflowExecutionTimeSkipping | no | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
+
+### OperatorService (15 RPCs, 12 HTTP bindings)
+
+| RPC | Status | HTTP |
+|---|---|---|
+| AddSearchAttributes | no |  |
+| RemoveSearchAttributes | no |  |
+| ListSearchAttributes | no | GET `/cluster/namespaces/{namespace}/search-attributes` |
+| DeleteNamespace | no |  |
+| SoftDeleteNamespace | no |  |
+| RestoreNamespace | no |  |
+| DescribeNamespaceRestore | no |  |
+| AddOrUpdateRemoteCluster | no |  |
+| RemoveRemoteCluster | no |  |
+| ListClusters | no |  |
+| GetNexusEndpoint | no | GET `/cluster/nexus/endpoints/{id}` |
+| CreateNexusEndpoint | no | POST `/cluster/nexus/endpoints` |
+| UpdateNexusEndpoint | no | POST `/cluster/nexus/endpoints/{id}/update` |
+| DeleteNexusEndpoint | no | DELETE `/cluster/nexus/endpoints/{id}` |
+| ListNexusEndpoints | no | GET `/cluster/nexus/endpoints` |
+
+### AdminService (52 RPCs, 0 HTTP bindings)
+
+| RPC | Status |
+|---|---|
+| RebuildMutableState | no |
+| ImportWorkflowExecution | no |
+| DescribeMutableState | no |
+| DescribeHistoryHost | no |
+| GetShard | no |
+| CloseShard | no |
+| ListHistoryTasks | no |
+| RemoveTask | no |
+| GetWorkflowExecutionRawHistoryV2 | no |
+| GetWorkflowExecutionRawHistory | no |
+| GetReplicationMessages | no |
+| GetNamespaceReplicationMessages | no |
+| ApplyNamespaceMutation | no |
+| GetDLQReplicationMessages | no |
+| ReapplyEvents | no |
+| AddSearchAttributes | no |
+| RemoveSearchAttributes | no |
+| GetSearchAttributes | no |
+| DescribeCluster | no |
+| ListClusters | no |
+| ListClusterMembers | no |
+| AddOrUpdateRemoteCluster | no |
+| RemoveRemoteCluster | no |
+| GetDLQMessages | no |
+| PurgeDLQMessages | no |
+| MergeDLQMessages | no |
+| RefreshWorkflowTasks | no |
+| StartAdminBatchOperation | no |
+| ResendReplicationTasks | no |
+| GetTaskQueueTasks | no |
+| DeleteWorkflowExecution | no |
+| StreamWorkflowReplicationMessages | no |
+| GetNamespace | no |
+| GetRemoteClusterNamespace | no |
+| ApplyRemoteClusterNamespaceRepair | no |
+| GetDLQTasks | no |
+| PurgeDLQTasks | no |
+| MergeDLQTasks | no |
+| DescribeDLQJob | no |
+| CancelDLQJob | no |
+| AddTasks | no |
+| ListQueues | no |
+| DeepHealthCheck | no |
+| SyncWorkflowState | no |
+| GenerateLastHistoryReplicationTasks | no |
+| DescribeTaskQueuePartition | no |
+| ForceUnloadTaskQueuePartition | no |
+| GetTaskQueueUserData | no |
+| MigrateSchedule | no |
+| ListExecutions | no |
+| CountExecutions | no |
+| CloseNamespaceRestore | no |

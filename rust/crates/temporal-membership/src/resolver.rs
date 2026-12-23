@@ -101,6 +101,7 @@ pub struct RingpopResolver {
 
 #[derive(Default)]
 struct Refresh {
+    stopped: bool,
     last_change: Option<Instant>,
     /// When a scheduled join or leave takes effect.
     next: Option<Nanos>,
@@ -108,7 +109,7 @@ struct Refresh {
 
 /// The hosts at one point in time.
 #[derive(Default)]
-struct View {
+pub(crate) struct View {
     ring: Arc<HashRing>,
     hosts: HashMap<String, HostInfo>,
     /// Hosts that are joining or leaving. The others are present for all keys.
@@ -116,7 +117,11 @@ struct View {
 }
 
 impl View {
-    fn new(hosts: Vec<(HostInfo, Presence)>, replica_points: u32, previous: &Self) -> Self {
+    pub(crate) fn new(
+        hosts: Vec<(HostInfo, Presence)>,
+        replica_points: u32,
+        previous: &Self,
+    ) -> Self {
         let mut view = Self::default();
         for (host, presence) in hosts {
             let address = host.address().to_owned();
@@ -154,7 +159,7 @@ impl View {
         event
     }
 
-    fn lookup_n(&self, key: &str, n: usize, now: Nanos) -> Vec<HostInfo> {
+    pub(crate) fn lookup_n(&self, key: &str, n: usize, now: Nanos) -> Vec<HostInfo> {
         let hash = key_hash(key);
         let addresses = self.ring.lookup_n(key, n, |address| {
             self.presence
@@ -165,7 +170,7 @@ impl View {
         hosts.cloned().collect()
     }
 
-    fn next_lookup_change(&self, key: &str, n: usize, now: Nanos) -> Option<Nanos> {
+    pub(crate) fn next_lookup_change(&self, key: &str, n: usize, now: Nanos) -> Option<Nanos> {
         let hash = key_hash(key);
         let mut next: Option<Nanos> = None;
         // The result depends on the hosts visited before the lookup ends, and on no others.
@@ -219,7 +224,17 @@ impl RingpopResolver {
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(view);
     }
 
-    /// Loads the hosts and keeps them up to date until `stop` is cancelled. The view is empty afterwards.
+    /// Forgets all hosts and listeners. Nothing is reported from then on.
+    pub(crate) fn stop(&self) {
+        {
+            let mut refresh = lock(&self.refresh);
+            refresh.stopped = true;
+            self.set_view(View::default());
+        }
+        lock(&self.listeners).clear();
+    }
+
+    /// Loads the hosts and keeps them up to date until `stop` is cancelled.
     pub(crate) fn start(self: &Arc<Self>, node: Arc<Node>, stop: CancellationToken) {
         let mut changes = node.changes();
         self.refresh(&node);
@@ -243,8 +258,7 @@ impl RingpopResolver {
                     _ = ticker.tick() => resolver.refresh_lazily(&node),
                 }
             }
-            lock(&resolver.listeners).clear();
-            resolver.set_view(View::default());
+            resolver.stop();
         });
     }
 
@@ -258,6 +272,9 @@ impl RingpopResolver {
     fn refresh(&self, node: &Node) {
         let event = {
             let mut refresh = lock(&self.refresh);
+            if refresh.stopped {
+                return;
+            }
             let Some(hosts) = self.reachable_hosts(node) else {
                 // Keep what we have.
                 refresh.next = None;

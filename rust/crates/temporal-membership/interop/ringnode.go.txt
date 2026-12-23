@@ -1,0 +1,355 @@
+// Command ringnode runs Temporal's membership monitor by itself, for tests with other implementations.
+// "ringnode vectors" prints test vectors. Otherwise the argument is a JSON configuration, and the program
+// answers one JSON command per line of standard input.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/membership"
+	"go.temporal.io/server/common/membership/ringpop"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/encryption"
+)
+
+type nodeConfig struct {
+	IP        string         `json:"ip"`
+	Port      int            `json:"port"`
+	Service   string         `json:"service"`
+	Services  map[string]int `json:"services"`
+	ClusterID string         `json:"cluster_id"`
+	Store     string         `json:"store"`
+	// Directory with ca.pem, cert.pem and key.pem.
+	TLS           string `json:"tls"`
+	AlignSeconds  int    `json:"align_seconds"`
+	WindowSeconds int    `json:"window_seconds"`
+}
+
+type command struct {
+	Cmd           string   `json:"cmd"`
+	Service       string   `json:"service"`
+	Keys          []string `json:"keys"`
+	N             int      `json:"n"`
+	On            bool     `json:"on"`
+	At            int64    `json:"at"`
+	WindowSeconds int      `json:"window_seconds"`
+}
+
+type host struct {
+	Address  string `json:"address"`
+	Draining bool   `json:"draining"`
+}
+
+type owners struct {
+	Hosts []string `json:"hosts"`
+	// Unix time in nanoseconds, or 0.
+	NextChange int64 `json:"next_change"`
+}
+
+type event struct {
+	Service string   `json:"service"`
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+	Changed []string `json:"changed"`
+}
+
+// dirStore keeps one file per host in a directory shared by all nodes.
+type dirStore struct {
+	persistence.ClusterMetadataManager
+	dir       string
+	clusterID string
+}
+
+type record struct {
+	Role         int    `json:"role"`
+	Address      string `json:"address"`
+	Port         uint16 `json:"port"`
+	SessionStart int64  `json:"session_start"`
+	Heartbeat    int64  `json:"heartbeat"`
+	Expiry       int64  `json:"expiry"`
+}
+
+func (s *dirStore) GetCurrentClusterMetadata(context.Context) (*persistence.GetClusterMetadataResponse, error) {
+	return &persistence.GetClusterMetadataResponse{ClusterMetadata: &persistencespb.ClusterMetadata{
+		ClusterId:              s.clusterID,
+		UseClusterIdMembership: s.clusterID != "",
+	}}, nil
+}
+
+func (s *dirStore) PruneClusterMembership(context.Context, *persistence.PruneClusterMembershipRequest) error {
+	return nil
+}
+
+func (s *dirStore) UpsertClusterMembership(_ context.Context, r *persistence.UpsertClusterMembershipRequest) error {
+	now := time.Now()
+	data, err := json.Marshal(record{
+		Role:         int(r.Role),
+		Address:      r.RPCAddress.String(),
+		Port:         r.RPCPort,
+		SessionStart: r.SessionStart.UnixMilli(),
+		Heartbeat:    now.UnixMilli(),
+		Expiry:       now.Add(r.RecordExpiry).UnixMilli(),
+	})
+	if err != nil {
+		return err
+	}
+	name := filepath.Join(s.dir, hex.EncodeToString(r.HostID))
+	if err := os.WriteFile(name+".tmp", data, 0o666); err != nil {
+		return err
+	}
+	return os.Rename(name+".tmp", name+".json")
+}
+
+func (s *dirStore) GetClusterMembers(
+	_ context.Context,
+	r *persistence.GetClusterMembersRequest,
+) (*persistence.GetClusterMembersResponse, error) {
+	if r.RPCAddressEquals != nil || r.HostIDEquals != nil || r.RoleEquals != 0 ||
+		!r.SessionStartedAfter.IsZero() || r.NextPageToken != nil {
+		return nil, errors.New("unsupported filter")
+	}
+	names, err := filepath.Glob(filepath.Join(s.dir, "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	var members []*persistence.ClusterMember
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return nil, err
+		}
+		var rec record
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return nil, err
+		}
+		id, err := hex.DecodeString(strings.TrimSuffix(filepath.Base(name), ".json"))
+		if err != nil {
+			return nil, err
+		}
+		if time.Since(time.UnixMilli(rec.Heartbeat)) > r.LastHeartbeatWithin {
+			continue
+		}
+		members = append(members, &persistence.ClusterMember{
+			Role:          persistence.ServiceType(rec.Role),
+			HostID:        id,
+			RPCAddress:    net.ParseIP(rec.Address),
+			RPCPort:       rec.Port,
+			SessionStart:  time.UnixMilli(rec.SessionStart),
+			LastHeartbeat: time.UnixMilli(rec.Heartbeat),
+			RecordExpiry:  time.UnixMilli(rec.Expiry),
+		})
+	}
+	return &persistence.GetClusterMembersResponse{ActiveMembers: members}, nil
+}
+
+type tlsProvider struct {
+	encryption.TLSConfigProvider
+	server, client *tls.Config
+}
+
+func (p *tlsProvider) GetInternodeServerConfig() (*tls.Config, error) { return p.server, nil }
+func (p *tlsProvider) GetInternodeClientConfig() (*tls.Config, error) { return p.client, nil }
+
+func loadTLS(dir string) (*tlsProvider, error) {
+	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		return nil, err
+	}
+	ca, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca) {
+		return nil, errors.New("no certificate in ca.pem")
+	}
+	return &tlsProvider{
+		server: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			ClientCAs:    pool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		},
+		client: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			RootCAs:      pool,
+			ServerName:   "internode",
+		},
+	}, nil
+}
+
+func addresses(hosts []membership.HostInfo) []string {
+	result := []string{}
+	for _, h := range hosts {
+		result = append(result, h.GetAddress())
+	}
+	return result
+}
+
+func run(arg string) error {
+	var cfg nodeConfig
+	if err := json.Unmarshal([]byte(arg), &cfg); err != nil {
+		return err
+	}
+	settings := dynamicconfig.StaticClient{
+		dynamicconfig.HistoryAlignMembershipChange.Key():    time.Duration(cfg.AlignSeconds) * time.Second,
+		dynamicconfig.MatchingAlignMembershipChange.Key():   time.Duration(cfg.AlignSeconds) * time.Second,
+		dynamicconfig.MatchingGradualMembershipChange.Key(): time.Duration(cfg.WindowSeconds) * time.Second,
+	}
+	var provider encryption.TLSConfigProvider
+	if cfg.TLS != "" {
+		p, err := loadTLS(cfg.TLS)
+		if err != nil {
+			return err
+		}
+		provider = p
+		settings[dynamicconfig.EnableRingpopTLS.Key()] = true
+	}
+	ports := config.ServicePortMap{}
+	for service, port := range cfg.Services {
+		ports[primitives.ServiceName(service)] = port
+	}
+	logger := log.NewCLILogger()
+	monitor, stop, err := ringpop.InteropMonitor(
+		&config.Membership{},
+		primitives.ServiceName(cfg.Service),
+		ports,
+		logger,
+		&dirStore{dir: cfg.Store, clusterID: cfg.ClusterID},
+		&config.RPC{MembershipPort: cfg.Port, BindOnIP: cfg.IP},
+		provider,
+		dynamicconfig.NewCollection(settings, logger),
+	)
+	if err != nil {
+		return err
+	}
+
+	var lock sync.Mutex
+	events := []event{}
+	for service := range cfg.Services {
+		resolver, err := monitor.GetResolver(primitives.ServiceName(service))
+		if err != nil {
+			return err
+		}
+		ch := make(chan *membership.ChangedEvent, 100)
+		if err := resolver.AddListener("test", ch); err != nil {
+			return err
+		}
+		go func() {
+			for e := range ch {
+				lock.Lock()
+				events = append(events, event{
+					service, addresses(e.HostsAdded), addresses(e.HostsRemoved), addresses(e.HostsChanged),
+				})
+				lock.Unlock()
+			}
+		}()
+	}
+
+	out := json.NewEncoder(os.Stdout)
+	monitor.Start()
+	if err := out.Encode(map[string]any{"ready": true}); err != nil {
+		return err
+	}
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(nil, 64<<20)
+	for in.Scan() {
+		var cmd command
+		if err := json.Unmarshal(in.Bytes(), &cmd); err != nil {
+			return err
+		}
+		var result any
+		var err error
+		switch cmd.Cmd {
+		case "members":
+			var resolver membership.ServiceResolver
+			if resolver, err = monitor.GetResolver(primitives.ServiceName(cmd.Service)); err != nil {
+				break
+			}
+			available := make(map[string]bool)
+			for _, address := range addresses(resolver.AvailableMembers()) {
+				available[address] = true
+			}
+			hosts := []host{}
+			for _, address := range addresses(resolver.Members()) {
+				hosts = append(hosts, host{address, !available[address]})
+			}
+			result = hosts
+		case "lookup":
+			var resolver membership.ServiceResolver
+			if resolver, err = monitor.GetResolver(primitives.ServiceName(cmd.Service)); err != nil {
+				break
+			}
+			rows := []owners{}
+			for _, key := range cmd.Keys {
+				row := owners{Hosts: addresses(resolver.LookupN(key, cmd.N))}
+				if t := resolver.NextLookupChange(key, cmd.N); !t.IsZero() {
+					row.NextChange = t.UnixNano()
+				}
+				rows = append(rows, row)
+			}
+			result = rows
+		case "events":
+			lock.Lock()
+			result = events
+			events = []event{}
+			lock.Unlock()
+		case "reachable":
+			result, err = monitor.GetReachableMembers()
+		case "drain":
+			err = monitor.SetDraining(cmd.On)
+		case "evict":
+			err = monitor.EvictSelf()
+		case "evict_at":
+			var wait time.Duration
+			wait, err = monitor.EvictSelfAt(time.Unix(cmd.At, 0), time.Duration(cmd.WindowSeconds)*time.Second)
+			result = wait.Milliseconds()
+		case "stop":
+			stop()
+		default:
+			err = fmt.Errorf("unknown command %q", cmd.Cmd)
+		}
+		response := map[string]any{"result": result}
+		if err != nil {
+			response = map[string]any{"error": err.Error()}
+		}
+		if err := out.Encode(response); err != nil {
+			return err
+		}
+	}
+	return in.Err()
+}
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: ringnode vectors | <json configuration>")
+		os.Exit(2)
+	}
+	var err error
+	if os.Args[1] == "vectors" {
+		err = ringpop.InteropVectors(os.Stdout)
+	} else {
+		err = run(os.Args[1])
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
