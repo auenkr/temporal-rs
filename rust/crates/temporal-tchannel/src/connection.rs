@@ -53,6 +53,14 @@ enum Phase {
     Closed,
 }
 
+/// How a connection came about.
+pub enum Origin<'a> {
+    /// The peer connected and is waiting for this init response.
+    Accepted { init_res: Frame },
+    /// We connected to this host:port.
+    Dialled { host_port: &'a str },
+}
+
 enum Outbound {
     Call {
         assembler: Assembler,
@@ -88,11 +96,16 @@ impl<T> Drop for Exchange<T> {
 }
 
 impl<T> Exchange<T> {
-    async fn send(&self, frames: Vec<Frame>) -> Result<(), Error> {
+    /// Sends the request and waits for the outcome.
+    async fn run(self, frames: Vec<Frame>) -> Result<T, Error> {
         for frame in frames {
-            self.connection.send(frame).await?;
+            if self.connection.send(frame).await.is_err() {
+                // The connection closed. The reply has the reason, such as an error the peer sent before
+                // it had the whole request.
+                break;
+            }
         }
-        Ok(())
+        self.reply().await
     }
 
     async fn reply(mut self) -> Result<T, Error> {
@@ -107,23 +120,15 @@ impl Exchange<Response> {
     pub async fn call(self, request: &CallReq, args: [&[u8]; 3]) -> Result<Response, Error> {
         let kinds = (kind::CALL_REQ, kind::CALL_REQ_CONTINUE);
         let header = request.write()?;
-        self.send(split(
-            kinds,
-            self.id,
-            &header,
-            ChecksumType::default(),
-            args,
-        ))
-        .await?;
-        self.reply().await
+        let frames = split(kinds, self.id, &header, ChecksumType::default(), args);
+        self.run(frames).await
     }
 }
 
 impl Exchange<()> {
     pub async fn ping(self) -> Result<(), Error> {
         let frame = Frame::new(kind::PING_REQ, self.id, Vec::new());
-        self.send(vec![frame]).await?;
-        self.reply().await
+        self.run(vec![frame]).await
     }
 }
 
@@ -142,16 +147,27 @@ impl Drop for RunningCall {
 }
 
 impl Connection {
-    /// Starts serving a connection whose handshake is done. `first_id` is the id of the first outbound
-    /// message; the side that connected has already used 1.
+    /// Registers a connection with its channel and starts serving it.
+    ///
+    /// The order matters: once a peer has the init response it may expect calls over this connection, so the
+    /// response is sent only after the connection can be found.
     pub fn start(
         channel: Arc<Inner>,
         stream: BoxStream,
         remote: String,
-        first_id: u32,
+        origin: Origin<'_>,
     ) -> Arc<Self> {
         let (reader, writer) = tokio::io::split(stream);
         let (sender, queue) = mpsc::channel(WRITE_QUEUE);
+        // The side that connected has already used message id 1.
+        let (first_id, dialled) = match origin {
+            Origin::Accepted { init_res } => {
+                // Cannot fail: the queue is empty and its receiver is alive.
+                let _ = sender.try_send(init_res);
+                (1, None)
+            }
+            Origin::Dialled { host_port } => (2, Some(host_port)),
+        };
         let connection = Arc::new(Self {
             channel,
             remote,
@@ -164,6 +180,7 @@ impl Connection {
             writer: sender,
             closed: CancellationToken::new(),
         });
+        connection.channel.add(&connection, dialled);
         tokio::spawn(connection.clone().write_loop(writer, queue));
         tokio::spawn(connection.clone().read_loop(reader));
         connection
