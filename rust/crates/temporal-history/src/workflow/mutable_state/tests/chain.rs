@@ -115,7 +115,10 @@ fn continued_as_new() {
     assert_eq!(state.execution_info().new_execution_run_id, "next");
     assert!(state.insert_tasks().contains_key(&Category::TRANSFER));
 
-    assert_size(&next);
+    // Like Go, does not count the copied status of the execution timer (3 bytes) and the branch
+    // token (2 + 14).
+    let full = size_of(&next.execution_info, &next.execution_state) + next.pending.size();
+    assert_eq!(full - next.approximate_size(), 19);
     assert!(!next.has_pending_workflow_task());
     let event = written_start(&mut next);
     assert_eq!(event.links.len(), 1);
@@ -230,7 +233,7 @@ fn override_of_the_next_run() {
         info.versioning_override = Some(pinned.clone());
         let input = input(command(queue), is_in_version);
         let (_, mut next) = state.add_continued_as_new(input).unwrap();
-        let expected = Some(pinned.clone()).filter(|_| is_kept);
+        let expected = is_kept.then(|| pinned.clone());
         assert_eq!(started(&mut next).versioning_override, expected);
     }
 }
