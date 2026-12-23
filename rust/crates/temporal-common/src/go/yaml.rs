@@ -1029,7 +1029,7 @@ fn write_block(out: &mut String, value: &serde_json::Value, indent: usize) {
         }
         Json::Number(n) if n.is_f64() => {
             let f = n.as_f64().unwrap_or_default();
-            out.push_str(&strconv::format_float_shortest(f));
+            out.push_str(&strconv::format_float(f));
             out.push('\n');
         }
         other => {

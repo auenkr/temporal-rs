@@ -86,18 +86,8 @@ pub fn parse_float(s: &str) -> Option<f64> {
     Some(f)
 }
 
-/// `strconv.FormatFloat(f, 'g', -1, 64)` with the `%v` exponent threshold of 21.
+/// `strconv.FormatFloat(f, 'g', -1, 64)`, which is also what `%v` prints.
 pub fn format_float(f: f64) -> String {
-    format_float_below(f, 21)
-}
-
-/// `strconv.FormatFloat(f, 'g', -1, 64)`.
-pub fn format_float_shortest(f: f64) -> String {
-    format_float_below(f, 6)
-}
-
-/// Uses scientific notation from the given exponent on.
-fn format_float_below(f: f64, max_exponent: i32) -> String {
     if f.is_nan() {
         return "NaN".into();
     }
@@ -107,7 +97,7 @@ fn format_float_below(f: f64, max_exponent: i32) -> String {
     let scientific = format!("{f:e}");
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    if (-4..max_exponent).contains(&exponent) {
+    if (-4..6).contains(&exponent) {
         return format!("{f}");
     }
     let sign = if exponent < 0 { '-' } else { '+' };
@@ -234,10 +224,9 @@ mod tests {
         assert_eq!(parse_float("1.5"), Some(1.5));
         assert_eq!(format_float(1e21), "1e+21");
         assert_eq!(format_float(100000.0), "100000");
+        assert_eq!(format_float(1234567.0), "1.234567e+06");
         assert_eq!(format_float(0.00001), "1e-05");
         assert_eq!(format_float(2.5), "2.5");
-        assert_eq!(format_float_shortest(1234567.0), "1.234567e+06");
-        assert_eq!(format_float_shortest(100000.0), "100000");
     }
 
     #[test]
