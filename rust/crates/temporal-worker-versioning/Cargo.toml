@@ -1,0 +1,21 @@
+[package]
+name = "temporal-worker-versioning"
+description = "Worker versioning rules that history, matching, frontend and worker share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+prost-types = { workspace = true }
+rand = "0.9"
+temporal-common = { path = "../temporal-common" }
+temporal-proto = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

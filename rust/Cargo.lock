@@ -2109,6 +2109,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-frontend"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "prost",
+ "prost-reflect",
+ "temporal-proto",
+]
+
+[[package]]
 name = "temporal-history"
 version = "0.1.0"
 dependencies = [
@@ -2116,13 +2126,14 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32fast",
- "farmhash",
  "prost",
  "prost-types",
  "temporal-chasm",
+ "temporal-common",
  "temporal-proto",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2175,6 +2186,9 @@ dependencies = [
 [[package]]
 name = "temporal-server"
 version = "0.1.0"
+dependencies = [
+ "temporal-config",
+]
 
 [[package]]
 name = "temporal-streambatcher"
@@ -2202,6 +2216,18 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-worker-versioning"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "prost-types",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-proto",
+ "tokio",
 ]
 
 [[package]]
