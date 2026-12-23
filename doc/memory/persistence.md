@@ -61,11 +61,41 @@ prost drops fields that it does not know; Go keeps them. Whatever is read to be 
 
 - Never write back the result of `into_message()` or `decode()`: it erases what a newer server wrote.
 - Unknown fields of a singular message or map value stay with the field or key, also if it was replaced.
-- An element of a repeated field that has unknown fields must stay unchanged, otherwise `to_blob` fails.
+- In repeated fields the unknown fields follow the element, see below. A change that cannot be attributed
+  makes `to_blob` fail with `UnknownFieldsConflict`.
 - `Stored::encoded_len()` counts unknown fields, like `proto.Size`. `Message::encoded_len` does not.
 - JSON blobs must be canonical protobuf JSON without unknown fields. `TEMPORAL_TEST_DATA_ENCODING` is not
   supported.
 - prost omits default keys and values in map entries and Go writes them, so sizes can differ by a few bytes.
+
+#### Elements of repeated fields
+
+`IDENTITIES` in `serialization/unknown.rs` lists the element type of every repeated message field in a
+persisted record; a unit test fails if a new one is missing. Unchanged elements are matched first, in any
+order. Then, by type:
+
+| Elements | How Go changes them | If changed in Rust |
+|---|---|---|
+| `VersionHistoryItem` | the last one grows with every event; new ones are appended | found by version |
+| `VersionHistory` | items change, histories are appended | found by branch token |
+| `VersionedTransition` | the last one is replaced in every transaction; the list moves between `transition_history` and `previous_transition_history` | found by failover version, also in the other field |
+| `StateMachineTimerGroup` | tasks and `scheduled` change | found by deadline |
+| CHASM `Task` | `physical_task_status` changes, invalid ones are removed | found by versioned transition and offset |
+| `SubqueueInfo` | ack levels and counts change constantly | found by key |
+| `CompatibleVersionSet`, `BuildId` | state and default time change, sets are merged | found by first set ID, by ID |
+| `AssignmentRule`, `RedirectRule` | only `delete_timestamp` changes | found by rule and creation time |
+| `DeploymentVersionData` | routing changes | found by version |
+| `ResetPointInfo` | `expire_time` is set, old ones are dropped | found by run, build ID and checksum |
+| queue scopes, ranges, predicates and groups, fairness key counts | built again for every write | dropped, as in Go |
+| branch ancestors, tombstones, limiter references, failover history, payloads, links, and the rest | never changed in place, only added and removed | dropped with the old element |
+
+- A removed element takes its unknown fields with it. Added elements have none.
+- `UnknownFieldsConflict` remains for two cases: several changed elements have the key of the old one, or the
+  type has no entry in `IDENTITIES`. No current Go code path is known to cause the first.
+- The error is logged with message type and field path and counted in `persistence_unknown_fields_conflicts`
+  (not a Go metric). Servers must call `serialization::count_conflicts_in(handler)` once at startup.
+- Managers do not retry it, and as a `ServiceError` it is `FailedPrecondition`, which clients do not retry.
+  Queue executors in the history service must treat it as terminal (DLQ), or they repeat the task forever.
 
 ### Conditional updates
 
@@ -85,6 +115,10 @@ prost drops fields that it does not know; Go keeps them. Whatever is read to be 
 | `get_namespace(lookup)` | `MetadataManager::get_namespace`, with exactly one of `id` and `name`; a missing row is `NamespaceNotFound` |
 | `list_namespaces(size, token)` | `MetadataManager::list_namespaces(&PageRequest, true)`; the token is empty after the last page |
 | `list_cluster_metadata` | `ClusterMetadataManager::list_cluster_metadata(&PageRequest)` |
+
+Convert errors with `ServiceError::from`. Only a missing row (`PersistenceError::NamespaceNotFound`) becomes
+`NamespaceNotFound`; every other failure keeps its own kind. Never map more to it: the registry remembers
+"not found", and mutable state chooses a retention by it. The test is in `manager/metadata.rs`.
 
 ## Differences from Go
 

@@ -255,6 +255,7 @@ func TestRustUnknownFields(t *testing.T) {
 		modify(t, "TaskQueue", map[string]any{"NamespaceID": namespaceID, "TaskQueue": "unknown-fields", "TaskType": enumspb.TASK_QUEUE_TYPE_ACTIVITY})
 		got := read()
 		want.AckLevel++
+		want.Subqueues[1].AckLevel++
 		want.LastUpdateTime = got.TaskQueueInfo.LastUpdateTime
 		requireSameMessage(t, want, got.TaskQueueInfo)
 		require.EqualValues(t, 2, got.RangeID)
@@ -287,6 +288,7 @@ func TestRustUnknownFields(t *testing.T) {
 		modify(t, "UserData", map[string]any{"NamespaceID": namespaceID, "TaskQueue": "unknown-fields"})
 		want.Version++
 		want.Data.Clock.Version++
+		want.Data.VersioningData.VersionSets[0].BuildIds[0].State = persistencespb.STATE_DELETED
 		requireSameMessage(t, want, read())
 	})
 
@@ -416,6 +418,8 @@ func TestRustUnknownFields(t *testing.T) {
 		})
 		got := read()
 		want.State.ExecutionInfo.StickyTaskQueue = "changed"
+		items := want.State.ExecutionInfo.VersionHistories.Histories[0].Items
+		items[len(items)-1].EventId++
 		requireSameMessage(t, want.State, got.State)
 		require.Equal(t, want.DBRecordVersion+1, got.DBRecordVersion)
 	})

@@ -259,3 +259,88 @@ fn info(detail: &NamespaceDetail) -> Result<&NamespaceInfo> {
         .as_ref()
         .ok_or_else(|| PersistenceError::Internal("namespace record has no info".into()))
 }
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use temporal_common::error::{ErrorKind, ServiceError};
+
+    use super::super::RetryPolicy;
+    use super::*;
+    use crate::blob::DataBlob;
+
+    /// Answers every read with the same result.
+    struct FixedStore(Result<types::GetNamespaceResponse>);
+
+    #[async_trait]
+    impl MetadataStore for FixedStore {
+        fn name(&self) -> &str {
+            "fixed"
+        }
+        async fn get_namespace(
+            &self,
+            _: &GetNamespaceRequest,
+        ) -> Result<types::GetNamespaceResponse> {
+            self.0.clone()
+        }
+        async fn create_namespace(&self, _: &types::CreateNamespaceRequest) -> Result<()> {
+            unreachable!()
+        }
+        async fn update_namespace(&self, _: &types::UpdateNamespaceRequest) -> Result<()> {
+            unreachable!()
+        }
+        async fn rename_namespace(&self, _: &types::RenameNamespaceRequest) -> Result<()> {
+            unreachable!()
+        }
+        async fn delete_namespace(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        async fn delete_namespace_by_name(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        async fn list_namespaces(&self, _: &PageRequest) -> Result<types::ListNamespacesResponse> {
+            unreachable!()
+        }
+        async fn get_metadata(&self) -> Result<i64> {
+            unreachable!()
+        }
+    }
+
+    /// The namespace registry remembers "not found", so no other failure may look like it.
+    #[tokio::test]
+    async fn only_a_missing_row_is_namespace_not_found() {
+        async fn read(result: Result<types::GetNamespaceResponse>) -> ServiceError {
+            let calls = Calls::new(RetryPolicy::NEVER, None);
+            let manager = MetadataManager::new(Arc::new(FixedStore(result)), calls, "a".into());
+            let request = GetNamespaceRequest {
+                id: "id".into(),
+                ..Default::default()
+            };
+            manager.get_namespace(&request).await.unwrap_err().into()
+        }
+
+        let missing = read(Err(PersistenceError::NamespaceNotFound("id".into()))).await;
+        assert!(matches!(missing.kind(), ErrorKind::NamespaceNotFound(d) if d.namespace == "id"));
+
+        let row = |data: &[u8]| {
+            Ok(types::GetNamespaceResponse {
+                namespace: DataBlob::proto3(data),
+                is_global: false,
+                notification_version: 1,
+            })
+        };
+        let failures = [
+            (Err(PersistenceError::Unavailable("down".into())), ErrorKind::Unavailable),
+            (Err(PersistenceError::DeadlineExceeded("late".into())), ErrorKind::DeadlineExceeded),
+            (Err(PersistenceError::Timeout("late".into())), ErrorKind::Unknown),
+            (Err(PersistenceError::NotFound("other".into())), ErrorKind::NotFound),
+            // Does not decode, and has no info.
+            (row(&[0xff]), ErrorKind::Unknown),
+            (row(&[]), ErrorKind::Internal),
+        ];
+        for (result, kind) in failures {
+            let description = format!("{result:?}");
+            assert_eq!(read(result).await.kind(), &kind, "{description}");
+        }
+    }
+}

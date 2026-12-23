@@ -5,10 +5,12 @@ mod unknown;
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use prost::encoding::{WireType, encode_key, encode_varint};
 use prost::{Message, Name};
+use temporal_common::metrics::tags::Tag;
+use temporal_common::metrics::{CounterDef, Handler, Unit};
 use temporal_proto::temporal::api::common::v1 as commonpb;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::{History, HistoryEvent};
@@ -24,6 +26,13 @@ use unknown::{Unknown, schema};
 
 /// Go's `common.FirstEventID`.
 pub const FIRST_EVENT_ID: i64 = 1;
+
+/// Has no counterpart in Go.
+const UNKNOWN_FIELDS_CONFLICTS: CounterDef = CounterDef::new(
+    "persistence_unknown_fields_conflicts",
+    "Records that could not be written without losing fields of a newer server.",
+    Unit::None,
+);
 
 impl From<DataBlob> for commonpb::DataBlob {
     fn from(blob: DataBlob) -> Self {
@@ -52,6 +61,32 @@ fn unknown_encoding(encoding: &str) -> PersistenceError {
     PersistenceError::Deserialization(format!(
         "unknown or unsupported encoding type {encoding}, supported types: Json,Proto3"
     ))
+}
+
+static CONFLICT_METRICS: OnceLock<Handler> = OnceLock::new();
+
+/// Counts records that cannot be written because of unknown fields in `handler`. Servers call this
+/// once at startup, later calls have no effect. Not part of the managers' interceptor, because
+/// services encode messages too.
+pub fn count_conflicts_in(handler: Handler) {
+    // An error means that there is a handler already.
+    let _ = CONFLICT_METRICS.set(handler);
+}
+
+fn record_conflict(error: &PersistenceError) {
+    let PersistenceError::UnknownFieldsConflict { message, field } = error else {
+        return;
+    };
+    tracing::error!(%message, %field, "Cannot write a record without losing unknown fields.");
+    if let Some(handler) = CONFLICT_METRICS.get() {
+        UNKNOWN_FIELDS_CONFLICTS.with(handler).record_with(
+            1,
+            &[
+                Tag::new("message_type", message.clone()),
+                Tag::new("field", field.clone()),
+            ],
+        );
+    }
 }
 
 /// Encodes a new message. To change a message that is stored already use [`Stored`].
@@ -128,9 +163,13 @@ impl<T: Message + Default + Name> Stored<T> {
         Ok(Self { message, unknown })
     }
 
-    /// Fails if the message has a repeated field with an element that has unknown fields, and this
-    /// element was changed or removed.
+    /// Fails with [`PersistenceError::UnknownFieldsConflict`] if an element of a repeated field has
+    /// unknown fields and was changed so that it cannot be identified. This is logged and counted.
     pub fn to_blob(&self) -> Result<DataBlob> {
+        self.merged().inspect_err(record_conflict)
+    }
+
+    fn merged(&self) -> Result<DataBlob> {
         let encoded = self.message.encode_to_vec();
         let Some(origin) = &self.unknown else {
             return Ok(DataBlob::proto3(encoded));
@@ -152,7 +191,7 @@ impl<T: Message + Default + Name> Stored<T> {
     /// measure and this is the size of the known fields.
     pub fn encoded_len(&self) -> usize {
         if self.unknown.is_some()
-            && let Ok(blob) = self.to_blob()
+            && let Ok(blob) = self.merged()
         {
             return blob.data.len();
         }

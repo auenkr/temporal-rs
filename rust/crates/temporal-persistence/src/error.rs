@@ -90,6 +90,13 @@ pub enum PersistenceError {
     /// A message that cannot be written without losing data.
     #[error("{0}")]
     Serialization(String),
+    /// A newer server wrote this message, and writing the change would lose or misplace fields that
+    /// this version does not know. Retrying does not help.
+    #[error(
+        "cannot write {message}: a newer server wrote it, and an element of {field} with unknown \
+         fields was changed and cannot be identified"
+    )]
+    UnknownFieldsConflict { message: String, field: String },
     /// The caller's deadline passed or the call was cancelled. Not wrapped as `Unavailable`, so
     /// callers can skip retries.
     #[error("{0}")]
@@ -149,6 +156,7 @@ impl PersistenceError {
             Self::DataLoss(_) => "serviceerror.DataLoss",
             Self::Deserialization(_) => "serialization.DeserializationError",
             Self::Serialization(_) => "serialization.SerializationError",
+            Self::UnknownFieldsConflict { .. } => "persistence.UnknownFieldsConflict",
             Self::DeadlineExceeded(_) if self.is_cancelled() => "context.Canceled",
             Self::DeadlineExceeded(_) => "context.DeadlineExceeded",
             Self::QueueAlreadyExists(_) | Self::Other(_) => "errors.errorString",
@@ -187,7 +195,10 @@ impl From<PersistenceError> for ServiceError {
             E::NamespaceAlreadyExists(_) => Self::namespace_already_exists(msg),
             E::Internal(_) => Self::internal(msg),
             E::InvalidArgument(_) => Self::invalid_argument(msg),
-            E::FailedPrecondition(_) => Self::failed_precondition(msg),
+            // Clients and handlers do not retry it.
+            E::FailedPrecondition(_) | E::UnknownFieldsConflict { .. } => {
+                Self::failed_precondition(msg)
+            }
             E::Unimplemented(_) => Self::unimplemented(msg),
             E::ResourceExhausted { cause, scope, .. } => {
                 Self::resource_exhausted(cause, scope, msg)

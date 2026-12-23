@@ -789,6 +789,7 @@ impl Managers {
                 };
                 let mut queue = self.task.get_task_queue(&request).await?;
                 queue.info.ack_level += 1;
+                queue.info.subqueues[1].ack_level += 1;
                 done(
                     self.task
                         .update_task_queue(queue.range_id + 1, &queue.info, queue.range_id)
@@ -802,6 +803,8 @@ impl Managers {
                     .get_task_queue_user_data(namespace_id, name)
                     .await?;
                 data.data.clock.get_or_insert_default().version += 1;
+                let versioning = data.data.versioning_data.as_mut().expect("versioning data");
+                versioning.version_sets[0].build_ids[0].state = 2;
                 let update = UserDataUpdate {
                     user_data: data,
                     build_ids_added: Vec::new(),
@@ -879,6 +882,10 @@ impl Managers {
                     checksum: state.checksum,
                 };
                 mutation.execution_info.sticky_task_queue = "changed".into();
+                let histories = &mut mutation.execution_info.version_histories;
+                let histories = &mut histories.as_mut().expect("version histories").histories;
+                let last = histories[0].items.last_mut().expect("version history item");
+                last.event_id += 1;
                 let mut request = UpdateWorkflowExecutionRequest {
                     shard_id: key.shard_id,
                     range_id: a.i64("RangeID"),
