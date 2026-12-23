@@ -191,7 +191,7 @@ async fn hosts_drain_and_leave() {
         let key = key.to_string();
         let owner = a.resolver().lookup(&key).unwrap();
         assert_ne!(owner.address(), b.address);
-        assert_eq!(a.resolver().lookup_n(&key, 1), [owner.clone()]);
+        assert_eq!(a.resolver().lookup_n(&key, 1), std::slice::from_ref(&owner));
         soon(c.sees(&[&a, &c])).await;
         assert_eq!(c.resolver().lookup(&key).unwrap(), owner);
     }
