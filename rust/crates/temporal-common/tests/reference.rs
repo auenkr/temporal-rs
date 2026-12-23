@@ -4,6 +4,8 @@
 mod authorization;
 #[path = "reference/cases.rs"]
 mod cases;
+#[path = "reference/limiters.rs"]
+mod limiters;
 #[path = "reference/messages.rs"]
 mod messages;
 #[path = "reference/numbers.rs"]
@@ -108,6 +110,8 @@ fn messages_match_go() {
         ("truncate", 5_000),
         ("task_token", 5_000),
         ("token_bucket", 5_000),
+        ("quota", 5_000),
+        ("limiter_tree", 5_000),
         ("authorize", 3_000),
         ("claims", 6_000),
         ("claims_text", 300),
@@ -115,6 +119,8 @@ fn messages_match_go() {
     let run = |kind: &str, input: &Json| match kind {
         "authorize" => authorization::authorize(input),
         "claims" | "claims_text" => authorization::claims(input),
+        "quota" => limiters::quota(input),
+        "limiter_tree" => limiters::tree(input),
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);

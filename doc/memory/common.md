@@ -55,13 +55,15 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | headers: client version check, propagation, caller info, principal, experiments | malformed versions and ranges, missing and repeated values |
 | payload helpers, failure truncation, task tokens | odd encodings, limits inside a character |
 | token bucket (`rate.Limiter`): allow, reserve, cancel, new limits | zero, infinite and changing limits |
+| rate and burst from configured limits, share of a cluster-wide quota | negative, huge, infinite and NaN limits |
+| random trees of rate limiters: single, multi, routing, per caller, priority, shared limit | delays of all reservations and the tokens of every limiter after each step |
 | default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, permission patterns; every form of a time and of a JSON text (`claims_text`) |
 
 The test orders the fields of a `Failure` before it compares a newly made status: Go writes them in another
 order than prost, which has no meaning.
 
-**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: rate limiters
-above the token bucket (priority, multi, request), metric and log output, rendered configurations.
+**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: waiting
+for a rate limiter, metric and log output, rendered configurations.
 M5 compares rendered configurations in its evals.
 
 ## Farm hash
