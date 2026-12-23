@@ -10,7 +10,9 @@ use super::sticky::speculative_schedule_to_start_timeout;
 use super::{MutableState, WorkflowTask};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
-use crate::tasks::{CancelHandle, Category, CategoryType, Key, Task, TaskKind, WorkflowTaskTimeout};
+use crate::tasks::{
+    CancelHandle, Category, CategoryType, Key, Task, TaskKind, WorkflowTaskTimeout,
+};
 use crate::time::{self, Duration, Time, from_proto_duration, time_value};
 use crate::workflow::activity::timer_task_status;
 
@@ -177,7 +179,8 @@ impl MutableState {
         }
         if let Some(timeout) = self.sticky_timeout(&workflow_task) {
             let time = time::add(workflow_task.scheduled_time, timeout);
-            let task = self.workflow_task_timeout(&workflow_task, TimeoutType::ScheduleToStart, time);
+            let task =
+                self.workflow_task_timeout(&workflow_task, TimeoutType::ScheduleToStart, time);
             self.schedule_to_start_timeout_task = Some(task.clone());
             self.add_task(task);
         }

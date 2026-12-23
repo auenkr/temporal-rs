@@ -6,10 +6,10 @@ use temporal_proto::temporal::api::deployment::v1::{Deployment, WorkerDeployment
 use temporal_proto::temporal::api::enums::v1::{
     ContinueAsNewVersioningBehavior, TimeoutType, VersioningBehavior, WorkflowTaskFailedCause,
 };
+use temporal_proto::temporal::api::workflow::v1::versioning_override::Override;
 use temporal_proto::temporal::api::workflow::v1::{
     DeploymentTransition, DeploymentVersionTransition, ResetPointInfo, ResetPoints,
 };
-use temporal_proto::temporal::api::workflow::v1::versioning_override::Override;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
@@ -161,7 +161,9 @@ impl MutableState {
         }
         self.execution_info.workflow_task_stamp += 1;
         self.workflow_task_updated = true;
-        self.generate_schedule_workflow_task_tasks(self.execution_info.workflow_task_scheduled_event_id)
+        self.generate_schedule_workflow_task_tasks(
+            self.execution_info.workflow_task_scheduled_event_id,
+        )
     }
 
     /// Increments the stamp of the activities, which invalidates their old tasks.
@@ -249,7 +251,10 @@ impl MutableState {
             let needs_new_task = self.pending.activity(id).is_some_and(|ai| {
                 ai.scheduled_event_id != starting_task_scheduled_event_id
                     && ai.started_event_id == EMPTY_EVENT_ID
-                    && matches!(ai.build_id_info, Some(BuildIdInfo::UseWorkflowBuildIdInfo(_)))
+                    && matches!(
+                        ai.build_id_info,
+                        Some(BuildIdInfo::UseWorkflowBuildIdInfo(_))
+                    )
             });
             if needs_new_task {
                 self.pending
@@ -341,7 +346,9 @@ impl MutableState {
         let mut changes = Vec::new();
         if build_ids != old_build_ids {
             // The first value says how the workflow is versioned now, so it goes last.
-            let keep_first = build_ids.first().is_some_and(|v| is_unversioned_or_assigned(v));
+            let keep_first = build_ids
+                .first()
+                .is_some_and(|v| is_unversioned_or_assigned(v));
             let payload = trimmed_keyword_list(build_ids, keep_first, max_value_size)?;
             changes.push((attributes::BUILD_IDS, payload));
         }
@@ -391,9 +398,9 @@ impl MutableState {
             let version = self.worker_deployment_version_search_attribute();
             values.push(format!("{PINNED_PREFIX}{version}"));
         }
-        let kept = existing
-            .iter()
-            .filter(|value| !is_unversioned_or_assigned(value) && !value.starts_with(PINNED_PREFIX));
+        let kept = existing.iter().filter(|value| {
+            !is_unversioned_or_assigned(value) && !value.starts_with(PINNED_PREFIX)
+        });
         values.extend(kept.cloned());
         if let Some(build_id) = stamp.map(build_id_search_attribute)
             && !existing.contains(&build_id)
@@ -434,7 +441,10 @@ impl MutableState {
     }
 
     pub(super) fn remove_reported_problems(&mut self) {
-        if self.search_attribute(attributes::REPORTED_PROBLEMS).is_some() {
+        if self
+            .search_attribute(attributes::REPORTED_PROBLEMS)
+            .is_some()
+        {
             self.execution_info.last_workflow_task_failure = None;
             let name = attributes::REPORTED_PROBLEMS.to_owned();
             self.update_search_attributes([(name, Payload::default())]);

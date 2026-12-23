@@ -1,8 +1,12 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use temporal_proto::temporal::api::common::v1::{WorkerVersionStamp, WorkflowExecution, WorkflowType};
-use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, TimeoutType, WorkflowTaskFailedCause};
+use temporal_proto::temporal::api::common::v1::{
+    WorkerVersionStamp, WorkflowExecution, WorkflowType,
+};
+use temporal_proto::temporal::api::enums::v1::{
+    TaskQueueKind, TimeoutType, WorkflowTaskFailedCause,
+};
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflowservice::v1::{
     RespondWorkflowTaskCompletedRequest, StartWorkflowExecutionRequest as FrontendStartRequest,
@@ -170,7 +174,10 @@ fn schedule(state: &mut MutableState, kind: WorkflowTaskType) -> WorkflowTask {
 }
 
 fn timers(state: &MutableState) -> usize {
-    state.insert_tasks().get(&Category::TIMER).map_or(0, Vec::len)
+    state
+        .insert_tasks()
+        .get(&Category::TIMER)
+        .map_or(0, Vec::len)
 }
 
 #[test]
@@ -215,9 +222,7 @@ fn conflicting_run() {
     other.run_id = "other".to_owned();
     assert_eq!(
         state.apply_workflow_execution_started(None, &other, "", &event),
-        Err(Error::internal(
-            "applying conflicting run ID: run != other"
-        ))
+        Err(Error::internal("applying conflicting run ID: run != other"))
     );
 }
 
@@ -305,7 +310,11 @@ fn retries_are_transient() {
         }
     }
     let info = state.transient_workflow_task_info(&state.pending_workflow_task().unwrap(), "");
-    let ids: Vec<_> = info.history_suffix.iter().map(|event| event.event_id).collect();
+    let ids: Vec<_> = info
+        .history_suffix
+        .iter()
+        .map(|event| event.event_id)
+        .collect();
     assert_eq!(ids, [5, 6]);
 
     // The events of the successful attempt are written.
@@ -364,7 +373,10 @@ fn sticky_queue_timeout() {
 fn start_to_close_timeout() {
     let (mut state, _) = scheduled_run();
     let (_, mut task) = start(&mut state);
-    let event = state.add_workflow_task_timed_out(&mut task).unwrap().unwrap();
+    let event = state
+        .add_workflow_task_timed_out(&mut task)
+        .unwrap()
+        .unwrap();
     assert_eq!(event.event_type(), EventType::WorkflowTaskTimedOut);
     assert_eq!(state.execution_info().workflow_task_attempt, 2);
 }

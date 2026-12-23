@@ -425,7 +425,8 @@ impl MutableState {
             writes_event = true;
             self.flush_buffer_to_current_batch();
         }
-        if self.is_transient_workflow_task() && self.current_version() != self.last_event_version()?
+        if self.is_transient_workflow_task()
+            && self.current_version() != self.last_event_version()?
         {
             self.execution_info.workflow_task_attempt = 1;
             kind = WorkflowTaskType::Normal;
@@ -891,7 +892,8 @@ impl MutableState {
         } else {
             attributes.deployment.clone()
         };
-        let moved = self.update_versioning_info(deployment.as_ref(), attributes.versioning_behavior);
+        let moved =
+            self.update_versioning_info(deployment.as_ref(), attributes.versioning_behavior);
         if moved {
             let reason = RescheduleReason::DeploymentTransition(schedule_to_close);
             self.reschedule_pending_activities(reason)?;
@@ -921,9 +923,7 @@ impl MutableState {
     fn update_versioning_info(&mut self, deployment: Option<&Deployment>, behavior: i32) -> bool {
         let transition = self.deployment_transition();
         let completes_transition = transition.is_some_and(|t| t.deployment.as_ref() == deployment);
-        if completes_transition
-            && let Some(info) = &mut self.execution_info.versioning_info
-        {
+        if completes_transition && let Some(info) = &mut self.execution_info.versioning_info {
             info.deployment_transition = None;
             info.version_transition = None;
         }
@@ -1097,7 +1097,10 @@ impl MutableState {
         if increment_attempt {
             task.attempts_since_last_success += 1;
             task.attempt = info.workflow_task_attempt + 1;
-            if self.settings.enable_workflow_task_stamp_increment_on_failure {
+            if self
+                .settings
+                .enable_workflow_task_stamp_increment_on_failure
+            {
                 info.workflow_task_stamp += 1;
             }
         }
@@ -1180,7 +1183,8 @@ impl MutableState {
             .set_workflow_task_type(WorkflowTaskType::Normal);
         let task = self.workflow_task();
         let queue = task.task_queue.clone();
-        let event_id = self.record_scheduled(queue, task.timeout, task.attempt, task.scheduled_time);
+        let event_id =
+            self.record_scheduled(queue, task.timeout, task.attempt, task.scheduled_time);
         if event_id != task.scheduled_event_id {
             return Err(Error::internal(format!(
                 "it could be a bug, scheduled event Id: {event_id} for normal workflow task \

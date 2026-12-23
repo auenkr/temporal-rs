@@ -6,11 +6,11 @@ use temporal_proto::temporal::api::deployment::v1::{
     Deployment, WorkerDeploymentOptions, WorkerDeploymentVersion,
 };
 use temporal_proto::temporal::api::enums::v1::{VersioningBehavior, WorkerVersioningMode};
-use temporal_proto::temporal::api::workflow::v1::{
-    VersioningOverride, WorkflowExecutionVersioningInfo,
-};
 use temporal_proto::temporal::api::workflow::v1::versioning_override::{
     Override, PinnedOverride, PinnedOverrideBehavior,
+};
+use temporal_proto::temporal::api::workflow::v1::{
+    VersioningOverride, WorkflowExecutionVersioningInfo,
 };
 
 /// `worker_versioning.ConvertOverrideToV32`: moves the deprecated fields to `override`.

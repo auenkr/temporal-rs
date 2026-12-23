@@ -26,7 +26,9 @@ pub(crate) fn encode_keyword_list(values: &[String]) -> Result<Payload> {
 
 fn encode<T: Serialize + ?Sized>(value: &T, value_type: &'static str) -> Result<Payload> {
     let mut payload = payload::encode(value).map_err(|e| Error::internal(e.to_string()))?;
-    payload.metadata.insert("type".to_owned(), value_type.into());
+    payload
+        .metadata
+        .insert("type".to_owned(), value_type.into());
     Ok(payload)
 }
 

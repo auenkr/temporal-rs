@@ -2128,6 +2128,7 @@ dependencies = [
  "crc32fast",
  "prost",
  "prost-types",
+ "serde",
  "temporal-chasm",
  "temporal-common",
  "temporal-proto",
