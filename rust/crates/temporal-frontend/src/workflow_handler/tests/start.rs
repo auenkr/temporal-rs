@@ -336,7 +336,8 @@ async fn only_services_propagate_skipped_time() {
     for principal in [("jwt", "internal"), ("temporal", "user")] {
         let error = ServiceError::from(send(Some(principal)).await.unwrap_err());
         assert!(matches!(error.kind(), ErrorKind::PermissionDenied(_)));
-        let expected = "Time skipping state propagation is reserved for internal Temporal services.";
+        let expected =
+            "Time skipping state propagation is reserved for internal Temporal services.";
         assert_eq!(error.message(), expected);
     }
 }
