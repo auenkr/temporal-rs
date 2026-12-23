@@ -108,7 +108,7 @@ struct Refresh {
 
 /// The hosts at one point in time.
 #[derive(Default)]
-struct View {
+pub(crate) struct View {
     ring: Arc<HashRing>,
     hosts: HashMap<String, HostInfo>,
     /// Hosts that are joining or leaving. The others are present for all keys.
@@ -116,7 +116,7 @@ struct View {
 }
 
 impl View {
-    fn new(hosts: Vec<(HostInfo, Presence)>, replica_points: u32, previous: &Self) -> Self {
+    pub(crate) fn new(hosts: Vec<(HostInfo, Presence)>, replica_points: u32, previous: &Self) -> Self {
         let mut view = Self::default();
         for (host, presence) in hosts {
             let address = host.address().to_owned();
@@ -154,7 +154,7 @@ impl View {
         event
     }
 
-    fn lookup_n(&self, key: &str, n: usize, now: Nanos) -> Vec<HostInfo> {
+    pub(crate) fn lookup_n(&self, key: &str, n: usize, now: Nanos) -> Vec<HostInfo> {
         let hash = key_hash(key);
         let addresses = self.ring.lookup_n(key, n, |address| {
             self.presence
@@ -165,7 +165,7 @@ impl View {
         hosts.cloned().collect()
     }
 
-    fn next_lookup_change(&self, key: &str, n: usize, now: Nanos) -> Option<Nanos> {
+    pub(crate) fn next_lookup_change(&self, key: &str, n: usize, now: Nanos) -> Option<Nanos> {
         let hash = key_hash(key);
         let mut next: Option<Nanos> = None;
         // The result depends on the hosts visited before the lookup ends, and on no others.

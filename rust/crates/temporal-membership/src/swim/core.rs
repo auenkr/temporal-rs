@@ -9,10 +9,9 @@ use rand::seq::{IndexedRandom, SliceRandom};
 use tokio::time::Instant;
 
 use super::{
-    member::{Change, Labels, Member, Status},
+    member::{Change, Labels, Member, Status, membership_checksum},
     node::SwimError,
 };
-use crate::farm::fingerprint32;
 
 const MAX_MEMBERS: usize = 100_000;
 const MAX_LABELS: usize = 10;
@@ -304,11 +303,7 @@ impl Core {
     }
 
     fn update_checksum(&mut self) {
-        // Tombstones are left out so that full syncs do not bring them back.
-        let listed = self.members().filter(|m| m.status != Status::Tombstone);
-        let mut texts: Vec<_> = listed.map(Member::checksum_text).collect();
-        texts.sort_unstable();
-        self.checksum = fingerprint32((texts.join(";") + ";").as_bytes());
+        self.checksum = membership_checksum(self.members.values());
     }
 
     fn schedule(&mut self, change: &Change) {

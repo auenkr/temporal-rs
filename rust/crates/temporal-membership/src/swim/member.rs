@@ -112,6 +112,16 @@ impl Member {
     }
 }
 
+/// The checksum with which nodes find out whether they agree.
+pub(crate) fn membership_checksum<'a>(members: impl Iterator<Item = &'a Member>) -> u32 {
+    // Tombstones are left out so that full syncs do not bring them back.
+    let listed = members.filter(|member| member.status != Status::Tombstone);
+    let mut texts: Vec<_> = listed.map(Member::checksum_text).collect();
+    texts.sort_unstable();
+    let text: String = texts.into_iter().map(|text| text + ";").collect();
+    fingerprint32(text.as_bytes())
+}
+
 /// XOR over the labels, so that their order does not matter.
 fn labels_checksum(labels: &Labels) -> i32 {
     let sum = labels.iter().fold(0, |sum, (key, value)| {
