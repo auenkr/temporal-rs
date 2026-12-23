@@ -179,10 +179,12 @@ struct Entry {
     last_access: AtomicI64,
 }
 
+type CreateLimiter = dyn Fn(&Request) -> Arc<dyn RequestRateLimiter> + Send + Sync;
+
 /// A separate limit for each key, usually the calling namespace. Limits that have not been used
 /// for an hour are dropped.
 pub struct MapRequestRateLimiter<K> {
-    create: Box<dyn Fn(&Request) -> Arc<dyn RequestRateLimiter> + Send + Sync>,
+    create: Box<CreateLimiter>,
     key: Box<dyn Fn(&Request) -> K + Send + Sync>,
     limiters: RwLock<HashMap<K, Entry>>,
     next_cleanup: AtomicI64,

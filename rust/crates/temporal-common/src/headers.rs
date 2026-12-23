@@ -1,8 +1,8 @@
 //! gRPC metadata that Temporal clients and services exchange: client versions, who makes a call,
 //! and on whose behalf.
 //!
-//! Go keeps these in the context. Here they are read from and written to the metadata of
-//! requests, so a service that calls another one passes [`propagate`] the metadata it received.
+//! The functions here read and write the metadata of requests. The metadata of the request that a
+//! task works on is available from [`scope`](mod@scope), which takes the place of Go's context.
 
 use temporal_proto::temporal::api::common::v1::Principal;
 use tonic::metadata::{AsciiMetadataKey, AsciiMetadataValue, BinaryMetadataValue, MetadataMap};
@@ -11,6 +11,10 @@ use crate::{
     error::ServiceError,
     go::semver::{Version, VersionRange},
 };
+
+pub mod scope;
+
+pub use scope::{current, current_caller, propagate_current};
 
 pub const CLIENT_NAME: &str = "client-name";
 pub const CLIENT_VERSION: &str = "client-version";

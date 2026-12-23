@@ -17,7 +17,7 @@ pub fn rebuild_workflow_task_token(
     if info.workflow_task_started_event_id == 0 {
         return Err("workflow task has not started");
     }
-    let Some(clock) = info.workflow_task_started_clock.clone() else {
+    let Some(clock) = info.workflow_task_started_clock else {
         return Err("workflow task started clock is missing");
     };
     if namespace_id.is_empty() || workflow_id.is_empty() || run_id.is_empty() {

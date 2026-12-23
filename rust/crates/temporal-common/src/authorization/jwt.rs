@@ -158,7 +158,7 @@ fn check_time(claims: &Map<String, Value>, now: i64) -> Result<(), &'static str>
     // Whole seconds, like the original.
     let time = |name| match claims.get(name) {
         None => Some(None),
-        Some(value) => value.as_f64().map(|t| Some(t.trunc()).filter(|_| t != 0.0)),
+        Some(value) => value.as_f64().map(|t| (t != 0.0).then_some(t.trunc())),
     };
     let now = now as f64;
     if !time("exp").is_some_and(|t| t.is_none_or(|t| now < t)) {

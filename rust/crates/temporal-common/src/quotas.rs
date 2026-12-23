@@ -253,6 +253,15 @@ impl<L: RateLimiter + ?Sized> RateLimiter for Arc<L> {
     fn recycle_token(&self) {
         (**self).recycle_token();
     }
+
+    // Limiters may have a clock of their own.
+    fn allow(&self) -> bool {
+        (**self).allow()
+    }
+
+    fn reserve(&self) -> Reservation {
+        (**self).reserve()
+    }
 }
 
 /// One bucket, whose limit can be changed.
