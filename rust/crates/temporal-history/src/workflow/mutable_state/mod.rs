@@ -11,6 +11,8 @@ mod close;
 mod external;
 mod options;
 mod pause;
+mod rebuild;
+mod refresh;
 mod replication;
 mod start;
 mod sticky;
@@ -45,6 +47,8 @@ pub use temporal_namespace::Namespace;
 pub use self::activities::ActivityStart;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
+pub use self::rebuild::NewRun;
+pub use self::refresh::PartialRefresh;
 pub use self::sticky::StickyClearReason;
 pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
@@ -541,6 +545,15 @@ impl MutableState {
         histories
             .ok_or_else(|| Error::internal("version histories index is out of range."))
             .and_then(version_history::current)
+    }
+
+    pub fn current_branch_token(&self) -> Result<&[u8]> {
+        Ok(&self.current_version_history()?.branch_token)
+    }
+
+    /// The version of the cluster that wrote an event of this run.
+    pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
+        version_history::event_version(self.current_version_history()?, event_id)
     }
 
     /// The latest state transition, if transition history is enabled.

@@ -2,6 +2,7 @@ mod chain;
 mod changes;
 mod close;
 mod pending;
+mod rebuild;
 mod transaction;
 
 use std::sync::Mutex;
