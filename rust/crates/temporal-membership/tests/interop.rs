@@ -196,7 +196,10 @@ impl Cluster {
                     let _ = write!(problem, "{id} sees {members:?}, not {expected:?}. ");
                 }
                 let lookup = node.lookup(service, keys(), 3).await.to_string();
-                owners.entry(lookup).or_insert_with(Vec::new).push(node.id());
+                owners
+                    .entry(lookup)
+                    .or_insert_with(Vec::new)
+                    .push(node.id());
             }
             if owners.len() != 1 {
                 let groups: Vec<_> = owners.into_values().collect();
@@ -217,7 +220,11 @@ impl Node {
     }
 
     fn address(&self) -> String {
-        let port = if self.service == "history" { HISTORY } else { MATCHING };
+        let port = if self.service == "history" {
+            HISTORY
+        } else {
+            MATCHING
+        };
         format!("{}:{port}", self.ip)
     }
 
@@ -236,7 +243,9 @@ impl Node {
 
     /// The hosts of a service and whether they are draining.
     async fn members(&mut self, service: &str) -> BTreeMap<String, bool> {
-        let members = self.ask(json!({"cmd": "members", "service": service})).await;
+        let members = self
+            .ask(json!({"cmd": "members", "service": service}))
+            .await;
         let members = members.as_array().unwrap().iter();
         members
             .map(|m| {
@@ -364,7 +373,10 @@ async fn leaving_crashing_and_restarting() {
             for other in &mut nodes {
                 assert_eq!(other.change_of(&address).await, "removed");
             }
-            println!("{kind:?} gone for all after {:?}, crash: {crash}", start.elapsed());
+            println!(
+                "{kind:?} gone for all after {:?}, crash: {crash}",
+                start.elapsed()
+            );
             if !crash {
                 // Without waiting for the failure detector.
                 assert!(start.elapsed() < Duration::from_secs(4));
@@ -475,7 +487,10 @@ async fn follow(nodes: &mut [Node], address: &str) -> usize {
             break;
         }
         due |= pending;
-        assert!(start.elapsed() < Duration::from_secs(60), "{due} {counts:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "{due} {counts:?}"
+        );
         sleep(Duration::from_millis(300)).await;
     }
     println!("{address} owned {counts:?}");
@@ -649,7 +664,9 @@ async fn network_partition() {
     let mut nodes = Vec::new();
     for (host, kind) in [(1, Go), (2, Rust), (3, Go), (4, Rust)] {
         let namespace = format!("ring{host}");
-        let wrapper = ["sudo", "ip", "netns", "exec", &namespace, "sudo", "-u", &user];
+        let wrapper = [
+            "sudo", "ip", "netns", "exec", &namespace, "sudo", "-u", &user,
+        ];
         let node = cluster.start_with(kind, "history", host, json!({}), &wrapper);
         nodes.push(node.await);
     }
