@@ -92,3 +92,6 @@ Everything from M1 onward. In addition, from M0:
 - Rust drops unknown protobuf fields, see [protobuf.md](protobuf.md). Decide in M3.
 - Protobuf compatibility is tested on encoded messages, not yet with gRPC calls between Go and Rust.
 - Evals cover PostgreSQL only, with one process per service.
+- `temporal-namespace` always polls. The watch mode of Go's registry (`WatchNamespaces`) is not ported.
+  Behavior is the same as Go today: `metadataManagerImpl.WatchNamespaces`
+  (`go/common/persistence/metadata_manager.go:265`) always returns `ErrWatchNotSupported`, so Go polls too.
