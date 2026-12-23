@@ -17,3 +17,6 @@ pub mod poller_history;
 pub mod queue_key;
 pub mod task_tracker;
 pub mod tqid;
+pub mod user_data_merge;
+pub mod version_rules;
+pub mod version_sets;

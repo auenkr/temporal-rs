@@ -28,6 +28,16 @@ pub fn min<'a>(a: &'a Clock, b: &'a Clock) -> &'a Clock {
     if greater(b, a) { a } else { b }
 }
 
+/// Orders clocks that may be missing; a missing clock comes before all others. (Go panics on them.)
+pub fn compare_optional(a: Option<&Clock>, b: Option<&Clock>) -> Ordering {
+    a.map(key).cmp(&b.map(key))
+}
+
+/// The later of two clocks that may be missing.
+pub fn max_optional(a: Option<&Clock>, b: Option<&Clock>) -> Option<Clock> {
+    if compare_optional(b, a).is_gt() { b } else { a }.copied()
+}
+
 pub fn zero(cluster_id: i64) -> Clock {
     Clock {
         wall_clock: 0,
