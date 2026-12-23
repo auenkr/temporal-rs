@@ -39,3 +39,13 @@ pub use registry::{all, find};
 pub use setting::{GenericSetting, Property, Setting, SettingType};
 pub use temporal_common::go::Value;
 pub use values::{ConstrainedValue, Raw, ValueMap, Values};
+
+impl From<keys::CacheBackgroundEvictSettings> for temporal_common::cache::BackgroundEvict {
+    fn from(settings: keys::CacheBackgroundEvictSettings) -> Self {
+        Self {
+            enabled: settings.enabled,
+            loop_interval: settings.loop_interval,
+            max_entry_per_call: settings.max_entry_per_call,
+        }
+    }
+}
