@@ -1,0 +1,170 @@
+//! Go's `strconv`, where its accepted syntax differs from Rust's.
+
+/// Go's conversion from `float64` to `int64`. Out-of-range input is implementation-defined in Go;
+/// this follows amd64, which yields the minimum value.
+pub fn f64_to_i64(f: f64) -> i64 {
+    if f >= -9_223_372_036_854_775_808.0 && f < 9_223_372_036_854_775_808.0 { f as i64 } else { i64::MIN }
+}
+
+/// `strconv.ParseBool`.
+pub fn parse_bool(s: &str) -> Option<bool> {
+    match s {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// `strconv.ParseUint(s, base, 64)`. Base 0 detects the `0x`, `0o`, `0b` and `0` prefixes and
+/// allows underscores between digits.
+pub fn parse_uint(s: &str, base: u32) -> Option<u64> {
+    if base != 0 {
+        return if s.starts_with('+') { None } else { u64::from_str_radix(s, base).ok() };
+    }
+    let bytes = s.as_bytes();
+    let (base, digits, prefixed) = match bytes {
+        [b'0', b'x' | b'X', _, ..] => (16, &s[2..], true),
+        [b'0', b'o' | b'O', _, ..] => (8, &s[2..], true),
+        [b'0', b'b' | b'B', _, ..] => (2, &s[2..], true),
+        [b'0', _, ..] => (8, &s[1..], true),
+        _ => (10, s, false),
+    };
+    if digits.starts_with('+') || digits.is_empty() {
+        return None;
+    }
+    if !digits.contains('_') {
+        return u64::from_str_radix(digits, base).ok();
+    }
+    // An underscore must follow a digit or the base prefix, and must be followed by a digit.
+    let mut previous_ok = prefixed;
+    for c in digits.chars() {
+        if c == '_' {
+            if !previous_ok {
+                return None;
+            }
+            previous_ok = false;
+        } else {
+            previous_ok = true;
+        }
+    }
+    if !previous_ok {
+        return None;
+    }
+    u64::from_str_radix(&digits.replace('_', ""), base).ok()
+}
+
+/// `strconv.ParseInt(s, base, 64)`.
+pub fn parse_int(s: &str, base: u32) -> Option<i64> {
+    let (neg, digits) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let magnitude = parse_uint(digits, base)?;
+    if neg {
+        (magnitude <= 1 << 63).then(|| (magnitude as i64).wrapping_neg())
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+/// `strconv.ParseFloat(s, 64)` for decimal input. Overflow is an error, as in Go. Hexadecimal
+/// floats are not supported and are rejected.
+pub fn parse_float(s: &str) -> Option<f64> {
+    let f: f64 = s.parse().ok()?;
+    if f.is_infinite() && s.bytes().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(f)
+}
+
+/// `strconv.FormatFloat(f, 'g', -1, 64)` with the `%v` exponent threshold of 21.
+pub fn format_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "+Inf" } else { "-Inf" }.into();
+    }
+    let scientific = format!("{f:e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if (-4..21).contains(&exponent) {
+        return format!("{f}");
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.abs())
+}
+
+/// `strconv.Quote`.
+pub fn quote(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0b' => out.push_str("\\v"),
+            ' '..='~' => out.push(c),
+            _ if (c as u32) < 0x20 || c == '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            _ if is_printable(c) => out.push(c),
+            _ if (c as u32) < 0x10000 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            _ => {
+                let _ = write!(out, "\\U{:08x}", c as u32);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Approximates `strconv.IsPrint` using the escaping rules of Rust's `Debug`, which are built from
+/// the same Unicode categories.
+fn is_printable(c: char) -> bool {
+    !c.is_whitespace() && c.escape_debug().count() == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn integers() {
+        assert_eq!(parse_int("0x1F", 0), Some(31));
+        assert_eq!(parse_int("0755", 0), Some(0o755));
+        assert_eq!(parse_int("-0b11", 0), Some(-3));
+        assert_eq!(parse_int("1_000", 0), Some(1000));
+        assert_eq!(parse_int("0_7", 0), Some(7));
+        assert_eq!(parse_int("-9223372036854775808", 0), Some(i64::MIN));
+        for bad in ["", "08", "0x", "_1", "1_", "1__0", "+-1", "9223372036854775808"] {
+            assert_eq!(parse_int(bad, 0), None, "{bad}");
+        }
+        assert_eq!(parse_uint("+1", 10), None);
+    }
+
+    #[test]
+    fn floats() {
+        assert_eq!(parse_float("1e400"), None);
+        assert_eq!(parse_float("1.5"), Some(1.5));
+        assert_eq!(format_float(1e21), "1e+21");
+        assert_eq!(format_float(100000.0), "100000");
+        assert_eq!(format_float(0.00001), "1e-05");
+        assert_eq!(format_float(2.5), "2.5");
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote("a\"b\\\n\u{1}é"), "\"a\\\"b\\\\\\n\\x01é\"");
+    }
+}
