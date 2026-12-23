@@ -4,9 +4,9 @@
 
 mod executions;
 mod start;
-mod updates;
 #[cfg(test)]
 mod tests;
+mod updates;
 
 use std::{sync::Arc, time::Duration};
 
@@ -123,8 +123,8 @@ impl WorkflowHandler {
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
                 callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
                 enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
-                enable_async_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED
-                    .get(config),
+                enable_async_updates:
+                    keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED.get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),

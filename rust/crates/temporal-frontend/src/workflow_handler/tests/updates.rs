@@ -125,7 +125,10 @@ async fn updates_can_be_disabled() {
             "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.",
         ),
     ] {
-        let settings: Vec<_> = setting.map(|key| (key, Value::from(false))).into_iter().collect();
+        let settings: Vec<_> = setting
+            .map(|key| (key, Value::from(false)))
+            .into_iter()
+            .collect();
         let (handler, _) = handler(&settings);
         let request = UpdateWorkflowExecutionRequest {
             wait_policy: Some(WaitPolicy {
