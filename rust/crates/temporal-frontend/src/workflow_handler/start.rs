@@ -23,9 +23,8 @@ const INTERNAL_PRINCIPAL: (&str, &str) = ("temporal", "internal");
 
 /// Links are often on the request as well as on its Nexus callbacks. They count once.
 fn remove_links_of_callbacks(links: &mut Vec<Link>, callbacks: &[Callback]) {
-    let is_nexus = |callback: &&Callback| {
-        matches!(callback.variant, Some(callback::Variant::Nexus(_)))
-    };
+    let is_nexus =
+        |callback: &&Callback| matches!(callback.variant, Some(callback::Variant::Nexus(_)));
     links.retain(|link| {
         let mut callbacks = callbacks.iter().filter(is_nexus);
         !callbacks.any(|callback| callback.links.contains(link))
