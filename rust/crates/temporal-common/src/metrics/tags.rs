@@ -208,12 +208,23 @@ pub fn first_attempt(attempt: i32) -> Tag {
 }
 
 pub fn matching_task_priority(priority: i32) -> Tag {
-    let value = if priority == 0 { String::new() } else { priority.to_string() };
+    let value = if priority == 0 {
+        String::new()
+    } else {
+        priority.to_string()
+    };
     Tag::new(TASK_PRIORITY, value)
 }
 
 pub fn concurrency_limit_group(value: &str) -> Tag {
-    Tag::new("concurrency_limit_group", if value.is_empty() { "not_applicable" } else { value })
+    Tag::new(
+        "concurrency_limit_group",
+        if value.is_empty() {
+            "not_applicable"
+        } else {
+            value
+        },
+    )
 }
 
 pub fn query_type(query_type: &str) -> Tag {

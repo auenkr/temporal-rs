@@ -95,7 +95,9 @@ pub struct Handler {
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Handler").field("tags", &self.tags).finish_non_exhaustive()
+        f.debug_struct("Handler")
+            .field("tags", &self.tags)
+            .finish_non_exhaustive()
     }
 }
 
@@ -124,7 +126,11 @@ impl Handler {
     ) -> Self {
         Self {
             recorder: Some(recorder),
-            tags: Arc::new(tags.iter().map(|(k, v)| (Cow::Owned(k.clone()), v.clone())).collect()),
+            tags: Arc::new(
+                tags.iter()
+                    .map(|(k, v)| (Cow::Owned(k.clone()), v.clone()))
+                    .collect(),
+            ),
             exclude: Arc::new(exclude.clone()),
         }
     }
@@ -141,19 +147,31 @@ impl Handler {
     }
 
     pub fn counter(&self, metric: Definition) -> Counter {
-        Counter { handler: self.clone(), metric }
+        Counter {
+            handler: self.clone(),
+            metric,
+        }
     }
 
     pub fn gauge(&self, metric: Definition) -> Gauge {
-        Gauge { handler: self.clone(), metric }
+        Gauge {
+            handler: self.clone(),
+            metric,
+        }
     }
 
     pub fn timer(&self, metric: Definition) -> Timer {
-        Timer { handler: self.clone(), metric }
+        Timer {
+            handler: self.clone(),
+            metric,
+        }
     }
 
     pub fn histogram(&self, metric: Definition) -> Histogram {
-        Histogram { handler: self.clone(), metric }
+        Histogram {
+            handler: self.clone(),
+            metric,
+        }
     }
 
     pub fn stop(&self) {
@@ -165,9 +183,15 @@ impl Handler {
     fn merge(&self, tags: &[Tag]) -> TagSet {
         let mut merged = (*self.tags).clone();
         for tag in tags {
-            let excluded =
-                self.exclude.get(&*tag.key).is_some_and(|keep| !keep.contains(&tag.value));
-            let value = if excluded { EXCLUDED.to_owned() } else { tag.value.clone() };
+            let excluded = self
+                .exclude
+                .get(&*tag.key)
+                .is_some_and(|keep| !keep.contains(&tag.value));
+            let value = if excluded {
+                EXCLUDED.to_owned()
+            } else {
+                tag.value.clone()
+            };
             merged.insert(tag.key.clone(), value);
         }
         merged
@@ -240,19 +264,32 @@ impl Capture {
 
     /// Everything recorded so far.
     pub fn recordings(&self) -> Vec<Recording> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub fn named(&self, name: &str) -> Vec<Recording> {
-        self.recordings().into_iter().filter(|r| r.name == name).collect()
-    }
-
-    fn push(&self, metric: Definition, tags: &TagSet, value: RecordedValue) {
-        let tags = tags.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(Recording { name: metric.name, tags, value });
+            .clone()
+    }
+
+    pub fn named(&self, name: &str) -> Vec<Recording> {
+        self.recordings()
+            .into_iter()
+            .filter(|r| r.name == name)
+            .collect()
+    }
+
+    fn push(&self, metric: Definition, tags: &TagSet, value: RecordedValue) {
+        let tags = tags
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Recording {
+                name: metric.name,
+                tags,
+                value,
+            });
     }
 }
 

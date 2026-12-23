@@ -4,7 +4,8 @@ use std::fmt::Write;
 
 use crate::go::strconv::format_float;
 
-pub(super) const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8; escaping=underscores";
+pub(super) const CONTENT_TYPE: &str =
+    "text/plain; version=0.0.4; charset=utf-8; escaping=underscores";
 
 pub(super) type Labels = Vec<(String, String)>;
 
@@ -30,8 +31,11 @@ pub(super) struct Family {
 pub(super) fn write(out: &mut String, families: &mut [Family]) {
     for family in families {
         family.samples.sort_by(|(a, _), (b, _)| {
-            let values = |labels: &Labels| labels.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
-            a.len().cmp(&b.len()).then_with(|| values(a).cmp(&values(b)))
+            let values =
+                |labels: &Labels| labels.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
+            a.len()
+                .cmp(&b.len())
+                .then_with(|| values(a).cmp(&values(b)))
         });
         let name = &family.name;
         let help = family.help.replace('\\', "\\\\").replace('\n', "\\n");
@@ -39,12 +43,26 @@ pub(super) fn write(out: &mut String, families: &mut [Family]) {
         for (labels, sample) in &family.samples {
             match sample {
                 Sample::Value(v) => write_line(out, name, "", labels, None, *v),
-                Sample::Histogram { buckets, sum, count } => {
+                Sample::Histogram {
+                    buckets,
+                    sum,
+                    count,
+                } => {
                     for (bound, n) in buckets {
                         write_line(out, name, "_bucket", labels, Some(*bound), *n as f64);
                     }
-                    if buckets.last().is_none_or(|(bound, _)| *bound != f64::INFINITY) {
-                        write_line(out, name, "_bucket", labels, Some(f64::INFINITY), *count as f64);
+                    if buckets
+                        .last()
+                        .is_none_or(|(bound, _)| *bound != f64::INFINITY)
+                    {
+                        write_line(
+                            out,
+                            name,
+                            "_bucket",
+                            labels,
+                            Some(f64::INFINITY),
+                            *count as f64,
+                        );
                     }
                     write_line(out, name, "_sum", labels, None, *sum);
                     write_line(out, name, "_count", labels, None, *count as f64);
@@ -66,7 +84,10 @@ fn write_line(
     out.push_str(suffix);
     let mut separator = '{';
     for (key, value) in labels {
-        let value = value.replace('\\', "\\\\").replace('\n', "\\n").replace('"', "\\\"");
+        let value = value
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('"', "\\\"");
         let _ = write!(out, "{separator}{key}=\"{value}\"");
         separator = ',';
     }

@@ -163,7 +163,10 @@ impl Registry {
                 }
             }
         }
-        let mut families = self.families.write().unwrap_or_else(PoisonError::into_inner);
+        let mut families = self
+            .families
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if !families.contains_key(name) {
             let family = Family {
                 kind,
@@ -183,7 +186,13 @@ impl Registry {
     }
 
     fn check(&self, family: &Family, kind: Kind, tags: &TagSet) -> Result<(), Conflict> {
-        let same_labels = || family.label_names.iter().map(String::as_str).eq(tags.keys().map(|k| &**k));
+        let same_labels = || {
+            family
+                .label_names
+                .iter()
+                .map(String::as_str)
+                .eq(tags.keys().map(|k| &**k))
+        };
         if family.kind != kind || (self.fixed_labels && !same_labels()) {
             return Err(Conflict);
         }

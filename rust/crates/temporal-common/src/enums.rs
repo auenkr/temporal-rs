@@ -116,10 +116,19 @@ mod tests {
     #[test]
     fn names() {
         check_prefixes();
-        assert_eq!(api::EventType::WorkflowTaskScheduled.go_name(), "WorkflowTaskScheduled");
+        assert_eq!(
+            api::EventType::WorkflowTaskScheduled.go_name(),
+            "WorkflowTaskScheduled"
+        );
         assert_eq!(api::TaskQueueType::go_name_of(77), "77");
-        assert_eq!(server::TaskType::parse_go_name("TransferWorkflowTask"), Ok(server::TaskType::TransferWorkflowTask));
-        assert_eq!(api::TaskQueueType::parse_go_name("TASK_QUEUE_TYPE_NEXUS"), Ok(api::TaskQueueType::Nexus));
+        assert_eq!(
+            server::TaskType::parse_go_name("TransferWorkflowTask"),
+            Ok(server::TaskType::TransferWorkflowTask)
+        );
+        assert_eq!(
+            api::TaskQueueType::parse_go_name("TASK_QUEUE_TYPE_NEXUS"),
+            Ok(api::TaskQueueType::Nexus)
+        );
         assert_eq!(
             api::TaskQueueType::parse_go_name("workflow"),
             Err("workflow is not a valid TaskQueueType".into())

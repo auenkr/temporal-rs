@@ -11,7 +11,9 @@ use tokio::task::JoinHandle;
 
 use super::exposition::{self, Labels, Sample};
 use super::registry::{Conflict, Kind, Registry, Series};
-use super::{Definition, PrometheusConfig, Recorder, SanitizeOptions, TagSet, Unit, ValidCharacters};
+use super::{
+    Definition, PrometheusConfig, Recorder, SanitizeOptions, TagSet, Unit, ValidCharacters,
+};
 use crate::go::Duration;
 
 /// `tally.Version` of the pinned module, which labels its internal metrics.
@@ -48,7 +50,11 @@ impl Prometheus {
     pub fn new(flavor: Flavor, prefix: &str, boundaries: Boundaries, root_tags: TagSet) -> Self {
         let prefix = match &flavor {
             Flavor::Tally { sanitizer, .. } if !prefix.is_empty() => {
-                format!("{}{}", sanitizer.name.apply(prefix), sanitizer.name.apply("_"))
+                format!(
+                    "{}{}",
+                    sanitizer.name.apply(prefix),
+                    sanitizer.name.apply("_")
+                )
             }
             Flavor::OpenTelemetry { .. } if !prefix.is_empty() => {
                 let mut prefix = escape(prefix);
@@ -73,7 +79,11 @@ impl Prometheus {
 
     fn count_conflicts(&self, value: i64) {
         if matches!(self.flavor, Flavor::Tally { .. }) {
-            let metric = Definition { name: CONFLICTS, description: "", unit: Unit::None };
+            let metric = Definition {
+                name: CONFLICTS,
+                description: "",
+                unit: Unit::None,
+            };
             self.counter(metric, &self.root_tags, value);
         }
     }
@@ -83,7 +93,11 @@ impl Prometheus {
             Flavor::Tally { sanitizer, .. } => {
                 format!("{}{}", self.prefix, sanitizer.name.apply(metric.name))
             }
-            Flavor::OpenTelemetry { without_units, without_counter_suffix, .. } => {
+            Flavor::OpenTelemetry {
+                without_units,
+                without_counter_suffix,
+                ..
+            } => {
                 let mut name = escape(metric.name);
                 let total = kind == Kind::Counter && !without_counter_suffix;
                 if total && let Some(stripped) = name.strip_suffix("_total") {
@@ -108,17 +122,31 @@ impl Prometheus {
         }
     }
 
-    fn record(&self, metric: Definition, kind: Kind, unit: Unit, tags: &TagSet, f: impl FnOnce(&Series)) {
+    fn record(
+        &self,
+        metric: Definition,
+        kind: Kind,
+        unit: Unit,
+        tags: &TagSet,
+        f: impl FnOnce(&Series),
+    ) {
         let name = self.name(metric, kind, unit);
         let none = Arc::default();
         let (labels, bounds) = match &self.flavor {
-            Flavor::Tally { sanitizer, timer_bounds } => {
+            Flavor::Tally {
+                sanitizer,
+                timer_bounds,
+            } => {
                 let labels = tags
                     .iter()
                     .map(|(k, v)| (Cow::Owned(sanitizer.key.apply(k)), sanitizer.value.apply(v)))
                     .collect();
                 // Only timers are recorded in seconds by this flavour.
-                let bounds = if unit == Unit::Seconds { Some(timer_bounds) } else { self.boundaries.get(&unit) };
+                let bounds = if unit == Unit::Seconds {
+                    Some(timer_bounds)
+                } else {
+                    self.boundaries.get(&unit)
+                };
                 (labels, bounds)
             }
             Flavor::OpenTelemetry { .. } => (otel_labels(tags), self.boundaries.get(&unit)),
@@ -127,11 +155,15 @@ impl Prometheus {
             Flavor::Tally { .. } => format!("{name} {}", kind.name()),
             Flavor::OpenTelemetry { .. } => metric.description.to_owned(),
         };
-        match self.registry.series(&name, kind, help, bounds.unwrap_or(&none), &labels) {
+        match self
+            .registry
+            .series(&name, kind, help, bounds.unwrap_or(&none), &labels)
+        {
             Ok(series) => f(&series),
             Err(Conflict) => {
                 tracing::error!(
-                    error = format!("metric {name} was first recorded with different labels or type"),
+                    error =
+                        format!("metric {name} was first recorded with different labels or type"),
                     "error in prometheus reporter"
                 );
                 if metric.name != CONFLICTS {
@@ -148,11 +180,14 @@ impl Prometheus {
                 .series
                 .iter()
                 .map(|(tags, series)| {
-                    let labels = tags.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+                    let labels = tags
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect();
                     let sample = match &**series {
-                        Series::Counter(total) => {
-                            Sample::Value(total.load(std::sync::atomic::Ordering::Relaxed) as i64 as f64)
-                        }
+                        Series::Counter(total) => Sample::Value(
+                            total.load(std::sync::atomic::Ordering::Relaxed) as i64 as f64,
+                        ),
                         Series::Gauge { bits, .. } => Sample::Value(f64::from_bits(
                             bits.load(std::sync::atomic::Ordering::Relaxed),
                         )),
@@ -183,10 +218,13 @@ impl Prometheus {
     }
 
     fn add_tally_internals(&self, sanitizer: &Sanitizer, families: &mut Vec<exposition::Family>) {
-        let labels: Labels =
-            [("host", "global"), ("instance", "global"), ("version", TALLY_VERSION)]
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .into();
+        let labels: Labels = [
+            ("host", "global"),
+            ("instance", "global"),
+            ("version", TALLY_VERSION),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
         for (name, value) in tally_cardinality(&self.registry) {
             let name = sanitizer.name.apply(name);
             families.push(exposition::Family {
@@ -199,7 +237,11 @@ impl Prometheus {
     }
 
     /// Serves scrapes until the process ends or [`Recorder::stop`] is called.
-    pub fn serve(self: &Arc<Self>, config: &PrometheusConfig, on_error: impl Fn(io::Error) + Send + 'static) {
+    pub fn serve(
+        self: &Arc<Self>,
+        config: &PrometheusConfig,
+        on_error: impl Fn(io::Error) + Send + 'static,
+    ) {
         let path = match config.handler_path.trim() {
             "" => "/metrics".to_owned(),
             path => path.to_owned(),
@@ -254,7 +296,9 @@ fn otel_labels(tags: &TagSet) -> TagSet {
 /// OpenTelemetry resource; its values differ between implementations by design.
 fn add_otel_internals(families: &mut Vec<exposition::Family>) {
     let labels = |l: &[(&str, &str)]| -> Labels {
-        l.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        l.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
     };
     if !families.is_empty() {
         families.push(exposition::Family {
@@ -304,7 +348,9 @@ impl Recorder for Prometheus {
     fn timer(&self, metric: Definition, tags: &TagSet, value: Duration) {
         let in_seconds = match self.flavor {
             Flavor::Tally { .. } => true,
-            Flavor::OpenTelemetry { timers_in_seconds, .. } => timers_in_seconds,
+            Flavor::OpenTelemetry {
+                timers_in_seconds, ..
+            } => timers_in_seconds,
         };
         let (unit, value) = if in_seconds {
             (Unit::Seconds, value.as_secs_f64())
@@ -341,7 +387,11 @@ impl Recorder for Prometheus {
     fn stop(&self) {
         // Tally's listener lives as long as the process.
         if matches!(self.flavor, Flavor::OpenTelemetry { .. })
-            && let Some(task) = self.server.lock().unwrap_or_else(PoisonError::into_inner).take()
+            && let Some(task) = self
+                .server
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
         {
             task.abort();
         }
@@ -376,26 +426,38 @@ impl Characters {
     fn apply(&self, s: &str) -> String {
         s.chars()
             .map(|c| {
-                let valid = self.ranges.iter().any(|(a, b)| (*a..=*b).contains(&c)) || self.single.contains(&c);
+                let valid = self.ranges.iter().any(|(a, b)| (*a..=*b).contains(&c))
+                    || self.single.contains(&c);
                 if valid { c } else { self.replacement }
             })
             .collect()
     }
 
-    fn new(config: Option<&ValidCharacters>, what: &str, replacement: char) -> Result<Self, String> {
+    fn new(
+        config: Option<&ValidCharacters>,
+        what: &str,
+        replacement: char,
+    ) -> Result<Self, String> {
         // Go dereferences a nil pointer here.
         let config = config.ok_or_else(|| format!("invalid {what}: missing"))?;
         let single = |s: &str, which: &str| {
             let mut chars = s.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) => Ok(c),
-                _ => Err(format!("invalid {what}: {which} range '{s}' must be a single rune")),
+                _ => Err(format!(
+                    "invalid {what}: {which} range '{s}' must be a single rune"
+                )),
             }
         };
         let ranges = config
             .ranges
             .iter()
-            .map(|r| Ok((single(&r.start_range, "start")?, single(&r.end_range, "end")?)))
+            .map(|r| {
+                Ok((
+                    single(&r.start_range, "start")?,
+                    single(&r.end_range, "end")?,
+                ))
+            })
             .collect::<Result<_, String>>()?;
         Ok(Self {
             ranges,
@@ -413,7 +475,11 @@ impl Sanitizer {
                 single: vec!['_'],
                 replacement: '_',
             };
-            return Ok(Self { name: default(), key: default(), value: default() });
+            return Ok(Self {
+                name: default(),
+                key: default(),
+                value: default(),
+            });
         };
         let mut replacement = config.replacement_character.chars();
         let (Some(replacement), None) = (replacement.next(), replacement.next()) else {
@@ -500,19 +566,27 @@ async fn serve_connection(
             } else if header.is_empty() {
                 break;
             } else if let Some((name, value)) = header.split_once(':') {
-                close |= name.eq_ignore_ascii_case("connection") && value.trim().eq_ignore_ascii_case("close");
+                close |= name.eq_ignore_ascii_case("connection")
+                    && value.trim().eq_ignore_ascii_case("close");
                 // A body would be read as the next request.
                 close |= name.eq_ignore_ascii_case("content-length")
                     || name.eq_ignore_ascii_case("transfer-encoding");
             }
         }
         let mut parts = request.split(' ');
-        let (method, target) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        let (method, target) = (
+            parts.next().unwrap_or_default(),
+            parts.next().unwrap_or_default(),
+        );
         close |= parts.next() != Some("HTTP/1.1");
         let (status, content_type, body) = if target.split('?').next() == Some(path) {
             ("200 OK", exposition::CONTENT_TYPE, render())
         } else {
-            ("404 Not Found", "text/plain; charset=utf-8", "404 page not found\n".to_owned())
+            (
+                "404 Not Found",
+                "text/plain; charset=utf-8",
+                "404 page not found\n".to_owned(),
+            )
         };
         let connection = if close { "Connection: close\r\n" } else { "" };
         let head = format!(

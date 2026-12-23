@@ -1368,7 +1368,10 @@ dependencies = [
  "chrono",
  "libyaml-safer",
  "serde_json",
+ "temporal-proto",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

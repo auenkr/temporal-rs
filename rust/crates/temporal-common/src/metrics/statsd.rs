@@ -27,8 +27,19 @@ pub(super) struct Statsd {
 }
 
 impl Statsd {
-    pub fn new(config: &StatsdConfig, prefix: &str, boundaries: Boundaries, opentelemetry: bool) -> io::Result<Self> {
-        let with_dot = |s: &str| if s.is_empty() { String::new() } else { format!("{s}.") };
+    pub fn new(
+        config: &StatsdConfig,
+        prefix: &str,
+        boundaries: Boundaries,
+        opentelemetry: bool,
+    ) -> io::Result<Self> {
+        let with_dot = |s: &str| {
+            if s.is_empty() {
+                String::new()
+            } else {
+                format!("{s}.")
+            }
+        };
         let address = config
             .host_port
             .to_socket_addrs()?
@@ -45,7 +56,11 @@ impl Statsd {
             socket,
             client_prefix: with_dot(&config.prefix),
             // The OpenTelemetry flavour ignores the prefix.
-            metric_prefix: if opentelemetry { String::new() } else { with_dot(prefix) },
+            metric_prefix: if opentelemetry {
+                String::new()
+            } else {
+                with_dot(prefix)
+            },
             tag_separator: config.reporter.tag_separator.clone(),
             opentelemetry,
             boundaries,
@@ -99,13 +114,20 @@ impl Statsd {
 
     fn report(&self) {
         if !self.opentelemetry {
-            let labels: TagSet = [("host", "global"), ("instance", "global"), ("version", TALLY_VERSION)]
-                .map(|(k, v)| (k.into(), v.to_owned()))
-                .into();
+            let labels: TagSet = [
+                ("host", "global"),
+                ("instance", "global"),
+                ("version", TALLY_VERSION),
+            ]
+            .map(|(k, v)| (k.into(), v.to_owned()))
+            .into();
             for (name, value) in tally_cardinality(&self.registry) {
                 let stat = self.name(name, &labels);
                 // These do not get the prefix of the scope.
-                self.set(stat.strip_prefix(&self.metric_prefix).unwrap_or(&stat), value);
+                self.set(
+                    stat.strip_prefix(&self.metric_prefix).unwrap_or(&stat),
+                    value,
+                );
             }
         }
         let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
@@ -146,7 +168,10 @@ impl Statsd {
                                     0 => "-infinity".to_owned(),
                                     i => format!("{:.6}", h.bounds[i - 1]),
                                 };
-                                let upper = h.bounds.get(i).map_or("infinity".to_owned(), |b| format!("{b:.6}"));
+                                let upper = h
+                                    .bounds
+                                    .get(i)
+                                    .map_or("infinity".to_owned(), |b| format!("{b:.6}"));
                                 self.count(&format!("{stat}.{lower}-{upper}"), delta);
                             }
                         }
@@ -156,10 +181,20 @@ impl Statsd {
         });
     }
 
-    fn series(&self, metric: Definition, kind: Kind, unit: Unit, tags: &TagSet, f: impl FnOnce(&Series)) {
+    fn series(
+        &self,
+        metric: Definition,
+        kind: Kind,
+        unit: Unit,
+        tags: &TagSet,
+        f: impl FnOnce(&Series),
+    ) {
         let none = Arc::default();
         let bounds = self.boundaries.get(&unit).unwrap_or(&none);
-        if let Ok(series) = self.registry.series(metric.name, kind, String::new, bounds, tags) {
+        if let Ok(series) = self
+            .registry
+            .series(metric.name, kind, String::new, bounds, tags)
+        {
             f(&series);
         }
     }
