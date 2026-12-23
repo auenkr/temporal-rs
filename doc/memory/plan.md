@@ -72,6 +72,11 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 | `common/checksum` | M6 | `temporal-history` |
 | `common/{links,callbacks,priorities}`, defaults of `common/enums`, request and time-skipping validation of `chasm/lib/workflow` | M5 | `temporal-validation` |
 | `common/nexus` with `nexusrpc` | M5 | `temporal-nexus` |
+| `client` (`go/client`: routed history, matching, frontend, admin and operator clients) | M1, after search attributes | `temporal-client` |
+
+Calls between services: callers hold `Arc<dyn HistoryService>` or `Arc<dyn MatchingService>`, the server
+traits that `temporal-proto` generates. The routed clients in `temporal-client` implement them. A crate may
+keep a smaller trait of its own, with one adapter from the generated trait.
 
 ## Work queue
 
