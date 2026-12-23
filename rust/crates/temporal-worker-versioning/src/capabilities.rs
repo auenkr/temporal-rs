@@ -111,9 +111,7 @@ pub fn build_id_if_using_versioning(stamp: Option<&WorkerVersionStamp>) -> &str 
 
 pub fn use_assignment_rules_directive() -> TaskVersionDirective {
     TaskVersionDirective {
-        build_id: Some(task_version_directive::BuildId::UseAssignmentRules(
-            Default::default(),
-        )),
+        build_id: Some(task_version_directive::BuildId::UseAssignmentRules(())),
         ..Default::default()
     }
 }
@@ -316,26 +314,26 @@ mod tests {
             ..Default::default()
         };
         let check = |behavior, deployment| {
-            validate_directive(Some(&directive), behavior, deployment, None)
-                .map_err(|e| (e.kind().clone(), e.message().to_owned()))
+            validate_directive(Some(&directive), behavior, deployment, None).map_err(|error| {
+                assert_eq!(*error.kind(), ErrorKind::ObsoleteMatchingTask);
+                error.message().to_owned()
+            })
         };
         assert_eq!(check(VersioningBehavior::Pinned, Some(&d1)), Ok(()));
         assert_eq!(
             check(VersioningBehavior::AutoUpgrade, Some(&d1)),
-            Err((
-                ErrorKind::ObsoleteMatchingTask,
+            Err(
                 "task was scheduled when workflow had versioning behavior Pinned, now it has \
                  versioning behavior AutoUpgrade."
                     .to_owned()
-            ))
+            )
         );
         assert_eq!(
             check(VersioningBehavior::Pinned, Some(&d2)),
-            Err((
-                ErrorKind::ObsoleteMatchingTask,
+            Err(
                 "task was scheduled when workflow was on build b1, now it is on build b2."
                     .to_owned()
-            ))
+            )
         );
         // The deprecated field of the request, without a directive.
         let pinned = VersioningBehavior::Pinned;
