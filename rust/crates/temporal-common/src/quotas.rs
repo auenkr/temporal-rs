@@ -323,7 +323,15 @@ impl RateLimiter for SimpleRateLimiter {
         let now = self.time_source.now();
         let reservation = self.reserve_n(now, tokens);
         let source = &*self.time_source;
-        wait_for(reservation, now, tokens, deadline, source, Some(&self.recycler)).await
+        wait_for(
+            reservation,
+            now,
+            tokens,
+            deadline,
+            source,
+            Some(&self.recycler),
+        )
+        .await
     }
 
     fn rate(&self) -> f64 {
@@ -476,7 +484,15 @@ impl RateLimiter for MultiRateLimiter {
         let now = Utc::now();
         let reservation = self.reserve_n(now, tokens);
         let recycler = Some(&self.recycler);
-        wait_for(reservation, now, tokens, deadline, &RealTimeSource, recycler).await
+        wait_for(
+            reservation,
+            now,
+            tokens,
+            deadline,
+            &RealTimeSource,
+            recycler,
+        )
+        .await
     }
 
     fn rate(&self) -> f64 {
@@ -487,7 +503,11 @@ impl RateLimiter for MultiRateLimiter {
     }
 
     fn burst(&self) -> i64 {
-        self.limiters.iter().map(|l| l.burst()).min().unwrap_or(i64::MAX)
+        self.limiters
+            .iter()
+            .map(|l| l.burst())
+            .min()
+            .unwrap_or(i64::MAX)
     }
 
     fn tokens_at(&self, now: DateTime<Utc>) -> i64 {

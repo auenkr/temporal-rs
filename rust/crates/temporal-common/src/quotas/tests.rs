@@ -54,9 +54,8 @@ fn multi_takes_tokens_from_all_or_none() {
 
 #[test]
 fn important_requests_starve_others() {
-    let limiter = || -> Arc<dyn RequestRateLimiter> {
-        Arc::new(ForRequests(SimpleRateLimiter::new(1.0, 2)))
-    };
+    let limiter =
+        || -> Arc<dyn RequestRateLimiter> { Arc::new(ForRequests(SimpleRateLimiter::new(1.0, 2))) };
     let priority = PriorityRateLimiter::new(
         |request| request.caller.parse().unwrap(),
         BTreeMap::from([(1, limiter()), (2, limiter())]),
@@ -81,7 +80,8 @@ fn callers_have_separate_limits() {
 
 #[test]
 fn bursts() {
-    let burst = |rate: f64, ratio: f64| RateBurstFn::with_ratio(move || rate, move || ratio).burst();
+    let burst =
+        |rate: f64, ratio: f64| RateBurstFn::with_ratio(move || rate, move || ratio).burst();
     assert_eq!(burst(10.0, 1.5), 15);
     assert_eq!(burst(0.1, 2.0), 1);
     assert_eq!(burst(0.0, 2.0), 0);
