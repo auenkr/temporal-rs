@@ -90,6 +90,8 @@ jobs:
       - name: Build the Rust server
         working-directory: rust
         run: cargo build --release -p temporal-server --locked
+      - name: Compare rendered configurations
+        run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
       - name: Install the schema
         run: |
           mkdir -p "$RESULTS"

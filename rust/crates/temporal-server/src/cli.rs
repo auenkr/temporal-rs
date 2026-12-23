@@ -1,6 +1,10 @@
 //! Command line of `go/cmd/server/main.go`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::{Component, PathBuf};
+
+use temporal_config::{Config, LoadError, Source};
 
 use crate::flags::{self, Env, Flag, Kind, Parsed};
 
@@ -242,17 +246,101 @@ pub fn run(args: &[String], env: Env<'_>) -> Outcome {
     if local.bool("help") {
         return Outcome::print(command_help(command, command_flags));
     }
-    if command == "start" {
-        start(&global, &local)
-    } else {
-        Outcome::fail(
+    match command.as_str() {
+        "start" => start(&global, &local, env),
+        "render-config" => render_config(&global, env),
+        _ => Outcome::fail(
             format!("command {command:?} is not implemented in the Rust server"),
             1,
-        )
+        ),
     }
 }
 
-fn start(global: &Parsed, local: &Parsed) -> Outcome {
+fn load(source: &Source, env: Env<'_>) -> Result<Config, LoadError> {
+    temporal_config::load_with_env(source, &|name| env(name).unwrap_or_default())
+}
+
+fn directory(dir: PathBuf, global: &Parsed) -> Source {
+    Source::Directory {
+        dir,
+        env: global.string("env").to_owned(),
+        zone: global.string("zone").to_owned(),
+    }
+}
+
+/// Go's `path.Join`: an absolute `path` still ends up below `root`.
+fn join(root: &str, path: &str) -> PathBuf {
+    let mut joined = PathBuf::new();
+    let all = [root, path]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    for component in PathBuf::from(&all).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match joined.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    joined.pop();
+                }
+                Some(Component::RootDir) => {}
+                _ => joined.push(".."),
+            },
+            other => joined.push(other),
+        }
+    }
+    if joined.as_os_str().is_empty() && !all.is_empty() {
+        joined.push(".");
+    }
+    joined
+}
+
+/// Go ignores `--root` and `--config-file` here.
+fn render_config(global: &Parsed, env: Env<'_>) -> Outcome {
+    match load(&directory(global.string("config").into(), global), env) {
+        Ok(config) => Outcome::print(format!("{}\n", config.to_masked_yaml())),
+        Err(err) => Outcome::fail(format!("Unable to load configuration: {err}"), 1),
+    }
+}
+
+/// Where `start` reads the configuration from.
+fn start_source(global: &Parsed) -> Source {
+    if global.is_set("config-file") {
+        Source::File(global.string("config-file").into())
+    } else if ["config", "env", "zone"]
+        .iter()
+        .any(|name| global.is_set(name))
+    {
+        directory(join(global.string("root"), global.string("config")), global)
+    } else {
+        Source::Embedded
+    }
+}
+
+/// `serverOptions.loadAndValidate` in `go/temporal/server_options.go`.
+fn check_services(config: &mut Config, services: &BTreeSet<&str>) -> Result<(), String> {
+    if let Some(unknown) = services.iter().find(|name| !SERVICES.contains(name)) {
+        let list: Vec<String> = services.iter().map(|name| format!("{name}:{{}}")).collect();
+        return Err(format!(
+            "invalid service {unknown:?} in service list map[{}]",
+            list.join(" ")
+        ));
+    }
+    config
+        .validate()
+        .map_err(|err| format!("config validation error: {err}"))?;
+    match services
+        .iter()
+        .find(|name| !config.services.contains_key(**name))
+    {
+        Some(name) => Err(format!(
+            "config validation error: {name:?} service is missing in config"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn start(global: &Parsed, local: &Parsed, env: Env<'_>) -> Outcome {
     if !local.args.is_empty() {
         return Outcome::fail(
             "ERROR: start command doesn't support arguments. Use --service flag instead.",
@@ -281,11 +369,16 @@ fn start(global: &Parsed, local: &Parsed) -> Outcome {
         local.strings("service").to_vec()
     };
 
-    if let Some(unknown) = services.iter().find(|s| !SERVICES.contains(&s.as_str())) {
-        let _ = write!(
-            stderr,
-            "Unable to create server. Error: invalid service {unknown:?} in service list {services:?}."
-        );
+    let mut config = match load(&start_source(global), env) {
+        Ok(config) => config,
+        Err(err) => {
+            let _ = write!(stderr, "Unable to load configuration: {err}.");
+            return Outcome::fail(stderr, 1);
+        }
+    };
+    let names = services.iter().map(String::as_str).collect();
+    if let Err(err) = check_services(&mut config, &names) {
+        let _ = write!(stderr, "Unable to create server. Error: {err}.");
         return Outcome::fail(stderr, 1);
     }
 
@@ -306,7 +399,18 @@ fn start(global: &Parsed, local: &Parsed) -> Outcome {
 mod tests {
     use super::*;
 
+    /// Enough for the embedded configuration to load.
+    const DATABASE: &[(&str, &str)] = &[
+        ("DB", "postgres12"),
+        ("POSTGRES_SEEDS", "db"),
+        ("POSTGRES_PWD", "secret"),
+    ];
+
     fn run_with(args: &[&str], env: &[(&str, &str)]) -> Outcome {
+        run_with_env(args, &[DATABASE, env].concat())
+    }
+
+    fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Outcome {
         let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let lookup = |name: &str| {
             env.iter()
@@ -390,7 +494,74 @@ mod tests {
     fn unknown_service_is_rejected() {
         let outcome = run_with(&["start", "--service", "nope"], &[]);
         assert_eq!(outcome.code, 1);
-        assert!(outcome.stderr.contains("invalid service \"nope\""));
+        assert_eq!(
+            outcome.stderr,
+            "Unable to create server. Error: invalid service \"nope\" in service list map[nope:{}]."
+        );
+    }
+
+    #[test]
+    fn start_loads_the_configuration() {
+        let outcome = run_with_env(&["start"], &[]);
+        assert_eq!(outcome.code, 1);
+        assert!(
+            outcome
+                .stderr
+                .starts_with("Unable to load configuration: ")
+                && outcome.stderr.contains("cassandra.hosts"),
+            "{outcome:?}"
+        );
+        for args in [
+            ["--config-file", "/nonexistent/a.yaml", "start"].as_slice(),
+            &["--root", "/nonexistent", "--config", "/x", "start"],
+        ] {
+            let outcome = run_with(args, &[]);
+            assert_eq!(outcome.code, 1);
+            assert!(
+                outcome.stderr.contains("Unable to load configuration: ")
+                    && outcome.stderr.contains("/nonexistent"),
+                "{outcome:?}"
+            );
+        }
+        // Only declared when USE_INTERNAL_FRONTEND is set.
+        assert_eq!(
+            run_with(&["start", "--service", "internal-frontend"], &[]).stderr,
+            "Unable to create server. Error: config validation error: \"internal-frontend\" service is missing in config."
+        );
+    }
+
+    #[test]
+    fn joins_paths_like_go() {
+        for (root, path, want) in [
+            (".", "config", "config"),
+            (".", "/etc/temporal", "etc/temporal"),
+            ("/srv/", "../x/./y", "/x/y"),
+            ("", "", ""),
+            (".", "", "."),
+            ("a", "../../b", "../b"),
+            ("/", "..", "/"),
+        ] {
+            assert_eq!(join(root, path), PathBuf::from(want), "{root} {path}");
+        }
+    }
+
+    #[test]
+    fn renders_configuration_with_masked_passwords() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../go/config");
+        let outcome = run_with(
+            &["--config", dir, "--env", "development-postgres12", "render-config"],
+            &[],
+        );
+        assert_eq!((outcome.code, outcome.stderr.as_str()), (0, ""));
+        assert!(outcome.stdout.contains("numHistoryShards: 4"));
+        assert!(outcome.stdout.contains("******"));
+
+        let outcome = run_with(&["--config", "/nonexistent", "render-config"], &[]);
+        assert_eq!(outcome.code, 1);
+        assert_eq!(
+            outcome.stderr,
+            "Unable to load configuration: no config files found in directory: /nonexistent"
+        );
     }
 
     #[test]
@@ -475,11 +646,9 @@ mod tests {
 
     #[test]
     fn unported_commands_fail() {
-        for command in ["render-config", "validate-dynamic-config"] {
-            let outcome = run_with(&[command], &[]);
-            assert_eq!(outcome.code, 1);
-            assert!(outcome.stderr.contains("not implemented"));
-        }
+        let outcome = run_with(&["validate-dynamic-config"], &[]);
+        assert_eq!(outcome.code, 1);
+        assert!(outcome.stderr.contains("not implemented"));
     }
 
     #[test]
