@@ -28,10 +28,12 @@ pub type ClientUpdate = Box<dyn Fn(&ValueMap) + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Notifier(Arc<Mutex<Listeners>>);
 
+type Listener = Arc<dyn Fn(&ValueMap) + Send + Sync>;
+
 #[derive(Default)]
 struct Listeners {
     next_id: u64,
-    by_id: BTreeMap<u64, Arc<dyn Fn(&ValueMap) + Send + Sync>>,
+    by_id: BTreeMap<u64, Listener>,
 }
 
 fn lock(listeners: &Mutex<Listeners>) -> MutexGuard<'_, Listeners> {

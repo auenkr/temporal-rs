@@ -2,6 +2,7 @@
 //! server: duration syntax, number syntax, `yaml.v3` decoding, and `text/template` with sprig.
 
 mod duration;
+pub mod math;
 pub mod strconv;
 pub mod template;
 mod value;
