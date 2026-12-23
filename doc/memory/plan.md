@@ -29,6 +29,19 @@ Strategy: replace one service at a time and test it against the remaining Go ser
   fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
+## Ownership of shared Go packages
+
+Ask the orchestrator before porting a shared package that is not listed here.
+
+| Go package | Owner | Crate |
+|---|---|---|
+| `common/membership` | M1 | `temporal-membership`, `temporal-tchannel` |
+| `common/config`, `common/dynamicconfig` | M2 | `temporal-config`, `temporal-dynamicconfig` |
+| `common/{quotas,tqid,cache,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/persistence`, version histories, serialization | M3 | `temporal-persistence*` |
+| `common/namespace` with `nsregistry`, `common/cluster` | M5 | `temporal-namespace` |
+| `chasm` framework | M6 | `temporal-chasm` |
+
 ## Work queue
 
 Six workers run in parallel. The orchestrator checks a finished worker's CI logs, then assigns the
