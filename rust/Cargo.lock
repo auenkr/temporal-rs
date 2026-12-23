@@ -2074,6 +2074,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "temporal-membership",
  "temporal-proto",
  "thiserror",
  "tokio",
