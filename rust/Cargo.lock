@@ -1514,6 +1514,15 @@ name = "temporal-server"
 version = "0.1.0"
 
 [[package]]
+name = "temporal-streambatcher"
+version = "0.1.0"
+dependencies = [
+ "rand",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "temporal-tchannel"
 version = "0.1.0"
 dependencies = [
