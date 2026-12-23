@@ -135,9 +135,17 @@ fn same_state_from_events() {
 
     let transfer = Category::TRANSFER;
     assert_eq!(
-        kinds(rebuilt.insert_tasks(), transfer.clone()),
+        kinds(rebuilt.insert_tasks(), transfer),
         kinds(&snapshot.tasks, transfer)
     );
+}
+
+/// The first transaction of a run: its start and a workflow task.
+fn new_run_events() -> Batches {
+    let (mut state, event, _) = started_run(Settings::default());
+    let scheduled = state.add_first_workflow_task_scheduled(None, &event, false);
+    assert_eq!(scheduled, Ok(2));
+    write(&mut state).1
 }
 
 #[test]
@@ -146,8 +154,7 @@ fn closed_run_and_its_successor() {
     with_namespace(&mut first);
     complete_workflow(&mut first).unwrap();
     let (_, history) = write(&mut first);
-    let (mut second, _) = scheduled_run();
-    let (_, second) = write(&mut second);
+    let second = new_run_events();
     let next = NewRun {
         run_id: "next".to_owned(),
         history: second[0].clone(),
@@ -201,7 +208,7 @@ fn events_that_cannot_be_applied() {
 
 #[test]
 fn successor_must_have_the_announced_id() {
-    let (_, history) = write(&mut scheduled_run().0);
+    let history = new_run_events();
     let continued = WorkflowExecutionContinuedAsNewEventAttributes {
         new_execution_run_id: "announced".to_owned(),
         ..Default::default()
@@ -318,6 +325,7 @@ async fn closed_run_is_refreshed() {
     with_namespace(&mut state);
     complete_workflow(&mut state).unwrap();
     let (_, events) = write(&mut state);
+    with_namespace(&mut state);
     let events = loader(events, Vec::new());
     state.refresh_tasks(&events, true).await.unwrap();
     let transfer = kinds(state.insert_tasks(), Category::TRANSFER);
