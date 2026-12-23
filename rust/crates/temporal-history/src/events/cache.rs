@@ -1,18 +1,18 @@
 //! Mutable state stores only the ids of some events, such as the scheduled event of an activity.
 //! Their contents are read through this cache.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use prost::Message;
+use temporal_common::cache::{Lru, Options};
+use temporal_common::clock::TimeSource;
+use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 
 use crate::constants::FIRST_EVENT_ID;
 use crate::error::{Error, Result};
-use crate::history_builder::Clock;
-use crate::time::Time;
+use crate::time::Duration;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct EventKey {
@@ -55,24 +55,30 @@ pub trait HistoryReader: Send + Sync {
 /// Shared by a shard or by all shards of a host, depending on the configuration.
 pub struct EventCache {
     reader: Arc<dyn HistoryReader>,
-    clock: Clock,
     disabled: bool,
-    lru: Mutex<Lru>,
+    lru: Lru<EventKey, Arc<HistoryEvent>>,
 }
 
 impl EventCache {
     pub fn new(
         reader: Arc<dyn HistoryReader>,
-        clock: Clock,
-        max_bytes: usize,
+        time_source: Arc<dyn TimeSource>,
+        metrics: Handler,
+        max_bytes: i64,
         ttl: Duration,
         disabled: bool,
     ) -> Self {
+        let options = Options {
+            ttl,
+            time_source,
+            size: |event: &Arc<HistoryEvent>| event.encoded_len() as i64,
+            metrics,
+            ..Default::default()
+        };
         Self {
             reader,
-            clock,
             disabled,
-            lru: Mutex::new(Lru::new(max_bytes, ttl)),
+            lru: Lru::new(max_bytes, options),
         }
     }
 
@@ -85,7 +91,7 @@ impl EventCache {
         branch_token: &[u8],
     ) -> Result<Arc<HistoryEvent>> {
         if !self.disabled
-            && let Some(event) = self.lru().get(key, (self.clock)())
+            && let Some(event) = self.lru.get(key)
         {
             return Ok(event);
         }
@@ -105,108 +111,24 @@ impl EventCache {
     /// Ignores incomplete keys, which would mix up events of different workflows.
     pub fn put(&self, key: EventKey, event: Arc<HistoryEvent>) {
         if key.is_valid() {
-            self.lru().put(key, event, (self.clock)());
+            self.lru.put(key, event);
         }
     }
 
     pub fn delete(&self, key: &EventKey) {
-        self.lru().remove(key);
-    }
-
-    fn lru(&self) -> std::sync::MutexGuard<'_, Lru> {
-        self.lru.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Least recently used events, limited by their encoded size.
-// TODO(shared): replace with `temporal_common::cache` (M2).
-struct Lru {
-    max_bytes: usize,
-    ttl: Duration,
-    bytes: usize,
-    entries: HashMap<EventKey, Entry>,
-    /// Keys by the time of their last access, oldest first.
-    by_access: BTreeMap<u64, EventKey>,
-    next_access: u64,
-}
-
-struct Entry {
-    event: Arc<HistoryEvent>,
-    bytes: usize,
-    created: Time,
-    access: u64,
-}
-
-impl Lru {
-    fn new(max_bytes: usize, ttl: Duration) -> Self {
-        Self {
-            max_bytes,
-            ttl,
-            bytes: 0,
-            entries: HashMap::new(),
-            by_access: BTreeMap::new(),
-            next_access: 0,
-        }
-    }
-
-    fn get(&mut self, key: &EventKey, now: Time) -> Option<Arc<HistoryEvent>> {
-        let entry = self.entries.get_mut(key)?;
-        let age = now.signed_duration_since(entry.created);
-        // A zero TTL means that entries do not expire.
-        if !self.ttl.is_zero() && age.to_std().is_ok_and(|age| age > self.ttl) {
-            self.remove(key);
-            return None;
-        }
-        self.by_access.remove(&entry.access);
-        entry.access = self.next_access;
-        self.by_access.insert(entry.access, key.clone());
-        self.next_access += 1;
-        Some(entry.event.clone())
-    }
-
-    fn put(&mut self, key: EventKey, event: Arc<HistoryEvent>, now: Time) {
-        let bytes = event.encoded_len();
-        if bytes > self.max_bytes {
-            // Like Go, which keeps an older value of the key in this case.
-            return;
-        }
-        self.remove(&key);
-        while self.bytes + bytes > self.max_bytes {
-            let Some((_, oldest)) = self.by_access.pop_first() else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-        let access = self.next_access;
-        self.next_access += 1;
-        self.bytes += bytes;
-        self.by_access.insert(access, key.clone());
-        self.entries.insert(
-            key,
-            Entry {
-                event,
-                bytes,
-                created: now,
-                access,
-            },
-        );
-    }
-
-    fn remove(&mut self, key: &EventKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.by_access.remove(&entry.access);
-            self.bytes -= entry.bytes;
-        }
+        self.lru.delete(key);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use temporal_common::clock::EventTimeSource;
 
     use super::*;
 
-    const TTL: Duration = Duration::from_secs(60);
+    const TTL: Duration = Duration::MINUTE;
 
     #[derive(Default)]
     struct Store {
@@ -226,7 +148,7 @@ mod tests {
             assert_eq!((shard_id, branch_token), (10, &b"store_token"[..]));
             self.reads.fetch_add(1, Ordering::SeqCst);
             if self.batch.is_empty() {
-                return Err(Error::Unavailable("persistence failure".to_owned()));
+                return Err(Error::unavailable("persistence failure"));
             }
             let range = min_event_id..max_event_id;
             let events = self.batch.iter();
@@ -240,23 +162,28 @@ mod tests {
     struct Fixture {
         cache: EventCache,
         store: Arc<Store>,
-        seconds: Arc<AtomicI64>,
+        clock: EventTimeSource,
     }
 
-    fn fixture(batch: Vec<HistoryEvent>, max_bytes: usize, disabled: bool) -> Fixture {
+    fn fixture(batch: Vec<HistoryEvent>, max_bytes: i64, disabled: bool) -> Fixture {
         let store = Arc::new(Store {
             batch,
             ..Default::default()
         });
-        let seconds = Arc::new(AtomicI64::new(0));
-        let clock_seconds = seconds.clone();
-        let clock: Clock = Arc::new(move || {
-            Time::from_timestamp(clock_seconds.load(Ordering::SeqCst), 0).unwrap()
-        });
+        let clock = EventTimeSource::new();
+        let time_source = Arc::new(clock.clone());
+        let metrics = Handler::noop();
         Fixture {
-            cache: EventCache::new(store.clone(), clock, max_bytes, TTL, disabled),
+            cache: EventCache::new(
+                store.clone(),
+                time_source,
+                metrics,
+                max_bytes,
+                TTL,
+                disabled,
+            ),
             store,
-            seconds,
+            clock,
         }
     }
 
@@ -326,7 +253,7 @@ mod tests {
         let f = fixture(vec![], 1000, false);
         assert_eq!(
             f.get(&key(14)).await,
-            Err(Error::Unavailable("persistence failure".to_owned()))
+            Err(Error::unavailable("persistence failure"))
         );
     }
 
@@ -365,7 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn limited_by_size_and_age() {
-        let size = event(1).encoded_len();
+        let size = event(1).encoded_len() as i64;
         let f = fixture(vec![], size * 2, false);
         f.cache.put(key(1), Arc::new(event(1)));
         f.cache.put(key(2), Arc::new(event(2)));
@@ -375,9 +302,8 @@ mod tests {
         assert!(f.get(&key(2)).await.is_err());
         assert!(f.get(&key(3)).await.is_ok());
 
-        f.seconds.store(61, Ordering::SeqCst);
+        f.clock.advance(Duration::from_secs(61));
         assert!(f.get(&key(1)).await.is_err());
-        let lru = f.cache.lru();
-        assert_eq!((lru.bytes, lru.entries.len()), (size, 1));
+        assert_eq!(f.cache.lru.size(), size);
     }
 }
