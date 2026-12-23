@@ -2,6 +2,8 @@
 //!
 //! Go and Rust nodes read each other's tasks after a shard moves, so every field is written the
 //! way Go writes it, including fields that only old servers read.
+// TODO(shared): replace with `temporal_persistence` (M3), which owns task
+// serialization. Compare both, keep one copy there and carry over the tests it lacks.
 
 use prost::Message;
 use temporal_proto::temporal::api::common::v1::DataBlob;

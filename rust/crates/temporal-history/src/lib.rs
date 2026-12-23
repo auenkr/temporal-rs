@@ -4,9 +4,11 @@
 // The Temporal API keeps deprecated fields in use for compatibility.
 #![allow(deprecated)]
 
+pub mod checksum;
 pub mod constants;
 pub mod error;
 pub mod events;
 pub mod history_builder;
+mod shared;
 pub mod tasks;
 pub mod time;

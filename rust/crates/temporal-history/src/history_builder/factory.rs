@@ -1,24 +1,18 @@
 //! Events whose attributes are not a plain copy of the caller's values (`event_factory.go`).
 
-use std::collections::BTreeMap;
-
 use temporal_proto::temporal::api::command::v1 as command;
 use temporal_proto::temporal::api::common::v1::callback::Variant;
 use temporal_proto::temporal::api::common::v1::{
-    Memo, Payload, SearchAttributes, TimeSkippingConfig, TimeSkippingStatePropagation,
-    WorkflowExecution,
+    TimeSkippingConfig, TimeSkippingStatePropagation, WorkflowExecution,
 };
-use temporal_proto::temporal::api::deployment::v1::{Deployment, WorkerDeploymentVersion};
-use temporal_proto::temporal::api::enums::v1::VersioningBehavior;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
 use temporal_proto::temporal::api::update::v1::Request;
-use temporal_proto::temporal::api::workflow::v1::versioning_override::{
-    Override, PinnedOverride, PinnedOverrideBehavior,
-};
-use temporal_proto::temporal::api::workflow::v1::{ResetPoints, VersioningOverride};
+use temporal_proto::temporal::api::workflow::v1::ResetPoints;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
 
 use super::HistoryBuilder;
+use crate::shared::payload;
+use crate::shared::worker_versioning::override_to_v32;
 use crate::time::{self, Time, to_proto};
 
 impl HistoryBuilder {
@@ -64,8 +58,8 @@ impl HistoryBuilder {
             original_execution_run_id: original_run_id,
             // Not filtered in the frontend, because continue-as-new, child workflows and
             // replication do not pass through it.
-            memo: filter_nil_memo(req.memo),
-            search_attributes: filter_nil_search_attributes(req.search_attributes),
+            memo: payload::filter_nil_memo(req.memo),
+            search_attributes: payload::filter_nil_search_attributes(req.search_attributes),
             workflow_id: req.workflow_id,
             source_version_stamp: request.source_version_stamp.clone(),
             completion_callbacks: req.completion_callbacks,
@@ -189,8 +183,8 @@ pub fn workflow_execution_continued_as_new(
         failure: command.failure,
         last_completion_result: command.last_completion_result,
         header: command.header,
-        memo: filter_nil_memo(command.memo),
-        search_attributes: filter_nil_search_attributes(command.search_attributes),
+        memo: payload::filter_nil_memo(command.memo),
+        search_attributes: payload::filter_nil_search_attributes(command.search_attributes),
         inherit_build_id: command.inherit_build_id,
         // Go does not record command.initial_versioning_behavior here.
         ..Default::default()
@@ -221,8 +215,8 @@ pub fn start_child_workflow_execution_initiated(
         retry_policy: command.retry_policy,
         cron_schedule: command.cron_schedule,
         header: command.header,
-        memo: filter_nil_memo(command.memo),
-        search_attributes: filter_nil_search_attributes(command.search_attributes),
+        memo: payload::filter_nil_memo(command.memo),
+        search_attributes: payload::filter_nil_search_attributes(command.search_attributes),
         inherit_build_id: command.inherit_build_id,
         priority: command.priority,
         time_skipping_config,
@@ -278,160 +272,5 @@ pub fn marker_recorded(
         workflow_task_completed_event_id,
         header: command.header,
         failure: command.failure,
-    }
-}
-
-/// `payload.isNilPayload`: values that delete a memo field or search attribute.
-fn is_nil_payload(payload: &Payload) -> bool {
-    matches!(payload.data.as_ref(), b"" | b"null" | b"[]")
-}
-
-/// `payload.MergeMapOfPayload`: adds `src` to `dst`; nil payloads delete the key.
-pub fn merge_payloads(dst: &mut BTreeMap<String, Payload>, src: &BTreeMap<String, Payload>) {
-    for (key, payload) in src {
-        if is_nil_payload(payload) {
-            dst.remove(key);
-        } else {
-            dst.insert(key.clone(), payload.clone());
-        }
-    }
-}
-
-pub fn filter_nil_memo(memo: Option<Memo>) -> Option<Memo> {
-    let mut memo = memo?;
-    memo.fields.retain(|_, payload| !is_nil_payload(payload));
-    (!memo.fields.is_empty()).then_some(memo)
-}
-
-pub fn filter_nil_search_attributes(
-    attributes: Option<SearchAttributes>,
-) -> Option<SearchAttributes> {
-    let mut attributes = attributes?;
-    attributes
-        .indexed_fields
-        .retain(|_, payload| !is_nil_payload(payload));
-    (!attributes.indexed_fields.is_empty()).then_some(attributes)
-}
-
-/// `worker_versioning.ConvertOverrideToV32`: moves the deprecated fields to `override`.
-pub fn override_to_v32(source: Option<&VersioningOverride>) -> Option<VersioningOverride> {
-    let source = source?;
-    let converted = match (&source.r#override, source.behavior()) {
-        (Some(current), _) => current.clone(),
-        (None, VersioningBehavior::AutoUpgrade) => Override::AutoUpgrade(true),
-        (None, VersioningBehavior::Pinned) => Override::Pinned(PinnedOverride {
-            behavior: PinnedOverrideBehavior::Pinned as i32,
-            version: if source.pinned_version.is_empty() {
-                source.deployment.as_ref().map(version_from_deployment)
-            } else {
-                version_from_string(&source.pinned_version)
-            },
-        }),
-        (None, VersioningBehavior::Unspecified) => return None,
-    };
-    Some(VersioningOverride {
-        r#override: Some(converted),
-        ..Default::default()
-    })
-}
-
-pub fn version_from_deployment(deployment: &Deployment) -> WorkerDeploymentVersion {
-    WorkerDeploymentVersion {
-        build_id: deployment.build_id.clone(),
-        deployment_name: deployment.series_name.clone(),
-    }
-}
-
-/// `ExternalWorkerDeploymentVersionFromStringV31`: `<deployment>.<build>` or `<deployment>:<build>`,
-/// split at whichever delimiter comes first. Unversioned and invalid strings have no version.
-pub fn version_from_string(version: &str) -> Option<WorkerDeploymentVersion> {
-    if version == "__unversioned__" {
-        return None;
-    }
-    let (deployment_name, build_id) = version.split_once(['.', ':'])?;
-    (!deployment_name.is_empty() && !build_id.is_empty()).then(|| WorkerDeploymentVersion {
-        build_id: build_id.to_owned(),
-        deployment_name: deployment_name.to_owned(),
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn payload(data: &'static str) -> Payload {
-        Payload {
-            data: data.into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn nil_payloads_are_filtered() {
-        let fields = |entries: &[(&str, &'static str)]| SearchAttributes {
-            indexed_fields: entries
-                .iter()
-                .map(|(key, data)| ((*key).to_owned(), payload(data)))
-                .collect(),
-        };
-        let all_nil = fields(&[("a", ""), ("b", "null"), ("c", "[]")]);
-        assert_eq!(filter_nil_search_attributes(Some(all_nil)), None);
-        assert_eq!(filter_nil_search_attributes(Some(fields(&[]))), None);
-        assert_eq!(
-            filter_nil_search_attributes(Some(fields(&[("a", ""), ("d", "1")]))),
-            Some(fields(&[("d", "1")]))
-        );
-    }
-
-    #[test]
-    fn deployment_versions() {
-        let version = |name: &str, build: &str| {
-            Some(WorkerDeploymentVersion {
-                build_id: build.to_owned(),
-                deployment_name: name.to_owned(),
-            })
-        };
-        assert_eq!(
-            version_from_string("dep.build:1"),
-            version("dep", "build:1")
-        );
-        assert_eq!(
-            version_from_string("dep:build.1"),
-            version("dep", "build.1")
-        );
-        for invalid in ["", "__unversioned__", "dep", ".build", "dep."] {
-            assert_eq!(version_from_string(invalid), None, "{invalid}");
-        }
-    }
-
-    #[test]
-    fn deprecated_overrides_are_converted() {
-        let convert = |source: VersioningOverride| override_to_v32(Some(&source));
-        assert_eq!(override_to_v32(None), None);
-        assert_eq!(convert(VersioningOverride::default()), None);
-        assert_eq!(
-            convert(VersioningOverride {
-                behavior: VersioningBehavior::AutoUpgrade as i32,
-                ..Default::default()
-            }),
-            Some(VersioningOverride {
-                r#override: Some(Override::AutoUpgrade(true)),
-                ..Default::default()
-            })
-        );
-        assert_eq!(
-            convert(VersioningOverride {
-                behavior: VersioningBehavior::Pinned as i32,
-                pinned_version: "dep.build".to_owned(),
-                ..Default::default()
-            }),
-            Some(VersioningOverride {
-                r#override: Some(Override::Pinned(PinnedOverride {
-                    behavior: PinnedOverrideBehavior::Pinned as i32,
-                    version: version_from_string("dep.build"),
-                })),
-                ..Default::default()
-            })
-        );
     }
 }

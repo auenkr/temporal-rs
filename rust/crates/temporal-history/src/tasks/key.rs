@@ -1,4 +1,5 @@
 //! Position of a task in its queue (`key.go`).
+// TODO(shared): replace with `temporal_persistence::tasks::Key` (M3).
 
 use crate::error::{Error, Result};
 use crate::time::{EPOCH, Time};

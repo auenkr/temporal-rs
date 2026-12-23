@@ -1,5 +1,6 @@
 //! Errors of the history service, one variant per Go type that callers distinguish.
 
+use temporal_chasm::transition_history::StalenessError;
 use thiserror::Error;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -21,6 +22,9 @@ pub enum Error {
     ResourceExhausted(String),
     #[error("{0}")]
     WorkflowNotReady(String),
+
+    #[error(transparent)]
+    Stale(#[from] StalenessError),
 
     /// A blob that cannot be decoded. Retrying does not help.
     #[error("{0}")]

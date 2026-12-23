@@ -1,4 +1,5 @@
 //! Task categories, one per queue (`category.go`, `task_category_registry.go`).
+// TODO(shared): replace with `temporal_persistence::tasks::Category` (M3).
 
 use std::collections::BTreeMap;
 use std::fmt;

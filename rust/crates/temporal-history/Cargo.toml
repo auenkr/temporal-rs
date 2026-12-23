@@ -10,9 +10,11 @@ publish.workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1"
 farmhash = "1"
 prost = { workspace = true }
 prost-types = { workspace = true }
+temporal-chasm = { path = "../temporal-chasm" }
 temporal-proto = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }

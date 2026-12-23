@@ -39,6 +39,7 @@ impl EventKey {
 }
 
 /// The part of the execution manager that the cache needs.
+// TODO(shared): implement for, or replace with, the execution manager of `temporal_persistence` (M3).
 #[async_trait]
 pub trait HistoryReader: Send + Sync {
     /// Reads the first page, of one batch, of the events in `min_event_id..max_event_id`.
@@ -118,6 +119,7 @@ impl EventCache {
 }
 
 /// Least recently used events, limited by their encoded size.
+// TODO(shared): replace with `temporal_common::cache` (M2).
 struct Lru {
     max_bytes: usize,
     ttl: Duration,
