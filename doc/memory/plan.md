@@ -29,6 +29,38 @@ Strategy: replace one service at a time and test it against the remaining Go ser
   fast-forwards `main` with `git push origin HEAD:main`.
 - The main checkout is reserved for the orchestrator.
 
+## Ownership of shared Go packages
+
+Ask the orchestrator before porting a shared package that is not listed here. Until a package is on
+main, use a small private stand-in marked `TODO(shared)` with the name of its replacement.
+
+| Go package | Owner | Crate |
+|---|---|---|
+| `common/membership` | M1 | `temporal-membership`, `temporal-tchannel` |
+| `common/config`, `common/dynamicconfig` | M2 | `temporal-config`, `temporal-dynamicconfig` |
+| `common/{quotas,tqid,cache,locks,headers,tasktoken,payload,failure,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/persistence` with `visibility/manager`, version histories, serialization | M3 | `temporal-persistence*` |
+| `common/namespace` with `nsregistry`, `common/cluster` | M5 | `temporal-namespace` |
+| `common/worker_versioning` | M4 | `temporal-worker-versioning` |
+| `common/streambatcher` | M4 | `temporal-streambatcher` |
+| `common/searchattribute` with `sadefs` | M1, after membership | `temporal-searchattribute` |
+| `chasm` framework, `common/persistence/transitionhistory` | M6 | `temporal-chasm` |
+| `common/checksum` | M6 | `temporal-history` |
+
+## Work queue
+
+Six workers run in parallel. The orchestrator checks a finished worker's CI logs, then assigns the
+first item whose dependencies are met. If none is ready, split a running milestone by crate.
+
+1. History: shard controller, engine and API handlers (after the M6 core and M3 PostgreSQL)
+2. History: queue processing and the transfer, timer, visibility, outbound and archival executors
+3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework in M6
+4. M7 worker: evaluate the Rust SDK for system workflows and replay of Go histories, then port them
+5. M8 tools: schema tools and `tdbg`
+6. History: NDC and replication, then multi-cluster evals
+7. Archivers (`go/common/archiver`)
+8. Full 16-combination matrix, Go functional tests, load and failure tests, performance comparison
+
 ## Known gaps
 
 Everything from M1 onward. In addition, from M0:
