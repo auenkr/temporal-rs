@@ -10,8 +10,6 @@ Read this directory before starting work; update it before finishing. One topic 
 - [membership.md](membership.md): TChannel and ringpop wire formats, SWIM rules, hash ring, Temporal labels
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
-- [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
-- [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
 
