@@ -8,15 +8,23 @@ publish.workspace = true
 description = "Visibility stores: the query converter and the SQL databases"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+async-trait.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+prost.workspace = true
 serde.workspace = true
-serde_json = "1"
+# Go reads and writes the shortest text of a floating-point number.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 temporal-common = { path = "../temporal-common" }
+temporal-config = { path = "../temporal-config" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tracing.workspace = true
 
 [lints]

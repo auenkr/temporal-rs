@@ -10,8 +10,10 @@ description = "The interface of the visibility manager, without an implementatio
 [dependencies]
 async-trait.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+temporal-common = { path = "../temporal-common" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto.workspace = true
+temporal-searchattribute = { path = "../temporal-searchattribute" }
 
 [lints]
 workspace = true

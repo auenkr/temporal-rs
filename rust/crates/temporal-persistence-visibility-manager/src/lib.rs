@@ -1,16 +1,12 @@
 //! The visibility manager's interface (`go/common/persistence/visibility/manager`).
 //!
-//! It has a crate of its own because the search attribute validator calls it, while its
-//! implementations need the search attribute package.
-
-use std::collections::BTreeMap;
-use std::time::Duration;
+//! The services depend on this crate only. The implementation is in `temporal-persistence-visibility`.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use temporal_common::go::Duration;
 use temporal_persistence::{PersistenceError, Result};
 use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes, WorkflowExecution};
-use temporal_proto::temporal::api::enums::v1::IndexedValueType;
 use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionInfo;
 use temporal_proto::temporal::api::workflowservice::v1::count_workflow_executions_response::AggregationGroup;
 use temporal_proto::temporal::server::api::adminservice::v1::{
@@ -20,21 +16,7 @@ use temporal_proto::temporal::server::api::visibilityservice::v1::{
     CountChasmExecutionsRequest, CountChasmExecutionsResponse, ListChasmExecutionsRequest,
     ListChasmExecutionsResponse,
 };
-
-/// A decoded search attribute.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SearchAttributeValue {
-    /// A payload that holds no value, which clears the search attribute.
-    Null,
-    Bool(bool),
-    Datetime(DateTime<Utc>),
-    Double(f64),
-    Int(i64),
-    /// Of type `Text` or `Keyword`.
-    String(String),
-    /// A `KeywordList`, or several values for another type where that is allowed.
-    List(Vec<SearchAttributeValue>),
-}
+use temporal_searchattribute::{TypeMap, VisibilityStore};
 
 /// What every record has in common.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -139,22 +121,16 @@ fn not_admin<T>() -> Result<T> {
     ))
 }
 
-/// Go's `VisibilityManager`, and its `AdminVisibilityManager` as methods that fail by default.
+/// Go's `VisibilityManager`, and its `AdminVisibilityManager` as methods that fail by default. The
+/// supertrait has the index name and checks the values of search attributes.
 #[async_trait]
-pub trait VisibilityManager: Send + Sync {
+pub trait VisibilityManager: VisibilityStore {
     /// The store that reads of this namespace go to.
     fn read_store_name(&self, namespace: &str) -> String;
     fn store_names(&self) -> Vec<String>;
     fn has_store_name(&self, name: &str) -> bool {
         self.store_names().iter().any(|n| n == name)
     }
-    fn index_name(&self) -> String;
-
-    /// Fails with `InvalidArgument` if the store cannot hold a value. Keys are field names.
-    fn validate_custom_search_attributes(
-        &self,
-        search_attributes: BTreeMap<String, SearchAttributeValue>,
-    ) -> Result<BTreeMap<String, SearchAttributeValue>>;
 
     async fn record_workflow_execution_started(
         &self,
@@ -195,10 +171,7 @@ pub trait VisibilityManager: Send + Sync {
     ) -> Result<CountChasmExecutionsResponse>;
 
     /// Adds columns or index fields. Existing ones are left alone.
-    async fn add_search_attributes(
-        &self,
-        _search_attributes: &BTreeMap<String, IndexedValueType>,
-    ) -> Result<()> {
+    async fn add_search_attributes(&self, _search_attributes: &TypeMap) -> Result<()> {
         not_admin()
     }
     async fn admin_list_executions(

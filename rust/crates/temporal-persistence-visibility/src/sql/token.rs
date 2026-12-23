@@ -4,6 +4,12 @@ use temporal_persistence::{
     time::{self, Time},
 };
 
+/// 9999-12-31T23:59:59Z
+const MAX_CLOSE_TIME: Time = match Time::from_timestamp(253_402_300_799, 0) {
+    Some(time) => time,
+    None => panic!("the largest datetime is out of range"),
+};
+
 /// The last row of a page. Go servers read and write the same JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -32,6 +38,11 @@ impl Default for PageToken {
 }
 
 impl PageToken {
+    /// Sorts open executions before all others.
+    pub fn max_close_time() -> Time {
+        MAX_CLOSE_TIME
+    }
+
     pub fn parse(data: &[u8]) -> Result<Option<Self>> {
         if data.is_empty() {
             return Ok(None);
@@ -71,6 +82,7 @@ mod tests {
                  \"RunID\":\"test-run-id\",\"QueryTime\":{query_time}}}"
             );
             let token = PageToken::parse(json.as_bytes()).unwrap().unwrap();
+            assert_eq!(token.close_time, PageToken::max_close_time());
             assert_eq!(token.run_id, "test-run-id");
             assert_eq!(token.query_time.is_some(), query_time != "null");
             assert_eq!(token.to_bytes(), json.as_bytes());

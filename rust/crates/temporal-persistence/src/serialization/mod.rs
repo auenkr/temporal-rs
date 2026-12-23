@@ -1,6 +1,6 @@
 //! Conversion between blobs and messages (`go/common/persistence/serialization`).
 
-mod json;
+pub mod json;
 mod unknown;
 
 use std::fmt;
