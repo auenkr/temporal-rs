@@ -24,9 +24,9 @@ impl FairLevel {
         Self { pass, id }
     }
 
-    /// The next highest level.
+    /// The next highest level. The ID wraps, as in Go.
     pub fn next(self) -> Self {
-        Self::new(self.pass, self.id + 1)
+        Self::new(self.pass, self.id.wrapping_add(1))
     }
 
     pub fn of_task(task: &AllocatedTaskInfo) -> Self {

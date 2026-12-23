@@ -39,10 +39,10 @@ pub fn update(value: i64, previous: u8) -> u8 {
         return previous;
     }
     let new_distance = value - decode(code);
-    let old_distance = (decode(previous) - value).abs();
+    let old_distance = decode(previous).wrapping_sub(value).wrapping_abs();
     let e = u32::from(previous / 12).min(u32::from(code / 12)).max(1);
     let margin = 1_i64 << (e + OFFSET - 1);
-    if new_distance < old_distance - margin {
+    if new_distance < old_distance.wrapping_sub(margin) {
         code
     } else {
         previous
