@@ -136,10 +136,10 @@ impl Cluster {
     /// Asks a node about its view through ringpop's own administration handler.
     async fn stats(&self, node: &Node) -> Value {
         let address = format!("{}:{MEMBERSHIP_PORT}", node.ip);
-        let limit = Duration::from_secs(5);
+        let (request, limit) = (json!({}), Duration::from_secs(5));
         let stats = self
             .channel
-            .call_json(&address, "ringpop", "/admin/stats", &json!({}), limit);
+            .call_json(&address, "ringpop", "/admin/stats", &request, limit);
         stats.await.unwrap()
     }
 
