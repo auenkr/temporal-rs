@@ -1,0 +1,135 @@
+name: Evals
+
+on:
+  push:
+    branches: [main, "worker/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      frontend:
+        description: Frontend implementation in the candidate run
+        type: choice
+        options: [go, rust]
+      history:
+        description: History implementation in the candidate run
+        type: choice
+        options: [go, rust]
+      matching:
+        description: Matching implementation in the candidate run
+        type: choice
+        options: [go, rust]
+      worker:
+        description: Worker implementation in the candidate run
+        type: choice
+        options: [go, rust]
+      iterations:
+        description: Iterations of each repeatable scenario
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
+      ITERATIONS: ${{ inputs.iterations || '10' }}
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the harness
+        working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust server
+        working-directory: rust
+        run: cargo build --release -p temporal-server --locked
+      - name: Install the schema
+        run: |
+          mkdir -p "$RESULTS"
+          for run in baseline candidate negative; do
+            evals/scripts/setup-postgres.sh "temporal_$run" "temporal_visibility_$run"
+          done
+      - name: Baseline (all services in Go)
+        working-directory: evals
+        env:
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: >-
+          ../bin/evals run -label baseline -iterations "$ITERATIONS"
+          -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
+      # Pushes run Go again, which shows how much the numbers vary between identical runs.
+      - name: Candidate
+        working-directory: evals
+        env:
+          DBNAME: temporal_candidate
+          VISIBILITY_DBNAME: temporal_visibility_candidate
+          FRONTEND_IMPL: ${{ inputs.frontend || 'go' }}
+          HISTORY_IMPL: ${{ inputs.history || 'go' }}
+          MATCHING_IMPL: ${{ inputs.matching || 'go' }}
+          WORKER_IMPL: ${{ inputs.worker || 'go' }}
+        run: >-
+          ../bin/evals run -label candidate -iterations "$ITERATIONS"
+          -out "$RESULTS/candidate.json" -logs "$RESULTS/candidate-logs"
+      - name: Compare
+        if: always()
+        run: |
+          set -o pipefail
+          bin/evals compare "$RESULTS/baseline.json" "$RESULTS/candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Unported Rust services must fail the run
+        working-directory: evals
+        env:
+          DBNAME: temporal_negative
+          VISIBILITY_DBNAME: temporal_visibility_negative
+        run: ../bin/evals negative -out-dir "$RESULTS/negative"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evals
+          path: results
+          if-no-files-found: error

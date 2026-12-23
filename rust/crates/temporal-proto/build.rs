@@ -56,6 +56,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let descriptors = compiler.file_descriptor_set();
     fs::write(out.join("message_registry.rs"), registry(&descriptors))?;
 
+    let mut config = tonic_prost_build::Config::new();
+    // Implements prost::Name, which packing and unpacking google.protobuf.Any needs.
+    config.enable_type_names();
+    config.type_name_domain(["."], "type.googleapis.com");
+
     tonic_prost_build::configure()
         // Deterministic encoding, like Go's `proto.MarshalOptions{Deterministic: true}`.
         .btree_map(".")
@@ -63,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Unported RPCs return UNIMPLEMENTED, like Go's Unimplemented*Server types.
         .generate_default_stubs(true)
         .include_file("includes.rs")
-        .compile_fds(descriptors)?;
+        .compile_fds_with_config(descriptors, config)?;
     Ok(())
 }
 

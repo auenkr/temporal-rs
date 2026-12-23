@@ -54,3 +54,36 @@ jobs:
           workspaces: rust
       - run: cargo build --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+
+  proto-compat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PROTODIFF_DIR: ${{ github.workspace }}/protodiff
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - name: Check and test the Go harness
+        working-directory: evals
+        run: |
+          test -z "$(gofmt -l . | tee /dev/stderr)"
+          go vet ./...
+          go test -v ./...
+      - name: Encode messages with Go
+        working-directory: evals
+        run: go run ./cmd/protodiff generate -dir "$PROTODIFF_DIR"
+      - name: Decode with Rust, compare and encode
+        run: cargo test -p temporal-proto --test go_compat --locked -- --ignored --nocapture
+      - name: Decode the Rust encodings with Go and compare
+        working-directory: evals
+        run: go run ./cmd/protodiff verify -dir "$PROTODIFF_DIR"

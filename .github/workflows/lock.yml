@@ -35,12 +35,21 @@ jobs:
           if [ "$UPGRADE" = true ]; then cargo update; fi
           cargo metadata --format-version 1 > /dev/null
           cargo fmt --all
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: evals/go.mod
+          cache: false
+      - name: Update go.sum and format Go
+        working-directory: evals
+        run: |
+          go mod tidy
+          gofmt -w .
       - name: Commit and start CI
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          git add rust
+          git add rust evals
           if git diff --cached --quiet; then
             echo "Nothing to update"
             exit 0
@@ -51,3 +60,4 @@ jobs:
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
           gh workflow run ci.yml --ref "$BRANCH"
+          gh workflow run evals.yml --ref "$BRANCH"

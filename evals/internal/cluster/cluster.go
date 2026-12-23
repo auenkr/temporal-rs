@@ -1,0 +1,294 @@
+// Package cluster runs the four Temporal services as separate processes, each from either the Go
+// or the Rust server binary.
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+)
+
+const (
+	Go   = "go"
+	Rust = "rust"
+
+	FrontendAddress = "127.0.0.1:7233"
+
+	startTimeout = 90 * time.Second
+	stopTimeout  = 60 * time.Second
+)
+
+// Services in start order.
+var Services = []string{"history", "matching", "frontend", "worker"}
+
+// Default ports from go/common/config/config_template_embedded.yaml and the health check names the
+// Go services register.
+var health = map[string]struct{ address, name string }{
+	"frontend": {FrontendAddress, "temporal.api.workflowservice.v1.WorkflowService"},
+	"history":  {"127.0.0.1:7234", "temporal.server.api.historyservice.v1.HistoryService"},
+	"matching": {"127.0.0.1:7235", "temporal.server.api.matchingservice.v1.MatchingService"},
+	"worker":   {"127.0.0.1:7239", "temporal.api.workflowservice.v1.WorkerService"},
+}
+
+type Config struct {
+	// Binaries maps an implementation (Go or Rust) to its server binary.
+	Binaries map[string]string
+	// Impl maps a service to its implementation.
+	Impl map[string]string
+	// Env is the complete environment of the server processes.
+	Env    []string
+	LogDir string
+}
+
+// ExitError reports a server process that stopped when it should be running.
+type ExitError struct {
+	Service  string
+	Impl     string
+	ExitCode int
+	Output   string
+}
+
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("%s (%s) exited with code %d: %s", e.Service, e.Impl, e.ExitCode, tail(e.Output, 2000))
+}
+
+type process struct {
+	cmd     *exec.Cmd
+	logPath string
+	done    chan struct{}
+}
+
+type Cluster struct {
+	cfg       Config
+	processes map[string]*process
+	starts    int
+}
+
+// Start starts every service and waits until all of them serve and have joined membership. On
+// error, everything that was started is stopped.
+func Start(ctx context.Context, cfg Config) (*Cluster, error) {
+	if err := os.MkdirAll(cfg.LogDir, 0o755); err != nil {
+		return nil, err
+	}
+	c := &Cluster{cfg: cfg, processes: map[string]*process{}}
+	for _, service := range Services {
+		if err := c.launch(service); err != nil {
+			c.Kill()
+			return nil, err
+		}
+	}
+	if err := c.waitReady(ctx); err != nil {
+		c.Kill()
+		return nil, err
+	}
+	return c, nil
+}
+
+// PIDs returns the process ID of each running service.
+func (c *Cluster) PIDs() map[string]int {
+	pids := map[string]int{}
+	for service, p := range c.processes {
+		pids[service] = p.cmd.Process.Pid
+	}
+	return pids
+}
+
+func (c *Cluster) launch(service string) error {
+	impl := c.cfg.Impl[service]
+	binary := c.cfg.Binaries[impl]
+	if binary == "" {
+		return fmt.Errorf("no binary for %s implementation %q", service, impl)
+	}
+	c.starts++
+	logPath := filepath.Join(c.cfg.LogDir, fmt.Sprintf("%02d-%s-%s.log", c.starts, service, impl))
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+
+	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
+	cmd.Env = c.cfg.Env
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s: %w", service, err)
+	}
+	p := &process{cmd: cmd, logPath: logPath, done: make(chan struct{})}
+	go func() {
+		_ = cmd.Wait()
+		close(p.done)
+	}()
+	c.processes[service] = p
+	return nil
+}
+
+// checkRunning returns an ExitError if a launched service is no longer running.
+func (c *Cluster) checkRunning() error {
+	for _, service := range Services {
+		p := c.processes[service]
+		if p == nil {
+			continue
+		}
+		select {
+		case <-p.done:
+			output, _ := os.ReadFile(p.logPath)
+			return &ExitError{
+				Service:  service,
+				Impl:     c.cfg.Impl[service],
+				ExitCode: p.cmd.ProcessState.ExitCode(),
+				Output:   string(output),
+			}
+		default:
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) waitReady(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, startTimeout)
+	defer cancel()
+	for {
+		if err := c.checkRunning(); err != nil {
+			return err
+		}
+		err := c.probe(ctx)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("cluster not ready after %s: %w", startTimeout, err)
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// probe checks the health endpoint of every launched service and that the frontend sees one member
+// in each ring.
+func (c *Cluster) probe(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for _, service := range Services {
+		if c.processes[service] == nil {
+			continue
+		}
+		target := health[service]
+		err := withConn(target.address, func(conn *grpc.ClientConn) error {
+			response, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: target.name})
+			if err != nil {
+				return err
+			}
+			if response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+				return fmt.Errorf("status %s", response.GetStatus())
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("%s health: %w", service, err)
+		}
+	}
+	return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
+		response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+		if err != nil {
+			return fmt.Errorf("describe cluster: %w", err)
+		}
+		members := map[string]int32{}
+		for _, ring := range response.GetMembershipInfo().GetRings() {
+			members[ring.GetRole()] = ring.GetMemberCount()
+		}
+		for service := range c.processes {
+			if members[service] != 1 {
+				return fmt.Errorf("membership ring %s has %d members, want 1", service, members[service])
+			}
+		}
+		return nil
+	})
+}
+
+func withConn(address string, f func(*grpc.ClientConn) error) error {
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return f(conn)
+}
+
+// StopService stops one service gracefully.
+func (c *Cluster) StopService(service string) error {
+	if err := c.checkRunning(); err != nil {
+		return err
+	}
+	p := c.processes[service]
+	if p == nil {
+		return fmt.Errorf("%s is not running", service)
+	}
+	delete(c.processes, service)
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		return err
+	}
+	select {
+	case <-p.done:
+	case <-time.After(stopTimeout):
+		_ = p.cmd.Process.Kill()
+		<-p.done
+		return fmt.Errorf("%s ignored SIGTERM for %s", service, stopTimeout)
+	}
+	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
+		output, _ := os.ReadFile(p.logPath)
+		return &ExitError{Service: service, Impl: c.cfg.Impl[service], ExitCode: code, Output: string(output)}
+	}
+	return nil
+}
+
+// StartService starts a stopped service and waits for the whole cluster to be ready.
+func (c *Cluster) StartService(ctx context.Context, service string) error {
+	if c.processes[service] != nil {
+		return fmt.Errorf("%s is already running", service)
+	}
+	if err := c.launch(service); err != nil {
+		return err
+	}
+	return c.waitReady(ctx)
+}
+
+// Stop stops all services gracefully, in reverse start order.
+func (c *Cluster) Stop() error {
+	defer c.Kill()
+	var errs []error
+	for i := len(Services) - 1; i >= 0; i-- {
+		if c.processes[Services[i]] != nil {
+			errs = append(errs, c.StopService(Services[i]))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Kill terminates whatever is still running.
+func (c *Cluster) Kill() {
+	for service, p := range c.processes {
+		_ = p.cmd.Process.Kill()
+		<-p.done
+		delete(c.processes, service)
+	}
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return "..." + s[len(s)-n:]
+	}
+	return s
+}

@@ -1,0 +1,261 @@
+// Command evals runs scenarios against a Temporal cluster made of Go and Rust services.
+//
+//	evals run -out result.json            run all scenarios; FRONTEND_IMPL, HISTORY_IMPL,
+//	                                      MATCHING_IMPL and WORKER_IMPL select go (default) or rust
+//	evals compare baseline.json cand.json print a Markdown comparison
+//	evals negative -out-dir dir           check that each unported Rust service makes a run fail
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/auenkr/temporal-rs/evals/internal/report"
+	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+)
+
+const scenarioTimeout = 3 * time.Minute
+
+func main() {
+	if len(os.Args) < 2 {
+		fatal(errors.New("usage: evals run|compare|negative"))
+	}
+	var err error
+	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "run":
+		err = runCommand(args)
+	case "compare":
+		err = compareCommand(args)
+	case "negative":
+		err = negativeCommand(args)
+	default:
+		err = fmt.Errorf("unknown command %q", command)
+	}
+	if err != nil {
+		fatal(err)
+	}
+}
+
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "evals:", err)
+	os.Exit(1)
+}
+
+func runCommand(args []string) error {
+	flags := flag.NewFlagSet("run", flag.ExitOnError)
+	out := flags.String("out", "result.json", "result file")
+	logs := flags.String("logs", "logs", "directory for server logs")
+	label := flags.String("label", "run", "name of this run in comparisons")
+	iterations := flags.Int("iterations", 10, "iterations of each repeatable scenario")
+	_ = flags.Parse(args)
+
+	impl := map[string]string{}
+	for _, service := range cluster.Services {
+		name := strings.ToUpper(service) + "_IMPL"
+		switch value := getenv(name, cluster.Go); value {
+		case cluster.Go, cluster.Rust:
+			impl[service] = value
+		default:
+			return fmt.Errorf("%s must be go or rust, not %q", name, value)
+		}
+	}
+	result, err := run(*label, impl, *logs, *iterations)
+	if writeErr := result.Write(*out); writeErr != nil {
+		return errors.Join(err, writeErr)
+	}
+	return err
+}
+
+// run always returns a result, and an error unless every scenario passed.
+func run(label string, impl map[string]string, logs string, iterations int) (*report.Result, error) {
+	started := time.Now()
+	result := &report.Result{
+		SchemaVersion: 1,
+		Label:         label,
+		Commit:        os.Getenv("GITHUB_SHA"),
+		StartedAt:     started.UTC(),
+		Status:        report.Failed,
+		Services:      map[string]report.Service{},
+		Scenarios:     []report.Scenario{},
+	}
+	for service, name := range impl {
+		result.Services[service] = report.Service{Impl: name}
+	}
+	err := runScenarios(result, impl, logs, iterations)
+	result.DurationMS = report.Milliseconds(time.Since(started))
+	if err != nil {
+		result.Error = err.Error()
+		return result, err
+	}
+	failed := 0
+	for _, s := range result.Scenarios {
+		if s.Status != report.Passed {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return result, fmt.Errorf("%d of %d scenarios failed", failed, len(result.Scenarios))
+	}
+	result.Status = report.Passed
+	fmt.Printf("%s: all %d scenarios passed\n", label, len(result.Scenarios))
+	return result, nil
+}
+
+func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int) (err error) {
+	ctx := context.Background()
+	serverEnv, err := serverEnvironment()
+	if err != nil {
+		return err
+	}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Binaries: map[string]string{
+			cluster.Go:   os.Getenv("GO_SERVER"),
+			cluster.Rust: os.Getenv("RUST_SERVER"),
+		},
+		Impl:   impl,
+		Env:    serverEnv,
+		LogDir: logs,
+	})
+	if err != nil {
+		return fmt.Errorf("start cluster: %w", err)
+	}
+	defer func() {
+		if stopErr := c.Stop(); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("stop cluster: %w", stopErr))
+		}
+	}()
+	for service, pid := range c.PIDs() {
+		result.Services[service] = report.Service{Impl: impl[service], PID: pid}
+	}
+
+	env, err := scenarios.Setup(ctx, c)
+	if err != nil {
+		return fmt.Errorf("set up scenarios: %w", err)
+	}
+	defer env.Close()
+	for _, scenario := range scenarios.All {
+		n := iterations
+		if scenario.Once {
+			n = 1
+		}
+		s := runScenario(ctx, env, scenario, n)
+		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
+		result.Scenarios = append(result.Scenarios, s)
+	}
+	return nil
+}
+
+func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Scenario, iterations int) report.Scenario {
+	var latencies []time.Duration
+	for range iterations {
+		iterationCtx, cancel := context.WithTimeout(ctx, scenarioTimeout)
+		started := time.Now()
+		err := scenario.Run(iterationCtx, env)
+		cancel()
+		if err != nil {
+			return report.NewScenario(scenario.Name, latencies, err)
+		}
+		latencies = append(latencies, time.Since(started))
+	}
+	return report.NewScenario(scenario.Name, latencies, nil)
+}
+
+// serverEnvironment is the whole environment of the servers, so that nothing leaks in from the
+// caller. Both implementations read the configuration template embedded in the Go server.
+func serverEnvironment() ([]string, error) {
+	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+		"DB=postgres12",
+		"POSTGRES_SEEDS=" + getenv("SQL_HOST", "127.0.0.1"),
+		"DB_PORT=" + getenv("SQL_PORT", "5432"),
+		"POSTGRES_USER=" + getenv("SQL_USER", "temporal"),
+		"POSTGRES_PWD=" + getenv("SQL_PASSWORD", "temporal"),
+		"DBNAME=" + getenv("DBNAME", "temporal"),
+		"VISIBILITY_DBNAME=" + getenv("VISIBILITY_DBNAME", "temporal_visibility"),
+		"NUM_HISTORY_SHARDS=4",
+		"BIND_ON_IP=127.0.0.1",
+		"TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
+		"DYNAMIC_CONFIG_FILE_PATH=" + dynamicConfig,
+	}, nil
+}
+
+func compareCommand(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: evals compare baseline.json candidate.json")
+	}
+	baseline, err := report.Read(args[0])
+	if err != nil {
+		return err
+	}
+	candidate, err := report.Read(args[1])
+	if err != nil {
+		return err
+	}
+	markdown, ok := report.Compare(baseline, candidate)
+	fmt.Print(markdown)
+	if !ok {
+		return errors.New("the runs did not both pass the same scenarios")
+	}
+	return nil
+}
+
+// negativeCommand proves that the harness detects a broken service, and that it is broken for the
+// expected reason. Remove a service from -services once it is ported.
+func negativeCommand(args []string) error {
+	flags := flag.NewFlagSet("negative", flag.ExitOnError)
+	outDir := flags.String("out-dir", "negative", "directory for results and server logs")
+	services := flags.String("services", strings.Join(cluster.Services, ","), "services without a Rust implementation")
+	_ = flags.Parse(args)
+
+	for _, service := range strings.Split(*services, ",") {
+		impl := map[string]string{}
+		for _, name := range cluster.Services {
+			impl[name] = cluster.Go
+		}
+		impl[service] = cluster.Rust
+		dir := filepath.Join(*outDir, service)
+		result, err := run("rust-"+service, impl, filepath.Join(dir, "logs"), 1)
+		if writeErr := result.Write(filepath.Join(dir, "result.json")); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+		if err := checkNotImplemented(service, result, err); err != nil {
+			return fmt.Errorf("%s=rust: %w", service, err)
+		}
+		fmt.Printf("%s=rust failed as expected: not implemented\n", service)
+	}
+	return nil
+}
+
+func checkNotImplemented(service string, result *report.Result, err error) error {
+	if err == nil || result.Status != report.Failed {
+		return errors.New("the run passed but should have failed")
+	}
+	var exit *cluster.ExitError
+	if !errors.As(err, &exit) {
+		return fmt.Errorf("failed for another reason: %w", err)
+	}
+	want := "not implemented in the Rust server: " + service
+	if exit.Service != service || exit.Impl != cluster.Rust || exit.ExitCode != 1 || !strings.Contains(exit.Output, want) {
+		return fmt.Errorf("want exit code 1 with %q, got: %w", want, err)
+	}
+	return nil
+}
+
+func getenv(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}

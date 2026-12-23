@@ -1,0 +1,501 @@
+// Package scenarios drives a running cluster through the Go SDK and checks observable behaviour.
+package scenarios
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	batchpb "go.temporal.io/api/batch/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+const taskQueue = "evals"
+
+// Env is what scenarios run against.
+type Env struct {
+	Cluster   *cluster.Cluster
+	Client    client.Client
+	Namespace string
+	worker    worker.Worker
+}
+
+type Scenario struct {
+	Name string
+	// Once marks scenarios that are too disruptive or slow to repeat.
+	Once bool
+	Run  func(context.Context, *Env) error
+}
+
+var All = []Scenario{
+	{Name: "namespace_registration", Run: namespaceRegistration},
+	{Name: "workflow_activity", Run: workflowActivity},
+	{Name: "signal", Run: signal},
+	{Name: "query", Run: query},
+	{Name: "update", Run: update},
+	{Name: "timer", Run: timer},
+	{Name: "child_workflow", Run: childWorkflow},
+	{Name: "continue_as_new", Run: continueAsNew},
+	{Name: "cancellation", Run: cancellation},
+	{Name: "visibility_list", Run: visibilityList},
+	{Name: "restart_frontend", Once: true, Run: restart("frontend")},
+	{Name: "restart_history", Once: true, Run: restart("history")},
+	{Name: "restart_matching", Once: true, Run: restart("matching")},
+	{Name: "restart_worker", Once: true, Run: restartWorker},
+}
+
+// Setup registers a fresh namespace and starts an SDK worker in it.
+func Setup(ctx context.Context, c *cluster.Cluster) (*Env, error) {
+	namespace := "evals-" + uuid.NewString()
+	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
+	if err != nil {
+		return nil, fmt.Errorf("dial: %w", err)
+	}
+	env := &Env{Cluster: c, Client: sdk, Namespace: namespace}
+	if err := env.registerNamespace(ctx, namespace); err != nil {
+		sdk.Close()
+		return nil, fmt.Errorf("register namespace: %w", err)
+	}
+	// Other services learn about the namespace through a periodically refreshed cache.
+	err = eventually(ctx, 30*time.Second, func() error {
+		_, err := sdk.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: namespace})
+		return err
+	})
+	if err != nil {
+		sdk.Close()
+		return nil, fmt.Errorf("namespace not usable: %w", err)
+	}
+	env.worker = worker.New(sdk, taskQueue, worker.Options{})
+	register(env.worker)
+	if err := env.worker.Start(); err != nil {
+		sdk.Close()
+		return nil, fmt.Errorf("start SDK worker: %w", err)
+	}
+	return env, nil
+}
+
+func (e *Env) Close() {
+	e.worker.Stop()
+	e.Client.Close()
+}
+
+func (e *Env) registerNamespace(ctx context.Context, name string) error {
+	_, err := e.Client.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+		Namespace:                        name,
+		Description:                      "evals",
+		WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+	})
+	return err
+}
+
+func (e *Env) start(ctx context.Context, wf any, args ...any) (client.WorkflowRun, error) {
+	return e.startID(ctx, uuid.NewString(), wf, args...)
+}
+
+func (e *Env) startID(ctx context.Context, id string, wf any, args ...any) (client.WorkflowRun, error) {
+	return e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:                       id,
+		TaskQueue:                taskQueue,
+		WorkflowExecutionTimeout: 5 * time.Minute,
+	}, wf, args...)
+}
+
+func (e *Env) countEvents(ctx context.Context, run client.WorkflowRun, eventType enumspb.EventType) (int, error) {
+	events := e.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	count := 0
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			return 0, err
+		}
+		if event.GetEventType() == eventType {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (e *Env) wantEvents(ctx context.Context, run client.WorkflowRun, eventType enumspb.EventType, want int) error {
+	got, err := e.countEvents(ctx, run, eventType)
+	if err != nil {
+		return err
+	}
+	return equal(eventType.String()+" events", got, want)
+}
+
+func (e *Env) queryState(ctx context.Context, run client.WorkflowRun) (string, error) {
+	value, err := e.Client.QueryWorkflow(ctx, run.GetID(), run.GetRunID(), stateQuery)
+	if err != nil {
+		return "", err
+	}
+	var state string
+	err = value.Get(&state)
+	return state, err
+}
+
+func (e *Env) waitForState(ctx context.Context, run client.WorkflowRun, want string) error {
+	return eventually(ctx, 30*time.Second, func() error {
+		state, err := e.queryState(ctx, run)
+		if err != nil {
+			return err
+		}
+		return equal("state", state, want)
+	})
+}
+
+func namespaceRegistration(ctx context.Context, e *Env) error {
+	name := "evals-registration-" + uuid.NewString()
+	if err := e.registerNamespace(ctx, name); err != nil {
+		return err
+	}
+	response, err := e.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	if err := equal("description", response.GetNamespaceInfo().GetDescription(), "evals"); err != nil {
+		return err
+	}
+	if err := equal("state", response.GetNamespaceInfo().GetState(), enumspb.NAMESPACE_STATE_REGISTERED); err != nil {
+		return err
+	}
+	if err := equal("retention", response.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration(), 24*time.Hour); err != nil {
+		return err
+	}
+	var exists *serviceerror.NamespaceAlreadyExists
+	if err := e.registerNamespace(ctx, name); !errors.As(err, &exists) {
+		return fmt.Errorf("second registration returned %v, want NamespaceAlreadyExists", err)
+	}
+	return nil
+}
+
+func workflowActivity(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, activityWorkflow, "hello")
+	if err != nil {
+		return err
+	}
+	if err := wantResult(ctx, run, "hello"); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1)
+}
+
+func signal(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), finishSignal, "payload"); err != nil {
+		return err
+	}
+	if err := wantResult(ctx, run, "payload"); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, 1)
+}
+
+func query(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	if err := e.waitForState(ctx, run, waiting); err != nil {
+		return err
+	}
+	if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), finishSignal, "done"); err != nil {
+		return err
+	}
+	if err := wantResult(ctx, run, "done"); err != nil {
+		return err
+	}
+	// Closed workflows can still be queried.
+	state, err := e.queryState(ctx, run)
+	if err != nil {
+		return err
+	}
+	return equal("state after close", state, "finished:done")
+}
+
+func update(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, updateWorkflow)
+	if err != nil {
+		return err
+	}
+	add := func(n int) (int, error) {
+		handle, err := e.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+			WorkflowID:   run.GetID(),
+			RunID:        run.GetRunID(),
+			UpdateName:   addUpdate,
+			Args:         []any{n},
+			WaitForStage: client.WorkflowUpdateStageCompleted,
+		})
+		if err != nil {
+			return 0, err
+		}
+		var total int
+		err = handle.Get(ctx, &total)
+		return total, err
+	}
+	for i, want := range []int{2, 4} {
+		total, err := add(2)
+		if err != nil {
+			return err
+		}
+		if err := equal(fmt.Sprintf("total after update %d", i+1), total, want); err != nil {
+			return err
+		}
+	}
+	var rejected *temporal.ApplicationError
+	if _, err := add(-1); !errors.As(err, &rejected) || rejected.Message() != "negative" {
+		return fmt.Errorf("invalid update returned %v, want the validator's error", err)
+	}
+	if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), finishSignal, nil); err != nil {
+		return err
+	}
+	return wantResult(ctx, run, 4)
+}
+
+func timer(ctx context.Context, e *Env) error {
+	const duration = time.Second
+	started := time.Now()
+	run, err := e.start(ctx, timerWorkflow, duration)
+	if err != nil {
+		return err
+	}
+	if err := run.Get(ctx, nil); err != nil {
+		return err
+	}
+	if elapsed := time.Since(started); elapsed < duration {
+		return fmt.Errorf("timer fired after %s, want at least %s", elapsed, duration)
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_FIRED, 1)
+}
+
+func childWorkflow(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, parentWorkflow, "hello")
+	if err != nil {
+		return err
+	}
+	if err := wantResult(ctx, run, "child:hello"); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED, 1)
+}
+
+func continueAsNew(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, continueWorkflow, 2, 0)
+	if err != nil {
+		return err
+	}
+	firstRunID := run.GetRunID()
+	if err := wantResult(ctx, run, 3); err != nil {
+		return err
+	}
+	latest, err := e.Client.DescribeWorkflowExecution(ctx, run.GetID(), "")
+	if err != nil {
+		return err
+	}
+	if latest.GetWorkflowExecutionInfo().GetExecution().GetRunId() == firstRunID {
+		return errors.New("latest run is still the first run")
+	}
+	first, err := e.Client.DescribeWorkflowExecution(ctx, run.GetID(), firstRunID)
+	if err != nil {
+		return err
+	}
+	return equal("first run status", first.GetWorkflowExecutionInfo().GetStatus(), enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW)
+}
+
+func cancellation(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, cancelWorkflow)
+	if err != nil {
+		return err
+	}
+	// Without this, cancellation could arrive before the workflow has started its timer.
+	err = eventually(ctx, 30*time.Second, func() error {
+		return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_STARTED, 1)
+	})
+	if err != nil {
+		return err
+	}
+	if err := e.Client.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
+		return err
+	}
+	var canceled *temporal.CanceledError
+	if err := run.Get(ctx, nil); !errors.As(err, &canceled) {
+		return fmt.Errorf("workflow returned %v, want CanceledError", err)
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1)
+}
+
+func visibilityList(ctx context.Context, e *Env) error {
+	const count = 3
+	prefix := "visibility-" + uuid.NewString()
+	for i := range count {
+		run, err := e.startID(ctx, fmt.Sprintf("%s-%d", prefix, i), activityWorkflow, "hello")
+		if err != nil {
+			return err
+		}
+		if err := wantResult(ctx, run, "hello"); err != nil {
+			return err
+		}
+	}
+	filter := fmt.Sprintf("WorkflowId STARTS_WITH %q AND WorkflowType = 'activityWorkflow' AND ExecutionStatus = 'Completed'", prefix)
+	return eventually(ctx, 30*time.Second, func() error {
+		// A page size of 2 also exercises page tokens.
+		seen := map[string]bool{}
+		var token []byte
+		for {
+			page, err := e.Client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+				Namespace: e.Namespace, Query: filter, PageSize: 2, NextPageToken: token,
+			})
+			if err != nil {
+				return err
+			}
+			for _, execution := range page.GetExecutions() {
+				seen[execution.GetExecution().GetWorkflowId()] = true
+			}
+			if token = page.GetNextPageToken(); len(token) == 0 {
+				break
+			}
+		}
+		if err := equal("listed workflows", len(seen), count); err != nil {
+			return err
+		}
+		counted, err := e.Client.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: e.Namespace, Query: filter})
+		if err != nil {
+			return err
+		}
+		return equal("counted workflows", counted.GetCount(), int64(count))
+	})
+}
+
+// phasedTimer is long enough to still be pending when the restarted service has stopped.
+const phasedTimer = 5 * time.Second
+
+// restart restarts a service while a workflow has a pending timer and awaits a signal.
+func restart(service string) func(context.Context, *Env) error {
+	return func(ctx context.Context, e *Env) error {
+		run, err := e.start(ctx, phasedWorkflow, phasedTimer)
+		if err != nil {
+			return err
+		}
+		if err := e.waitForState(ctx, run, waiting); err != nil {
+			return err
+		}
+		if err := e.Cluster.StopService(service); err != nil {
+			return err
+		}
+		if err := e.Cluster.StartService(ctx, service); err != nil {
+			return err
+		}
+		// Clients may need a moment to reconnect.
+		err = eventually(ctx, 30*time.Second, func() error {
+			return e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), finishSignal, "signal")
+		})
+		if err != nil {
+			return err
+		}
+		return e.wantPhasedResult(ctx, run)
+	}
+}
+
+// restartWorker relies on the batcher system workflow, which only the worker service executes.
+func restartWorker(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, phasedWorkflow, phasedTimer)
+	if err != nil {
+		return err
+	}
+	if err := e.waitForState(ctx, run, waiting); err != nil {
+		return err
+	}
+	filter := fmt.Sprintf("WorkflowId = %q", run.GetID())
+	err = eventually(ctx, 30*time.Second, func() error {
+		counted, err := e.Client.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: e.Namespace, Query: filter})
+		if err != nil {
+			return err
+		}
+		return equal("visible workflows", counted.GetCount(), int64(1))
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := e.Cluster.StopService("worker"); err != nil {
+		return err
+	}
+	input, err := converter.GetDefaultDataConverter().ToPayloads("signal")
+	if err != nil {
+		return err
+	}
+	_, err = e.Client.WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+		Namespace:       e.Namespace,
+		JobId:           uuid.NewString(),
+		VisibilityQuery: filter,
+		Reason:          "evals",
+		Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{
+			SignalOperation: &batchpb.BatchOperationSignal{Signal: finishSignal, Input: input, Identity: "evals"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	time.Sleep(3 * time.Second)
+	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, 0); err != nil {
+		return fmt.Errorf("while the worker service is down: %w", err)
+	}
+	if err := e.Cluster.StartService(ctx, "worker"); err != nil {
+		return err
+	}
+	return e.wantPhasedResult(ctx, run)
+}
+
+func (e *Env) wantPhasedResult(ctx context.Context, run client.WorkflowRun) error {
+	if err := wantResult(ctx, run, "before,signal,after"); err != nil {
+		return err
+	}
+	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 2)
+}
+
+func wantResult[T comparable](ctx context.Context, run client.WorkflowRun, want T) error {
+	var got T
+	if err := run.Get(ctx, &got); err != nil {
+		return err
+	}
+	return equal("workflow result", got, want)
+}
+
+func equal[T comparable](what string, got, want T) error {
+	if got != want {
+		return fmt.Errorf("%s: got %v, want %v", what, got, want)
+	}
+	return nil
+}
+
+// eventually retries f until it succeeds and returns the last error after the timeout.
+func eventually(ctx context.Context, timeout time.Duration, f func() error) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := f()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("after %s: %w", timeout, err)
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
