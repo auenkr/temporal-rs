@@ -336,10 +336,7 @@ mod tests {
                 "1.2.03",
                 "Patch number must not contain leading zeroes \"03\"",
             ),
-            (
-                "1..3",
-                "strconv.ParseUint: parsing \"\": invalid syntax",
-            ),
+            ("1..3", "strconv.ParseUint: parsing \"\": invalid syntax"),
             ("1.2.3-", "Prerelease is empty"),
             ("1.2.3+", "Build meta data is empty"),
         ] {
