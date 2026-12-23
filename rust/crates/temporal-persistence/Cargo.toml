@@ -11,7 +11,6 @@ async-trait.workspace = true
 base64 = "0.22"
 bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-farmhash = "1.1"
 prost.workspace = true
 prost-reflect = { version = "0.16", features = ["serde"] }
 prost-types.workspace = true

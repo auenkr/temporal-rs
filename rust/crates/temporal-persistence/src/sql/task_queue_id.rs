@@ -22,7 +22,7 @@ pub fn id_and_hash(
     } else {
         id.push(task_type as u8);
     }
-    let hash = farmhash::fingerprint32(&id);
+    let hash = temporal_common::farm::fingerprint32(&id);
     (id, hash)
 }
 
