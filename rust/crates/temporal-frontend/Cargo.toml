@@ -11,6 +11,7 @@ async-trait = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 prost = { workspace = true }
+prost-reflect = "0.16.5"
 prost-types = { workspace = true }
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
@@ -21,7 +22,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }

@@ -15,18 +15,39 @@ invalid_arguments! {
     blob_size_exceeds_limit: "Blob data size exceeds limit.",
     execution_not_set: "Execution is not set on request.",
     invalid_run_id: "Invalid RunId.",
+    multi_operation_cron_schedule: "CronSchedule is not allowed.",
+    multi_operation_eager_workflow: "RequestEagerExecution is not supported.",
+    multi_operation_first_execution_run_id: "FirstExecutionRunId is not allowed.",
+    multi_operation_namespace_mismatch: "Operation namespace did not match request's namespace.",
+    multi_operation_not_start_and_update: "Operations have to be exactly [Start, Update].",
+    multi_operation_run_id: "RunId is not allowed.",
+    multi_operation_start_delay: "WorkflowStartDelay is not supported.",
+    multi_operation_workflow_id_inconsistent: "WorkflowId is not consistent with previous operation(s).",
     request_id_not_set: "RequestId is not set on request.",
     request_id_too_long: "RequestId length exceeds limit.",
     signal_name_not_set: "SignalName is not set on request.",
     signal_name_too_long: "SignalName length exceeds limit.",
+    update_id_too_long: "UpdateId length exceeds limit.",
+    update_input_not_set: "Update input is not set on request.",
+    update_meta_not_set: "Update meta is not set on request.",
+    update_name_not_set: "Update name is not set on request.",
+    update_ref_not_set: "UpdateRef is not set on request.",
     workflow_id_not_set: "WorkflowId is not set on request.",
     workflow_type_not_set: "WorkflowType is not set on request.",
     workflow_type_too_long: "WorkflowType length exceeds limit.",
 }
 
-pub fn time_skipping_state_propagation_not_internal() -> ServiceError {
-    ServiceError::permission_denied(
-        "Time skipping state propagation is reserved for internal Temporal services.",
-        "",
-    )
+macro_rules! permissions_denied {
+    ($($name:ident: $message:literal,)*) => {
+        $(pub fn $name() -> ServiceError {
+            ServiceError::permission_denied($message, "")
+        })*
+    };
+}
+
+permissions_denied! {
+    time_skipping_state_propagation_not_internal: "Time skipping state propagation is reserved for internal Temporal services.",
+    updates_not_allowed: "UpdateWorkflowExecution operation is disabled on this namespace.",
+    updates_waiting_for_acceptance_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update accepted is disabled on this namespace.",
+    updates_waiting_for_admission_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.",
 }

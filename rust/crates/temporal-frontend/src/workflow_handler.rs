@@ -4,10 +4,11 @@
 
 mod executions;
 mod start;
+mod updates;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use temporal_common::{
@@ -44,6 +45,8 @@ struct Limits {
     blob_size_warn: Property<i64, Namespace>,
     /// The kinds of callbacks that workflows may have.
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
+    enable_updates: Property<bool, Namespace>,
+    enable_async_updates: Property<bool, Namespace>,
 }
 
 pub struct WorkflowHandler {
@@ -79,10 +82,20 @@ impl Context {
 
     /// A request to another service on behalf of this one, with its caller and deadline.
     fn call<T>(&self, message: T) -> Request<T> {
+        self.call_within(Duration::MAX, message)
+    }
+
+    /// Like [`Self::call`], but with at most the given time to answer.
+    fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
         let mut request = Request::new(message);
         headers::propagate(&self.metadata, request.metadata_mut());
-        if let Some(deadline) = self.info().and_then(|info| info.deadline) {
-            request.set_timeout((deadline - Utc::now()).to_std().unwrap_or_default());
+        let deadline = self.info().and_then(|info| info.deadline);
+        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+            (deadline - Utc::now()).to_std().unwrap_or_default()
+        });
+        let timeout = timeout.min(remaining);
+        if timeout != Duration::MAX {
+            request.set_timeout(timeout);
         }
         request
     }
@@ -109,6 +122,9 @@ impl WorkflowHandler {
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
                 callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
+                enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
+                enable_async_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED
+                    .get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),
@@ -200,7 +216,9 @@ macro_rules! handlers {
 
 handlers! {
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
+    execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,
+    poll_workflow_execution_update: PollWorkflowExecutionUpdateRequest => PollWorkflowExecutionUpdateResponse,
     request_cancel_workflow_execution: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse,
     reset_activity: ResetActivityRequest => ResetActivityResponse,
     reset_workflow_execution: ResetWorkflowExecutionRequest => ResetWorkflowExecutionResponse,
@@ -210,4 +228,6 @@ handlers! {
     terminate_workflow_execution: TerminateWorkflowExecutionRequest => TerminateWorkflowExecutionResponse,
     unpause_activity: UnpauseActivityRequest => UnpauseActivityResponse,
     update_activity_options: UpdateActivityOptionsRequest => UpdateActivityOptionsResponse,
+    update_workflow_execution: UpdateWorkflowExecutionRequest => UpdateWorkflowExecutionResponse,
+    update_workflow_execution_options: UpdateWorkflowExecutionOptionsRequest => UpdateWorkflowExecutionOptionsResponse,
 }

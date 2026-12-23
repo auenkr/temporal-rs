@@ -21,6 +21,7 @@ use temporal_proto::temporal::{
 use temporal_validation::workflow::NoSearchAttributes;
 
 mod start;
+mod updates;
 
 use super::{
     executions::{DEFAULT_TERMINATE_IDENTITY, DEFAULT_TERMINATE_REASON},
@@ -41,6 +42,10 @@ struct History {
 #[derive(Default)]
 struct Requests {
     start: Vec<history::StartWorkflowExecutionRequest>,
+    update: Vec<history::UpdateWorkflowExecutionRequest>,
+    poll_update: Vec<history::PollWorkflowExecutionUpdateRequest>,
+    options: Vec<history::UpdateWorkflowExecutionOptionsRequest>,
+    multi_operation: Vec<history::ExecuteMultiOperationRequest>,
     cancel: Vec<history::RequestCancelWorkflowExecutionRequest>,
     signal: Vec<history::SignalWorkflowExecutionRequest>,
     signal_with_start: Vec<history::SignalWithStartWorkflowExecutionRequest>,
@@ -72,16 +77,51 @@ macro_rules! history {
     };
 }
 
+fn started() -> history::StartWorkflowExecutionResponse {
+    history::StartWorkflowExecutionResponse {
+        run_id: "run".into(),
+        first_execution_run_id: "first".into(),
+        started: true,
+        status: WorkflowExecutionStatus::Running.into(),
+        link: Some(large_link(1)),
+        ..Default::default()
+    }
+}
+
+fn updated() -> UpdateWorkflowExecutionResponse {
+    UpdateWorkflowExecutionResponse {
+        link: Some(large_link(1)),
+        ..Default::default()
+    }
+}
+
+fn both() -> Vec<history::execute_multi_operation_response::Response> {
+    use history::execute_multi_operation_response::{Response, response::Response as Variant};
+
+    let update = history::UpdateWorkflowExecutionResponse {
+        response: Some(updated()),
+    };
+    let responses = [
+        Variant::StartWorkflow(started()),
+        Variant::UpdateWorkflow(update),
+    ];
+    let responses = responses.map(|response| Response {
+        response: Some(response),
+    });
+    responses.into()
+}
+
 history! {
     start_workflow_execution, start: StartWorkflowExecutionRequest
-        => StartWorkflowExecutionResponse {
-            run_id: "run".into(),
-            first_execution_run_id: "first".into(),
-            started: true,
-            status: WorkflowExecutionStatus::Running.into(),
-            link: Some(large_link(1)),
-            ..Default::default()
-        };
+        => StartWorkflowExecutionResponse { ..started() };
+    update_workflow_execution, update: UpdateWorkflowExecutionRequest
+        => UpdateWorkflowExecutionResponse { response: Some(updated()) };
+    poll_workflow_execution_update, poll_update: PollWorkflowExecutionUpdateRequest
+        => PollWorkflowExecutionUpdateResponse { response: None };
+    update_workflow_execution_options, options: UpdateWorkflowExecutionOptionsRequest
+        => UpdateWorkflowExecutionOptionsResponse { ..Default::default() };
+    execute_multi_operation, multi_operation: ExecuteMultiOperationRequest
+        => ExecuteMultiOperationResponse { responses: both() };
     request_cancel_workflow_execution, cancel: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse {};
     signal_workflow_execution, signal: SignalWorkflowExecutionRequest
         => SignalWorkflowExecutionResponse { link: Some(large_link(1)) };

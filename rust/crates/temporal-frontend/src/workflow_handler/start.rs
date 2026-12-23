@@ -2,11 +2,14 @@
 
 use chrono::Utc;
 use temporal_common::{backoff::cron, error::ServiceError, headers, tqid};
-use temporal_proto::temporal::api::{
-    common::v1::{Callback, Link, callback},
-    enums::v1::WorkflowIdConflictPolicy,
-    nexus::v1::PropagatedSerializationContext,
-    workflowservice::v1::*,
+use temporal_proto::temporal::{
+    api::{
+        common::v1::{Callback, Link, callback},
+        enums::v1::WorkflowIdConflictPolicy,
+        nexus::v1::PropagatedSerializationContext,
+        workflowservice::v1::*,
+    },
+    server::api::historyservice::v1 as history,
 };
 use temporal_validation::{
     defaults, priorities, start,
@@ -22,7 +25,7 @@ use crate::errors;
 const INTERNAL_PRINCIPAL: (&str, &str) = ("temporal", "internal");
 
 /// Links are often on the request as well as on its Nexus callbacks. They count once.
-fn remove_links_of_callbacks(links: &mut Vec<Link>, callbacks: &[Callback]) {
+pub(super) fn remove_links_of_callbacks(links: &mut Vec<Link>, callbacks: &[Callback]) {
     let is_nexus = |callback: &&Callback| {
         matches!(callback.variant, Some(callback::Variant::Nexus(_)))
     };
@@ -39,6 +42,21 @@ fn may_propagate_skipped_time(metadata: &MetadataMap) -> bool {
     })
 }
 
+// TODO(shared): replace the names of search attributes in the history of an eager task with their
+// aliases. Until then no workflow has search attributes.
+pub(super) fn convert_start_response(
+    response: history::StartWorkflowExecutionResponse,
+) -> StartWorkflowExecutionResponse {
+    StartWorkflowExecutionResponse {
+        run_id: response.run_id,
+        first_execution_run_id: response.first_execution_run_id,
+        started: response.started,
+        eager_workflow_task: response.eager_workflow_task,
+        link: response.link,
+        status: response.status,
+    }
+}
+
 impl WorkflowHandler {
     /// Fills in a missing ID, for direct use of the API. Clients that retry must set it.
     pub(super) fn validate_request_id(&self, id: &mut String) -> Result<(), ServiceError> {
@@ -51,7 +69,7 @@ impl WorkflowHandler {
         Ok(())
     }
 
-    fn validate_serialization_context(
+    pub(super) fn validate_serialization_context(
         &self,
         context: Option<&PropagatedSerializationContext>,
     ) -> Result<(), ServiceError> {
@@ -163,15 +181,6 @@ impl WorkflowHandler {
             .start_workflow_execution(context.call(request))
             .await?
             .into_inner();
-        // TODO(shared): replace the names of search attributes in the history of an eager task with
-        // their aliases. Until then no workflow has search attributes.
-        Ok(StartWorkflowExecutionResponse {
-            run_id: response.run_id,
-            first_execution_run_id: response.first_execution_run_id,
-            started: response.started,
-            eager_workflow_task: response.eager_workflow_task,
-            link: response.link,
-            status: response.status,
-        })
+        Ok(convert_start_response(response))
     }
 }

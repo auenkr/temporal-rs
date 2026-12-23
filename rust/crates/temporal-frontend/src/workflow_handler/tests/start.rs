@@ -48,7 +48,7 @@ fn event_link(run_id: &str) -> Link {
     }
 }
 
-fn nexus_callback(links: Vec<Link>) -> Callback {
+pub fn nexus_callback(links: Vec<Link>) -> Callback {
     Callback {
         variant: Some(callback::Variant::Nexus(callback::Nexus {
             url: "https://localhost/nexus-callback".into(),
@@ -58,7 +58,7 @@ fn nexus_callback(links: Vec<Link>) -> Callback {
     }
 }
 
-fn allow_all_addresses() -> (&'static str, Value) {
+pub fn allow_all_addresses() -> (&'static str, Value) {
     let rule = [
         ("Pattern".to_owned(), Value::from("*")),
         ("AllowInsecure".to_owned(), Value::from(true)),

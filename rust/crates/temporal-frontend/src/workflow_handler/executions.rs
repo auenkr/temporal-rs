@@ -12,7 +12,7 @@ use temporal_validation::{defaults, priorities};
 use tonic::Status;
 
 use super::{Context, WorkflowHandler, validate_execution};
-use crate::errors;
+use crate::{errors, field_mask};
 
 /// They distinguish requests of users from those of the server.
 pub(super) const DEFAULT_TERMINATE_REASON: &str = "terminated by user via frontend";
@@ -227,6 +227,41 @@ impl WorkflowHandler {
             .await?;
         Ok(UpdateActivityOptionsResponse {
             activity_options: response.into_inner().activity_options,
+        })
+    }
+
+    pub(super) async fn update_workflow_execution_options(
+        &self,
+        context: Context,
+        mut request: UpdateWorkflowExecutionOptionsRequest,
+    ) -> Result<UpdateWorkflowExecutionOptionsResponse, Status> {
+        let execution = request.workflow_execution.as_ref();
+        if execution.is_none_or(|execution| execution.workflow_id.is_empty()) {
+            return Err(errors::workflow_id_not_set().into());
+        }
+        let Some(mask) = &request.update_mask else {
+            return Err(ServiceError::invalid_argument("UpdateMask is required").into());
+        };
+        let Some(options) = &mut request.workflow_execution_options else {
+            let message = "WorkflowExecutionOptions is required";
+            return Err(ServiceError::invalid_argument(message).into());
+        };
+        field_mask::validate(mask, "temporal.api.workflow.v1.WorkflowExecutionOptions").map_err(
+            |error| ServiceError::invalid_argument(format!("error parsing UpdateMask: {error}")),
+        )?;
+        priorities::validate(options.priority.as_ref())?;
+        self.time_skipping
+            .validate_workflow(options.time_skipping_config.as_mut(), &request.namespace)?;
+        let request = history::UpdateWorkflowExecutionOptionsRequest {
+            namespace_id: self.namespace_id(&request.namespace).await?,
+            update_request: Some(request),
+        };
+        let response = self
+            .history
+            .update_workflow_execution_options(context.call(request))
+            .await?;
+        Ok(UpdateWorkflowExecutionOptionsResponse {
+            workflow_execution_options: response.into_inner().workflow_execution_options,
         })
     }
 

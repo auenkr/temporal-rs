@@ -4,7 +4,7 @@
 //! counts for limits, so that both servers accept the same requests.
 
 use prost::{Message, length_delimiter_len};
-use temporal_proto::temporal::api::common::v1::{Callback, Payload, Payloads, callback};
+use temporal_proto::temporal::api::common::v1::{Callback, Header, Payload, Payloads, callback};
 
 /// The size of a field with a length and a tag that takes `tag` bytes.
 fn field(tag: usize, len: usize) -> usize {
@@ -32,6 +32,13 @@ pub fn payload(payload: &Payload) -> usize {
 
 pub fn payloads(payloads: &Payloads) -> usize {
     payloads.payloads.iter().map(|p| field(1, payload(p))).sum()
+}
+
+pub fn header(header: &Header) -> usize {
+    let fields = header.fields.iter();
+    fields
+        .map(|(key, value)| entry(key.len(), payload(value)))
+        .sum()
 }
 
 pub fn callback(callback: &Callback) -> usize {
