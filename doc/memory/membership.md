@@ -101,3 +101,52 @@ Fingerprint32 (mk variant) and Fingerprint64 (na variant).
 - Gradual change: a key switches at `start + (window_ns * (h+1)) >> 32`, h = fp64(key) >> 32.
 - Role numbers: all 0, frontend 1, history 2, matching 3, worker 4, internal-frontend 5
   (`go/common/persistence/data_interfaces.go`).
+- New clusters set UseClusterIdMembership (`go/temporal/fx.go`), so their app name has the cluster id. A node that
+  uses plain `temporal` there gets no usable answer to its joins. The caller must read the id from cluster metadata
+  and pass it through `MonitorConfig::app_name`.
+
+## Rust crates
+
+`temporal-tchannel` holds the transport. `temporal-membership` holds SWIM (`src/swim/`), the hash ring, and
+`Monitor` and `ServiceResolver`. Storage is behind a trait that M3 implements.
+
+Deliberate differences from Go, none of which changes the wire format:
+
+- A new incarnation is max(now in ms, own + 1, winning gossip + 1), so a clock that runs behind still refutes.
+- A pending suspect/faulty/tombstone timer is replaced when the member's incarnation is higher; Go ignores the
+  new one.
+- The membership checksum is computed when the node is created; Go's is 0 until the first change.
+- An inbound connection is registered before the init response is sent. Go does it after, so a call to a peer that
+  has just connected can miss the connection and dial the peer instead, which fails if it does not listen.
+- Join group size is fixed at 1. Joins are answered as soon as the node exists.
+- Successful ping-req deliveries count towards dissemination; Go counts them on failure.
+- Invalid JSON gets a bad-request error; Go sends nothing and the caller times out.
+- Messages are limited to 64 MiB. Handlers are not cancelled when the TTL ends.
+- Resolvers are driven by a watch channel that merges bursts of changes; Go calls listeners synchronously.
+- `Monitor::start` returns errors where Go exits the process with `log.Fatal`.
+- TLS uses rustls with aws-lc-rs.
+
+Not ported:
+
+- The static hosts monitor (`go/common/membership/static`) and the gRPC resolver (`grpc_resolver.go`): M2.
+- Building `MonitorConfig` and the rustls configs from Temporal's YAML and dynamic config: M2.
+- The real `cluster_membership` store and the cluster id lookup: M3. Tests use one that calls `psql`.
+- Self-evict hooks, protocol timing and memory in `/admin/stats`. `/admin/debug{Set,Clear}` fail as in Go.
+
+## Tests
+
+- `cargo test` (in `ci.yml`): unit tests, Go's monitor tests ported in `tests/monitor.rs`, and `src/golden.rs`, which
+  checks `testdata/vectors.jsonl`. The Go libraries generated that file: hashes, ring lookups, membership and label
+  checksums, and join/leave schedules.
+- `membership-interop.yml`: regenerates the vectors with Go and fails if they differ from the committed file, then
+  runs the tests in `tests/interop.rs`, which are `#[ignore]`d elsewhere because they need Go binaries and network
+  namespaces. They put Go nodes (`interop/ringnode.go.txt`, built with the pinned ringpop-go) and Rust nodes
+  (`examples/ringnode.rs`) in one ring: joins both ways, graceful leave, kill -9, restart, hung nodes, draining,
+  gradual change, TLS, more than one frame of members, network partitions, and a real Go `temporal-server`.
+- Commits pushed by `lock.yml` do not trigger this workflow; dispatch it with `gh workflow run membership-interop.yml`.
+- Go returns ring members in map order: compare them as a set.
+- Seen on CI: a graceful leave reaches every node in about 1 s, a crash in about 5 s, and a partition heals in 0.5
+  to 18 s, since healing is random.
+- Network tests start with `let _limit = limit::seconds(n);` (`temporal-tchannel/tests/limit/`), which ends the test
+  process with a message when a test hangs. When a test plays the peer by hand, wait first for the side that can
+  report an error: a TChannel test once hung waiting for a frame after the call that should have sent it had failed.

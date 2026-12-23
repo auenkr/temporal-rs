@@ -1,0 +1,12 @@
+package swim
+
+import "github.com/dgryski/go-farm"
+
+// InteropChecksum returns the checksum of a membership.
+func InteropChecksum(members []Member) uint32 {
+	m := &memberlist{}
+	for i := range members {
+		m.members.list = append(m.members.list, &members[i])
+	}
+	return farm.Fingerprint32([]byte(m.genChecksumString()))
+}
