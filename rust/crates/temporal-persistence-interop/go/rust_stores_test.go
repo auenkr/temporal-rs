@@ -42,6 +42,7 @@ var routings = []routing{allRust, goWrites, rustWrites, mixed}
 
 func (r routing) goes(method string) bool {
 	read := false
+	method = strings.TrimPrefix(method, "Admin")
 	for _, prefix := range []string{"Get", "List", "Read", "Is", "Count"} {
 		read = read || strings.HasPrefix(method, prefix) && method != "GetOrCreateShard"
 	}
