@@ -51,7 +51,12 @@ impl<T: SettingType, P: Precedence> Setting<T, P> {
     where
         T: Structure,
     {
-        Self::build(key, Defaults::One(default), Convert::Over(convert::structure), description)
+        Self::build(
+            key,
+            Defaults::One(default),
+            Convert::Over(convert::structure),
+            description,
+        )
     }
 
     pub const fn with_converter(
@@ -60,7 +65,12 @@ impl<T: SettingType, P: Precedence> Setting<T, P> {
         default: fn() -> T,
         description: &'static str,
     ) -> Self {
-        Self::build(key, Defaults::One(default), Convert::Value(convert), description)
+        Self::build(
+            key,
+            Defaults::One(default),
+            Convert::Value(convert),
+            description,
+        )
     }
 
     /// Defaults that depend on the constraints. One of them must have none. A default beats a
@@ -73,7 +83,12 @@ impl<T: SettingType, P: Precedence> Setting<T, P> {
     where
         T: FromValue,
     {
-        Self::build(key, Defaults::Constrained(defaults), Convert::Value(T::from_value), description)
+        Self::build(
+            key,
+            Defaults::Constrained(defaults),
+            Convert::Value(T::from_value),
+            description,
+        )
     }
 
     const fn build(
@@ -82,7 +97,14 @@ impl<T: SettingType, P: Precedence> Setting<T, P> {
         convert: Convert<T>,
         description: &'static str,
     ) -> Self {
-        Self { key, description, defaults, convert, cache: OnceLock::new(), precedence: PhantomData }
+        Self {
+            key,
+            description,
+            defaults,
+            convert,
+            cache: OnceLock::new(),
+            precedence: PhantomData,
+        }
     }
 
     pub const fn key(&self) -> &'static str {
@@ -115,7 +137,8 @@ impl<T: SettingType, P: Precedence> Setting<T, P> {
         values: Option<&Values>,
         precedence: &[ConstraintsRef<'_>],
     ) -> (T, Option<Raw>) {
-        let default_at = |c: &ConstraintsRef<'_>| self.defaults().iter().find(|(d, _)| d.as_ref() == *c);
+        let default_at =
+            |c: &ConstraintsRef<'_>| self.defaults().iter().find(|(d, _)| d.as_ref() == *c);
         let default = || match precedence.iter().find_map(default_at) {
             Some((_, default)) => default.clone(),
             None => {
@@ -198,7 +221,10 @@ impl<T: SettingType, P: Precedence> GenericSetting for Setting<T, P> {
     }
 
     fn default_values(&self) -> Vec<(Constraints, Value)> {
-        self.defaults().iter().map(|(c, v)| (c.clone(), v.dump())).collect()
+        self.defaults()
+            .iter()
+            .map(|(c, v)| (c.clone(), v.dump()))
+            .collect()
     }
 
     fn lookup(&self, collection: &Collection, constraints: &Constraints) -> Value {
@@ -264,7 +290,9 @@ impl<T: SettingType, P: Precedence> Property<T, P> {
             Source::Fixed(value) => value.clone(),
             Source::Setting(setting, collection) => {
                 let values = collection.client().get_value(setting.key);
-                setting.resolve(collection, values.as_deref(), P::constraints(args).as_ref()).0
+                setting
+                    .resolve(collection, values.as_deref(), P::constraints(args).as_ref())
+                    .0
             }
         }
     }
@@ -280,7 +308,11 @@ impl<T: SettingType, P: Precedence> Property<T, P> {
         match &self.0 {
             Source::Fixed(value) => (value.clone(), Subscription::default()),
             Source::Setting(setting, collection) => {
-                let precedence = P::constraints(args).as_ref().iter().map(|c| c.to_owned()).collect();
+                let precedence = P::constraints(args)
+                    .as_ref()
+                    .iter()
+                    .map(|c| c.to_owned())
+                    .collect();
                 collection.subscribe(*setting, precedence, callback)
             }
         }

@@ -4,11 +4,11 @@ use temporal_common::farm;
 use temporal_common::go::{Duration, Time, Value};
 use tokio::task::JoinHandle;
 
+use crate::Precedence;
 use crate::collection::Subscription;
 use crate::convert::{self, FromValue};
 use crate::setting::{Property, SettingType};
 use crate::structure::{Dump, Structure, expect_map, lookup, zero_time};
-use crate::Precedence;
 
 /// A value that switches from `old` to `new` between `start` and `end`, at a moment that depends
 /// on a key.
@@ -23,18 +23,33 @@ pub struct GradualChange<T> {
 /// Go's `Time.Sub`, which saturates.
 fn since(end: Time, start: Time) -> i64 {
     let delta = end - start;
-    delta.num_nanoseconds().unwrap_or(if delta.num_seconds() > 0 { i64::MAX } else { i64::MIN })
+    delta
+        .num_nanoseconds()
+        .unwrap_or(if delta.num_seconds() > 0 {
+            i64::MAX
+        } else {
+            i64::MIN
+        })
 }
 
 impl<T: Clone + Default> GradualChange<T> {
     /// Always `value`.
     pub fn fixed(value: T) -> Self {
-        Self { old: T::default(), new: value, start: zero_time(), end: zero_time() }
+        Self {
+            old: T::default(),
+            new: value,
+            start: zero_time(),
+            end: zero_time(),
+        }
     }
 
     pub fn value(&self, key: &[u8], now: Time) -> T {
         let switched = now >= self.end || (now > self.start && now >= self.when(key));
-        if switched { self.new.clone() } else { self.old.clone() }
+        if switched {
+            self.new.clone()
+        } else {
+            self.old.clone()
+        }
     }
 
     /// When the value for `key` switches. At this time it already is `new`.
@@ -166,7 +181,12 @@ where
         let watch = Arc::downgrade(&watch);
         move || {
             if let Some(watch) = watch.upgrade()
-                && let Some(timer) = watch.state.lock().unwrap_or_else(PoisonError::into_inner).timer.take()
+                && let Some(timer) = watch
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .timer
+                    .take()
             {
                 timer.abort();
             }
@@ -178,11 +198,21 @@ where
         cancel();
         drop(keep);
     };
-    (initial, GradualSubscription { _settings: settings, cancel: Some(Box::new(cancel)) })
+    (
+        initial,
+        GradualSubscription {
+            _settings: settings,
+            cancel: Some(Box::new(cancel)),
+        },
+    )
 }
 
 impl<T: SettingType + Default + PartialEq> Watch<T> {
-    fn update(self: &Arc<Self>, runtime: &tokio::runtime::Handle, change: Option<GradualChange<T>>) {
+    fn update(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        change: Option<GradualChange<T>>,
+    ) {
         let (value, changed) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(change) = change {
@@ -216,7 +246,10 @@ impl<T: SettingType + Default + PartialEq> Watch<T> {
     }
 }
 
-async fn fire<T: SettingType + Default + PartialEq>(watch: Weak<Watch<T>>, wait: std::time::Duration) {
+async fn fire<T: SettingType + Default + PartialEq>(
+    watch: Weak<Watch<T>>,
+    wait: std::time::Duration,
+) {
     tokio::time::sleep(wait).await;
     // Another thread, because evaluating replaces and aborts this task, and callbacks may block.
     let runtime = tokio::runtime::Handle::current();

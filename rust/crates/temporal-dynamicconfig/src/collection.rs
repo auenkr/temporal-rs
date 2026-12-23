@@ -131,7 +131,10 @@ impl Collection {
         let (initial, mut last) = setting.resolve(self, values.as_deref(), &borrow(&precedence));
         let delivery = Arc::new(Delivery {
             callback: Mutex::new(Box::new(callback)),
-            state: Mutex::new(DeliveryState { pending: None, running: false }),
+            state: Mutex::new(DeliveryState {
+                pending: None,
+                running: false,
+            }),
         });
         let update: Update = Box::new(move |collection, values| {
             let (value, raw) = setting.resolve(collection, values, &borrow(&precedence));
@@ -142,7 +145,11 @@ impl Collection {
         });
         subscriptions.next_id += 1;
         let id = subscriptions.next_id;
-        subscriptions.by_key.entry(setting.key()).or_default().insert(id, update);
+        subscriptions
+            .by_key
+            .entry(setting.key())
+            .or_default()
+            .insert(id, update);
         let subscription = Subscription {
             source: Some((Arc::downgrade(self), setting.key(), id)),
         };
@@ -197,9 +204,11 @@ struct DeliveryState<T> {
 
 async fn poll(collection: Weak<Collection>) {
     loop {
-        let Some(interval) =
-            collection.upgrade().map(|c| keys::DYNAMIC_CONFIG_SUBSCRIPTION_POLL_INTERVAL.get(&c).get())
-        else {
+        let Some(interval) = collection.upgrade().map(|c| {
+            keys::DYNAMIC_CONFIG_SUBSCRIPTION_POLL_INTERVAL
+                .get(&c)
+                .get()
+        }) else {
             return;
         };
         tokio::time::sleep(interval.to_std()).await;
@@ -223,7 +232,10 @@ impl Drop for Subscription {
             return;
         };
         if let Some(collection) = collection.upgrade() {
-            let removed = lock(&collection.subscriptions).by_key.get_mut(key).and_then(|s| s.remove(&id));
+            let removed = lock(&collection.subscriptions)
+                .by_key
+                .get_mut(key)
+                .and_then(|s| s.remove(&id));
             // Dropping the callback may run arbitrary code, so do it without the lock.
             drop(removed);
         }

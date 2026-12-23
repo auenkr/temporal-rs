@@ -98,12 +98,14 @@ pub(crate) fn time(value: &Value) -> Result<Time, String> {
     };
     match value {
         Value::Time(t) => Ok(*t),
-        Value::String(s) => {
-            DateTime::<FixedOffset>::parse_from_rfc3339(s).map_err(|e| format!("failed to parse time: {e}"))
-        }
+        Value::String(s) => DateTime::<FixedOffset>::parse_from_rfc3339(s)
+            .map_err(|e| format!("failed to parse time: {e}")),
         Value::Float(f) => {
             let nanos = (f.fract() * 1e9) as i64;
-            from_unix(f.trunc() as i64 + nanos.div_euclid(1_000_000_000), nanos.rem_euclid(1_000_000_000) as u32)
+            from_unix(
+                f.trunc() as i64 + nanos.div_euclid(1_000_000_000),
+                nanos.rem_euclid(1_000_000_000) as u32,
+            )
         }
         _ => match i64::from_value(value) {
             Ok(seconds) => from_unix(seconds, 0),
@@ -138,7 +140,10 @@ impl<T: Structure + Default> Structure for Vec<T> {
                     target.decode(value, &format!("{path}[{i}]"), errors);
                 }
             }
-            _ => errors.push(format!("'{path}': source data must be an array or slice, got {}", kind(value))),
+            _ => errors.push(format!(
+                "'{path}': source data must be an array or slice, got {}",
+                kind(value)
+            )),
         }
     }
 }
@@ -181,8 +186,13 @@ pub fn lookup<'a>(value: &'a Value, name: &str) -> Option<(&'a str, &'a Value)> 
     let Value::Map(map) = value else {
         return None;
     };
-    let folded = || map.iter().find(|(k, _)| k.to_lowercase() == name.to_lowercase());
-    map.get_key_value(name).or_else(folded).map(|(k, v)| (k.as_str(), v))
+    let folded = || {
+        map.iter()
+            .find(|(k, _)| k.to_lowercase() == name.to_lowercase())
+    };
+    map.get_key_value(name)
+        .or_else(folded)
+        .map(|(k, v)| (k.as_str(), v))
 }
 
 /// Reports whether `value` can fill a struct, recording an error if not.
@@ -245,7 +255,16 @@ macro_rules! dump {
     };
 }
 
-dump!(bool, i32, i64, f64, String, Duration, Time, crate::convert::Map);
+dump!(
+    bool,
+    i32,
+    i64,
+    f64,
+    String,
+    Duration,
+    Time,
+    crate::convert::Map
+);
 
 impl Dump for f32 {
     fn dump(&self) -> Value {

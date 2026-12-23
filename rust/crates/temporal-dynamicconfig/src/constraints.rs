@@ -58,7 +58,10 @@ impl Constraints {
         field("NamespaceID", &self.namespace_id);
         field("TaskQueueName", &self.task_queue_name);
         if self.task_queue_type != 0 {
-            field("TaskQueueType", &TaskQueueType::go_name_of(self.task_queue_type));
+            field(
+                "TaskQueueType",
+                &TaskQueueType::go_name_of(self.task_queue_type),
+            );
         }
         if self.shard_id != 0 {
             field("ShardID", &self.shard_id.to_string());

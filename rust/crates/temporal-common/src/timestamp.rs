@@ -63,7 +63,11 @@ mod tests {
 
     #[test]
     fn units() {
-        let seconds = |s| parse_duration_default_seconds(s).ok().map(|d| d.0 / 1_000_000);
+        let seconds = |s| {
+            parse_duration_default_seconds(s)
+                .ok()
+                .map(|d| d.0 / 1_000_000)
+        };
         assert_eq!(seconds("10"), Some(10_000));
         assert_eq!(seconds("1.5"), Some(1_500));
         assert_eq!(seconds(".5"), Some(500));
@@ -72,6 +76,9 @@ mod tests {
         assert_eq!(seconds("-10"), None);
         assert_eq!(seconds(""), None);
         assert_eq!(seconds("."), None);
-        assert_eq!(parse_duration_default_days("2"), Ok(Duration::from_hours(48)));
+        assert_eq!(
+            parse_duration_default_days("2"),
+            Ok(Duration::from_hours(48))
+        );
     }
 }

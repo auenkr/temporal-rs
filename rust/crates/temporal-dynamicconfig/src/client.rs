@@ -44,7 +44,10 @@ impl Notifier {
         listeners.next_id += 1;
         let id = listeners.next_id;
         listeners.by_id.insert(id, update.into());
-        ClientSubscription { listeners: Arc::downgrade(&self.0), id }
+        ClientSubscription {
+            listeners: Arc::downgrade(&self.0),
+            id,
+        }
     }
 
     pub fn publish(&self, changed: &ValueMap) {
@@ -80,7 +83,12 @@ pub struct StaticClient(HashMap<String, Arc<Values>>);
 
 impl StaticClient {
     pub fn new(values: ValueMap) -> Self {
-        Self(values.into_iter().map(|(key, values)| (key.to_lowercase(), values)).collect())
+        Self(
+            values
+                .into_iter()
+                .map(|(key, values)| (key.to_lowercase(), values))
+                .collect(),
+        )
     }
 }
 
@@ -123,7 +131,11 @@ impl MemoryClient {
         setting: &'static Setting<T, P>,
         value: T,
     ) -> OverrideGuard {
-        self.override_values(setting.key(), vec![typed(Constraints::default(), value)], false)
+        self.override_values(
+            setting.key(),
+            vec![typed(Constraints::default(), value)],
+            false,
+        )
     }
 
     /// Overrides a setting for some constraints, in combination with other partial overrides.
@@ -138,7 +150,11 @@ impl MemoryClient {
 
     /// Overrides a key with an unconverted value.
     pub fn override_value(self: &Arc<Self>, key: &str, value: impl Into<Value>) -> OverrideGuard {
-        self.override_values(key, vec![ConstrainedValue::new(Constraints::default(), value)], false)
+        self.override_values(
+            key,
+            vec![ConstrainedValue::new(Constraints::default(), value)],
+            false,
+        )
     }
 
     pub fn override_values(
@@ -150,10 +166,19 @@ impl MemoryClient {
         let key = key.to_lowercase();
         let id = self.change(&key, |state| {
             state.next_id += 1;
-            state.overrides.push(Override { id: state.next_id, key: key.clone(), values, partial });
+            state.overrides.push(Override {
+                id: state.next_id,
+                key: key.clone(),
+                values,
+                partial,
+            });
             state.next_id
         });
-        OverrideGuard { client: self.clone(), key, id }
+        OverrideGuard {
+            client: self.clone(),
+            key,
+            id,
+        }
     }
 
     fn change<R>(&self, key: &str, f: impl FnOnce(&mut MemoryState) -> R) -> R {
@@ -173,7 +198,8 @@ impl MemoryClient {
             state.effective.insert(key.to_owned(), values.clone());
         }
         drop(state);
-        self.notifier.publish(&ValueMap::from([(key.to_owned(), values)]));
+        self.notifier
+            .publish(&ValueMap::from([(key.to_owned(), values)]));
         result
     }
 }
@@ -185,7 +211,12 @@ fn typed<T: SettingType>(constraints: Constraints, value: T) -> ConstrainedValue
 
 impl Client for MemoryClient {
     fn get_value(&self, key: &str) -> Option<Arc<Values>> {
-        self.state.read().unwrap_or_else(PoisonError::into_inner).effective.get(key).cloned()
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .effective
+            .get(key)
+            .cloned()
     }
 
     fn subscribe(&self, update: ClientUpdate) -> Option<ClientSubscription> {
@@ -211,6 +242,8 @@ impl OverrideGuard {
 
 impl Drop for OverrideGuard {
     fn drop(&mut self) {
-        self.client.change(&self.key, |state| state.overrides.retain(|o| o.id != self.id));
+        self.client.change(&self.key, |state| {
+            state.overrides.retain(|o| o.id != self.id)
+        });
     }
 }

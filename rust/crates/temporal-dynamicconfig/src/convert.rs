@@ -25,7 +25,9 @@ impl FromValue for f64 {
     fn from_value(value: &Value) -> Result<Self, String> {
         match value {
             Value::Float(f) => Ok(*f),
-            _ => i64::from_value(value).map(|i| i as f64).map_err(|_| "value type is not float64".into()),
+            _ => i64::from_value(value)
+                .map(|i| i as f64)
+                .map_err(|_| "value type is not float64".into()),
         }
     }
 }
@@ -35,9 +37,8 @@ impl FromValue for Duration {
     fn from_value(value: &Value) -> Result<Self, String> {
         match value {
             Value::Duration(d) => Ok(*d),
-            Value::String(s) => {
-                parse_duration_default_seconds(s).map_err(|e| format!("failed to parse duration: {e}"))
-            }
+            Value::String(s) => parse_duration_default_seconds(s)
+                .map_err(|e| format!("failed to parse duration: {e}")),
             Value::Float(f) => Ok(Self::from_nanos_f64(f * 1e9)),
             _ => match i64::from_value(value) {
                 Ok(seconds) => Ok(Self(seconds.wrapping_mul(1_000_000_000))),
@@ -49,7 +50,10 @@ impl FromValue for Duration {
 
 impl FromValue for String {
     fn from_value(value: &Value) -> Result<Self, String> {
-        value.as_str().map(str::to_owned).ok_or_else(|| "value type is not string".into())
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "value type is not string".into())
     }
 }
 
@@ -57,8 +61,12 @@ impl FromValue for bool {
     fn from_value(value: &Value) -> Result<Self, String> {
         match value {
             Value::Bool(b) => Ok(*b),
-            Value::String(s) => strconv::parse_bool(s)
-                .ok_or_else(|| format!("strconv.ParseBool: parsing {}: invalid syntax", strconv::quote(s))),
+            Value::String(s) => strconv::parse_bool(s).ok_or_else(|| {
+                format!(
+                    "strconv.ParseBool: parsing {}: invalid syntax",
+                    strconv::quote(s)
+                )
+            }),
             _ => Err("value type is not bool".into()),
         }
     }
@@ -82,7 +90,11 @@ pub fn string_enum(value: &Value, allowed: &[&str]) -> Result<String, String> {
     if allowed.contains(&s.as_str()) {
         Ok(s)
     } else {
-        Err(format!("invalid value {}, must be one of: [{}]", strconv::quote(&s), allowed.join(" ")))
+        Err(format!(
+            "invalid value {}, must be one of: [{}]",
+            strconv::quote(&s),
+            allowed.join(" ")
+        ))
     }
 }
 
@@ -91,7 +103,11 @@ pub fn string_enum(value: &Value, allowed: &[&str]) -> Result<String, String> {
 pub fn structure<T: Structure>(value: &Value, mut base: T) -> Result<T, String> {
     let mut errors = Vec::new();
     base.decode(value, "", &mut errors);
-    if errors.is_empty() { Ok(base) } else { Err(errors.join("\n")) }
+    if errors.is_empty() {
+        Ok(base)
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 /// A list of patterns in which `*` matches anything, as one anchored expression.
@@ -106,13 +122,20 @@ pub(crate) fn match_anything() -> Regex {
 }
 
 pub(crate) fn wildcards<S: AsRef<str>>(patterns: &[S]) -> Result<Regex, regex::Error> {
-    let alternatives: Vec<String> = patterns.iter().map(|p| format!("({})", wildcard(p.as_ref()))).collect();
+    let alternatives: Vec<String> = patterns
+        .iter()
+        .map(|p| format!("({})", wildcard(p.as_ref())))
+        .collect();
     // As in Go, the anchors bind only to the first and last alternative.
     Regex::new(&format!("^{}$", alternatives.join("|")))
 }
 
 pub(crate) fn wildcard(pattern: &str) -> String {
-    pattern.split('*').map(quote_meta).collect::<Vec<_>>().join(".*")
+    pattern
+        .split('*')
+        .map(quote_meta)
+        .collect::<Vec<_>>()
+        .join(".*")
 }
 
 /// Go's `regexp.QuoteMeta`. Unlike `regex::escape` it leaves characters alone that are only special

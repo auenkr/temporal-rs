@@ -50,9 +50,16 @@ pub struct Template {
 
 impl Template {
     pub fn parse(name: &'static str, text: &str) -> Result<Self, Error> {
-        let nodes = parse::parse(text, false)
-            .map_err(|(line, message)| Error { name: name.to_owned(), line, message })?;
-        Ok(Self { name, text: text.to_owned(), nodes: Arc::new(nodes) })
+        let nodes = parse::parse(text, false).map_err(|(line, message)| Error {
+            name: name.to_owned(),
+            line,
+            message,
+        })?;
+        Ok(Self {
+            name,
+            text: text.to_owned(),
+            nodes: Arc::new(nodes),
+        })
     }
 
     pub fn text(&self) -> &str {
@@ -61,7 +68,12 @@ impl Template {
 
     /// Renders with a struct that has these string fields.
     pub fn execute(&self, fields: &[(&str, &str)]) -> Result<String, Error> {
-        let data = Value::Map(fields.iter().map(|&(k, v)| (k.to_owned(), v.into())).collect());
+        let data = Value::Map(
+            fields
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.into()))
+                .collect(),
+        );
         let mut run = Run {
             env: &|_| String::new(),
             data: Some(&data),
@@ -70,7 +82,11 @@ impl Template {
         };
         match run.nodes(&self.nodes, &data) {
             Ok(()) => Ok(run.out),
-            Err((line, message)) => Err(Error { name: self.name.to_owned(), line, message }),
+            Err((line, message)) => Err(Error {
+                name: self.name.to_owned(),
+                line,
+                message,
+            }),
         }
     }
 }
@@ -271,7 +287,9 @@ impl Run<'_> {
             Expr::Pipeline(pipeline) => self.pipeline(pipeline, dot),
             Expr::Field(base, name) => match self.expr(base, line, dot)? {
                 // The only maps functions return are `map[string]string`.
-                Value::Map(map) if !map.contains_key(name) && self.data == Some(&Value::Map(map.clone())) => {
+                Value::Map(map)
+                    if !map.contains_key(name) && self.data == Some(&Value::Map(map.clone())) =>
+                {
                     Err((line, format!("can't evaluate field {name}")))
                 }
                 Value::Map(mut map) => Ok(map.remove(name).unwrap_or_else(|| "".into())),
@@ -400,7 +418,10 @@ mod tests {
         let render = |text| {
             Template::parse("t", text)?.execute(&[("NamespaceName", "ns"), ("NamespaceID", "id")])
         };
-        assert_eq!(render("http://{{.NamespaceName}}/{{ $.NamespaceID }}").unwrap(), "http://ns/id");
+        assert_eq!(
+            render("http://{{.NamespaceName}}/{{ $.NamespaceID }}").unwrap(),
+            "http://ns/id"
+        );
         assert!(render("{{.NamepaceName}}").is_err());
         assert!(render("{{ lower .NamespaceName }}").is_err());
     }

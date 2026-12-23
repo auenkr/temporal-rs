@@ -51,7 +51,11 @@ impl ConstrainedValue {
     }
 
     pub(crate) fn from_raw(constraints: Constraints, raw: Raw) -> Self {
-        Self { constraints, raw, converted: OnceLock::new() }
+        Self {
+            constraints,
+            raw,
+            converted: OnceLock::new(),
+        }
     }
 
     pub fn constraints(&self) -> &Constraints {
@@ -71,7 +75,10 @@ impl ConstrainedValue {
         }
         let typed = match &self.raw {
             Raw::Value(value) => convert(value)?,
-            Raw::Typed(typed) => typed.downcast_ref::<T>().ok_or("override has a wrong type")?.clone(),
+            Raw::Typed(typed) => typed
+                .downcast_ref::<T>()
+                .ok_or("override has a wrong type")?
+                .clone(),
         };
         let _ = self.converted.set(Box::new(typed.clone()));
         Ok(typed)
@@ -98,7 +105,10 @@ pub type ValueMap = BTreeMap<String, Arc<Values>>;
 
 impl From<Vec<ConstrainedValue>> for Values {
     fn from(list: Vec<ConstrainedValue>) -> Self {
-        Self { list, index: OnceLock::new() }
+        Self {
+            list,
+            index: OnceLock::new(),
+        }
     }
 }
 
@@ -113,13 +123,19 @@ impl std::ops::Deref for Values {
 impl Values {
     /// The first value whose constraints equal the earliest possible of `precedence`.
     pub(crate) fn find(&self, precedence: &[ConstraintsRef<'_>]) -> Option<&ConstrainedValue> {
-        precedence.iter().find_map(|wanted| self.position(wanted)).map(|i| &self.list[i])
+        precedence
+            .iter()
+            .find_map(|wanted| self.position(wanted))
+            .map(|i| &self.list[i])
     }
 
     /// The position of the first value with these constraints.
     pub(crate) fn position(&self, wanted: &ConstraintsRef<'_>) -> Option<usize> {
         if self.list.len() <= INDEX_THRESHOLD {
-            return self.list.iter().position(|v| v.constraints.as_ref() == *wanted);
+            return self
+                .list
+                .iter()
+                .position(|v| v.constraints.as_ref() == *wanted);
         }
         let constraints = |i: &u32| self.list[*i as usize].constraints.as_ref();
         let index = self.index.get_or_init(|| {
@@ -128,6 +144,9 @@ impl Values {
             index
         });
         let start = index.partition_point(|i| constraints(i) < *wanted);
-        index.get(start).filter(|i| constraints(i) == *wanted).map(|i| *i as usize)
+        index
+            .get(start)
+            .filter(|i| constraints(i) == *wanted)
+            .map(|i| *i as usize)
     }
 }

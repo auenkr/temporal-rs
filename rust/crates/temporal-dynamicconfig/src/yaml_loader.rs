@@ -71,7 +71,8 @@ impl Loaded {
     fn add(&mut self, key: String, values: Vec<YamlValue>) {
         let setting = registry::find(&key);
         if setting.is_none() {
-            self.warnings.push(format!("unregistered key {}", quote(&key)));
+            self.warnings
+                .push(format!("unregistered key {}", quote(&key)));
         }
         let mut list = Vec::with_capacity(values.len());
         for YamlValue { constraints, value } in values {
@@ -81,7 +82,9 @@ impl Loaded {
             }
             if let Some(Err(error)) = setting.map(|s| s.validate(&value)) {
                 let key = quote(&key);
-                self.warnings.push(format!("validation failed: key {key} value {value}: {error}"));
+                self.warnings.push(format!(
+                    "validation failed: key {key} value {value}: {error}"
+                ));
             }
             let constraints = self.constraints(&key, &constraints, setting);
             list.push(ConstrainedValue::from_raw(constraints, Raw::Value(value)));
@@ -102,41 +105,29 @@ impl Loaded {
         let mut used = 0;
         for (name, value) in entries {
             let text = |what: &str| {
-                value.as_str().map(str::to_owned).ok_or_else(|| format!("{what} constraint must be string"))
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{what} constraint must be string"))
             };
             let parsed = match name.to_lowercase().as_str() {
-                "namespace" => {
-                    text("namespace").map(|s| result.namespace = s)
-                }
-                "namespaceid" => {
-                    text("namespaceID").map(|s| result.namespace_id = s)
-                }
-                "taskqueuename" => {
-                    text("taskQueueName").map(|s| result.task_queue_name = s)
-                }
-                "destination" => {
-                    text("destination").map(|s| result.destination = s)
-                }
-                "chasmtasktype" => {
-                    text("chasmtasktype").map(|s| result.chasm_task_type = s)
-                }
-                "tasktype" => {
-                    task_queue_type(value).map(|t| result.task_queue_type = t)
-                }
-                "historytasktype" => {
-                    history_task_type(value).map(|t| result.task_type = t)
-                }
-                "shardid" => {
-                    match value {
-                        Value::Int(id) => {
-                            result.shard_id = *id as i32;
-                            Ok(())
-                        }
-                        _ => Err("shardID constraint must be integer".into()),
+                "namespace" => text("namespace").map(|s| result.namespace = s),
+                "namespaceid" => text("namespaceID").map(|s| result.namespace_id = s),
+                "taskqueuename" => text("taskQueueName").map(|s| result.task_queue_name = s),
+                "destination" => text("destination").map(|s| result.destination = s),
+                "chasmtasktype" => text("chasmtasktype").map(|s| result.chasm_task_type = s),
+                "tasktype" => task_queue_type(value).map(|t| result.task_queue_type = t),
+                "historytasktype" => history_task_type(value).map(|t| result.task_type = t),
+                "shardid" => match value {
+                    Value::Int(id) => {
+                        result.shard_id = *id as i32;
+                        Ok(())
                     }
-                }
+                    _ => Err("shardID constraint must be integer".into()),
+                },
                 _ => {
-                    self.errors.push(format!("unknown constraint type {}", quote(name)));
+                    self.errors
+                        .push(format!("unknown constraint type {}", quote(name)));
                     continue;
                 }
             };
@@ -146,7 +137,9 @@ impl Loaded {
             used |= field_of(name);
             if field_of(name) & allowed == 0 {
                 let (name, key) = (quote(name), quote(key));
-                self.warnings.push(format!("constraint {name} isn't valid for dynamic config key {key}"));
+                self.warnings.push(format!(
+                    "constraint {name} isn't valid for dynamic config key {key}"
+                ));
             }
         }
         if let Some(supported) = supported
@@ -182,7 +175,8 @@ fn field_of(name: &str) -> u8 {
 fn task_queue_type(value: &Value) -> Result<i32, String> {
     let number = match value {
         Value::String(name) => TaskQueueType::parse_go_name(name)
-            .map_err(|e| format!("invalid value for taskType: {e}"))? as i64,
+            .map_err(|e| format!("invalid value for taskType: {e}"))?
+            as i64,
         Value::Int(number) => *number,
         _ => 0,
     };
@@ -196,11 +190,18 @@ fn task_queue_type(value: &Value) -> Result<i32, String> {
 fn history_task_type(value: &Value) -> Result<i32, String> {
     match value {
         Value::String(name) => match TaskType::parse_go_name(name) {
-            Ok(TaskType::Unspecified) => Err(format!("historytasktype {name} constraint is not supported")),
+            Ok(TaskType::Unspecified) => Err(format!(
+                "historytasktype {name} constraint is not supported"
+            )),
             Ok(kind) => Ok(kind as i32),
-            Err(error) => Err(format!("invalid value for historytasktype constraint: {error}")),
+            Err(error) => Err(format!(
+                "invalid value for historytasktype constraint: {error}"
+            )),
         },
         Value::Int(number) => Ok(*number as i32),
-        _ => Err(format!("historytasktype {} constraint is not supported", value.go_type())),
+        _ => Err(format!(
+            "historytasktype {} constraint is not supported",
+            value.go_type()
+        )),
     }
 }

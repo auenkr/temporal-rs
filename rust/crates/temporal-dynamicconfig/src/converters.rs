@@ -33,7 +33,11 @@ pub fn simple_partition_scaler(value: &Value) -> Result<SimplePartitionScalerSet
 }
 
 pub fn default_http_client_trace() -> HttpClientTraceConfig {
-    HttpClientTraceConfig { min_attempt: 2, max_attempt: 2, ..Default::default() }
+    HttpClientTraceConfig {
+        min_attempt: 2,
+        max_attempt: 2,
+        ..Default::default()
+    }
 }
 
 /// Tracing of Nexus HTTP requests. An invalid value counts as the default with all hooks.
@@ -106,7 +110,10 @@ pub fn history_replication_rate_limiter(
 ) -> Result<HistoryReplicationRateLimiterSettings, String> {
     use ReplicationRateLimiterScope::{All, OpenForceReplication};
     if let Ok(enabled) = bool::from_value(value) {
-        return Ok(HistoryReplicationRateLimiterSettings { enabled, scope: Some(All) });
+        return Ok(HistoryReplicationRateLimiterSettings {
+            enabled,
+            scope: Some(All),
+        });
     }
     let raw: RawReplicationRateLimiter = convert::structure(value, Default::default())?;
     let scope = match raw.scope.as_str() {
@@ -114,10 +121,15 @@ pub fn history_replication_rate_limiter(
         "openForceReplication" => OpenForceReplication,
         other => {
             let other = strconv::quote(other);
-            return Err(format!("unknown history replication rate limiter scope: {other}"));
+            return Err(format!(
+                "unknown history replication rate limiter scope: {other}"
+            ));
         }
     };
-    Ok(HistoryReplicationRateLimiterSettings { enabled: raw.enabled, scope: Some(scope) })
+    Ok(HistoryReplicationRateLimiterSettings {
+        enabled: raw.enabled,
+        scope: Some(scope),
+    })
 }
 
 impl Dump for HistoryReplicationRateLimiterSettings {
@@ -149,17 +161,26 @@ pub struct AddressMatchRule {
 /// Entries without a pattern are skipped.
 pub fn allowed_addresses(value: &Value) -> Result<AddressMatchRules, String> {
     let entries: Vec<AllowedAddress> = convert::structure(value, Vec::new())?;
-    let rules = entries.iter().filter(|e| !e.pattern.is_empty()).filter_map(|e| {
-        let regex = Regex::new(&format!("^{}$", convert::wildcard(&e.pattern))).ok()?;
-        Some(AddressMatchRule { regex, allow_insecure: e.allow_insecure })
-    });
+    let rules = entries
+        .iter()
+        .filter(|e| !e.pattern.is_empty())
+        .filter_map(|e| {
+            let regex = Regex::new(&format!("^{}$", convert::wildcard(&e.pattern))).ok()?;
+            Some(AddressMatchRule {
+                regex,
+                allow_insecure: e.allow_insecure,
+            })
+        });
     Ok(AddressMatchRules(rules.collect()))
 }
 
 impl Dump for AddressMatchRules {
     fn dump(&self) -> Value {
         let rules = self.0.iter().map(|r| {
-            map([("Regexp", r.regex.dump()), ("AllowInsecure", r.allow_insecure.into())])
+            map([
+                ("Regexp", r.regex.dump()),
+                ("AllowInsecure", r.allow_insecure.into()),
+            ])
         });
         map([("Rules", Value::List(rules.collect()))])
     }
@@ -192,7 +213,10 @@ pub fn callback_kinds(value: &Value) -> Result<Vec<CallbackKind>, String> {
     let mut kinds = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
-        match [CallbackKind::Nexus, CallbackKind::NexusHandler].into_iter().find(|k| k.name() == name) {
+        match [CallbackKind::Nexus, CallbackKind::NexusHandler]
+            .into_iter()
+            .find(|k| k.name() == name)
+        {
             Some(kind) if kinds.contains(&kind) => {}
             Some(kind) => kinds.push(kind),
             None => unknown.push(name),
@@ -220,7 +244,9 @@ pub fn callback_url_template(value: &Value) -> Result<Option<Template>, String> 
     if text == "unset" {
         return Ok(None);
     }
-    Template::parse("NexusCallbackURL", text).map(Some).map_err(|e| e.to_string())
+    Template::parse("NexusCallbackURL", text)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 impl Dump for Template {
@@ -275,15 +301,25 @@ pub fn task_dlq_error_rules(value: &Value) -> Result<Vec<TaskDlqErrorRule>, Stri
                 .enumerate()
                 .map(|(i, rule)| dlq_error_rule(rule, &format!("[{i}]"), &mut errors))
                 .collect();
-            if errors.is_empty() { Ok(rules) } else { Err(errors.join("\n")) }
+            if errors.is_empty() {
+                Ok(rules)
+            } else {
+                Err(errors.join("\n"))
+            }
         }
         _ => Err("'': source data must be an array or slice".into()),
     }
 }
 
 fn dlq_error_rule(value: &Value, path: &str, errors: &mut Vec<String>) -> TaskDlqErrorRule {
-    const FIELDS: [&str; 6] =
-        ["ErrorPattern", "Namespaces", "TaskTypes", "MinAttempts", "MinDelay", "ExpiryTime"];
+    const FIELDS: [&str; 6] = [
+        "ErrorPattern",
+        "Namespaces",
+        "TaskTypes",
+        "MinAttempts",
+        "MinDelay",
+        "ExpiryTime",
+    ];
     let mut error_pattern = String::new();
     let mut namespaces: Vec<String> = Vec::new();
     let mut task_types = Vec::new();
@@ -299,8 +335,11 @@ fn dlq_error_rule(value: &Value, path: &str, errors: &mut Vec<String>) -> TaskDl
         };
         let fields = FIELDS.map(&mut field);
         if let Value::Map(map) = value {
-            let unused: Vec<&str> =
-                map.keys().map(String::as_str).filter(|k| !used.contains(k)).collect();
+            let unused: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !used.contains(k))
+                .collect();
             if !unused.is_empty() {
                 errors.push(format!("'{path}' has invalid keys: {}", unused.join(", ")));
             }
@@ -330,7 +369,9 @@ fn dlq_error_rule(value: &Value, path: &str, errors: &mut Vec<String>) -> TaskDl
             // A numeric zero is no expiry, and so is Go's zero time.
             let result = match f64::from_value(value) {
                 Ok(0.0) => Ok(None),
-                _ => structure::time(value).map(|t| Some(t).filter(|t| *t != structure::zero_time())),
+                _ => {
+                    structure::time(value).map(|t| Some(t).filter(|t| *t != structure::zero_time()))
+                }
             };
             convert("ExpiryTime", result.map(|t| expiry_time = t));
         }
@@ -356,7 +397,9 @@ fn task_type_list(value: &Value) -> Result<Vec<TaskType>, String> {
         return Err("source data must be an array or slice".into());
     };
     let parse = |(i, name): (usize, &Value)| {
-        let name = name.as_str().ok_or_else(|| format!("entry {i} must be a TaskType name"))?;
+        let name = name
+            .as_str()
+            .ok_or_else(|| format!("entry {i} must be a TaskType name"))?;
         TaskType::from_str_name(&name.to_uppercase())
             .ok_or_else(|| format!("name {} not found in enum TaskType", strconv::quote(name)))
     };
@@ -371,7 +414,12 @@ fn whole_number(value: &Value) -> Result<i64, String> {
         Value::Uint(u) => i64::try_from(*u).ok(),
         Value::Float(f) if f.fract() == 0.0 && (-LIMIT..LIMIT).contains(f) => Some(*f as i64),
         Value::Float(_) => None,
-        _ => return Err(format!("expected type 'int', got unconvertible type '{}'", value.go_type())),
+        _ => {
+            return Err(format!(
+                "expected type 'int', got unconvertible type '{}'",
+                value.go_type()
+            ));
+        }
     };
     number.ok_or_else(|| format!("expected a whole number in the range of int, got {value}"))
 }
@@ -403,14 +451,21 @@ pub fn validate_task_dlq_error_rules(rules: &[TaskDlqErrorRule]) -> Result<(), S
 
 impl Dump for TaskDlqErrorRule {
     fn dump(&self) -> Value {
-        let types = self.task_types.iter().map(|t| Value::from(*t as i32)).collect();
+        let types = self
+            .task_types
+            .iter()
+            .map(|t| Value::from(*t as i32))
+            .collect();
         map([
             ("ErrorPattern", self.error_pattern.dump()),
             ("Namespaces", self.namespaces.dump()),
             ("TaskTypes", Value::List(types)),
             ("MinAttempts", self.min_attempts.into()),
             ("MinDelay", self.min_delay.into()),
-            ("ExpiryTime", self.expiry_time.unwrap_or_else(structure::zero_time).into()),
+            (
+                "ExpiryTime",
+                self.expiry_time.unwrap_or_else(structure::zero_time).into(),
+            ),
         ])
     }
 }
@@ -431,11 +486,20 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(rules[0].task_types, [TaskType::TransferWorkflowTask]);
-        assert_eq!((rules[0].min_attempts, rules[0].min_delay.0), (3, 1_500_000_000));
+        assert_eq!(
+            (rules[0].min_attempts, rules[0].min_delay.0),
+            (3, 1_500_000_000)
+        );
         assert_eq!(rules[0].expiry_time, None);
         assert_eq!(validate_task_dlq_error_rules(&rules), Ok(()));
 
-        for bad in ["[{Pattern: x}]", "[{TaskTypes: [1]}]", "[{MinAttempts: 1.5}]", "[{MinDelay: 1e12}]", "{}"] {
+        for bad in [
+            "[{Pattern: x}]",
+            "[{TaskTypes: [1]}]",
+            "[{MinAttempts: 1.5}]",
+            "[{MinDelay: 1e12}]",
+            "{}",
+        ] {
             assert!(task_dlq_error_rules(&yaml(bad)).is_err(), "{bad}");
         }
         let empty = task_dlq_error_rules(&yaml("[{}]")).unwrap();
@@ -448,8 +512,15 @@ mod tests {
     #[test]
     fn replication_rate_limiter() {
         let convert = |text| history_replication_rate_limiter(&yaml(text));
-        assert_eq!(convert("true").unwrap().scope, Some(ReplicationRateLimiterScope::All));
-        assert!(convert("{Enabled: true, Scope: openForceReplication}").unwrap().enabled);
+        assert_eq!(
+            convert("true").unwrap().scope,
+            Some(ReplicationRateLimiterScope::All)
+        );
+        assert!(
+            convert("{Enabled: true, Scope: openForceReplication}")
+                .unwrap()
+                .enabled
+        );
         assert_eq!(
             convert("{Enabled: true}"),
             Err("unknown history replication rate limiter scope: \"\"".into())
@@ -458,12 +529,16 @@ mod tests {
 
     #[test]
     fn kinds_and_addresses() {
-        assert_eq!(callback_kinds(&yaml("[nexus, nexus]")), Ok(vec![CallbackKind::Nexus]));
+        assert_eq!(
+            callback_kinds(&yaml("[nexus, nexus]")),
+            Ok(vec![CallbackKind::Nexus])
+        );
         assert_eq!(
             callback_kinds(&yaml("[a, nexus, b]")),
             Err("[a b] does not match a known callback kind [nexus, nexusHandler]".into())
         );
-        let rules = allowed_addresses(&yaml("[{Pattern: 'a.*.com'}, {AllowInsecure: true}]")).unwrap();
+        let rules =
+            allowed_addresses(&yaml("[{Pattern: 'a.*.com'}, {AllowInsecure: true}]")).unwrap();
         assert_eq!(rules.0.len(), 1);
         assert!(rules.0[0].regex.is_match("a.b.com"));
         assert!(!rules.0[0].regex.is_match("aXb.com"));

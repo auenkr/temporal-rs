@@ -9,19 +9,7 @@ use crate::go::{Value, strconv};
 
 /// Functions of `text/template` itself.
 pub const BUILTINS: &[&str] = &[
-    "and",
-    "eq",
-    "ge",
-    "gt",
-    "index",
-    "le",
-    "len",
-    "lt",
-    "ne",
-    "not",
-    "or",
-    "print",
-    "printf",
+    "and", "eq", "ge", "gt", "index", "le", "len", "lt", "ne", "not", "or", "print", "printf",
     "println",
 ];
 

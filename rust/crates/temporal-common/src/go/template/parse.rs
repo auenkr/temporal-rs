@@ -432,9 +432,11 @@ impl Parser {
                 "true" => Expr::Literal(true.into()),
                 "false" => Expr::Literal(false.into()),
                 "nil" => Expr::Literal(Value::Null),
-                name
-                    if functions::BUILTINS.contains(&name)
-                        || self.sprig && functions::SPRIG.contains(&name) => Expr::Function(word.clone()),
+                name if functions::BUILTINS.contains(&name)
+                    || self.sprig && functions::SPRIG.contains(&name) =>
+                {
+                    Expr::Function(word.clone())
+                }
                 name => {
                     return self.error(format!(
                         "function \"{name}\" is not defined or not supported by the Rust server"

@@ -37,7 +37,10 @@ pub struct FileBasedClient {
 
 impl FileBasedClient {
     /// Loads the file and starts polling. Must run inside a Tokio runtime.
-    pub fn new(config: &FileBasedClientConfig, metrics: metrics::Handler) -> Result<Arc<Self>, String> {
+    pub fn new(
+        config: &FileBasedClientConfig,
+        metrics: metrics::Handler,
+    ) -> Result<Arc<Self>, String> {
         let client = Arc::new(Self {
             path: config.filepath.clone().into(),
             values: RwLock::default(),
@@ -47,11 +50,17 @@ impl FileBasedClient {
             poller: Mutex::default(),
         });
         let invalid = |e: String| format!("unable to validate dynamic config: {e}");
-        client.modified().map_err(|e| invalid(format!("dynamic config: {}: {e}", config.filepath)))?;
+        client
+            .modified()
+            .map_err(|e| invalid(format!("dynamic config: {}: {e}", config.filepath)))?;
         if config.poll_interval < MIN_POLL_INTERVAL {
-            return Err(invalid(format!("poll interval should be at least {MIN_POLL_INTERVAL}")));
+            return Err(invalid(format!(
+                "poll interval should be at least {MIN_POLL_INTERVAL}"
+            )));
         }
-        client.update().map_err(|e| format!("unable to read dynamic config: {e}"))?;
+        client
+            .update()
+            .map_err(|e| format!("unable to read dynamic config: {e}"))?;
 
         let weak = Arc::downgrade(&client);
         let interval = config.poll_interval.to_std();
@@ -78,7 +87,12 @@ impl FileBasedClient {
 
     /// Stops polling.
     pub fn stop(&self) {
-        if let Some(poller) = self.poller.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        if let Some(poller) = self
+            .poller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
             poller.abort();
         }
     }
@@ -89,7 +103,10 @@ impl FileBasedClient {
 
     /// Loads the file if it changed since the last successful check. Polling calls this.
     pub fn update(&self) -> Result<(), String> {
-        let mut last_checked = self.last_checked.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut last_checked = self
+            .last_checked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let in_file = |e: io::Error| format!("dynamic config file: {}: {e}", self.path.display());
         let result = self.modified().map_err(in_file).and_then(|modified| {
             if last_checked.is_some_and(|last| modified <= last) {
@@ -101,7 +118,11 @@ impl FileBasedClient {
             self.load(&String::from_utf8_lossy(&contents))
         });
         let failed = if result.is_err() { 1.0 } else { 0.0 };
-        let metrics = self.metrics.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let metrics = self
+            .metrics
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         UPDATE_FAILURE.with(&metrics).record(failed);
         result
     }
@@ -135,7 +156,11 @@ impl FileBasedClient {
 
 impl Client for FileBasedClient {
     fn get_value(&self, key: &str) -> Option<Arc<Values>> {
-        self.values.read().unwrap_or_else(PoisonError::into_inner).get(key).cloned()
+        self.values
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned()
     }
 
     fn subscribe(&self, update: ClientUpdate) -> Option<ClientSubscription> {
@@ -185,7 +210,10 @@ fn diff_values(key: &str, old: &Values, new: &Values, log: &mut impl FnMut(Strin
         changed = true;
     };
     for before in old.iter() {
-        let mut matches = new.iter().filter(|v| v.constraints() == before.constraints()).peekable();
+        let mut matches = new
+            .iter()
+            .filter(|v| v.constraints() == before.constraints())
+            .peekable();
         if matches.peek().is_none() {
             note(Some(before), None);
         }
@@ -204,7 +232,15 @@ fn diff_values(key: &str, old: &Values, new: &Values, log: &mut impl FnMut(Strin
 fn describe(key: &str, old: Option<&ConstrainedValue>, new: Option<&ConstrainedValue>) -> String {
     let show = |value: Option<&ConstrainedValue>| match value {
         None => "nil".to_owned(),
-        Some(v) => format!("{{ constraints: {{{}}} value: {} }}", v.constraints().describe(), v.raw()),
+        Some(v) => format!(
+            "{{ constraints: {{{}}} value: {} }}",
+            v.constraints().describe(),
+            v.raw()
+        ),
     };
-    format!("dynamic config changed for the key: {key} oldValue: {} newValue: {}", show(old), show(new))
+    format!(
+        "dynamic config changed for the key: {key} oldValue: {} newValue: {}",
+        show(old),
+        show(new)
+    )
 }
