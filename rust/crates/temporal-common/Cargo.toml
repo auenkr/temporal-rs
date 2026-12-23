@@ -21,7 +21,8 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "system-proxy"] }
 semver = "1"
 serde = { workspace = true }
-serde_json = "1"
+# Go rounds correctly when it parses numbers.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 temporal-proto = { workspace = true }
 thiserror = { workspace = true }
 tonic = { workspace = true }
