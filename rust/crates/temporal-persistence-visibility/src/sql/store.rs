@@ -188,7 +188,10 @@ fn from_json(dialect: Dialect, json: &[u8]) -> Result<BTreeMap<String, Option<sa
     let values: Option<BTreeMap<String, serde_json::Value>> =
         serde_json::from_slice(json).map_err(|e| PersistenceError::Other(e.to_string()))?;
     let unexpected = |what: &str, value: &serde_json::Value| {
-        PersistenceError::Other(format!("Unexpected data type in {what}: {}", go_type(value)))
+        PersistenceError::Other(format!(
+            "Unexpected data type in {what}: {}",
+            go_type(value)
+        ))
     };
     values
         .unwrap_or_default()

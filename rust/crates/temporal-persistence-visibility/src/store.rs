@@ -127,8 +127,12 @@ pub trait Store: VisibilityStore {
 
     async fn list(&self, query: &Query, page_size: i32, page_token: &[u8]) -> Result<Page>;
     async fn count(&self, query: &Query) -> Result<Count>;
-    async fn get(&self, namespace_id: &str, run_id: &str, workflow_id: &str)
-    -> Result<ExecutionInfo>;
+    async fn get(
+        &self,
+        namespace_id: &str,
+        run_id: &str,
+        workflow_id: &str,
+    ) -> Result<ExecutionInfo>;
 
     /// Changes the schema. Existing search attributes are left alone.
     async fn add_search_attributes(&self, search_attributes: &TypeMap) -> Result<()>;

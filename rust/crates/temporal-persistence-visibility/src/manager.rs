@@ -146,11 +146,7 @@ impl Manager {
     ) -> Result<Query> {
         let namespace_id = match namespace {
             "" => String::new(),
-            name => self
-                .namespaces
-                .id(name)
-                .await
-                .map_err(from_service_error)?,
+            name => self.namespaces.id(name).await.map_err(from_service_error)?,
         };
         Ok(Query {
             operation,
@@ -623,12 +619,12 @@ impl VisibilityManager for Manager {
                 groups: result
                     .groups
                     .into_iter()
-                    .map(
-                        |(group_values, count)| count_workflow_executions_response::AggregationGroup {
+                    .map(|(group_values, count)| {
+                        count_workflow_executions_response::AggregationGroup {
                             group_values,
                             count,
-                        },
-                    )
+                        }
+                    })
                     .collect(),
             })
         })
@@ -697,12 +693,12 @@ impl VisibilityManager for Manager {
                 groups: result
                     .groups
                     .into_iter()
-                    .map(
-                        |(group_values, count)| count_chasm_executions_response::AggregationGroup {
+                    .map(|(group_values, count)| {
+                        count_chasm_executions_response::AggregationGroup {
                             group_values,
                             count,
-                        },
-                    )
+                        }
+                    })
                     .collect(),
             })
         })
@@ -953,11 +949,7 @@ pub(crate) mod testing {
         }
     }
 
-    pub fn manager_with_metrics(
-        store: Arc<dyn Store>,
-        max_qps: i64,
-        metrics: Handler,
-    ) -> Manager {
+    pub fn manager_with_metrics(store: Arc<dyn Store>, max_qps: i64, metrics: Handler) -> Manager {
         let params = ManagerParams {
             attributes: SearchAttributeSources {
                 types: Arc::new(TestProvider::Sql),

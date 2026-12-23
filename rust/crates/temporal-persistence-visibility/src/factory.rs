@@ -53,8 +53,7 @@ pub async fn new_manager(
     params: &ManagerParams,
     config: &ManagerConfig,
 ) -> Result<Arc<dyn VisibilityManager>> {
-    let Some(primary) =
-        manager_for(&persistence.visibility_store_config(), params, config).await?
+    let Some(primary) = manager_for(&persistence.visibility_store_config(), params, config).await?
     else {
         return Err(PersistenceError::Internal(
             "invalid config: visibility store must be configured".into(),

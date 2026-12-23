@@ -3,9 +3,7 @@
 
 use prost::Message;
 use temporal_common::payload::{self, encoding};
-use temporal_persistence::{
-    DataBlob, EncodingType, PersistenceError, Result, serialization::json,
-};
+use temporal_persistence::{DataBlob, EncodingType, PersistenceError, Result, serialization::json};
 use temporal_proto::temporal::api::common::v1::{Memo, Payload};
 
 const USER_MEMO: &str = "__user__";
@@ -103,7 +101,8 @@ mod tests {
     fn splits_the_memo_of_chasm_executions() {
         let user = memo("k", payload::from_string("v"));
         // As the Go SDK writes it.
-        let json = br#"{"fields":{"k":{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"InYi"}}}"#;
+        let json =
+            br#"{"fields":{"k":{"metadata":{"encoding":"anNvbi9wbGFpbg=="},"data":"InYi"}}}"#;
         for payload in [
             message(encoding::PROTO_JSON, json),
             message(encoding::PROTO, user.encode_to_vec()),
