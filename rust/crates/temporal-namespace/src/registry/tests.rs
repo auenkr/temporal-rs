@@ -329,6 +329,34 @@ async fn callbacks_see_the_updated_cache() {
     );
 }
 
+/// Matching and history take their own locks in callbacks, and look up namespaces under these locks.
+#[tokio::test(start_paused = true)]
+async fn holds_no_lock_during_callbacks() {
+    let registry = registry(FakePersistence::refreshes(&[
+        &[&record("1", "one", "active", 1)],
+        &[&record("1", "one", "standby", 2)],
+        &[],
+    ]));
+    registry.start().await.unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (sink, weak) = (calls.clone(), Arc::downgrade(&registry));
+    registry.register_callback("test", move |ns, deleted| {
+        let registry = weak.upgrade().unwrap();
+        let unlocked = registry.maps.try_write().is_ok()
+            && registry.callbacks.try_lock().is_ok()
+            && registry.not_found.try_lock().is_ok();
+        lock(&sink).push((ns.notification_version(), deleted, unlocked));
+    });
+    // During the registration, for a change and for a removal.
+    assert_eq!(*lock(&calls), [(1, false, true)]);
+    next_refresh().await;
+    next_refresh().await;
+    assert_eq!(
+        *lock(&calls),
+        [(1, false, true), (2, false, true), (2, true, true)]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn follows_renames() {
     let old = record("1", "old", "active", 1);
