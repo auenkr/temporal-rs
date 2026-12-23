@@ -14,7 +14,9 @@ use std::{
 };
 
 use futures::future::join_all;
+use prost::Message as _;
 use serde_json::{Value, json};
+use temporal_proto::temporal::server::api::persistence::v1::ClusterMetadata;
 use temporal_tchannel::{Channel, ChannelOptions, TlsOptions};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -784,6 +786,20 @@ async fn history_ring() -> Option<BTreeSet<String>> {
     Some(ids.map(str::to_owned).collect())
 }
 
+/// The server's own record of the cluster, which determines the app name.
+fn cluster_metadata(database: &str) -> ClusterMetadata {
+    let query = "SELECT encode(data, 'hex') FROM cluster_metadata_info WHERE data_encoding = 'Proto3'";
+    let mut psql = StdCommand::new("psql");
+    let output = psql.args([database, "-AtX", "-c", query]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let hex = output.stdout.trim_ascii();
+    let bytes = hex.chunks(2).map(|digits| {
+        let digits = str::from_utf8(digits).unwrap();
+        u8::from_str_radix(digits, 16).unwrap()
+    });
+    ClusterMetadata::decode(bytes.collect::<Vec<_>>().as_slice()).unwrap()
+}
+
 /// A Rust node takes shards from the history service of a real Temporal server and gives them back. Its rows
 /// are in the server's own `cluster_membership` table.
 #[tokio::test]
@@ -809,6 +825,10 @@ async fn real_server() {
 
     let mut cluster = Cluster::new("real_server", "127.0.0");
     cluster.store = env::var("TEMPORAL_DATABASE").unwrap();
+    let metadata = cluster_metadata(&cluster.store);
+    println!("real_server: {metadata:?}");
+    assert!(metadata.use_cluster_id_membership);
+    cluster.settings = json!({"cluster_id": metadata.cluster_id});
     let mut rust = cluster.start(Rust, "history", 2).await;
     let both = BTreeSet::from([SERVER_HISTORY.to_owned(), rust.address()]);
     wait("the frontend sees both hosts", async || {
