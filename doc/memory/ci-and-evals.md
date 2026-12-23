@@ -53,6 +53,9 @@ New scenarios go into `evals/internal/scenarios`.
   row, and the losers exit with `failed to initialize current cluster metadata`
   (https://github.com/auenkr/temporal-rs/actions/runs/51399288981). The harness waits for the first
   service before it starts the others.
+- The gRPC health check names of history, matching and worker are not their service names: Go registers
+  `temporal.api.workflowservice.v1.HistoryService`, `...MatchingService` and `...WorkerService`.
+  Rust must register the same names.
 - Pushes made with `GITHUB_TOKEN` do not trigger workflows, so `lock.yml` dispatches CI and evals.
 - A workflow can only be dispatched on a branch that contains its file; rebase older branches first.
 - On `main`, a running workflow is not cancelled by a newer push, but a queued one is replaced. A
