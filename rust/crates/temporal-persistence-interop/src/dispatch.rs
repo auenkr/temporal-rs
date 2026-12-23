@@ -82,13 +82,11 @@ pub fn members_request(a: Go<'_>) -> GetClusterMembersRequest {
     let address = a.str("RPCAddressEquals");
     GetClusterMembersRequest {
         last_heartbeat_within: (within > 0).then(|| Duration::from_nanos(within)),
-        rpc_address_equals: (!address.is_empty())
-            .then(|| address.parse().expect("IP address")),
+        rpc_address_equals: (!address.is_empty()).then(|| address.parse().expect("IP address")),
         host_id_equals: (!host_id.is_empty()).then_some(host_id),
         role_equals: role(a.i64("RoleEquals")),
         // Go's zero time is in the year 1.
-        session_started_after: (started.timestamp() > -62_135_596_800)
-            .then_some(started),
+        session_started_after: (started.timestamp() > -62_135_596_800).then_some(started),
         next_page_token: a.bytes("NextPageToken"),
         page_size: a.i32("PageSize"),
     }
