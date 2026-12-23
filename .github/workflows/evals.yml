@@ -55,6 +55,7 @@ jobs:
           # Always on main, and when somebody starts the evals by hand.
           ALWAYS: ${{ github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && !inputs.only_if_needed) }}
         run: |
+          set -o pipefail
           if [ "$ALWAYS" = true ]; then
             echo "needed=true" >> "$GITHUB_OUTPUT"
           else
