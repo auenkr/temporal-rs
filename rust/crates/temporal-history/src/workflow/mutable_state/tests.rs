@@ -73,7 +73,11 @@ impl Shard for TestShard {
     }
 
     fn cluster_name_for_failover_version(&self, _: bool, version: i64) -> String {
-        let cluster = if version % 10 == 2 { "standby" } else { "active" };
+        let cluster = if version % 10 == 2 {
+            "standby"
+        } else {
+            "active"
+        };
         cluster.to_owned()
     }
 

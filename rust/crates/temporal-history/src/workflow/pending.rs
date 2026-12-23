@@ -10,8 +10,7 @@ use prost::Message;
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::persistence::v1::{
-    ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo,
-    VersionedTransition,
+    ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo, VersionedTransition,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
