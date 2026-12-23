@@ -19,10 +19,7 @@ pub enum QueueVersion {
     /// The second generation of versioning.
     BuildId(Arc<str>),
     /// A pinned queue of a worker deployment version.
-    Deployment {
-        name: Arc<str>,
-        build_id: Arc<str>,
-    },
+    Deployment { name: Arc<str>, build_id: Arc<str> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -147,7 +144,10 @@ impl QueueKey {
             QueueVersion::Unversioned => self.partition.rpc_name(),
             QueueVersion::VersionSet(set) => format!("{NON_ROOT_PREFIX}{name}/{set}:{id}"),
             QueueVersion::BuildId(build_id) => {
-                format!("{NON_ROOT_PREFIX}{name}/{}#{id}", URL_SAFE.encode(&**build_id))
+                format!(
+                    "{NON_ROOT_PREFIX}{name}/{}#{id}",
+                    URL_SAFE.encode(&**build_id)
+                )
             }
             QueueVersion::Deployment {
                 name: deployment,
@@ -185,7 +185,10 @@ mod tests {
         );
 
         let queue = TaskQueue::new_unchecked("ns", "tq", TaskQueueType::Workflow);
-        assert_eq!(QueueKey::unversioned(queue.sticky("s")).persistence_name(), "s");
+        assert_eq!(
+            QueueKey::unversioned(queue.sticky("s")).persistence_name(),
+            "s"
+        );
         let name = "/temporal-sys/worker-commands/ns/key";
         let queue = TaskQueue::new_unchecked("ns", name, TaskQueueType::Nexus);
         let key = QueueKey::unversioned(queue.worker_commands());

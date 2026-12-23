@@ -350,8 +350,7 @@ fn check_assignment_rules(
     }
     // Without a fully-ramped rule the unversioned queue becomes the default, and its workers may
     // be gone already.
-    if require_fully_ramped
-        && !active_assignment_rules(&data.assignment_rules).any(is_fully_ramped)
+    if require_fully_ramped && !active_assignment_rules(&data.assignment_rules).any(is_fully_ramped)
     {
         return Err(Error::failed_precondition(
             "at least one fully-ramped assignment rule must exist (use force=true to bypass this requirement and set the unversioned queue as the default)",
@@ -690,9 +689,13 @@ mod tests {
         let mut current = VersioningData::default();
         let mut expected = Vec::new();
         // The last index is too large, which appends.
-        for (target, index, actual) in
-            [("1", 0, 0), ("2", 0, 0), ("3", 0, 0), ("4", 2, 2), ("5", 100, 4)]
-        {
+        for (target, index, actual) in [
+            ("1", 0, 0),
+            ("2", 0, 0),
+            ("3", 0, 0),
+            ("4", 2, 2),
+            ("5", 100, 4),
+        ] {
             current = insert(&current, 0, full(target), index, 10).unwrap();
             expected.insert(actual, stored(ramped(target, 100.0), 0, None));
             assert_eq!(current.assignment_rules, expected);
@@ -707,9 +710,15 @@ mod tests {
     #[test]
     fn insert_checks_the_rule() {
         let empty = VersioningData::default();
-        check_error(insert(&data(1, vec![], vec![]), 0, full("0"), 0, 9), TARGET_IN_SET);
+        check_error(
+            insert(&data(1, vec![], vec![]), 0, full("0"), 0, 9),
+            TARGET_IN_SET,
+        );
         let redirects = data(0, vec![], vec![stored_redirect("0", "1", 0, None)]);
-        check_error(insert(&redirects, 0, ramped("0", 10.0), 0, 9), PARTIAL_IS_SOURCE);
+        check_error(
+            insert(&redirects, 0, ramped("0", 10.0), 0, 9),
+            PARTIAL_IS_SOURCE,
+        );
         assert!(insert(&redirects, 0, full("0"), 0, 9).is_ok());
         check_error(insert(&empty, 0, full("0"), -1, 9), "cannot be negative");
         for ramp in [-1.0, 101.0, f32::NAN] {
@@ -746,9 +755,8 @@ mod tests {
         assert_eq!(current.assignment_rules, expected);
 
         for index in [-1, 3] {
-            let message = format!(
-                "rule index {index} is out of bounds for assignment rule list of length 3"
-            );
+            let message =
+                format!("rule index {index} is out of bounds for assignment rule list of length 3");
             check_error(replace(&current, 4, full("5"), index, false), &message);
             check_error(delete(&current, 4, index, false), &message);
         }
@@ -1004,7 +1012,13 @@ mod tests {
         let forced = request("10", true);
         assert!(commit_build_id(&tick(1), &initial, &forced, false, NO_LIMIT).is_ok());
         check_error(
-            commit_build_id(&tick(1), &data(1, vec![], vec![]), &request("0", false), true, 9),
+            commit_build_id(
+                &tick(1),
+                &data(1, vec![], vec![]),
+                &request("0", false),
+                true,
+                9,
+            ),
             TARGET_IN_SET,
         );
         // 100 is replaced, so there are three again.

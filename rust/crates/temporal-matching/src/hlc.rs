@@ -116,6 +116,9 @@ mod tests {
     #[test]
     fn converts_to_nanos() {
         assert_eq!(unix_nanos(None), 0);
-        assert_eq!(unix_nanos(Some(&c(946_684_799_999, 0, 0))), 946_684_799_999_000_000);
+        assert_eq!(
+            unix_nanos(Some(&c(946_684_799_999, 0, 0))),
+            946_684_799_999_000_000
+        );
     }
 }

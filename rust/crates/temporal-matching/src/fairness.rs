@@ -90,8 +90,14 @@ mod tests {
         assert_eq!(effective_weight(&overrides, None), 1.0);
         assert_eq!(effective_weight(&overrides, Some(&priority("a", 2.0))), 5.0);
         assert_eq!(effective_weight(&overrides, Some(&priority("b", 2.0))), 2.0);
-        assert_eq!(effective_weight(&overrides, Some(&priority("b", -2.0))), 1.0);
-        assert_eq!(effective_weight(&overrides, Some(&priority("b", 1e-9))), MIN_WEIGHT);
+        assert_eq!(
+            effective_weight(&overrides, Some(&priority("b", -2.0))),
+            1.0
+        );
+        assert_eq!(
+            effective_weight(&overrides, Some(&priority("b", 1e-9))),
+            MIN_WEIGHT
+        );
         assert_eq!(stride(1.0), 1000);
         assert_eq!(stride(1e9), 1);
     }
@@ -131,8 +137,12 @@ mod tests {
         let set = w([("a", 3.0), ("c", 4.0)]);
         let error = merge_weight_overrides(&w([("e", 1.0), ("b", 2.0)]), &set, &keys(["b"]), 2);
         assert!(matches!(error, Err(Error::InvalidArgument(_))));
-        let merged =
-            merge_weight_overrides(&w([("a", 1.0), ("b", 2.0)]), &w([("c", 5.0)]), &keys(["b"]), 2);
+        let merged = merge_weight_overrides(
+            &w([("a", 1.0), ("b", 2.0)]),
+            &w([("c", 5.0)]),
+            &keys(["b"]),
+            2,
+        );
         assert_eq!(merged, Ok(w([("a", 1.0), ("c", 5.0)])));
     }
 

@@ -153,7 +153,13 @@ mod tests {
     #[test]
     fn top_k() {
         let mut m = MapCounter::new(3);
-        for (key, n) in [("low1", 1), ("low2", 2), ("mid", 5), ("high1", 10), ("high2", 8)] {
+        for (key, n) in [
+            ("low1", 1),
+            ("low2", 2),
+            ("mid", 5),
+            ("high1", 10),
+            ("high2", 8),
+        ] {
             m.get_pass(key, 0, n);
         }
         assert_top(&m, &[("high1", 10), ("high2", 8), ("mid", 5)]);
@@ -187,7 +193,13 @@ mod tests {
         }
         assert_top(
             &m,
-            &[("key95", 95), ("key96", 96), ("key97", 97), ("key98", 98), ("key99", 99)],
+            &[
+                ("key95", 95),
+                ("key96", 96),
+                ("key97", 97),
+                ("key98", 98),
+                ("key99", 99),
+            ],
         );
     }
 

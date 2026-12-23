@@ -534,11 +534,13 @@ pub(crate) mod tests {
         compatible: &str,
         make_set_default: bool,
     ) -> UpdateWorkerBuildIdCompatibilityRequest {
-        request(Operation::AddNewCompatibleBuildId(AddNewCompatibleVersion {
-            new_build_id: id.to_owned(),
-            existing_compatible_build_id: compatible.to_owned(),
-            make_set_default,
-        }))
+        request(Operation::AddNewCompatibleBuildId(
+            AddNewCompatibleVersion {
+                new_build_id: id.to_owned(),
+                existing_compatible_build_id: compatible.to_owned(),
+                make_set_default,
+            },
+        ))
     }
 
     fn promote_set(id: &str) -> UpdateWorkerBuildIdCompatibilityRequest {
@@ -660,8 +662,7 @@ pub(crate) mod tests {
     fn limits() {
         let data = initial_data(10, tick(0));
         for (sets, build_ids) in [(10, 0), (0, 10)] {
-            let result =
-                update_version_sets(&tick(0), &data, &new_default("10"), sets, build_ids);
+            let result = update_version_sets(&tick(0), &data, &new_default("10"), sets, build_ids);
             assert!(matches!(result, Err(Error::FailedPrecondition(_))));
         }
         assert!(update_version_sets(&tick(0), &data, &new_default("10"), 11, 11).is_ok());
@@ -734,7 +735,10 @@ pub(crate) mod tests {
             ),
         ];
         for result in invalid {
-            assert!(matches!(result, Err(Error::InvalidArgument(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "{result:?}"
+            );
         }
         for request in [
             new_compatible("9.1", "9", false),
@@ -839,9 +843,8 @@ pub(crate) mod tests {
                 .map(|s| s.build_ids.iter().map(|b| b.id.clone()).collect())
                 .collect()
         };
-        let default_clock = |set: &CompatibleVersionSet| {
-            set.build_ids.last().unwrap().became_default_timestamp
-        };
+        let default_clock =
+            |set: &CompatibleVersionSet| set.build_ids.last().unwrap().became_default_timestamp;
 
         let merged = update(tick(10), &initial, &merge_sets("1", "2")).unwrap();
         // The queue default is unchanged, and 1 is the default of the merged set.
@@ -924,7 +927,10 @@ pub(crate) mod tests {
             check_sticky_add(&data, "0"),
             Err(Error::StickyWorkerUnavailable)
         );
-        assert!(matches!(check_sticky_add(&data, ""), Err(Error::Internal(_))));
+        assert!(matches!(
+            check_sticky_add(&data, ""),
+            Err(Error::Internal(_))
+        ));
     }
 
     /// A set whose ID is `set_id` and whose default time is that of its last build ID.

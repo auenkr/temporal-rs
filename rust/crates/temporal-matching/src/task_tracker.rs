@@ -137,7 +137,10 @@ mod tests {
 
     #[track_caller]
     fn close(want: f32, got: f32, epsilon: f32) {
-        assert!((want - got).abs() <= want.abs() * epsilon, "want {want}, got {got}");
+        assert!(
+            (want - got).abs() <= want.abs() * epsilon,
+            "want {want}, got {got}"
+        );
     }
 
     #[test]

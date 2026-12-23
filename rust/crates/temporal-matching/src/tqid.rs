@@ -273,7 +273,9 @@ impl Partition {
                 "invalid task queue partition branching degree",
             ));
         }
-        Ok(self.task_queue.partition((self.id() + degree - 1) / degree - 1))
+        Ok(self
+            .task_queue
+            .partition((self.id() + degree - 1) / degree - 1))
     }
 }
 
@@ -359,7 +361,11 @@ mod tests {
     fn worker_commands_from_proto() {
         let name = "/temporal-sys/worker-commands/ns/key";
         let parse = |name: &str, task_type| {
-            Partition::from_proto(&proto(name, TaskQueueKind::WorkerCommands, ""), NS, task_type)
+            Partition::from_proto(
+                &proto(name, TaskQueueKind::WorkerCommands, ""),
+                NS,
+                task_type,
+            )
         };
         let p = parse(name, TaskQueueType::Nexus).unwrap();
         assert_eq!(p.proto_kind(), TaskQueueKind::WorkerCommands);
@@ -392,7 +398,10 @@ mod tests {
         assert_eq!(p.id(), 23);
         assert_eq!(p.rpc_name(), "/_sys/my-basic-tq-name/23");
         assert!(p.is_child());
-        assert_eq!(p.key(), key("my-basic-tq-name", 23, TaskQueueType::Workflow));
+        assert_eq!(
+            p.key(),
+            key("my-basic-tq-name", 23, TaskQueueType::Workflow)
+        );
         assert_eq!(p.parent(5).unwrap().id(), 4);
         assert_eq!(p.parent(32).unwrap().id(), 0);
         assert_eq!(p.metric_tag(false), "__normal__");

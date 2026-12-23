@@ -84,7 +84,12 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
 
-    fn counter(map_limit: usize, width: usize, depth: usize, grow: Option<GrowParams>) -> HybridCounter {
+    fn counter(
+        map_limit: usize,
+        width: usize,
+        depth: usize,
+        grow: Option<GrowParams>,
+    ) -> HybridCounter {
         let sketch = SketchParams {
             width,
             depth,
@@ -120,7 +125,11 @@ mod tests {
         assert!(h.sketch.is_some());
         assert_eq!(
             top(&h),
-            [("high".into(), 10), ("mid".into(), 5), ("trigger".into(), 3)]
+            [
+                ("high".into(), 10),
+                ("mid".into(), 5),
+                ("trigger".into(), 3)
+            ]
         );
     }
 

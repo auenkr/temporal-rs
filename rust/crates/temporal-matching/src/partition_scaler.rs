@@ -319,7 +319,8 @@ impl PartitionScaler for SimplePartitionScaler {
         state.add_target = add_target;
 
         let mut reserved = BitSet(std::mem::take(&mut state.backlog_target));
-        let mut target = add_target + backlog_target(&settings, input.backlog_counts, &mut reserved);
+        let mut target =
+            add_target + backlog_target(&settings, input.backlog_counts, &mut reserved);
         state.backlog_target = reserved.0;
 
         // All minimums apply before all maximums, so a maximum wins a conflict.
@@ -740,7 +741,10 @@ mod tests {
         }
         let decision = h.tick(500);
         let text = reason(&decision);
-        assert!(text.starts_with("held between downs[0] (20s) rate="), "{text}");
+        assert!(
+            text.starts_with("held between downs[0] (20s) rate="),
+            "{text}"
+        );
         assert!(text.contains(" and ups[1] (10s) rate="), "{text}");
         assert!(text.ends_with(&format!(" wants={}", h.target)), "{text}");
 

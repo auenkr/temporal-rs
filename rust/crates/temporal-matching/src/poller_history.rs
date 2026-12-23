@@ -83,7 +83,9 @@ mod tests {
 
     fn identities<T>(history: &mut PollerHistory<T>, now: i64, earliest: i64) -> Vec<String> {
         let pollers = history.pollers(now, earliest);
-        pollers.map(|(identity, _, _)| identity.to_owned()).collect()
+        pollers
+            .map(|(identity, _, _)| identity.to_owned())
+            .collect()
     }
 
     #[test]
@@ -103,7 +105,10 @@ mod tests {
         h.update(1, "a", 1);
         h.update(2, "b", 2);
         h.update(3, "a", 3);
-        assert_eq!(h.pollers(3, 0).collect::<Vec<_>>(), [("a", 3, &3), ("b", 2, &2)]);
+        assert_eq!(
+            h.pollers(3, 0).collect::<Vec<_>>(),
+            [("a", 3, &3), ("b", 2, &2)]
+        );
         assert_eq!(identities(&mut h, 3, 2), ["a"]);
     }
 

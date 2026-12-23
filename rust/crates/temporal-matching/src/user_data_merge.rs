@@ -299,10 +299,7 @@ mod tests {
         let routed = |r| user_data(&[("d", deployment(Some(r), &[]))]);
         let versioned = |v| user_data(&[("d", deployment(None, &[("build", v)]))]);
         for (base, other) in [
-            (
-                routed(routing(6, "base")),
-                routed(routing(5, "other")),
-            ),
+            (routed(routing(6, "base")), routed(routing(5, "other"))),
             (
                 versioned(version(6, Current)),
                 versioned(version(5, Ramping)),
