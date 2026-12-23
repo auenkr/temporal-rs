@@ -100,12 +100,7 @@ pub fn log(input: &Json) -> Json {
         line,
         "${1}TIME",
     );
-    replace(
-        r#"("logging-call-at": ?)"[^"]*""#,
-        &line,
-        r#"${1}"PLACE""#,
-    )
-    .into()
+    replace(r#"("logging-call-at": ?)"[^"]*""#, &line, r#"${1}"PLACE""#).into()
 }
 
 type Recording = (String, String, String, String, Json, Vec<(String, String)>);
