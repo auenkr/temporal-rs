@@ -1,0 +1,7 @@
+//! Private stand-ins for shared Go packages that other crates own and that are not on main yet.
+//! Each one follows the interface of its replacement, so that removing it only changes imports.
+//! `doc/memory/history.md` lists them.
+
+pub(crate) mod payload;
+pub(crate) mod version_history;
+pub(crate) mod worker_versioning;
