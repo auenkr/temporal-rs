@@ -193,7 +193,9 @@ impl Stores {
         let name = a.str("ClusterName");
         match method {
             "ListClusterMetadata" => {
-                let response = store.list_cluster_metadata(&a.page("NextPageToken")).await?;
+                let response = store
+                    .list_cluster_metadata(&a.page("NextPageToken"))
+                    .await?;
                 let clusters = response.cluster_metadata.iter().map(cluster_metadata);
                 Ok(json!({
                     "ClusterMetadata": clusters.collect::<Value>(),
@@ -547,9 +549,7 @@ impl Stores {
                     .await?;
                 Ok(json!({ "Messages": queue_messages(&messages), "Token": bytes(&token) }))
             }
-            "DeleteMessageFromDLQ" => {
-                done(queue.delete_message_from_dlq(a.i64("MessageID")).await)
-            }
+            "DeleteMessageFromDLQ" => done(queue.delete_message_from_dlq(a.i64("MessageID")).await),
             "RangeDeleteMessagesFromDLQ" => {
                 done(queue.range_delete_messages_from_dlq(first, last).await)
             }
@@ -624,9 +624,11 @@ impl Stores {
                 let result = store.create_or_update_nexus_endpoint(table_version, &endpoint);
                 done(result.await)
             }
-            "DeleteNexusEndpoint" => {
-                done(store.delete_nexus_endpoint(table_version, a.str("ID")).await)
-            }
+            "DeleteNexusEndpoint" => done(
+                store
+                    .delete_nexus_endpoint(table_version, a.str("ID"))
+                    .await,
+            ),
             "GetNexusEndpoint" => Ok(nexus_endpoint(
                 &store.get_nexus_endpoint(a.str("ID")).await?,
             )),
@@ -698,9 +700,10 @@ async fn task(store: &dyn TaskStore, method: &str, a: Go<'_>) -> Result<Value> {
                 page_token: a.bytes("PageToken"),
             };
             let response = store.list_task_queue(&request).await?;
-            let items = response.items.iter().map(
-                |i| json!({ "TaskQueue": blob(&i.task_queue_info), "RangeID": i.range_id }),
-            );
+            let items = response
+                .items
+                .iter()
+                .map(|i| json!({ "TaskQueue": blob(&i.task_queue_info), "RangeID": i.range_id }));
             Ok(json!({
                 "Items": items.collect::<Value>(),
                 "NextPageToken": bytes(&response.next_page_token),
@@ -805,11 +808,7 @@ async fn task(store: &dyn TaskStore, method: &str, a: Go<'_>) -> Result<Value> {
 }
 
 /// Answers with the output fields even if the update failed, since Go callers read them then too.
-async fn update_user_data(
-    store: &dyn TaskStore,
-    namespace_id: String,
-    a: Go<'_>,
-) -> Result<Value> {
+async fn update_user_data(store: &dyn TaskStore, namespace_id: String, a: Go<'_>) -> Result<Value> {
     let updates = a.object("Updates").map(|(name, u)| {
         let update = TaskQueueUserDataUpdate {
             version: u.i64("Version"),
