@@ -55,46 +55,94 @@ const IDENTITIES: &[(&str, Identity)] = {
     &[
         ("temporal.api.common.v1.Link", Whole),
         ("temporal.api.common.v1.Payload", Whole),
-        ("temporal.api.common.v1.Payload.ExternalPayloadDetails", Whole),
+        (
+            "temporal.api.common.v1.Payload.ExternalPayloadDetails",
+            Whole,
+        ),
         ("temporal.api.rules.v1.WorkflowRuleAction", Whole),
         ("temporal.api.version.v1.Alert", Whole),
         // run_id, build_id, binary_checksum
         ("temporal.api.workflow.v1.ResetPointInfo", Key(&[2, 7, 1])),
         // version
-        ("temporal.server.api.deployment.v1.DeploymentVersionData", Key(&[1])),
+        (
+            "temporal.server.api.deployment.v1.DeploymentVersionData",
+            Key(&[1]),
+        ),
         // branch_token
         ("temporal.server.api.history.v1.VersionHistory", Key(&[1])),
         // version, of which a history has one item
-        ("temporal.server.api.history.v1.VersionHistoryItem", Key(&[2])),
+        (
+            "temporal.server.api.history.v1.VersionHistoryItem",
+            Key(&[2]),
+        ),
         // rule and create_timestamp; only delete_timestamp changes
-        ("temporal.server.api.persistence.v1.AssignmentRule", Key(&[1, 2])),
-        ("temporal.server.api.persistence.v1.RedirectRule", Key(&[1, 2])),
+        (
+            "temporal.server.api.persistence.v1.AssignmentRule",
+            Key(&[1, 2]),
+        ),
+        (
+            "temporal.server.api.persistence.v1.RedirectRule",
+            Key(&[1, 2]),
+        ),
         // id
         ("temporal.server.api.persistence.v1.BuildId", Key(&[1])),
         // versioned_transition and versioned_transition_offset
-        ("temporal.server.api.persistence.v1.ChasmComponentAttributes.Task", Key(&[5, 6])),
+        (
+            "temporal.server.api.persistence.v1.ChasmComponentAttributes.Task",
+            Key(&[5, 6]),
+        ),
         // set_ids, of which the first never changes
-        ("temporal.server.api.persistence.v1.CompatibleVersionSet", Key(&[1])),
+        (
+            "temporal.server.api.persistence.v1.CompatibleVersionSet",
+            Key(&[1]),
+        ),
         ("temporal.server.api.persistence.v1.FailoverStatus", Whole),
         ("temporal.server.api.persistence.v1.FairnessKeyCount", Whole),
-        ("temporal.server.api.persistence.v1.HistoryBranchRange", Whole),
+        (
+            "temporal.server.api.persistence.v1.HistoryBranchRange",
+            Whole,
+        ),
         ("temporal.server.api.taskqueue.v1.LimiterRef", Whole),
-        ("temporal.server.api.persistence.v1.OutboundTaskPredicateAttributes.Group", Whole),
+        (
+            "temporal.server.api.persistence.v1.OutboundTaskPredicateAttributes.Group",
+            Whole,
+        ),
         ("temporal.server.api.persistence.v1.Predicate", Whole),
-        ("temporal.server.api.persistence.v1.QueueSlicePredicateGroup", Whole),
+        (
+            "temporal.server.api.persistence.v1.QueueSlicePredicateGroup",
+            Whole,
+        ),
         ("temporal.server.api.persistence.v1.QueueSliceRange", Whole),
         ("temporal.server.api.persistence.v1.QueueSliceScope", Whole),
-        ("temporal.server.api.persistence.v1.ReplicationTaskInfo", Whole),
+        (
+            "temporal.server.api.persistence.v1.ReplicationTaskInfo",
+            Whole,
+        ),
         ("temporal.server.api.persistence.v1.StateMachineKey", Whole),
-        ("temporal.server.api.persistence.v1.StateMachineTaskInfo", Whole),
+        (
+            "temporal.server.api.persistence.v1.StateMachineTaskInfo",
+            Whole,
+        ),
         // deadline
-        ("temporal.server.api.persistence.v1.StateMachineTimerGroup", Key(&[2])),
-        ("temporal.server.api.persistence.v1.StateMachineTombstone", Whole),
-        ("temporal.server.api.persistence.v1.StateMachineTombstoneBatch", Whole),
+        (
+            "temporal.server.api.persistence.v1.StateMachineTimerGroup",
+            Key(&[2]),
+        ),
+        (
+            "temporal.server.api.persistence.v1.StateMachineTombstone",
+            Whole,
+        ),
+        (
+            "temporal.server.api.persistence.v1.StateMachineTombstoneBatch",
+            Whole,
+        ),
         // key
         ("temporal.server.api.persistence.v1.SubqueueInfo", Key(&[1])),
         // namespace_failover_version
-        ("temporal.server.api.persistence.v1.VersionedTransition", Key(&[1])),
+        (
+            "temporal.server.api.persistence.v1.VersionedTransition",
+            Key(&[1]),
+        ),
         ("temporal.api.worker.v1.WorkerCommand", Whole),
     ]
 };
@@ -508,8 +556,7 @@ fn carry_elements<'a>(
         let key = element_key(element, fields)?;
         let mut continued = None;
         for position in &candidates {
-            if element_key(new[*position], fields)? == key
-                && continued.replace(*position).is_some()
+            if element_key(new[*position], fields)? == key && continued.replace(*position).is_some()
             {
                 return Err(conflict());
             }
@@ -526,7 +573,12 @@ fn carry_elements<'a>(
 fn element_key<'a>(element: &'a [u8], fields: &[u32]) -> Result<Vec<&'a [u8]>> {
     fields
         .iter()
-        .map(|number| Ok(values(element, *number)?.first().copied().unwrap_or_default()))
+        .map(|number| {
+            Ok(values(element, *number)?
+                .first()
+                .copied()
+                .unwrap_or_default())
+        })
         .collect()
 }
 
@@ -709,7 +761,10 @@ mod tests {
             assert!(elements.contains(&message), "{name} is not persisted");
             if let Identity::Key(fields) = identity {
                 for number in *fields {
-                    assert!(schema.messages[message].fields.contains_key(number), "{name}");
+                    assert!(
+                        schema.messages[message].fields.contains_key(number),
+                        "{name}"
+                    );
                 }
             }
         }

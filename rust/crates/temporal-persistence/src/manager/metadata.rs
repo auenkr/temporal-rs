@@ -330,10 +330,22 @@ mod tests {
             })
         };
         let failures = [
-            (Err(PersistenceError::Unavailable("down".into())), ErrorKind::Unavailable),
-            (Err(PersistenceError::DeadlineExceeded("late".into())), ErrorKind::DeadlineExceeded),
-            (Err(PersistenceError::Timeout("late".into())), ErrorKind::Unknown),
-            (Err(PersistenceError::NotFound("other".into())), ErrorKind::NotFound),
+            (
+                Err(PersistenceError::Unavailable("down".into())),
+                ErrorKind::Unavailable,
+            ),
+            (
+                Err(PersistenceError::DeadlineExceeded("late".into())),
+                ErrorKind::DeadlineExceeded,
+            ),
+            (
+                Err(PersistenceError::Timeout("late".into())),
+                ErrorKind::Unknown,
+            ),
+            (
+                Err(PersistenceError::NotFound("other".into())),
+                ErrorKind::NotFound,
+            ),
             // Does not decode, and has no info.
             (row(&[0xff]), ErrorKind::Unknown),
             (row(&[]), ErrorKind::Internal),

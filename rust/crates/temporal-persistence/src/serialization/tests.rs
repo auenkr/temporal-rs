@@ -247,7 +247,13 @@ fn growing_histories_keep_unknown_fields() {
     stored.version_histories.as_mut().unwrap().histories[0].items = changed;
     stored.transition_history[1].transition_count = 7;
     let written = stored.to_blob().unwrap();
-    for text in ["item 1", "item 11", "history", "transition 1", "transition 11"] {
+    for text in [
+        "item 1",
+        "item 11",
+        "history",
+        "transition 1",
+        "transition 11",
+    ] {
         assert_eq!(count(&written, text), 1, "{text}");
     }
 
