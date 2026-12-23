@@ -78,7 +78,7 @@ impl<'a> Go<'a> {
             .map(|(k, v)| (k, Go(v)))
     }
 
-    fn map<K: FromStr<Err: Debug> + Ord, V>(
+    pub fn map<K: FromStr<Err: Debug> + Ord, V>(
         self,
         key: &str,
         value: impl Fn(Go<'a>) -> V,
@@ -92,7 +92,7 @@ impl<'a> Go<'a> {
         self.map(key, Go::to_blob)
     }
 
-    fn keys<K: FromStr<Err: Debug> + Ord>(self, key: &str) -> BTreeSet<K> {
+    pub fn keys<K: FromStr<Err: Debug> + Ord>(self, key: &str) -> BTreeSet<K> {
         self.object(key)
             .map(|(k, _)| k.parse().expect(key))
             .collect()
@@ -134,8 +134,11 @@ impl<'a> Go<'a> {
     }
 
     pub fn task_key(self, key: &str) -> Key {
-        let key = self.get(key);
-        Key::new(key.time("FireTime"), key.i64("TaskID"))
+        self.get(key).to_task_key()
+    }
+
+    pub fn to_task_key(self) -> Key {
+        Key::new(self.time("FireTime"), self.i64("TaskID"))
     }
 
     pub fn page(self, token: &str) -> PageRequest {
@@ -312,7 +315,7 @@ impl<'a> Go<'a> {
     }
 }
 
-fn category(text: &str) -> Category {
+pub fn category(text: &str) -> Category {
     let name = text.split('(').next().unwrap_or_default();
     [
         Category::TRANSFER,
