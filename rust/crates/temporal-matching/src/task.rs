@@ -141,12 +141,15 @@ pub struct NexusTask {
     pub request: DispatchNexusTaskRequest,
 }
 
+type OnFinished = Box<dyn FnOnce(&Task, TaskResponse) + Send>;
+type OnSuccess = Box<dyn FnOnce(&Task) + Send>;
+
 /// Gets the response of a task exactly once.
 enum Finisher {
     /// Somebody waits for the task.
     Reply(oneshot::Sender<TaskResponse>),
     /// The backlog that the task comes from.
-    Backlog(Box<dyn FnOnce(&Task, TaskResponse) + Send>),
+    Backlog(OnFinished),
 }
 
 /// Where a task is, for its backlog to take it back.
@@ -409,7 +412,7 @@ pub struct MatchedTask {
     task: Arc<Task>,
     tx: Option<Tx>,
     call: Option<CallContext>,
-    on_success: Option<Box<dyn FnOnce(&Task) + Send>>,
+    on_success: Option<OnSuccess>,
     is_finished: bool,
 }
 
@@ -504,7 +507,7 @@ impl Drop for MatchedTask {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
+    use prost::bytes::Bytes;
     use prost::Message;
     use temporal_common::clock::EventTimeSource;
     use temporal_proto::temporal::server::api::persistence::v1::{
