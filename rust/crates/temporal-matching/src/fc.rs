@@ -25,6 +25,8 @@ use crate::error::Error;
 use crate::limiter::Params;
 
 pub use readiness::Readiness;
+#[cfg(test)]
+pub(crate) use tests::local_only;
 pub use tx::Tx;
 
 /// The most limiters a task can have. More than that are ignored.

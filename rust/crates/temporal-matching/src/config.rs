@@ -1,0 +1,130 @@
+//! The dynamic configuration of a task queue. Port of `taskQueueConfig` in `config.go`.
+//!
+//! Every call reads the latest value.
+
+use std::sync::Arc;
+
+use temporal_common::go::Duration;
+use temporal_common::tqid::TaskQueue as TaskQueueId;
+use temporal_dynamicconfig::{Collection, Global, Property, TaskQueue, keys};
+use temporal_proto::temporal::api::enums::v1::TaskQueueType;
+
+/// The most priority levels that can be configured.
+pub const MAX_PRIORITY_LEVELS: i32 = 60;
+
+macro_rules! task_queue_settings {
+    ($($(#[$doc:meta])* $name:ident: $type:ty = $key:ident;)*) => {
+        #[derive(Debug, Clone)]
+        struct Settings {
+            $($name: Property<$type, TaskQueue>,)*
+        }
+
+        impl Settings {
+            fn new(collection: &Arc<Collection>) -> Self {
+                Self { $($name: keys::$key.get(collection),)* }
+            }
+        }
+
+        impl QueueConfig {
+            $($(#[$doc])* pub fn $name(&self) -> $type {
+                self.settings.$name.value((&self.namespace, &self.task_queue, self.task_type))
+            })*
+        }
+    };
+}
+
+/// The settings for one task queue.
+#[derive(Debug, Clone)]
+pub struct QueueConfig {
+    namespace: Arc<str>,
+    task_queue: Arc<str>,
+    task_type: TaskQueueType,
+    settings: Settings,
+    query_poller_unavailable_window: Property<Duration, Global>,
+}
+
+task_queue_settings! {
+    /// The age up to which a backlog does not prevent sync match and forwarding.
+    backlog_negligible_age: Duration = MATCHING_BACKLOG_NEGLIGIBLE_AGE;
+    /// How long after the last poll to forward despite a backlog.
+    max_wait_for_poller_before_forward: Duration = MATCHING_MAX_WAIT_FOR_POLLER_BEFORE_FWD;
+    backlog_task_forward_timeout: Duration = MATCHING_BACKLOG_TASK_FORWARD_TIMEOUT;
+    forwarder_max_outstanding_polls: i64 = MATCHING_FORWARDER_MAX_OUTSTANDING_POLLS;
+    forwarder_max_outstanding_tasks: i64 = MATCHING_FORWARDER_MAX_OUTSTANDING_TASKS;
+    forwarder_max_rate_per_second: f64 = MATCHING_FORWARDER_MAX_RATE_PER_SECOND;
+    configured_max_children_per_node: i64 = MATCHING_FORWARDER_MAX_CHILDREN_PER_NODE;
+    forward_poll_retry_max_interval: Duration = MATCHING_FORWARD_POLL_RETRY_MAX_INTERVAL;
+    priority_backlog_forwarding: bool = MATCHING_PRIORITY_BACKLOG_FORWARDING;
+    ephemeral_data_update_interval: Duration = MATCHING_EPHEMERAL_DATA_UPDATE_INTERVAL;
+    validator_batch_size: i64 = MATCHING_VALIDATOR_BATCH_SIZE;
+    validator_validation_threshold: Duration = MATCHING_VALIDATOR_VALIDATION_THRESHOLD;
+    emit_dispatch_latency_at_poll: bool = MATCHING_EMIT_TASK_DISPATCH_LATENCY_AT_POLL;
+    session_worker_queue_drain_max_rate_per_second: f64 =
+        MATCHING_SESSION_WORKER_QUEUE_DRAIN_MAX_RATE_PER_SECOND;
+    configured_priority_levels: i64 = MATCHING_PRIORITY_LEVELS;
+}
+
+impl QueueConfig {
+    pub fn new(collection: &Arc<Collection>, namespace: &str, task_queue: &TaskQueueId) -> Self {
+        Self {
+            namespace: namespace.into(),
+            task_queue: task_queue.name().into(),
+            task_type: TaskQueueType::try_from(task_queue.task_type())
+                .unwrap_or(TaskQueueType::Unspecified),
+            settings: Settings::new(collection),
+            query_poller_unavailable_window: keys::QUERY_POLLER_UNAVAILABLE_WINDOW.get(collection),
+        }
+    }
+
+    pub fn query_poller_unavailable_window(&self) -> Duration {
+        self.query_poller_unavailable_window.get()
+    }
+
+    /// The degree of the tree of partitions.
+    pub fn forwarder_max_children_per_node(&self) -> i64 {
+        self.configured_max_children_per_node().max(1)
+    }
+
+    pub fn priority_levels(&self) -> i32 {
+        self.configured_priority_levels()
+            .clamp(1, i64::from(MAX_PRIORITY_LEVELS)) as i32
+    }
+
+    /// The priority key of tasks without one: the middle of the levels.
+    pub fn default_priority_key(&self) -> i32 {
+        (self.priority_levels() + 1) / 2
+    }
+
+    /// Replaces an absent priority key with the default, and limits others to the levels.
+    pub fn clip_priority(&self, key: i32) -> i32 {
+        if key == 0 {
+            return self.default_priority_key();
+        }
+        key.clamp(1, self.priority_levels())
+    }
+}
+
+#[cfg(test)]
+impl QueueConfig {
+    /// The default configuration of an activity task queue.
+    pub(crate) fn for_test() -> Arc<Self> {
+        use temporal_common::tqid::TaskQueueFamily;
+        let task_queue =
+            TaskQueueFamily::unchecked("nsid", "tq").task_queue(TaskQueueType::Activity);
+        Arc::new(Self::new(&Collection::noop(), "nsname", &task_queue))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_priorities() {
+        let config = QueueConfig::for_test();
+        assert_eq!(config.priority_levels(), 5);
+        assert_eq!(config.default_priority_key(), 3);
+        let clipped = [-1, 0, 1, 4, 5, 6].map(|key| config.clip_priority(key));
+        assert_eq!(clipped, [1, 3, 1, 4, 5, 5]);
+    }
+}

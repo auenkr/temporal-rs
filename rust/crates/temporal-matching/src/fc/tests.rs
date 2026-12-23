@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use super::client::{BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse};
 use super::readiness::{Handle, LimiterKey, Notify};
 use super::*;
-use crate::clock::{EventTimeSource, RealTimeSource};
+use crate::clock::{EventTimeSource, RealTimeSource, TimeSource};
 use crate::error::Result;
 use crate::lock;
 
@@ -135,6 +135,11 @@ fn config() -> Config {
 
 fn with_client(client: Arc<TestClient>) -> Arc<Readiness> {
     Readiness::new(Arc::new(RealTimeSource), client, config())
+}
+
+/// For tests of other modules, which have no concurrency service.
+pub(crate) fn local_only(time: Arc<dyn TimeSource>) -> Arc<Readiness> {
+    Readiness::new(time, no_batches(), config())
 }
 
 /// For tests that control the time of limiters.
