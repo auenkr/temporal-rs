@@ -343,3 +343,6 @@ fn count_commands(request: &RespondWorkflowTaskCompletedRequest, count: impl Fn(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

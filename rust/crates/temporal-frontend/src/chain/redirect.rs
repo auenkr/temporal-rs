@@ -193,3 +193,6 @@ impl Chain {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

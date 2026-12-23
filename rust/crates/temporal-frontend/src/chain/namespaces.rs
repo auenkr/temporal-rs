@@ -10,7 +10,7 @@ use temporal_common::{
     error::{ErrorKind, ServiceError},
 };
 use temporal_dynamicconfig::{Collection, Global, Property, keys};
-use temporal_namespace::{CallbackId, Lookup, Namespace, Registry};
+use temporal_namespace::{CallbackId, Namespace, Registry};
 use temporal_proto::temporal::{
     api::{
         enums::v1::{NamespaceState, ReplicationState},
@@ -80,7 +80,7 @@ impl Namespaces {
     /// Workers may leave out the namespace if the request has a task token.
     pub async fn fill_in(&self, request: &mut dyn ApiRequest) -> Result<(), ServiceError> {
         if request.namespace() == Some("")
-            && let Some(namespace) = self.from_token(request).await?
+            && let Some(namespace) = self.token_namespace(request).await?
             && let Some(name) = request.namespace_mut()
         {
             namespace.name().clone_into(name);
@@ -124,11 +124,11 @@ impl Namespaces {
         &self,
         request: &dyn ApiRequest,
     ) -> Result<Option<Arc<Namespace>>, ServiceError> {
-        let Some(of_token) = self.from_token(request).await? else {
-            return self.from_request(request).await;
+        let Some(of_token) = self.token_namespace(request).await? else {
+            return self.named_namespace(request).await;
         };
         // The name does not have to be valid then.
-        if let Ok(Some(of_request)) = self.from_request(request).await
+        if let Ok(Some(of_request)) = self.named_namespace(request).await
             && of_request.id() != of_token.id()
             && self.enforce_token.get()
         {
@@ -139,7 +139,7 @@ impl Namespaces {
         Ok(Some(of_token))
     }
 
-    async fn from_token(
+    async fn token_namespace(
         &self,
         request: &dyn ApiRequest,
     ) -> Result<Option<Arc<Namespace>>, ServiceError> {
@@ -165,7 +165,7 @@ impl Namespaces {
     }
 
     /// `None` if the API does not need an existing namespace.
-    async fn from_request(
+    async fn named_namespace(
         &self,
         request: &dyn ApiRequest,
     ) -> Result<Option<Arc<Namespace>>, ServiceError> {
@@ -351,3 +351,6 @@ impl<'a> Rule<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

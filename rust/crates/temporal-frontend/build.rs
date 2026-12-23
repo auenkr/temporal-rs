@@ -20,6 +20,14 @@ const SERVICES: [&str; 3] = [
     "temporal.server.api.adminservice.v1.AdminService",
 ];
 
+/// The WorkflowService methods for the whole cluster.
+const WITHOUT_NAMESPACE: [&str; 4] = [
+    "GetClusterInfo",
+    "GetSystemInfo",
+    "GetSearchAttributes",
+    "ListNamespaces",
+];
+
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
     let pool = DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET)?;
@@ -138,6 +146,13 @@ fn request(
             oneof.name().to_upper_camel_case(),
             oneof.name(),
         );
+    }
+    // Interceptors need the namespace of every other WorkflowService request.
+    if method.parent_service().full_name() == SERVICES[0]
+        && !has("namespace", Kind::String)
+        && !WITHOUT_NAMESPACE.contains(&method.name())
+    {
+        return Err(format!("{} has no namespace", input.full_name()).into());
     }
     if has("namespace", Kind::String) {
         out.push_str(

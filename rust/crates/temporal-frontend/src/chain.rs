@@ -771,3 +771,8 @@ mod services {
 
     include!(concat!(env!("OUT_DIR"), "/services.rs"));
 }
+
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;

@@ -239,6 +239,7 @@ impl HostRateLimit {
         if UNLIMITED.contains(&method) {
             return Ok(());
         }
+        #[expect(deprecated)]
         let reachability = downcast::<DescribeTaskQueueRequest>(request)
             .is_some_and(|r| r.report_task_reachability);
         let api = if reachability {
@@ -498,3 +499,6 @@ impl ConcurrencyLimit {
         Ok(Some(slot))
     }
 }
+
+#[cfg(test)]
+mod tests;
