@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod checksum;
+mod external_payloads;
 pub mod mutable_state;
 pub mod pending;
 pub mod retry;

@@ -11,6 +11,7 @@ use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo,
+    VersionedTransition,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
@@ -113,10 +114,30 @@ impl<K: Ord, V> Tracked<K, V> {
         }
     }
 
+    /// Changes all items to write, without counting them as another change.
+    fn change_updated(&mut self, mut change: impl FnMut(&mut V)) {
+        for key in &self.updated {
+            if let Some(item) = self.items.get_mut(key) {
+                change(item);
+            }
+        }
+    }
+
     fn clear_changes(&mut self) {
         self.updated.clear();
         self.user_data_updated.clear();
         self.deleted.clear();
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> Tracked<K, V> {
+    /// The items to write and those to delete.
+    pub fn changes(&self) -> (BTreeMap<K, Stored<V>>, BTreeSet<K>) {
+        let updated = self
+            .updated()
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect();
+        (updated, self.deleted.clone())
     }
 }
 
@@ -283,6 +304,36 @@ impl Pending {
         self.released_limiters.clear();
     }
 
+    /// Records the state transition that changed items for other clusters. Like Go, does not count
+    /// it in the size.
+    pub fn stamp_transition(&mut self, transition: VersionedTransition) {
+        let transition = Some(transition);
+        self.activities
+            .stamp_user_data_updates(|ai| ai.last_update_versioned_transition = transition);
+        self.timers
+            .stamp_user_data_updates(|timer| timer.last_update_versioned_transition = transition);
+        self.children
+            .stamp_user_data_updates(|child| child.last_update_versioned_transition = transition);
+        self.request_cancels
+            .stamp_user_data_updates(|info| info.last_update_versioned_transition = transition);
+        self.signals
+            .stamp_user_data_updates(|info| info.last_update_versioned_transition = transition);
+    }
+
+    /// Marks the last transition of the items to write as unknown.
+    pub fn clear_transitions(&mut self) {
+        self.activities
+            .change_updated(|ai| ai.last_update_versioned_transition = None);
+        self.timers
+            .change_updated(|timer| timer.last_update_versioned_transition = None);
+        self.children
+            .change_updated(|child| child.last_update_versioned_transition = None);
+        self.request_cancels
+            .change_updated(|info| info.last_update_versioned_transition = None);
+        self.signals
+            .change_updated(|info| info.last_update_versioned_transition = None);
+    }
+
     /// Whether anything changed that other clusters must see.
     pub fn is_user_data_dirty(&self) -> bool {
         self.activities.is_user_data_dirty()
@@ -290,8 +341,11 @@ impl Pending {
             || self.children.is_user_data_dirty()
             || self.request_cancels.is_user_data_dirty()
             || self.signals.is_user_data_dirty()
-            || !self.signal_requests.updated.is_empty()
-            || !self.signal_requests.deleted.is_empty()
+            || self.are_signal_requests_dirty()
+    }
+
+    pub fn are_signal_requests_dirty(&self) -> bool {
+        !self.signal_requests.updated.is_empty() || !self.signal_requests.deleted.is_empty()
     }
 
     // Activities

@@ -19,14 +19,14 @@ fn own_namespace() -> NamespaceKey {
 }
 
 /// Provides the result of the lookup that every close needs.
-fn with_namespace(state: &mut MutableState) {
+pub(super) fn with_namespace(state: &mut MutableState) {
     let namespace = Arc::clone(&state.namespace);
     state
         .provide_namespace(own_namespace(), Ok(namespace))
         .unwrap();
 }
 
-fn complete_workflow(state: &mut MutableState) -> Result<HistoryEvent> {
+pub(super) fn complete_workflow(state: &mut MutableState) -> Result<HistoryEvent> {
     state.add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
         workflow_task_completed_event_id: 4,
         new_execution_run_id: "next".to_owned(),

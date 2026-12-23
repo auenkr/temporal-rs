@@ -10,12 +10,14 @@ mod close;
 mod external;
 mod options;
 mod pause;
+mod replication;
 mod start;
 mod sticky;
 mod tasks;
 #[cfg(test)]
 mod tests;
 mod timers;
+mod transaction;
 mod updates;
 mod versioning;
 mod workflow_task;
@@ -41,6 +43,7 @@ pub use temporal_namespace::Namespace;
 pub use self::activities::ActivityStart;
 pub use self::external::ExternalWorkflow;
 pub use self::sticky::StickyClearReason;
+pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
     ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,
     WorkflowTaskFailure, WorkflowTaskStart,
@@ -51,10 +54,14 @@ use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-use crate::shared::persistence::{Stored, WorkflowMutableState};
+pub use crate::shared::persistence::{
+    Stored, WorkflowEvents, WorkflowMutableState, WorkflowMutation, WorkflowSnapshot,
+};
 use crate::shared::version_history;
 use crate::tasks::{Category, Key, Task, WorkflowKey};
-use crate::time::{Duration, Time, from_proto_timestamp, to_proto_duration, to_proto_timestamp};
+use crate::time::{
+    Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
+};
 
 /// Request ID of a workflow task that has not started.
 const EMPTY_UUID: &str = "emptyUuid";
@@ -81,11 +88,15 @@ pub trait Shard: Send + Sync {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub maximum_event_batch_size_in_bytes: usize,
+    pub maximum_buffered_events_batch: usize,
+    pub maximum_buffered_events_size_in_bytes: usize,
     pub history_size_suggest_continue_as_new: i64,
     pub history_count_suggest_continue_as_new: i64,
     pub workflow_task_retry_max_interval: Duration,
     pub enable_workflow_task_stamp_increment_on_failure: bool,
     pub discard_speculative_workflow_task_maximum_events_count: i64,
+    /// Percentage of the written records that get a checksum.
+    pub checksum_generate_probability: i64,
     /// Percentage of the loaded records whose checksum is verified.
     pub checksum_verify_probability: i64,
     /// Checksums of records written before this time, in seconds since 1970, are ignored.
@@ -106,17 +117,26 @@ pub struct Settings {
     pub visibility_archival_configured: bool,
     pub archival_processor_archive_delay: Duration,
     pub retention_timer_jitter_duration: Duration,
+    /// Number of deleted items to remember for state-based replication.
+    pub tombstone_count_limit: usize,
+    /// Whether one replication task may cover several event batches.
+    pub replication_multiple_batches: bool,
+    pub enable_principal_propagation: bool,
+    pub external_payloads_enabled: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             maximum_event_batch_size_in_bytes: 0,
+            maximum_buffered_events_batch: 100,
+            maximum_buffered_events_size_in_bytes: 2 << 20,
             history_size_suggest_continue_as_new: 4 << 20,
             history_count_suggest_continue_as_new: 4096,
             workflow_task_retry_max_interval: Duration::from_mins(10),
             enable_workflow_task_stamp_increment_on_failure: false,
             discard_speculative_workflow_task_maximum_events_count: 10,
+            checksum_generate_probability: 0,
             checksum_verify_probability: 0,
             checksum_invalidate_before: 0,
             search_attributes_size_of_value_limit: 2048,
@@ -133,6 +153,10 @@ impl Default for Settings {
             visibility_archival_configured: false,
             archival_processor_archive_delay: Duration::from_mins(5),
             retention_timer_jitter_duration: Duration::from_mins(30),
+            tombstone_count_limit: 16,
+            replication_multiple_batches: false,
+            enable_principal_propagation: false,
+            external_payloads_enabled: true,
         }
     }
 }
@@ -161,7 +185,12 @@ pub struct MutableState {
     state_in_db: State,
     next_event_id_in_db: i64,
     db_record_version: i64,
+    versioned_transition_in_db: Option<VersionedTransition>,
     checksum: Option<Checksum>,
+    /// For the storage usage, together with the next field.
+    size_at_last_transaction: i64,
+    /// [`crate::time::ZERO`] before the first transaction.
+    last_transaction_time: Time,
 
     // Changes in the current transaction.
     visibility_updated: bool,
@@ -233,7 +262,10 @@ impl MutableState {
             state_in_db: State::Void,
             next_event_id_in_db: FIRST_EVENT_ID,
             db_record_version: 1,
+            versioned_transition_in_db: None,
             checksum: None,
+            size_at_last_transaction: 0,
+            last_transaction_time: crate::time::ZERO,
             visibility_updated: false,
             execution_state_updated: false,
             workflow_task_updated: false,
@@ -308,8 +340,10 @@ impl MutableState {
         );
         // The remaining fields are the same as for a new run.
         let new = Self::new(shard, settings, namespace, "", "", crate::time::ZERO);
-        Ok(Self {
+        let mut state = Self {
             base_size,
+            versioned_transition_in_db: execution_info.transition_history.last().copied(),
+            last_transaction_time: time_value(execution_info.last_update_time.as_ref()),
             execution_info,
             execution_state,
             pending,
@@ -321,7 +355,9 @@ impl MutableState {
             db_record_version,
             checksum,
             ..new
-        })
+        };
+        state.size_at_last_transaction = state.approximate_persisted_size();
+        Ok(state)
     }
 
     /// `CloneToProto`: the state as a database record. Events of the current transaction that are
@@ -410,6 +446,22 @@ impl MutableState {
     /// Without buffered events, which `GetApproximatePersistedSize` adds in some cases.
     pub fn approximate_size(&self) -> i64 {
         self.base_size + self.pending.size()
+    }
+
+    /// `GetApproximatePersistedSize`.
+    pub fn approximate_persisted_size(&self) -> i64 {
+        let mut size = self.approximate_size();
+        if self.is_buffer_size_acceptable() && self.has_started_workflow_task() {
+            size += self.history.size_in_bytes_of_buffered_events() as i64;
+        }
+        size
+    }
+
+    /// Counts events that were written. Go's persistence layer does this in the execution info that
+    /// it shares with mutable state.
+    pub fn add_history_size(&mut self, size: i64) {
+        let stats = self.execution_info.execution_stats.get_or_insert_default();
+        stats.history_size += size;
     }
 
     // Events

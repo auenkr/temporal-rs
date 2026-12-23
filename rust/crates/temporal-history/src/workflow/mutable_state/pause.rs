@@ -44,7 +44,7 @@ impl MutableState {
             && let Some(task) = self.pending_workflow_task()
         {
             let cause = WorkflowTaskFailedCause::WorkflowPauseRequestedBeforeTaskStarted;
-            self.fail_workflow_task(task, cause)?;
+            self.force_fail_workflow_task(task, cause)?;
             self.execution_info.workflow_task_attempt = 1;
         }
         self.update_pause_info()

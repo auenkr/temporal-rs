@@ -1,6 +1,7 @@
 mod changes;
 mod close;
 mod pending;
+mod transaction;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -33,12 +34,14 @@ const NOW: Time = match Time::from_timestamp(1_700_000_000, 0) {
 #[derive(Default)]
 struct TestShard {
     clock: AtomicI64,
+    /// How long the test runs.
+    seconds: AtomicI64,
     memory_tasks: Mutex<Vec<Task>>,
 }
 
 impl Shard for TestShard {
     fn now(&self) -> Time {
-        NOW
+        NOW + chrono::Duration::seconds(self.seconds.load(Ordering::SeqCst))
     }
 
     fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>> {
@@ -69,8 +72,9 @@ impl Shard for TestShard {
         "active".to_owned()
     }
 
-    fn cluster_name_for_failover_version(&self, _: bool, _: i64) -> String {
-        "active".to_owned()
+    fn cluster_name_for_failover_version(&self, _: bool, version: i64) -> String {
+        let cluster = if version % 10 == 2 { "standby" } else { "active" };
+        cluster.to_owned()
     }
 
     fn random(&self) -> f64 {
@@ -93,10 +97,8 @@ fn queue(name: &str) -> TaskQueue {
     }
 }
 
-/// A started run without a workflow task.
-fn started_run(settings: Settings) -> (MutableState, HistoryEvent, Arc<TestShard>) {
-    let shard = Arc::new(TestShard::default());
-    let detail = NamespaceDetail {
+fn namespace_detail() -> NamespaceDetail {
+    NamespaceDetail {
         info: Some(NamespaceInfo {
             id: "namespace-id".to_owned(),
             name: "namespace".to_owned(),
@@ -107,8 +109,20 @@ fn started_run(settings: Settings) -> (MutableState, HistoryEvent, Arc<TestShard
             ..Default::default()
         }),
         ..Default::default()
-    };
-    let namespace = Arc::new(Namespace::new(detail, false, 0));
+    }
+}
+
+/// A started run without a workflow task.
+fn started_run(settings: Settings) -> (MutableState, HistoryEvent, Arc<TestShard>) {
+    started_run_in(Namespace::new(namespace_detail(), false, 0), settings)
+}
+
+fn started_run_in(
+    namespace: Namespace,
+    settings: Settings,
+) -> (MutableState, HistoryEvent, Arc<TestShard>) {
+    let shard = Arc::new(TestShard::default());
+    let namespace = Arc::new(namespace);
     let execution = execution();
     let mut state = MutableState::new(
         Arc::clone(&shard) as Arc<dyn Shard>,
