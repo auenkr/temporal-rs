@@ -7,9 +7,8 @@ use base64::Engine;
 use super::truth;
 use crate::go::{Value, strconv};
 
-/// Every function a template may call.
-pub const NAMES: &[&str] = &[
-    // text/template
+/// Functions of `text/template` itself.
+pub const BUILTINS: &[&str] = &[
     "and",
     "eq",
     "ge",
@@ -23,7 +22,11 @@ pub const NAMES: &[&str] = &[
     "or",
     "print",
     "printf",
-    "println", // sprig
+    "println",
+];
+
+/// Functions of sprig.
+pub const SPRIG: &[&str] = &[
     "all",
     "any",
     "atoi",

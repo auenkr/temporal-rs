@@ -1,11 +1,10 @@
 //! Creates the handler that a configuration describes.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::prometheus::{Boundaries, Flavor, Prometheus, Sanitizer};
 use super::statsd::Statsd;
-use super::{Config, Definition, Handler, Recorder, TagSet, Unit};
+use super::{Config, Handler, Recorder, TagSet, Unit};
 
 const DIMENSIONLESS: &[f64] = &[
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0,
@@ -132,6 +131,9 @@ impl Handler {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use super::super::Definition;
     use super::super::tags::{self, Tag};
     use super::*;
     use crate::go::Duration;

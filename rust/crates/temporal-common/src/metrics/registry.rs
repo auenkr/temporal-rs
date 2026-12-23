@@ -79,7 +79,7 @@ impl Histogram {
 }
 
 fn add(bits: &AtomicU64, value: f64) {
-    let _ = bits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
+    let _ = bits.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
         Some((f64::from_bits(b) + value).to_bits())
     });
 }
