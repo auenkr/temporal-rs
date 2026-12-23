@@ -79,6 +79,9 @@ pub enum PersistenceError {
     /// A blob that cannot be decoded. Retrying does not help.
     #[error("{0}")]
     Deserialization(String),
+    /// A message that cannot be written without losing data.
+    #[error("{0}")]
+    Serialization(String),
     /// The caller's deadline passed or the call was cancelled. Not wrapped as `Unavailable`, so
     /// callers can skip retries.
     #[error("{0}")]
