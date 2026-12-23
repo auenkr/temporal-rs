@@ -118,7 +118,11 @@ impl CountMinSketch {
             .map(|(_, cell)| self.cells[*cell])
             .min()
             .unwrap_or(0);
-        let pass = base.max(self.base + i64::from(lowest) + inc);
+        let pass = base.max(
+            self.base
+                .wrapping_add(i64::from(lowest))
+                .wrapping_add(inc),
+        );
         self.raise(&cells, pass);
         pass
     }
@@ -142,14 +146,14 @@ impl CountMinSketch {
 
     /// Raises the cells to at least `target`, and counts the active ones that already were.
     fn raise(&mut self, cells: &[usize], target: i64) {
-        let mut offset = target - self.base;
+        let mut offset = target.wrapping_sub(self.base);
         if offset < 0 {
             // Below the window, so all cells are high enough.
             self.skips += self.params.depth;
             return;
         }
         if offset > MAX_OFFSET {
-            self.slide_base(offset + SLIDE_HEADROOM - MAX_OFFSET);
+            self.slide_base(offset - (MAX_OFFSET - SLIDE_HEADROOM));
             offset = MAX_OFFSET - SLIDE_HEADROOM;
         }
         let offset = offset as u32;
@@ -168,7 +172,7 @@ impl CountMinSketch {
         if delta <= 0 {
             return;
         }
-        self.base += delta;
+        self.base = self.base.wrapping_add(delta);
         let delta = u32::try_from(delta).unwrap_or(u32::MAX);
         for cell in &mut self.cells {
             *cell = cell.saturating_sub(delta);

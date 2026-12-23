@@ -320,7 +320,7 @@ impl PartitionScaler for SimplePartitionScaler {
 
         let mut reserved = BitSet(std::mem::take(&mut state.backlog_target));
         let mut target =
-            add_target + backlog_target(&settings, input.backlog_counts, &mut reserved);
+            add_target.saturating_add(backlog_target(&settings, input.backlog_counts, &mut reserved));
         state.backlog_target = reserved.0;
 
         // All minimums apply before all maximums, so a maximum wins a conflict.

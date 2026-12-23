@@ -110,6 +110,13 @@ tasks of that key. The scale manager runs on the root. It writes a new target to
 before announcing it. A partition above the target is read until it reports, for the same scale
 version, that every backlog is drained.
 
+### Flow control
+
+`fc::Readiness` caches the state of up to 3 limiters per task: local rate limits, and concurrency
+limits whose slots a CHASM service hands out. A `Tx` takes a task through check, reserve and commit;
+dropping it rolls back. Callbacks caused by a check, a rollback or a cancellation run in their own
+tokio task, so the matcher may call flow control while it holds its lock.
+
 ### Queries and Nexus
 
 Neither is persisted. The caller waits until a poller takes the task and responds through the node
@@ -149,9 +156,10 @@ Decisions that differ from Go:
   therefore spawns the engine call as its own task and cancels a token when it is dropped. The engine
   observes the token only where Go observes its context. Without this a disconnect between "matched"
   and "recorded as started" would drop a task that nobody finishes.
-- **A matched task must be finished.** `InternalTask` has one finish slot. Dropping the last reference
-  to an unfinished backlog task reports an internal error to its reader, which returns it to the
-  matcher. This is a safety net; normal paths finish explicitly.
+- **A matched task must be finished.** A poller receives a guard that owns the task, its flow control
+  transaction and its one finish slot. Dropping an unfinished guard reports an internal error to the
+  reader, which returns the task to the matcher. This is a safety net; normal paths finish explicitly.
+  The guard cannot be the task itself, because the reader keeps a reference to that.
 - **Matcher: one `std::sync::Mutex`, never held across `.await`.** Each waiting poller or task has a
   oneshot channel. Matching needs a consistent view of all pollers, tasks, the rate limiter and the
   clock, so an actor would only add a queue in front of the same serial section. On cancellation the
@@ -170,6 +178,10 @@ Decisions that differ from Go:
   can wait for them.
 - User data, scale state and config snapshots are published with `tokio::sync::watch`.
 
+- **Integers wrap as in Go** where a value comes from the database, another node or a user. Plain
+  arithmetic would panic in debug builds. A float that does not fit an integer becomes the minimum,
+  as in Go on amd64; a limiter interval that is too long is therefore "no tokens at all".
+
 ## Interop notes
 
 - Persisted names: root of the default queue is the plain name. Others are `/_sys/<name>/<partition>`,
@@ -180,6 +192,11 @@ Decisions that differ from Go:
   server, see [protobuf.md](protobuf.md).
 - Hash seeds of the fairness counters and the pass dither are random per process in Go. They do not
   need to agree.
+
+- `tests/reference.rs` compares queue names, build ID hashes, ramps, `compact8`, weights, fair levels,
+  limiters and bit sets with the Go package over random inputs. `reference/generate.sh` overlays a
+  test file on the Go package, which gives access to its unexported functions. Add stored values and
+  routing decisions there. The "Matching" workflow runs it.
 
 ## Shared crates
 
@@ -202,14 +219,18 @@ Still to be replaced when the owner's version is on `main`:
 |---|---|---|
 | `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
 
+Requests carry the caller name and type in the task-local of `temporal_common::headers::scope`.
+Background work in matching sets its own caller, as Go does. A task-local does not cross
+`tokio::spawn`; use `scope::spawn` for work on behalf of the same request.
+
 `compact8` (`common/number`) stays here until another crate needs it.
 
 ## Status
 
 Done, with the Go tests ported: queue names and keys, fairness levels and counters, task tracking
 and ack levels, backlog age, version sets and rules, user data merging, poller history, liveness,
-rate limits, partition scaling decisions.
+rate limits, partition scaling decisions, flow control.
 
-Missing: flow control, the matcher, backlog managers and persistence, partition manager, engine,
+Missing: the matcher, backlog managers and persistence, partition manager, engine,
 forwarding, RPC handlers. Nothing is wired into `temporal-server`. See the M4 row in
 [plan.md](plan.md).
