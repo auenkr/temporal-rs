@@ -29,8 +29,9 @@ const (
 	stopTimeout  = 60 * time.Second
 )
 
-// Services in start order.
-var Services = []string{"history", "matching", "frontend", "worker"}
+// Services in start order. Matching is first because it reports healthy as soon as it runs, while
+// history first waits for its shards.
+var Services = []string{"matching", "history", "frontend", "worker"}
 
 // Default ports from go/common/config/config_template_embedded.yaml and the health check names the
 // Go services register.
@@ -82,17 +83,29 @@ func Start(ctx context.Context, cfg Config) (*Cluster, error) {
 		return nil, err
 	}
 	c := &Cluster{cfg: cfg, processes: map[string]*process{}}
-	for _, service := range Services {
-		if err := c.launch(service); err != nil {
-			c.Kill()
-			return nil, err
-		}
-	}
-	if err := c.waitReady(ctx); err != nil {
+	if err := c.startAll(ctx); err != nil {
 		c.Kill()
 		return nil, err
 	}
 	return c, nil
+}
+
+func (c *Cluster) startAll(ctx context.Context) error {
+	// On an empty database every service tries to insert the cluster metadata row, and in Go the
+	// ones that lose the race exit. So let one service finish before starting the others.
+	first := Services[0]
+	if err := c.launch(first); err != nil {
+		return err
+	}
+	if err := c.waitFor(ctx, func(ctx context.Context) error { return probeHealth(ctx, first) }); err != nil {
+		return err
+	}
+	for _, service := range Services[1:] {
+		if err := c.launch(service); err != nil {
+			return err
+		}
+	}
+	return c.waitFor(ctx, c.probe)
 }
 
 // PIDs returns the process ID of each running service.
@@ -156,14 +169,17 @@ func (c *Cluster) checkRunning() error {
 	return nil
 }
 
-func (c *Cluster) waitReady(ctx context.Context) error {
+// waitFor polls probe until it succeeds or a service exits.
+func (c *Cluster) waitFor(ctx context.Context, probe func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, startTimeout)
 	defer cancel()
 	for {
 		if err := c.checkRunning(); err != nil {
 			return err
 		}
-		err := c.probe(ctx)
+		probeCtx, cancelProbe := context.WithTimeout(ctx, 3*time.Second)
+		err := probe(probeCtx)
+		cancelProbe()
 		if err == nil {
 			return nil
 		}
@@ -178,25 +194,12 @@ func (c *Cluster) waitReady(ctx context.Context) error {
 // probe checks the health endpoint of every launched service and that the frontend sees one member
 // in each ring.
 func (c *Cluster) probe(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	for _, service := range Services {
 		if c.processes[service] == nil {
 			continue
 		}
-		target := health[service]
-		err := withConn(target.address, func(conn *grpc.ClientConn) error {
-			response, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: target.name})
-			if err != nil {
-				return err
-			}
-			if response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-				return fmt.Errorf("status %s", response.GetStatus())
-			}
-			return nil
-		})
-		if err != nil {
-			return fmt.Errorf("%s health: %w", service, err)
+		if err := probeHealth(ctx, service); err != nil {
+			return err
 		}
 	}
 	return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
@@ -215,6 +218,24 @@ func (c *Cluster) probe(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+func probeHealth(ctx context.Context, service string) error {
+	target := health[service]
+	err := withConn(target.address, func(conn *grpc.ClientConn) error {
+		response, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: target.name})
+		if err != nil {
+			return err
+		}
+		if response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			return fmt.Errorf("status %s", response.GetStatus())
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%s health: %w", service, err)
+	}
+	return nil
 }
 
 func withConn(address string, f func(*grpc.ClientConn) error) error {
@@ -261,7 +282,7 @@ func (c *Cluster) StartService(ctx context.Context, service string) error {
 	if err := c.launch(service); err != nil {
 		return err
 	}
-	return c.waitReady(ctx)
+	return c.waitFor(ctx, c.probe)
 }
 
 // Stop stops all services gracefully, in reverse start order.

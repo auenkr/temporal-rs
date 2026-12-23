@@ -117,7 +117,7 @@ jobs:
           ../bin/evals run -label candidate -iterations "$ITERATIONS"
           -out "$RESULTS/candidate.json" -logs "$RESULTS/candidate-logs"
       - name: Compare
-        if: always()
+        if: ${{ !cancelled() && hashFiles('results/candidate.json') != '' }}
         run: |
           set -o pipefail
           bin/evals compare "$RESULTS/baseline.json" "$RESULTS/candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
