@@ -10,12 +10,57 @@ use crate::go::{Value, strconv};
 /// Every function a template may call.
 pub const NAMES: &[&str] = &[
     // text/template
-    "and", "eq", "ge", "gt", "index", "le", "len", "lt", "ne", "not", "or", "print", "printf",
+    "and",
+    "eq",
+    "ge",
+    "gt",
+    "index",
+    "le",
+    "len",
+    "lt",
+    "ne",
+    "not",
+    "or",
+    "print",
+    "printf",
     "println", // sprig
-    "all", "any", "atoi", "b64dec", "b64enc", "cat", "coalesce", "contains", "default", "empty",
-    "env", "fail", "first", "hasPrefix", "hasSuffix", "indent", "join", "last", "list", "lower",
-    "nindent", "quote", "repeat", "replace", "split", "splitList", "squote", "ternary", "toString",
-    "toStrings", "trim", "trimAll", "trimPrefix", "trimSuffix", "trimall", "trunc", "tuple",
+    "all",
+    "any",
+    "atoi",
+    "b64dec",
+    "b64enc",
+    "cat",
+    "coalesce",
+    "contains",
+    "default",
+    "empty",
+    "env",
+    "fail",
+    "first",
+    "hasPrefix",
+    "hasSuffix",
+    "indent",
+    "join",
+    "last",
+    "list",
+    "lower",
+    "nindent",
+    "quote",
+    "repeat",
+    "replace",
+    "split",
+    "splitList",
+    "squote",
+    "ternary",
+    "toString",
+    "toStrings",
+    "trim",
+    "trimAll",
+    "trimPrefix",
+    "trimSuffix",
+    "trimall",
+    "trunc",
+    "tuple",
     "upper",
 ];
 
@@ -47,7 +92,12 @@ pub fn call(name: &str, args: Vec<Value>, env: &dyn Fn(&str) -> String) -> Resul
             [_, given, ..] if truth(given) => given.clone(),
             [default, ..] => default.clone(),
         },
-        "coalesce" => args.0.iter().find(|v| truth(v)).cloned().unwrap_or_default(),
+        "coalesce" => args
+            .0
+            .iter()
+            .find(|v| truth(v))
+            .cloned()
+            .unwrap_or_default(),
         "all" => args.0.iter().all(truth).into(),
         "any" => args.0.iter().any(truth).into(),
         "empty" => (!truth(args.exactly::<1>()?[0])).into(),
@@ -115,7 +165,10 @@ pub fn call(name: &str, args: Vec<Value>, env: &dyn Fn(&str) -> String) -> Resul
             format!("{newline}{pad}{}", s.replace('\n', &format!("\n{pad}"))).into()
         }
         "quote" => {
-            let quoted: Vec<_> = args.present().map(|v| strconv::quote(&v.to_string())).collect();
+            let quoted: Vec<_> = args
+                .present()
+                .map(|v| strconv::quote(&v.to_string()))
+                .collect();
             quoted.join(" ").into()
         }
         "squote" => {
@@ -141,7 +194,9 @@ pub fn call(name: &str, args: Vec<Value>, env: &dyn Fn(&str) -> String) -> Resul
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(text)
                 .map_err(|e| format!("illegal base64 data: {e}"))?;
-            String::from_utf8(bytes).map_err(|_| "decoded data is not UTF-8")?.into()
+            String::from_utf8(bytes)
+                .map_err(|_| "decoded data is not UTF-8")?
+                .into()
         }
 
         "list" | "tuple" => Value::List(args.0),
@@ -154,17 +209,20 @@ pub fn call(name: &str, args: Vec<Value>, env: &dyn Fn(&str) -> String) -> Resul
             let [separator, s] = args.strings()?;
             Value::List(split(s, separator))
         }
-        "toStrings" => {
-            Value::List(strings(args.exactly::<1>()?[0]).into_iter().map(Value::from).collect())
-        }
+        "toStrings" => Value::List(
+            strings(args.exactly::<1>()?[0])
+                .into_iter()
+                .map(Value::from)
+                .collect(),
+        ),
         "join" => {
             let [separator, list] = args.exactly()?;
             strings(list).join(string(separator)?).into()
         }
         "first" | "last" => match args.exactly::<1>()?[0] {
-            Value::List(l) => {
-                if name == "first" { l.first() } else { l.last() }.cloned().unwrap_or_default()
-            }
+            Value::List(l) => if name == "first" { l.first() } else { l.last() }
+                .cloned()
+                .unwrap_or_default(),
             other => return Err(format!("cannot find {name} on type {}", other.go_type())),
         },
         _ => return Err("function is not supported by the Rust server".into()),
@@ -177,7 +235,8 @@ impl Args {
     fn exactly<const N: usize>(&self) -> Result<[&Value; N]> {
         let args: Vec<_> = self.0.iter().collect();
         let got = args.len();
-        args.try_into().map_err(|_| format!("wrong number of args: want {N} got {got}"))
+        args.try_into()
+            .map_err(|_| format!("wrong number of args: want {N} got {got}"))
     }
 
     fn strings<const N: usize>(&self) -> Result<[&str; N]> {
@@ -205,7 +264,10 @@ fn string(value: &Value) -> Result<&str> {
 }
 
 fn wrong_type(value: &Value, want: &str) -> String {
-    format!("wrong type for value; expected {want}; got {}", value.go_type())
+    format!(
+        "wrong type for value; expected {want}; got {}",
+        value.go_type()
+    )
 }
 
 /// `strings.Split`, which splits into characters when the separator is empty.
@@ -220,15 +282,20 @@ fn split(s: &str, separator: &str) -> Vec<Value> {
 fn strings(value: &Value) -> Vec<String> {
     match value {
         Value::Null => Vec::new(),
-        Value::List(l) => {
-            l.iter().filter(|v| **v != Value::Null).map(Value::to_string).collect()
-        }
+        Value::List(l) => l
+            .iter()
+            .filter(|v| **v != Value::Null)
+            .map(Value::to_string)
+            .collect(),
         other => vec![other.to_string()],
     }
 }
 
 fn index(args: &Args) -> Result<Value> {
-    let (base, keys) = args.0.split_first().ok_or("wrong number of args: want at least 1 got 0")?;
+    let (base, keys) = args
+        .0
+        .split_first()
+        .ok_or("wrong number of args: want at least 1 got 0")?;
     let mut value = base.clone();
     for key in keys {
         value = match (value, key) {
@@ -245,7 +312,10 @@ fn index(args: &Args) -> Result<Value> {
 
 fn compare(name: &str, args: &Args) -> Result<bool> {
     if name == "eq" {
-        let (first, rest) = args.0.split_first().ok_or("missing argument for comparison")?;
+        let (first, rest) = args
+            .0
+            .split_first()
+            .ok_or("missing argument for comparison")?;
         if rest.is_empty() {
             return Err("missing argument for comparison".into());
         }
@@ -302,7 +372,10 @@ fn sprint(args: &[Value]) -> String {
 
 /// `fmt.Sprintf` for verbs without flags, width or precision.
 fn sprintf(args: &Args) -> Result<String> {
-    let (format, args) = args.0.split_first().ok_or("wrong number of args: want at least 1")?;
+    let (format, args) = args
+        .0
+        .split_first()
+        .ok_or("wrong number of args: want at least 1")?;
     let mut args = args.iter();
     let mut out = String::new();
     let mut chars = string(format)?.chars();

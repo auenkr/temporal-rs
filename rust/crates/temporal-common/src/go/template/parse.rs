@@ -7,9 +7,21 @@ use crate::go::{Value, strconv};
 pub enum Node {
     Text(String),
     Action(Pipeline),
-    If { condition: Pipeline, then: Vec<Node>, otherwise: Vec<Node> },
-    With { value: Pipeline, then: Vec<Node>, otherwise: Vec<Node> },
-    Range { over: Pipeline, body: Vec<Node>, otherwise: Vec<Node> },
+    If {
+        condition: Pipeline,
+        then: Vec<Node>,
+        otherwise: Vec<Node>,
+    },
+    With {
+        value: Pipeline,
+        then: Vec<Node>,
+        otherwise: Vec<Node>,
+    },
+    Range {
+        over: Pipeline,
+        body: Vec<Node>,
+        otherwise: Vec<Node>,
+    },
 }
 
 #[derive(Debug)]
@@ -72,7 +84,11 @@ fn lex(text: &str) -> Result<Vec<Item>> {
             Some((before, after)) => (before, Some(after)),
             None => (rest, None),
         };
-        let mut before = if trim { before.trim_start_matches(SPACE) } else { before };
+        let mut before = if trim {
+            before.trim_start_matches(SPACE)
+        } else {
+            before
+        };
         let Some(mut after) = after else {
             items.push(Item::Text(before.to_owned()));
             return Ok(items);
@@ -86,8 +102,9 @@ fn lex(text: &str) -> Result<Vec<Item>> {
         items.push(Item::Text(before.to_owned()));
         let start = line(after);
         if let Some(comment) = after.strip_prefix("/*") {
-            let (_, end) =
-                comment.split_once("*/").ok_or((start, "unclosed comment".to_owned()))?;
+            let (_, end) = comment
+                .split_once("*/")
+                .ok_or((start, "unclosed comment".to_owned()))?;
             (rest, trim) = action_end(end)
                 .ok_or((start, "comment ends before closing delimiter".to_owned()))?;
             continue;
@@ -127,7 +144,8 @@ fn action_end(s: &str) -> Option<(&str, bool)> {
 fn token(s: &str) -> Result<(Token, &str), String> {
     let first = s.chars().next().unwrap_or_default();
     let word_end = |s: &str| {
-        s.find(|c: char| !(c == '_' || c.is_alphanumeric())).unwrap_or(s.len())
+        s.find(|c: char| !(c == '_' || c.is_alphanumeric()))
+            .unwrap_or(s.len())
     };
     let simple = |token| Ok((token, &s[first.len_utf8()..]));
     match first {
@@ -138,7 +156,9 @@ fn token(s: &str) -> Result<(Token, &str), String> {
         '=' => simple(Token::Assign),
         ':' if s.starts_with(":=") => Ok((Token::Declare, &s[2..])),
         '`' => {
-            let (raw, rest) = s[1..].split_once('`').ok_or("unterminated raw quoted string")?;
+            let (raw, rest) = s[1..]
+                .split_once('`')
+                .ok_or("unterminated raw quoted string")?;
             Ok((Token::Literal(raw.replace('\r', "").into()), rest))
         }
         '"' => {
@@ -164,14 +184,19 @@ fn token(s: &str) -> Result<(Token, &str), String> {
         }
         '.' if !s[1..].starts_with(|c: char| c.is_ascii_digit()) => {
             let end = 1 + word_end(&s[1..]);
-            let token = if end == 1 { Token::Dot } else { Token::Field(s[1..end].to_owned()) };
+            let token = if end == 1 {
+                Token::Dot
+            } else {
+                Token::Field(s[1..end].to_owned())
+            };
             Ok((token, &s[end..]))
         }
         '0'..='9' | '.' | '-' | '+' => {
             let end = s
                 .char_indices()
                 .find(|&(i, c)| {
-                    let exponent = (c == '-' || c == '+') && (i == 0 || s[..i].ends_with(['e', 'E']));
+                    let exponent =
+                        (c == '-' || c == '+') && (i == 0 || s[..i].ends_with(['e', 'E']));
                     !(c == '_' || c == '.' || c.is_ascii_alphanumeric() || exponent)
                 })
                 .map_or(s.len(), |(i, _)| i);
@@ -191,8 +216,11 @@ fn token(s: &str) -> Result<(Token, &str), String> {
 }
 
 pub fn parse(text: &str) -> Result<Vec<Node>> {
-    let mut parser =
-        Parser { items: lex(text)?.into_iter(), variables: vec!["$".to_owned()], line: 1 };
+    let mut parser = Parser {
+        items: lex(text)?.into_iter(),
+        variables: vec!["$".to_owned()],
+        line: 1,
+    };
     let (nodes, end) = parser.nodes()?;
     match end {
         End::Eof => Ok(nodes),
@@ -235,7 +263,10 @@ impl Parser {
             };
             self.line = line;
             let keyword = match tokens.first() {
-                Some(Lexed { token: Token::Word(word), .. }) => word.clone(),
+                Some(Lexed {
+                    token: Token::Word(word),
+                    ..
+                }) => word.clone(),
                 _ => String::new(),
             };
             match keyword.as_str() {
@@ -282,9 +313,21 @@ impl Parser {
         }
         self.variables.truncate(mark);
         Ok(match keyword {
-            "if" => Node::If { condition: pipeline, then, otherwise },
-            "with" => Node::With { value: pipeline, then, otherwise },
-            _ => Node::Range { over: pipeline, body: then, otherwise },
+            "if" => Node::If {
+                condition: pipeline,
+                then,
+                otherwise,
+            },
+            "with" => Node::With {
+                value: pipeline,
+                then,
+                otherwise,
+            },
+            _ => Node::Range {
+                over: pipeline,
+                body: then,
+                otherwise,
+            },
         })
     }
 
@@ -356,7 +399,12 @@ impl Parser {
         if !assign {
             self.variables.extend(variables.iter().cloned());
         }
-        Ok(Pipeline { line, variables, assign, commands })
+        Ok(Pipeline {
+            line,
+            variables,
+            assign,
+            commands,
+        })
     }
 
     fn operand(&mut self, tokens: &[Lexed], position: &mut usize) -> Result<Expr> {
@@ -385,7 +433,13 @@ impl Parser {
             },
             Token::Open => {
                 let pipeline = self.pipeline_at(tokens, position, false)?;
-                if !matches!(tokens.get(*position), Some(Lexed { token: Token::Close, .. })) {
+                if !matches!(
+                    tokens.get(*position),
+                    Some(Lexed {
+                        token: Token::Close,
+                        ..
+                    })
+                ) {
                     return self.error("unclosed left paren");
                 }
                 *position += 1;
@@ -393,7 +447,11 @@ impl Parser {
             }
             other => return self.error(format!("unexpected {other:?} in operand")),
         };
-        while let Some(Lexed { token: Token::Field(name), spaced: false }) = tokens.get(*position) {
+        while let Some(Lexed {
+            token: Token::Field(name),
+            spaced: false,
+        }) = tokens.get(*position)
+        {
             *position += 1;
             expr = Expr::Field(Box::new(expr), name.clone());
         }

@@ -23,9 +23,17 @@ pub struct Error {
 /// Renders `text` with nil data, as the configuration loader does. `env` backs the `env` function
 /// and returns an empty string for unset variables, like `os.Getenv`.
 pub fn render(name: &str, text: &str, env: &dyn Fn(&str) -> String) -> Result<String, Error> {
-    let error = |(line, message)| Error { name: name.to_owned(), line, message };
+    let error = |(line, message)| Error {
+        name: name.to_owned(),
+        line,
+        message,
+    };
     let nodes = parse::parse(text).map_err(error)?;
-    let mut run = Run { env, variables: vec![("$".to_owned(), Value::Null)], out: String::new() };
+    let mut run = Run {
+        env,
+        variables: vec![("$".to_owned(), Value::Null)],
+        out: String::new(),
+    };
     run.nodes(&nodes, &Value::Null).map_err(error)?;
     Ok(run.out)
 }
@@ -57,12 +65,24 @@ impl Run<'_> {
                     self.out.push_str(&Printed(&value).to_string());
                 }
             }
-            Node::If { condition, then, otherwise } => {
-                let branch = if truth(&self.pipeline(condition, dot)?) { then } else { otherwise };
+            Node::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let branch = if truth(&self.pipeline(condition, dot)?) {
+                    then
+                } else {
+                    otherwise
+                };
                 self.nodes(branch, dot)?;
                 self.variables.truncate(mark);
             }
-            Node::With { value, then, otherwise } => {
+            Node::With {
+                value,
+                then,
+                otherwise,
+            } => {
                 let value = self.pipeline(value, dot)?;
                 if truth(&value) {
                     self.nodes(then, &value)?;
@@ -71,7 +91,11 @@ impl Run<'_> {
                 }
                 self.variables.truncate(mark);
             }
-            Node::Range { over, body, otherwise } => {
+            Node::Range {
+                over,
+                body,
+                otherwise,
+            } => {
                 let items = self.range_items(over, dot)?;
                 if items.is_empty() {
                     self.nodes(otherwise, dot)?;
@@ -96,12 +120,15 @@ impl Run<'_> {
     fn range_items(&mut self, over: &Pipeline, dot: &Value) -> Result<Vec<(Value, Value)>> {
         Ok(match self.commands(over, dot)? {
             Value::Null => Vec::new(),
-            Value::List(items) => {
-                items.into_iter().enumerate().map(|(i, v)| (Value::Int(i as i64), v)).collect()
-            }
-            Value::Map(entries) => {
-                entries.into_iter().map(|(k, v)| (Value::String(k), v)).collect()
-            }
+            Value::List(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (Value::Int(i as i64), v))
+                .collect(),
+            Value::Map(entries) => entries
+                .into_iter()
+                .map(|(k, v)| (Value::String(k), v))
+                .collect(),
             Value::Int(n) => (0..n).map(|i| (Value::Int(i), Value::Int(i))).collect(),
             other => return Err((over.line, format!("range can't iterate over {other}"))),
         })
@@ -140,7 +167,9 @@ impl Run<'_> {
         line: usize,
         dot: &Value,
     ) -> Result<Value> {
-        let (first, rest) = command.split_first().ok_or((line, "empty command".to_owned()))?;
+        let (first, rest) = command
+            .split_first()
+            .ok_or((line, "empty command".to_owned()))?;
         let Expr::Function(name) = first else {
             if !rest.is_empty() || piped.is_some() {
                 return Err((line, "can't give argument to non-function".to_owned()));
@@ -176,7 +205,10 @@ impl Run<'_> {
             }
             last = Some(value);
         }
-        piped.or(last).ok_or((line, "wrong number of args for and/or: want at least 1".to_owned()))
+        piped.or(last).ok_or((
+            line,
+            "wrong number of args for and/or: want at least 1".to_owned(),
+        ))
     }
 
     fn expr(&mut self, expr: &Expr, line: usize, dot: &Value) -> Result<Value> {
@@ -196,9 +228,10 @@ impl Run<'_> {
                 // The only maps functions return are `map[string]string`.
                 Value::Map(mut map) => Ok(map.remove(name).unwrap_or_else(|| "".into())),
                 Value::Null => Err((line, format!("nil data; no entry for key \"{name}\""))),
-                other => {
-                    Err((line, format!("can't evaluate field {name} in type {}", other.go_type())))
-                }
+                other => Err((
+                    line,
+                    format!("can't evaluate field {name} in type {}", other.go_type()),
+                )),
             },
         }
     }
@@ -262,9 +295,18 @@ mod tests {
 
     #[test]
     fn pipelines_and_variables() {
-        check(r#"{{ default "x" (env "NO") }} {{ default "x" (env "SET") | upper }}"#, "x VALUE");
-        check(r#"{{ $a := "1" }}{{ if true }}{{ $a = "2" }}{{ $b := "3" }}{{ end }}{{ $a }}"#, "2");
-        check(r#"{{ print "a" ":" 1 2 }}{{ printf "%s-%d" "x" 3 }}"#, "a:1 2x-3");
+        check(
+            r#"{{ default "x" (env "NO") }} {{ default "x" (env "SET") | upper }}"#,
+            "x VALUE",
+        );
+        check(
+            r#"{{ $a := "1" }}{{ if true }}{{ $a = "2" }}{{ $b := "3" }}{{ end }}{{ $a }}"#,
+            "2",
+        );
+        check(
+            r#"{{ print "a" ":" 1 2 }}{{ printf "%s-%d" "x" 3 }}"#,
+            "a:1 2x-3",
+        );
         check("{{ . }}", "<no value>");
     }
 
@@ -272,18 +314,36 @@ mod tests {
     fn control_flow() {
         let t = r#"{{ $x := env "SET" }}{{ if eq $x "a" "b" }}1{{ else if eq $x "c" "value" }}2{{ else }}3{{ end }}"#;
         check(t, "2");
-        check(r#"{{ with env "NO" }}{{ . }}{{ else }}none{{ end }}"#, "none");
+        check(
+            r#"{{ with env "NO" }}{{ . }}{{ else }}none{{ end }}"#,
+            "none",
+        );
         check(r#"{{ with env "SET" }}<{{ . }}>{{ end }}"#, "<value>");
-        check(r#"{{ range splitList "," (env "LIST") }}[{{ trim . }}]{{ end }}"#, "[a][b]");
-        check(r#"{{ range $i, $v := splitList "," "x,y" }}{{ $i }}{{ $v }}{{ end }}"#, "0x1y");
-        check(r#"{{ range splitList "," "" }}[{{ . }}]{{ else }}no{{ end }}"#, "[]");
-        check(r#"{{ or "" "b" }}{{ and "a" "" "c" }}{{ not "" }}"#, "btrue");
+        check(
+            r#"{{ range splitList "," (env "LIST") }}[{{ trim . }}]{{ end }}"#,
+            "[a][b]",
+        );
+        check(
+            r#"{{ range $i, $v := splitList "," "x,y" }}{{ $i }}{{ $v }}{{ end }}"#,
+            "0x1y",
+        );
+        check(
+            r#"{{ range splitList "," "" }}[{{ . }}]{{ else }}no{{ end }}"#,
+            "[]",
+        );
+        check(
+            r#"{{ or "" "b" }}{{ and "a" "" "c" }}{{ not "" }}"#,
+            "btrue",
+        );
         check(r#"{{ or "x" (fail "not reached") }}"#, "x");
     }
 
     #[test]
     fn split_takes_the_separator_first() {
-        check(r#"{{ range split (env "LIST") "," }}[{{ . }}]{{ end }}"#, "[,]");
+        check(
+            r#"{{ range split (env "LIST") "," }}[{{ . }}]{{ end }}"#,
+            "[,]",
+        );
         check(r#"{{ (split "," (env "LIST"))._1 }}"#, " b");
     }
 

@@ -230,7 +230,10 @@ mod tests {
 
     #[test]
     fn unescaping() {
-        assert_eq!(unescape(r#"a\"\n\x41\101\u00e9"#).as_deref(), Some("a\"\nAA\u{e9}"));
+        assert_eq!(
+            unescape(r#"a\"\n\x41\101\u00e9"#).as_deref(),
+            Some("a\"\nAA\u{e9}")
+        );
         for bad in [r"\", r"\q", r"\x4", r"\xff", r"\ud800", r"\x+1"] {
             assert_eq!(unescape(bad), None, "{bad}");
         }
