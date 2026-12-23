@@ -52,13 +52,6 @@ jobs:
               "$(git rev-parse HEAD)" +refs/heads/main:refs/remotes/origin/main
           fi
           .github/scripts/affected.py $base | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: "Temporary: decisions for past commits"
-        working-directory: .
-        run: |
-          for range in "d7c9a8f 4a83221" "4a83221 8828b1c" "8828b1c c6e9791" "a2ce3e6 8fdf65d" "f1afb80 436d61f"; do
-            echo "=== $range"; git diff --stat ${range/ /...} | tail -1
-            GITHUB_OUTPUT=/dev/stdout .github/scripts/affected.py $range
-          done
       - name: Check that the API protos match go.mod
         run: ../.github/scripts/check-api-pin.sh
         env:

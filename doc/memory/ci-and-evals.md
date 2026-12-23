@@ -51,8 +51,11 @@ Pushes that only change `doc/` or `*.md` start no run on any branch.
 **A commit needs a complete green run of everything relevant before it reaches main. Skipped is not
 passed.**
 
-- The branch must contain the current `origin/main`. Otherwise the crates that the run left out were
-  never tested together with it.
+- The branch must contain the current `origin/main`, and the run must be of that merge. Otherwise the
+  crates that the run left out were never tested together with it. The only exception is "Landing on main
+  when main has moved" in [plan.md](plan.md): no new run after merging main if the two sets of changes
+  are independent. Changes to `.github/`, `evals/`, `temporal-proto`, `temporal-server` or
+  `rust/Cargo.toml` never are.
 - The summary of the run lists what it checked. A job or step shown as skipped, and a crate that is not
   listed, has no result from this run. That is fine only if the branch does not affect it.
 - `evals` is also skipped when `check` fails. The run is green only if `check` is.
