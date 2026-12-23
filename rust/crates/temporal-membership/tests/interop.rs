@@ -815,7 +815,13 @@ async fn real_server() {
         history_ring().await.as_ref() == Some(&both)
     })
     .await;
-    assert_eq!(rust.members("history").await.into_keys().collect::<BTreeSet<_>>(), both);
+    assert_eq!(
+        rust.members("history")
+            .await
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
+        both
+    );
     let matching = rust.members("matching").await;
     assert_eq!(matching.into_keys().collect::<Vec<_>>(), ["127.0.0.1:7235"]);
 
