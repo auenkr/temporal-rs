@@ -89,11 +89,14 @@ pub trait Interceptor: Send + Sync {
     fn observe(&self, _call: &Call, _latency: Duration, _error: Option<&PersistenceError>) {}
 }
 
-/// Exponential backoff with factor 2.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryPolicy {
     pub initial_interval: Duration,
+    /// Factor between intervals.
+    pub backoff: u32,
     pub max_attempts: u32,
+    /// Also retry `ConditionFailed`, for operations that read again on each attempt.
+    pub on_condition_failed: bool,
 }
 
 impl Default for RetryPolicy {
@@ -101,7 +104,9 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             initial_interval: Duration::from_millis(50),
+            backoff: 2,
             max_attempts: 2,
+            on_condition_failed: false,
         }
     }
 }
@@ -109,8 +114,23 @@ impl Default for RetryPolicy {
 impl RetryPolicy {
     pub const NEVER: Self = Self {
         initial_interval: Duration::ZERO,
+        backoff: 1,
         max_attempts: 1,
+        on_condition_failed: false,
     };
+
+    /// Go's `namespaceQueueRetryPolicy`.
+    pub const NAMESPACE_QUEUE: Self = Self {
+        initial_interval: Duration::from_millis(50),
+        backoff: 1,
+        max_attempts: 10,
+        on_condition_failed: true,
+    };
+
+    fn retries(&self, error: &PersistenceError) -> bool {
+        is_transient(error)
+            || self.on_condition_failed && matches!(error, PersistenceError::ConditionFailed(_))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -124,6 +144,14 @@ impl Calls {
         Self { retry, interceptor }
     }
 
+    /// The same with another retry policy.
+    pub fn with_retry(&self, retry: RetryPolicy) -> Self {
+        Self {
+            retry,
+            interceptor: self.interceptor.clone(),
+        }
+    }
+
     /// Runs an operation. `attempt` is called again after a transient error, so it must not have
     /// effects of its own outside the store.
     pub async fn run<T, F, Fut>(&self, call: Call, attempt: F) -> Result<T>
@@ -134,10 +162,10 @@ impl Calls {
         let mut delay = self.retry.initial_interval;
         for _ in 1..self.retry.max_attempts {
             match self.run_once(&call, &attempt).await {
-                Err(e) if is_transient(&e) => tokio::time::sleep(delay).await,
+                Err(e) if self.retry.retries(&e) => tokio::time::sleep(delay).await,
                 result => return result,
             }
-            delay *= 2;
+            delay *= self.retry.backoff;
         }
         self.run_once(&call, &attempt).await
     }
