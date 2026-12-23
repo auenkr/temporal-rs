@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytes::Bytes;
+use temporal_common::shard::workflow_shard;
 use temporal_proto::temporal::api::enums::v1::TimeoutType;
 use temporal_proto::temporal::api::worker::v1::WorkerCommand;
 use temporal_proto::temporal::server::api::enums::v1::{
@@ -585,18 +586,12 @@ impl Task {
 
     /// The shard that owns this task's workflow, starting at 1.
     pub fn shard_id(&self, number_of_shards: i32) -> i32 {
-        shard_id(
+        workflow_shard(
             &self.workflow_key.namespace_id,
             &self.workflow_key.workflow_id,
             number_of_shards,
         )
     }
-}
-
-/// `common.WorkflowIDToHistoryShard`. Must match Go bit for bit: it decides where data lives.
-pub fn shard_id(namespace_id: &str, workflow_id: &str, number_of_shards: i32) -> i32 {
-    let hash = farmhash::fingerprint32(format!("{namespace_id}_{workflow_id}").as_bytes());
-    (hash % number_of_shards as u32) as i32 + 1
 }
 
 #[cfg(test)]

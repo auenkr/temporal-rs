@@ -24,7 +24,7 @@ use super::{
     SyncVersionedTransition, Task, TaskKind, WorkflowKey, WorkflowTaskTimeout,
 };
 use crate::error::{Error, Result};
-use crate::time::{as_time, time_value, to_proto};
+use crate::time::{from_proto_timestamp, time_value, to_proto_timestamp};
 
 /// `serialization.Encode` for proto3, the only encoding a production server writes.
 pub fn encode_blob(message: &impl Message) -> DataBlob {
@@ -58,12 +58,12 @@ pub fn serialize(task: &Task) -> Result<DataBlob> {
         Category::ARCHIVAL => to_archival(task).as_ref().map(encode_blob),
         Category::OUTBOUND => to_outbound(task).as_ref().map(encode_blob),
         _ => {
-            return Err(Error::Internal(format!(
+            return Err(Error::internal(format!(
                 "Unknown task category: {category}"
             )));
         }
     };
-    blob.ok_or_else(|| Error::Internal(format!("Unknown {} task type: {task:?}", category.name())))
+    blob.ok_or_else(|| Error::internal(format!("Unknown {} task type: {task:?}", category.name())))
 }
 
 /// `Serializer.DeserializeTask`.
@@ -75,7 +75,7 @@ pub fn deserialize(category: Category, blob: &DataBlob) -> Result<Task> {
         Category::REPLICATION => from_replication(decode_blob(blob)?),
         Category::ARCHIVAL => from_archival(decode_blob(blob)?),
         Category::OUTBOUND => from_outbound(decode_blob(blob)?),
-        _ => Err(Error::Internal(format!(
+        _ => Err(Error::internal(format!(
             "Unknown task category: {category}"
         ))),
     }
@@ -83,8 +83,8 @@ pub fn deserialize(category: Category, blob: &DataBlob) -> Result<Task> {
 
 fn unknown(category: &str, task_type: i32) -> Error {
     match TaskType::try_from(task_type) {
-        Ok(t) => Error::Internal(format!("Unknown {category} task type: {t:?}")),
-        Err(_) => Error::Internal(format!("Unknown {category} task type: {task_type}")),
+        Ok(t) => Error::internal(format!("Unknown {category} task type: {t:?}")),
+        Err(_) => Error::internal(format!("Unknown {category} task type: {task_type}")),
     }
 }
 
@@ -112,7 +112,7 @@ fn to_transfer(task: &Task) -> Option<pb::TransferTaskInfo> {
         run_id: task.workflow_key.run_id.clone(),
         task_type: task.task_type() as i32,
         task_id: task.task_id,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
         ..Default::default()
     };
     match &task.kind {
@@ -264,7 +264,7 @@ fn from_transfer(info: pb::TransferTaskInfo) -> Result<Task> {
     };
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind,
     })
@@ -287,7 +287,7 @@ fn to_timer(task: &Task) -> Option<pb::TimerTaskInfo> {
         run_id: task.workflow_key.run_id.clone(),
         task_type: task.task_type() as i32,
         task_id: task.task_id,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
         ..Default::default()
     };
     match &task.kind {
@@ -403,7 +403,7 @@ fn from_timer(info: pb::TimerTaskInfo) -> Result<Task> {
         Ok(TaskType::WorkflowExecutionTimeout) => {
             return Ok(Task {
                 workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, ""),
-                visibility_time: as_time(info.visibility_time.as_ref()),
+                visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
                 task_id: info.task_id,
                 kind: K::WorkflowExecutionTimeout {
                     first_run_id: info.first_run_id,
@@ -427,7 +427,7 @@ fn from_timer(info: pb::TimerTaskInfo) -> Result<Task> {
     };
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind,
     })
@@ -441,7 +441,7 @@ fn to_visibility(task: &Task) -> Option<pb::VisibilityTaskInfo> {
         run_id: task.workflow_key.run_id.clone(),
         task_type: task.task_type() as i32,
         task_id: task.task_id,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
         ..Default::default()
     };
     match &task.kind {
@@ -456,9 +456,9 @@ fn to_visibility(task: &Task) -> Option<pb::VisibilityTaskInfo> {
             is_retention_delete,
         } => {
             info.close_visibility_task_id = *close_execution_visibility_task_id;
-            info.close_time = Some(to_proto(*close_time));
-            info.start_time = Some(to_proto(*start_time));
-            info.create_time = Some(to_proto(*create_time));
+            info.close_time = Some(to_proto_timestamp(*close_time));
+            info.start_time = Some(to_proto_timestamp(*start_time));
+            info.create_time = Some(to_proto_timestamp(*create_time));
             info.is_retention_delete = *is_retention_delete;
             info.task_details = Some(VisibilityDetails::ChasmTaskInfo(archetype(*archetype_id)));
         }
@@ -484,8 +484,8 @@ fn from_visibility(info: pb::VisibilityTaskInfo) -> Result<Task> {
         Ok(TaskType::VisibilityDeleteExecution) => K::DeleteVisibility {
             archetype_id: chasm_info.archetype_id,
             close_execution_visibility_task_id: info.close_visibility_task_id,
-            close_time: as_time(info.close_time.as_ref()),
-            start_time: as_time(info.start_time.as_ref()),
+            close_time: from_proto_timestamp(info.close_time.as_ref()),
+            start_time: from_proto_timestamp(info.start_time.as_ref()),
             create_time: time_value(info.create_time.as_ref()),
             is_retention_delete: info.is_retention_delete,
         },
@@ -494,7 +494,7 @@ fn from_visibility(info: pb::VisibilityTaskInfo) -> Result<Task> {
     };
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind,
     })
@@ -509,7 +509,7 @@ pub fn to_replication(task: &Task) -> Result<Option<pb::ReplicationTaskInfo>> {
         run_id: task.workflow_key.run_id.clone(),
         task_type: task.task_type() as i32,
         task_id: task.task_id,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
         ..Default::default()
     };
     match &task.kind {
@@ -567,7 +567,7 @@ pub fn to_replication(task: &Task) -> Result<Option<pb::ReplicationTaskInfo>> {
             info.is_force_replication = t.is_force_replication;
             for equivalent in &t.task_equivalents {
                 let equivalent = to_replication(equivalent)?.ok_or_else(|| {
-                    Error::Internal(format!("Unknown repication task type: {equivalent:?}"))
+                    Error::internal(format!("Unknown repication task type: {equivalent:?}"))
                 })?;
                 info.task_equivalents.push(equivalent);
             }
@@ -646,7 +646,7 @@ pub fn from_replication(info: pb::ReplicationTaskInfo) -> Result<Task> {
     };
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind,
     })
@@ -663,7 +663,7 @@ fn to_archival(task: &Task) -> Option<pb::ArchivalTaskInfo> {
         task_type: task.task_type() as i32,
         task_id: task.task_id,
         version,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
     })
 }
 
@@ -673,7 +673,7 @@ fn from_archival(info: pb::ArchivalTaskInfo) -> Result<Task> {
     }
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind: TaskKind::ArchiveExecution {
             version: info.version,
@@ -707,7 +707,7 @@ fn to_outbound(task: &Task) -> Option<pb::OutboundTaskInfo> {
         run_id: task.workflow_key.run_id.clone(),
         task_type: task.task_type() as i32,
         task_id: task.task_id,
-        visibility_time: Some(to_proto(task.visibility_time)),
+        visibility_time: Some(to_proto_timestamp(task.visibility_time)),
         destination: destination.clone(),
         task_details: Some(details),
     })
@@ -741,7 +741,7 @@ fn from_outbound(info: pb::OutboundTaskInfo) -> Result<Task> {
     };
     Ok(Task {
         workflow_key: WorkflowKey::new(info.namespace_id, info.workflow_id, info.run_id),
-        visibility_time: as_time(info.visibility_time.as_ref()),
+        visibility_time: from_proto_timestamp(info.visibility_time.as_ref()),
         task_id: info.task_id,
         kind,
     })
@@ -977,8 +977,8 @@ mod tests {
         });
         assert_eq!(
             serialize(&memory),
-            Err(Error::Internal(
-                "Unknown task category: memory-timer(id:6, type:Scheduled)".into()
+            Err(Error::internal(
+                "Unknown task category: memory-timer(id:6, type:Scheduled)"
             ))
         );
         let fake = task(TaskKind::Fake {
