@@ -151,6 +151,9 @@ Different from Go, or not there yet:
 - Times of a token (`exp`, `iat`, `nbf`) above about 9.22337197e18, 1e300 for example, count as long
   ago, as in Go on amd64: such an `exp` has expired and such an `iat` or `nbf` is accepted. Go on arm64
   should differ, because it limits the conversion instead (not tested). Run 51428802244 shows the inputs.
+- Rust's formatting of floats differs from Go in the last digit if two numbers are equally close:
+  2047667600183414.25 is `...4.3` in Rust and `...4.2` in Go. Use `payload::encode`, `go::json::to_vec` or
+  `go::strconv::format_float`, not `to_string`, for floats that others read.
 - `encoding/json` replaces invalid UTF-8 and half surrogate pairs and `json.Decoder` ignores what follows
   the value; `serde_json` rejects both. Use `go::json::from_slice` and `from_start` for data from users.
   Known difference: `serde_json` allows 127 nested levels, Go 10000.
