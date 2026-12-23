@@ -45,6 +45,10 @@ identical runs. Results are in the job summary and in the `evals` artifact: `bas
 - The negative check starts each unported Rust service in an otherwise Go cluster and requires exit
   code 1 with the "not implemented" message. When a service is ported, remove it with `-services`.
 
+First complete run, with 14 scenarios passing in both runs and all four negative checks failing as
+expected: https://github.com/auenkr/temporal-rs/actions/runs/51402281428. Between those two identical
+all-Go runs, p50 differed by up to 27%, so small latency differences mean nothing.
+
 New scenarios go into `evals/internal/scenarios`.
 
 ## Pitfalls

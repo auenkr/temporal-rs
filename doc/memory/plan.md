@@ -8,7 +8,7 @@ Strategy: replace one service at a time and test it against the remaining Go ser
 
 | # | Milestone | Done when (on GitHub Actions) | Status |
 |---|---|---|---|
-| M0 | Workspace, protobuf codegen, CI, eval harness | Rust workspace is green; harness passes on an all-Go cluster running as four separate processes | in progress |
+| M0 | Workspace, protobuf codegen, CI, eval harness | Rust workspace is green; harness passes on an all-Go cluster running as four separate processes | done, see [ci-and-evals.md](ci-and-evals.md) |
 | M1 | Membership (TChannel + ringpop) | A Rust node joins a Go ring; both report the same members and owners | todo |
 | M2 | Config, dynamic config, RPC, errors, logging, metrics, auth | Differential tests against Go pass | todo |
 | M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | todo |
