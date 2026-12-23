@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
@@ -360,7 +362,14 @@ func TestRustContention(t *testing.T) {
 			return func(useGo bool, _ int) error {
 				return create(executions[useGo], workflowID, uuid.NewString())
 			}
-		}, isError[*p.CurrentWorkflowConditionFailedError])
+		}, func(err error) bool {
+			// A writer that finds no current execution, and then loses the race to insert it, gets the
+			// database's duplicate key error as Unavailable. Go's store does not translate it.
+			return isError[*p.CurrentWorkflowConditionFailedError](err) ||
+				isError[*serviceerror.Unavailable](err) &&
+					strings.Contains(err.Error(), "Failed to insert into current_executions table") &&
+					strings.Contains(strings.ToLower(err.Error()), "duplicate")
+		})
 	})
 
 	t.Run("UpdateWorkflow", func(t *testing.T) {
