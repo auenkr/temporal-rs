@@ -395,7 +395,10 @@ impl Metadata {
 
     /// The name of the cluster with this initial failover version.
     pub fn cluster_name_for_cluster_id(&self, cluster_id: i64) -> Option<String> {
-        self.read().name_by_initial_version.get(&cluster_id).cloned()
+        self.read()
+            .name_by_initial_version
+            .get(&cluster_id)
+            .cloned()
     }
 
     /// Calls `callback` with all clusters as new, and later with each set of changes.

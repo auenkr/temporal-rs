@@ -176,10 +176,7 @@ async fn lists_all_pages_and_states() {
         temporal_common::metrics::RecordedValue::Gauge(2.0)
     );
     assert_eq!(total[0].tags["operation"], "NamespaceCache");
-    assert_eq!(
-        capture.named("namespace_registry_refresh_latency").len(),
-        1
-    );
+    assert_eq!(capture.named("namespace_registry_refresh_latency").len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -300,7 +297,14 @@ async fn refreshes_one_namespace() {
     assert_eq!(registry.by_id("1").await.unwrap().failover_version(), 2);
     lock(&persistence.records)[0] = record("1", "one", "active", 2);
     assert_eq!(registry.by_id("1").await.unwrap().failover_version(), 2);
-    assert_eq!(registry.refresh_by_id("1").await.unwrap().failover_version(), 3);
+    assert_eq!(
+        registry
+            .refresh_by_id("1")
+            .await
+            .unwrap()
+            .failover_version(),
+        3
+    );
     assert_eq!(registry.by_id("1").await.unwrap().failover_version(), 3);
 
     // An older version does not replace the cached one.

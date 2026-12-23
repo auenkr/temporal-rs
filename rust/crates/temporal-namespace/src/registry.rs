@@ -352,7 +352,8 @@ impl Registry {
             old.state() != new.state()
                 || old.name() != new.name()
                 || old.is_global() != new.is_global()
-                || old.is_active_in(&self.current_cluster) != new.is_active_in(&self.current_cluster)
+                || old.is_active_in(&self.current_cluster)
+                    != new.is_active_in(&self.current_cluster)
                 || old.replication_state() != new.replication_state()
         })
     }

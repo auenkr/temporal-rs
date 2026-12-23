@@ -279,7 +279,11 @@ async fn refresh_reports_new_updated_and_removed_clusters() {
         let calls = lock(&calls);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].len(), 3);
-        assert!(calls[0].values().all(|c| c.old.is_none() && c.new.is_some()));
+        assert!(
+            calls[0]
+                .values()
+                .all(|c| c.old.is_none() && c.new.is_some())
+        );
     }
 
     metadata.refresh().await.unwrap();
@@ -354,7 +358,13 @@ async fn loads_all_pages() {
 
 #[tokio::test(start_paused = true)]
 async fn refresh_loop_retries_after_half_the_interval() {
-    let all = || page(vec![record("first", 1, 1), record("second", 4, 1), record("third", 5, 1)]);
+    let all = || {
+        page(vec![
+            record("first", 1, 1),
+            record("second", 4, 1),
+            record("third", 5, 1),
+        ])
+    };
     let (metadata, persistence) = metadata(vec![
         all(),
         Err(ServiceError::unavailable("down")),
