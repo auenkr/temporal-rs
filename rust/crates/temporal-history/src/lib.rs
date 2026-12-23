@@ -1,7 +1,12 @@
 //! The history service (`go/service/history`). See `doc/memory/history.md` for the architecture,
 //! the stages of the port and what is missing.
 
+// The Temporal API keeps deprecated fields in use for compatibility.
+#![allow(deprecated)]
+
 pub mod constants;
 pub mod error;
+pub mod events;
+pub mod history_builder;
 pub mod tasks;
 pub mod time;
