@@ -59,7 +59,7 @@ struct TokioTime {
 }
 
 impl TokioTime {
-    fn new() -> Arc<dyn TimeSource> {
+    fn started_now() -> Arc<dyn TimeSource> {
         Arc::new(Self {
             base: RealTimeSource.now(),
             start: Instant::now(),
@@ -284,11 +284,18 @@ impl Setup {
         self
     }
 
+    /// Otherwise the engine records it when it answers the poll.
+    fn records_dispatch_latency(self) -> Self {
+        let setting = &keys::MATCHING_EMIT_TASK_DISPATCH_LATENCY_AT_POLL;
+        std::mem::forget(self.settings.override_setting(setting, false));
+        self
+    }
+
     /// The matcher is not started.
     fn build(self) -> Fixture {
         let task_type = TaskQueueType::try_from(self.partition.task_type()).unwrap();
         let config = QueueConfig::for_test_with(&Collection::new(self.settings), task_type);
-        let time = TokioTime::new();
+        let time = TokioTime::started_now();
         let client: Arc<dyn MatchingClient> = Arc::new(self.client);
         let forwarder = self.partition.is_child().then(|| {
             let queue = QueueKey::unversioned(self.partition.clone());
@@ -755,7 +762,7 @@ async fn child_forwards_offers() {
         (Err(throttled()), SyncMatchOutcome::NoPoller),
     ] {
         let (sender, mut requests) = unbounded_channel();
-        let mut setup = Setup::new(child());
+        let mut setup = Setup::new(child()).records_dispatch_latency();
         setup.client.add_workflow_task = Some(Box::new(move |request, _| {
             sender.send(request).unwrap();
             Box::pin(ready(added(result.clone())))
@@ -922,7 +929,10 @@ async fn metrics_of_offered_tasks() {
         (TaskSource::History, Some(DropReason::NotFound), 0),
         (TaskSource::DbBacklog, Some(DropReason::ExpiredMemory), 0),
     ] {
-        let f = Setup::new(root()).start().await;
+        let f = Setup::new(root())
+            .records_dispatch_latency()
+            .start()
+            .await;
         let poll = f.start_poll(PollMetadata::default(), call(None));
         settle().await;
         let offer = f.start_offer(forwarded_from_child(source)).await;
@@ -1047,13 +1057,13 @@ async fn forwarders_back_off_independently() {
     let f = setup.start().await;
 
     let (done, mut outcomes) = unbounded_channel();
-    for round in 0..2 {
+    for (round, gate) in release.iter().enumerate() {
         for id in 0..WORKERS {
             f.add(id as i64, &done);
         }
         settle().await;
         assert_eq!(calls.load(SeqCst), WORKERS * (round + 1));
-        release[round].add_permits(WORKERS);
+        gate.add_permits(WORKERS);
         for _ in 0..WORKERS {
             let outcome = recv(&mut outcomes).await;
             let TaskOutcome::Forwarded(result) = outcome else {
@@ -1080,7 +1090,6 @@ async fn forwarders_back_off_independently() {
 fn single_session(identity: &str) -> PollMetadata {
     let options = SingleSessionOptions {
         stable_identity: identity.to_owned(),
-        ..Default::default()
     };
     PollMetadata {
         session_options: Some(WorkerSessionOptions {
