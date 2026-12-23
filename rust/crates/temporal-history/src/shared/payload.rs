@@ -73,7 +73,10 @@ mod tests {
             entries.iter().map(entry).collect()
         };
         let mut fields = map(&[("a", "1"), ("b", "2")]);
-        merge(&mut fields, &map(&[("a", "null"), ("b", "3"), ("c", "4"), ("d", "")]));
+        merge(
+            &mut fields,
+            &map(&[("a", "null"), ("b", "3"), ("c", "4"), ("d", "")]),
+        );
         assert_eq!(fields, map(&[("b", "3"), ("c", "4")]));
     }
 }

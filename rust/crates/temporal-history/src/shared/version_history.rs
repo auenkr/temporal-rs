@@ -101,7 +101,10 @@ mod tests {
         assert_eq!(v.items, [item(3, 0), item(8, 4)]);
         assert!(add_or_update_item(&mut v, &item(9, 3)).is_err());
         assert!(add_or_update_item(&mut v, &item(8, 5)).is_err());
-        assert_eq!((first_item(&v), last_item(&v)), (Ok(item(3, 0)), Ok(item(8, 4))));
+        assert_eq!(
+            (first_item(&v), last_item(&v)),
+            (Ok(item(3, 0)), Ok(item(8, 4)))
+        );
         assert_eq!((event_version(&v, 3), event_version(&v, 4)), (Ok(0), Ok(4)));
         assert!(event_version(&v, 0).is_err());
         assert!(event_version(&v, 9).is_err());
