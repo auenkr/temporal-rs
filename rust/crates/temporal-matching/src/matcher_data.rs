@@ -527,6 +527,13 @@ impl MatcherData {
         first.is_some_and(|(key, _)| key.kind == PollerKind::Worker)
     }
 
+    /// The number of waiting tasks, with poll forwarders, and of waiting pollers.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        (state.tasks.len(), state.pollers.len())
+    }
+
     fn since_last_poll(&self, state: &State) -> Duration {
         let now = unix_nanos(&*self.time);
         state

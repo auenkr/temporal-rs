@@ -18,6 +18,7 @@ sha2 = "0.10"
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
+temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
 temporal-streambatcher = { path = "../temporal-streambatcher" }
 thiserror = { workspace = true }

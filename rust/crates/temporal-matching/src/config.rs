@@ -108,10 +108,16 @@ impl QueueConfig {
 impl QueueConfig {
     /// The default configuration of an activity task queue.
     pub(crate) fn for_test() -> Arc<Self> {
+        Self::for_test_with(&Collection::noop(), TaskQueueType::Activity)
+    }
+
+    pub(crate) fn for_test_with(
+        collection: &Arc<Collection>,
+        task_type: TaskQueueType,
+    ) -> Arc<Self> {
         use temporal_common::tqid::TaskQueueFamily;
-        let task_queue =
-            TaskQueueFamily::unchecked("nsid", "tq").task_queue(TaskQueueType::Activity);
-        Arc::new(Self::new(&Collection::noop(), "nsname", &task_queue))
+        let task_queue = TaskQueueFamily::unchecked("nsid", "tq").task_queue(task_type);
+        Arc::new(Self::new(collection, "nsname", &task_queue))
     }
 }
 

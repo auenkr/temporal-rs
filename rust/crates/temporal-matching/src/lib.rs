@@ -5,6 +5,7 @@
 pub mod backlog_age;
 pub mod bits;
 pub mod call;
+pub mod client;
 pub mod clock;
 pub mod compact8;
 pub mod config;
@@ -14,9 +15,11 @@ pub mod fair_level;
 pub mod fairness;
 pub mod fc;
 pub mod fc_manager;
+pub mod forwarder;
 pub mod hlc;
 pub mod limiter;
 pub mod liveness;
+pub mod matcher;
 pub mod matcher_data;
 pub mod partition_scaler;
 pub mod poll;
@@ -26,6 +29,7 @@ pub mod rate_limits;
 pub mod task;
 pub mod task_tracker;
 pub mod user_data_merge;
+pub mod validator;
 pub mod version_rules;
 pub mod version_sets;
 
