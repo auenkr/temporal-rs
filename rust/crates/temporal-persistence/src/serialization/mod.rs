@@ -7,6 +7,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
+use prost::encoding::{WireType, encode_key, encode_varint};
 use prost::{Message, Name};
 use temporal_proto::temporal::api::common::v1 as commonpb;
 use temporal_proto::temporal::api::enums::v1::EventType;
@@ -181,11 +182,54 @@ impl<T: fmt::Debug> fmt::Debug for Stored<T> {
     }
 }
 
-pub fn serialize_events(events: Vec<HistoryEvent>) -> DataBlob {
-    encode(&History { events })
+/// Encodes a `History`. Unknown fields of the events are kept.
+pub fn serialize_events(events: &[Stored<HistoryEvent>]) -> Result<DataBlob> {
+    let mut data = Vec::new();
+    for event in events {
+        put_field(&mut data, 1, &event.to_blob()?.data);
+    }
+    Ok(DataBlob::proto3(data))
 }
 
-/// An empty blob has no events, whatever its encoding.
+/// Appends a length-delimited field.
+pub(crate) fn put_field(out: &mut Vec<u8>, number: u32, value: &[u8]) {
+    encode_key(number, WireType::LengthDelimited, out);
+    encode_varint(value.len() as u64, out);
+    out.extend_from_slice(value);
+}
+
+/// Like [`deserialize_events`], for events that are written back later.
+pub fn deserialize_stored_events(blob: &DataBlob) -> Result<Vec<Stored<HistoryEvent>>> {
+    /// `History` with undecoded events.
+    #[derive(Clone, PartialEq, Message)]
+    struct RawHistory {
+        #[prost(bytes = "vec", repeated, tag = "1")]
+        events: Vec<Vec<u8>>,
+    }
+
+    if blob.data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if blob.encoding_type != EncodingType::Proto3 {
+        return Ok(deserialize_events(blob)?
+            .into_iter()
+            .map(Stored::new)
+            .collect());
+    }
+    RawHistory::decode(blob.data.as_slice())
+        .map_err(|e| {
+            PersistenceError::Deserialization(format!(
+                "error deserializing using Proto3 encoding: {e}"
+            ))
+        })?
+        .events
+        .into_iter()
+        .map(|event| Stored::from_blob(&DataBlob::proto3(event)))
+        .collect()
+}
+
+/// Unknown fields are dropped, so do not write the result back. An empty blob has no events,
+/// whatever its encoding.
 pub fn deserialize_events(blob: &DataBlob) -> Result<Vec<HistoryEvent>> {
     if blob.data.is_empty() {
         return Ok(Vec::new());

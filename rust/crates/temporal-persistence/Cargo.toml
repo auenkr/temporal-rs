@@ -17,6 +17,7 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 prost-types.workspace = true
 serde.workspace = true
 serde_json = "1"
+sha2 = "0.10"
 sqlx = { version = "0.8.6", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls-ring-native-roots",

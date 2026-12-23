@@ -72,6 +72,8 @@ pub enum PersistenceError {
     Unimplemented(String),
     #[error("{0}")]
     ResourceExhausted(String),
+    #[error("{0}")]
+    DataLoss(String),
 
     /// Go's `ErrQueueAlreadyExists`, with context appended.
     #[error("queue already exists: {0}")]

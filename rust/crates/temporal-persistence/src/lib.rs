@@ -5,6 +5,7 @@
 
 pub mod blob;
 pub mod error;
+pub mod manager;
 pub mod queue_v2_util;
 pub mod serialization;
 pub mod sql;

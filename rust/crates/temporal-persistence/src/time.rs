@@ -4,6 +4,10 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, TimeZone, Utc};
 
 pub type Time = DateTime<Utc>;
 
+pub fn now() -> Time {
+    Utc::now()
+}
+
 /// Go's zero `time.Time`.
 pub fn zero() -> Time {
     ymd(1)
