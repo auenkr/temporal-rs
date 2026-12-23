@@ -1,6 +1,9 @@
+use temporal_common::baggage::Baggage;
 use temporal_common::headers::scope::with_caller;
 use temporal_common::headers::{CALLER_NAME, CallerInfo};
 use temporal_common::metrics::Capture;
+use tonic::service::interceptor::InterceptorLayer;
+use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
 use super::*;
 use crate::testing::{Server, check};
@@ -147,7 +150,7 @@ async fn deadlines() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let connection = connect(Target::Host(address));
-    let mut client = tonic_health::pb::health_client::HealthClient::new(connection);
+    let mut client = HealthClient::new(connection);
     let mut request = tonic::Request::new(tonic_health::pb::HealthCheckRequest::default());
     request.set_timeout(Duration::from_millis(100));
     let error = client.check(request).await.unwrap_err();
@@ -174,4 +177,39 @@ fn tokens_need_tls() {
     };
     let error = Connection::new(Target::Host("host:1".into()), options).err();
     assert!(error.unwrap().contains("transport level security"));
+}
+
+#[tokio::test]
+async fn receives_baggage() {
+    let handler = InterceptorLayer::new(|request: tonic::Request<()>| {
+        baggage::add_counter("calls", 1);
+        baggage::set_metadata(baggage::WORKFLOW_TYPE, "type");
+        Ok::<_, Status>(request)
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (_, health) = tonic_health::server::health_reporter();
+    let server = tonic::transport::Server::builder()
+        .layer(trailers::BaggageLayer)
+        .layer(handler)
+        .add_service(health)
+        .serve_with_incoming(crate::server::incoming(listener, None));
+    let server = tokio::spawn(async move { server.await.unwrap() });
+    let (_sender, target) = members(&[address]);
+    let connection = connect(target);
+    let received = Arc::new(Baggage::default());
+    baggage::scope(received.clone(), async {
+        check(&connection).await.unwrap();
+        // Errors have it too.
+        let request = HealthCheckRequest {
+            service: "unknown".into(),
+        };
+        let mut client = HealthClient::new(connection.clone());
+        let status = client.check(request).await.unwrap_err();
+        assert_eq!(status.code(), Code::NotFound);
+    })
+    .await;
+    assert_eq!(received.counter("calls"), Some(2));
+    assert_eq!(received.metadata(baggage::WORKFLOW_TYPE).unwrap(), "type");
+    server.abort();
 }

@@ -27,3 +27,5 @@ pub use store::{
     ClusterMember, ClusterMembershipStore, GetClusterMembersRequest, GetClusterMembersResponse,
     PruneClusterMembershipRequest, StoreError, UpsertClusterMembershipRequest,
 };
+/// Every host of a cluster has to compute the same values.
+pub use temporal_common::farm;

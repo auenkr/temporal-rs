@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use http::{HeaderName, HeaderValue, Request, Response};
 use http_body_util::BodyExt;
 use temporal_common::headers::propagate_current;
-use temporal_common::metrics;
+use temporal_common::{baggage, metrics};
 use temporal_config::{ClientConnectionConfig, ClientKeepAlive};
 use tokio::sync::{Notify, watch};
 use tokio::task::AbortHandle;
@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use tower_service::Service;
 
 use crate::tls::ClientSide;
+use crate::trailers;
 
 mod link;
 
@@ -40,7 +41,7 @@ pub const MAX_NEXUS_API_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+pub(crate) type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Where a connection leads.
 #[derive(Clone, Debug)]
@@ -118,7 +119,8 @@ impl Default for Options {
 }
 
 /// A connection for generated clients. Clones share it. Requests carry the headers of the request
-/// that is being served, see [`temporal_common::headers::scope`].
+/// that is being served, see [`temporal_common::headers::scope`]. What the other service reports
+/// about its work goes to the [`baggage`] of that request.
 ///
 /// Unlike in Go, that includes streaming requests.
 #[derive(Clone)]
@@ -226,7 +228,12 @@ impl Connection {
             .oneshot(request)
             .await
             .map_err(|e| to_status(Box::new(e)))?;
-        Ok(response.map(|body| Body::new(body.map_err(|status| to_status(Box::new(status))))))
+        let response =
+            response.map(|body| Body::new(body.map_err(|status| to_status(Box::new(status)))));
+        Ok(match baggage::current() {
+            Some(baggage) => trailers::receive(baggage, response),
+            None => response,
+        })
     }
 }
 
