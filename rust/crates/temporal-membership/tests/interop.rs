@@ -170,9 +170,12 @@ impl Cluster {
         let mut views = BTreeMap::new();
         for node in &mut *nodes {
             let stats = self.stats(node).await;
+            // In no particular order in Go.
+            let servers = stats["ring"]["servers"].as_array().unwrap().iter();
+            let servers: BTreeSet<_> = servers.map(Value::to_string).collect();
             let view = (
                 stats["membership"].clone(),
-                stats["ring"]["servers"].clone(),
+                servers,
                 stats["ring"]["checksum"].clone(),
                 stats["ring"]["checksums"]["replica"].clone(),
             );
@@ -180,7 +183,12 @@ impl Cluster {
             views.entry(view).or_insert_with(Vec::new).push(node.id());
         }
         if views.len() != 1 {
-            let _ = write!(problem, "different views: {views:#?} ");
+            // Large memberships would flood the log.
+            let views = views.into_iter().map(|(view, ids)| {
+                let view: String = view.chars().take(2000).collect();
+                (ids, view)
+            });
+            let _ = write!(problem, "different views: {:#?} ", views.collect::<Vec<_>>());
         }
         for (service, port) in [("history", HISTORY), ("matching", MATCHING)] {
             let expected: BTreeSet<_> = nodes
