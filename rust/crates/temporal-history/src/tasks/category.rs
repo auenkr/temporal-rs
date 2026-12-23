@@ -113,10 +113,7 @@ mod tests {
         assert_eq!(registry.get(5), None);
         registry.add(Category::ARCHIVAL);
         assert_eq!(registry.get(5), Some(Category::ARCHIVAL));
-        assert_eq!(
-            Category::TIMER.to_string(),
-            "timer(id:2, type:Scheduled)"
-        );
+        assert_eq!(Category::TIMER.to_string(), "timer(id:2, type:Scheduled)");
     }
 
     #[test]

@@ -82,10 +82,7 @@ mod tests {
             seconds: i64::MAX,
             nanos: 0,
         };
-        assert_eq!(
-            duration_value(Some(&max)).num_nanoseconds(),
-            Some(i64::MAX)
-        );
+        assert_eq!(duration_value(Some(&max)).num_nanoseconds(), Some(i64::MAX));
         assert_eq!(
             duration_to_proto(TimeDelta::milliseconds(-1500)),
             ProtoDuration {

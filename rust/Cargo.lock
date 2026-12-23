@@ -321,6 +321,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "farmhash"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f35ce9c8fb9891c75ceadbc330752951a4e369b50af10775955aeb9af3eee34b"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1388,6 +1394,19 @@ name = "temporal-dynamicconfig"
 version = "0.1.0"
 dependencies = [
  "temporal-common",
+]
+
+[[package]]
+name = "temporal-history"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "farmhash",
+ "prost",
+ "prost-types",
+ "temporal-proto",
+ "thiserror",
 ]
 
 [[package]]
