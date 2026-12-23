@@ -313,7 +313,10 @@ fn finish_keeps_or_flushes_buffers() {
         } else {
             assert_eq!(ids(&mutation.db_events_batches[0]), [100]);
             assert_eq!(mutation.db_buffer_batch, [Stored::new(in_memory.clone())]);
-            assert_eq!(mutation.mem_buffer_batch, [in_db, in_memory].map(Stored::new));
+            assert_eq!(
+                mutation.mem_buffer_batch,
+                [in_db, in_memory].map(Stored::new)
+            );
         }
     }
 }
