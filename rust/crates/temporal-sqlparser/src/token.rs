@@ -118,7 +118,7 @@ impl<'a> Tokenizer<'a> {
         if self.last_char == 0 {
             self.next();
         }
-        while [b' ', b'\n', b'\r', b'\t'].iter().any(|c| self.at(*c)) {
+        while b" \n\r\t".iter().any(|c| self.at(*c)) {
             self.next();
         }
         let ch = self.last_char;

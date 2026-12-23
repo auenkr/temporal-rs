@@ -24,6 +24,9 @@ pub enum ParseError {
 
 type Result<T> = std::result::Result<T, ParseError>;
 
+/// `Expr::And` or `Expr::Or`.
+type BinaryNode = fn(Box<Expr>, Box<Expr>) -> Expr;
+
 /// A node with the number of levels it has in Go's tree, which Go limits.
 struct Node<T> {
     value: T,
@@ -539,7 +542,7 @@ impl Parser<'_> {
         };
         loop {
             let word = self.peek_word();
-            let (level, build): (u8, fn(Box<Expr>, Box<Expr>) -> Expr) = match word {
+            let (level, build): (_, BinaryNode) = match word {
                 "is" => {
                     self.bump();
                     let operator = self.is_suffix()?;
