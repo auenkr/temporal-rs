@@ -53,6 +53,26 @@ func (c *cases) farm() {
 			hash(bytes(length))
 		}
 	}
+	for a := range 256 {
+		hash([]byte{byte(a)})
+		for b := range 256 {
+			hash([]byte{byte(a), byte(b)})
+		}
+	}
+	// Go's bytes of short keys are signed. All above 127, and mixed with others.
+	for length := range 130 {
+		for i := range 40 {
+			b := bytes(length)
+			for at := range b {
+				if i < 20 || c.chance(2) {
+					b[at] |= 0x80
+				} else {
+					b[at] &= 0x7f
+				}
+			}
+			hash(b)
+		}
+	}
 	for range 100 {
 		hash(bytes(300 + c.IntN(20000)))
 	}

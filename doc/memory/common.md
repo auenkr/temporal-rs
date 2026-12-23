@@ -43,7 +43,7 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 
 | Compared | Cases |
 |---|---|
-| farm hash: `Fingerprint32`, `Fingerprint64`, `Hash32` | all lengths below 300 bytes, long keys, non-ASCII text |
+| farm hash: `Fingerprint32`, `Fingerprint64`, `Hash32` | every key of 1 and 2 bytes; all lengths below 300 bytes, below 130 also with only bytes from 0x80 up; long keys; non-ASCII text |
 | `WorkflowIDToHistoryShard`, `MapShardID`, `VerifyShardIDMapping` | random and empty ids, shard counts up to the maximum |
 | `tqid`: parsing, RPC names, routing and gradual change keys, parents, validation | malformed names, unknown kinds and types |
 | dynamic config: every key except `testing.failpointRules` | defaults, random files with constraints, invalid values, long lists; also the number of errors and warnings of the loader |
@@ -54,6 +54,36 @@ intervals, cron and schedules in `backoff`, clocks including the hybrid logical 
 details and status conversion, quotas, headers, task tokens, payload and failure helpers,
 authorization decisions, metric and log output, rendered configurations. M5 compares
 rendered configurations in the evals of `worker/m5-frontend`.
+
+## Farm hash
+
+`temporal_common::farm` is a port of `dgryski/go-farm`. Do not use the crate `farmhash` 1.1.5. It differs
+from Go in three ways:
+
+- `fingerprint32` and `hash32` of 1 to 4 bytes are wrong if a byte is 0x80 or above.
+- `fingerprint64` is wrong for keys of 128, 192, 256, ... bytes.
+- 5 to 24 byte keys overflow in `fingerprint32`, which panics in debug builds.
+
+Who hashes what in Go, to judge what the first point could have affected ("short": at most 4 bytes):
+
+| Caller | Key | Short and not ASCII? |
+|---|---|---|
+| `calcRampThreshold` in `worker_versioning.go` and matching's `version_rule_helpers.go` | workflow or run id | **yes**, a workflow id: other side of a ramp than Go |
+| Elasticsearch bulk processor (`Hash32`) | visibility task key: shard and task numbers | no, ASCII; the hash also stays in the process |
+| membership ring, `service_resolver.go` | `host:port` of members; lookups by shard number, partition, namespace id, or in the replicator the source cluster's name | only a tiny non-ASCII cluster name |
+| `GradualChange` | the caller's key; a task queue partition gives a key with namespace, name and type | no for partitions |
+| `RolloutAccepts` in replication's `stream_sender.go` | workflow id | **yes** |
+| other `RolloutAccepts` (heartbeats, CHASM schedules, Nexus) | namespace name, NUL, id | only with an empty or tiny namespace name, so no in practice |
+| `WorkflowIDToHistoryShard` | namespace id, `_`, workflow id | no, the namespace id has 36 bytes |
+| replication queues, time skipping notifier | namespace id, `_`, ... or run id | no |
+| `user_data_manager.go`: parent of a sticky queue | RPC name of the sticky queue | only a tiny non-ASCII sticky queue name; SDKs put a UUID in it |
+| `task_util.go`: SQL task queue id | namespace id and more | no |
+| schedule jitter in `spec.go` | nominal time and seed | no, the time alone is longer |
+| CHASM component ids | fully qualified name | no, ASCII |
+| `util.go`: hash in error messages | error text | **possible**, only shown in the message |
+
+In Rust only `shard`, error hashes, `GradualChange` and `rollout_accepts` used the wrong values; matching and
+membership had their own correct copy.
 
 ## Headers of the current request
 

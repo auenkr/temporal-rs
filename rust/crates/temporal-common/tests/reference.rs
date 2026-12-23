@@ -23,7 +23,7 @@ fn parse<T: DeserializeOwned>(input: &Json) -> T {
 #[ignore = "needs cases from the Go server"]
 fn routing_matches_go() {
     let expected = [
-        ("farm", 16_000),
+        ("farm", 87_000),
         ("workflow_shard", 20_000),
         ("map_shard", 5_000),
         ("verify_shard", 5_000),
