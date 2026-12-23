@@ -471,7 +471,9 @@ func (c *cases) payloadMerge() {
 // memos contain. Numbers are given as their bits.
 func (c *cases) jsonValue() {
 	f := pick(c, math.Float64frombits(c.Uint64()), float64(c.integer()), c.NormFloat64(), float64(c.IntN(100))/10,
-		math.Pow10(c.IntN(40)-20), 0, math.Copysign(0, -1))
+		math.Pow10(c.IntN(40)-20), 0, math.Copysign(0, -1),
+		// Often exactly between two numbers with fewer digits.
+		float64(1<<52+c.Int64N(1<<52))/4)
 	if math.IsNaN(f) || math.IsInf(f, 0) {
 		f = 1
 	}

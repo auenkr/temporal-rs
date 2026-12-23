@@ -5,6 +5,8 @@ use std::{borrow::Cow, io};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::ser::{Formatter, Serializer};
 
+use super::strconv;
+
 struct GoFormatter;
 
 impl Formatter for GoFormatter {
@@ -30,12 +32,10 @@ impl Formatter for GoFormatter {
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
         let size = value.abs();
         if size != 0.0 && !(1e-6..1e21).contains(&size) {
-            let text = format!("{value:e}");
-            let sign = if size >= 1.0 { "+" } else { "" };
-            let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
-            write!(writer, "{digits}e{sign}{exponent}")
+            let (digits, exponent) = strconv::scientific(value);
+            write!(writer, "{digits}e{exponent:+}")
         } else {
-            write!(writer, "{value}")
+            writer.write_all(strconv::decimal(value).as_bytes())
         }
     }
 }

@@ -109,6 +109,56 @@ Tokio task-local instead.
   `scope::background` with a caller of its own for everything that outlives it. Otherwise background
   work would be billed to the rate limits of whichever request started it.
 
+## RPC (`temporal-rpc`)
+
+`Connection` takes the place of `grpc.ClientConn`, `Factory` of `RPCFactory`. Every unary call sends the
+current headers and adds the trailers it receives to `temporal_common::baggage`, Go's metrics context and
+`contextutil` in one. The history and matching services should
+
+- add `trailers::BaggageLayer` as the outermost layer, which sends `metrics-trailer-bin` and `contextmetadata-*`.
+  A Go frontend takes user latency and log tags from them. It runs outside `headers::scope`;
+- wrap handlers in `errors::respond`, which catches panics and shortens messages (`ServiceErrorInterceptor`);
+- call `Authorization::new_authorizer` and `new_claim_mapper` of `temporal-config` for the frontend's `Gate`.
+
+Connect as a client. One `Factory` per process; it must be made inside a Tokio runtime:
+
+```rust
+let tls = TlsProvider::new(config.global.tls.clone(), &metrics)?;
+let factory = Factory::new(&config, Dependencies { /* see its fields */ })?;
+let connection = factory.history("10.0.0.1:7234")?;  // matching, local_frontend, remote_frontend
+let client = HistoryServiceClient::new(connection)
+    .max_decoding_message_size(client::MAX_RECEIVE_MESSAGE_SIZE);
+```
+
+`Connection` is a `tower::Service`, cheap to clone, and reconnects by itself. Without a factory use
+`Connection::new(Target, Options)`. `Target::Members` follows a list of `ip:port`.
+
+Start a server. TLS comes from `internode_server()` or `frontend_server()`:
+
+```rust
+let listener = server::listen(&service.rpc).await?;
+server::keep_alive(Server::builder(), &settings)     // only between services
+    .layer(BaggageLayer)                             // history and matching
+    .add_service(service)
+    .serve_with_incoming_shutdown(server::incoming(listener, tls.internode_server()?), stop)
+    .await
+```
+
+Handlers find the caller's address and certificate in the request extension `server::PeerInfo`.
+
+Different from Go, or not there yet:
+
+- No HTTP client for the local frontend, which Go uses for Nexus callbacks.
+- `hyper` has no limit for pings of clients (`keepAliveServerConfig.minTime`, `permitWithoutStream`) and no
+  maximum for idle connections.
+- `rustls` is stricter: it rejects X.509 v1 certificates and a CA certificate as the server's own. It does
+  not name accepted CAs to clients.
+- Clients notice new CA files, Go keeps the first ones.
+- Connections open with the first request. `close` lets requests in progress finish. A request that never
+  left is not repeated, as gRPC would do.
+- Streaming requests also carry the current headers.
+- Go's sampled log lines about context metadata in trailers are left out.
+
 ## Pitfalls
 
 - Go's integers wrap, Rust's panic in debug builds. Use `wrapping_*` for arithmetic on values from
@@ -128,6 +178,9 @@ Tokio task-local instead.
 - Times of a token (`exp`, `iat`, `nbf`) above about 9.22337197e18, 1e300 for example, count as long
   ago, as in Go on amd64: such an `exp` has expired and such an `iat` or `nbf` is accepted. Go on arm64
   should differ, because it limits the conversion instead (not tested). Run 51428802244 shows the inputs.
+- Rust's formatting of floats differs from Go in the last digit if two numbers are equally close:
+  2047667600183414.25 is `...4.3` in Rust and `...4.2` in Go. Use `payload::encode`, `go::json::to_vec` or
+  `go::strconv::format_float`, not `to_string`, for floats that others read.
 - `encoding/json` replaces invalid UTF-8 and half surrogate pairs and `json.Decoder` ignores what follows
   the value; `serde_json` rejects both. Use `go::json::from_slice` and `from_start` for data from users.
   Known difference: `serde_json` allows 127 nested levels, Go 10000.
