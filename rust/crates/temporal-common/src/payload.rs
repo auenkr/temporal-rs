@@ -35,7 +35,7 @@ pub enum PayloadError {
 
 fn new(encoding: &str, data: Vec<u8>) -> Payload {
     Payload {
-        metadata: BTreeMap::from([(ENCODING.to_owned(), encoding.into())]),
+        metadata: BTreeMap::from([(ENCODING.to_owned(), encoding.to_owned().into())]),
         data: data.into(),
         ..Default::default()
     }

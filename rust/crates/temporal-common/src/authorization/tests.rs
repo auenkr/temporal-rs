@@ -178,6 +178,7 @@ async fn requests() {
 }
 
 #[tokio::test]
+#[allow(deprecated)]
 async fn commands_for_other_namespaces() {
     let signer = Signer::new();
     let metrics = Arc::<Capture>::default();

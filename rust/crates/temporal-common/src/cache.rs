@@ -84,7 +84,6 @@ pub struct Lru<K, V> {
     options: Options<V>,
 }
 
-/// Errors of [`Lru::put_if_absent`].
 fn cache_full() -> ServiceError {
     ServiceError::resource_exhausted(
         ResourceExhaustedCause::SystemOverloaded,

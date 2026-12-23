@@ -495,19 +495,108 @@ mod tests {
         assert_eq!(partition.routing_key(0), ("ns:/_sys/a/b/7:1".into(), 0));
         assert_eq!(partition.routing_key(5), ("ns:a/b:1:1".into(), 2));
         assert_eq!(partition.routing_key(8), ("ns:a/b:1".into(), 7));
+        for (rpc_name, name, id) in [
+            ("0", "0", 0),
+            ("/list0", "/list0", 0),
+            ("/list0/", "/list0/", 0),
+            ("__temporal_sys/list0", "__temporal_sys/list0", 0),
+            ("/__temporal_sys_list0", "/__temporal_sys_list0", 0),
+            ("/_sys/list0/1", "list0", 1),
+            ("/_sys//list0//41", "/list0/", 41),
+        ] {
+            let partition = Partition::from_rpc_name(rpc_name, "", WORKFLOW).unwrap();
+            assert_eq!(
+                (partition.task_queue().name(), partition.partition_id()),
+                (name, id)
+            );
+            assert_eq!(partition.is_root(), id == 0);
+            assert_eq!(partition.rpc_name(), rpc_name);
+        }
         for name in [
             "/_sys/",
-            "/_sys/a",
+            "/_sys/0",
+            "/_sys//0",
             "/_sys//1",
-            "/_sys/a/0",
-            "/_sys/a/x",
-            "/_sys//_sys/a/1",
+            "/_sys/list0",
+            "/_sys/list0/0",
+            "/_sys/list0/-1",
+            "/_sys/list0/abc",
+            "/_sys//_sys/sys/0/41",
+            "/_sys/list0:verxyz:23",
+            "/_sys/list0/verxyz:23",
+            "/_sys/list0/verxyz#23",
         ] {
             assert!(
                 Partition::from_rpc_name(name, "ns", WORKFLOW).is_err(),
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn parents() {
+        for (name, degree, parent) in [
+            ("list0", 0, None),
+            ("list0", 1, None),
+            ("/_sys/list0/1", 0, None),
+            ("/_sys/list0/1", 1, Some("list0")),
+            ("/_sys/list0/2", 1, Some("/_sys/list0/1")),
+            ("/_sys/list0/2", 2, Some("list0")),
+            ("/_sys/list0/3", 2, Some("/_sys/list0/1")),
+            ("/_sys/list0/6", 2, Some("/_sys/list0/2")),
+            ("/_sys/list0/3", 3, Some("list0")),
+            ("/_sys/list0/4", 3, Some("/_sys/list0/1")),
+            ("/_sys/list0/10", 3, Some("/_sys/list0/3")),
+        ] {
+            let parent_of = Partition::from_rpc_name(name, "", TaskQueueType::Activity)
+                .unwrap()
+                .parent(degree)
+                .ok();
+            assert_eq!(
+                parent_of.as_ref().map(Partition::rpc_name).as_deref(),
+                parent,
+                "{name} {degree}"
+            );
+            assert!(parent_of.is_none_or(|p| p.task_type() == TaskQueueType::Activity as i32));
+        }
+    }
+
+    #[test]
+    fn partitions_from_proto() {
+        let parse = |name: &str, kind: TaskQueueKind, normal_name: &str, task_type| {
+            let proto = TaskQueueProto {
+                name: name.into(),
+                kind: kind.into(),
+                normal_name: normal_name.into(),
+            };
+            Partition::from_proto(&proto, "ns", i32::from(task_type))
+        };
+        assert!(parse("/_sys/a/23", TaskQueueKind::Sticky, "", WORKFLOW).is_err());
+        assert!(parse("a", TaskQueueKind::Normal, "b", WORKFLOW).is_err());
+        let child = parse("/_sys/a/23", TaskQueueKind::Normal, "", WORKFLOW).unwrap();
+        assert!(child.is_child());
+        assert_eq!(child.metric_tag(false), "__normal__");
+        assert_eq!(child.metric_tag(true), "23");
+
+        let name = "/temporal-sys/worker-commands/ns/key";
+        let kind = TaskQueueKind::WorkerCommands;
+        let commands = parse(name, kind, "", TaskQueueType::Nexus).unwrap();
+        assert_eq!((commands.kind(), commands.rpc_name()), (kind, name.into()));
+        assert!(!commands.is_root() && !commands.is_child());
+        assert_eq!(commands.persistence_ttl(), Duration::from_hours(24));
+        assert_eq!(commands.metric_tag(true), "__worker_commands__");
+        assert!(parse(name, kind, "", WORKFLOW).is_err());
+        assert!(parse("/_sys/a/1", kind, "", TaskQueueType::Nexus).is_err());
+    }
+
+    #[test]
+    fn root_does_not_move_when_batching_is_turned_on() {
+        let root = TaskQueueFamily::new("ns", "a")
+            .unwrap()
+            .task_queue(WORKFLOW)
+            .root_partition();
+        assert_eq!(root.routing_key(0), root.routing_key(6));
+        assert!(TaskQueueFamily::new("ns", "/_sys/a/23").is_err());
     }
 
     #[test]

@@ -359,6 +359,8 @@ impl Gate {
 
     /// Workflows can act on other namespaces with commands, for which the worker needs the same
     /// permission as for calling the API.
+    // The namespaces of commands are deprecated, but servers still honour them.
+    #[allow(deprecated)]
     async fn authorize_commands(
         &self,
         claims: Option<&Claims>,
