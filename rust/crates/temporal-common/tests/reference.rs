@@ -10,6 +10,8 @@ mod limiters;
 mod messages;
 #[path = "reference/numbers.rs"]
 mod numbers;
+#[path = "reference/output.rs"]
+mod output;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -124,6 +126,18 @@ fn messages_match_go() {
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);
+}
+
+#[test]
+#[ignore = "needs cases from the Go server"]
+fn output_matches_go() {
+    let expected = [("log", 5_000), ("prometheus", 300), ("statsd", 100)];
+    cases::check("OUTPUT_CASES", &expected, |kind, input| match kind {
+        "log" => output::log(input),
+        "prometheus" => output::prometheus(input),
+        "statsd" => output::statsd(input),
+        _ => panic!("unknown kind {kind}"),
+    });
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

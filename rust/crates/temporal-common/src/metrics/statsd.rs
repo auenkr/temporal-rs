@@ -12,7 +12,7 @@ use std::time::Duration as StdDuration;
 use super::prometheus::{Boundaries, TALLY_VERSION, tally_cardinality};
 use super::registry::{Kind, Registry, Series};
 use super::{Definition, Recorder, StatsdConfig, TagSet, Unit};
-use crate::go::Duration;
+use crate::go::{Duration, f64_to_i64};
 
 pub(super) struct Statsd {
     socket: UdpSocket,
@@ -109,7 +109,7 @@ impl Statsd {
     }
 
     fn set(&self, stat: &str, value: f64) {
-        self.send(stat, &(value as i64).to_string(), "g");
+        self.send(stat, &f64_to_i64(value).to_string(), "g");
     }
 
     fn report(&self) {
