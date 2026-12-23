@@ -4,12 +4,12 @@
 use std::any::Any;
 
 use prost::Message;
+use temporal_common::api;
 use temporal_proto::temporal::api::workflowservice::v1::{
     ExecuteMultiOperationRequest, execute_multi_operation_request::operation::Operation,
 };
 use temporal_proto::temporal::server::api::token::v1::Task;
 
-use crate::api;
 use crate::request::ApiRequest;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

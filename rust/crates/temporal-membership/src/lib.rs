@@ -9,6 +9,8 @@
 //! - [`swim`] is the gossip protocol, [`hashring`] the consistent hash ring.
 
 pub mod farm;
+#[cfg(test)]
+mod golden;
 mod gradual;
 pub mod hashring;
 mod host_info;

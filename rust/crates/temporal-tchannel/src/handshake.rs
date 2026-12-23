@@ -65,12 +65,13 @@ pub async fn outbound<S: Stream + ?Sized>(
     result
 }
 
-/// Performs the server side and returns the peer's host:port.
+/// Performs the server side up to the response. Returns the peer's host:port and the response, which must be
+/// the first frame sent.
 pub async fn inbound<S: Stream + ?Sized>(
     stream: &mut S,
     local: &LocalPeer<'_>,
     remote: SocketAddr,
-) -> Result<String, Error> {
+) -> Result<(String, Frame), Error> {
     let mut id = u32::MAX;
     let result = async {
         let frame = Frame::read(stream).await?;
@@ -80,8 +81,7 @@ pub async fn inbound<S: Stream + ?Sized>(
             return Err(unsupported(init.version));
         }
         let host_port = peer_host_port(&init, remote)?;
-        send(stream, kind::INIT_RES, id, local.init()?).await?;
-        Ok(host_port)
+        Ok((host_port, Frame::new(kind::INIT_RES, id, local.init()?)))
     }
     .await;
     if let Err(err) = &result {

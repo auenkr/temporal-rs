@@ -689,8 +689,9 @@ pub fn is_operation(full_method: &str) -> bool {
 mod tests {
     use std::collections::BTreeMap;
 
+    use temporal_common::api;
+
     use super::*;
-    use crate::api;
     use crate::request::METHODS;
 
     const GO: &str = include_str!("../../../../../go/service/frontend/configs/quotas.go");

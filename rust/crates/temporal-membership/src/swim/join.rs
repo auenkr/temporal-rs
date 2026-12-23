@@ -70,20 +70,25 @@ impl Node {
                     match node.send_join(&target).await {
                         Ok(joined) => {
                             node.apply(|core| core.update_from_join(joined.membership));
-                            true
+                            Ok(())
                         }
                         Err(err) => {
                             tracing::debug!(%target, %err, "joining membership failed");
-                            false
+                            Err(format!("{target}: {err}"))
                         }
                     }
                 });
             }
-            if joins.join_all().await.contains(&true) {
-                return Ok(());
+            let mut last = String::new();
+            for result in joins.join_all().await {
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(err) => last = err,
+                }
             }
             if start.elapsed() > max_duration {
-                return Err(SwimError::JoinTimeout(max_duration));
+                let limit = max_duration;
+                return Err(SwimError::JoinTimeout { limit, last });
             }
             sleep(delays.next_delay()).await;
         }

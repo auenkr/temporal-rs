@@ -10,6 +10,8 @@ use tokio_rustls::rustls::{
     self, ClientConfig, RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer,
 };
 
+mod limit;
+
 const LIMIT: Duration = Duration::from_secs(10);
 
 async fn listen(options: ChannelOptions) -> Channel {
@@ -38,6 +40,7 @@ async fn call(from: &Channel, to: &Channel, method: &str, body: Value) -> Result
 
 #[tokio::test(flavor = "multi_thread")]
 async fn calls_in_both_directions_share_a_connection() {
+    let _limit = limit::seconds(60);
     let (a, b) = (
         listen(Default::default()).await,
         listen(Default::default()).await,
@@ -59,6 +62,7 @@ async fn calls_in_both_directions_share_a_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reaches_a_caller_that_no_longer_accepts_through_its_connection() {
+    let _limit = limit::seconds(60);
     let b = listen(Default::default()).await;
     // A raw client that advertises an address nobody listens on.
     let mut socket = TcpStream::connect(b.host_port()).await.unwrap();
@@ -77,16 +81,22 @@ async fn reaches_a_caller_that_no_longer_accepts_through_its_connection() {
     let rest = usize::from(u16::from_be_bytes([header[0], header[1]])) - 16;
     socket.read_exact(&mut vec![0; rest]).await.unwrap();
 
-    let ping = tokio::spawn(async move { b.ping("127.0.0.1:1", LIMIT).await });
-    socket.read_exact(&mut header).await.unwrap();
-    assert_eq!((header[2], header[7]), (0xd0, 1));
-    header[2] = 0xd1;
-    socket.write_all(&header).await.unwrap();
-    ping.await.unwrap().unwrap();
+    // Having the init response is enough: the connection must be usable from here on.
+    let answer = tokio::spawn(async move {
+        socket.read_exact(&mut header).await.unwrap();
+        assert_eq!((header[2], header[7]), (0xd0, 1));
+        header[2] = 0xd1;
+        socket.write_all(&header).await.unwrap();
+        socket
+    });
+    // Waiting for this first reports a failed ping instead of waiting for a frame that never comes.
+    b.ping("127.0.0.1:1", LIMIT).await.unwrap();
+    answer.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn large_messages_are_fragmented() {
+    let _limit = limit::seconds(60);
     let (a, b) = (
         listen(Default::default()).await,
         listen(Default::default()).await,
@@ -110,6 +120,7 @@ async fn large_messages_are_fragmented() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn errors_reach_the_caller() {
+    let _limit = limit::seconds(60);
     let (a, b) = (
         listen(Default::default()).await,
         listen(Default::default()).await,
@@ -128,6 +139,7 @@ async fn errors_reach_the_caller() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn timeouts_and_panics_leave_the_connection_usable() {
+    let _limit = limit::seconds(60);
     let (a, b) = (
         listen(Default::default()).await,
         listen(Default::default()).await,
@@ -149,6 +161,7 @@ async fn timeouts_and_panics_leave_the_connection_usable() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn close_finishes_calls_in_progress() {
+    let _limit = limit::seconds(60);
     let (a, b) = (
         listen(Default::default()).await,
         listen(Default::default()).await,
@@ -195,6 +208,7 @@ fn tls_options() -> TlsOptions {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tls() {
+    let _limit = limit::seconds(60);
     let options = ChannelOptions {
         tls: Some(tls_options()),
         ..Default::default()
