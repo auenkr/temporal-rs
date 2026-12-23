@@ -43,7 +43,8 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          "$RUNNER_TEMP/rustref" keys ../go > "$RUNNER_TEMP/keys.rs"
+          workers=$(cd ../go && go list -m -f '{{.Dir}}' go.temporal.io/auto-scaled-workers)
+          "$RUNNER_TEMP/rustref" keys ../go "$workers" > "$RUNNER_TEMP/keys.rs"
           cp "$RUNNER_TEMP/keys.rs" crates/temporal-dynamicconfig/src/keys.rs
           cargo fmt --package temporal-dynamicconfig
       - name: Commit on worker branches

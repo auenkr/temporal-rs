@@ -15,7 +15,7 @@ use crate::values::{ConstrainedValue, Raw, ValueMap, Values};
 use crate::{Constraints, registry};
 
 temporal_common::yaml_struct! {
-    struct YamlValue {
+    pub struct YamlValue {
         pub constraints: BTreeMap<String, Value> = "constraints",
         pub value: Value = "value",
     }

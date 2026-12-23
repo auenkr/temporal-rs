@@ -38,6 +38,8 @@ var modules = map[string]string{
 	"service/history/hsm/callbacks":     "hsm_callback",
 	"service/history/hsm/nexusoperations": "hsm_nexus_operation",
 	"service/matching/fc":               "matching_flow_control",
+	// In module go.temporal.io/auto-scaled-workers.
+	"wci/client": "worker_controller",
 }
 
 // typeNames resolves struct names that are unclear without their package.
@@ -281,9 +283,9 @@ func (g *keyGenerator) constraints(c dynamicconfig.Constraints) string {
 type variable struct{ module, name string }
 
 // settingVariables finds the variable of each lower-case key.
-func settingVariables(root string) map[string]variable {
+func settingVariables(roots []string) map[string]variable {
 	found := map[string]variable{}
-	sources(root, func(dir string, file *ast.File) {
+	visit := func(dir string, file *ast.File) {
 		variables(file, func(name string, call *ast.CallExpr) {
 			f := callee(call)
 			if !strings.HasPrefix(f, "New") || !strings.Contains(f, "Setting") || len(call.Args) < 3 {
@@ -301,12 +303,16 @@ func settingVariables(root string) map[string]variable {
 			}
 			found[strings.ToLower(key)] = variable{module, screaming(name)}
 		})
-	})
+	}
+	for _, root := range roots {
+		sources(root, visit)
+	}
 	return found
 }
 
+// generateKeys takes the directories of the modules that define settings.
 func generateKeys(args []string) {
-	names := settingVariables(args[0])
+	names := settingVariables(args)
 	g := &keyGenerator{structs: map[string]string{}, types: map[string]reflect.Type{}}
 	unused := map[string]bool{}
 	for key := range custom {
