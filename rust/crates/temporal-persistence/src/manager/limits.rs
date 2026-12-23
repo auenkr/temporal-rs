@@ -76,7 +76,11 @@ fn background_priority(api: &str) -> Option<i32> {
     }
 }
 
-fn by_priority(limiter: impl Fn(Rate) -> Arc<dyn RequestRateLimiter>, rate: &Rate, operator: &Rate) -> PriorityRateLimiter {
+fn by_priority(
+    limiter: impl Fn(Rate) -> Arc<dyn RequestRateLimiter>,
+    rate: &Rate,
+    operator: &Rate,
+) -> PriorityRateLimiter {
     let limiters = PRIORITIES.map(|p| {
         let rate = rate.clone();
         let rate = if p == OPERATOR_PRIORITY {
@@ -228,7 +232,12 @@ mod tests {
     }
 
     /// The error after `n` allowed calls.
-    fn refusal(limits: &PersistenceLimits, call: Call<'_>, caller: &CallerInfo, n: usize) -> String {
+    fn refusal(
+        limits: &PersistenceLimits,
+        call: Call<'_>,
+        caller: &CallerInfo,
+        n: usize,
+    ) -> String {
         for i in 0..n {
             let result = limits.admit(&call, caller.clone());
             assert_eq!(result, Ok(()), "call {i}");
@@ -247,15 +256,27 @@ mod tests {
         let namespace = "Namespace Persistence Max QPS Reached.";
         let shard = "Namespace Per-Shard Persistence Max QPS Reached.";
         assert_eq!(refusal(&limits(3.0, 9.0, 9.0), call, &api("a"), 3), system);
-        assert_eq!(refusal(&limits(9.0, 3.0, 9.0), call, &api("a"), 3), namespace);
+        assert_eq!(
+            refusal(&limits(9.0, 3.0, 9.0), call, &api("a"), 3),
+            namespace
+        );
         assert_eq!(refusal(&limits(9.0, 9.0, 3.0), call, &api("a"), 3), shard);
         // Without a shard.
         let call = Call::new("GetNamespace");
-        assert_eq!(refusal(&limits(5.0, 0.0, 3.0), call, &api("a"), 5), namespace);
+        assert_eq!(
+            refusal(&limits(5.0, 0.0, 3.0), call, &api("a"), 5),
+            namespace
+        );
         // The system has no limit as a namespace.
         let background = CallerInfo::system(caller_type::BACKGROUND_HIGH);
-        assert_eq!(refusal(&limits(5.0, 2.0, 2.0), call, &background, 5), system);
-        assert_eq!(refusal(&limits(5.0, 2.0, 2.0), call, &CallerInfo::default(), 5), system);
+        assert_eq!(
+            refusal(&limits(5.0, 2.0, 2.0), call, &background, 5),
+            system
+        );
+        assert_eq!(
+            refusal(&limits(5.0, 2.0, 2.0), call, &CallerInfo::default(), 5),
+            system
+        );
         let operator = CallerInfo::system(caller_type::OPERATOR);
         assert_eq!(refusal(&limits(8.0, 0.0, 0.0), call, &operator, 4), system);
     }

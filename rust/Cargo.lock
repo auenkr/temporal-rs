@@ -2877,6 +2877,7 @@ dependencies = [
  "sqlx",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
  "temporal-proto",
  "thiserror",
  "tokio",
