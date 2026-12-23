@@ -11,12 +11,14 @@ publish.workspace = true
 async-trait = { workspace = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+h2 = "0.4"
 http = "1"
+http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 md-5 = "0.10"
 rand = "0.9"
 rustls-native-certs = "0.8"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -32,8 +34,7 @@ x509-parser = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-tonic-prost = { workspace = true }
-prost = { workspace = true }
+tonic-health = "0.14"
 
 [lints]
 workspace = true

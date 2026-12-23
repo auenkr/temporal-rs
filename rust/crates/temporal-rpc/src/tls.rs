@@ -103,7 +103,7 @@ impl TlsProvider {
                 .map(|(key, settings)| (key.clone(), group(settings)))
                 .collect(),
             metrics: metrics.with_tags(&[metric_tags::operation(
-                defs::operations::SERVER_TLS_SCOPE,
+                defs::names::SERVER_TLS_SCOPE,
             )]),
             tasks: OnceLock::new(),
             crypto: crypto.clone(),
@@ -332,10 +332,7 @@ impl ServerSide {
         }
         match self.hosts.get(&server_name.to_lowercase()) {
             // A broken certificate fails the handshake; a missing one selects the default.
-            Some((store, config)) if store.get().is_ok_and(|c| c.server.is_none()) => {
-                let _ = config;
-                self.config()
-            }
+            Some((store, _)) if store.get().is_ok_and(|c| c.server.is_none()) => self.config(),
             Some((_, config)) => config.clone(),
             None => {
                 tracing::warn!(
