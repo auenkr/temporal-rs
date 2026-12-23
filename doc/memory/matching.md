@@ -1,0 +1,216 @@
+# Matching service (M4)
+
+Port of `go/service/matching` to `rust/crates/temporal-matching`. Module names follow the Go files.
+Section "Status" at the end says what exists; everything before it is the design.
+
+## There is no classic matcher at this commit
+
+Older Temporal servers choose between a classic, a priority and a fairness backlog. The pinned commit
+(server 1.34.0) has removed the classic one. `newPhysicalTaskQueueManager` has two paths, both with
+the priority matcher (`pri_matcher.go`, `matcher_data.go`):
+
+| `matching.enableFairness` | Backlog manager | Table |
+|---|---|---|
+| off, or the partition is sticky or a worker-commands queue | `priBacklogManagerImpl` | `tasks`, `task_queues` |
+| on (resolved per partition by gradual change) | `fairBacklogManagerImpl` | `tasks_v2`, `task_queues_v2` |
+
+A change of the setting unloads the partition; the next load picks the other path. The new manager
+then also runs the other one in draining mode (`other_has_tasks` in the metadata) until its table is
+empty. Draining tasks get an effective priority ahead of every active task, so migration finishes.
+
+## Structure
+
+```
+engine                  partitions by key; load, unload, membership, RPC logic
+  partition manager     one per (namespace, task queue, type, partition or sticky name)
+    user data manager   versioning data, config, ephemeral data (long poll to the parent)
+    rate limit manager  effective dispatch rate, per-key rates
+    scale manager       root only: decides the number of partitions
+    physical queue      default queue, plus one per version set, build ID or deployment version
+      matcher           pollers and tasks waiting in memory
+      backlog manager   one task writer, one task reader per subqueue (= priority), database state
+```
+
+### Load and unload
+
+- A partition is loaded by the first poll, add, query or explicit load. Matching does not check
+  ownership on load: the routing client of the caller decides. Two hosts can therefore believe they
+  own a queue; the range ID (below) is what makes this safe.
+- Initialization order: user data ready, then the default physical queue, then (root) force-load of
+  the child partitions, so that their backlog can be forwarded to the poller that woke the root.
+- Unload causes: idle, membership (only after `matching.membershipUnloadDelay`, and only if the owner
+  is still another host), conflict (range ID lost), init error, config change, namespace state change,
+  shutdown, force. The default queue going idle unloads the whole partition; a versioned queue only
+  unloads itself, and tasks from other queues waiting in its matcher are sent back for reprocessing.
+- Stop order in a physical queue: backlog manager (final metadata write), draining manager, matcher,
+  liveness, context cancellation.
+
+### Sync match and backlog
+
+`AddTask` picks a spool queue and a sync-match queue from the version directive. If the namespace is
+active it tries a sync match first. A forwarded task has no spool queue: failure returns
+`RemoteSyncMatchFailed` and the child keeps the task. Otherwise the task is written to the spool queue
+and the RPC returns after the write is durable. Unpinned versioned tasks are spooled in the default
+queue and routed to a version when they are read, so a later version change still applies.
+
+The matcher orders tasks by effective priority, fair level, then insertion. Forwarding tasks to the
+parent and polls to the parent are themselves pollers and tasks in the matcher with the worst
+priority, so local matches win. Pollers wait `matching.maxWaitForPollerBeforeFwd` before a
+non-negligible backlog is forwarded.
+
+### Priority path
+
+- Task IDs come from the block of the range ID: `[(range-1)*size+1, range*size]`. Taking a new block
+  is a conditional write that increments the range ID.
+- One subqueue per priority key, allocated when first used. Subqueue 0 is the pre-subqueue data, and
+  `ack_level`/`approximate_backlog_count` at the top level of `TaskQueueInfo` repeat its values for
+  old readers.
+- The reader loads `(read level, max read level]` in ID windows of one range. Fresh writes go to the
+  matcher directly when the reader was at the end and has room.
+
+### Fairness path
+
+- Rows are ordered by `(pass, id)`. The pass comes from a counter per fairness key (stride 1000 divided
+  by weight, base = ack level pass). Counters are process-local: a hash map, then a count-min sketch.
+  Only the top keys are persisted, in `top_k_fairness_counts`.
+- New tasks may sort before tasks already loaded. The reader keeps the lowest `batch size` tasks in
+  memory, evicts the rest, and remembers up to 256 acks above the read level.
+- The ack level is pinned during a write, so tasks written just above it cannot be deleted.
+- Deletes are conditional on the range ID, because the new owner may assign lower passes than ours.
+
+### Forwarding
+
+The partition tree has degree `matching.forwarderMaxChildrenPerNode`. Only the unversioned routing of
+normal partitions forwards. A task forward carries the origin, source, creation time and dispatch
+version. A poll forward carries the original poller ID, so a cancellation reaches the parent.
+Responses carry gRPC trailers: partition counts (`pcnt-bin`) and limiter hints (`fchints-bin`).
+
+### User data
+
+The workflow root partition owns the row in `task_queue_user_data` and is the only writer. Other
+partitions long-poll their parent; roots of other types poll the workflow root; sticky queues poll a
+partition chosen by hash. The owner rereads the row periodically. A newer row replaces its copy, an
+older one unloads the partition. Updates are conditional on the version. Between clusters the copy
+with the greater hybrid logical clock wins, with optional per-revision merging of deployments.
+
+Ephemeral data (backlog priorities per version, partition scale) uses the same long poll and is never
+persisted.
+
+### Versioning
+
+Version sets (v1), assignment and redirect rules (v2) and worker deployments (v3) all still exist.
+Deployments are checked first. A sticky partition cannot redirect: it answers
+`StickyWorkerUnavailable`, and history sends the task to the normal queue.
+
+### Rate limits and partition scaling
+
+Dispatch rate = min(system rate, API rate or else worker rate), divided by the number of read
+partitions. The limiter is GCRA with a burst of one second; per-fairness-key limits delay only the
+tasks of that key. The scale manager runs on the root. It writes a new target to the queue metadata
+before announcing it. A partition above the target is read until it reports, for the same scale
+version, that every backlog is drained.
+
+### Queries and Nexus
+
+Neither is persisted. The caller waits until a poller takes the task and responds through the node
+that holds the caller; the task token names that partition. A query without a recent poller fails
+early with `FailedPrecondition`.
+
+## Invariants against lost tasks
+
+A task is lost if it is deleted, or skipped by the ack level, before history knows it was started or
+no longer needs it. Tests must cover each rule.
+
+1. An add is acknowledged only after a sync match was accepted by history or the row is durable.
+2. Every write is conditional on the range ID in memory. A failed condition stops the queue
+   immediately, and no final metadata write happens.
+3. The ack level never passes a task without a final result. Transient errors return the task to the
+   matcher; other errors rewrite it with a new ID before the old one is acked; if that also fails, the
+   queue unloads without advancing the ack level.
+4. The read level never passes an ID that may still be written. The maximum read level rises after the
+   write finishes, including after a failure, because its outcome may be unknown. A reader adds fresh
+   tasks directly only if its read level equals the maximum before that write.
+5. After a write with an unknown outcome a fair reader no longer trusts that it is at the end, and
+   reads again.
+6. Rows are deleted only at or below the ack level. In the fairness path also only with our range ID,
+   and not beyond a level pinned by a write.
+7. The new owner starts from the persisted ack level. That level may lag, so tasks can be delivered
+   twice; history rejects the second start.
+8. A metadata change made while a metadata write is running stays marked as unwritten.
+9. A table is considered drained only when it was read to the end and nothing is outstanding.
+10. A task taken by a poller is either finished or returned, even if the RPC is dropped (see below).
+
+## Concurrency in Rust
+
+Decisions that differ from Go:
+
+- **RPC work is not cancelled by dropping a future.** tonic drops the handler when the client
+  disconnects, at any `.await`. In Go the function continues and sees a cancelled context. The handler
+  therefore spawns the engine call as its own task and cancels a token when it is dropped. The engine
+  observes the token only where Go observes its context. Without this a disconnect between "matched"
+  and "recorded as started" would drop a task that nobody finishes.
+- **A matched task must be finished.** `InternalTask` has one finish slot. Dropping the last reference
+  to an unfinished backlog task reports an internal error to its reader, which returns it to the
+  matcher. This is a safety net; normal paths finish explicitly.
+- **Matcher: one `std::sync::Mutex`, never held across `.await`.** Each waiting poller or task has a
+  oneshot channel. Matching needs a consistent view of all pollers, tasks, the rate limiter and the
+  clock, so an actor would only add a queue in front of the same serial section. On cancellation the
+  waiter takes the lock: if it is still queued it is removed, otherwise it takes the result already
+  sent.
+- **Ordering uses an insertion number**, where Go falls back to comparing pointers.
+- **The writer is an actor.** One task owns the ID block and the pass counters, and receives a bounded
+  channel. A full channel returns `ResourceExhausted`, as in Go.
+- **Database state is split in two.** Go holds one mutex during I/O, so acking a task waits for the
+  database. Here an async mutex serialises conditional writes, and a short sync mutex protects the
+  values in memory. Two consequences: metadata has a change number, and a write marks only the number
+  it copied as written (invariant 8); a backlog count reset keeps the tasks of a write in progress.
+- **Lock order:** subqueue list, reader, matcher or database values. Callbacks into the partition
+  manager run without a reader lock.
+- **Background work belongs to a `CancellationToken` and a `TaskTracker`** per physical queue, so stop
+  can wait for them.
+- User data, scale state and config snapshots are published with `tokio::sync::watch`.
+
+## Interop notes
+
+- Persisted names: root of the default queue is the plain name. Others are `/_sys/<name>/<partition>`,
+  with a version set as `<set>:<partition>`, or a build ID or deployment as `<encoded>#<partition>`.
+- An unset `subqueues` list means a queue from before subqueues: take the ack level and count from the
+  top level.
+- prost drops unknown fields. `TaskInfo` rewritten by a Rust node loses fields added by a newer Go
+  server, see [protobuf.md](protobuf.md).
+- Hash seeds of the fairness counters and the pass dither are random per process in Go. They do not
+  need to agree.
+
+## Shared crates
+
+Matching uses `temporal_common` for errors (`crate::error::Error` is its `ServiceError`), clocks,
+timers and hybrid clocks. `crate::hlc` only adds the comparisons for clocks that may be missing.
+
+Two shared packages were ported with matching because it needs them first:
+
+- `temporal-streambatcher` (`common/streambatcher`): `Batcher` and `KeyedBatcher`. Dropping the
+  future of `add` abandons the wait, as canceling the context does in Go.
+- `temporal-worker-versioning` (`common/worker_versioning`), on branch `worker/m4-versioning`.
+
+`temporal-namespace` has everything matching needs. `GetNamespaceName(id)` is `by_id(id)?.name()`,
+and `DisableReadthrough` is `cached`, which must stay synchronous because the engine calls it under
+its partition lock. The registry must update its cache before it runs callbacks.
+
+Still to be replaced when the owner's version is on `main`:
+
+| Module | Replaces | Owner |
+|---|---|---|
+| `tqid` | `common/tqid` | M2 |
+| `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
+
+`compact8` (`common/number`) stays here until another crate needs it.
+
+## Status
+
+Done, with the Go tests ported: queue names and keys, fairness levels and counters, task tracking
+and ack levels, backlog age, version sets and rules, user data merging, poller history, liveness,
+rate limits, partition scaling decisions.
+
+Missing: flow control, the matcher, backlog managers and persistence, partition manager, engine,
+forwarding, RPC handlers. Nothing is wired into `temporal-server`. See the M4 row in
+[plan.md](plan.md).
