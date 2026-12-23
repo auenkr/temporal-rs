@@ -1413,6 +1413,7 @@ dependencies = [
 name = "temporal-common"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64",
  "chrono",
  "chrono-tz",
@@ -1421,6 +1422,8 @@ dependencies = [
  "prost",
  "prost-types",
  "rand",
+ "semver",
+ "serde",
  "serde_json",
  "temporal-proto",
  "thiserror",

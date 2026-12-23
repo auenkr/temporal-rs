@@ -52,7 +52,15 @@ pub trait RequestRateLimiter: Send + Sync {
     ) -> Result<(), WaitError> {
         let now = Utc::now();
         let reservation = self.reserve(now, request);
-        wait_for(reservation, now, request.tokens, deadline, &RealTimeSource, None).await
+        wait_for(
+            reservation,
+            now,
+            request.tokens,
+            deadline,
+            &RealTimeSource,
+            None,
+        )
+        .await
     }
 }
 
@@ -209,7 +217,10 @@ impl<K: Eq + Hash + Send + Sync> MapRequestRateLimiter<K> {
             }
         }
         let limiter = (self.create)(request);
-        let mut limiters = self.limiters.write().unwrap_or_else(PoisonError::into_inner);
+        let mut limiters = self
+            .limiters
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let entry = limiters.entry(key).or_insert_with(|| Entry {
             limiter,
             last_access: AtomicI64::new(now),
@@ -230,7 +241,10 @@ impl<K: Eq + Hash + Send + Sync> MapRequestRateLimiter<K> {
         if claim.is_err() {
             return;
         }
-        let mut limiters = self.limiters.write().unwrap_or_else(PoisonError::into_inner);
+        let mut limiters = self
+            .limiters
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         limiters.retain(|_, entry| {
             now.saturating_sub(entry.last_access.load(Ordering::Relaxed)) <= UNUSED_LIMITER_TTL.0
         });
@@ -261,7 +275,9 @@ impl<K: Eq + Hash + Send + Sync> RequestRateLimiter for MapRequestRateLimiter<K>
         request: &Request,
         deadline: Option<DateTime<Utc>>,
     ) -> Result<(), WaitError> {
-        self.limiter(Utc::now(), request).wait(request, deadline).await
+        self.limiter(Utc::now(), request)
+            .wait(request, deadline)
+            .await
     }
 }
 
@@ -302,7 +318,12 @@ impl PriorityRateLimiter {
         };
         let limiters = priorities
             .into_iter()
-            .map(|p| (p, Arc::new(ForRequests(limiter(p))) as Arc<dyn RequestRateLimiter>))
+            .map(|p| {
+                (
+                    p,
+                    Arc::new(ForRequests(limiter(p))) as Arc<dyn RequestRateLimiter>,
+                )
+            })
             .collect();
         Self::new(priority, limiters)
     }
@@ -361,7 +382,10 @@ impl SwappableRateLimiter {
     }
 
     fn get(&self) -> Arc<dyn RequestRateLimiter> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

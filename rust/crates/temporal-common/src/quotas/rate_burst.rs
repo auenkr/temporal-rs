@@ -53,7 +53,11 @@ impl RateBurstFn {
             Box::new(move || {
                 let (rate, ratio) = (rate().max(0.0), ratio().max(0.0));
                 let burst = f64_to_i64(rate * ratio);
-                if burst == 0 && rate > 0.0 && ratio > 0.0 { 1 } else { burst }
+                if burst == 0 && rate > 0.0 && ratio > 0.0 {
+                    1
+                } else {
+                    burst
+                }
             })
         };
         Self { rate, burst }

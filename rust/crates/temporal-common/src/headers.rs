@@ -123,7 +123,11 @@ pub struct CallerInfo {
 }
 
 impl CallerInfo {
-    pub fn new(name: impl Into<String>, kind: impl Into<String>, origin: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        origin: impl Into<String>,
+    ) -> Self {
         Self {
             name: name.into(),
             kind: kind.into(),
@@ -258,7 +262,9 @@ pub fn check_client_version(metadata: &MetadataMap) -> Result<(), ServiceError> 
 
     if !server_range.is_empty() {
         let range = VersionRange::parse(&server_range).map_err(|e| {
-            ServiceError::invalid_argument(format!("Unable to parse supported server versions: {e}"))
+            ServiceError::invalid_argument(format!(
+                "Unable to parse supported server versions: {e}"
+            ))
         })?;
         let version =
             Version::parse(SERVER_VERSION).map_err(|e| ServiceError::internal(e.to_string()))?;
@@ -319,7 +325,10 @@ mod tests {
         let mut server = MetadataMap::new();
         set_versions(&mut server);
         assert_eq!(check_client_version(&server), Ok(()));
-        assert!(client_supports_feature(&server, FEATURE_FOLLOWS_NEXT_RUN_ID));
+        assert!(client_supports_feature(
+            &server,
+            FEATURE_FOLLOWS_NEXT_RUN_ID
+        ));
 
         let check = |headers: &[(&'static str, &str)]| {
             check_client_version(&metadata(headers)).map_err(|e| e.code())
@@ -327,16 +336,26 @@ mod tests {
         let unsupported = Err(tonic::Code::FailedPrecondition);
         let invalid = Err(tonic::Code::InvalidArgument);
         assert_eq!(check(&[]), Ok(()));
-        assert_eq!(check(&[(CLIENT_NAME, "temporal-go"), (CLIENT_VERSION, "2.0.0")]), unsupported);
-        assert_eq!(check(&[(CLIENT_NAME, "temporal-go"), (CLIENT_VERSION, "2")]), invalid);
-        assert_eq!(check(&[(CLIENT_NAME, "unknown"), (CLIENT_VERSION, "2")]), Ok(()));
+        assert_eq!(
+            check(&[(CLIENT_NAME, "temporal-go"), (CLIENT_VERSION, "2.0.0")]),
+            unsupported
+        );
+        assert_eq!(
+            check(&[(CLIENT_NAME, "temporal-go"), (CLIENT_VERSION, "2")]),
+            invalid
+        );
+        assert_eq!(
+            check(&[(CLIENT_NAME, "unknown"), (CLIENT_VERSION, "2")]),
+            Ok(())
+        );
         assert_eq!(check(&[(SUPPORTED_SERVER_VERSIONS, "<1.0.0")]), unsupported);
         assert_eq!(check(&[(SUPPORTED_SERVER_VERSIONS, "x")]), invalid);
     }
 
     #[test]
     fn experiments() {
-        let requested = |value: &str| is_experiment_requested(&metadata(&[(EXPERIMENT, value)]), "a");
+        let requested =
+            |value: &str| is_experiment_requested(&metadata(&[(EXPERIMENT, value)]), "a");
         assert!(requested("b, a") && requested("*"));
         assert!(!requested("b") && !requested(&format!("a,{}", "b".repeat(99))));
     }

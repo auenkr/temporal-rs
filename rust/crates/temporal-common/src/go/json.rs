@@ -55,7 +55,14 @@ mod tests {
     fn writes_like_go() {
         let json = |value: serde_json::Value| String::from_utf8(to_vec(&value).unwrap()).unwrap();
         assert_eq!(
-            json(serde_json::json!(["<a&b>\u{2028}\n\u{1}é", 1.0, 1e21, 1.5e-7, -0.25, 0.0])),
+            json(serde_json::json!([
+                "<a&b>\u{2028}\n\u{1}é",
+                1.0,
+                1e21,
+                1.5e-7,
+                -0.25,
+                0.0
+            ])),
             r#"["\u003ca\u0026b\u003e\u2028\n\u0001é",1,1e+21,1.5e-7,-0.25,0]"#
         );
     }

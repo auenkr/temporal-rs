@@ -105,7 +105,11 @@ impl PrioritySemaphore {
     }
 
     /// Waits for permits. Fails if there can never be as many. Dropping the future gives up.
-    pub async fn acquire(&self, priority: Priority, permits: usize) -> Result<Permit, ServiceError> {
+    pub async fn acquire(
+        &self,
+        priority: Priority,
+        permits: usize,
+    ) -> Result<Permit, ServiceError> {
         let (receiver, _waiting) = {
             let mut state = self.lock();
             if self.take(&mut state, priority, permits) {

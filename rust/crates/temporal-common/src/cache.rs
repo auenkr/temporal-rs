@@ -96,7 +96,9 @@ fn cache_full() -> ServiceError {
 impl<K: Clone + Eq + Hash, V: Clone> Lru<K, V> {
     /// A cache of capacity zero does not store anything.
     pub fn new(max_size: i64, options: Options<V>) -> Self {
-        defs::CACHE_SIZE.with(&options.metrics).record(max_size as f64);
+        defs::CACHE_SIZE
+            .with(&options.metrics)
+            .record(max_size as f64);
         defs::CACHE_TTL.with(&options.metrics).record(options.ttl);
         Self {
             inner: Mutex::new(Inner {
@@ -340,7 +342,9 @@ impl<K: Clone + Eq + Hash, V: Clone> Lru<K, V> {
     }
 
     fn record_usage(&self, size: i64) {
-        defs::CACHE_USAGE.with(&self.options.metrics).record(size as f64);
+        defs::CACHE_USAGE
+            .with(&self.options.metrics)
+            .record(size as f64);
     }
 
     fn record_pinned(&self, size: i64) {
@@ -445,7 +449,12 @@ mod tests {
         assert_eq!(cache.put_if_absent("a", 1), Ok(1));
         time.advance(Duration::MINUTE);
         assert_eq!(cache.get(&"a"), Some(1));
-        assert!(cache.put_if_absent("b", 2).unwrap_err().is_resource_exhausted());
+        assert!(
+            cache
+                .put_if_absent("b", 2)
+                .unwrap_err()
+                .is_resource_exhausted()
+        );
         cache.release(&"a");
         assert!(cache.put_if_absent("b", 2).is_err());
         cache.release(&"a");

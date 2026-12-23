@@ -188,11 +188,17 @@ impl Partition {
     }
 
     /// Like [`Partition::from_proto`], but accepts names that are not valid.
-    pub fn from_proto_unchecked(proto: &TaskQueueProto, namespace_id: &str, task_type: i32) -> Self {
+    pub fn from_proto_unchecked(
+        proto: &TaskQueueProto,
+        namespace_id: &str,
+        task_type: i32,
+    ) -> Self {
         Self::from_proto(proto, namespace_id, task_type).unwrap_or_else(|_| {
             let queue = |name: &str| TaskQueue::unchecked(namespace_id, name, task_type);
             match TaskQueueKind::try_from(proto.kind) {
-                Ok(TaskQueueKind::Sticky) => queue(&proto.normal_name).sticky_partition(&proto.name),
+                Ok(TaskQueueKind::Sticky) => {
+                    queue(&proto.normal_name).sticky_partition(&proto.name)
+                }
                 Ok(TaskQueueKind::WorkerCommands) => queue(&proto.name).worker_commands_partition(),
                 _ => queue(&proto.name).root_partition(),
             }
@@ -215,7 +221,10 @@ impl Partition {
         task_type: TaskQueueType,
     ) -> Result<Self, ServiceError> {
         let (base_name, partition) = parse_rpc_name(rpc_name)?;
-        Ok(TaskQueue::unchecked(namespace_id, base_name, task_type.into()).normal_partition(partition))
+        Ok(
+            TaskQueue::unchecked(namespace_id, base_name, task_type.into())
+                .normal_partition(partition),
+        )
     }
 
     pub fn task_queue(&self) -> &TaskQueue {
@@ -337,8 +346,11 @@ impl Partition {
     /// The key to look up in the membership ring, and which of the owners it returns to use.
     /// Partitions of a batch share a key so that they spread over different hosts.
     pub fn routing_key(&self, batch_size: i64) -> (String, i64) {
-        let (namespace, name, task_type) =
-            (self.namespace_id(), self.task_queue.name(), self.task_type());
+        let (namespace, name, task_type) = (
+            self.namespace_id(),
+            self.task_queue.name(),
+            self.task_type(),
+        );
         match self.kind {
             PartitionKind::Normal(id) if batch_size != 0 => match id / batch_size {
                 0 => (format!("{namespace}:{name}:{task_type}"), id),
@@ -353,7 +365,12 @@ impl Partition {
 
     /// The key that decides when a gradual change of dynamic config reaches this partition.
     pub fn gradual_change_key(&self) -> String {
-        format!("{}:{}:{}", self.namespace_id(), self.rpc_name(), self.task_type())
+        format!(
+            "{}:{}:{}",
+            self.namespace_id(),
+            self.rpc_name(),
+            self.task_type()
+        )
     }
 }
 
@@ -478,8 +495,18 @@ mod tests {
         assert_eq!(partition.routing_key(0), ("ns:/_sys/a/b/7:1".into(), 0));
         assert_eq!(partition.routing_key(5), ("ns:a/b:1:1".into(), 2));
         assert_eq!(partition.routing_key(8), ("ns:a/b:1".into(), 7));
-        for name in ["/_sys/", "/_sys/a", "/_sys//1", "/_sys/a/0", "/_sys/a/x", "/_sys//_sys/a/1"] {
-            assert!(Partition::from_rpc_name(name, "ns", WORKFLOW).is_err(), "{name}");
+        for name in [
+            "/_sys/",
+            "/_sys/a",
+            "/_sys//1",
+            "/_sys/a/0",
+            "/_sys/a/x",
+            "/_sys//_sys/a/1",
+        ] {
+            assert!(
+                Partition::from_rpc_name(name, "ns", WORKFLOW).is_err(),
+                "{name}"
+            );
         }
     }
 
@@ -503,7 +530,10 @@ mod tests {
     fn normalizes() {
         let mut queue = TaskQueueProto::default();
         normalize_and_validate(Some(&mut queue), "default", 10).unwrap();
-        assert_eq!((queue.name.as_str(), queue.kind()), ("default", TaskQueueKind::Normal));
+        assert_eq!(
+            (queue.name.as_str(), queue.kind()),
+            ("default", TaskQueueKind::Normal)
+        );
         queue.name = "/_sys/a/1".into();
         assert!(normalize_and_validate(Some(&mut queue), "", 10).is_err());
         assert!(normalize_and_validate_partition(Some(&mut queue), "", 10).is_ok());

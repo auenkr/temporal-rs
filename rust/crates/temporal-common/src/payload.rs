@@ -130,7 +130,9 @@ pub fn merge(
 }
 
 /// Drops nil fields, and the whole message if none are left.
-pub fn filter_nil_search_attributes(attributes: Option<SearchAttributes>) -> Option<SearchAttributes> {
+pub fn filter_nil_search_attributes(
+    attributes: Option<SearchAttributes>,
+) -> Option<SearchAttributes> {
     let mut indexed_fields = attributes?.indexed_fields;
     indexed_fields.retain(|_, payload| !is_nil(payload));
     (!indexed_fields.is_empty()).then_some(SearchAttributes { indexed_fields })
@@ -174,7 +176,13 @@ mod tests {
             ("b".to_owned(), from_string("b")),
         ]);
         let empty = encode::<[i64]>(&[]).unwrap();
-        merge(&mut fields, [("a".to_owned(), empty.clone()), ("c".to_owned(), from_string("c"))]);
+        merge(
+            &mut fields,
+            [
+                ("a".to_owned(), empty.clone()),
+                ("c".to_owned(), from_string("c")),
+            ],
+        );
         assert!(fields.keys().eq(["b", "c"]));
         let memo = Memo {
             fields: BTreeMap::from([("a".to_owned(), empty)]),
