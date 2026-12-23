@@ -1410,6 +1410,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-chasm"
+version = "0.1.0"
+dependencies = [
+ "temporal-proto",
+ "thiserror",
+]
+
+[[package]]
 name = "temporal-common"
 version = "0.1.0"
 dependencies = [
@@ -1452,6 +1460,23 @@ dependencies = [
  "temporal-proto",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "temporal-history"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "crc32fast",
+ "farmhash",
+ "prost",
+ "prost-types",
+ "temporal-chasm",
+ "temporal-proto",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
