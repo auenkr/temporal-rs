@@ -13,10 +13,19 @@ pub mod fairness;
 pub mod hlc;
 pub mod limiter;
 pub mod liveness;
+pub mod partition_scaler;
 pub mod poller_history;
 pub mod queue_key;
+pub mod rate_limits;
 pub mod task_tracker;
 pub mod tqid;
 pub mod user_data_merge;
 pub mod version_rules;
 pub mod version_sets;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Locks a mutex whose holders do not leave its value inconsistent when they panic.
+pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
