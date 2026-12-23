@@ -263,9 +263,12 @@ impl Any {
                     .ok_or_else(|| format!("number {text} is out of range"))?,
             ),
             Json::String(s) => Self::String(s.unescape()),
-            Json::Array(items) => {
-                Self::Array(items.iter().map(Self::from_json).collect::<Result<_, _>>()?)
-            }
+            Json::Array(items) => Self::Array(
+                items
+                    .iter()
+                    .map(Self::from_json)
+                    .collect::<Result<_, _>>()?,
+            ),
             Json::Object(fields) => Self::Object(
                 fields
                     .iter()
@@ -330,10 +333,19 @@ mod tests {
         for (text, expected) in [
             (&b" null "[..], "<nil>"),
             (b"[1, 2.5, -0, 1e6]", "[1 2.5 -0 1e+06]"),
-            (br#"{"b": [], "a": {"x": "y z"}, "b": true}"#, "map[a:map[x:y z] b:true]"),
+            (
+                br#"{"b": [], "a": {"x": "y z"}, "b": true}"#,
+                "map[a:map[x:y z] b:true]",
+            ),
             (br#""\u00e9\ud83d\ude00\"\/\\\n""#, "é😀\"/\\\n"),
-            (br#""\ud83d-\ude00\ud83d\u0041""#, "\u{fffd}-\u{fffd}\u{fffd}A"),
-            (b"\"a\xf0\x9f\x98-\xff\"", "a\u{fffd}\u{fffd}\u{fffd}-\u{fffd}"),
+            (
+                br#""\ud83d-\ude00\ud83d\u0041""#,
+                "\u{fffd}-\u{fffd}\u{fffd}A",
+            ),
+            (
+                b"\"a\xf0\x9f\x98-\xff\"",
+                "a\u{fffd}\u{fffd}\u{fffd}-\u{fffd}",
+            ),
         ] {
             assert_eq!(any(text).unwrap().to_string(), expected);
         }
@@ -342,8 +354,27 @@ mod tests {
     #[test]
     fn rejects_invalid_json() {
         for text in [
-            "", "nul", "01", "1.", ".5", "+1", "-", "1e", "NaN", "[1,]", "[1 2]", "[", "{\"a\"}",
-            "{a:1}", "\"", "\"\\x\"", "\"\\u12g4\"", "\"\n\"", "1 2", "'a'", "1e999",
+            "",
+            "nul",
+            "01",
+            "1.",
+            ".5",
+            "+1",
+            "-",
+            "1e",
+            "NaN",
+            "[1,]",
+            "[1 2]",
+            "[",
+            "{\"a\"}",
+            "{a:1}",
+            "\"",
+            "\"\\x\"",
+            "\"\\u12g4\"",
+            "\"\n\"",
+            "1 2",
+            "'a'",
+            "1e999",
         ] {
             assert!(any(text.as_bytes()).is_err(), "{text}");
         }

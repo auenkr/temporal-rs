@@ -41,14 +41,21 @@ impl NameTypeMap {
 
     /// Replaces the system attributes. An empty map stands for the default ones.
     pub fn with_system(mut self, system: TypeMap) -> Self {
-        self.system = if system.is_empty() { SYSTEM.clone() } else { Arc::new(system) };
+        self.system = if system.is_empty() {
+            SYSTEM.clone()
+        } else {
+            Arc::new(system)
+        };
         self
     }
 
     /// Replaces the predefined attributes. An empty map stands for the default ones.
     pub fn with_predefined(mut self, predefined: TypeMap) -> Self {
-        self.predefined =
-            if predefined.is_empty() { PREDEFINED.clone() } else { Arc::new(predefined) };
+        self.predefined = if predefined.is_empty() {
+            PREDEFINED.clone()
+        } else {
+            Arc::new(predefined)
+        };
         self
     }
 
@@ -76,7 +83,8 @@ impl NameTypeMap {
     }
 
     pub fn get_type(&self, name: &str) -> Result<IndexedValueType, Error> {
-        self.get_user_type(name).or_else(|e| self.system.get(name).copied().ok_or(e))
+        self.get_user_type(name)
+            .or_else(|e| self.system.get(name).copied().ok_or(e))
     }
 
     /// The type of a custom or predefined attribute. These are stored in `SearchAttributes`
@@ -129,18 +137,25 @@ mod tests {
     use super::*;
 
     fn map(types: &[(&str, IndexedValueType)]) -> TypeMap {
-        types.iter().map(|(name, t)| ((*name).to_owned(), *t)).collect()
+        types
+            .iter()
+            .map(|(name, t)| ((*name).to_owned(), *t))
+            .collect()
     }
 
     fn all_in_three() -> NameTypeMap {
-        NameTypeMap::new(map(&[("Custom", Text), ("AllThree", Text), ("PredCustom", Text)]))
-            .with_predefined(map(&[
-                ("Pred", Double),
-                ("SysPred", Double),
-                ("PredCustom", Double),
-                ("AllThree", Double),
-            ]))
-            .with_system(map(&[("Sys", Int), ("SysPred", Int), ("AllThree", Int)]))
+        NameTypeMap::new(map(&[
+            ("Custom", Text),
+            ("AllThree", Text),
+            ("PredCustom", Text),
+        ]))
+        .with_predefined(map(&[
+            ("Pred", Double),
+            ("SysPred", Double),
+            ("PredCustom", Double),
+            ("AllThree", Double),
+        ]))
+        .with_system(map(&[("Sys", Int), ("SysPred", Int), ("AllThree", Int)]))
     }
 
     #[test]
@@ -190,7 +205,9 @@ mod tests {
 
     #[test]
     fn empty_overrides_stand_for_defaults() {
-        let types = all_in_three().with_system(map(&[])).with_predefined(map(&[]));
+        let types = all_in_three()
+            .with_system(map(&[]))
+            .with_predefined(map(&[]));
         assert!(types.is_defined("RunId"));
         assert!(types.is_defined("TemporalChangeVersion"));
         assert!(!types.is_defined("Sys"));

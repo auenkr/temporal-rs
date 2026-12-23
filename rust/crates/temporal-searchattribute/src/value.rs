@@ -151,9 +151,9 @@ pub fn decode_value(
         IndexedValueType::Keyword | IndexedValueType::Text => {
             decode_typed::<String>(payload, allow_list)
         }
-        IndexedValueType::KeywordList => {
-            Ok(decode_one_or_list::<Vec<String>>(payload)?.single()?.map(Value::StringList))
-        }
+        IndexedValueType::KeywordList => Ok(decode_one_or_list::<Vec<String>>(payload)?
+            .single()?
+            .map(Value::StringList)),
     }
 }
 
@@ -166,7 +166,9 @@ pub fn decode_keyword_list(payload: &Payload) -> Result<Option<Vec<String>>, Err
         .into_iter()
         .map(|item| match item {
             Any::String(item) => Ok(item),
-            _ => Err(Error::Decode("invalid item value type in KeywordList value".into())),
+            _ => Err(Error::Decode(
+                "invalid item value type in KeywordList value".into(),
+            )),
         })
         .collect::<Result<_, _>>()
         .map(Some)
@@ -192,7 +194,9 @@ fn json(payload: &Payload) -> Result<Option<Json<'_>>, Error> {
         Json::parse(&payload.data).map(Some).map_err(Error::Decode)
     } else {
         let encoding = String::from_utf8_lossy(encoding);
-        Err(Error::Decode(format!("payload encoding {encoding} is not supported")))
+        Err(Error::Decode(format!(
+            "payload encoding {encoding} is not supported"
+        )))
     }
 }
 
@@ -289,9 +293,9 @@ impl FromJson for i64 {
     /// Accepts only integer syntax, not `1.0` or `1e3`.
     fn from_json(json: &Json<'_>) -> Result<Self, String> {
         match json {
-            Json::Number(text) => {
-                text.parse().map_err(|_| format!("number {text} is not a 64-bit integer"))
-            }
+            Json::Number(text) => text
+                .parse()
+                .map_err(|_| format!("number {text} is not a 64-bit integer")),
             other => Err(mismatch(other, "integer")),
         }
     }
@@ -401,14 +405,26 @@ mod tests {
             (Some(1.23.into()), Type::Double, "1.23"),
             (Some(123.into()), Type::Int, "123"),
             (Some("foo".into()), Type::Keyword, "\"foo\""),
-            (Some(strings(&["foo", "bar"]).into()), Type::KeywordList, r#"["foo","bar"]"#),
+            (
+                Some(strings(&["foo", "bar"]).into()),
+                Type::KeywordList,
+                r#"["foo","bar"]"#,
+            ),
             (Some(strings(&[]).into()), Type::KeywordList, "[]"),
-            (Some("<foo bar>".into()), Type::Text, r#""\u003cfoo bar\u003e""#),
+            (
+                Some("<foo bar>".into()),
+                Type::Text,
+                r#""\u003cfoo bar\u003e""#,
+            ),
         ];
         for (value, value_type, json) in cases {
             let mut payload = encode_value(value.as_ref(), value_type).unwrap();
             assert_eq!(payload.data, json);
-            let encoding = if value.is_none() { "binary/null" } else { "json/plain" };
+            let encoding = if value.is_none() {
+                "binary/null"
+            } else {
+                "json/plain"
+            };
             assert_eq!(payload.metadata["encoding"], encoding);
             assert_eq!(payload.metadata["type"], value_type.go_name());
             for allow_list in [false, true] {
@@ -447,26 +463,46 @@ mod tests {
 
     #[test]
     fn decodes_lists_of_other_types() {
-        assert_eq!(decode_ok("[123,456]", Type::Int, true), Some(vec![123, 456].into()));
+        assert_eq!(
+            decode_ok("[123,456]", Type::Int, true),
+            Some(vec![123, 456].into())
+        );
         assert_eq!(
             decode_ok(r#"["foo",null]"#, Type::Keyword, true),
             Some(strings(&["foo", ""]).into())
         );
         assert_eq!(decode_ok("[]", Type::Keyword, true), None);
-        assert_eq!(decode_ok(r#"["foo"]"#, Type::Keyword, true), Some(strings(&["foo"]).into()));
-        assert_eq!(decode_ok(r#"["foo"]"#, Type::Keyword, false), Some("foo".into()));
+        assert_eq!(
+            decode_ok(r#"["foo"]"#, Type::Keyword, true),
+            Some(strings(&["foo"]).into())
+        );
+        assert_eq!(
+            decode_ok(r#"["foo"]"#, Type::Keyword, false),
+            Some("foo".into())
+        );
         assert_eq!(decode_ok("[null]", Type::Bool, false), Some(false.into()));
         assert_eq!(decode_ok("null", Type::Int, false), None);
-        assert!(is_decode_error(decode_value(&raw("[123,456]"), Type::Int, false)));
+        assert!(is_decode_error(decode_value(
+            &raw("[123,456]"),
+            Type::Int,
+            false
+        )));
 
         // A keyword list in a list is accepted if it is the only one.
         assert_eq!(
             decode_ok(r#"[["foo"]]"#, Type::KeywordList, false),
             Some(strings(&["foo"]).into())
         );
-        assert_eq!(decode_ok("[null]", Type::KeywordList, false), Some(strings(&[""]).into()));
+        assert_eq!(
+            decode_ok("[null]", Type::KeywordList, false),
+            Some(strings(&[""]).into())
+        );
         for json in [r#"[["foo"],["bar"]]"#, "\"foo\""] {
-            assert!(is_decode_error(decode_value(&raw(json), Type::KeywordList, true)));
+            assert!(is_decode_error(decode_value(
+                &raw(json),
+                Type::KeywordList,
+                true
+            )));
         }
     }
 
@@ -501,9 +537,17 @@ mod tests {
     fn decodes_keyword_lists_strictly() {
         assert_eq!(decode_keyword_list(&payload::nil()), Ok(None));
         for list in [strings(&["foo", "bar"]), strings(&["foo"]), strings(&[])] {
-            assert_eq!(decode_keyword_list(&encode_keyword_list(&list)), Ok(Some(list)));
+            assert_eq!(
+                decode_keyword_list(&encode_keyword_list(&list)),
+                Ok(Some(list))
+            );
         }
-        for json in [r#"["foo",null]"#, r#"["foo",123]"#, "\"foo\"", r#"[["foo","bar"],["a"]]"#] {
+        for json in [
+            r#"["foo",null]"#,
+            r#"["foo",123]"#,
+            "\"foo\"",
+            r#"[["foo","bar"],["a"]]"#,
+        ] {
             assert!(is_decode_error(decode_keyword_list(&raw(json))), "{json}");
         }
     }

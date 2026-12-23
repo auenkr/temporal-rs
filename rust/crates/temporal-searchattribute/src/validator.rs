@@ -214,7 +214,10 @@ impl Validator {
         if !sadefs::is_mappable(field) {
             return Ok(field.to_owned());
         }
-        self.mappers.mapper(namespace).await?.alias(field, namespace)
+        self.mappers
+            .mapper(namespace)
+            .await?
+            .alias(field, namespace)
     }
 }
 
@@ -223,7 +226,9 @@ fn exceeds(size: usize, limit: i64) -> bool {
 }
 
 fn cannot_be_set(field: &str) -> ServiceError {
-    ServiceError::invalid_argument(format!("{field} attribute can't be set in SearchAttributes"))
+    ServiceError::invalid_argument(format!(
+        "{field} attribute can't be set in SearchAttributes"
+    ))
 }
 
 fn is_non_empty_list(payload: &Payload) -> bool {
@@ -328,7 +333,9 @@ mod tests {
 
     /// Empty for success.
     fn message(result: Result<(), ServiceError>) -> String {
-        result.err().map_or_else(String::new, |e| e.message().to_owned())
+        result
+            .err()
+            .map_or_else(String::new, |e| e.message().to_owned())
     }
 
     fn text(value: &str) -> Payload {
@@ -408,7 +415,10 @@ mod tests {
             ),
         ] {
             let f = Fixture::new(NoopMapper, allow_list, false);
-            assert_eq!(f.validate(&[("Int01", json("[1,2]"))], "ns").await, expected);
+            assert_eq!(
+                f.validate(&[("Int01", json("[1,2]"))], "ns").await,
+                expected
+            );
             assert_eq!(
                 f.tags("visibility_invalid_list_values"),
                 [tags(&[
@@ -453,7 +463,10 @@ mod tests {
     #[tokio::test]
     async fn counts_null_items_of_keyword_lists() {
         let f = Fixture::new(NoopMapper, false, false);
-        assert_eq!(f.validate(&[("KeywordList01", json("[null]"))], "ns").await, "");
+        assert_eq!(
+            f.validate(&[("KeywordList01", json("[null]"))], "ns").await,
+            ""
+        );
         assert_eq!(
             f.tags("visibility_accepted_invalid_value_keywordlist"),
             [tags(&[("namespace", "ns")])]
@@ -463,14 +476,20 @@ mod tests {
     #[tokio::test]
     async fn ignores_system_attributes_if_configured() {
         let f = Fixture::new(NoopMapper, false, true);
-        assert_eq!(f.validate(&[("ParentWorkflowId", text("foo"))], "ns").await, "");
+        assert_eq!(
+            f.validate(&[("ParentWorkflowId", text("foo"))], "ns").await,
+            ""
+        );
     }
 
     #[tokio::test]
     async fn reports_aliases() {
         let f = Fixture::new(TestMapper::default(), false, false);
         let invalid = [("InvalidKey", text("1"))];
-        assert_eq!(f.validate(&[("Int01", json("1"))], "test-namespace").await, "");
+        assert_eq!(
+            f.validate(&[("Int01", json("1"))], "test-namespace").await,
+            ""
+        );
         assert_eq!(
             f.validate(&invalid, "test-namespace").await,
             "search attribute AliasForInvalidKey is not defined"
@@ -480,7 +499,8 @@ mod tests {
             "Namespace error-namespace has no mapping defined for field name InvalidKey"
         );
         assert_eq!(
-            f.validate(&[("Bool01", text("123"))], "test-namespace").await,
+            f.validate(&[("Bool01", text("123"))], "test-namespace")
+                .await,
             "invalid value for search attribute AliasForBool01 of type Bool: 123"
         );
     }

@@ -15,7 +15,11 @@ pub(crate) fn parse(text: &[u8]) -> Option<Time> {
     literal(&mut rest, b'-')?;
     let day = number(&mut rest, 2)?;
     literal(&mut rest, b'T')?;
-    let hour_digits = if rest.get(1).is_some_and(u8::is_ascii_digit) { 2 } else { 1 };
+    let hour_digits = if rest.get(1).is_some_and(u8::is_ascii_digit) {
+        2
+    } else {
+        1
+    };
     let hour = number(&mut rest, hour_digits)?;
     literal(&mut rest, b':')?;
     let minute = number(&mut rest, 2)?;
@@ -103,9 +107,15 @@ mod tests {
     fn reads_and_writes_like_go() {
         for (text, expected) in [
             ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z"),
-            ("2026-01-02T03:04:05.000000006Z", "2026-01-02T03:04:05.000000006Z"),
+            (
+                "2026-01-02T03:04:05.000000006Z",
+                "2026-01-02T03:04:05.000000006Z",
+            ),
             ("2026-01-02T3:04:05,1200Z", "2026-01-02T03:04:05.12Z"),
-            ("2026-01-02T03:04:05.1234567899-08:30", "2026-01-02T03:04:05.123456789-08:30"),
+            (
+                "2026-01-02T03:04:05.1234567899-08:30",
+                "2026-01-02T03:04:05.123456789-08:30",
+            ),
             ("2026-01-02T03:04:05+00:00", "2026-01-02T03:04:05Z"),
             ("0000-02-29T00:00:00-23:59", "0000-02-29T00:00:00-23:59"),
         ] {

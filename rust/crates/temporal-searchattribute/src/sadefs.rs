@@ -62,7 +62,10 @@ pub const TEMPORAL_EXTERNAL_PAYLOAD_COUNT: &str = "TemporalExternalPayloadCount"
 pub const TEMPORAL_EXTERNAL_PAYLOAD_SIZE_BYTES: &str = "TemporalExternalPayloadSizeBytes";
 
 fn to_type_map(types: &[(&str, IndexedValueType)]) -> TypeMap {
-    types.iter().map(|(name, t)| ((*name).to_owned(), *t)).collect()
+    types
+        .iter()
+        .map(|(name, t)| ((*name).to_owned(), *t))
+        .collect()
 }
 
 static SYSTEM: LazyLock<TypeMap> = LazyLock::new(|| {
@@ -99,10 +102,19 @@ static PREDEFINED: LazyLock<TypeMap> = LazyLock::new(|| {
         (TEMPORAL_NAMESPACE_DIVISION, IndexedValueType::Keyword),
         (TEMPORAL_PAUSE_INFO, IndexedValueType::KeywordList),
         (TEMPORAL_REPORTED_PROBLEMS, IndexedValueType::KeywordList),
-        (TEMPORAL_WORKER_DEPLOYMENT_VERSION, IndexedValueType::Keyword),
-        (TEMPORAL_WORKFLOW_VERSIONING_BEHAVIOR, IndexedValueType::Keyword),
+        (
+            TEMPORAL_WORKER_DEPLOYMENT_VERSION,
+            IndexedValueType::Keyword,
+        ),
+        (
+            TEMPORAL_WORKFLOW_VERSIONING_BEHAVIOR,
+            IndexedValueType::Keyword,
+        ),
         (TEMPORAL_WORKER_DEPLOYMENT, IndexedValueType::Keyword),
-        (TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS, IndexedValueType::KeywordList),
+        (
+            TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS,
+            IndexedValueType::KeywordList,
+        ),
         (TEMPORAL_EXTERNAL_PAYLOAD_COUNT, IndexedValueType::Int),
         (TEMPORAL_EXTERNAL_PAYLOAD_SIZE_BYTES, IndexedValueType::Int),
     ])
@@ -124,12 +136,7 @@ static PREDEFINED_ALLOWED: LazyLock<TypeMap> = LazyLock::new(|| {
     ])
 });
 
-const RESERVED: [&str; 4] = [
-    NAMESPACE_ID,
-    MEMO_ENCODING,
-    MEMO,
-    VISIBILITY_TASK_KEY,
-];
+const RESERVED: [&str; 4] = [NAMESPACE_ID, MEMO_ENCODING, MEMO, VISIBILITY_TASK_KEY];
 
 const CHASM_SYSTEM: [&str; 7] = [
     WORKFLOW_ID,
@@ -357,7 +364,14 @@ mod tests {
                 (Type::KeywordList, 0),
                 (Type::Text, 0),
             ]),
-            ["Bool01", "Bool02", "Bool03", "Datetime01", "Double01", "Double02"]
+            [
+                "Bool01",
+                "Bool02",
+                "Bool03",
+                "Datetime01",
+                "Double01",
+                "Double02"
+            ]
         );
     }
 

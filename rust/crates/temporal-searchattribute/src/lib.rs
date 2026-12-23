@@ -192,7 +192,10 @@ mod tests {
         };
         assert_eq!(event_field(&event), Some(&None));
         *event_field_mut(&mut event).unwrap() = Some(SearchAttributes::default());
-        assert_eq!(event_field(&event), Some(&Some(SearchAttributes::default())));
+        assert_eq!(
+            event_field(&event),
+            Some(&Some(SearchAttributes::default()))
+        );
 
         let mut timer = HistoryEvent {
             attributes: Some(Attributes::TimerStartedEventAttributes(

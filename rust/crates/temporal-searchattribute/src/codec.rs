@@ -5,9 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use temporal_common::{
-    go::{Time, strconv},
-};
+use temporal_common::go::{Time, strconv};
 use temporal_proto::temporal::api::{
     common::v1::{Payload, SearchAttributes},
     enums::v1::IndexedValueType,
@@ -62,10 +60,13 @@ pub fn decode(
         .iter()
         .map(|(name, payload)| {
             let value = decode_value(payload, user_type(types, name), allow_list);
-            (name.clone(), value.unwrap_or_else(|e| {
-                last_error = Some(e);
-                None
-            }))
+            (
+                name.clone(),
+                value.unwrap_or_else(|e| {
+                    last_error = Some(e);
+                    None
+                }),
+            )
         })
         .collect();
     (values, last_error)
@@ -123,10 +124,13 @@ pub fn parse(
             let value_type = user_type(types, name);
             let payload = parse_value(text, value_type)
                 .and_then(|value| encode_value(Some(&value), value_type));
-            (name.clone(), payload.unwrap_or_else(|e| {
-                last_error = Some(e);
-                Payload::default()
-            }))
+            (
+                name.clone(),
+                payload.unwrap_or_else(|e| {
+                    last_error = Some(e);
+                    Payload::default()
+                }),
+            )
         })
         .collect();
     let attributes = (!texts.is_empty()).then_some(SearchAttributes { indexed_fields });
@@ -187,7 +191,12 @@ mod tests {
     use super::*;
 
     fn types(types: &[(&str, Type)]) -> NameTypeMap {
-        NameTypeMap::new(types.iter().map(|(name, t)| ((*name).to_owned(), *t)).collect())
+        NameTypeMap::new(
+            types
+                .iter()
+                .map(|(name, t)| ((*name).to_owned(), *t))
+                .collect(),
+        )
     }
 
     fn six_types() -> NameTypeMap {
@@ -224,20 +233,33 @@ mod tests {
     }
 
     fn data(attributes: &SearchAttributes) -> Vec<&[u8]> {
-        attributes.indexed_fields.values().map(|p| &p.data[..]).collect()
+        attributes
+            .indexed_fields
+            .values()
+            .map(|p| &p.data[..])
+            .collect()
     }
 
     #[test]
     fn encodes() {
-        let expected: [&[u8]; 6] =
-            [b"\"val1\"", b"2", b"true", b"", b"[\"val2\",\"val3\"]", b"[]"];
+        let expected: [&[u8]; 6] = [
+            b"\"val1\"",
+            b"2",
+            b"true",
+            b"",
+            b"[\"val2\",\"val3\"]",
+            b"[]",
+        ];
         let types = six_types();
         let (typed, error) = encode(&six_values(), Some(&types));
         assert_eq!(error, None);
         let mut typed = typed.unwrap();
         assert_eq!(data(&typed), expected);
         for (name, payload) in &typed.indexed_fields {
-            assert_eq!(sadefs::metadata_type(payload), types.get_type(name).unwrap());
+            assert_eq!(
+                sadefs::metadata_type(payload),
+                types.get_type(name).unwrap()
+            );
         }
 
         remove_types(&mut typed);
@@ -263,24 +285,39 @@ mod tests {
         expected.insert("key6".into(), None);
         let types = six_types();
         let mut attributes = encode(&six_values(), Some(&types)).0.unwrap();
-        assert_eq!(decode(&attributes, Some(&types), true), (expected.clone(), None));
+        assert_eq!(
+            decode(&attributes, Some(&types), true),
+            (expected.clone(), None)
+        );
         assert_eq!(decode(&attributes, None, true), (expected.clone(), None));
         // The type in the metadata replaces missing entries of the map.
         let empty = NameTypeMap::default();
-        assert_eq!(decode(&attributes, Some(&empty), true), (expected.clone(), None));
+        assert_eq!(
+            decode(&attributes, Some(&empty), true),
+            (expected.clone(), None)
+        );
 
         remove_types(&mut attributes);
-        assert_eq!(decode(&attributes, Some(&types), true), (expected.clone(), None));
+        assert_eq!(
+            decode(&attributes, Some(&types), true),
+            (expected.clone(), None)
+        );
 
         let (values, error) = decode(&attributes, None, true);
         assert!(matches!(error, Some(Error::InvalidType(_))));
         assert!(values.keys().eq(expected.keys()));
         assert!(values.values().all(Option::is_none));
-        assert_eq!(decode(&SearchAttributes::default(), None, true), (BTreeMap::new(), None));
+        assert_eq!(
+            decode(&SearchAttributes::default(), None, true),
+            (BTreeMap::new(), None)
+        );
     }
 
     fn texts(texts: &[(&str, &str)]) -> BTreeMap<String, String> {
-        texts.iter().map(|(name, text)| ((*name).to_owned(), (*text).to_owned())).collect()
+        texts
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+            .collect()
     }
 
     #[test]
@@ -302,7 +339,10 @@ mod tests {
             ("ints".to_owned(), Some(vec![2, 3].into())),
             ("text".to_owned(), Some("a<b".into())),
             ("texts".to_owned(), Some(strings(&["a<b", "c"]))),
-            ("time".to_owned(), Some(time::parse(time.as_bytes()).unwrap().into())),
+            (
+                "time".to_owned(),
+                Some(time::parse(time.as_bytes()).unwrap().into()),
+            ),
         ]);
         let expected = texts(&[
             ("bool", "true"),
@@ -338,7 +378,11 @@ mod tests {
         let expected: [&[u8]; 5] = [b"\"val1\"", b"2", b"true", b"[\"a\",\"b\"]", b"2"];
         assert_eq!(data(&attributes), expected);
         assert_eq!(attributes.indexed_fields["key1"].metadata["type"], "Text");
-        assert!(!attributes.indexed_fields["other"].metadata.contains_key("type"));
+        assert!(
+            !attributes.indexed_fields["other"]
+                .metadata
+                .contains_key("type")
+        );
         remove_types(&mut attributes);
         assert_eq!(parse(&input, None), (Some(attributes), None));
 
@@ -369,7 +413,11 @@ mod tests {
             ("true", Type::Unspecified, Some(true.into())),
             ("1.0", Type::Unspecified, Some(1.0.into())),
             (time, Type::Unspecified, Some(datetime)),
-            ("[\"a\"]", Type::Unspecified, Some(Value::AnyList(vec![Any::String("a".into())]))),
+            (
+                "[\"a\"]",
+                Type::Unspecified,
+                Some(Value::AnyList(vec![Any::String("a".into())])),
+            ),
             ("[qwe]", Type::Unspecified, None),
             ("[qwe]", Type::Text, None),
             ("[1.1, 2]", Type::Double, Some(vec![1.1, 2.0].into())),

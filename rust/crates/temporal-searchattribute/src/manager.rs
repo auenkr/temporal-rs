@@ -272,8 +272,8 @@ mod tests {
             let store = Arc::new(Store::default());
             store.results.lock().unwrap().extend(results);
             let config = MemoryClient::new();
-            let force = FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ
-                .get(&Collection::new(config.clone()));
+            let force =
+                FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(&Collection::new(config.clone()));
             let manager = CachedManager::new(Arc::new(time.clone()), store.clone(), force);
             Self {
                 time,
@@ -361,7 +361,10 @@ mod tests {
             Err(ServiceError::unknown("random error")),
             Ok(metadata(1, &[("index", "One")])),
         ]);
-        assert_eq!(f.names("index").await.unwrap_err().message(), "random error");
+        assert_eq!(
+            f.names("index").await.unwrap_err().message(),
+            "random error"
+        );
         assert_eq!(f.names("index").await.unwrap(), ["One"]);
     }
 
@@ -436,7 +439,10 @@ mod tests {
             f.names(index).await.unwrap();
             let custom = TypeMap::from([("New".to_owned(), IndexedValueType::Keyword)]);
             let caller = CallerInfo::system(caller_type::API);
-            let saved = f.manager.save_search_attributes(&caller, index, custom).await;
+            let saved = f
+                .manager
+                .save_search_attributes(&caller, index, custom)
+                .await;
             assert_eq!(saved.unwrap_err().message(), "version mismatch");
             assert_eq!(*f.store.saved.lock().unwrap(), [metadata(1, after)]);
             assert_eq!(f.names(index).await.unwrap(), ["New"]);
