@@ -2879,7 +2879,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "farmhash",
  "prost",
  "prost-reflect",
  "prost-types",
