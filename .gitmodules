@@ -1,0 +1,4 @@
+[submodule "go"]
+	path = go
+	url = https://github.com/temporalio/temporal.git
+	branch = main
