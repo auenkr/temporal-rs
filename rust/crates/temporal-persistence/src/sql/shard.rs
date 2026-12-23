@@ -92,12 +92,7 @@ impl ShardStore for SqlShardStore {
     async fn update_shard(&self, request: &UpdateShardRequest) -> Result<()> {
         let mut tx = self.db.begin("UpdateShard").await?;
         let result = async {
-            write_lock_shard(
-                &mut tx,
-                request.shard_id,
-                request.previous_range_id,
-            )
-            .await?;
+            write_lock_shard(&mut tx, request.shard_id, request.previous_range_id).await?;
             let rows = tx
                 .exec(
                     "UPDATE shards SET range_id = ?, data = ?, data_encoding = ? \
@@ -137,11 +132,7 @@ fn lock_error(shard_id: i32, e: DbError) -> PersistenceError {
     })
 }
 
-async fn write_lock_shard(
-    tx: &mut Tx<'_>,
-    shard_id: i32,
-    old_range_id: i64,
-) -> Result<()> {
+async fn write_lock_shard(tx: &mut Tx<'_>, shard_id: i32, old_range_id: i64) -> Result<()> {
     let sql = format!(
         "SELECT range_id FROM shards WHERE shard_id = ?{}",
         tx.dialect().for_update()
