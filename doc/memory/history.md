@@ -284,8 +284,18 @@ queues do not run stops all its workflows.
 - The notifier delivers directly instead of through a goroutine, because delivery never blocks. A
   subscription ends when it is dropped.
 - The event cache keys include the shard UUID, like in Go.
-- Plan: mutable state is synchronous. Loading events, the only I/O it needs, is done by separate
-  async functions.
+- Mutable state is synchronous. Loading events, the only I/O it needs, is done by separate async
+  functions.
+- `start_transaction` takes the current namespace and settings, because Go reads both live. The
+  namespace also answers the lookups by ID (retention, reset) until the transaction closes.
+- After an error, mutable state must be dropped and loaded again.
+- The caller of a write must pass the size of the written events to `add_history_size`. In Go the
+  persistence manager changes the shared record instead.
+- External payloads are counted by scanning the encoded event with its descriptors, because there is
+  no payload visitor.
+- `SyncVersionedTransition` tasks take their time from the shard clock; Go uses the wall clock.
+- The engine and the queue executors hold `Arc<dyn HistoryService>` and `Arc<dyn MatchingService>`; see
+  `plan.md`.
 
 ## Stand-ins for shared packages
 
@@ -323,13 +333,15 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 |---|---|
 | `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
 | `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
-| `workflow` | partial: start, workflow tasks, versioning, activities, timers, child workflows, external workflows, signals, memo and search attributes. Missing: closes, updates, options, pause, continue-as-new, transactions, rebuild, task refresh, cache |
+| `workflow` | partial: start, workflow tasks, versioning, activities, timers, child workflows, external workflows, signals, memo and search attributes, closes, pause, update events, options, transactions. Missing: continue-as-new, applying replicated mutations and snapshots, rebuild, task refresh, update registry, time skipping, cache |
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
 - Workflow rules are not ported: an activity retry in a namespace that has any fails with
   `Error::NotPorted`.
 - Metrics are missing: activity payload size, notifier, everything in mutable state.
+- Transactions leave out what needs CHASM, HSM or time skipping. Since Go's defaults give every new
+  workflow a CHASM root node, Rust refuses to load records written by Go until M6.1c is done.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
   Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow
   for exactly this cause, not for a general tolerance.
@@ -341,10 +353,6 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 
 ### Open tests
 
-- Namespace lookup at workflow close, with the close tasks: a cache miss must give the retryable error
-  and no delete task, never the default retention.
-- Namespace lookup at workflow close that fails (for example, database unavailable): the real error is
-  returned. Only a real `NamespaceNotFound` selects the default retention.
 - When M3's crate is on main: a record with unknown fields survives a full read, change and write of
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
 - With the CHASM registry: compare the type IDs of all registered components and tasks between Go and
