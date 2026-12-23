@@ -10,6 +10,7 @@ pub mod counter;
 pub mod error;
 pub mod fair_level;
 pub mod fairness;
+pub mod fc;
 pub mod hlc;
 pub mod limiter;
 pub mod liveness;
