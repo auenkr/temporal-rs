@@ -190,7 +190,9 @@ impl MutableState {
 
     fn fail_started_workflow_task_for_close(&mut self) -> Result<()> {
         match self.started_workflow_task() {
-            Some(task) => self.force_fail_workflow_task(task, WorkflowTaskFailedCause::ForceCloseCommand),
+            Some(task) => {
+                self.force_fail_workflow_task(task, WorkflowTaskFailedCause::ForceCloseCommand)
+            }
             None => Ok(()),
         }
     }
