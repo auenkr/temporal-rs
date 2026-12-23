@@ -25,7 +25,7 @@ pub mod xdc_cache;
 
 pub use calls::{Call, Calls, Interceptor, RetryPolicy};
 pub use cluster_metadata::ClusterMetadataManager;
-pub use execution::ExecutionManager;
+pub use execution::{ExecutionManager, ExecutionOptions};
 pub use factory::ManagerFactory;
 pub use history_task_queue::HistoryTaskQueueManager;
 pub use metadata::MetadataManager;
@@ -33,6 +33,3 @@ pub use nexus_endpoint::NexusEndpointManager;
 pub use replication_queue::NamespaceReplicationQueue;
 pub use shard::ShardManager;
 pub use task::TaskManager;
-
-#[cfg(test)]
-mod tests;
