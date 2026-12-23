@@ -1,6 +1,6 @@
 //! Values inside `Payload` messages, as the default data converter of the Go SDK stores them.
 
-use std::{borrow::Cow, collections::HashMap, hash::BuildHasher};
+use std::{borrow::Cow, collections::BTreeMap};
 
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Serialize, de::DeserializeOwned};
@@ -35,7 +35,7 @@ pub enum PayloadError {
 
 fn new(encoding: &str, data: Vec<u8>) -> Payload {
     Payload {
-        metadata: HashMap::from([(ENCODING.to_owned(), encoding.into())]),
+        metadata: BTreeMap::from([(ENCODING.to_owned(), encoding.into())]),
         data: data.into(),
         ..Default::default()
     }
@@ -116,8 +116,8 @@ pub fn is_nil(payload: &Payload) -> bool {
 }
 
 /// Applies the changes in `changes` to `fields`; nil payloads remove fields.
-pub fn merge<S: BuildHasher>(
-    fields: &mut HashMap<String, Payload, S>,
+pub fn merge(
+    fields: &mut BTreeMap<String, Payload>,
     changes: impl IntoIterator<Item = (String, Payload)>,
 ) {
     for (key, payload) in changes {
@@ -169,17 +169,15 @@ mod tests {
 
     #[test]
     fn nil_payloads_remove_fields() {
-        let mut fields = HashMap::from([
+        let mut fields = BTreeMap::from([
             ("a".to_owned(), from_string("a")),
             ("b".to_owned(), from_string("b")),
         ]);
         let empty = encode::<[i64]>(&[]).unwrap();
         merge(&mut fields, [("a".to_owned(), empty.clone()), ("c".to_owned(), from_string("c"))]);
-        let mut keys: Vec<_> = fields.keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["b", "c"]);
+        assert!(fields.keys().eq(["b", "c"]));
         let memo = Memo {
-            fields: HashMap::from([("a".to_owned(), empty)]),
+            fields: BTreeMap::from([("a".to_owned(), empty)]),
         };
         assert_eq!(filter_nil_memo(Some(memo)), None);
     }
