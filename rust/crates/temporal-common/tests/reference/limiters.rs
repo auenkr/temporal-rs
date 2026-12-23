@@ -218,7 +218,10 @@ pub fn wait(input: &Json) -> Json {
         }
         let mut status = "idle".to_owned();
         if let Some(request) = &mut waiting {
-            match request.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            match request
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
                 Poll::Pending => status = "waiting".to_owned(),
                 Poll::Ready(result) => {
                     status = result.map_or_else(|error| error.to_string(), |()| "done".to_owned());
