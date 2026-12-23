@@ -165,7 +165,10 @@ fn parse_case(input: &Json, expected: &mut Json) -> Json {
 
 fn maps() -> Json {
     let types = |types: &TypeMap| -> BTreeMap<String, String> {
-        types.iter().map(|(name, t)| (name.clone(), t.go_name())).collect()
+        types
+            .iter()
+            .map(|(name, t)| (name.clone(), t.go_name()))
+            .collect()
     };
     let index = |index: &IndexSearchAttributes| -> BTreeMap<String, String> {
         let fields = index.custom_search_attributes.iter();
@@ -175,7 +178,10 @@ fn maps() -> Json {
     };
     // Go's sets are maps with empty structs as values.
     let set = |names: &[&str]| -> BTreeMap<String, Json> {
-        names.iter().map(|name| ((*name).to_owned(), json!({}))).collect()
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), json!({})))
+            .collect()
     };
     let counts = BTreeMap::from([(IndexedValueType::Keyword, 12), (IndexedValueType::Text, 0)]);
     json!({
@@ -316,7 +322,9 @@ async fn behaves_like_go() {
         let mut actual = match op {
             "maps" => maps(),
             "name" => name_case(input),
-            "query" => json!(sadefs::query_with_any_namespace_division(text(input, "query"))),
+            "query" => json!(sadefs::query_with_any_namespace_division(text(
+                input, "query"
+            ))),
             "decode" => decode_case(input, &mut expected),
             "decode_keyword_list" => decode_keyword_list_case(input),
             "stringify" => stringify_case(input, &mut expected),
