@@ -29,11 +29,22 @@ fn main() -> Result<()> {
 
     let mut requests = String::new();
     let mut methods = String::from("&[\n");
+    let mut services = String::new();
     let mut seen = BTreeSet::new();
     for name in SERVICES {
         let service = pool
             .get_service_by_name(name)
             .ok_or_else(|| format!("no service {name}"))?;
+        let path = format!(
+            "{}::{}_server::{}",
+            module(service.package_name()),
+            service.name().to_snake_case(),
+            service.name()
+        );
+        let _ = writeln!(
+            services,
+            "#[tonic::async_trait]\nimpl<T: {path}> {path} for Intercepted<T> {{"
+        );
         for method in service.methods() {
             let _ = writeln!(methods, "    \"/{name}/{}\",", method.name());
             let input = method.input();
@@ -41,14 +52,55 @@ fn main() -> Result<()> {
                 return Err(format!("{} is used by two methods", input.full_name()).into());
             }
             request(&mut requests, &method, &input, &annotation)?;
+            forward(&mut services, &path, &method);
         }
+        services.push_str("}\n");
     }
     methods.push(']');
 
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("requests.rs"), requests)?;
     fs::write(out.join("methods.rs"), methods)?;
+    fs::write(out.join("services.rs"), services)?;
     Ok(())
+}
+
+/// The module of a protobuf package.
+fn module(package: &str) -> String {
+    let parts: Vec<_> = package.split('.').map(ToSnakeCase::to_snake_case).collect();
+    format!("::temporal_proto::{}", parts.join("::"))
+}
+
+fn message_type(message: &MessageDescriptor) -> String {
+    format!(
+        "{}::{}",
+        module(message.package_name()),
+        message.name().to_upper_camel_case()
+    )
+}
+
+/// A method that calls the same method of the handler through the chain.
+fn forward(out: &mut String, service: &str, method: &MethodDescriptor) {
+    let function = method.name().to_snake_case();
+    let request = message_type(&method.input());
+    let response = message_type(&method.output());
+    let full_name = format!("/{}/{}", method.parent_service().full_name(), method.name());
+    let (request, response, call) = if method.is_client_streaming() {
+        (
+            format!("tonic::Streaming<{request}>"),
+            format!("tonic::codegen::BoxStream<{response}>"),
+            "stream",
+        )
+    } else {
+        (request, response, "unary")
+    };
+    let _ = writeln!(
+        out,
+        "    async fn {function}(&self, request: tonic::Request<{request}>)\n        \
+         -> Result<tonic::Response<{response}>, tonic::Status> {{\n        \
+         self.chain.{call}(\"{full_name}\", request, |request| \
+         <T as {service}>::{function}(&self.handler, request)).await\n    }}"
+    );
 }
 
 fn request(
@@ -57,17 +109,8 @@ fn request(
     input: &MessageDescriptor,
     annotation: &ExtensionDescriptor,
 ) -> Result<()> {
-    let module = input
-        .package_name()
-        .split('.')
-        .map(ToSnakeCase::to_snake_case)
-        .collect::<Vec<_>>()
-        .join("::");
-    let _ = writeln!(
-        out,
-        "impl ApiRequest for ::temporal_proto::{module}::{} {{",
-        input.name().to_upper_camel_case()
-    );
+    let _ = writeln!(out, "impl ApiRequest for {} {{", message_type(input));
+    let module = module(input.package_name());
     let has = |name: &str, kind: Kind| {
         input
             .get_field_by_name(name)
@@ -80,6 +123,21 @@ fn request(
                 "    fn {name}(&self) -> Option<&str> {{ Some(&self.{name}) }}"
             );
         }
+    }
+    if let Some(oneof) = input
+        .get_field_by_name("namespace")
+        .and_then(|field| field.containing_oneof())
+        .filter(|oneof| oneof.fields().len() > 1)
+    {
+        let _ = writeln!(
+            out,
+            "    fn namespace(&self) -> Option<&str> {{\n        \
+             use {module}::{}::{};\n        \
+             Some(match &self.{} {{ Some({1}::Namespace(name)) => name, _ => \"\" }})\n    }}",
+            input.name().to_snake_case(),
+            oneof.name().to_upper_camel_case(),
+            oneof.name(),
+        );
     }
     if has("namespace", Kind::String) {
         out.push_str(
