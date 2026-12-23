@@ -1,0 +1,279 @@
+# History service
+
+Port of `go/service/history` (about 120k lines without tests) and the CHASM framework `go/chasm`.
+Paths below are relative to `go/service/history` unless they start with `go/`. Facts were read from
+the pinned Go source. Statements about Rust that no CI run has confirmed are marked as plans.
+
+Crates: `temporal-chasm` (framework, transition history) and `temporal-history` (everything else).
+History depends on chasm, never the other way round: chasm defines its own task output and a backend
+trait that mutable state implements.
+
+## How a request changes a workflow
+
+1. A workflow ID hashes to a shard; the membership ring maps the shard to a host. The host's shard
+   controller owns a shard context (`shard/`).
+2. The handler takes the workflow lock through the workflow cache (`workflow/cache`) and loads
+   mutable state from the database if it is not cached (`workflow/context.go`).
+3. `StartTransaction` sets the current failover version. A workflow task that was started under an
+   older version may have to be failed and flushed first, then the transaction starts again.
+4. The handler calls `Add*Event` methods. Each builds an event in the history builder and applies it
+   to mutable state with the matching `Apply*Event`, which also generates tasks. Replication and
+   rebuild call only `Apply*Event`.
+5. `CloseTransactionAsMutation` (or `AsSnapshot`) turns the changes into a write, see below.
+6. The shard assigns task keys, adds its range ID and writes everything in one database transaction,
+   after the history nodes were appended.
+7. On success, queues and long polls are notified. On error, the cached state is cleared.
+
+## Shards and fencing
+
+- A shard context is Initialized, Acquiring, Acquired, Stopping or Stopped. Only Acquired serves
+  writes.
+- Acquiring increases `RangeId` with an update conditioned on the previous value. Every write is
+  conditioned on the range ID, so the previous owner fails with `ShardOwnershipLost` and stops.
+- Task IDs come from the range: `range_id << range_size_bits` up to the next range. A new owner
+  therefore always allocates higher IDs than the previous one. When the range is used up, or before
+  any renewal, in-flight task writes are drained first.
+- After a write error (`handleWriteErrorLocked`):
+  - Errors from an older range ID are returned unchanged, without changing the shard's state.
+  - Errors that prove nothing was committed are returned as they are: the condition failures, run
+    already exists, invalid request, transaction size limit, resource exhausted, not found, and
+    append history timeout.
+  - `ShardOwnershipLost` stops the shard.
+  - Any other error has an unknown outcome. The shard is reacquired to get a new range ID, so that
+    the unknown write either is visible to later reads or can no longer happen.
+- A task stays pending in the request tracker until its write has a definitive result. Queues do not
+  read past the lowest pending key (`GetQueueExclusiveHighReadWatermark`); otherwise they could skip
+  a task that is committed late.
+- A scheduled task gets its fire time rounded up to the next millisecond. If that is below the
+  shard's minimum scheduled time, it is moved to one millisecond after the minimum. A new owner
+  starts that minimum from the queue states stored in the shard record.
+
+## Workflow cache and locking
+
+- The key is namespace, workflow, run, archetype and shard owner UUID. The UUID changes when the
+  shard is acquired, so state cached before a shard moved away and back is not reused.
+- One lock per run, with a high and a low priority. API callers stop waiting shortly before their
+  deadline, background work after a fixed timeout; both get "workflow is busy".
+- The current run of a workflow ID is locked through an entry with an empty run ID, which is always
+  cleared on release.
+- Release with an error clears the state. Release without an error of a dirty state is a bug: Go
+  clears it and panics. Rust must do the same, because the next caller would persist the changes.
+
+## Mutable state
+
+- Persisted: execution info and state, maps of pending activities, timers, children, external
+  cancels and signals, signal request IDs, CHASM nodes, buffered events, checksum, next event ID and
+  record version. Not persisted: indexes, the update registry, query registry and speculative
+  workflow tasks.
+- `Condition` (next event ID) and `DBRecordVersion` guard every write in addition to the range ID.
+  A record version of 0 means an old record that is guarded by the next event ID only.
+- State and status change only along the transitions in `mutable_state_state_status.go`.
+- The approximate size counts encoded sizes and 8 bytes per numeric map key. Limits and storage
+  usage depend on it, so it must match Go.
+- The checksum is a CRC32 over `MutableStateChecksumPayload` with sorted IDs and node paths. The
+  message has no maps, so Rust and Go bytes are the same. A mismatch on load is only logged by Go.
+
+### Closing a transaction
+
+The order matters; each step uses results of the earlier ones.
+
+1. Check that the policy (active or passive) fits the cluster that owns the current version.
+2. Workflow task: enforce the limits on buffered events, schedule a task if an HSM event asks for
+   one, convert a speculative task to a normal one.
+3. Mark the CHASM workflow component dirty when the workflow closes; CHASM prepare.
+4. If anything is dirty: time skipping.
+5. Finish the history builder: assign IDs to buffered events, form batches, get one transaction ID
+   per batch, update references to buffered events, add the last event to the version history.
+6. CHASM finish: serialize nodes, generate physical tasks, adjust the size.
+7. If anything is dirty: advance the transition history, handle an unknown transition, update the
+   last running clock.
+8. Stamp the versioned transition on changed records; add tombstones for deleted ones.
+9. Tasks: limiter release, reset, HSM, collapse of visibility tasks, CHASM retention, activity and
+   user timers, regenerated timers after time skipping, replication.
+10. Accrue storage usage, count the transition, compute the checksum, increase the record version.
+
+The passive policy generates no events, no version history items and no replication tasks.
+
+## Events and buffering
+
+- While a workflow task is started, most new events are buffered with event ID -123, because the
+  worker decides on the history it was given. Workflow finish events and events caused by the
+  workflow task itself are not buffered.
+- Buffered events get their IDs when the workflow task ends. Activity and child finish events are
+  moved behind the others, so that a started event always precedes its finish event.
+- Buffered events are persisted in a separate buffer. References to them (started event IDs, request
+  IDs) are updated when the final IDs are known.
+- Events are immutable once a batch is written. A batch is one history node, addressed by its first
+  event ID and a transaction ID; the highest transaction ID wins, which hides nodes of failed writes.
+- Mutable state keeps only IDs of scheduled and initiated events. The event cache (`events/`) loads
+  the events themselves.
+
+## Tasks and queues
+
+| ID | Category | Order | Executor |
+|---|---|---|---|
+| 1 | transfer | task ID | pushes to matching, starts children, signals, closes |
+| 2 | timer | fire time, task ID | timeouts, retries, user timers, retention |
+| 3 | replication | task ID | read by remote clusters |
+| 4 | visibility | task ID | visibility store |
+| 5 | archival | fire time, task ID | archivers |
+| 6 | memory timer | fire time, task ID | never persisted: speculative workflow task timeouts |
+| 7 | outbound | task ID | Nexus and callbacks, grouped by destination |
+
+- Tasks are hints. Before acting, an executor loads mutable state and drops the task if it does not
+  match any more (version, attempt, stamp, state machine reference). Executors must be idempotent.
+- A queue has readers; a reader has slices; a slice is a key range and a predicate. Splitting moves
+  slow namespaces or destinations to other readers. The scopes are stored in the shard record, so
+  predicates must be serialized the way Go does it.
+- A checkpoint first deletes the completed range of tasks and then stores the queue state. A crash
+  in between is safe because processing a task twice is safe.
+- Standby queues wait until replication has caught up, and give up after a delay.
+
+## Workflow tasks
+
+- At most one is pending. States: none, scheduled, started. The attempt counts failures.
+- After the first failure the task is transient: its scheduled and started events are not written.
+  They are created when the task completes.
+- A speculative task delivers updates without writing anything. It lives in memory only and is lost
+  when the shard moves or the state is cleared. If other events arrive it becomes a normal task. A
+  completed speculative task whose updates were all rejected is discarded without a trace, unless
+  the worker returned commands or too many other events were delivered with it
+  (`skipWorkflowTaskCompletedEvent`).
+- A sticky task queue lets the worker reuse its cached workflow; a timeout falls back to the normal
+  queue.
+
+## Workflow updates
+
+- An update moves through created, admitted, sent, accepted and completed, or to aborted. The
+  "provisional" states exist while a transaction is not yet persisted; effects are applied on commit
+  and undone on rollback.
+- A newly admitted update exists only in memory. It is lost when the registry is cleared and the
+  caller retries. Accepted and completed updates are in history and mutable state. So are updates
+  that a reset or conflict resolution admitted again, with an `UpdateAdmitted` event.
+- Waiters use futures and do not hold the workflow lock.
+
+## HSM and CHASM
+
+- HSM (`hsm/`) is the older tree of state machines below the workflow, stored in
+  `execution_info.sub_state_machines_by_type`. It serves callbacks and Nexus
+  operations.
+- CHASM (`go/chasm`) is its replacement. An execution is a tree of components stored as separate
+  nodes with encoded paths. The root component determines the archetype; a workflow is one of them.
+  Executions of other archetypes have no history events.
+- Both exist side by side. Dynamic config decides for each new Nexus operation or callback where it
+  is created, and existing ones stay where they are. Both have to work, permanently, for workflows
+  that were started earlier.
+- With `EnableChasm` off for a namespace, Go uses an empty tree and does not read stored nodes.
+- Component and task types are stored as numeric IDs that are hashes of their names. A node of an
+  unknown type must never be dropped or rewritten.
+- Transition history (`go/common/persistence/transitionhistory`) counts state transitions per
+  failover version. Each record stores the transition that last changed it. State-based replication
+  and stale reference checks rely on it.
+
+## Replication and NDC
+
+- A failover version identifies the cluster that was active. Version histories record which versions
+  wrote which events; the branch with the highest version wins, others are kept.
+- Event-based replication applies events to the right branch and rebuilds mutable state from history
+  if the branches diverge (`ndc/`). Events of the losing branch are reapplied where possible.
+- State-based replication sends mutations or snapshots of mutable state, selected by versioned
+  transition, and backfills events.
+- `replication/` streams tasks between clusters, tracks acknowledgements and applies flow control.
+
+## Invariants when shards move between Go and Rust
+
+A violation corrupts data or loses work, often without an error.
+
+1. Condition every write on the range ID that was current when its task keys were assigned.
+2. Never keep serving after `ShardOwnershipLost`. After an unknown write outcome, get a new range ID
+   before reading or writing the workflow again.
+3. Take task IDs only from the owned range, with Go's range size.
+4. Never read a queue past a pending write.
+5. Write all queue states that were in the shard record, including categories, readers and
+   predicates this server does not know. If they cannot be understood, do not acquire the shard. The one exception
+   is Go's `trimShardInfo`, which removes replication readers of clusters that are gone.
+6. Preserve everything in a loaded record. Rust drops unknown protobuf fields by default, see
+   [protobuf.md](protobuf.md); a Go server of the same version writes only fields known here, but a
+   newer one may not. M3 is adding support for unknown fields.
+7. Reject a record that cannot be handled before changing it. Return an error; never write back a
+   partial state.
+8. Clear the cached state after every failed or uncertain write.
+9. Generate the same tasks as Go. A missing timer or transfer task leaves a workflow stuck forever.
+10. Assign event IDs, batch boundaries and versions like Go. SDK workers replay them.
+11. Checksums, sizes and the record version must match, or the other implementation reports
+    corruption or refuses the write.
+12. Use the same hashes: workflow ID to shard, CHASM type IDs, limiter and outbound groups.
+
+## Stages
+
+Line counts exclude tests and mocks. "M6.1" is the milestone's first stage.
+
+| Stage | Content | Go packages | Needs |
+|---|---|---|---|
+| M6.1a | Tasks, history builder, events | `tasks` 3.3k, `historybuilder` 2.8k, `events` 0.5k, `go/common/checksum`, `go/common/persistence/transitionhistory` | M0 |
+| M6.1b | Mutable state, transactions, updates, rebuild, workflow cache | `workflow` 23k, `workflow/update` 2.1k, `workflow/matcher` 0.7k, `workflow/cache` 0.6k, `interfaces`, `consts`, used parts of `configs` | M6.1a, M3 types |
+| M6.1c | HSM and CHASM frameworks | `hsm` 1.4k, `go/chasm` 11.3k | M6.1a |
+| M6.2 | Shard context and controller, engine, notifications | `shard` 4.8k, `notification`, `configs` 1.1k, `vclock`, `events` notifier wiring, engine files of the root package | M6.1, M3 stores, M1, M5 namespace registry |
+| M6.3 | API handlers | `api/**` 20k, `handler.go`, `circuitbreakerpool` | M6.2 for running, M6.1b for writing |
+| M6.4 | Queue framework | `queues/**` 8.6k | M6.1a; M6.2 for running |
+| M6.5 | Active and standby executors for transfer, timer, visibility, archival, memory timer | root `*_queue_*.go`, `deletemanager`, `archival` | M6.2, M6.4 |
+| M6.6 | HSM components and the outbound queue | `hsm/callbacks` 1.2k, `hsm/nexusoperations/**` 3.9k, root outbound files | M6.1c, M6.4 |
+| M6.7 | CHASM engine and component libraries | `chasm_engine.go`, `go/chasm/lib/**` 28k | M6.1c; M6.2 for the engine |
+| M6.8 | NDC | `ndc` 10.2k, `api/replication` | M6.1b, M6.2 |
+| M6.9 | Replication | `replication/**` 14.9k, `api/replicationadmin` | M6.4, M6.8 |
+| M6.10 | Service wiring in `temporal-server`, evals with Rust history | `fx.go`, `service.go` | M6.2 to M6.6 |
+
+`hsm/dummy`, `hsm/hsmtest`, `tests`, `go/chasm/chasmtest`, `go/chasm/lib/tests` and
+`queues/queuestest` are test helpers and move with the tests that use them.
+
+In parallel after M6.1: M6.2, M6.4 and the libraries of M6.7 (one worker per library: activity,
+nexusoperation with callback, scheduler, workflow, the rest). M6.3 can be split by API once the
+engine interface of M6.2 exists. M6.5, M6.6 and M6.8 follow in parallel; M6.9 and M6.10 come last.
+A Rust history host must not own shards of a cluster until M6.2 to M6.6 are complete: a shard whose
+queues do not run stops all its workflows.
+
+## Rust design
+
+- One `Task` struct with a `TaskKind` enum instead of one struct per task type. An unknown stored
+  task type is an error.
+- The type of an event follows from its attributes (`EventAttributes`), so the builder has one
+  generic `add` instead of about 50 functions with positional arguments.
+- The history builder panics on misuse where Go does, because continuing would corrupt history.
+- The notifier delivers directly instead of through a goroutine, because delivery never blocks. A
+  subscription ends when it is dropped.
+- The event cache keys include the shard UUID, like in Go.
+- Plan: mutable state is synchronous. Loading events, the only I/O it needs, is done by separate
+  async functions.
+
+## Stand-ins for shared packages
+
+Marked `TODO(shared)` in the source. Remove each when its replacement is on main.
+
+| File in `temporal-history/src` | Replacement | Owner |
+|---|---|---|
+| `shared/payload.rs` | `temporal_common::payload` | M2 |
+| `shared/worker_versioning.rs` | `temporal-worker-versioning` | M4 |
+| `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
+| `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
+| `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
+| `events/cache.rs`: the `Lru` type | `temporal_common::cache` | M2 |
+| `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
+
+Mutable state will also need stand-ins for `common/failure` (M2, `temporal-common`) and the value
+encoding of `common/searchattribute` (M1, `temporal-searchattribute`).
+
+## Status and gaps
+
+| Go package | Status |
+|---|---|
+| `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
+| `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
+| everything else | missing |
+
+- Task blobs with JSON encoding are refused. Only Go test servers write them.
+- Metrics are missing: activity payload size, event cache, notifier.
+- `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
+  Such an entry makes sizes, and so storage usage, differ slightly.
+- `go/tests/testdata` does not exist. Recorded histories for tests are in
+  `go/service/worker/scheduler/testdata/` and
+  `go/service/worker/workerdeployment/replaytester/testdata/`.
