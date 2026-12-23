@@ -96,11 +96,16 @@ impl<T> Drop for Exchange<T> {
 }
 
 impl<T> Exchange<T> {
-    async fn send(&self, frames: Vec<Frame>) -> Result<(), Error> {
+    /// Sends the request and waits for the outcome.
+    async fn run(self, frames: Vec<Frame>) -> Result<T, Error> {
         for frame in frames {
-            self.connection.send(frame).await?;
+            if self.connection.send(frame).await.is_err() {
+                // The connection closed. The reply has the reason, such as an error the peer sent before
+                // it had the whole request.
+                break;
+            }
         }
-        Ok(())
+        self.reply().await
     }
 
     async fn reply(mut self) -> Result<T, Error> {
@@ -115,23 +120,15 @@ impl Exchange<Response> {
     pub async fn call(self, request: &CallReq, args: [&[u8]; 3]) -> Result<Response, Error> {
         let kinds = (kind::CALL_REQ, kind::CALL_REQ_CONTINUE);
         let header = request.write()?;
-        self.send(split(
-            kinds,
-            self.id,
-            &header,
-            ChecksumType::default(),
-            args,
-        ))
-        .await?;
-        self.reply().await
+        let frames = split(kinds, self.id, &header, ChecksumType::default(), args);
+        self.run(frames).await
     }
 }
 
 impl Exchange<()> {
     pub async fn ping(self) -> Result<(), Error> {
         let frame = Frame::new(kind::PING_REQ, self.id, Vec::new());
-        self.send(vec![frame]).await?;
-        self.reply().await
+        self.run(vec![frame]).await
     }
 }
 
