@@ -176,7 +176,11 @@ fn version_of_the_next_run() {
     ];
     for (behavior, initial, is_in_version, is_pinned, has_source) in cases {
         let mut state = versioned_run(behavior);
-        let queue = if is_in_version.is_some() { "other" } else { "queue" };
+        let queue = if is_in_version.is_some() {
+            "other"
+        } else {
+            "queue"
+        };
         let mut command = command(queue);
         command.initial_versioning_behavior = initial as i32;
         let to_check = state.version_to_check_for_continue_as_new(&command);
@@ -186,9 +190,16 @@ fn version_of_the_next_run() {
         let (_, mut next) = state.add_continued_as_new(input).unwrap();
         let start = started(&mut next);
         let version = Some(deployment_version());
-        assert_eq!(start.inherited_pinned_version, version.clone().filter(|_| is_pinned));
+        assert_eq!(
+            start.inherited_pinned_version,
+            version.clone().filter(|_| is_pinned)
+        );
         let source = start.inherited_auto_upgrade_info;
-        assert_eq!(source.is_some(), has_source, "{behavior:?} {is_in_version:?}");
+        assert_eq!(
+            source.is_some(),
+            has_source,
+            "{behavior:?} {is_in_version:?}"
+        );
         if let Some(source) = source {
             assert_eq!(source.source_deployment_version, version);
             assert_eq!(source.source_deployment_revision_number, 3);

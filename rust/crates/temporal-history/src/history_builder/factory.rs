@@ -221,7 +221,10 @@ pub fn start_child_workflow_execution_initiated(
         priority: command.priority,
         time_skipping_config,
         time_skipping_state_propagation,
-        versioning_override: command.versioning_override.as_ref().and_then(overrides::to_v32),
+        versioning_override: command
+            .versioning_override
+            .as_ref()
+            .and_then(overrides::to_v32),
     }
 }
 

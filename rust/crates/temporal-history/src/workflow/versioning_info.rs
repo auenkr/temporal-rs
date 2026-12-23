@@ -15,7 +15,9 @@ pub(super) fn effective_behavior(
         Some(info) => info
             .versioning_override
             .as_ref()
-            .map_or(info.behavior(), |o| VersioningBehavior::try_from(overrides::behavior(o)).unwrap_or_default()),
+            .map_or(info.behavior(), |o| {
+                VersioningBehavior::try_from(overrides::behavior(o)).unwrap_or_default()
+            }),
     }
 }
 
@@ -24,7 +26,9 @@ pub(super) fn effective_deployment(
     info: Option<&WorkflowExecutionVersioningInfo>,
 ) -> Option<Deployment> {
     let info = info?;
-    let from_string = |s: &str| version::external_from_string_v31(s).map(|v| version::deployment_from_external(&v));
+    let from_string = |s: &str| {
+        version::external_from_string_v31(s).map(|v| version::deployment_from_external(&v))
+    };
     if let Some(transition) = &info.version_transition {
         let version = transition.deployment_version.as_ref();
         return version.map_or_else(

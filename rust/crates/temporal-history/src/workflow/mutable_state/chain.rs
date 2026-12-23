@@ -82,7 +82,8 @@ impl MutableState {
         let (from, to) = (&self.execution_info, &mut next.execution_info);
         // The timer for the execution timeout belongs to the whole chain.
         to.workflow_execution_timer_task_status = from.workflow_execution_timer_task_status;
-        to.children_initialized_post_reset_point = from.children_initialized_post_reset_point.clone();
+        to.children_initialized_post_reset_point =
+            from.children_initialized_post_reset_point.clone();
         next
     }
 
@@ -187,8 +188,8 @@ impl MutableState {
             .filter(|_| !changes_queue || is_queue_in_version);
         let inherits_pinned = is_pinned && !has_initial_behavior;
         let inherited_pinned_version = version.clone().filter(|_| inherits_pinned);
-        let inherits_source = behavior == VersioningBehavior::AutoUpgrade
-            || (is_pinned && has_initial_behavior);
+        let inherits_source =
+            behavior == VersioningBehavior::AutoUpgrade || (is_pinned && has_initial_behavior);
         let revision_number = previous.versioning_revision_number();
         let inherited_auto_upgrade_info = version
             .filter(|_| inherits_source && revision_number != 0)
@@ -453,7 +454,10 @@ impl MutableState {
     }
 
     fn versioned_stamp(&self) -> Option<WorkerVersionStamp> {
-        let stamp = self.execution_info.most_recent_worker_version_stamp.as_ref();
+        let stamp = self
+            .execution_info
+            .most_recent_worker_version_stamp
+            .as_ref();
         capabilities::stamp_if_using_versioning(stamp).cloned()
     }
 
