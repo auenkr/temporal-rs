@@ -119,6 +119,32 @@ current headers and adds the trailers it receives to `temporal_common::baggage`,
 - wrap handlers in `errors::respond`, which catches panics and shortens messages (`ServiceErrorInterceptor`);
 - call `Authorization::new_authorizer` and `new_claim_mapper` of `temporal-config` for the frontend's `Gate`.
 
+Connect as a client. One `Factory` per process; it must be made inside a Tokio runtime:
+
+```rust
+let tls = TlsProvider::new(config.global.tls.clone(), &metrics)?;
+let factory = Factory::new(&config, Dependencies { /* see its fields */ })?;
+let connection = factory.history("10.0.0.1:7234")?;  // matching, local_frontend, remote_frontend
+let client = HistoryServiceClient::new(connection)
+    .max_decoding_message_size(client::MAX_RECEIVE_MESSAGE_SIZE);
+```
+
+`Connection` is a `tower::Service`, cheap to clone, and reconnects by itself. Without a factory use
+`Connection::new(Target, Options)`. `Target::Members` follows a list of `ip:port`.
+
+Start a server. TLS comes from `internode_server()` or `frontend_server()`:
+
+```rust
+let listener = server::listen(&service.rpc).await?;
+server::keep_alive(Server::builder(), &settings)     // only between services
+    .layer(BaggageLayer)                             // history and matching
+    .add_service(service)
+    .serve_with_incoming_shutdown(server::incoming(listener, tls.internode_server()?), stop)
+    .await
+```
+
+Handlers find the caller's address and certificate in the request extension `server::PeerInfo`.
+
 Different from Go, or not there yet:
 
 - No HTTP client for the local frontend, which Go uses for Nexus callbacks.
