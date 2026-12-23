@@ -3,7 +3,9 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+use temporal_proto::temporal::{
+    api::enums::v1::IndexedValueType, server::api::persistence::v1::IndexSearchAttributes,
+};
 
 use crate::{Error, TypeMap, sadefs};
 
@@ -94,6 +96,21 @@ impl NameTypeMap {
     pub fn is_defined(&self, name: &str) -> bool {
         self.get_type(name).is_ok()
     }
+}
+
+/// The custom attributes of an index as the database has them. Types that this version does not know
+/// are left out, so that their attributes are not defined.
+pub(crate) fn from_index(index: &IndexSearchAttributes) -> TypeMap {
+    let mut types = TypeMap::new();
+    for (name, number) in &index.custom_search_attributes {
+        match IndexedValueType::try_from(*number) {
+            Ok(value_type) => {
+                types.insert(name.clone(), value_type);
+            }
+            Err(_) => tracing::error!(name, number, "search attribute has an unknown type"),
+        }
+    }
+    types
 }
 
 /// Later maps win.

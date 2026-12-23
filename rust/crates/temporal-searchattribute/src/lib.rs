@@ -16,7 +16,7 @@ mod validator;
 mod value;
 
 use async_trait::async_trait;
-use temporal_common::error::ServiceError;
+use temporal_common::{error::ServiceError, headers::CallerInfo};
 use temporal_proto::temporal::api::{
     common::v1::{Payload, SearchAttributes},
     enums::v1::IndexedValueType,
@@ -71,9 +71,11 @@ pub trait Provider: Send + Sync {
 /// A [`Provider`] that can also change the custom search attributes of the cluster.
 #[async_trait]
 pub trait Manager: Provider {
-    /// Replaces all custom search attributes of the index.
+    /// Replaces all custom search attributes of the index. `caller` is for the rate limits of the
+    /// database.
     async fn save_search_attributes(
         &self,
+        caller: &CallerInfo,
         index: &str,
         custom: TypeMap,
     ) -> Result<(), ServiceError>;
