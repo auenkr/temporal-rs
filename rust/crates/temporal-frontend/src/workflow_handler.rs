@@ -1,0 +1,202 @@
+//! The handlers of WorkflowService (`service/frontend/workflow_handler.go`). They check requests, fill
+//! in defaults and call the service that has the data. Methods that are not here answer
+//! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
+
+mod executions;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use chrono::Utc;
+use temporal_common::{
+    error::ServiceError,
+    headers,
+    log::tags as log_tags,
+    metrics::{
+        Tag,
+        defs::{BLOB_SIZE_ERROR, EVENT_BLOB_SIZE},
+    },
+};
+use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
+use temporal_namespace::Registry;
+use temporal_proto::temporal::{
+    api::{
+        common::v1::{Payloads, WorkflowExecution},
+        workflowservice::v1::*,
+    },
+    server::api::historyservice::v1::history_service_server::HistoryService,
+};
+use temporal_validation::{
+    links, size, time_skipping,
+    workflow::{RequestValidator, SearchAttributeRules},
+};
+use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
+
+use crate::{chain::RequestInfo, errors};
+
+struct Limits {
+    max_id_length: Property<i64, Global>,
+    blob_size_error: Property<i64, Namespace>,
+    blob_size_warn: Property<i64, Namespace>,
+}
+
+pub struct WorkflowHandler {
+    registry: Arc<Registry>,
+    current_cluster: String,
+    history: Arc<dyn HistoryService>,
+    limits: Limits,
+    links: links::Validator,
+    time_skipping: time_skipping::Limits,
+    requests: RequestValidator,
+}
+
+/// What a handler knows about a request beside the message.
+struct Context {
+    metadata: MetadataMap,
+    extensions: Extensions,
+}
+
+impl Context {
+    fn split<T>(request: Request<T>) -> (Self, T) {
+        let (metadata, extensions, message) = request.into_parts();
+        let context = Self {
+            metadata,
+            extensions,
+        };
+        (context, message)
+    }
+
+    fn info(&self) -> Option<&RequestInfo> {
+        self.extensions.get()
+    }
+
+    /// A request to another service on behalf of this one, with its caller and deadline.
+    fn call<T>(&self, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        headers::propagate(&self.metadata, request.metadata_mut());
+        if let Some(deadline) = self.info().and_then(|info| info.deadline) {
+            request.set_timeout((deadline - Utc::now()).to_std().unwrap_or_default());
+        }
+        request
+    }
+}
+
+impl WorkflowHandler {
+    pub fn new(
+        config: &Arc<Collection>,
+        registry: Arc<Registry>,
+        current_cluster: impl Into<String>,
+        history: Arc<dyn HistoryService>,
+        search_attributes: Arc<dyn SearchAttributeRules>,
+    ) -> Self {
+        let links = links::Validator::new(config);
+        Self {
+            registry,
+            current_cluster: current_cluster.into(),
+            history,
+            limits: Limits {
+                max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
+                blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
+                blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
+            },
+            links: links.clone(),
+            time_skipping: time_skipping::Limits::new(config),
+            requests: RequestValidator::new(config, search_attributes, links),
+        }
+    }
+
+    async fn namespace_id(&self, name: &str) -> Result<String, ServiceError> {
+        Ok(self.registry.by_name(name).await?.id().to_owned())
+    }
+
+    fn is_too_long(&self, id: &str) -> bool {
+        i64::try_from(id.len()).unwrap_or(i64::MAX) > self.limits.max_id_length.get()
+    }
+
+    /// Records the size of a payload for an event, and rejects it if it is too large.
+    fn check_blob_size(
+        &self,
+        context: &Context,
+        operation: &'static str,
+        namespace: (&str, &str),
+        execution: &WorkflowExecution,
+        payloads: Option<&Payloads>,
+    ) -> Result<(), ServiceError> {
+        let (namespace, namespace_id) = namespace;
+        let size = payloads.map_or(0, size::payloads);
+        let size = i64::try_from(size).unwrap_or(i64::MAX);
+        let tags = [
+            Tag::new("commandType", "Unspecified"),
+            Tag::new("operation", operation),
+        ];
+        let metrics = context.info().map(|info| &info.metrics);
+        if let Some(metrics) = metrics {
+            EVENT_BLOB_SIZE.with(metrics).record_with(size, &tags);
+        }
+        if size <= self.limits.blob_size_warn.value(namespace) {
+            return Ok(());
+        }
+        tracing::warn!(
+            // Go logs the ID here, although the tag is for the name.
+            { log_tags::WORKFLOW_NAMESPACE } = namespace_id,
+            { log_tags::WORKFLOW_ID } = execution.workflow_id,
+            { log_tags::WORKFLOW_RUN_ID } = execution.run_id,
+            { log_tags::WORKFLOW_SIZE } = size,
+            { log_tags::BLOB_SIZE_VIOLATION_OPERATION } = operation,
+            "Blob data size exceeds the warning limit."
+        );
+        if size <= self.limits.blob_size_error.value(namespace) {
+            return Ok(());
+        }
+        if let Some(metrics) = metrics {
+            BLOB_SIZE_ERROR.with(metrics).record_with(1, &tags);
+        }
+        Err(errors::blob_size_exceeds_limit())
+    }
+}
+
+/// `validateExecution`.
+fn validate_execution(
+    execution: Option<&WorkflowExecution>,
+) -> Result<&WorkflowExecution, ServiceError> {
+    let execution = execution.ok_or_else(errors::execution_not_set)?;
+    if execution.workflow_id.is_empty() {
+        return Err(errors::workflow_id_not_set());
+    }
+    // Go ignores case in all parts of the ID.
+    if !execution.run_id.is_empty()
+        && uuid::Uuid::try_parse(&execution.run_id.to_ascii_lowercase()).is_err()
+    {
+        return Err(errors::invalid_run_id());
+    }
+    Ok(execution)
+}
+
+macro_rules! handlers {
+    ($($name:ident: $request:ident => $response:ident,)*) => {
+        #[tonic::async_trait]
+        impl workflow_service_server::WorkflowService for WorkflowHandler {
+            $(async fn $name(
+                &self,
+                request: Request<$request>,
+            ) -> Result<Response<$response>, Status> {
+                let (context, message) = Context::split(request);
+                self.$name(context, message).await.map(Response::new)
+            })*
+        }
+    };
+}
+
+handlers! {
+    delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
+    pause_activity: PauseActivityRequest => PauseActivityResponse,
+    request_cancel_workflow_execution: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse,
+    reset_activity: ResetActivityRequest => ResetActivityResponse,
+    reset_workflow_execution: ResetWorkflowExecutionRequest => ResetWorkflowExecutionResponse,
+    signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
+    signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,
+    terminate_workflow_execution: TerminateWorkflowExecutionRequest => TerminateWorkflowExecutionResponse,
+    unpause_activity: UnpauseActivityRequest => UnpauseActivityResponse,
+    update_activity_options: UpdateActivityOptionsRequest => UpdateActivityOptionsResponse,
+}

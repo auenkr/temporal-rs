@@ -5,7 +5,7 @@ pub mod callbacks;
 pub mod defaults;
 pub mod links;
 pub mod priorities;
-mod size;
+pub mod size;
 #[cfg(test)]
 mod testing;
 pub mod time_skipping;
