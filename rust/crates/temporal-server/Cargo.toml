@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+temporal-config = { path = "../temporal-config" }
+
 [lints]
 workspace = true
