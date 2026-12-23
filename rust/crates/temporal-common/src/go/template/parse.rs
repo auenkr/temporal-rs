@@ -215,8 +215,9 @@ fn token(s: &str) -> Result<(Token, &str), String> {
     }
 }
 
-pub fn parse(text: &str) -> Result<Vec<Node>> {
+pub fn parse(text: &str, sprig: bool) -> Result<Vec<Node>> {
     let mut parser = Parser {
+        sprig,
         items: lex(text)?.into_iter(),
         variables: vec!["$".to_owned()],
         line: 1,
@@ -242,6 +243,8 @@ struct Parser {
     /// Variables in scope; using any other one is a parse error.
     variables: Vec<String>,
     line: usize,
+    /// Whether sprig functions are defined.
+    sprig: bool,
 }
 
 impl Parser {
@@ -429,7 +432,11 @@ impl Parser {
                 "true" => Expr::Literal(true.into()),
                 "false" => Expr::Literal(false.into()),
                 "nil" => Expr::Literal(Value::Null),
-                name if functions::NAMES.contains(&name) => Expr::Function(word.clone()),
+                name if functions::BUILTINS.contains(&name)
+                    || self.sprig && functions::SPRIG.contains(&name) =>
+                {
+                    Expr::Function(word.clone())
+                }
                 name => {
                     return self.error(format!(
                         "function \"{name}\" is not defined or not supported by the Rust server"
