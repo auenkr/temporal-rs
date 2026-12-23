@@ -174,8 +174,8 @@ impl RequestValidator {
             &mut request.workflow_id_conflict_policy,
             WorkflowIdConflictPolicy::UseExisting,
         );
-        request.search_attributes = self
-            .unaliased_search_attributes(request.search_attributes.take(), &request.namespace)?;
+        request.search_attributes =
+            self.unaliased_search_attributes(request.search_attributes.take(), &request.namespace)?;
         priorities::validate(request.priority.as_ref())?;
         self.links.validate(&request.namespace, &request.links, &[])
     }
@@ -274,7 +274,9 @@ mod tests {
     fn fills_in_defaults() {
         let mut request = request();
         request.retry_policy = Some(RetryPolicy::default());
-        validator().validate_signal_with_start(&mut request).unwrap();
+        validator()
+            .validate_signal_with_start(&mut request)
+            .unwrap();
         assert!(Uuid::parse_str(&request.request_id).is_ok());
         assert_eq!(request.workflow_id_reuse_policy, 1);
         assert_eq!(request.workflow_id_conflict_policy, 2);
@@ -285,7 +287,10 @@ mod tests {
     fn rejects_invalid_requests() {
         type Change = fn(&mut SignalWithStartWorkflowExecutionRequest);
         let cases: [(Change, &str); 16] = [
-            (|r| r.workflow_id.clear(), "WorkflowId is not set on request."),
+            (
+                |r| r.workflow_id.clear(),
+                "WorkflowId is not set on request.",
+            ),
             (
                 |r| r.workflow_id = "a".repeat(1001),
                 "WorkflowId exceeds maximum allowed length (1001/1000)",
@@ -358,7 +363,10 @@ mod tests {
                 },
                 "priority key can't be negative",
             ),
-            (|r| r.links = vec![Default::default()], "unsupported link variant"),
+            (
+                |r| r.links = vec![Default::default()],
+                "unsupported link variant",
+            ),
         ];
         for (change, expected) in cases {
             let mut request = request();
@@ -397,7 +405,9 @@ mod tests {
         let mut request = request();
         let mut attributes = SearchAttributes::default();
         request.search_attributes = Some(attributes.clone());
-        validator().validate_signal_with_start(&mut request).unwrap();
+        validator()
+            .validate_signal_with_start(&mut request)
+            .unwrap();
         assert_eq!(request.search_attributes, Some(attributes.clone()));
         let field = ("CustomKeywordField".to_owned(), Payload::default());
         attributes.indexed_fields.extend([field]);

@@ -174,10 +174,7 @@ fn check_port(s: &str) -> Result<(), String> {
     if is_optional_port(s) {
         Ok(())
     } else {
-        Err(format!(
-            "invalid port {} after host",
-            strconv::quote(s)
-        ))
+        Err(format!("invalid port {} after host", strconv::quote(s)))
     }
 }
 

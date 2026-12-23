@@ -2914,6 +2914,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-nexus"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "prost",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-proto",
+]
+
+[[package]]
 name = "temporal-persistence"
 version = "0.1.0"
 dependencies = [
@@ -2996,6 +3008,26 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-validation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-nexus",
+ "temporal-proto",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

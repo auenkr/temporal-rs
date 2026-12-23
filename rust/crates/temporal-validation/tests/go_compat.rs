@@ -16,9 +16,7 @@ use temporal_dynamicconfig::{
     Collection, ConstrainedValue, Constraints, Property, StaticClient, Values,
     converters::{self, AddressMatchRules, CallbackKind},
 };
-use temporal_namespace::{
-    Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry,
-};
+use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry};
 use temporal_nexus::url::Url;
 use temporal_proto::temporal::{
     api::{
@@ -255,7 +253,11 @@ fn request_validator() -> RequestValidator {
         ..Default::default()
     };
     let settings = [
-        ("limit.maxidlength", Constraints::default(), Value::from(100)),
+        (
+            "limit.maxidlength",
+            Constraints::default(),
+            Value::from(100),
+        ),
         (
             "system.workflowtimeskippingenabled",
             in_namespace,
@@ -321,6 +323,9 @@ async fn validates_like_go() {
     assert_eq!(failed, 0, "cases differ from Go");
     assert_eq!(counts.len(), 5);
     for (kind, count) in counts {
-        assert!(count.accepted > 100 && count.rejected > 100, "{kind}: {count:?}");
+        assert!(
+            count.accepted > 100 && count.rejected > 100,
+            "{kind}: {count:?}"
+        );
     }
 }

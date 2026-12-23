@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use temporal_dynamicconfig::{Collection, ConstrainedValue, Constraints, StaticClient, Value, Values};
+use temporal_dynamicconfig::{
+    Collection, ConstrainedValue, Constraints, StaticClient, Value, Values,
+};
 use temporal_proto::temporal::api::common::v1::{Callback, Link, Payload, callback, link};
 
-pub fn config<const N: usize>(
-    settings: [(&str, Vec<(Constraints, Value)>); N],
-) -> Arc<Collection> {
+pub fn config<const N: usize>(settings: [(&str, Vec<(Constraints, Value)>); N]) -> Arc<Collection> {
     let values = settings.map(|(key, values)| {
         let values: Vec<_> = values
             .into_iter()
@@ -18,7 +18,9 @@ pub fn config<const N: usize>(
 
 pub fn batch_job(id: &str) -> Link {
     Link {
-        variant: Some(link::Variant::BatchJob(link::BatchJob { job_id: id.into() })),
+        variant: Some(link::Variant::BatchJob(link::BatchJob {
+            job_id: id.into(),
+        })),
     }
 }
 

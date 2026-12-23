@@ -86,10 +86,7 @@ mod tests {
             assert_eq!(merge(Some(&default), Some(&set)).as_ref(), Some(&set));
             assert_eq!(merge(Some(&set), Some(&default)).as_ref(), Some(&set));
         }
-        let merged = merge(
-            Some(&priority(1, "base", 1.0)),
-            Some(&priority(2, "", 3.0)),
-        );
+        let merged = merge(Some(&priority(1, "base", 1.0)), Some(&priority(2, "", 3.0)));
         assert_eq!(merged, Some(priority(2, "base", 3.0)));
     }
 

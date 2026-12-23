@@ -48,7 +48,10 @@ pub fn callback(callback: &Callback) -> usize {
                 + context.map_or(0, |context| field(1, payload(context)))
         }
     });
-    let links = callback.links.iter().map(|link| field(2, link.encoded_len()));
+    let links = callback
+        .links
+        .iter()
+        .map(|link| field(2, link.encoded_len()));
     variant.map_or(0, |len| field(1, len)) + links.sum::<usize>()
 }
 

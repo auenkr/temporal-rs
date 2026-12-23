@@ -160,15 +160,27 @@ mod tests {
             ("%a", "missing IPv6 address"),
             ("1.2.3", "IPv4 address too short"),
             ("1.2.3.4.5", "IPv4 address too long"),
-            ("1..3.4", r#"IPv4 field must have at least one digit (at ".3.4")"#),
+            (
+                "1..3.4",
+                r#"IPv4 field must have at least one digit (at ".3.4")"#,
+            ),
             ("1.2.3.256", "IPv4 field has value >255"),
             ("1.2.3.04", "IPv4 field has octet with leading zero"),
             ("::1%", "zone must be a non-empty string"),
-            ("::12345", r#"each group must have 4 or less digits (at "12345")"#),
+            (
+                "::12345",
+                r#"each group must have 4 or less digits (at "12345")"#,
+            ),
             ("1:2", "address string too short"),
             ("1::2::3", r#"multiple :: in address (at ":3")"#),
-            ("1:", r#"colon must be followed by more characters (at ":")"#),
-            ("1:2:3:4:5:6:7:8:9", r#"trailing garbage after address (at "9")"#),
+            (
+                "1:",
+                r#"colon must be followed by more characters (at ":")"#,
+            ),
+            (
+                "1:2:3:4:5:6:7:8:9",
+                r#"trailing garbage after address (at "9")"#,
+            ),
             ("::1.2.3", "IPv4 address too short"),
         ] {
             let expected = format!("ParseAddr(\"{address}\"): {message}");

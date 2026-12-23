@@ -14,7 +14,9 @@ use temporal_dynamicconfig::{
     keys,
 };
 use temporal_namespace::Registry;
-use temporal_nexus::{CALLBACK_TOKEN_HEADER, OPERATION_TOKEN_HEADER, SYSTEM_CALLBACK_URL, url::Url};
+use temporal_nexus::{
+    CALLBACK_TOKEN_HEADER, OPERATION_TOKEN_HEADER, SYSTEM_CALLBACK_URL, url::Url,
+};
 use temporal_proto::temporal::api::common::v1::{
     Callback,
     callback::{self, Variant},
@@ -156,7 +158,9 @@ impl Validator {
             }
             match &mut callback.variant {
                 Some(Variant::Nexus(nexus)) => self.validate_nexus(namespace, nexus).await?,
-                Some(Variant::NexusHandler(handler)) => self.validate_handler(namespace, handler)?,
+                Some(Variant::NexusHandler(handler)) => {
+                    self.validate_handler(namespace, handler)?
+                }
                 Some(Variant::Internal(_)) => {
                     return Err(ServiceError::unimplemented(
                         "unknown callback variant: *common.Callback_Internal_",
@@ -295,7 +299,9 @@ impl Validator {
             ),
         ] {
             if value.is_empty() {
-                return Err(ServiceError::invalid_argument(format!("{name} is required")));
+                return Err(ServiceError::invalid_argument(format!(
+                    "{name} is required"
+                )));
             }
             let (length, max) = (len(value.len()), max.value(namespace));
             if length > max {
@@ -328,7 +334,9 @@ impl Validator {
         let component = match chasm::unpack_nexus_callback_token(token) {
             Ok(Ok(component)) => component,
             Ok(Err(e)) => {
-                return invalid(format!("invalid internal callback component reference: {e}"));
+                return invalid(format!(
+                    "invalid internal callback component reference: {e}"
+                ));
             }
             Err(e) => return invalid(format!("invalid internal callback token: {e}")),
         };
