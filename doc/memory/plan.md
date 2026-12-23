@@ -58,7 +58,8 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 |---|---|---|
 | `common/membership` | M1 | `temporal-membership`, `temporal-tchannel` |
 | `common/config`, `common/dynamicconfig` | M2 | `temporal-config`, `temporal-dynamicconfig` |
-| `common/{quotas,tqid,cache,locks,headers,tasktoken,payload,failure,rpc,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/{quotas,tqid,cache,locks,headers,tasktoken,payload,failure,authorization,serviceerror,metrics,log,backoff,clock}` | M2 | `temporal-common` |
+| `common/rpc` | M2 | `temporal-rpc` |
 | `common/persistence` with `visibility/manager`, version histories, serialization | M3 | `temporal-persistence*` |
 | `common/namespace` with `nsregistry`, `common/cluster` | M5 | `temporal-namespace` |
 | `common/worker_versioning` | M4 | `temporal-worker-versioning` |
@@ -66,6 +67,8 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 | `common/searchattribute` with `sadefs` | M1, after membership | `temporal-searchattribute` |
 | `chasm` framework, `common/persistence/transitionhistory` | M6 | `temporal-chasm` |
 | `common/checksum` | M6 | `temporal-history` |
+| `common/{links,callbacks,priorities}`, defaults of `common/enums`, request and time-skipping validation of `chasm/lib/workflow` | M5 | `temporal-validation` |
+| `common/nexus` with `nexusrpc` | M5 | `temporal-nexus` |
 
 ## Work queue
 
