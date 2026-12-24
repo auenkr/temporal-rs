@@ -51,6 +51,11 @@ run_candidate() {
 }
 
 verify_processes baseline
+# Registration needs the Go deployment APIs and the real Go namespace worker.
+if [[ "${EVALS_SCENARIO:-}" == reset_live_deployment ]]; then
+  run_candidate rust_history history
+  exit 0
+fi
 if (( ${#registered[@]} == 0 )); then
   echo 'No registered Rust services. Zero production swaps. Only Go baseline and negative checks apply.' | tee -a "$GITHUB_STEP_SUMMARY"
 else
