@@ -123,7 +123,11 @@ impl WorkflowHandler {
             next_page_token,
             query,
         };
-        Ok(self.stores.visibility.list_workflow_executions(&request).await?)
+        Ok(self
+            .stores
+            .visibility
+            .list_workflow_executions(&request)
+            .await?)
     }
 
     pub(super) async fn list_open_workflow_executions(

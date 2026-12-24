@@ -483,7 +483,11 @@ async fn describes_the_cluster() {
     let (handler, _) = reader(&[]);
     let mut request = Request::new(GetClusterInfoRequest {});
     headers::set(request.metadata_mut(), headers::CALLER_NAME, "caller");
-    let info = handler.get_cluster_info(request).await.unwrap().into_inner();
+    let info = handler
+        .get_cluster_info(request)
+        .await
+        .unwrap()
+        .into_inner();
     assert_eq!(info.supported_clients.len(), 8);
     assert_eq!(info.supported_clients["temporal-ui"], "<3.0.0");
     let expected = GetClusterInfoResponse {

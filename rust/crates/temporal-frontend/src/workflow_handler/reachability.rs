@@ -105,7 +105,10 @@ impl Query<'_> {
                 build_id: build_id.into(),
             };
             let request = self.context.call(request);
-            let response = self.handler.matching.get_build_id_task_queue_mapping(request);
+            let response = self
+                .handler
+                .matching
+                .get_build_id_task_queue_mapping(request);
             task_queues = response.await?.into_inner().task_queues;
         }
         let max = self.handler.reachability.max_task_queues.get();
@@ -161,7 +164,10 @@ impl Query<'_> {
             let is_default = set_index == sets.len() - 1;
             let for_new_workflows =
                 is_default || settings.is_recent(set.became_default_timestamp.as_ref());
-            let active = set.build_ids.iter().filter(|id| id.state() == State::Active);
+            let active = set
+                .build_ids
+                .iter()
+                .filter(|id| id.state() == State::Active);
             let ids: Vec<_> = active
                 .map(|id| Literal::Str(search_attributes::versioned(&id.id)).to_string())
                 .collect();
@@ -257,7 +263,9 @@ impl WorkflowHandler {
             reachability: request.reachability,
             versions: Mutex::default(),
         };
-        let results = ids.iter().map(|id| query.build_id(id, &request.task_queues));
+        let results = ids
+            .iter()
+            .map(|id| query.build_id(id, &request.task_queues));
         match try_join_all(results).await {
             Ok(build_id_reachability) => Ok(GetWorkerTaskReachabilityResponse {
                 build_id_reachability,

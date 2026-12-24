@@ -160,13 +160,12 @@ async fn finds_task_queues_and_fetches_each_once() {
     ];
     let matching = Arc::new(Matching::default());
     let (handler, _) = handler_of(Visibility::default(), matching.clone(), &settings);
-    let response = handler.get_worker_task_reachability(Request::new(
-        GetWorkerTaskReachabilityRequest {
+    let response =
+        handler.get_worker_task_reachability(Request::new(GetWorkerTaskReachabilityRequest {
             build_ids: vec!["old2".into(), "recent".into()],
             task_queues: Vec::new(),
             ..request("", Unspecified)
-        },
-    ));
+        }));
     let response = response.await.unwrap().into_inner();
     let ids = response.build_id_reachability.iter();
     let ids: Vec<_> = ids.map(|r| r.build_id.as_str()).collect();
