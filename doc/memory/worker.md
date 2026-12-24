@@ -243,3 +243,30 @@ reason and identity. Delete returns NotFound, which counts as success.
 Terminate and cancel return FailedPrecondition, which counts as one failure
 without retries. The recorder does not verify actual persistence of standalone
 operations. End-to-end testing still needs a frontend with those APIs.
+
+### Replay regression evidence
+
+High-level SDK jobs 159192641268 and 159198648890 exposed the mismatch:
+Go generated timer ID 5 and the Rust SDK generated ID 1. Neither replayer
+accepted the other history. Do not normalize the history. Use a Core
+StartTimer sequence equal to the next command event ID, cancel that same
+sequence, then issue CancelWorkflowExecution. The first Core compilation
+in 159204863633 also showed that WorkerConfig::build returns a String
+error. Convert it with anyhow::Error::msg.
+
+Job 159216729914 passed all six live reservation histories and all twelve
+Go and Rust replays, plus the matching activity and visibility comparisons.
+Both SDKs recorded timer ID 5 normally and after a process restart, then
+ID 8 after a failed first workflow task. The duplicate cancel request
+produced one cancellation. Run 51518912072 passed both registration
+comparison and SDK job 159217785682. Both replayers accepted all four
+12-event batch histories from the two workflows on both implementations.
+CI 51513461595 verified the manager's startup retry and shutdown behavior.
+This integration excludes the experimental server CLI.
+
+Run 51519736217 passed the mixed frontend test in job 159220474157.
+The test submitted the job through the Rust frontend while the Go worker
+was stopped. After restart, termination and completion counts matched.
+Both replayers accepted the 12 original system-queue events. The same job
+passed the isolated live worker suite in 10.14 seconds. This evidence is
+for edf99e3, before transplanting the worker files onto 55053f0.
