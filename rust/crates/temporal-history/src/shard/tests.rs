@@ -807,9 +807,16 @@ impl NamespacePersistence for Namespaces {
                 }),
                 config: Some(pb::NamespaceConfig {
                     bad_binaries: checksum.map(|checksum| {
-                        use temporal_proto::temporal::api::namespace::v1::{BadBinaries, BadBinaryInfo};
-                        let info = BadBinaryInfo { reason: "quarantined".into(), ..Default::default() };
-                        BadBinaries { binaries: [(checksum, info)].into() }
+                        use temporal_proto::temporal::api::namespace::v1::{
+                            BadBinaries, BadBinaryInfo,
+                        };
+                        let info = BadBinaryInfo {
+                            reason: "quarantined".into(),
+                            ..Default::default()
+                        };
+                        BadBinaries {
+                            binaries: [(checksum, info)].into(),
+                        }
                     }),
                     ..Default::default()
                 }),
