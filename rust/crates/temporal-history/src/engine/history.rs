@@ -179,16 +179,19 @@ impl WorkflowApi {
                 item = Some(version_history::last_item(current)?);
             }
             if req.expected_next_event_id >= state.next_event_id()
-                && execution.status() == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
+                && execution.status()
+                    == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
             {
                 let end = *deadline.get_or_insert_with(|| {
-                    let mut timeout = temporal_dynamicconfig::keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
-                        .get(&self.dynamic)
-                        .value(state.namespace().name())
-                        .to_std();
+                    let mut timeout =
+                        temporal_dynamicconfig::keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
+                            .get(&self.dynamic)
+                            .value(state.namespace().name())
+                            .to_std();
                     if let Some(end) = caller_deadline {
                         let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
-                        timeout = timeout.min(remaining.saturating_sub(std::time::Duration::from_secs(1)));
+                        timeout = timeout
+                            .min(remaining.saturating_sub(std::time::Duration::from_secs(1)));
                     }
                     tokio::time::Instant::now() + timeout
                 });

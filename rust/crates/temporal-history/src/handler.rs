@@ -60,10 +60,16 @@ pub struct HistoryHandler {
 }
 
 impl HistoryHandler {
-    fn describe_host(&self, input: DescribeHistoryHostRequest) -> Result<DescribeHistoryHostResponse> {
+    fn describe_host(
+        &self,
+        input: DescribeHistoryHostRequest,
+    ) -> Result<DescribeHistoryHostResponse> {
         use temporal_proto::temporal::server::api::namespace::v1::NamespaceCacheInfo;
-        if !input.namespace_id.is_empty() && let Some(execution) = input.workflow_execution {
-            self.controller.shard_of_workflow(&input.namespace_id, &execution.workflow_id)?;
+        if !input.namespace_id.is_empty()
+            && let Some(execution) = input.workflow_execution
+        {
+            self.controller
+                .shard_of_workflow(&input.namespace_id, &execution.workflow_id)?;
         } else if input.shard_id > 0 {
             self.controller.shard(input.shard_id)?;
         }
@@ -80,14 +86,28 @@ impl HistoryHandler {
         })
     }
 
-    async fn mutable_state(&self, input: GetMutableStateRequest, deadline: Option<crate::time::Time>) -> std::result::Result<GetMutableStateResponse, Status> {
+    async fn mutable_state(
+        &self,
+        input: GetMutableStateRequest,
+        deadline: Option<crate::time::Time>,
+    ) -> std::result::Result<GetMutableStateResponse, Status> {
         if input.namespace_id.is_empty() {
             return Err(Status::invalid_argument("Namespace not set on request."));
         }
-        let execution = input.execution.as_ref().ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
-        let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-        api.get_mutable_state(input, deadline).await.map_err(|e| self.status(e))
+        let execution = input
+            .execution
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+        let engine = self
+            .engine(&input.namespace_id, &execution.workflow_id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        api.get_mutable_state(input, deadline)
+            .await
+            .map_err(|e| self.status(e))
     }
 
     async fn engine(&self, namespace: &str, workflow: &str) -> Result<Arc<dyn Engine>> {
