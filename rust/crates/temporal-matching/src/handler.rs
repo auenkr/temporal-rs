@@ -78,28 +78,57 @@ impl MatchingService for Handler {
     ) -> Result<Response<DescribeTaskQueueResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            let desc = r
-                .desc_request
-                .ok_or_else(|| Status::invalid_argument("missing describe request"))?;
-            if desc.api_mode()
-                == temporal_proto::temporal::api::enums::v1::DescribeTaskQueueMode::Enhanced
-            {
-                return Err(Status::unimplemented("enhanced aggregate describe"));
-            }
-            let p = Partition::from_proto(
-                desc.task_queue
-                    .as_ref()
-                    .ok_or_else(|| Status::invalid_argument("missing queue"))?,
-                &r.namespace_id,
-                desc.task_queue_type,
-            )?;
-            let (manager, _) = self.engine.load(&p).await?;
-            manager.queue().mark_alive();
+            let deadline = context().deadline;
             Ok(Response::new(
-                manager
-                    .queue()
-                    .legacy_describe(desc.include_task_queue_status),
+                self.engine.describe_task_queue(r, deadline).await?,
             ))
+        })
+        .await
+    }
+
+    async fn describe_versioned_task_queues(
+        &self,
+        request: Request<DescribeVersionedTaskQueuesRequest>,
+    ) -> Result<Response<DescribeVersionedTaskQueuesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let deadline = context().deadline;
+            let described = self.engine.describe_versioned_task_queues(r, deadline);
+            Ok(Response::new(described.await?))
+        })
+        .await
+    }
+
+    async fn grant_eager_dispatch(
+        &self,
+        request: Request<GrantEagerDispatchRequest>,
+    ) -> Result<Response<GrantEagerDispatchResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.grant_eager_dispatch(r).await?))
+        })
+        .await
+    }
+
+    async fn apply_task_queue_user_data_replication_event(
+        &self,
+        request: Request<ApplyTaskQueueUserDataReplicationEventRequest>,
+    ) -> Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let applied = self.engine.apply_replicated_user_data(r, context());
+            Ok(Response::new(applied.await?))
+        })
+        .await
+    }
+
+    async fn replicate_task_queue_user_data(
+        &self,
+        request: Request<ReplicateTaskQueueUserDataRequest>,
+    ) -> Result<Response<ReplicateTaskQueueUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.replicate_user_data(r).await?))
         })
         .await
     }

@@ -135,7 +135,7 @@ fn limit(value: i64) -> usize {
 }
 
 impl Engine {
-    async fn load_owner(
+    pub(crate) async fn load_owner(
         self: &Arc<Self>,
         namespace_id: &str,
         task_queue: &str,

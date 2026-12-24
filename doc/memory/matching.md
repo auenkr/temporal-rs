@@ -358,22 +358,32 @@ from Matching while real RPCs pass on the stock production transport.
 
 ## RPCs without a Rust port
 
-Compared with `go/service/matching/handler.go` on `wip/m4-ownership`. These return UNIMPLEMENTED:
+Compared with `go/service/matching/handler.go` on `wip/m4-ownership`. Every RPC has a Rust
+handler. These are ported in part and return UNIMPLEMENTED for the rest:
 
-- ApplyTaskQueueUserDataReplicationEvent, ReplicateTaskQueueUserData
-- GrantEagerDispatch
-- DescribeVersionedTaskQueues
-
-Ported in part, UNIMPLEMENTED for the rest:
-
-- DescribeTaskQueue: not the enhanced mode, which aggregates over partitions and build IDs.
 - UpdateTaskQueueConfig: rate limits only, no concurrency limits. Queues whose user data has a
   concurrency limit refuse tasks and polls, and reservations with other nodes are missing.
 - Polls with session options and tasks with a session directive.
 - DrainSessionWorkerQueue: only the checks of the request.
 
+GrantEagerDispatch does not check the partition counts of the caller yet; that comes with
+autoscaling.
+
 Not visible in the API: poller autoscaling with dynamic partition counts, and the wide events
 (`worker_config`, `worker_metrics`, user data replication), which need an OTEL logger.
+
+## Describe, reachability and replicated user data
+
+Different from Go:
+
+- `describe.rs`: if the enhanced mode finds only some build IDs in the cache of the root partition,
+  Go adds the new numbers to the cached ones and counts partitions twice. Rust starts from zero.
+- `describe.rs`: frontends older than 1.24 read pollers and status from fields 1 and 2 of the
+  response. Rust does not fill those.
+- `user_data_replication.rs`: Go asks visibility about removed build IDs while it holds the lock of
+  the user data. Rust asks first, and starts over if the removed build IDs have changed meanwhile.
+- `user_data_replication.rs`: a build ID that comes back also raises the clock of the user data if it
+  is only the default of its set.
 
 ## Workers
 

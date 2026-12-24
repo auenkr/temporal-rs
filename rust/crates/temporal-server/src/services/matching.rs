@@ -10,6 +10,7 @@ use temporal_matching::client::{DeploymentVisibility, Deployments};
 use temporal_matching::handler::Handler;
 use temporal_matching::services::{NodeServices, ServiceParts};
 use temporal_membership::ServiceName;
+use temporal_persistence::manager::NamespaceReplicationQueue;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
 
@@ -23,17 +24,19 @@ use tonic_health::{
     server::{HealthReporter, health_reporter},
 };
 
-/// The caller owns the shared clients and closes them after the service stops.
+/// For tests: does not send user data to other clusters. The caller owns the shared clients and
+/// closes them after the service stops.
 pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
 ) -> Result<MatchingServiceServer<Handler>, String> {
-    Ok(parts(shared, visibility)?.0)
+    Ok(parts(shared, visibility, None)?.0)
 }
 
 fn parts<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
+    replication: Option<NamespaceReplicationQueue>,
 ) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
@@ -76,7 +79,9 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         local_host: shared.host.address().to_owned(),
         matching,
         history,
+        visibility: deployments.clone(),
         deployments,
+        replication,
         nexus_endpoints,
         metrics: shared.metrics.clone(),
         cluster_id: shared.cluster.cluster_id(),
@@ -169,7 +174,13 @@ struct Matching {
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let visibility = visibility(shared).await?;
-    let (server, engine) = parts(shared, visibility.clone())?;
+    let replication = if shared.cluster.is_global_namespace_enabled() {
+        let queue = shared.persistence.namespace_replication_queue().await;
+        Some(queue.map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let (server, engine) = parts(shared, visibility.clone(), replication)?;
     let (health, reporter) = health_reporter();
     let service = Matching {
         stop: CancellationToken::new(),

@@ -442,8 +442,15 @@ fn ramp_percentage(rule: &BuildIdAssignmentRule) -> f32 {
     }
 }
 
-fn is_fully_ramped(rule: &BuildIdAssignmentRule) -> bool {
+pub(crate) fn is_fully_ramped(rule: &BuildIdAssignmentRule) -> bool {
     ramp_percentage(rule) == 100.0
+}
+
+/// The target of the first fully ramped rule, or the empty string for the unversioned queue.
+pub(crate) fn default_build_id(rules: &[AssignmentRule]) -> &str {
+    active_assignment_rules(rules)
+        .find(|rule| is_fully_ramped(rule))
+        .map_or("", |rule| rule.target_build_id.as_str())
 }
 
 fn is_cyclic(rules: &[&CompatibleBuildIdRedirectRule]) -> bool {

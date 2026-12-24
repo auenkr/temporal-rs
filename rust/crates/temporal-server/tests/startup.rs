@@ -52,7 +52,9 @@ struct UnusedVisibility;
 impl temporal_matching::client::DeploymentVisibility for UnusedVisibility {
     async fn count(
         &self,
-        _: &temporal_namespace::Namespace,
+        _: &str,
+        _: &str,
+        _: &str,
     ) -> temporal_matching::error::Result<i64> {
         panic!("metadata requests must not count deployments")
     }

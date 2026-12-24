@@ -12,12 +12,15 @@ use temporal_membership::ServiceResolver;
 use temporal_namespace::Lookup;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueueStats;
-use temporal_proto::temporal::server::api::persistence::v1::PartitionScaleState;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    PartitionScaleState, TaskQueueTypeUserData,
+};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::QueueConfig;
+use crate::describe::{self, DescribeCache};
 use crate::error::{Error, Result};
 use crate::fc::client::{
     BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse,
@@ -30,6 +33,7 @@ use crate::partition_engine::{ManagedPartition, PartitionEngine};
 use crate::physical_queue::{PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
+use crate::reachability::WorkflowsExist;
 use crate::services::NodeServices;
 use crate::task::Task;
 use crate::unload::UnloadCause;
@@ -66,6 +70,7 @@ pub struct Engine {
     loaded: AtomicI64,
     pub published: tokio::sync::Notify,
     pub(crate) user_data_writer: crate::user_data_rpc::UserDataWriter,
+    pub(crate) workflows_exist: WorkflowsExist,
     pub(crate) workers: Workers,
     pub(crate) worker_polls: WorkerPolls,
     pub nexus_endpoints: Arc<NexusEndpoints>,
@@ -113,7 +118,13 @@ impl Engine {
             services.queues.metrics.clone(),
             services.queues.time.clone(),
         );
+        let workflows_exist = WorkflowsExist::new(
+            &config,
+            services.visibility.clone(),
+            &services.queues.time,
+        );
         Arc::new(Self {
+            workflows_exist,
             workers,
             worker_polls: WorkerPolls::default(),
             nexus_endpoints: Arc::new(nexus_endpoints),
@@ -211,6 +222,12 @@ impl Engine {
                     partition.gradual_change_key().as_bytes(),
                     services.time.now().fixed_offset(),
                 );
+        let mut described = partition.is_root().then(|| {
+            let ttl = keys::TASK_QUEUE_INFO_BY_BUILD_ID_TTL
+                .get(&self.config)
+                .value(args);
+            describe::cache(ttl, services.time.clone())
+        });
         let manager = Arc::new_cyclic(|weak: &Weak<Manager>| {
             let owner = weak.clone();
             let user_data = UserDataManager::new(UserDataParts {
@@ -240,6 +257,7 @@ impl Engine {
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
                 scale: Mutex::default(),
+                described: described.take(),
             }
         });
         let host: Arc<dyn QueueHost> = manager.clone();
@@ -282,17 +300,33 @@ pub struct Manager {
     versions: Mutex<HashMap<QueueVersion, Arc<PhysicalQueue>>>,
     pub(crate) config: Arc<QueueConfig>,
     /// With the tags of the partition.
-    metrics: Handler,
-    fair: bool,
+    pub(crate) metrics: Handler,
+    pub(crate) fair: bool,
     closed: CancellationToken,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
     scale: Mutex<Option<PartitionScaleState>>,
+    /// Answers that needed other partitions. Only the root partition has it.
+    pub(crate) described: Option<DescribeCache>,
 }
 
 impl Manager {
     pub(crate) fn active_versions(&self) -> Vec<QueueVersion> {
         lock(&self.versions).keys().cloned().collect()
+    }
+    pub(crate) fn versioned_queues(&self) -> Vec<Arc<PhysicalQueue>> {
+        lock(&self.versions).values().cloned().collect()
+    }
+    /// The user data for the type of this partition.
+    pub(crate) fn per_type_data<T>(
+        &self,
+        f: impl FnOnce(Option<&TaskQueueTypeUserData>) -> T,
+    ) -> Result<T> {
+        let data = self.user_data.user_data()?;
+        let data = data.as_ref().and_then(|d| d.data.as_ref());
+        Ok(f(data.and_then(|d| {
+            d.per_type.get(&self.partition.task_type())
+        })))
     }
     /// Whether the default queue, or the one of a build ID, has had a poller since `earliest`.
     pub(crate) fn has_poller_after(&self, build_id: &str, earliest: i64) -> bool {

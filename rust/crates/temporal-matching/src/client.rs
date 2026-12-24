@@ -11,7 +11,8 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     CancelOutstandingWorkerPollsPartitionRequest, DrainSessionWorkerQueueRequest,
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
-    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, DispatchNexusTaskResponse,
+    DescribeTaskQueuePartitionResponse, DescribeTaskQueueRequest, DescribeTaskQueueResponse,
+    DispatchNexusTaskRequest, DispatchNexusTaskResponse,
     ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
     GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse, PollActivityTaskQueueRequest,
     PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
@@ -126,6 +127,13 @@ pub trait WorkerClient: Send + Sync {
         request: CancelOutstandingWorkerPollsPartitionRequest,
         deadline: Deadline,
     ) -> Result<i32>;
+
+    /// This one goes to the owner of the root partition.
+    async fn describe_task_queue(
+        &self,
+        request: DescribeTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeTaskQueueResponse>;
 
     async fn drain_worker_queue(
         &self,

@@ -200,6 +200,16 @@ impl WorkerClient for MatchingRpc {
         Ok(response.into_inner().cancelled_count)
     }
 
+    async fn describe_task_queue(
+        &self,
+        request: DescribeTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeTaskQueueResponse> {
+        Ok(call(request, deadline, |r| self.0.describe_task_queue(r))
+            .await?
+            .into_inner())
+    }
+
     async fn drain_worker_queue(
         &self,
         request: DrainSessionWorkerQueueRequest,
