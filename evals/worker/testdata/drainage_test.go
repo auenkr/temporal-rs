@@ -12,6 +12,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -25,8 +26,7 @@ import (
 const goQueue = "eval-go-drainage"
 const rustQueue = "eval-rust-drainage"
 
-func compareDrainage(ctx workflow.Context) ([]*deploymentpb.VersionDrainageInfo, error) {
-	version := &deploymentspb.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "1.2.3"}
+func compareDrainage(ctx workflow.Context, version *deploymentspb.WorkerDeploymentVersion) ([]*deploymentpb.VersionDrainageInfo, error) {
 	var results []*deploymentpb.VersionDrainageInfo
 	for _, queue := range []string{goQueue, rustQueue} {
 		act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -39,6 +39,27 @@ func compareDrainage(ctx workflow.Context) ([]*deploymentpb.VersionDrainageInfo,
 		results = append(results, &info)
 	}
 	return results, nil
+}
+
+func pinnedExecution(ctx workflow.Context) error {
+	return workflow.Sleep(ctx, time.Hour)
+}
+
+func awaitVisibleCount(t *testing.T, ctx context.Context, cli client.Client, namespace string, expected int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	const query = "TemporalWorkerDeploymentVersion = 'demo:1.2.3' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'"
+	for {
+		response, err := cli.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: namespace, Query:query})
+		if err != nil { t.Fatal(err) }
+		if response.Count == expected { return }
+		select {
+		case <-ctx.Done():
+			t.Fatalf("visibility count %d, wanted %d", response.Count, expected)
+		case <-time.After(200*time.Millisecond):
+		}
+	}
 }
 
 func TestDeploymentDrainage(t *testing.T) {
@@ -94,8 +115,39 @@ func TestDeploymentDrainage(t *testing.T) {
 			t.Error(err)
 		}
 	}()
+	t.Run("visibility", func(t *testing.T) {
+		version := worker.WorkerDeploymentVersion{DeploymentName:"demo", BuildID:"1.2.3"}
+		const queue = "eval-versioned-worker"
+		pinned := worker.New(cli, queue, worker.Options{DeploymentOptions:worker.DeploymentOptions{
+			UseVersioning:true, Version:version, DefaultVersioningBehavior:workflow.VersioningBehaviorPinned,
+		}})
+		pinned.RegisterWorkflow(pinnedExecution)
+		if err := pinned.Start(); err != nil { t.Fatal(err) }
+		defer pinned.Stop()
+		target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID:"pinned-execution", TaskQueue:queue, VersioningOverride:&client.PinnedVersioningOverride{Version:version},
+		}, pinnedExecution)
+		if err != nil { t.Fatal(err) }
+		awaitVisibleCount(t,ctx,cli,env.Namespace,1)
+		verifyDrainage(t,ctx,cli,"active","demo",enumspb.VERSION_DRAINAGE_STATUS_DRAINING)
+		verifyDrainage(t,ctx,cli,"absent","missing",enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
+		if err := cli.CancelWorkflow(ctx, target.GetID(), target.GetRunID()); err != nil { t.Fatal(err) }
+		if err := target.Get(ctx,nil); !temporal.IsCanceledError(err) { t.Fatalf("expected canceled pinned workflow, got %v",err) }
+		awaitVisibleCount(t,ctx,cli,env.Namespace,0)
+		verifyDrainage(t,ctx,cli,"closed","demo",enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
+	})
+	for _, queue := range []string{goQueue, rustQueue} {
+		t.Run(queue, func(t *testing.T) {
+			verifyReservation(t, ctx, cli, queue)
+		})
+	}
+}
+
+func verifyDrainage(t *testing.T, ctx context.Context, cli client.Client, label, name string, expected enumspb.VersionDrainageStatus) {
+	t.Helper()
 	started := time.Now()
-	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: goQueue, ID: "eval-drainage"}, compareDrainage)
+	version := &deploymentspb.WorkerDeploymentVersion{DeploymentName:name, BuildId:"1.2.3"}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: goQueue, ID: "eval-drainage-"+label}, compareDrainage, version)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,15 +159,11 @@ func TestDeploymentDrainage(t *testing.T) {
 		t.Fatalf("expected two activity results, got %d", len(results))
 	}
 	for i, info := range results {
-		if info.GetStatus() != enumspb.VERSION_DRAINAGE_STATUS_DRAINED || info.GetLastChangedTime() != nil || !info.GetLastCheckedTime().IsValid() || info.GetLastCheckedTime().AsTime().Before(started) || info.GetLastCheckedTime().AsTime().After(time.Now()) {
-			t.Fatalf("result %d: %v", i, info)
+		if info.GetStatus() != expected || info.GetLastChangedTime() != nil || !info.GetLastCheckedTime().IsValid() || info.GetLastCheckedTime().AsTime().Before(started) || info.GetLastCheckedTime().AsTime().After(time.Now()) {
+			t.Fatalf("%s result %d: %v, wanted %v", label, i, info, expected)
 		}
 	}
-	for _, queue := range []string{goQueue, rustQueue} {
-		t.Run(queue, func(t *testing.T) {
-			verifyReservation(t, ctx, cli, queue)
-		})
-	}
+	t.Logf("%s Go and Rust both reported %v",label,expected)
 }
 
 // Observe the timer in real server history. Cancel after it is committed so we can
