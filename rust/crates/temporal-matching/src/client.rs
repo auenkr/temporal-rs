@@ -22,6 +22,9 @@ use tokio::time::Instant;
 
 use crate::error::Result;
 
+mod rpc;
+pub use rpc::{HistoryRpc, MatchingRpc};
+
 type Deadline = Option<Instant>;
 
 /// The answer to an added task.

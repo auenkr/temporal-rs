@@ -19,6 +19,7 @@ pub mod fairness;
 pub mod fc;
 pub mod fc_manager;
 pub mod forwarder;
+pub mod handler;
 pub mod hlc;
 pub mod hooks;
 pub mod limiter;

@@ -240,8 +240,8 @@ rate limits, partition scaling decisions, flow control, the matcher with its for
 validator.
 
 Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The traits in
-`client.rs` have no implementation that sends requests yet. Nothing is wired into `temporal-server`. See the M4 row in
+Missing: partition manager lifecycle and routing, engine, RPC handlers. The remaining work in
+`client.rs` is deployment workflow registration. See the M4 row in
 [plan.md](plan.md).
 
 ## Physical queue and partition statistics
@@ -256,3 +256,24 @@ A ramp to unversioned leaves its share on the default queue. The Matching refere
 evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
 PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
 PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.
+
+## Matching service wiring
+
+The server factory in temporal-server/src/services/matching.rs accepts the generated matching
+and history service traits implemented by temporal-client. Supply the shared routed clients from
+the process bean and the worker deployment client. The caller retains ownership of their shutdown.
+MatchingRpc handles forwarding, scaling and user data. HistoryRpc validates tasks and unbinds
+sessions. Forward the caller headers, bound the call by the remaining deadline, and read limiter
+hints from metadata on errors as well as successful responses.
+
+ListTaskQueuePartitions resolves each RPC name directly through matching membership using the
+configured write count per task type. GetBuildIdTaskQueueMapping reads the classic task manager.
+The startup integration test mounts these RPCs on the real internode listener. Keep the CLI
+implementation list unchanged until the partition engine, task dispatch and deployment registration
+are available. All other inbound matching methods still return UNIMPLEMENTED.
+
+After contention, outstanding() excludes redeliveries from an owner that finished a task but
+lost its lease before writing the ack. The approximate count can also hit zero before all
+readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such tasks on the
+next lease. Use the final owner's draining signal, then check the count and reopen with both
+implementations to verify that neither receives tasks.
