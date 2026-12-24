@@ -13,7 +13,7 @@ mod monitor;
 mod scope;
 mod slice;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 use std::sync::Arc;
 
