@@ -39,6 +39,10 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 	g := &nexusTLSGateway{}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 && !g.EnableHTTP2 || r.ProtoMajor != 2 && g.EnableHTTP2 {
+			http.Error(w, "unexpected HTTP protocol", http.StatusBadGateway)
+			return
+		}
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.TLS.ServerName != "server.nexus.test" || r.TLS.PeerCertificates[0].VerifyHostname("client.nexus.test") != nil {
 			http.Error(w, "unexpected gateway identity", http.StatusForbidden)
 			return
@@ -49,6 +53,8 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 		proxy.ServeHTTP(w, r)
 	}))
 	g.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
+	// Exercise both protocols in each failover cycle.
+	g.EnableHTTP2 = port == 7243
 	g.StartTLS()
 	g.address = fmt.Sprintf("localhost:%d", g.Listener.Addr().(*net.TCPAddr).Port)
 	g.settings = fmt.Sprintf(`        remoteClusters:

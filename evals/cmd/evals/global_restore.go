@@ -811,6 +811,11 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		}
 		return nil
 	}
+	if err := awaitRestore(ctx, "Both HTTP gateways observed failover to "+target.name, func(ctx context.Context) error {
+		return probeNexusOwners(ctx, name, previous.httpPort, target.httpPort)
+	}); err != nil {
+		return err
+	}
 	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err

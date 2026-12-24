@@ -18,6 +18,30 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 )
 
+// Both implementations reject inactive ownership before decoding input.
+// Truncated protobuf prevents dispatch even when the owner is already active.
+func probeNexusOwners(ctx context.Context, ns string, previous, target int) error {
+	for port, status := range map[int]int{previous: http.StatusServiceUnavailable, target: http.StatusBadRequest} {
+		path := fmt.Sprintf("http://127.0.0.1:%d/namespaces/%s/task-queues/probe/nexus-services/svc/echo", port, url.PathEscape(ns))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader("\x80"))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/x-temporal-payload")
+		req.Header.Set("xdc-redirection", "false")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != status {
+			return fmt.Errorf("ownership probe on %d: HTTP %d %s, want %d: %v", port, resp.StatusCode, body, status, err)
+		}
+	}
+	return nil
+}
+
 // A real poller receives the HTTP request through Matching. Echo the payload
 // it received rather than constructing a fresh copy of the expected result.
 func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string) ([]nexusHTTPResult, error) {

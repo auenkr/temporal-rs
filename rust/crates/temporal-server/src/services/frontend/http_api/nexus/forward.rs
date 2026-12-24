@@ -145,25 +145,32 @@ async fn forward_tls(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response> {
-    use axum::body::{Body, to_bytes};
-    use hyper_util::rt::TokioIo;
+    use axum::body::Body;
+    use hyper::client::conn::{http1, http2};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
     let tcp = tokio::net::TcpStream::connect(authority.as_str())
         .await
         .map_err(|_| forwarding_failed())?;
-    // The shared RPC provider advertises h2 for gRPC. Negotiate HTTP/1.1
-    // for the Nexus gateway while retaining its verifier and identity.
-    Arc::make_mut(&mut tls.config).alpn_protocols = vec![b"http/1.1".to_vec()];
+    // Retain the RPC provider's verifier and client identity, but allow
+    // HTTP/1.1 on gateways that don't advertise HTTP/2.
+    Arc::make_mut(&mut tls.config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let stream = tls
         .connect(authority.host(), tcp)
         .await
         .map_err(|_| forwarding_failed())?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| forwarding_failed())?;
+    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let io = TokioIo::new(stream);
     let mut request = axum::http::Request::post(path)
         .body(Body::from(body))
         .map_err(|_| forwarding_failed())?;
     *request.headers_mut() = headers;
+    if h2 {
+        *request.uri_mut() = format!("https://{authority}{path}").parse().map_err(|_| forwarding_failed())?;
+        *request.version_mut() = hyper::Version::HTTP_2;
+        let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io)
+            .await.map_err(|_| forwarding_failed())?;
+        return drive(connection, sender.send_request(request)).await;
+    }
     request.headers_mut().insert(
         "host",
         authority
@@ -171,13 +178,18 @@ async fn forward_tls(
             .parse()
             .map_err(|_| forwarding_failed())?,
     );
-    // Drive the connection only while this request is alive. Dropping the
-    // future on timeout or cancellation closes the transport too.
+    let (mut sender, connection) = http1::handshake(io).await.map_err(|_| forwarding_failed())?;
+    drive(connection, sender.send_request(request)).await
+}
+
+// Drive the transport for the lifetime of this call, including body reads.
+async fn drive(
+    connection: impl Future<Output = std::result::Result<(), hyper::Error>>,
+    response: impl Future<Output = std::result::Result<hyper::Response<hyper::body::Incoming>, hyper::Error>>,
+) -> Result<Response> {
+    use axum::body::{Body, to_bytes};
     let exchange = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| forwarding_failed())?;
+        let response = response.await.map_err(|_| forwarding_failed())?;
         let (mut parts, body) = response.into_parts();
         strip_transport_headers(&mut parts.headers);
         let bytes = to_bytes(Body::new(body), 4 * 1024 * 1024)
