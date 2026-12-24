@@ -161,12 +161,18 @@ async fn retries_start_and_namespace_errors_but_stops_after_fatal_error() {
         for n in 0..3 {
             assert_eq!(attempts.recv().await, Some(n));
         }
-        assert!(tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), attempts.recv())
+                .await
+                .is_err()
+        );
         stop.cancel();
     };
     tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(manager.manage("id", &signal, &stop, &limiter), check);
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     registry.stop();
     config.stop();
 }
