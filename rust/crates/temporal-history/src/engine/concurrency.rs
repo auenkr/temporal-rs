@@ -101,7 +101,9 @@ impl WorkflowApi {
         let response = concurrency::apply(&mut limiter, request, state.now(), timeout);
         let next = if response.available_slots_hint > before {
             self.wake_limiter(&mut limiter, state)
-        } else { None };
+        } else {
+            None
+        };
         state.store_limiter(&limiter, next)?;
         lease
             .persist(
@@ -114,7 +116,8 @@ impl WorkflowApi {
             .await?
             .release()?;
         pointer.release()?;
-        self.limiter_waiters.notify(&request.namespace_id, &request.key);
+        self.limiter_waiters
+            .notify(&request.namespace_id, &request.key);
         Ok(response)
     }
 
@@ -133,24 +136,34 @@ impl WorkflowApi {
 }
 
 impl WorkflowApi {
-    fn wake_limiter(&self, limiter: &mut ConcurrencyState, state: &MutableState) -> Option<crate::time::Time> {
+    fn wake_limiter(
+        &self,
+        limiter: &mut ConcurrencyState,
+        state: &MutableState,
+    ) -> Option<crate::time::Time> {
         let key = state.workflow_key();
         let options = flow_control::STAGED_WAKE.get(&self.dynamic).get();
-        let priorities = self.limiter_waiters.priorities(&key.namespace_id, &key.workflow_id);
+        let priorities = self
+            .limiter_waiters
+            .priorities(&key.namespace_id, &key.workflow_id);
         concurrency::wake(limiter, options.max_stage, priorities)
             .then(|| crate::time::add(state.now(), options.interval))
     }
 
     pub async fn process_chasm_timer(&self, task: &crate::tasks::Task) -> Result<()> {
-        if !matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == archetype()) {
+        if !matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == archetype())
+        {
             return self.process_callback_backoff(task).await;
         }
         let key = &task.workflow_key;
         let shard = self.shard()?;
-        let (pointer, mut lease, write) = self.lock_limiter(&key.namespace_id, &key.workflow_id, false).await?;
+        let (pointer, mut lease, write) = self
+            .lock_limiter(&key.namespace_id, &key.workflow_id, false)
+            .await?;
         let state = lease.state().expect("loaded limiter");
         let Some(due) = state.limiter_timer().filter(|due| {
-            key.run_id == state.execution_state().run_id && due.timestamp_millis() == task.visibility_time.timestamp_millis()
+            key.run_id == state.execution_state().run_id
+                && due.timestamp_millis() == task.visibility_time.timestamp_millis()
         }) else {
             lease.release()?;
             return pointer.release();
@@ -163,11 +176,23 @@ impl WorkflowApi {
         let next = if !limiter.wake_all && concurrency::available(&limiter) > 0 {
             concurrency::advance_stage(&mut limiter, now);
             self.wake_limiter(&mut limiter, state)
-        } else { None };
+        } else {
+            None
+        };
         state.store_limiter(&limiter, next)?;
-        lease.persist(shard.as_ref(), write, TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+        lease
+            .persist(
+                shard.as_ref(),
+                write,
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
         pointer.release()?;
-        self.limiter_waiters.notify(&key.namespace_id, &key.workflow_id);
+        self.limiter_waiters
+            .notify(&key.namespace_id, &key.workflow_id);
         Ok(())
     }
 }

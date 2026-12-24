@@ -139,7 +139,11 @@ pub fn advance_stage(state: &mut State, now: DateTime<Utc>) {
 
 /// Returns true if a later stage is needed. Equal priorities form one
 /// indivisible group. Each stage doubles the number of requested tokens.
-pub fn wake(state: &mut State, max_stage: i32, waiters: impl IntoIterator<Item = (i64, i64)>) -> bool {
+pub fn wake(
+    state: &mut State,
+    max_stage: i32,
+    waiters: impl IntoIterator<Item = (i64, i64)>,
+) -> bool {
     if state.wake_stage >= max_stage.min(10) {
         state.wake_all = true;
         state.wake_up_to = 0;
@@ -200,7 +204,9 @@ mod tests {
     #[test]
     fn staged_wakes_keep_ties_and_grow_monotonically() {
         let mut state = State {
-            config: Some(ConcurrencyLimit { concurrent_tasks: 1 }),
+            config: Some(ConcurrencyLimit {
+                concurrent_tasks: 1,
+            }),
             ..Default::default()
         };
         let priorities = [(7, 2), (15, 1), (99, 1)];

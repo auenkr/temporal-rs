@@ -80,16 +80,14 @@ impl Handler {
             },
             options,
         );
-        Self {
-            history,
-            batches,
-        }
+        Self { history, batches }
     }
-
 }
 
 #[derive(Default)]
-pub(crate) struct Registry { waiters: Groups }
+pub(crate) struct Registry {
+    waiters: Groups,
+}
 
 impl Registry {
     fn register(&self, input: &Wait) -> Registration<'_> {
@@ -107,7 +105,6 @@ impl Registry {
             changes: group.changed.subscribe(),
         }
     }
-
 }
 
 type Groups = Mutex<HashMap<Key, Waiters>>;
@@ -198,8 +195,14 @@ impl ConcurrencyService for Handler {
         let input = request.into_inner();
         let mut generation = input.generation;
         let poll = async {
-            let engine = self.history.engine(&input.namespace_id, &input.key).await.map_err(|e| self.history.status(e))?;
-            let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+            let engine = self
+                .history
+                .engine(&input.namespace_id, &input.key)
+                .await
+                .map_err(|e| self.history.status(e))?;
+            let api = engine
+                .workflows()
+                .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
             let mut waiter = api.limiter_waiters.register(&input);
             loop {
                 let (state, seconds) = api
@@ -215,7 +218,11 @@ impl ConcurrencyService for Handler {
                         wake_tokens: tokens.min(input.requested_wake_tokens.max(1)),
                     }));
                 }
-                waiter.changes.changed().await.map_err(|_| Status::unavailable("shard closed"))?;
+                waiter
+                    .changes
+                    .changed()
+                    .await
+                    .map_err(|_| Status::unavailable("shard closed"))?;
             }
         };
         match tokio::time::timeout(timeout, poll).await {
@@ -229,9 +236,12 @@ impl ConcurrencyService for Handler {
 }
 
 impl Registry {
-    pub(crate) fn priorities(&self, namespace: &str, key: &str) -> BTreeMap<i64,i64> {
+    pub(crate) fn priorities(&self, namespace: &str, key: &str) -> BTreeMap<i64, i64> {
         let groups = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        groups.get(&(namespace.to_owned(), key.to_owned())).map(|w| w.priorities.clone()).unwrap_or_default()
+        groups
+            .get(&(namespace.to_owned(), key.to_owned()))
+            .map(|w| w.priorities.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn notify(&self, namespace: &str, key: &str) {
