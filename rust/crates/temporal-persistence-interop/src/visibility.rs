@@ -12,6 +12,7 @@ use temporal_common::metrics::Handler;
 use temporal_config::{DataStore, Persistence, Sql};
 use temporal_dynamicconfig::Property;
 use temporal_persistence::Result;
+use temporal_persistence_visibility::elasticsearch::ElasticsearchConfig;
 use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_persistence_visibility::store::{ChasmRegistry, Namespaces, SearchAttributeSources};
 use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager};
@@ -138,6 +139,11 @@ impl Visibility {
             read_from_secondary: Property::fixed(false),
             shadow_read: Property::fixed(false),
             secondary_writing_mode: Property::fixed("off".to_owned()),
+            elasticsearch: ElasticsearchConfig {
+                disable_order_by_clause: Property::fixed(false),
+                enable_manual_pagination: Property::fixed(true),
+                processor: None,
+            },
         };
         new_manager(&persistence, &params, &config).await
     }

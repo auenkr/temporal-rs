@@ -773,7 +773,10 @@ pub(crate) mod testing {
     use temporal_searchattribute::testing::{TestMapper, TestMapperProvider, TestProvider};
 
     use super::*;
-    use crate::store::{Count, Page, SearchAttributeSources};
+    use crate::{
+        elasticsearch::ElasticsearchConfig,
+        store::{Count, Page, SearchAttributeSources},
+    };
 
     /// Returns what it is told to, and remembers what it is asked to write.
     #[derive(Default)]
@@ -966,6 +969,11 @@ pub(crate) mod testing {
             read_from_secondary: Property::fixed(false),
             shadow_read: Property::fixed(false),
             secondary_writing_mode: Property::fixed("off".to_owned()),
+            elasticsearch: ElasticsearchConfig {
+                disable_order_by_clause: Property::fixed(false),
+                enable_manual_pagination: Property::fixed(true),
+                processor: None,
+            },
         };
         Manager::new(store, &params, &config)
     }

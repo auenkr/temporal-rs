@@ -1,13 +1,14 @@
 //! Visibility (`common/persistence/visibility` in Go): finds executions by search attributes.
 //!
 //! [`query`] turns the query language of the API into the expressions of a store, and [`sql`] is
-//! the part for SQL databases. A [`Manager`] converts between the messages of the API and the
+//! the part for SQL databases, [`elasticsearch`] that for Elasticsearch and OpenSearch. A [`Manager`] converts between the messages of the API and the
 //! records of a [`store::Store`]. Services create theirs with [`new_manager`].
 
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_persistence::PersistenceError;
 
 mod dual;
+pub mod elasticsearch;
 mod factory;
 mod manager;
 mod memo;

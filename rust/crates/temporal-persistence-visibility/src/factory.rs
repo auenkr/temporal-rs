@@ -12,6 +12,7 @@ use temporal_persistence_visibility_manager::VisibilityManager;
 
 use crate::{
     DualManager, Manager,
+    elasticsearch::{ElasticsearchConfig, ElasticsearchStore},
     sql::SqlStore,
     store::{ChasmRegistry, Namespaces, SearchAttributeSources, Store},
 };
@@ -36,6 +37,7 @@ pub struct ManagerConfig {
     pub read_from_secondary: Property<bool, Namespace>,
     pub shadow_read: Property<bool, Global>,
     pub secondary_writing_mode: Property<String, Global>,
+    pub elasticsearch: ElasticsearchConfig,
 }
 
 #[derive(Clone)]
@@ -81,10 +83,11 @@ async fn manager_for(
     let store: Arc<dyn Store> = if let Some(sql) = &store.sql {
         let db = sql::connect(DbKind::Visibility, sql).await?;
         Arc::new(SqlStore::new(db, attributes, metrics))
-    } else if store.elasticsearch.is_some() {
-        return Err(PersistenceError::Unimplemented(
-            "Elasticsearch visibility is not ported yet".into(),
-        ));
+    } else if let Some(settings) = &store.elasticsearch {
+        let config = config.elasticsearch.clone();
+        Arc::new(ElasticsearchStore::new(
+            settings, attributes, config, &metrics,
+        )?)
     } else if let Some(custom) = &store.custom_data_store_config {
         let Some(factory) = &params.custom_store else {
             return Err(PersistenceError::Internal(

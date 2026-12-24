@@ -5,12 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Visibility stores: the query converter and the SQL databases"
+description = "Visibility stores: the query converter, SQL databases and Elasticsearch"
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+flate2 = "1"
 prost.workspace = true
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "rustls", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde.workspace = true
 # Go reads and writes the shortest text of a floating-point number.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -24,8 +30,11 @@ temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -135,8 +135,12 @@ fn validate_time(time: &Time) -> Result<(), String> {
     if (min..=max).contains(&time.to_utc()) {
         return Ok(());
     }
+    let text = |time: &Time| time.format("%Y-%m-%d %H:%M:%S%.f %z").to_string();
     Err(format!(
-        "invalid search attribute date: {time}, supported range: [{min}, {max}]"
+        "invalid search attribute date: {}, supported range: [{} UTC, {} UTC]",
+        text(time),
+        text(&min.fixed_offset()),
+        text(&max.fixed_offset())
     ))
 }
 
@@ -463,8 +467,8 @@ mod tests {
         assert_eq!(validate(&time("2024-01-01T00:00:00Z").into()), Ok(()));
         assert_eq!(
             validate(&time("1969-12-31T23:59:59Z").into()).unwrap_err(),
-            "invalid search attribute date: 1969-12-31 23:59:59 +00:00, supported range: \
-             [1970-01-01 00:00:00 UTC, 2262-04-11 23:47:16.854775807 UTC]"
+            "invalid search attribute date: 1969-12-31 23:59:59 +0000, supported range: \
+             [1970-01-01 00:00:00 +0000 UTC, 2262-04-11 23:47:16.854775807 +0000 UTC]"
         );
         assert!(validate(&vec![time("2262-04-12T00:00:00Z")].into()).is_err());
         assert_eq!(validate(&"x".repeat(32766).into()), Ok(()));
