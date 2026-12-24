@@ -306,9 +306,8 @@ and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common
 `temporal-nexus` (both M5). Do not port them here. In return, M5 needs `NexusCompletionHandlerURL` and
 `UnpackNexusCallbackToken` from the CHASM framework, so port those first in M6.1c.
 
-| File in `temporal-history/src` | Replacement | Owner |
-|---|---|---|
-| `shared/persistence.rs`: what a transaction writes, with typed tasks | `temporal_persistence::manager::execution`, once its tasks are generic (branch `wip/m3-shard`) | M3 |
+Mutable state now emits M3’s generic WorkflowMutation<Task> and WorkflowSnapshot<Task> directly.
+The CHASM maps stay empty while from_record rejects runs with CHASM nodes.
 
 `tasks/serialization.rs` is the only serializer of history tasks; `temporal-persistence` stores the blobs
 as they are. The shard assigns the task keys and then serializes, never before.
@@ -455,3 +454,38 @@ M6 connects both when they are on main; the refusals are the uses of `Error::Not
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
 - With the CHASM registry: compare the type IDs of all registered components and tasks between Go and
   Rust.
+
+### M6 resume — comparison and workflow cache
+
+Run 51485047814 exposed Go map iteration in SyncActivity tasks, worker cancellation
+commands and tombstones. Compare the contents with multiplicity, retaining task key
+positions and tombstone batch boundaries. Go's UnpauseActivityWithReset clears
+heartbeats after nested retry regeneration. Clearing them first can change the
+nested size delta when ResetHeartbeats was already set. The Go overlay now lives
+under evals/history/testdata so go mod tidy skips the overlay packages. The
+history compatibility action builds them against the pinned server.
+
+Create one workflow::cache::Cache per shard acquisition. An empty run locks the
+current pointer. acquire_run releases that lock before locking the concrete run.
+A Lease owns the context until release. Drop it on any error or cancellation.
+load uses ExecutionManager and preserves the DB record version. FlushBeforeUse
+requires writing the failover mutation and starting another transaction. The
+caller still needs the shard write path to assign keys, fence writes and notify
+queues. Capacity counts entries or bytes via the shared pinned LRU. Pagination buffers remain open.
+
+### M6 shard follow-up
+
+The independent comparison in Actions run 51500110605 replayed 3,000 Go
+traces (169,503 steps, 67 operation names, 18,791 mutation closes, 4,305
+snapshot closes, 27,552 reloads, 16,584 matching error outcomes). Run
+51500840172 passed 3,005 including the five fixed regression seeds. These
+compare server mutable state in memory, not RPCs or database implementations.
+
+The shard follow-up uses M3 c5d16f5. Lease::persist consumes the lease,
+submits a single-run create or update to ShardContext, applies assigned timeout
+keys, close task IDs and history bytes to the cached state, then commits
+effects. Dropping the future or an error discards the lease. The Go replay
+also passes records through Stored and buffered event codecs at close and
+reload. The shard test uses an in-memory store with the real ExecutionManager,
+injects a future protobuf field after create and inspects the encoded update.
+Atomic multi-run writes, conflict resolution and pagination are still open.

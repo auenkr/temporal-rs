@@ -105,6 +105,7 @@ fn to_transfer(task: &Task) -> Option<pb::TransferTaskInfo> {
             version,
             stamp,
         } => {
+            info.target_namespace_id = task.workflow_key.namespace_id.clone();
             info.task_queue = task_queue.clone();
             info.scheduled_event_id = *scheduled_event_id;
             info.version = *version;
