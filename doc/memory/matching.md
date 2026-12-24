@@ -389,3 +389,13 @@ workflow_activity ten times each on Go and twice with only Matching in Rust.
 All passed. The Rust Matching runs used separate databases. They do not
 establish interoperability with Rust History. In 51511613739 job 159210967078
 activity_poll compared 2,000 Go and Rust poll responses with zero differences.
+
+### Paired restart verified
+
+Actions 51520833038 job 159224019350 on 8fafd0e passed all four combinations
+of Go and Rust Matching and History with Go Frontend and Worker. Each passed
+three workflow completions, three activity workflows and a restart. The
+all-Go control replayed transfer 1048581. Both Rust services replayed shard
+4 transfer 1048590 after restart (History PID 20964, Matching PID 21001).
+All four cases produced one worker delivery, zero remaining Matching rows,
+and five ordered events with the original payload on direct History reread.
