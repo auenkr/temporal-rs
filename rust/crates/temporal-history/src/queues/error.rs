@@ -115,9 +115,9 @@ impl TaskError {
                 | Error::Machine(hsm::Error::NotRegistered(_))
                 | Error::NotPorted(_),
             ) => true,
-            Self::DestinationDown { source, .. } => {
-                source.as_ref().is_some_and(|source| source.has_terminal_type())
-            }
+            Self::DestinationDown { source, .. } => source
+                .as_ref()
+                .is_some_and(|source| source.has_terminal_type()),
             _ => false,
         }
     }
