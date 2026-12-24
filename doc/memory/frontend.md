@@ -726,3 +726,20 @@ aliases passed. Returning 404 for a missing Nexus dispatch handler permanently
 closed the operation. Until dispatch is wired, return 503 on both Nexus
 dispatch routes so History can retry instead. Keep the explicit termination
 assertion in the comparison. In-process tonic Routes readiness is infallible.
+
+### Frontend restart cancellation
+
+Actions 51569441020 (Matching drop guard enabled) logged 1,119 missing-host
+and 43 closing-connection poll cancellation failures. Control 51572951115
+(guard disabled) logged 1,456 and 44 respectively. Both predate e3a3b52d.
+The guard belongs to Matching and cancels its local request on disconnect.
+It can mask delayed delivery to abandoned pollers, but does not fix the frontend
+race. Keep it enabled. The frontend starts CancelOutstandingPoll from Guard
+drop when tonic drops the handler. Before e3a3b52d shared shutdown could
+remove membership and close clients before those spawned requests ran.
+Track open guards and their cancellation tasks together and drain them
+before shared shutdown. Run 51576169225 had zero such warnings.
+
+Run evals with scenario restart_frontend to check the SIGTERM-to-exit log
+for each Go and Rust frontend and complete the interrupted workflow.
+Do not count failures from a separate Matching outage against this check.
