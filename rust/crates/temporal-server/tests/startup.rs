@@ -195,7 +195,8 @@ async fn serves_until_it_is_told_to_stop() {
         for shared in &shared {
             let url = format!("http://{}", shared.host.address());
             let mut client = eventually("the port is open", async || {
-                HealthClient::connect(url.clone()).await.ok()
+                let endpoint = tonic::transport::Endpoint::from_shared(url.clone()).unwrap();
+                endpoint.connect().await.ok().map(HealthClient::new)
             })
             .await;
             client.check(HealthCheckRequest::default()).await.unwrap();
