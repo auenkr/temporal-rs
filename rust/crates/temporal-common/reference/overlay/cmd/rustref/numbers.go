@@ -43,6 +43,11 @@ func generateNumbers(args []string) {
 	for range 5000 {
 		c.cron()
 	}
+	// Adjacent real dates, the missing day, and a day restricted by weekday.
+	for _, spec := range []string{"0 0 29 12 *", "0 0 30 12 *", "0 0 31 12 *", "0 0 * 12 SAT"} {
+		from := time.Date(2011, 12, 28, 10, 0, 0, 0, time.UTC)
+		c.cronCase("TZ=Pacific/Apia "+spec, from, from)
+	}
 }
 
 // integer returns small numbers, numbers near the limits, and those of every size between.
@@ -300,7 +305,11 @@ func (c *cases) cron() {
 	// Between 2000 and 2024, when the rules of the zones are the same in every version of the database.
 	scheduled := time.Unix(946684800+c.Int64N(24*365*86400), pick(c, 0, c.Int64N(1e9))).UTC()
 	now := scheduled.Add(pick(c, 0, -time.Duration(c.Int64N(1e13)), time.Duration(c.Int64N(1e13)), time.Duration(c.Int64N(1e14))))
+	c.cronCase(spec, scheduled, now)
+}
+
+func (c *cases) cronCase(spec string, scheduled, now time.Time) {
 	c.emit("cron", []any{spec, scheduled.UnixNano(), now.UnixNano()}, []any{
-		errorText(backoff.ValidateSchedule(spec)), backoff.GetBackoffForNextSchedule(spec, scheduled, now),
+		errorText(backoff.ValidateSchedule(spec)), cronBackoff(spec, scheduled, now),
 	})
 }
