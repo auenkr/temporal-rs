@@ -7,9 +7,7 @@ use std::{
 
 use chrono::Utc;
 use temporal_common::{
-    error::ServiceError,
-    primitives::SYSTEM_NAMESPACE_ID,
-    quotas::SimpleRateLimiter,
+    error::ServiceError, primitives::SYSTEM_NAMESPACE_ID, quotas::SimpleRateLimiter,
     timestamp::to_proto_timestamp,
 };
 use temporal_proto::temporal::{
@@ -551,13 +549,20 @@ async fn a_batch_ends_when_it_is_cancelled() {
 fn the_progress_is_encoded_like_in_go() {
     let mut progress = Progress::default();
     let encoded = serde_json::to_string(&progress).unwrap();
-    let expected = r#"{"PageToken":null,"CurrentPage":0,"TotalEstimate":0,"SuccessCount":0,"ErrorCount":0}"#;
+    let expected =
+        r#"{"PageToken":null,"CurrentPage":0,"TotalEstimate":0,"SuccessCount":0,"ErrorCount":0}"#;
     assert_eq!(encoded, expected);
     progress.page_token = "ab".into();
     let encoded = serde_json::to_string(&progress).unwrap();
     assert!(encoded.starts_with(r#"{"PageToken":"YWI=","#));
-    assert_eq!(serde_json::from_str::<Progress>(&encoded).unwrap(), progress);
-    assert_eq!(serde_json::from_str::<Progress>("{}").unwrap(), Progress::default());
+    assert_eq!(
+        serde_json::from_str::<Progress>(&encoded).unwrap(),
+        progress
+    );
+    assert_eq!(
+        serde_json::from_str::<Progress>("{}").unwrap(),
+        Progress::default()
+    );
 }
 
 #[test]

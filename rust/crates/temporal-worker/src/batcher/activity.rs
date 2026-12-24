@@ -164,9 +164,7 @@ impl Batcher {
         };
         if let Some(admin) = &input.admin_request {
             if self.namespace_id != SYSTEM_NAMESPACE_ID {
-                return Err(mismatch(
-                    "admin batches should run in the system namespace",
-                ));
+                return Err(mismatch("admin batches should run in the system namespace"));
             }
             return Ok(admin.namespace.clone());
         }
@@ -253,7 +251,10 @@ impl Batcher {
             return self.count_everywhere(query).await;
         }
         let namespace = selection.namespace.clone();
-        selection.kind.count(&*self.frontend, namespace, query).await
+        selection
+            .kind
+            .count(&*self.frontend, namespace, query)
+            .await
     }
 
     /// `fetchPage`
@@ -276,12 +277,11 @@ impl Batcher {
             kind.list(&*self.frontend, namespace, query, self.page_size, token)
                 .await
         };
-        let (targets, next_token) =
-            unless_canceled(context, list).await?.map_err(|status| {
-                let (cause, text) = visibility_error(status);
-                let message = format!("failed to fetch next page: {text}");
-                Error::application(message, "wrapError", false).with_cause(cause)
-            })?;
+        let (targets, next_token) = unless_canceled(context, list).await?.map_err(|status| {
+            let (cause, text) = visibility_error(status);
+            let message = format!("failed to fetch next page: {text}");
+            Error::application(message, "wrapError", false).with_cause(cause)
+        })?;
         Ok(Page::new(number, targets, next_token))
     }
 

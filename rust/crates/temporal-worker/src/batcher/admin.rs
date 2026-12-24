@@ -38,9 +38,8 @@ fn workflow_archetype_id() -> u32 {
 
 /// `ArchetypeIDFromExecutionInfo`: the namespace division of a CHASM execution is its number.
 fn archetype_id(division: Option<&Payload>) -> Result<u32, ServiceError> {
-    let error = |message: String| {
-        ServiceError::unknown(format!("archetypeID extraction error: {message}"))
-    };
+    let error =
+        |message: String| ServiceError::unknown(format!("archetypeID extraction error: {message}"));
     let Some(division) = division else {
         return Ok(workflow_archetype_id());
     };

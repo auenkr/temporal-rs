@@ -13,9 +13,7 @@ use std::{
 use prost::Message;
 use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
 use temporal_proto::temporal::{
-    api::{
-        common::v1::WorkflowExecution, history::v1::History,
-    },
+    api::{common::v1::WorkflowExecution, history::v1::History},
     server::api::historyservice::v1::{
         PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
         RequestCancelWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
