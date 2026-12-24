@@ -29,6 +29,8 @@ pub enum DbKind {
 
 /// Go does not limit connections when `maxConns` is 0, but sqlx needs a number.
 const UNLIMITED_CONNECTIONS: u32 = 1000;
+/// Of Go's `database/sql`.
+const DEFAULT_IDLE_CONNECTIONS: usize = 2;
 /// The databases Go tries when no name is configured.
 const DEFAULT_POSTGRES_DATABASES: [&str; 2] = ["postgres", "defaultdb"];
 
@@ -57,7 +59,11 @@ pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
             for name in DEFAULT_POSTGRES_DATABASES {
                 match open(
                     cfg,
-                    Connector::Postgres(pg_pool(cfg)?, postgres(cfg, name)?.into()),
+                    Connector::Postgres(
+                        pg_pool(cfg)?,
+                        postgres(cfg, name)?.into(),
+                        max_idle(cfg),
+                    ),
                 )
                 .await
                 {
@@ -73,7 +79,8 @@ pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
         }
         "postgres12" | "postgres12_pgx" => {
             let options = postgres(cfg, &cfg.database_name)?;
-            open(cfg, Connector::Postgres(pg_pool(cfg)?, options.into())).await
+            let connector = Connector::Postgres(pg_pool(cfg)?, options.into(), max_idle(cfg));
+            open(cfg, connector).await
         }
         "mysql8" => {
             let (options, session) = mysql(kind, cfg)?;
@@ -84,7 +91,7 @@ pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
                     let session = session.clone();
                     Box::pin(async move { conn.execute(session.as_str()).await.map(|_| ()) })
                 });
-            open(cfg, Connector::MySql(pool, options.into())).await
+            open(cfg, Connector::MySql(pool, options.into(), max_idle(cfg))).await
         }
         "sqlite" => connect_sqlite(cfg).await,
         name => Err(other(format!(
@@ -112,6 +119,14 @@ fn max_connections(cfg: &Sql, default: u32) -> Result<u32> {
     }
     u32::try_from(cfg.max_conns)
         .map_err(|_| other(format!("maxConns {} is too large", cfg.max_conns)))
+}
+
+/// How many idle connections stay open. The others are closed once they are not used anymore.
+fn max_idle(cfg: &Sql) -> usize {
+    match usize::try_from(cfg.max_idle_conns) {
+        Ok(0) | Err(_) => DEFAULT_IDLE_CONNECTIONS,
+        Ok(max) => max,
+    }
 }
 
 fn max_lifetime(cfg: &Sql) -> Option<Duration> {

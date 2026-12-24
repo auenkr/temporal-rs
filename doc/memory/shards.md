@@ -46,3 +46,17 @@ It feeds the Rust test `compare_go_task_keys` 10,000 operations with a changing 
 checks IDs, visibility timestamps and reader watermarks before and after completion. It is
 ignored in a plain Rust run because the Go vectors are generated on the Actions runner.
 The comparison uses one category per write since Go map iteration can reorder categories.
+
+## Shared service clients
+
+The server constructs the history client when it builds Shared, before any service joins
+membership. Even a test starting only frontend and matching therefore needs a configured
+history resolver. The matching client is lazy. Keep its resolver when testing history so
+the engine can obtain the same cached client through Shared::matching. Joining a ring
+or making a network call is not required to construct either client.
+
+The startup fixture releases TCP listeners before the server binds their ports. Allocate
+all ports in one batch and serialize the fixtures so they cannot reuse each other's ports.
+This still leaves a window for other processes. Wait for the server task alongside startup
+so an early exit reports the actual error. A previous CI failure only said the server
+stopped, which is insufficient to establish whether port reuse caused that failure.

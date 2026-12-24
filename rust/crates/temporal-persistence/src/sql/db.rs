@@ -4,15 +4,18 @@
 //! per plugin (`go/common/persistence/sql/sqlplugin`); here a query branches on [`Dialect`] only
 //! where those differ.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::RwLock;
+use std::future::ready;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
-use sqlx::{Column, MySql, Postgres, Row as _, Sqlite, Transaction, TypeInfo};
+use sqlx::pool::PoolOptions;
+use sqlx::{Column, Database, MySql, Postgres, Row as _, Sqlite, Transaction, TypeInfo};
 
 use crate::blob::DataBlob;
 use crate::error::{PersistenceError, Result};
@@ -356,19 +359,64 @@ enum Pool {
 
 #[derive(Clone, Debug)]
 pub enum Connector {
-    Postgres(PgPoolOptions, Box<PgConnectOptions>),
-    MySql(MySqlPoolOptions, Box<MySqlConnectOptions>),
+    /// The number is how many idle connections stay open.
+    Postgres(PgPoolOptions, Box<PgConnectOptions>, usize),
+    MySql(MySqlPoolOptions, Box<MySqlConnectOptions>, usize),
     Sqlite(SqlitePoolOptions, Box<SqliteConnectOptions>),
 }
 
+/// A pool, and what limits its idle connections as long as it is there.
+#[derive(Debug)]
+struct Connected {
+    pool: Pool,
+    _limit: Option<Arc<dyn Any + Send + Sync>>,
+}
+
 impl Connector {
-    fn connect(&self) -> Pool {
+    fn connect(&self) -> Connected {
         match self {
-            Self::Postgres(p, o) => Pool::Postgres(p.clone().connect_lazy_with(o.as_ref().clone())),
-            Self::MySql(p, o) => Pool::MySql(p.clone().connect_lazy_with(o.as_ref().clone())),
-            Self::Sqlite(p, o) => Pool::Sqlite(p.clone().connect_lazy_with(o.as_ref().clone())),
+            Self::Postgres(p, o, max_idle) => {
+                let (pool, limit) = connect_limited(p.clone(), o.as_ref().clone(), *max_idle);
+                Connected {
+                    pool: Pool::Postgres(pool),
+                    _limit: Some(limit),
+                }
+            }
+            Self::MySql(p, o, max_idle) => {
+                let (pool, limit) = connect_limited(p.clone(), o.as_ref().clone(), *max_idle);
+                Connected {
+                    pool: Pool::MySql(pool),
+                    _limit: Some(limit),
+                }
+            }
+            Self::Sqlite(p, o) => Connected {
+                pool: Pool::Sqlite(p.clone().connect_lazy_with(o.as_ref().clone())),
+                _limit: None,
+            },
         }
     }
+}
+
+/// Go's `SetMaxIdleConns`, which sqlx does not have: closes a connection that is returned while
+/// `max_idle` others are idle. Otherwise the pool would keep the connections of each burst, and
+/// other processes could not connect to the database anymore.
+fn connect_limited<DB: Database>(
+    options: PoolOptions<DB>,
+    connect: <DB::Connection as sqlx::Connection>::Options,
+    max_idle: usize,
+) -> (sqlx::Pool<DB>, Arc<OnceLock<sqlx::Pool<DB>>>) {
+    let limit = Arc::new(OnceLock::<sqlx::Pool<DB>>::new());
+    // The pool owns the callback, so a strong reference would keep it open forever.
+    let weak = Arc::downgrade(&limit);
+    let options = options.after_release(move |_, _| {
+        let limit = weak.upgrade();
+        let pool = limit.as_ref().and_then(|limit| limit.get());
+        let idle = pool.map_or(0, sqlx::Pool::num_idle);
+        Box::pin(ready(Ok(idle < max_idle)))
+    });
+    let pool = options.connect_lazy_with(connect);
+    limit.get_or_init(|| pool.clone());
+    (pool, limit)
 }
 
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -382,7 +430,7 @@ pub struct Db {
     plugin_name: String,
     database_name: String,
     connector: Connector,
-    pool: RwLock<(Pool, Option<Instant>)>,
+    pool: RwLock<(Connected, Option<Instant>)>,
     /// How SQLite starts a transaction.
     sqlite_begin: &'static str,
 }
@@ -426,6 +474,7 @@ impl Db {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .0
+            .pool
             .clone()
     }
 
@@ -509,7 +558,7 @@ impl Db {
         );
         drop(guard);
         tokio::spawn(async move {
-            match old.0 {
+            match old.0.pool {
                 Pool::Postgres(p) => p.close().await,
                 Pool::MySql(p) => p.close().await,
                 Pool::Sqlite(p) => p.close().await,
@@ -714,6 +763,29 @@ pub fn placeholders(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closes_idle_connections() {
+        let options = SqlitePoolOptions::new().max_connections(5);
+        let connect = SqliteConnectOptions::new().in_memory(true);
+        let (pool, limit) = connect_limited::<Sqlite>(options, connect, 2);
+        for _ in 0..3 {
+            let mut connections = Vec::new();
+            for _ in 0..5 {
+                connections.push(pool.acquire().await.unwrap());
+            }
+            assert_eq!(pool.size(), 5);
+            for connection in &mut connections {
+                // One after the other, so that each sees the idle ones before it.
+                connection.return_to_pool().await;
+            }
+            assert_eq!((pool.size(), pool.num_idle()), (2, 2));
+        }
+        // Nothing keeps the pool open.
+        let weak = Arc::downgrade(&limit);
+        drop((pool, limit));
+        assert!(weak.upgrade().is_none());
+    }
 
     #[test]
     fn renumbers_placeholders() {
