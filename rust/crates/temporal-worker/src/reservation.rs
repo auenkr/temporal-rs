@@ -12,7 +12,10 @@ use temporalio_common::{
                 WorkflowActivation, remove_from_cache::EvictionReason,
                 workflow_activation_job::Variant as Job,
             },
-            workflow_commands::{CancelTimer, RequestCancelActivity, StartTimer, workflow_command::Variant as Command},
+            workflow_commands::{
+                CancelTimer, RequestCancelActivity, StartTimer,
+                workflow_command::Variant as Command,
+            },
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::history::v1::History,
@@ -57,14 +60,22 @@ impl Reservations {
         let mut commands = Vec::new();
         for job in activation.jobs {
             match job.variant.context("missing activation job")? {
-                Job::InitializeWorkflow(start) if crate::batch::NAMES.contains(&start.workflow_type.as_str()) => {
-                    let seq = activation.history_length.checked_add(2).context("activity ID overflow")?;
+                Job::InitializeWorkflow(start)
+                    if crate::batch::NAMES.contains(&start.workflow_type.as_str()) =>
+                {
+                    let seq = activation
+                        .history_length
+                        .checked_add(2)
+                        .context("activity ID overflow")?;
                     commands.push(crate::batch::schedule(start, seq, &self.queue)?);
                     self.activities.insert(id.clone(), seq);
                     self.initialized = true;
                 }
                 Job::ResolveActivity(activity) => {
-                    ensure!(self.activities.remove(&id) == Some(activity.seq), "unexpected batch activity");
+                    ensure!(
+                        self.activities.remove(&id) == Some(activity.seq),
+                        "unexpected batch activity"
+                    );
                     commands.extend(crate::batch::resolve(activity)?);
                 }
                 Job::InitializeWorkflow(start) => {
@@ -99,7 +110,9 @@ impl Reservations {
                     commands.push(Command::CompleteWorkflowExecution(Default::default()));
                 }
                 Job::CancelWorkflow(_) if self.activities.contains_key(&id) => {
-                    commands.push(Command::RequestCancelActivity(RequestCancelActivity {seq: self.activities[&id]}));
+                    commands.push(Command::RequestCancelActivity(RequestCancelActivity {
+                        seq: self.activities[&id],
+                    }));
                 }
                 Job::CancelWorkflow(_) => {
                     let seq = self
@@ -131,7 +144,10 @@ impl Reservations {
 }
 
 async fn poll(worker: &Worker, replay: bool, queue: &str) -> anyhow::Result<()> {
-    let mut state = Reservations {queue: queue.to_owned(), ..Default::default()};
+    let mut state = Reservations {
+        queue: queue.to_owned(),
+        ..Default::default()
+    };
     loop {
         match worker.poll_workflow_activation().await {
             Ok(activation) => {
@@ -152,13 +168,19 @@ async fn poll(worker: &Worker, replay: bool, queue: &str) -> anyhow::Result<()> 
 
 pub async fn replay(bytes: &[u8]) -> anyhow::Result<()> {
     let history = History::decode(bytes)?;
-    let queue = history.events.iter().find_map(|event| {
-        use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
-        match event.attributes.as_ref()? {
-            Attributes::WorkflowExecutionStartedEventAttributes(start) => Some(start.task_queue.as_ref()?.name.clone()),
-            _ => None,
-        }
-    }).context("missing workflow task queue")?;
+    let queue = history
+        .events
+        .iter()
+        .find_map(|event| {
+            use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
+            match event.attributes.as_ref()? {
+                Attributes::WorkflowExecutionStartedEventAttributes(start) => {
+                    Some(start.task_queue.as_ref()?.name.clone())
+                }
+                _ => None,
+            }
+        })
+        .context("missing workflow task queue")?;
     let input = HistoryForReplay::new(history, "reservation");
     let worker = init_replay_worker(ReplayWorkerInput::new(
         config("replay", &queue)?,
@@ -177,7 +199,10 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     // Offline replay needs the original queue name for scheduled activities.
     // Only live polling risks consuming work for an unported component.
-    ensure!(!queue.is_empty() && !queue.starts_with("temporal-sys-"), "use an isolated queue");
+    ensure!(
+        !queue.is_empty() && !queue.starts_with("temporal-sys-"),
+        "use an isolated queue"
+    );
     let runtime = CoreRuntime::new_assume_tokio(Default::default())?;
     let worker = init_worker(&runtime, config(namespace, queue)?, connection)?;
     worker.validate().await?;
@@ -205,25 +230,44 @@ mod tests {
     };
 
     fn commands(state: &mut Reservations, length: u32, job: Job) -> Vec<Command> {
-        let result = state.activate(WorkflowActivation {
-            run_id: "run".into(),
-            history_length: length,
-            jobs: vec![WorkflowActivationJob { variant: Some(job) }],
-            ..Default::default()
-        }).unwrap();
-        let Some(Status::Successful(success)) = result.status else { panic!("failed activation") };
-        success.commands.into_iter().map(|command| command.variant.unwrap()).collect()
+        let result = state
+            .activate(WorkflowActivation {
+                run_id: "run".into(),
+                history_length: length,
+                jobs: vec![WorkflowActivationJob { variant: Some(job) }],
+                ..Default::default()
+            })
+            .unwrap();
+        let Some(Status::Successful(success)) = result.status else {
+            panic!("failed activation")
+        };
+        success
+            .commands
+            .into_iter()
+            .map(|command| command.variant.unwrap())
+            .collect()
     }
 
     #[test]
     fn timer_uses_event_number_and_cancels_before_execution() {
         for length in [3, 6, 17] {
             let mut state = Reservations::default();
-            let start = Job::InitializeWorkflow(InitializeWorkflow { workflow_type: WORKFLOW.into(), ..Default::default() });
+            let start = Job::InitializeWorkflow(InitializeWorkflow {
+                workflow_type: WORKFLOW.into(),
+                ..Default::default()
+            });
             let started = commands(&mut state, length, start);
-            assert!(matches!(started.as_slice(), [Command::StartTimer(timer)] if timer.seq==length+2));
-            let canceled = commands(&mut state,length+5,Job::CancelWorkflow(Default::default()));
-            assert!(matches!(canceled.as_slice(), [Command::CancelTimer(timer), Command::CancelWorkflowExecution(_)] if timer.seq==length+2));
+            assert!(
+                matches!(started.as_slice(), [Command::StartTimer(timer)] if timer.seq==length+2)
+            );
+            let canceled = commands(
+                &mut state,
+                length + 5,
+                Job::CancelWorkflow(Default::default()),
+            );
+            assert!(
+                matches!(canceled.as_slice(), [Command::CancelTimer(timer), Command::CancelWorkflowExecution(_)] if timer.seq==length+2)
+            );
             assert!(state.timers.is_empty());
         }
     }
