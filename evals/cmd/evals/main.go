@@ -192,6 +192,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_options" {
+		selected = []scenarios.Scenario{scenarios.ResetOptions(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "auto_reset" {
 		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
