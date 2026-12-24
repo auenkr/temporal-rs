@@ -154,13 +154,13 @@ impl Processor {
             metrics: metrics.with_tags(&[tags::operation(
                 defs::names::ELASTICSEARCH_BULK_PROCESSOR,
             )]),
-            bulk_actions: limit(config.bulk_actions.value()),
-            bulk_size: limit(config.bulk_size.value()),
+            bulk_actions: limit(config.bulk_actions.get()),
+            bulk_size: limit(config.bulk_size.get()),
         });
         let (sender, receiver) = mpsc::channel(1);
         let receiver = Arc::new(AsyncMutex::new(receiver));
-        let interval = config.flush_interval.value();
-        let workers = (0..config.workers.value().max(1))
+        let interval = config.flush_interval.get();
+        let workers = (0..config.workers.get().max(1))
             .map(|_| tokio::spawn(work(shared.clone(), receiver.clone(), interval)))
             .collect();
         Self {

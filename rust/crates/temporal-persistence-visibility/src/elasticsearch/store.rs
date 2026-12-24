@@ -246,7 +246,7 @@ impl ElasticsearchStore {
                 "visibility task received error: visibility processor was shut down".into(),
             ));
         };
-        let timeout = config.ack_timeout.value();
+        let timeout = config.ack_timeout.get();
         match tokio::time::timeout(timeout.to_std(), ack.wait()).await {
             Ok(true) => Ok(()),
             Ok(false) => Err(PersistenceError::Unavailable(
