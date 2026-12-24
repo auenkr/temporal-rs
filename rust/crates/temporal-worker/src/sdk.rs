@@ -8,7 +8,7 @@ use temporal_common::quotas::SimpleRateLimiter;
 
 use anyhow::{Context, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
-use prost::{Message, Name};
+use prost::Name;
 use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::api::{
     deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
@@ -517,6 +517,8 @@ impl BatchRuntime {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
+
     use super::*;
 
     #[test]

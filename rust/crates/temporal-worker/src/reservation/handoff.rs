@@ -25,11 +25,11 @@ const IDENTITY: &str = "rust-schedule-handoff";
 fn argument<T: Name + Default>(input: Option<&Payloads>) -> anyhow::Result<T> {
     let [p] = input.context("missing arguments")?.payloads.as_slice() else { anyhow::bail!("expected one argument") };
     let wire = p.metadata.get(ENCODING).context("no argument encoding")?;
-    if wire.as_slice() == encoding::PROTO_JSON.as_bytes() {
+    if wire == encoding::PROTO_JSON.as_bytes() {
         return Ok(temporal_persistence::serialization::json::decode(&p.data, false)?);
     }
-    ensure!(wire.as_slice() == encoding::PROTO.as_bytes(), "expected protobuf");
-    Ok(T::decode(p.data.as_slice())?)
+    ensure!(wire == encoding::PROTO.as_bytes(), "expected protobuf");
+    Ok(T::decode(&p.data[..])?)
 }
 
 fn marker(name: &str, details: [(&str, Payload); 2]) -> Command {
@@ -74,7 +74,7 @@ pub async fn manual_trigger(mut client: WorkflowServiceClient<Channel>, namespac
             Event::MarkerRecordedEventAttributes(m) if m.marker_name == "MutableSideEffect" => {}
             Event::WorkflowPropertiesModifiedEventAttributes(m) => {
                 let memo = m.upserted_memo.context("missing memo")?;
-                list = Some(ScheduleListInfo::decode(memo.fields.get("ScheduleInfo").context("missing ScheduleInfo")?.data.as_slice())?);
+                list = Some(ScheduleListInfo::decode(&memo.fields.get("ScheduleInfo").context("missing ScheduleInfo")?.data[..])?);
             }
             Event::WorkflowExecutionSignaledEventAttributes(signal) => {
                 ensure!(event.event_id > task.previous_started_event_id && signal.signal_name == "patch" && trigger.is_none(), "unexpected signal");
@@ -112,8 +112,8 @@ pub async fn manual_trigger(mut client: WorkflowServiceClient<Channel>, namespac
         "ActivityID":"1", "ActivityType":"StartWorkflow", "ReplayTime":replay_time, "Attempt":1, "Backoff":0
     }))?;
     let response = Payload {
-        metadata:[(ENCODING.into(),encoding::PROTO.as_bytes().to_vec()),(MESSAGE_TYPE.into(),StartWorkflowResponse::full_name().into_bytes())].into(),
-        data:result.encode_to_vec(),..Default::default()
+        metadata:[(ENCODING.into(),encoding::PROTO.as_bytes().into()),(MESSAGE_TYPE.into(),StartWorkflowResponse::full_name().into())].into(),
+        data:result.encode_to_vec().into(),..Default::default()
     };
     let local = marker("LocalActivity",[("data",data),("result",response)]);
     list.recent_actions.push(ScheduleActionResult {
