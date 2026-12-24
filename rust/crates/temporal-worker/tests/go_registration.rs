@@ -1,12 +1,13 @@
 use prost::Message;
+use temporal_proto::temporal::server::api::deployment::v1::{
+    StartWorkerDeploymentVersionRequest, WorkerDeploymentVersionWorkflowArgs,
+};
 use temporal_proto::temporal::{
     api::enums::v1::TaskQueueType,
     server::api::historyservice::v1::{
-        DescribeWorkflowExecutionRequest, ExecuteMultiOperationRequest, StartWorkflowExecutionRequest,
+        DescribeWorkflowExecutionRequest, ExecuteMultiOperationRequest,
+        StartWorkflowExecutionRequest,
     },
-};
-use temporal_proto::temporal::server::api::deployment::v1::{
-    StartWorkerDeploymentVersionRequest, WorkerDeploymentVersionWorkflowArgs,
 };
 use temporal_worker::deployment::{Registration, start_version};
 
@@ -37,10 +38,24 @@ fn compare_go_registration() {
     for i in 0..256 {
         let build = format!("build:{i}.{}", "z".repeat(i));
         let queue = format!("队列/{i}");
-        let expected = StartWorkflowExecutionRequest::decode_length_delimited(&mut remaining).unwrap();
-        let payload = &expected.start_request.as_ref().unwrap().input.as_ref().unwrap().payloads[0];
-        let args = WorkerDeploymentVersionWorkflowArgs::decode(payload.data.as_slice()).unwrap();
-        let created = args.version_state.unwrap().create_time.unwrap().try_into().unwrap();
+        let expected =
+            StartWorkflowExecutionRequest::decode_length_delimited(&mut remaining).unwrap();
+        let payload = &expected
+            .start_request
+            .as_ref()
+            .unwrap()
+            .input
+            .as_ref()
+            .unwrap()
+            .payloads[0];
+        let args = WorkerDeploymentVersionWorkflowArgs::decode(&payload.data[..]).unwrap();
+        let created = args
+            .version_state
+            .unwrap()
+            .create_time
+            .unwrap()
+            .try_into()
+            .unwrap();
         let request = StartWorkerDeploymentVersionRequest {
             deployment_name: "deployment".into(),
             build_id: build.clone(),
@@ -49,7 +64,15 @@ fn compare_go_registration() {
             compute_config: (i % 2 != 0).then(Default::default),
         };
         assert_eq!(
-            start_version("customer", "namespace-id", "deployment workflow parent", request, created, 1000).unwrap(),
+            start_version(
+                "customer",
+                "namespace-id",
+                "deployment workflow parent",
+                request,
+                created,
+                1000
+            )
+            .unwrap(),
             expected,
             "version start {i}"
         );

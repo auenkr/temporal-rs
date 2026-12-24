@@ -1,3 +1,7 @@
+use temporal_proto::temporal::server::api::historyservice::v1::{
+    self as history, history_service_client::HistoryServiceClient,
+    history_service_server::HistoryService,
+};
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     self as matching, matching_service_client::MatchingServiceClient,
     matching_service_server::MatchingService,
@@ -5,22 +9,33 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_sdk::Runtime;
 use tonic::{Request, Response, Status, transport::Channel};
-use temporal_proto::temporal::server::api::historyservice::v1::{self as history, history_service_server::HistoryService, history_service_client::HistoryServiceClient};
 
 struct EvalHistory(HistoryServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl HistoryService for EvalHistory {
-    async fn start_workflow_execution(&self, req: Request<history::StartWorkflowExecutionRequest>) -> Result<Response<history::StartWorkflowExecutionResponse>, Status> {
+    async fn start_workflow_execution(
+        &self,
+        req: Request<history::StartWorkflowExecutionRequest>,
+    ) -> Result<Response<history::StartWorkflowExecutionResponse>, Status> {
         self.0.clone().start_workflow_execution(req).await
     }
-    async fn request_cancel_workflow_execution(&self,req:Request<history::RequestCancelWorkflowExecutionRequest>)->Result<Response<history::RequestCancelWorkflowExecutionResponse>,Status>{
+    async fn request_cancel_workflow_execution(
+        &self,
+        req: Request<history::RequestCancelWorkflowExecutionRequest>,
+    ) -> Result<Response<history::RequestCancelWorkflowExecutionResponse>, Status> {
         self.0.clone().request_cancel_workflow_execution(req).await
     }
-    async fn terminate_workflow_execution(&self,req:Request<history::TerminateWorkflowExecutionRequest>)->Result<Response<history::TerminateWorkflowExecutionResponse>,Status>{
+    async fn terminate_workflow_execution(
+        &self,
+        req: Request<history::TerminateWorkflowExecutionRequest>,
+    ) -> Result<Response<history::TerminateWorkflowExecutionResponse>, Status> {
         self.0.clone().terminate_workflow_execution(req).await
     }
-    async fn poll_mutable_state(&self,req:Request<history::PollMutableStateRequest>)->Result<Response<history::PollMutableStateResponse>,Status>{
+    async fn poll_mutable_state(
+        &self,
+        req: Request<history::PollMutableStateRequest>,
+    ) -> Result<Response<history::PollMutableStateResponse>, Status> {
         self.0.clone().poll_mutable_state(req).await
     }
 }
@@ -30,7 +45,10 @@ struct EvalMatching(MatchingServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl MatchingService for EvalMatching {
-    async fn sync_deployment_user_data(&self,request:Request<matching::SyncDeploymentUserDataRequest>)->Result<Response<matching::SyncDeploymentUserDataResponse>,Status>{
+    async fn sync_deployment_user_data(
+        &self,
+        request: Request<matching::SyncDeploymentUserDataRequest>,
+    ) -> Result<Response<matching::SyncDeploymentUserDataResponse>, Status> {
         self.0.clone().sync_deployment_user_data(request).await
     }
     async fn describe_task_queue(
@@ -57,8 +75,11 @@ async fn main() -> anyhow::Result<()> {
         use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
         let frontend = WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?;
         return temporal_worker::reservation::handoff::manual_trigger(
-            frontend, std::env::var("TEMPORAL_NAMESPACE")?, std::env::var("DRAINAGE_QUEUE")?,
-        ).await;
+            frontend,
+            std::env::var("TEMPORAL_NAMESPACE")?,
+            std::env::var("DRAINAGE_QUEUE")?,
+        )
+        .await;
     }
     if std::env::args().nth(1).as_deref() == Some("--read-go-start") {
         use prost::Message;
