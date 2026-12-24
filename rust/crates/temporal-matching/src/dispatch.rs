@@ -100,6 +100,15 @@ impl Engine {
             Some(Registration(self, meta.poller_id.clone()))
         };
         let (m, _) = self.load(&p).await?;
+        let worker = &meta.worker_instance_key.clone();
+        let _worker_poll = if worker.is_empty() {
+            None
+        } else {
+            let Some(poll) = self.worker_polls.register(worker, &call.canceled) else {
+                return Ok(None);
+            };
+            Some(poll)
+        };
         m.check_config()?;
         let q = m.physical(m.poll_version(&meta).await?).await?;
         m.rates.set_worker_rps(

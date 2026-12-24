@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use temporal_common::metrics::Handler;
+use temporal_common::tqid::Partition;
 use temporal_namespace::Registry;
 
 use crate::backlog::store::TaskStore;
 use crate::client::{DeploymentClient, HistoryClient, MatchingClient};
 use crate::clock::TimeSource;
+use crate::error::Result;
 
 pub struct Services {
     pub namespaces: Arc<Registry>,
@@ -34,7 +36,13 @@ pub struct ServiceParts {
     pub metrics: Handler,
     /// Tells the clocks of this cluster from those of others.
     pub cluster_id: i64,
+    /// Finds the address of the node that owns a partition.
+    pub route: Route,
+    /// The address of this node, as `route` returns it.
+    pub local_host: String,
 }
+
+pub type Route = Box<dyn Fn(&Partition) -> Result<String> + Send + Sync>;
 
 /// A node shares one matching client across task forwarding and user data requests.
 pub struct NodeServices {
@@ -43,6 +51,9 @@ pub struct NodeServices {
     pub queues: Arc<Services>,
     pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
     pub user_data_client: Arc<dyn crate::client::UserDataClient>,
+    pub workers: Arc<dyn crate::client::WorkerClient>,
+    route: Route,
+    pub local_host: String,
 }
 
 impl NodeServices {
@@ -54,6 +65,9 @@ impl NodeServices {
             history: history.clone(),
             user_data_store: parts.tasks.clone(),
             user_data_client: matching.clone(),
+            workers: matching.clone(),
+            route: parts.route,
+            local_host: parts.local_host,
             queues: Arc::new(Services {
                 namespaces: parts.namespaces,
                 current_cluster: parts.current_cluster,
@@ -66,5 +80,10 @@ impl NodeServices {
                 time: Arc::new(crate::clock::RealTimeSource),
             }),
         }
+    }
+
+    /// The address of the node that owns the partition.
+    pub(crate) fn route(&self, partition: &Partition) -> Result<String> {
+        (self.route)(partition)
     }
 }

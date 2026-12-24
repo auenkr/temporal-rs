@@ -355,3 +355,33 @@ job 159202978807. Matching accepted grpc-go identity and gzip. The shared
 M5 transport accepted ordinary and empty membership authorities and rejected
 malformed, duplicate, ambiguous host and non-gRPC requests. Keep it isolated
 from Matching while real RPCs pass on the stock production transport.
+
+## RPCs without a Rust port
+
+Compared with `go/service/matching/handler.go` on `wip/m4-ownership`. These return UNIMPLEMENTED:
+
+- CreateNexusEndpoint, UpdateNexusEndpoint, DeleteNexusEndpoint, ListNexusEndpoints
+- ApplyTaskQueueUserDataReplicationEvent, ReplicateTaskQueueUserData
+- GrantEagerDispatch
+- DescribeVersionedTaskQueues
+
+Ported in part, UNIMPLEMENTED for the rest:
+
+- DescribeTaskQueue: not the enhanced mode, which aggregates over partitions and build IDs.
+- UpdateTaskQueueConfig: rate limits only, no concurrency limits. Queues whose user data has a
+  concurrency limit refuse tasks and polls, and reservations with other nodes are missing.
+- Polls with session options and tasks with a session directive.
+- DrainSessionWorkerQueue: only the checks of the request.
+
+Not visible in the API: poller autoscaling with dynamic partition counts, and the wide events
+(`worker_config`, `worker_metrics`, user data replication), which need an OTEL logger.
+
+## Workers
+
+`workers.rs` keeps heartbeats in memory only, as Go does. A namespace belongs to one node, and
+after a move its workers appear on the new node with their next heartbeat. A filter that parses
+but cannot be evaluated (unknown column, wrong operator) matches nothing instead of failing.
+
+A worker's shutdown puts its instance key into a 30 s cache before its polls are canceled, and a
+poll registers before it reads that cache. Keep both orders, otherwise a poll can slip through.
+Every poll registers, also one forwarded from a child partition.

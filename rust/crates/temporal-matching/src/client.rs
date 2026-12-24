@@ -9,6 +9,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     IsActivityTaskValidRequest, IsWorkflowTaskValidRequest, UnbindSessionRequest,
 };
 use temporal_proto::temporal::server::api::matchingservice::v1::{
+    CancelOutstandingWorkerPollsPartitionRequest, DrainSessionWorkerQueueRequest,
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
     DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, DispatchNexusTaskResponse,
     ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
@@ -112,6 +113,23 @@ pub trait UserDataClient: Send + Sync {
     async fn replicate_task_queue_user_data(
         &self,
         request: ReplicateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()>;
+}
+
+/// The matching node that owns the task queue partition in the request.
+#[async_trait]
+pub trait WorkerClient: Send + Sync {
+    /// Returns how many polls were canceled.
+    async fn cancel_worker_polls(
+        &self,
+        request: CancelOutstandingWorkerPollsPartitionRequest,
+        deadline: Deadline,
+    ) -> Result<i32>;
+
+    async fn drain_worker_queue(
+        &self,
+        request: DrainSessionWorkerQueueRequest,
         deadline: Deadline,
     ) -> Result<()>;
 }

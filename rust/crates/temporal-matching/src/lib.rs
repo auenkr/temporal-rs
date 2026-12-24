@@ -56,6 +56,8 @@ mod user_data_rpc;
 pub mod validator;
 pub mod version_rules;
 pub mod version_sets;
+mod worker_polls;
+pub mod workers;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

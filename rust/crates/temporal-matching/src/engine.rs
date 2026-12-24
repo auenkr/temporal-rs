@@ -5,9 +5,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type};
+use temporal_common::metrics::{Handler, defs, tags};
 use temporal_common::tqid::Partition;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::ServiceResolver;
+use temporal_namespace::Lookup;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueueStats;
 use temporal_proto::temporal::server::api::persistence::v1::PartitionScaleState;
@@ -31,6 +33,8 @@ use crate::services::NodeServices;
 use crate::task::Task;
 use crate::unload::UnloadCause;
 use crate::user_data::{UserDataManager, UserDataParts};
+use crate::worker_polls::WorkerPolls;
+use crate::workers::Workers;
 
 struct RemoteSlots;
 
@@ -61,6 +65,9 @@ pub struct Engine {
     loaded: AtomicI64,
     pub published: tokio::sync::Notify,
     pub(crate) user_data_writer: crate::user_data_rpc::UserDataWriter,
+    pub(crate) workers: Workers,
+    pub(crate) worker_polls: WorkerPolls,
+    stop: CancellationToken,
 }
 
 impl Engine {
@@ -82,7 +89,15 @@ impl Engine {
         );
         let user_data_writer =
             crate::user_data_rpc::user_data_writer(services.user_data_store.clone());
+        let workers = Workers::new(
+            &config,
+            services.queues.metrics.clone(),
+            services.queues.time.clone(),
+        );
         Arc::new(Self {
+            workers,
+            worker_polls: WorkerPolls::default(),
+            stop: CancellationToken::new(),
             user_data_writer,
             services,
             partitions,
@@ -97,11 +112,14 @@ impl Engine {
         })
     }
 
-    pub fn start(&self) {
+    pub fn start(self: &Arc<Self>) {
         self.readiness.start();
+        self.stopping
+            .spawn(self.clone().evict_workers(self.stop.clone()));
     }
 
     pub async fn stop(&self) {
+        self.stop.cancel();
         self.partitions.shutdown();
         self.stopping.close();
         self.stopping.wait().await;
@@ -119,6 +137,33 @@ impl Engine {
         Ok(loaded)
     }
 
+    fn queue_metrics(&self, partition: &Partition, config: &QueueConfig) -> Handler {
+        let queues = &self.services.queues;
+        let namespace = queues
+            .namespaces
+            .cached(Lookup::Id(partition.namespace_id()));
+        let state = namespace.map_or("", |ns| {
+            if ns.is_active_in(&queues.current_cluster) {
+                "active"
+            } else {
+                "passive"
+            }
+        });
+        let name = partition.task_queue().name();
+        let by_task_queue = config.breakdown_metrics_by_task_queue();
+        let mut tags = vec![
+            tags::operation(defs::names::MATCHING_TASK_QUEUE_PARTITION_MANAGER_SCOPE),
+            tags::namespace(config.namespace()),
+            tags::namespace_state(state),
+            tags::unsafe_task_queue(task_queue_tag(name, by_task_queue)),
+            tags::partition(&partition.metric_tag(config.breakdown_metrics_by_partition())),
+        ];
+        if let Ok(kind) = TaskQueueType::try_from(partition.task_type()) {
+            tags.push(tags::task_queue_type(kind));
+        }
+        queues.metrics.with_tags(&tags)
+    }
+
     fn build(self: &Arc<Self>, partition: &Partition, namespace: &str) -> Result<Arc<Manager>> {
         let tq = partition.task_queue();
         let kind = TaskQueueType::try_from(partition.task_type())
@@ -126,6 +171,7 @@ impl Engine {
         let args = (namespace, tq.name(), kind);
         let config = Arc::new(QueueConfig::new(&self.config, namespace, tq));
         let services = self.services.queues.clone();
+        let metrics = self.queue_metrics(partition, &config);
         let rates = Arc::new(RateLimits::new(
             keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE
                 .get(&self.config)
@@ -167,6 +213,7 @@ impl Engine {
                 queue: OnceLock::new(),
                 versions: Mutex::default(),
                 config: config.clone(),
+                metrics: metrics.clone(),
                 fair,
                 closed: CancellationToken::new(),
                 user_data: Arc::new(user_data),
@@ -182,7 +229,7 @@ impl Engine {
             Box::new(|| Ok(None)),
         );
         let queue = PhysicalQueue::new(PhysicalQueueParts {
-            metrics: services.metrics.clone(),
+            metrics: metrics.clone(),
             services,
             config,
             queue: QueueKey::unversioned(partition.clone()),
@@ -213,6 +260,8 @@ pub struct Manager {
     queue: OnceLock<Arc<PhysicalQueue>>,
     versions: Mutex<HashMap<QueueVersion, Arc<PhysicalQueue>>>,
     pub(crate) config: Arc<QueueConfig>,
+    /// With the tags of the partition.
+    metrics: Handler,
     fair: bool,
     closed: CancellationToken,
     pub user_data: Arc<UserDataManager>,
@@ -233,6 +282,12 @@ impl Manager {
             .get(&QueueVersion::build_id(build_id))
             .cloned();
         queue.is_some_and(|q| q.has_poller_after(earliest))
+    }
+    pub(crate) fn remove_poller(&self, identity: &str) {
+        self.queue().remove_poller(identity);
+        for queue in lock(&self.versions).values() {
+            queue.remove_poller(identity);
+        }
     }
     pub(crate) fn default_priority(&self, task: &mut Task) {
         if task.effective_priority == 0 {
@@ -275,7 +330,7 @@ impl Manager {
                     Box::new(|| Ok(None)),
                 );
                 let q = PhysicalQueue::new(PhysicalQueueParts {
-                    metrics: services.metrics.clone(),
+                    metrics: self.metrics.clone(),
                     services,
                     config: self.config.clone(),
                     queue: QueueKey::new(self.partition.clone(), version.clone()),

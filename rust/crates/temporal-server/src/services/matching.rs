@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use temporal_client::Retryable;
-use temporal_common::{backoff::policies, error::ServiceError};
+use temporal_common::{backoff::policies, error::ServiceError, tqid::Partition};
 use temporal_dynamicconfig::keys;
 use temporal_matching::client::{DeploymentVisibility, Deployments};
 use temporal_matching::handler::Handler;
@@ -64,6 +64,11 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         current_cluster: shared.cluster.current_cluster_name().into(),
         tasks: Arc::new(tasks),
         fair_tasks: Arc::new(fair_tasks),
+        route: {
+            let matching = matching.clone();
+            Box::new(move |partition: &Partition| matching.route(partition))
+        },
+        local_host: shared.host.address().to_owned(),
         matching,
         history,
         deployments,

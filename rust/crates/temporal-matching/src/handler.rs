@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use temporal_common::headers::scope;
+use temporal_common::headers::{get_principal, scope};
 use temporal_common::tqid::TaskQueueFamily;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::ServiceResolver;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueuePartitionMetadata;
+use temporal_proto::temporal::api::worker::v1::{WorkerHeartbeat, WorkerInfo, WorkerListInfo};
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     GetBuildIdTaskQueueMappingRequest, GetBuildIdTaskQueueMappingResponse,
@@ -21,6 +22,7 @@ use crate::{
     dispatch::Poll,
     engine::Engine,
     poll::{PollMetadata, StartedTask},
+    workers::ListParams,
 };
 use std::time::Duration;
 use temporal_common::tqid::Partition;
@@ -621,6 +623,108 @@ impl MatchingService for Handler {
         Ok(Response::new(Default::default()))
     }
 
+    async fn cancel_outstanding_worker_polls(
+        &self,
+        request: Request<CancelOutstandingWorkerPollsRequest>,
+    ) -> Result<Response<CancelOutstandingWorkerPollsResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let cancelled_count = self.engine.cancel_worker_polls(r, context()).await?;
+            Ok(Response::new(CancelOutstandingWorkerPollsResponse {
+                cancelled_count,
+            }))
+        })
+        .await
+    }
+
+    async fn cancel_outstanding_worker_polls_partition(
+        &self,
+        request: Request<CancelOutstandingWorkerPollsPartitionRequest>,
+    ) -> Result<Response<CancelOutstandingWorkerPollsPartitionResponse>, Status> {
+        let cancelled_count = self.engine.cancel_worker_polls_here(request.into_inner());
+        Ok(Response::new(
+            CancelOutstandingWorkerPollsPartitionResponse { cancelled_count },
+        ))
+    }
+
+    async fn drain_session_worker_queue(
+        &self,
+        request: Request<DrainSessionWorkerQueueRequest>,
+    ) -> Result<Response<DrainSessionWorkerQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, self.engine.drain_session_queue(r)).await?;
+        Ok(Response::new(DrainSessionWorkerQueueResponse {}))
+    }
+
+    async fn record_worker_heartbeat(
+        &self,
+        request: Request<RecordWorkerHeartbeatRequest>,
+    ) -> Result<Response<RecordWorkerHeartbeatResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        let principal = get_principal(&headers);
+        let namespaces = &self.engine.services.queues.namespaces;
+        let namespace = scope::scope(headers, namespaces.by_id(&r.namespace_id)).await;
+        let name = namespace.as_ref().map_or("", |ns| ns.name());
+        // Sic: the name of the field is misspelled.
+        let heartbeats = r.heartbeart_request.unwrap_or_default().worker_heartbeat;
+        self.engine.workers.record_heartbeats(
+            &r.namespace_id,
+            name,
+            principal.as_ref(),
+            heartbeats,
+        );
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn list_workers(
+        &self,
+        request: Request<ListWorkersRequest>,
+    ) -> Result<Response<ListWorkersResponse>, Status> {
+        let r = request.into_inner();
+        let list = r.list_request.unwrap_or_default();
+        let params = ListParams {
+            query: list.query,
+            page_size: usize::try_from(list.page_size).unwrap_or_default(),
+            next_page_token: list.next_page_token,
+            include_system_workers: list.include_system_workers,
+        };
+        let page = self.engine.workers.list(&r.namespace_id, &params)?;
+        let workers = page.workers.iter();
+        Ok(Response::new(ListWorkersResponse {
+            workers: workers.clone().map(|w| worker_list_info(w)).collect(),
+            workers_info: workers.map(|w| worker_info(w)).collect(),
+            next_page_token: page.next_page_token,
+        }))
+    }
+
+    async fn count_workers(
+        &self,
+        request: Request<CountWorkersRequest>,
+    ) -> Result<Response<CountWorkersResponse>, Status> {
+        let r = request.into_inner();
+        let count = r.count_request.unwrap_or_default();
+        let count = self.engine.workers.count(
+            &r.namespace_id,
+            &count.query,
+            count.include_system_workers,
+        )?;
+        Ok(Response::new(CountWorkersResponse {
+            count: count as i64,
+        }))
+    }
+
+    async fn describe_worker(
+        &self,
+        request: Request<DescribeWorkerRequest>,
+    ) -> Result<Response<DescribeWorkerResponse>, Status> {
+        let r = request.into_inner();
+        let key = r.request.unwrap_or_default().worker_instance_key;
+        let worker = self.engine.workers.describe(&r.namespace_id, &key)?;
+        Ok(Response::new(DescribeWorkerResponse {
+            worker_info: Some(worker_info(&worker)),
+        }))
+    }
+
     async fn force_load_task_queue_partition(
         &self,
         request: Request<ForceLoadTaskQueuePartitionRequest>,
@@ -699,6 +803,33 @@ impl MatchingService for Handler {
         Ok(Response::new(GetBuildIdTaskQueueMappingResponse {
             task_queues,
         }))
+    }
+}
+
+fn worker_info(worker: &WorkerHeartbeat) -> WorkerInfo {
+    WorkerInfo {
+        worker_heartbeat: Some(worker.clone()),
+    }
+}
+
+/// Without the parts that change with every heartbeat.
+fn worker_list_info(worker: &WorkerHeartbeat) -> WorkerListInfo {
+    let worker = worker.clone();
+    let host = worker.host_info.unwrap_or_default();
+    WorkerListInfo {
+        worker_instance_key: worker.worker_instance_key,
+        worker_identity: worker.worker_identity,
+        task_queue: worker.task_queue,
+        deployment_version: worker.deployment_version,
+        sdk_name: worker.sdk_name,
+        sdk_version: worker.sdk_version,
+        status: worker.status,
+        start_time: worker.start_time,
+        host_name: host.host_name,
+        worker_grouping_key: host.worker_grouping_key,
+        process_id: host.process_id,
+        plugins: worker.plugins,
+        drivers: worker.drivers,
     }
 }
 

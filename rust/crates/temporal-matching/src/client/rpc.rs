@@ -187,6 +187,30 @@ impl UserDataClient for MatchingRpc {
 }
 
 #[async_trait]
+impl WorkerClient for MatchingRpc {
+    async fn cancel_worker_polls(
+        &self,
+        request: CancelOutstandingWorkerPollsPartitionRequest,
+        deadline: Deadline,
+    ) -> Result<i32> {
+        let response = call(request, deadline, |r| {
+            self.0.cancel_outstanding_worker_polls_partition(r)
+        })
+        .await?;
+        Ok(response.into_inner().cancelled_count)
+    }
+
+    async fn drain_worker_queue(
+        &self,
+        request: DrainSessionWorkerQueueRequest,
+        deadline: Deadline,
+    ) -> Result<()> {
+        call(request, deadline, |r| self.0.drain_session_worker_queue(r)).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
 impl HistoryClient for HistoryRpc {
     async fn is_workflow_task_valid(
         &self,
