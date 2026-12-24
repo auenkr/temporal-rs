@@ -69,6 +69,18 @@ waiting for the timer to fire. Each complete cancellation history is read back f
 server and replayed through both SDKs. No marker, timer ID, metadata or event is rewritten.
 This leaves timer expiry and replay of open runs as separate cases.
 
+The restart variant stops each SDK after TimerStarted and replaces it before requesting
+cancellation. Both workers use the same identity so the raw TimerCanceled attributes can
+be compared directly. The test logs both TimerStarted and TimerCanceled and compares every
+field, including command event IDs. Both replayers are attempted even if one fails.
+
+Go SDK 1.51 uses commandsHelper.getNextID for timers, derived from the next command's
+event ID. Rust SDK 1.4 starts its per-workflow timer counter at 1. TimerOptions exposes
+duration, cancellation and summary but no ID override. A matching duration is therefore
+insufficient evidence of replay compatibility. SDK Core exposes StartTimer.seq as a u32.
+Any alternative sequence allocation must be verified in both directions with the original
+histories before the system queue can be used.
+
 The manager registers membership and namespace listeners, refreshes every ten minutes,
 subscribes to namespace worker count and options, rate limits starts and drains the old
 worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment
