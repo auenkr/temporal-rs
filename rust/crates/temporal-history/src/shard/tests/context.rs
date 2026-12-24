@@ -1287,13 +1287,13 @@ async fn no_age_without_a_backlog() {
 /// Simulate a newer server writing a field unknown to this reader.
 #[tokio::test(start_paused = true)]
 async fn cache_round_trip_preserves_future_fields() {
+    use crate::workflow::cache::{Cache, Write, WriteEffects};
+    use crate::workflow::mutable_state::{MutableState, Settings, TransactionPolicy};
     use temporal_common::locks::Priority;
     use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};
     use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
     use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest as Start;
     use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
-    use crate::workflow::cache::{Cache, Write, WriteEffects};
-    use crate::workflow::mutable_state::{MutableState, Settings, TransactionPolicy};
 
     let host = Host::new().await;
     let shard = host.shard().await;
@@ -1301,22 +1301,42 @@ async fn cache_round_trip_preserves_future_fields() {
     let key = key(LOCAL_NS);
     let cache = Cache::new(SHARD, 1, Duration::HOUR);
     let mut lease = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
-    let mut state = MutableState::new(shard.clone(), Settings::default(), namespace, &key.workflow_id, &key.run_id, shard.now());
-    let execution = WorkflowExecution { workflow_id: key.workflow_id.clone(), run_id: key.run_id.clone() };
+    let mut state = MutableState::new(
+        shard.clone(),
+        Settings::default(),
+        namespace,
+        &key.workflow_id,
+        &key.run_id,
+        shard.now(),
+    );
+    let execution = WorkflowExecution {
+        workflow_id: key.workflow_id.clone(),
+        run_id: key.run_id.clone(),
+    };
     let request = StartWorkflowExecutionRequest {
         attempt: 1,
         start_request: Some(Start {
             request_id: "request".into(),
-            workflow_type: Some(WorkflowType { name: "type".into() }),
-            task_queue: Some(TaskQueue { name: "queue".into(), kind: 1, ..Default::default() }),
+            workflow_type: Some(WorkflowType {
+                name: "type".into(),
+            }),
+            task_queue: Some(TaskQueue {
+                name: "queue".into(),
+                kind: 1,
+                ..Default::default()
+            }),
             workflow_task_timeout: Some(crate::time::to_proto_duration(Duration::from_secs(10))),
             workflow_run_timeout: Some(crate::time::to_proto_duration(Duration::HOUR)),
             ..Default::default()
         }),
         ..Default::default()
     };
-    let started = state.add_workflow_execution_started(&execution, &request).unwrap();
-    state.add_first_workflow_task_scheduled(None, &started, false).unwrap();
+    let started = state
+        .add_workflow_execution_started(&execution, &request)
+        .unwrap();
+    state
+        .add_first_workflow_task_scheduled(None, &started, false)
+        .unwrap();
     state.create_history_branch().unwrap();
     lease.install(state).unwrap();
     let create = Write::Create {
@@ -1325,35 +1345,84 @@ async fn cache_round_trip_preserves_future_fields() {
         previous_last_write_version: 0,
         check_run_already_exists: false,
     };
-    let mut lease = lease.persist(shard.as_ref(), create, TransactionPolicy::Active, None, WriteEffects::default()).await.unwrap();
+    let mut lease = lease
+        .persist(
+            shard.as_ref(),
+            create,
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await
+        .unwrap();
     let expected = lease.state().unwrap().update_condition();
-    let stats = lease.state().unwrap().execution_info().execution_stats.clone();
+    let stats = lease
+        .state()
+        .unwrap()
+        .execution_info()
+        .execution_stats
+        .clone();
     lease.clear();
     lease.release().unwrap();
 
     // Varint field 50000, value 42.
     let unknown = [0x80, 0xb5, 0x18, 42];
-    host.store.rows().snapshot.as_mut().unwrap().execution_info.data.extend(unknown);
-    let lease = cache.acquire_run(shard.as_ref(), key.clone(), 0, Priority::High).await.unwrap();
-    let mut lease = lease.load_ready(shard.clone(), Settings::default()).await.unwrap();
+    host.store
+        .rows()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .execution_info
+        .data
+        .extend(unknown);
+    let lease = cache
+        .acquire_run(shard.as_ref(), key.clone(), 0, Priority::High)
+        .await
+        .unwrap();
+    let mut lease = lease
+        .load_ready(shard.clone(), Settings::default())
+        .await
+        .unwrap();
     let state = lease.state().unwrap();
     assert_eq!(state.update_condition(), expected);
     assert_eq!(state.execution_info().execution_stats, stats);
     state.add_signal_requested("after-reload");
-    let lease = lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await.unwrap();
+    let lease = lease
+        .persist(
+            shard.as_ref(),
+            Write::Update(UpdateWorkflowMode::UpdateCurrent),
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await
+        .unwrap();
     lease.release().unwrap();
     {
         let rows = host.store.rows();
         let mutation = rows.mutation.as_ref().unwrap();
-        assert!(mutation.upsert_signal_requested_ids.contains("after-reload"));
-        assert!(mutation.execution_info.data.windows(unknown.len()).any(|field| field == unknown));
+        assert!(
+            mutation
+                .upsert_signal_requested_ids
+                .contains("after-reload")
+        );
+        assert!(
+            mutation
+                .execution_info
+                .data
+                .windows(unknown.len())
+                .any(|field| field == unknown)
+        );
         assert_eq!(mutation.db_record_version, expected.1 + 1);
     }
 
     // A write conflict after close must not cache the advanced record version.
     use crate::effect::Controller as _;
     let lease = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
-    let mut lease = lease.load_ready(shard.clone(), Settings::default()).await.unwrap();
+    let mut lease = lease
+        .load_ready(shard.clone(), Settings::default())
+        .await
+        .unwrap();
     let state = lease.state().unwrap();
     assert_eq!(state.update_condition().1, expected.1 + 1);
     state.add_signal_requested("conflict");
@@ -1363,10 +1432,28 @@ async fn cache_round_trip_preserves_future_fields() {
     effects.0.on_after_rollback(Box::new(move || {
         observed.fetch_add(1, Ordering::SeqCst);
     }));
-    effects.0.on_after_commit(Box::new(|| panic!("committed a failed write")));
-    failing(&host, "update", PersistenceError::ConditionFailed("conflict".into())).await;
-    let result = lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, effects).await;
-    assert!(matches!(result, Err(Error::Persistence(PersistenceError::ConditionFailed(_)))));
+    effects
+        .0
+        .on_after_commit(Box::new(|| panic!("committed a failed write")));
+    failing(
+        &host,
+        "update",
+        PersistenceError::ConditionFailed("conflict".into()),
+    )
+    .await;
+    let result = lease
+        .persist(
+            shard.as_ref(),
+            Write::Update(UpdateWorkflowMode::UpdateCurrent),
+            TransactionPolicy::Active,
+            None,
+            effects,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::Persistence(PersistenceError::ConditionFailed(_)))
+    ));
     assert_eq!(cancelled.load(Ordering::SeqCst), 1);
     let mut fresh = cache.acquire(key, 0, Priority::High).await.unwrap();
     assert!(fresh.state().is_none());

@@ -1201,12 +1201,21 @@ fn round_trip(mut record: WorkflowMutableState) -> Result<WorkflowMutableState> 
     column(&mut record.execution_state)?;
     record.activity_infos.values_mut().try_for_each(column)?;
     record.timer_infos.values_mut().try_for_each(column)?;
-    record.child_execution_infos.values_mut().try_for_each(column)?;
-    record.request_cancel_infos.values_mut().try_for_each(column)?;
+    record
+        .child_execution_infos
+        .values_mut()
+        .try_for_each(column)?;
+    record
+        .request_cancel_infos
+        .values_mut()
+        .try_for_each(column)?;
     record.signal_infos.values_mut().try_for_each(column)?;
-    record.buffered_events = deserialize_stored_events(&serialize_events(&record.buffered_events)?)?;
+    record.buffered_events =
+        deserialize_stored_events(&serialize_events(&record.buffered_events)?)?;
     if let Some(checksum) = &mut record.checksum {
-        *checksum = temporal_persistence::serialization::decode(&temporal_persistence::serialization::encode(checksum))?;
+        *checksum = temporal_persistence::serialization::decode(
+            &temporal_persistence::serialization::encode(checksum),
+        )?;
     }
     Ok(record)
 }

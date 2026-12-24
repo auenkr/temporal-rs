@@ -109,7 +109,13 @@ async fn with_timeout<T>(
 }
 
 fn workflow_timeouts(tasks: &TaskMap) -> Vec<Task> {
-    tasks.get(&Category::TIMER).into_iter().flatten().filter(|task| matches!(task.kind, TaskKind::WorkflowTaskTimeout(_))).cloned().collect()
+    tasks
+        .get(&Category::TIMER)
+        .into_iter()
+        .flatten()
+        .filter(|task| matches!(task.kind, TaskKind::WorkflowTaskTimeout(_)))
+        .cloned()
+        .collect()
 }
 
 /// Stores the IDs of the tasks that close a run in its execution info, and returns them
@@ -338,7 +344,9 @@ impl ShardImpl {
             };
             Ok(WrittenUpdate {
                 updated: written(response.update_stats, updated_ids, tasks[0]),
-                new: response.new_stats.map(|stats| written(stats, new_ids, tasks[1])),
+                new: response
+                    .new_stats
+                    .map(|stats| written(stats, new_ids, tasks[1])),
             })
         })
         .await
