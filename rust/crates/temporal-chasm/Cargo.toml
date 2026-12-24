@@ -8,10 +8,16 @@ publish.workspace = true
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 prost = { workspace = true }
+prost-types = { workspace = true }
 temporal-common = { path = "../temporal-common" }
+temporal-namespace = { path = "../temporal-namespace" }
+temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

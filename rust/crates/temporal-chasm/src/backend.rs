@@ -1,0 +1,73 @@
+//! What the tree needs from mutable state (`NodeBackend` in `tree.go`).
+
+use chrono::{DateTime, Utc};
+use temporal_common::error::ServiceError;
+use temporal_common::metrics::Handler;
+use temporal_namespace::Namespace;
+use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    ChasmTaskInfo, VersionedTransition, WorkflowExecutionInfo, WorkflowExecutionState,
+};
+
+use crate::component_ref::ExecutionKey;
+
+/// The queue of a side effect task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SideEffectCategory {
+    Transfer,
+    Timer,
+    Outbound,
+    Visibility,
+}
+
+/// A task for the queues of the history service.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhysicalTask {
+    /// Go's `tasks.ChasmTask`.
+    SideEffect {
+        category: SideEffectCategory,
+        /// `None` for an immediate task, where Go has the zero time.
+        scheduled_time: Option<DateTime<Utc>>,
+        destination: String,
+        info: Box<ChasmTaskInfo>,
+    },
+    /// Go's `tasks.ChasmTaskPure`: runs every pure task of the tree that is due.
+    Pure {
+        scheduled_time: Option<DateTime<Utc>>,
+        archetype_id: u32,
+    },
+}
+
+pub trait NodeBackend {
+    fn execution_key(&self) -> ExecutionKey;
+    fn execution_info(&self) -> &WorkflowExecutionInfo;
+    fn execution_state(&self) -> &WorkflowExecutionState;
+    fn namespace(&self) -> &Namespace;
+    /// The time of the execution, which can be ahead because of time skipping.
+    fn now(&self) -> DateTime<Utc>;
+    fn metrics(&self) -> &Handler;
+
+    /// The namespace failover version of the current transaction.
+    fn current_version(&self) -> i64;
+    /// The transition count that the current transaction will have.
+    fn next_transition_count(&self) -> i64;
+    /// The last persisted transition.
+    fn current_versioned_transition(&self) -> Option<VersionedTransition>;
+
+    /// `history.enableCHASMSkipPersistence`.
+    fn skip_persistence_enabled(&self) -> bool;
+    /// `history.chasmLogicalTaskCountAlertThreshold` for a task type. Zero means that it is not set, a
+    /// negative value turns the metrics off.
+    fn task_count_alert_threshold(&self, task_type: &str) -> i64;
+
+    /// Go's `UpdateWorkflowStateStatus`. Returns whether something changed.
+    fn update_state_status(
+        &mut self,
+        state: State,
+        status: WorkflowExecutionStatus,
+    ) -> Result<bool, ServiceError>;
+    fn add_task(&mut self, task: PhysicalTask);
+    /// Deletes pure tasks up to a time, or all.
+    fn delete_physical_pure_tasks(&mut self, up_to: Option<DateTime<Utc>>);
+}
