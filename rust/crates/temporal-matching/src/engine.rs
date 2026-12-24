@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, Tag, defs, tags};
 use temporal_common::tqid::Partition;
+use temporal_dynamicconfig::gradual::{self, GradualSubscription};
 use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_membership::ServiceResolver;
 use temporal_namespace::Lookup;
@@ -250,6 +251,7 @@ impl Engine {
                 rates: rates.clone(),
                 scale: scale_manager(partition, &config, &metrics, services.time.clone()),
                 concurrency_limits: OnceLock::new(),
+                settings: Mutex::default(),
                 described: described.take(),
             }
         });
@@ -297,6 +299,12 @@ pub(crate) fn partition_tags(partition: &Partition, config: &QueueConfig) -> Vec
     all
 }
 
+/// Changes of these settings have an effect while the partition is loaded.
+struct Settings {
+    _rates: [Subscription; 3],
+    _fairness: GradualSubscription,
+}
+
 pub struct Manager {
     pub(crate) engine: Weak<Engine>,
     this: Weak<Self>,
@@ -317,11 +325,47 @@ pub struct Manager {
     /// Only the root partition has it.
     pub(crate) scale: Option<ScaleManager>,
     concurrency_limits: OnceLock<Subscription>,
+    /// Until the partition is unloaded.
+    settings: Mutex<Option<Settings>>,
     /// Answers that needed other partitions. Only the root partition has it.
     pub(crate) described: Option<DescribeCache>,
 }
 
 impl Manager {
+    /// Fairness decides which tables are used, so the partition is loaded again when it changes, and
+    /// then drains the other tables.
+    fn follow_settings(&self, config: &Arc<Collection>) {
+        let Ok(kind) = TaskQueueType::try_from(self.partition.task_type()) else {
+            return;
+        };
+        let task_queue = self.partition.task_queue().name();
+        let args = (self.config.namespace(), task_queue, kind);
+        let weak = self.this.clone();
+        let (fair, fairness) = gradual::subscribe(
+            &keys::MATCHING_ENABLE_FAIRNESS.get(config),
+            args,
+            self.partition.gradual_change_key().as_bytes(),
+            move |_| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.unload(UnloadCause::ConfigChange);
+                }
+            },
+        );
+        *lock(&self.settings) = Some(Settings {
+            _rates: self.rates.follow(config, args),
+            _fairness: fairness,
+        });
+        if (fair && self.partition.supports_fairness()) != self.fair
+            && let Some(this) = self.this.upgrade()
+        {
+            // It changed since the partition was built, which holds a lock that unloading needs.
+            tokio::spawn(async move {
+                let _ = this.initialized().await;
+                this.unload(UnloadCause::ConfigChange);
+            });
+        }
+    }
+
     /// Only activities are limited, if the namespace may use that.
     fn concurrency_limit_source(&self, engine: &Engine) -> ConcurrencyLimitSource {
         if self.partition.task_type() != TaskQueueType::Activity as i32 {
@@ -551,6 +595,9 @@ impl ManagedPartition for Manager {
             });
             self.concurrency_limits.get_or_init(|| subscription);
         }
+        if let Some(engine) = self.engine.upgrade() {
+            self.follow_settings(&engine.config);
+        }
         self.user_data.start();
         self.queue().start();
         let mut data = self.user_data.watch_user_data();
@@ -583,6 +630,7 @@ impl ManagedPartition for Manager {
     }
     fn stop(&self, cause: UnloadCause) {
         self.closed.cancel();
+        lock(&self.settings).take();
         if let Some(scale) = &self.scale {
             scale.stop();
         }

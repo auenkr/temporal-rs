@@ -393,6 +393,14 @@ task into the backlog. After any other error the caller gets that error, and His
 Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
 stored without trying pollers.
 
+## Settings that change while a partition is loaded
+
+Like Go, a loaded partition subscribes to the two admin dispatch rates and the number of read partitions
+(`RateLimits::follow`) and to `matching.enableFairness` (`Manager::follow_settings`). When its fairness
+changes, it is unloaded, so that the next load uses the other tables and drains the old ones. Rust used to
+read these values only when it loaded the partition. Go's functional tests found it
+(`TestFairnessSuite/TestMigration_*`).
+
 ## Requests end with their client
 
 tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the
