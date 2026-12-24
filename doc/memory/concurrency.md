@@ -36,3 +36,8 @@ timestamp equality check discarded the staged wake. Compare the current
 logical deadline against the physical visibility upper bound, retain
 the current-run guard, and never execute before the actual deadline.
 The same rule applies to callback timers.
+
+The rounded-key repair passed 16/16 slot iterations in 51608374569.
+After switching the stale-key guard to full timestamp precision, the
+same staged wake and slot persistence scenario passed all eight service
+configurations in 51610102412 on 4adfdff2.
