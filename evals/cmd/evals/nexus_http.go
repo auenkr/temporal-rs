@@ -225,8 +225,8 @@ func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowS
 	return nil
 }
 
-// Issue both tokens with Go and keep the databases and workflow runs intact
-// while replacing History and Frontend with their production Rust binaries.
+// Issue paired tokens with Go and keep the same databases while replacing
+// Frontend, History or both with their production Rust binaries.
 func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	ns := "http-" + uuid.NewString()
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})
@@ -256,13 +256,19 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		return fmt.Errorf("Go standalone: %w", err)
 	}
 	swapHistory := os.Getenv("KEEP_GO_HISTORY") != "true"
+	swapFrontend := os.Getenv("KEEP_GO_FRONTEND") != "true"
+	if !swapHistory && !swapFrontend {
+		return fmt.Errorf("Nexus comparison must replace at least one service")
+	}
 	if swapHistory {
 		if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
 			return err
 		}
 	}
-	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
-		return err
+	if swapFrontend {
+		if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
+			return err
+		}
 	}
 	reconnected, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
 	if err != nil {
@@ -271,7 +277,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	defer reconnected.Close()
 	// Health can precede membership bootstrap. Probe a read on this exact run
 	// before submitting a callback whose duplicate status is under test.
-	if err := awaitRestore(ctx, "Rust Frontend reached the new History owner", func(ctx context.Context) error {
+	if err := awaitRestore(ctx, "Frontend reached the History owner", func(ctx context.Context) error {
 		_, err := reconnected.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: pending[1].run.GetID(), RunId: pending[1].run.GetRunID()},
 		})
@@ -291,8 +297,10 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	if err := standalone.complete(ctx, ns, 1); err != nil {
 		return fmt.Errorf("Rust standalone: %w", err)
 	}
-	if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
-		return err
+	if swapFrontend {
+		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+			return err
+		}
 	}
 	// Reload from storage even when Go handled both sets of History calls.
 	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
@@ -306,6 +314,6 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	if err := standalone.verify(ctx, wf, ns); err != nil {
 		return err
 	}
-	fmt.Printf("Go reloaded all workflow and standalone outcomes after HTTP callbacks, Rust History=%v\n", swapHistory)
+	fmt.Printf("Go reloaded all workflow and standalone outcomes after HTTP callbacks, Rust Frontend=%v History=%v\n", swapFrontend, swapHistory)
 	return nil
 }
