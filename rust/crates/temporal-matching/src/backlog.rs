@@ -244,7 +244,10 @@ impl BacklogManager {
             Some(Ok(turn)) => turn,
             Some(Err(_)) => {
                 let queue = db.queue().persistence_name();
-                tracing::warn!(queue, "the queue was loaded before its last owner has stopped");
+                tracing::warn!(
+                    queue,
+                    "the queue was loaded before its last owner has stopped"
+                );
                 return;
             }
         };

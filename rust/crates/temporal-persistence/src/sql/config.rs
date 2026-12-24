@@ -59,11 +59,7 @@ pub async fn connect(kind: DbKind, cfg: &Sql) -> Result<Arc<Db>> {
             for name in DEFAULT_POSTGRES_DATABASES {
                 match open(
                     cfg,
-                    Connector::Postgres(
-                        pg_pool(cfg)?,
-                        postgres(cfg, name)?.into(),
-                        max_idle(cfg),
-                    ),
+                    Connector::Postgres(pg_pool(cfg)?, postgres(cfg, name)?.into(), max_idle(cfg)),
                 )
                 .await
                 {
