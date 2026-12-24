@@ -251,3 +251,9 @@ Run 51575439311 recorded the Go tree successfully. Only the two 1500 ms
 minimum-timeout cases differed. The Go recorder rounded remaining time
 up to whole seconds, incorrectly producing 2000 ms. All timeouts that
 reach the transport are multiples of 500 ms, so restore that grid.
+
+Go GetNexusCompletion takes only the first successful payload, even if
+the workflow supplied several. The start header uses HTTP date and the
+close header uses protobuf JSON timestamp precision. Link to event 1
+unless the request ID belongs to WorkflowExecutionOptionsUpdated, in
+which case use a request reference so buffered events work.

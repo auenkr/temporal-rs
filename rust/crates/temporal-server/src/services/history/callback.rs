@@ -107,6 +107,20 @@ impl Delivery {
             "nexus-operation-state",
             HeaderValue::from_static("succeeded"),
         );
+        let link = temporal_nexus::link::NexusLink::from_workflow_event(&invocation.link)
+            .and_then(|link| link.encode().ok())
+            .ok_or(TaskError::DependencyNotCompleted)?;
+        for (key, value) in [
+            ("nexus-operation-start-time", invocation.start_time),
+            ("nexus-operation-close-time", invocation.close_time),
+            ("nexus-link", link),
+        ] {
+            if headers.get(key).is_none_or(HeaderValue::is_empty) {
+                let value = HeaderValue::from_str(&value)
+                    .map_err(|_| TaskError::DependencyNotCompleted)?;
+                headers.insert(key, value);
+            }
+        }
         let response = self
             .http
             .post(url)

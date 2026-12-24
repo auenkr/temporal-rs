@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 
 use temporal_common::backoff::{Exponential, RetryPolicy};
 use temporal_proto::temporal::api::common::v1::Payload;
+use temporal_proto::temporal::api::common::v1::link::{WorkflowEvent, workflow_event::{Reference, EventReference, RequestIdReference}};
+use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::callback::Variant;
 
@@ -18,6 +20,9 @@ pub struct CallbackInvocation {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub result: Option<Payload>,
+    pub link: WorkflowEvent,
+    pub start_time: String,
+    pub close_time: String,
     pub request_id: String,
     pub attempt: i32,
     pub workflow_key: WorkflowKey,
@@ -101,10 +106,32 @@ impl WorkflowApi {
             .as_ref()
             .map(|p| p.payloads.as_slice())
             .unwrap_or_default();
-        if payloads.len() > 1 {
-            return Err(Error::NotPorted("multi-payload callback result"));
-        }
+        // Nexus has a single return value even when a workflow returns several.
+        let execution = state.execution_state();
+        let updated = EventType::WorkflowExecutionOptionsUpdated as i32;
+        let reference = if execution.request_ids.get(&cb.request_id).is_some_and(|info| info.event_type == updated) {
+            Reference::RequestIdRef(RequestIdReference {
+                request_id: cb.request_id.clone(),
+                event_type: updated,
+            })
+        } else {
+            Reference::EventRef(EventReference {
+                event_id: 1,
+                event_type: EventType::WorkflowExecutionStarted as i32,
+            })
+        };
+        let link = WorkflowEvent {
+            namespace: state.namespace().name().to_owned(),
+            workflow_id: task.workflow_key.workflow_id.clone(),
+            run_id: task.workflow_key.run_id.clone(),
+            reference: Some(reference),
+        };
+        let start = time::from_proto_timestamp(execution.start_time.as_ref());
+        let close = time::from_proto_timestamp(event.event_time.as_ref());
         let invocation = CallbackInvocation {
+            link,
+            start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
             url: nexus.url.clone(),
             headers: nexus.header.clone(),
             result: payloads.first().cloned(),

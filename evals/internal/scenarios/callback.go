@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +55,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}
 		id := ns.GetNamespaceInfo().GetId()
 		input := uuid.NewString()
+		workflowID := uuid.NewString()
 		want := "completed:" + input
 		path := "/" + uuid.NewString()
 		multi := name == "callback_multi"
@@ -71,6 +73,15 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			attempt := counter.Add(1)
 			var got string
 			err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&got)
+			if err == nil {
+				_, err = http.ParseTime(r.Header.Get("Nexus-Operation-Start-Time"))
+			}
+			if err == nil {
+				_, err = time.Parse(time.RFC3339Nano, r.Header.Get("Nexus-Operation-Close-Time"))
+			}
+			if err == nil && !strings.Contains(r.Header.Get("Nexus-Link"), "/workflows/"+workflowID+"/") {
+				err = fmt.Errorf("missing workflow link in callback %q", r.Header.Get("Nexus-Link"))
+			}
 			if err == nil && ((!sibling && r.URL.Path != path) || r.Method != http.MethodPost || r.Header.Get("Nexus-Operation-State") != "succeeded" || got != want) {
 				err = fmt.Errorf("unexpected callback %s %s state=%q result=%q", r.Method, r.URL.Path, r.Header.Get("Nexus-Operation-State"), got)
 			}
@@ -101,7 +112,6 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		server.Start()
 		defer server.Close()
 		queue := "callbacks-" + uuid.NewString()
-		workflowID := uuid.NewString()
 		payload, err := converter.GetDefaultDataConverter().ToPayloads(input)
 		if err != nil {
 			return err
