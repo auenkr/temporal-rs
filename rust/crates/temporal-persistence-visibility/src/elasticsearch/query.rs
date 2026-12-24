@@ -419,11 +419,7 @@ mod tests {
     const C: EsQueryConverter = EsQueryConverter;
 
     fn column(name: &str) -> SaColumn {
-        SaColumn::new(
-            format!("AliasFor{name}"),
-            name,
-            IndexedValueType::Keyword,
-        )
+        SaColumn::new(format!("AliasFor{name}"), name, IndexedValueType::Keyword)
     }
 
     fn compare_to(field: &str, operator: &str, value: impl Into<Value>) -> EsQuery {

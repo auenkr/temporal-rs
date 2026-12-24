@@ -151,9 +151,8 @@ impl Processor {
         let shared = Arc::new(Shared {
             client,
             pending: Mutex::default(),
-            metrics: metrics.with_tags(&[tags::operation(
-                defs::names::ELASTICSEARCH_BULK_PROCESSOR,
-            )]),
+            metrics: metrics
+                .with_tags(&[tags::operation(defs::names::ELASTICSEARCH_BULK_PROCESSOR)]),
             bulk_actions: limit(config.bulk_actions.get()),
             bulk_size: limit(config.bulk_size.get()),
         });
@@ -466,7 +465,10 @@ mod tests {
                 .collect();
             lock(&self.requests).push(ids.clone());
             let items = match lock(&self.answers).pop_front() {
-                Some(answer) => answer?.iter().map(|(id, status)| item(id, *status)).collect(),
+                Some(answer) => answer?
+                    .iter()
+                    .map(|(id, status)| item(id, *status))
+                    .collect(),
                 None => ids.iter().map(|id| item(id, 200)).collect(),
             };
             Ok(BulkResponse { took: 1, items })

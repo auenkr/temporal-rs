@@ -69,7 +69,10 @@ pub(super) fn encode(
         set(sadefs::PARENT_RUN_ID, text(id));
     }
     if !record.memo.data.is_empty() {
-        set(sadefs::MEMO, BASE64_STANDARD.encode(&record.memo.data).into());
+        set(
+            sadefs::MEMO,
+            BASE64_STANDARD.encode(&record.memo.data).into(),
+        );
         set(
             sadefs::MEMO_ENCODING,
             record.memo.encoding_type.as_str().into(),
@@ -94,8 +97,8 @@ pub(super) fn encode(
                 );
                 continue;
             }
-            let value =
-                serde_json::to_value(&value).map_err(|e| PersistenceError::Internal(e.to_string()))?;
+            let value = serde_json::to_value(&value)
+                .map_err(|e| PersistenceError::Internal(e.to_string()))?;
             set(&name, value);
         }
     }

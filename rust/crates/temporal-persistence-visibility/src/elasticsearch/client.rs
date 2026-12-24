@@ -403,10 +403,7 @@ impl Client {
 
     /// Waits until all primary shards of the index are available.
     pub async fn wait_for_yellow_status(&self, index: &str) -> Result<(), ClientError> {
-        let path = format!(
-            "/_cluster/health/{}?wait_for_status=yellow",
-            escape(index)
-        );
+        let path = format!("/_cluster/health/{}?wait_for_status=yellow", escape(index));
         self.perform(Method::GET, &path, None).await?;
         Ok(())
     }
