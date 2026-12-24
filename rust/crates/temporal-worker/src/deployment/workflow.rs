@@ -1,8 +1,8 @@
 //! Deployment lifecycle for the isolated interoperability worker. Do not register on the shared
 //! queue until version registration, routing and propagation are implemented.
 
-mod creation;
 mod activities;
+mod creation;
 mod parent;
 pub(crate) mod propagation;
 pub use propagation::register_matching;

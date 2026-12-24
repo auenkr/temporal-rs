@@ -3,23 +3,43 @@
 use super::*;
 use crate::deployment::*;
 use temporal_proto::temporal::{
- api::{failure::v1::failure::FailureInfo,update::v1::outcome::Value,enums::v1::WorkerDeploymentVersionStatus},
- server::api::{deployment::v1::{RegisterWorkerInVersionArgs,SyncVersionStateActivityArgs,SyncVersionStateActivityResult,SyncVersionStateResponse,WorkerDeploymentVersionWorkflowArgs,VersionLocalState},historyservice::v1::{history_service_server::HistoryService,execute_multi_operation_response::response::Response}},
+    api::{
+        enums::v1::WorkerDeploymentVersionStatus, failure::v1::failure::FailureInfo,
+        update::v1::outcome::Value,
+    },
+    server::api::{
+        deployment::v1::{
+            RegisterWorkerInVersionArgs, SyncVersionStateActivityArgs,
+            SyncVersionStateActivityResult, SyncVersionStateResponse, VersionLocalState,
+            WorkerDeploymentVersionWorkflowArgs,
+        },
+        historyservice::v1::{
+            execute_multi_operation_response::response::Response,
+            history_service_server::HistoryService,
+        },
+    },
 };
 use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
 use temporal_worker_versioning::version as versions;
 
-pub(super) const REGISTER:&str="RegisterWorkerInVersion";
-pub(super) const SYNC:&str="SyncWorkerDeploymentVersion";
+pub(super) const REGISTER: &str = "RegisterWorkerInVersion";
+pub(super) const SYNC: &str = "SyncWorkerDeploymentVersion";
 
-fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"InvalidArgument",true)}
+fn invalid(e: impl ToString) -> Error {
+    Error::application(e.to_string(), "InvalidArgument", true)
+}
 
 #[allow(deprecated)]
-pub(super) fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,namespace_id:String,max:i64){
- for action in [REGISTER,SYNC]{
- let history=history.clone();
- let namespace_id=namespace_id.clone();
- registry.activity(action,move |ctx,args|{
+pub(super) fn register(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    namespace_id: String,
+    max: i64,
+) {
+    for action in [REGISTER, SYNC] {
+        let history = history.clone();
+        let namespace_id = namespace_id.clone();
+        registry.activity(action,move |ctx,args|{
  let history=history.clone();
  let namespace_id=namespace_id.clone();
  async move{
@@ -66,5 +86,5 @@ pub(super) fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,na
  }
  }
  });
- }
+    }
 }
