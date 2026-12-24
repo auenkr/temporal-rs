@@ -22,8 +22,10 @@ use tonic_health::server::{HealthReporter, health_reporter};
 use crate::startup::{Listener, Service, Shared};
 
 type Rpc = HistoryServiceServer<HistoryHandler>;
+const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
 
 struct History {
+    readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Arc<transfer::Workers>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
@@ -109,6 +111,7 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter).add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
+        readiness: Default::default(),
         workers,
         monitor: shared.monitor.clone(),
         controller,
@@ -129,15 +132,32 @@ impl Service for History {
 
     async fn start(&self) -> Result<(), String> {
         self.workers.start();
-        self.controller.start().map_err(|e| e.to_string())?;
-        self.health.set_serving::<Rpc>().await;
-        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::Serving).await;
+        if let Err(error) = self.controller.start() {
+            self.workers.stop().await;
+            return Err(error.to_string());
+        }
+        self.health.set_not_serving::<Rpc>().await;
+        self.health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing).await;
+        // Membership joins after start returns. Awaiting acquisition here
+        // would prevent the resolver from ever assigning us any shards.
+        let controller = self.controller.clone();
+        let health = self.health.clone();
+        *self.readiness.lock().await = Some(tokio::spawn(async move {
+            if controller.initial_shards_acquired().await.is_ok() {
+                health.set_serving::<Rpc>().await;
+                health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving).await;
+            }
+        }));
         Ok(())
     }
 
     async fn drain(&self) {
+        if let Some(task) = self.readiness.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
         self.health.set_not_serving::<Rpc>().await;
-        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::NotServing).await;
+        self.health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing).await;
         if let Err(error) = self.monitor.evict_self().await {
             tracing::warn!(%error, "history membership eviction failed");
         }

@@ -577,3 +577,10 @@ current branch and check the continuation against it. Long polls temporarily
 recheck the cache every 200ms for up to 10s without holding the lease.
 Versioned transfers, sessions, active/standby failover, archival reads and
 full workflow commands are outside this first eval.
+
+History readiness must run asynchronously because Running starts membership
+only after Service.start returns. Both the tonic service name and Go alias
+wait for Controller.initial_shards_acquired. Join the readiness task before
+marking the service unavailable to avoid racing drain. ClientBean creates
+its History client eagerly, so even startup tests serving other roles need
+a History resolver in the configuration.
