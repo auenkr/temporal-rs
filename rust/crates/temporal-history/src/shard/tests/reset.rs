@@ -422,7 +422,12 @@ async fn auto_reset_uses_an_inherited_point_and_terminates_the_successor() {
         Some(&EventType::WorkflowExecutionTerminated)
     );
     run.execution.run_id = first.clone();
-    run.execution.run_id = run.stored_state().await.execution_info.unwrap().reset_run_id;
+    run.execution.run_id = run
+        .stored_state()
+        .await
+        .execution_info
+        .unwrap()
+        .reset_run_id;
     assert_eq!(run.signals().await, ["successor"]);
     let info = run.stored_state().await.execution_info.unwrap();
     assert_eq!(info.base_execution_info.unwrap().run_id, first);
