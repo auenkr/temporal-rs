@@ -124,9 +124,11 @@ jobs:
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
       - name: Read production service registry
+        if: ${{ !cancelled() }}
         working-directory: rust
         run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
       - name: Compare individual and combined Rust swaps with the Go baseline
+        if: ${{ !cancelled() }}
         id: selection
         working-directory: evals
         env:
