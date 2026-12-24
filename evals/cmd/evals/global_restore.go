@@ -34,6 +34,7 @@ import (
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
 	name, address, config string
+	httpPort              int
 	env                   []string
 	frontend              *exec.Cmd
 	peers                 []*exec.Cmd
@@ -131,7 +132,8 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {
 		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
 	}
-	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", 7243+offset))
+	c.httpPort = 7243 + offset
+	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", c.httpPort))
 	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -506,7 +508,7 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	}); err != nil {
 		return err
 	}
-	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name)
+	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name, active.httpPort)
 	if err != nil {
 		return err
 	}
@@ -580,7 +582,7 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
-	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name)
+	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
 	}

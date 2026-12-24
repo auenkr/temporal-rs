@@ -21,7 +21,7 @@ import (
 // Start on the Rust frontend, poll Go matching, then send the token back to
 // Go history via the Rust frontend. Use a private queue with no SDK worker.
 func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
-	return workflowSmokeFrom(ctx, client, client, namespace)
+	return workflowSmokeFrom(ctx, client, client, namespace, 7243)
 }
 
 func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecutionRequest {
@@ -36,7 +36,7 @@ func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecution
 	}
 }
 
-func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
+func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string, httpPort int) (*commonpb.WorkflowExecution, *historypb.History, error) {
 	req := smokeStartRequest(namespace)
 	id, queue := req.WorkflowId, req.TaskQueue
 	// Let the Go peers learn the new namespace and the new frontend join
@@ -83,11 +83,11 @@ func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.Work
 	if err != nil {
 		return nil, nil, fmt.Errorf("complete workflow task: %w", err)
 	}
-	history, err := smokeHistory(ctx, client, namespace, execution)
+	history, err := smokeHistory(ctx, client, namespace, execution, httpPort)
 	return execution, history, err
 }
 
-func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string, execution *commonpb.WorkflowExecution) (*historypb.History, error) {
+func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string, execution *commonpb.WorkflowExecution, httpPort int) (*historypb.History, error) {
 	resp, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: namespace, Execution: execution,
 	})
@@ -108,7 +108,7 @@ func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceCli
 			return nil, fmt.Errorf("unexpected event at index %d: %v", i, event)
 		}
 	}
-	if err := checkHTTPResult(ctx, namespace, execution); err != nil {
+	if err := checkHTTPResult(ctx, namespace, execution, httpPort); err != nil {
 		return nil, err
 	}
 	return resp.History, nil

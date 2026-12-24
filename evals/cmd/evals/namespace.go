@@ -193,7 +193,7 @@ func namespaceSmoke() (err error) {
 				if err := compareAnswers("standalone", 8, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
 					return err
 				}
-				goHistory, err := smokeHistory(ctx, client, rustName, execution)
+				goHistory, err := smokeHistory(ctx, client, rustName, execution, 7243)
 				if err != nil {
 					return err
 				}
@@ -316,9 +316,9 @@ func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowService
 }
 
 // Request the very same completion event in Temporal JSON and protobuf JSON.
-func checkHTTPResult(ctx context.Context, ns string, execution *commonpb.WorkflowExecution) error {
+func checkHTTPResult(ctx context.Context, ns string, execution *commonpb.WorkflowExecution, httpPort int) error {
 	for _, full := range []bool{false, true} {
-		url := "http://127.0.0.1:7243/api/v1/namespaces/" + ns + "/workflows/" + execution.WorkflowId + "/history?execution.run_id=" + execution.RunId
+		url := fmt.Sprintf("http://127.0.0.1:%d/api/v1/namespaces/", httpPort) + ns + "/workflows/" + execution.WorkflowId + "/history?execution.run_id=" + execution.RunId
 		accept := "application/json+pretty"
 		if full {
 			url += "&pretty&noPayloadShorthand"
