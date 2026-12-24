@@ -302,7 +302,10 @@ async fn reject_resets() {
         "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_"
     );
     let mut invalid = run.reset_request(4);
-    invalid.post_reset_operations = vec![priority_update("priority", 2), priority_update("unknown", 3)];
+    invalid.post_reset_operations = vec![
+        priority_update("priority", 2),
+        priority_update("unknown", 3),
+    ];
     let error = run.reset(invalid).await.unwrap_err();
     assert!(message(&error, Code::InvalidArgument).contains("invalid path"));
 
@@ -322,7 +325,9 @@ fn priority_update(path: &str, priority_key: i32) -> PostResetOperation {
             }),
             ..Default::default()
         }),
-        update_mask: Some(prost_types::FieldMask { paths: vec![path.into()] }),
+        update_mask: Some(prost_types::FieldMask {
+            paths: vec![path.into()],
+        }),
     };
     PostResetOperation {
         variant: Some(post_reset_operation::Variant::UpdateWorkflowOptions(update)),
@@ -342,7 +347,19 @@ async fn reset_options_follow_reapplied_signals_and_precede_scheduling() {
     ];
     run.execution.run_id = run.reset(request).await.unwrap();
     let updated = EventType::WorkflowExecutionOptionsUpdated;
-    assert_eq!(run.types().await, [Started, TaskScheduled, TaskStarted, TaskFailed, Signaled, updated, updated, TaskScheduled]);
+    assert_eq!(
+        run.types().await,
+        [
+            Started,
+            TaskScheduled,
+            TaskStarted,
+            TaskFailed,
+            Signaled,
+            updated,
+            updated,
+            TaskScheduled
+        ]
+    );
     let info = run.stored_state().await.execution_info.unwrap();
     assert_eq!(info.priority.unwrap().priority_key, 3);
     run.close().await;

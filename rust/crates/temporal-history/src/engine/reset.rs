@@ -30,8 +30,8 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
-use temporal_proto::temporal::api::workflow::v1::{PostResetOperation, WorkflowExecutionOptions};
 use temporal_proto::temporal::api::workflow::v1::post_reset_operation::Variant;
+use temporal_proto::temporal::api::workflow::v1::{PostResetOperation, WorkflowExecutionOptions};
 use temporal_proto::temporal::api::workflowservice::v1::ResetWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use uuid::Uuid;
@@ -143,7 +143,9 @@ fn close_as_mutation(lease: &mut Lease) -> Result<Closed> {
 }
 
 /// Validate every operation before taking the current lease or forking history.
-fn post_reset_updates(operations: Vec<PostResetOperation>) -> Result<Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>> {
+fn post_reset_updates(
+    operations: Vec<PostResetOperation>,
+) -> Result<Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>> {
     let mut updates = Vec::with_capacity(operations.len());
     for operation in operations {
         let name = match operation.variant {
