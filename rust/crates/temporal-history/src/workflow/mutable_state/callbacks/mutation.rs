@@ -88,14 +88,26 @@ impl MutableState {
     pub fn close_callback_transaction(
         &mut self, key: &str, event: CallbackEvent<'_>,
     ) -> Result<Option<(WorkflowMutation, Vec<WorkflowEvents>)>> {
-        if self.is_dirty() || self.is_state_dirty() || self.new_chasm_root.is_some() {
+        if !self.stage_callback(key, event, false)? { return Ok(None); }
+        self.close_transaction_as_mutation(TransactionPolicy::Active, None).map(Some)
+    }
+
+    pub(crate) fn stage_callback(&mut self, key: &str, event: CallbackEvent<'_>, workflow_task: bool) -> Result<bool> {
+        if (!workflow_task && (self.is_dirty() || self.is_state_dirty())) || self.new_chasm_root.is_some() || self.callback_update.is_some() {
             return Err(invalid("callback transaction must start clean"));
         }
         let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
-        let mut state = self.workflow_callback(key)?.ok_or_else(unsupported)?;
+        let state = self.checked_callback(key)?;
+        let node = self.chasm_nodes[&path].clone();
+        self.apply_callback_event(key, path, event, workflow_task, state, node)
+    }
+
+    pub(crate) fn checked_callback(&self, key: &str) -> Result<Stored<CallbackState>> {
+        let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
+        let state = self.workflow_callback(key)?.ok_or_else(unsupported)?;
         let root = self.chasm_nodes.get("").ok_or_else(unsupported)?;
         let map = self.chasm_nodes.get("Callbacks").ok_or_else(unsupported)?;
-        let mut node = self.chasm_nodes[&path].clone();
+        let node = &self.chasm_nodes[&path];
         let root_data: Stored<WorkflowState> = Stored::from_blob(root.data.as_ref().ok_or_else(unsupported)?).map_err(invalid)?;
         let plain = ChasmComponentAttributes { type_id: workflow_archetype_id(), ..Default::default() };
         if self.chasm_nodes.len() != 3 || self.chasm_nodes.values().any(|n| n.metadata.has_unknown_fields())
@@ -106,12 +118,28 @@ impl MutableState {
             return Err(unsupported());
         }
         destination(&state)?;
+        let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
+            return Err(unsupported());
+        };
+        validate_tasks(attrs, &state)?;
+        Ok(state)
+    }
+
+    fn apply_callback_event(&mut self, key: &str, path: String, event: CallbackEvent<'_>, workflow_task: bool,
+        mut state: Stored<CallbackState>, mut node: temporal_persistence::manager::execution::ChasmNode) -> Result<bool> {
         let initial = node.metadata.initial_versioned_transition;
         let mut last = node.metadata.last_update_versioned_transition;
         let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else {
             return Err(unsupported());
         };
-        validate_tasks(attrs, &state)?;
+        if workflow_task {
+            if state.status() != CallbackStatus::Standby { return Err(unsupported()); }
+            if self.is_running() {
+                self.callback_workflow_task = true;
+                return Ok(true);
+            }
+            if self.execution_state().status() != Status::Completed { return Err(unsupported()); }
+        }
         let regenerate = matches!(event, CallbackEvent::Regenerate);
         match event {
             CallbackEvent::Schedule if state.status() == CallbackStatus::Standby => {
@@ -125,7 +153,7 @@ impl MutableState {
             CallbackEvent::Failed { task, at, .. } | CallbackEvent::Succeeded { task, at } => {
                 if task.path.get(1).map(String::as_str) != Some(key)
                     || self.validate_callback_invocation(task)? != Validation::Current {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 state.attempt = state.attempt.checked_add(1).ok_or_else(unsupported)?;
                 state.last_attempt_complete_time = Some(to_proto_timestamp(at));
@@ -146,11 +174,11 @@ impl MutableState {
                 }
             }
             CallbackEvent::Regenerate => {
-                let Some(task) = attrs.side_effect_tasks.iter_mut().chain(&mut attrs.pure_tasks).next() else { return Ok(None) };
-                if task.physical_task_status != 0 { return Ok(None); }
+                let Some(task) = attrs.side_effect_tasks.iter_mut().chain(&mut attrs.pure_tasks).next() else { return Ok(false) };
+                if task.physical_task_status != 0 { return Ok(false); }
                 task.physical_task_status = 1;
             }
-            _ => return Ok(None),
+            _ => return Ok(false),
         }
         if !regenerate {
             let vt = VersionedTransition {
@@ -191,9 +219,26 @@ impl MutableState {
         self.chasm_nodes.insert(path.clone(), node);
         self.callback_update = Some(path);
         self.callback_regeneration = regenerate;
-        let result = self.close_transaction_as_mutation(TransactionPolicy::Active, None);
-        self.callback_update = None;
-        self.callback_regeneration = false;
-        result.map(Some)
+        Ok(true)
+    }
+}
+
+impl MutableState {
+    pub(crate) fn single_callback_key(&self) -> Result<Option<String>> {
+        let Some(path) = self.chasm_nodes.keys().find(|p| p.starts_with("Callbacks#")) else {
+            return Ok(None);
+        };
+        let names = temporal_chasm::path::decode(path)?;
+        match names.as_slice() {
+            [collection, key] if collection == "Callbacks" => Ok(Some(key.clone())),
+            _ => Err(unsupported()),
+        }
+    }
+
+    pub(crate) fn prepare_callback_workflow_task(&mut self) -> Result<()> {
+        if let Some(key) = self.single_callback_key()? {
+            self.stage_callback(&key, CallbackEvent::Schedule, true)?;
+        }
+        Ok(())
     }
 }

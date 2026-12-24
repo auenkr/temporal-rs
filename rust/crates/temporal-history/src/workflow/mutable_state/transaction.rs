@@ -216,7 +216,7 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        if self.callback_update.is_none() {
+        if self.callback_update.is_none() && !self.callback_workflow_task {
             self.check_chasm_write()?;
         }
         self.persist_new_chasm_root();
@@ -563,6 +563,8 @@ impl MutableState {
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
         self.callback_update = None;
+        self.callback_workflow_task = false;
+        self.callback_regeneration = false;
         self.pending.clear_changes();
         self.updated_updates.clear();
         self.visibility_updated = false;
