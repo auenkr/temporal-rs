@@ -18,6 +18,7 @@ impl MutableState {
         &mut self,
         policy: TransactionPolicy,
         events: &[WorkflowEvents],
+        clear_buffered_events: bool,
     ) -> Result<()> {
         let is_active = policy == TransactionPolicy::Active;
         if is_active {
@@ -26,13 +27,14 @@ impl MutableState {
                 self.generate_reset_task()?;
             }
         }
+        self.generate_machine_tasks()?;
         self.collapse_visibility_tasks();
         if is_active {
             if self.is_running() {
                 self.create_next_activity_timer()?;
                 self.create_next_user_timer()?;
             }
-            self.generate_replication_tasks(events)?;
+            self.generate_replication_tasks(events, clear_buffered_events)?;
         } else if self
             .insert_tasks
             .get(&Category::REPLICATION)
@@ -107,7 +109,11 @@ impl MutableState {
         }
     }
 
-    fn generate_replication_tasks(&mut self, events: &[WorkflowEvents]) -> Result<()> {
+    fn generate_replication_tasks(
+        &mut self,
+        events: &[WorkflowEvents],
+        clear_buffered_events: bool,
+    ) -> Result<()> {
         if self.namespace.cluster_names().len() <= 1 {
             return Ok(());
         }
@@ -120,6 +126,13 @@ impl MutableState {
             }
         }
         tasks.extend(self.sync_activity_tasks());
+        if self.needs_machine_replication(events, clear_buffered_events) {
+            let kind = TaskKind::SyncHsm {
+                priority: TaskPriority::Unspecified,
+                target_clusters: Vec::new(),
+            };
+            tasks.push(self.new_task(time::ZERO, kind));
+        }
         if self.transition_history_enabled {
             // Replaces the others, which are for clusters that do not support it.
             let task = self.sync_versioned_transition_task(events, tasks)?;

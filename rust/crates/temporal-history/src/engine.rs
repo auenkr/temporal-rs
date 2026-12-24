@@ -2,11 +2,14 @@
 //! this object, so keep only a weak reference back to the shard.
 mod activity;
 pub(crate) mod background;
+pub mod callback;
 pub mod child;
+pub(crate) mod concurrency;
 mod continuation;
 mod delete;
 pub mod external;
 mod history;
+pub mod machines;
 mod query;
 pub(crate) mod query_deadline;
 mod reset;

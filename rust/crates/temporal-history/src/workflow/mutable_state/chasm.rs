@@ -63,3 +63,52 @@ impl MutableState {
         self.chasm_nodes.insert(String::new(), root);
     }
 }
+
+use temporal_chasm::concurrency;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::ConcurrencyState;
+
+impl MutableState {
+    pub(crate) fn limiter(&self) -> Result<Stored<ConcurrencyState>> {
+        let root = self
+            .chasm_nodes
+            .get("")
+            .ok_or_else(|| Error::internal("missing limiter root"))?;
+        let Some(Attributes::ComponentAttributes(attrs)) = &root.metadata.attributes else {
+            return Err(Error::internal("limiter root must be a component"));
+        };
+        if attrs.type_id != concurrency::archetype() {
+            return Err(Error::internal("unexpected limiter archetype"));
+        }
+        let blob = root
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing limiter data"))?;
+        Ok(Stored::from_blob(blob)?)
+    }
+
+    pub(crate) fn store_limiter(&mut self, state: &Stored<ConcurrencyState>) -> Result<()> {
+        let version = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        };
+        let root = self
+            .chasm_nodes
+            .entry(String::new())
+            .or_insert_with(|| ChasmNode {
+                metadata: Stored::new(ChasmNodeMetadata {
+                    initial_versioned_transition: Some(version),
+                    attributes: Some(Attributes::ComponentAttributes(ChasmComponentAttributes {
+                        type_id: concurrency::archetype(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                data: None,
+            });
+        root.metadata.last_update_versioned_transition = Some(version);
+        root.data = Some(state.to_blob()?);
+        self.chasm_updates.insert(String::new());
+        self.update_state_status(State::Running, Status::Running)?;
+        Ok(())
+    }
+}

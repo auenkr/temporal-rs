@@ -50,7 +50,7 @@ impl MutableState {
         self.refresh_child_tasks(refresh)?;
         self.refresh_external_tasks(events, since).await?;
         self.refresh_upsert_visibility_task(since);
-        Ok(())
+        self.refresh_machine_tasks(since)
     }
 
     fn is_status_running(&self) -> bool {

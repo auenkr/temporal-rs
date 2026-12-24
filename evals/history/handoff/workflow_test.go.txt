@@ -13,6 +13,8 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	callbackspb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 )
 
 func TestRustHistoryHandoff(t *testing.T) {
@@ -71,6 +73,7 @@ func TestRustCallbackHandoff(t *testing.T) {
 		HandleNextTransitionCount: func() int64 { return count },
 		HandleNow: func() time.Time { return time.Unix(100+count, 0) },
 	}
+	multiCallbackHandoff(t, backend, path)
 	stages := []string{"standby", "scheduled", "backoff", "rescheduled", "succeeded"}
 	if os.Getenv("READ_RUST") != "" {
 		for _, stage := range stages {
@@ -115,8 +118,10 @@ func TestRustCallbackHandoff(t *testing.T) {
 				err = callback.TransitionSucceeded.Apply(cb, ctx, callback.EventSucceeded{Time: backend.Now()})
 			}
 			require.NoError(t, err)
-			_, err = tree.CloseTransaction(t.Context(), true)
+			change, err := tree.CloseTransaction(t.Context(), true)
 			require.NoError(t, err)
+			write(stage+".delta", &persistencespb.WorkflowMutableState{ChasmNodes: change.UpdatedNodes})
+			require.Empty(t, change.DeletedNodes)
 			nodes = tree.Snapshot(nil).Nodes
 			for _, group := range backend.TasksByCategory {
 				for _, task := range group {
@@ -128,4 +133,39 @@ func TestRustCallbackHandoff(t *testing.T) {
 		}
 		write(stage, &persistencespb.WorkflowMutableState{ChasmNodes: nodes})
 	}
+}
+
+func multiCallbackHandoff(t *testing.T, backend chasm.NodeBackend, path string) {
+	if os.Getenv("READ_RUST") != "" {
+		raw, err := os.ReadFile(path + ".multi.rust")
+		require.NoError(t, err)
+		state := &persistencespb.WorkflowMutableState{}
+		require.NoError(t, proto.Unmarshal(raw, state))
+		root := newWorkflowTestTree(t, backend, state.ChasmNodes)
+		ctx := chasm.NewContext(t.Context(), root)
+		for key, attempts := range map[string]int32{"multi-0": 2, "multi-1": 1, "multi-2": 2} {
+			component, err := root.ComponentByPath(ctx, []string{"Callbacks", key})
+			require.NoError(t, err)
+			cb := component.(*callback.Callback)
+			require.Equal(t, attempts, cb.GetAttempt())
+			want := callbackspb.CALLBACK_STATUS_SUCCEEDED
+			if key == "multi-2" {
+				want = callbackspb.CALLBACK_STATUS_FAILED
+			}
+			require.Equal(t, want, cb.GetStatus())
+		}
+		return
+	}
+	root := newWorkflowTestTree(t, backend, nil)
+	ctx := chasm.NewMutableContext(t.Context(), root)
+	require.NoError(t, root.SetRootComponent(NewWorkflow(ctx, chasm.NewMSPointer(backend))))
+	component, err := root.ComponentByPath(ctx, nil)
+	require.NoError(t, err)
+	require.NoError(t, component.(*Workflow).AddCompletionCallbacks(ctx, timestamppb.Now(), "multi",
+		nexusCallbacks("http://cb-1", "http://cb-2", "http://cb-3")))
+	change, err := root.CloseTransaction(t.Context(), true)
+	require.NoError(t, err)
+	raw, err := proto.Marshal(&persistencespb.WorkflowMutableState{ChasmNodes: change.UpdatedNodes})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path+".multi", raw, 0600))
 }

@@ -129,8 +129,8 @@ Not ported, so they go to the DLQ:
 - ResetWorkflow checks eligibility. A reset that still needs history replay goes
   to the DLQ. Standby skips both reset and limiter release transfers.
 - TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
-- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer and CHASM
-  tasks. M1 adds callbacks.
+- StateMachineTimer, StateMachineOutbound, ChasmMemoryTimer and CHASM tasks other than Nexus
+  callbacks of workflows. A standby cluster has no executor for those either. M1 adds the rest.
 - ArchiveExecution, if the namespace really archives: Rust has no archivers. The
   run then stays, instead of being deleted without an archive.
 
