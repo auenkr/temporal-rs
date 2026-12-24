@@ -224,3 +224,52 @@ impl WorkflowApi {
         Ok(api::RespondWorkflowTaskCompletedResponse::default())
     }
 }
+
+impl WorkflowApi {
+    /// Snapshot the dispatch under the workflow lock. Matching may synchronously
+    /// call RecordWorkflowTaskStarted, so release the lock before the RPC.
+    pub async fn prepare_workflow_transfer(
+        &self,
+        task: &crate::tasks::Task,
+    ) -> Result<Option<temporal_proto::temporal::server::api::matchingservice::v1::AddWorkflowTaskRequest>> {
+        use crate::tasks::TaskKind;
+        use temporal_proto::temporal::server::api::matchingservice::v1::AddWorkflowTaskRequest;
+        let TaskKind::Workflow { task_queue, scheduled_event_id, version, stamp } = &task.kind else {
+            return Err(Error::NotPorted("transfer task kind"));
+        };
+        let shard = self.shard()?;
+        let key = &task.workflow_key;
+        let mut lease = self.running(&shard, key.clone(), None).await?;
+        let state = lease.state().expect("loaded");
+        if !state.namespace().is_active_in(shard.services().clusters.current_cluster_name()) {
+            return Err(Error::unavailable("standby workflow transfer"));
+        }
+        if !workflow_valid(state, *scheduled_event_id, *stamp)
+            || state.execution_info().workflow_task_version != *version {
+            lease.release()?;
+            return Ok(None);
+        }
+        let info = state.execution_info();
+        if state.session_info().is_some() || !info.assigned_build_id.is_empty()
+            || state.effective_versioning_behavior() as i32 != 0 {
+            return Err(Error::NotPorted("session or versioned transfer"));
+        }
+        let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);
+        let request = AddWorkflowTaskRequest {
+            namespace_id: key.namespace_id.clone(),
+            execution: Some(WorkflowExecution {
+                workflow_id: key.workflow_id.clone(),
+                run_id: key.run_id.clone(),
+            }),
+            task_queue: Some(queue),
+            scheduled_event_id: *scheduled_event_id,
+            schedule_to_start_timeout: timeout,
+            clock: Some(VectorClock { clock: task.task_id, ..shard.current_vector_clock() }),
+            priority: info.priority.clone(),
+            stamp: *stamp,
+            ..Default::default()
+        };
+        lease.release()?;
+        Ok(Some(request))
+    }
+}

@@ -1,5 +1,7 @@
 //! The History service lifecycle. The queue implementation is injected so
 //! this builder cannot silently accept workflow writes without dispatch.
+mod transfer;
+use temporal_history::scheduler::Scheduler;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,7 +10,7 @@ use temporal_dynamicconfig::keys;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
 use temporal_history::shard::{
-    Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices,
+    Config, Controller, ShardContext, ShardImplFactory, ShardServices,
 };
 use temporal_history::tasks::CategoryRegistry;
 use temporal_history::workflow::cache::Cache;
@@ -22,13 +24,14 @@ use crate::startup::{Listener, Service, Shared};
 type Rpc = HistoryServiceServer<HistoryHandler>;
 
 struct History {
+    workers: Arc<transfer::Workers>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
     health: HealthReporter,
     routes: Routes,
 }
 
-pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn Service>, String> {
+pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let resolver = shared
         .monitor
         .resolver(ServiceName::History)
@@ -50,6 +53,7 @@ pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn 
     };
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
+    let (workers, queues) = transfer::build(shared)?;
     let factory = WorkflowEngineFactory {
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -105,6 +109,7 @@ pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn 
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter).add_service(Rpc::new(handler));
     Ok(Box::new(History {
+        workers,
         monitor: shared.monitor.clone(),
         controller,
         health,
@@ -123,6 +128,7 @@ impl Service for History {
     }
 
     async fn start(&self) -> Result<(), String> {
+        self.workers.start();
         self.controller.start().map_err(|e| e.to_string())?;
         self.health.set_serving::<Rpc>().await;
         Ok(())
@@ -137,5 +143,6 @@ impl Service for History {
 
     async fn stop(&self) {
         self.controller.stop().await;
+        self.workers.stop().await;
     }
 }
