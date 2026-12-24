@@ -3,3 +3,5 @@
 pub mod deployment;
 pub mod per_namespace;
 pub mod runtime;
+#[cfg(feature = "sdk")]
+pub mod sdk;

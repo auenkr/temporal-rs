@@ -23,6 +23,23 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build SDK activity worker
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build -p temporal-worker --locked --features sdk --example drainage
+
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 40

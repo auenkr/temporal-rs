@@ -1,0 +1,79 @@
+//! Deployment activity registration. Do not poll the shared per-namespace queue until
+//! the remaining activities are implemented: matching routes by queue, not activity type.
+
+use std::{sync::Arc, time::SystemTime};
+
+use anyhow::{Context, ensure};
+use prost::{Message, Name};
+use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
+use temporal_proto::temporal::api::{
+    deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
+};
+use temporal_worker_versioning::{Version, version};
+use temporalio_client::Client;
+use temporalio_common::data_converters::RawValue;
+use temporalio_macros::activities;
+use temporalio_sdk::{Runtime, Worker, WorkerOptions, activities::{ActivityContext, ActivityError}};
+
+struct VersionActivities {
+    client: Client,
+}
+
+fn decode_version(input: RawValue) -> anyhow::Result<Version> {
+    let [payload] = input.payloads.as_slice() else {
+        anyhow::bail!("expected one deployment version");
+    };
+    let encoding = payload.metadata.get(ENCODING).context("missing encoding")?;
+    ensure!(encoding.as_slice() == encoding::PROTO.as_bytes(), "expected binary protobuf");
+    if let Some(name) = payload.metadata.get(MESSAGE_TYPE) {
+        ensure!(name.as_slice() == Version::full_name().as_bytes(), "unexpected message type");
+    }
+    Ok(Version::decode(payload.data.as_slice())?)
+}
+
+fn drainage_result(count: i64) -> RawValue {
+    let info = VersionDrainageInfo {
+        status: if count == 0 {
+            VersionDrainageStatus::Drained
+        } else {
+            VersionDrainageStatus::Draining
+        } as i32,
+        last_changed_time: None,
+        last_checked_time: Some(SystemTime::now().into()),
+    };
+    let mut result = RawValue::empty();
+    let payload = &mut result.payloads[0];
+    payload.metadata.insert(ENCODING.into(), encoding::PROTO.as_bytes().to_vec());
+    payload.metadata.insert(MESSAGE_TYPE.into(), VersionDrainageInfo::full_name().into_bytes());
+    payload.data = info.encode_to_vec();
+    result
+}
+
+#[activities]
+impl VersionActivities {
+    #[activity(name = "GetVersionDrainageStatus")]
+    async fn get_version_drainage_status(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        let version = decode_version(input)?;
+        let id = version::to_string_v32(Some(&version));
+        let query = format!(
+            "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+            id.replace('\'', "''")
+        );
+        let response = self.client.count_workflows(query, Default::default()).await
+            .context("count pinned workflow executions")?;
+        Ok(drainage_result(response.count))
+    }
+}
+
+/// Use a namespace-bound SDK client. The SDK derives activity-only polling from registration.
+pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow::Result<Worker> {
+    ensure!(!queue.starts_with("temporal-sys-") && !queue.is_empty(), "use an isolated queue");
+    let options = WorkerOptions::new(queue)
+        .register_activities(VersionActivities { client: client.clone() })
+        .build();
+    Ok(Worker::new(runtime, client, options)?)
+}
