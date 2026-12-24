@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 
 pub(crate) const BINARY_CHECKSUMS: &str = "BinaryChecksums";
 pub(crate) const BUILD_IDS: &str = "BuildIds";
+pub(crate) const PAUSE_INFO: &str = "TemporalPauseInfo";
 pub(crate) const REPORTED_PROBLEMS: &str = "TemporalReportedProblems";
 pub(crate) const USED_WORKER_DEPLOYMENT_VERSIONS: &str = "TemporalUsedWorkerDeploymentVersions";
 pub(crate) const VERSIONING_BEHAVIOR: &str = "TemporalWorkflowVersioningBehavior";
