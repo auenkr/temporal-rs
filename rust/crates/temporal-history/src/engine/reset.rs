@@ -5,7 +5,6 @@ use super::updates::loader;
 use super::*;
 use crate::queues::TaskError;
 use crate::tasks::{Task, TaskKind};
-use temporal_persistence::types::WorkflowKeyRequest;
 use crate::workflow::external_payloads::ExternalPayloads;
 use crate::workflow::mutable_state::{
     Namespace, NewRun, ResetPoint, Stored, WorkflowEvents, WorkflowMutation,
@@ -23,6 +22,7 @@ use temporal_persistence::manager::history::{
     ForkHistoryBranchRequest, ReadHistoryBranchByBatchResponse, ReadHistoryBranchRequest,
 };
 use temporal_persistence::manager::history_branch::build_garbage_cleanup_info;
+use temporal_persistence::types::WorkflowKeyRequest;
 use temporal_persistence::types::{ConflictResolveWorkflowMode, CreateWorkflowMode};
 use temporal_proto::temporal::api::enums::v1::{
     EventType, ResetReapplyExcludeType as Exclude, ResetReapplyType, ResourceExhaustedCause,
@@ -642,21 +642,32 @@ impl WorkflowApi {
         let (base, other) = if base_run_id == key.run_id {
             (lease, None)
         } else {
-            let base_key = WorkflowKey { run_id: base_run_id.clone(), ..key.clone() };
+            let base_key = WorkflowKey {
+                run_id: base_run_id.clone(),
+                ..key.clone()
+            };
             let base = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 self.any_run(&shard, &base_key, archetype_id),
-            ).await.map_err(|_| ServiceError::deadline_exceeded("auto-reset base lock"))??;
+            )
+            .await
+            .map_err(|_| ServiceError::deadline_exceeded("auto-reset base lock"))??;
             (base, Some(lease))
         };
-        let mut runs = Runs { base, other, current_is_missing: false };
+        let mut runs = Runs {
+            base,
+            other,
+            current_is_missing: false,
+        };
         let base = loaded(&mut runs.base);
         if finish >= base.next_event_id() {
             return Err(Error::NotPorted("auto-reset point outside base history").into());
         }
         let name = namespace.name();
         let request_id = if keys::ENABLE_RESET_WORKFLOW_REQUEST_ID_DEDUPLICATION
-            .get(&self.dynamic).value(name) {
+            .get(&self.dynamic)
+            .value(name)
+        {
             Uuid::new_v4().to_string()
         } else {
             start_request_id(base)
@@ -665,13 +676,21 @@ impl WorkflowApi {
         let reset = Reset {
             point: ResetPoint {
                 base_run_id,
-                last: VersionHistoryItem { event_id: last, version: base.event_version(last)? },
+                last: VersionHistoryItem {
+                    event_id: last,
+                    version: base.event_version(last)?,
+                },
                 version: namespace.failover_version(),
-                allow_pending_children: keys::ALLOW_RESET_WITH_PENDING_CHILDREN.get(&self.dynamic).value(name),
+                allow_pending_children: keys::ALLOW_RESET_WITH_PENDING_CHILDREN
+                    .get(&self.dynamic)
+                    .value(name),
                 reason,
             },
             base: Branch::of(base)?,
-            workflow: WorkflowKey { run_id: Uuid::new_v4().to_string(), ..key.clone() },
+            workflow: WorkflowKey {
+                run_id: Uuid::new_v4().to_string(),
+                ..key.clone()
+            },
             request_id,
             excluded: BTreeSet::new(),
         };

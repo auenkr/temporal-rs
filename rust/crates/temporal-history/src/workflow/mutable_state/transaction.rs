@@ -3,8 +3,8 @@
 //! Persisted workflow roots pass through unchanged. Writes requiring the CHASM runtime are refused.
 
 use temporal_proto::temporal::api::common::v1::Principal;
-use temporal_proto::temporal::api::workflow::v1::ResetPointInfo;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
+use temporal_proto::temporal::api::workflow::v1::ResetPointInfo;
 use temporal_proto::temporal::server::api::persistence::v1::state_machine_tombstone::StateMachineKey;
 use temporal_proto::temporal::server::api::persistence::v1::{
     StateMachineTombstone, StateMachineTombstoneBatch, StorageUsage,
@@ -614,7 +614,10 @@ impl MutableState {
     }
 
     /// The first auto-reset point whose worker binary is now marked as bad.
-    pub(crate) fn auto_reset_point<'a>(&'a self, namespace: &'a Namespace) -> Option<(&'a ResetPointInfo, &'a str)> {
+    pub(crate) fn auto_reset_point<'a>(
+        &'a self,
+        namespace: &'a Namespace,
+    ) -> Option<(&'a ResetPointInfo, &'a str)> {
         let now = self.now();
         let points = self.execution_info.auto_reset_points.iter();
         points.flat_map(|points| &points.points).find_map(|point| {
@@ -624,7 +627,9 @@ impl MutableState {
             if !point.resettable || is_expired {
                 return None;
             }
-            namespace.bad_binary(&point.binary_checksum).map(|info| (point, info.reason.as_str()))
+            namespace
+                .bad_binary(&point.binary_checksum)
+                .map(|info| (point, info.reason.as_str()))
         })
     }
 }
