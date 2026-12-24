@@ -1109,7 +1109,11 @@ async fn describes_schedules() {
     for info in [sentinel(), histories::description()] {
         history.answers.push(describe_method, described(info));
         let result = fixture.handler.describe_schedule(describe()).await;
-        assert_error(result, &ErrorKind::NotFound(Default::default()), "schedule not found");
+        assert_error(
+            result,
+            &ErrorKind::NotFound(Default::default()),
+            "schedule not found",
+        );
     }
 }
 

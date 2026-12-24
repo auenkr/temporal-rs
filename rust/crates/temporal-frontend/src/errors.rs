@@ -162,5 +162,8 @@ mod tests {
 }
 
 pub fn is_not_found(status: &tonic::Status) -> bool {
-    matches!(ServiceError::from(status.clone()).kind(), ErrorKind::NotFound(_))
+    matches!(
+        ServiceError::from(status.clone()).kind(),
+        ErrorKind::NotFound(_)
+    )
 }

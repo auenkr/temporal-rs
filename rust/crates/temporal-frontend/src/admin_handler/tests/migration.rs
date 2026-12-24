@@ -108,7 +108,11 @@ async fn migrates_to_workflows() {
     let error = Err(not_found("schedule not found"));
     let answers = &peers.answers;
     answers.push::<scheduler::MigrateToWorkflowResponse>("migrate_to_workflow", error);
-    assert_error(migrate().await, &ErrorKind::NotFound(Default::default()), "schedule not found");
+    assert_error(
+        migrate().await,
+        &ErrorKind::NotFound(Default::default()),
+        "schedule not found",
+    );
     assert_migrated(&peers, true);
     let error = Err(Status::unavailable("no host"));
     peers.answers.push::<Described>(DESCRIBE, error);
