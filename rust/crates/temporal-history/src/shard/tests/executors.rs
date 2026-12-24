@@ -435,7 +435,9 @@ impl MatchingService for Matching {
 async fn a_rejected_update_leaves_no_trace() {
     use temporal_proto::temporal::api::protocol::v1::Message;
     use temporal_proto::temporal::api::taskqueue::v1::StickyExecutionAttributes;
-    use temporal_proto::temporal::api::update::v1::{Meta, Rejection, Request, outcome::Value};
+    use temporal_proto::temporal::api::update::v1::{
+        Input, Meta, Rejection, Request, outcome::Value,
+    };
 
     let run = Run::start(|_| {}).await;
     let transfer = run.task(Category::TRANSFER, |_| true);
@@ -466,7 +468,10 @@ async fn a_rejected_update_leaves_no_trace() {
                     update_id: "u".into(),
                     identity: "caller".into(),
                 }),
-                input: Some(Default::default()),
+                input: Some(Input {
+                    name: "handler".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -503,11 +508,15 @@ async fn a_rejected_update_leaves_no_trace() {
         };
         run.respond(&task, request).await
     };
-    let (updated, answer) = tokio::join!(
-        Box::pin(run.api.update_workflow_execution(update, &matching)),
-        Box::pin(worker)
-    );
-    let outcome = updated.unwrap().response.unwrap().outcome.unwrap();
+    // Takes `matching` along, so that the worker does not wait for a task after an error.
+    let api = &run.api;
+    let caller = async move {
+        api.update_workflow_execution(update, &matching)
+            .await
+            .unwrap()
+    };
+    let (updated, answer) = tokio::join!(Box::pin(caller), Box::pin(worker));
+    let outcome = updated.response.unwrap().outcome.unwrap();
     assert!(matches!(outcome.value, Some(Value::Failure(_))));
     assert_eq!(answer.reset_history_event_id, first.started_event_id);
     assert_eq!(run.events().await, events);
