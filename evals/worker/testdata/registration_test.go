@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	commonpb "go.temporal.io/api/common/v1"
+	computepb "go.temporal.io/api/compute/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -57,6 +58,10 @@ func (h *registrationHistory) ExecuteMultiOperation(_ context.Context, req *hist
 	}, h.write(req)
 }
 
+func (h *registrationHistory) StartWorkflowExecution(_ context.Context, req *history.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*history.StartWorkflowExecutionResponse, error) {
+	return &history.StartWorkflowExecutionResponse{}, h.write(req)
+}
+
 func TestRustWorkerRegistration(t *testing.T) {
 	out, err := os.Create(os.Getenv("WORKER_REGISTRATION"))
 	if err != nil {
@@ -74,6 +79,13 @@ func TestRustWorkerRegistration(t *testing.T) {
 	for i := range 256 {
 		build := fmt.Sprintf("build:%d.%s", i, strings.Repeat("z", i))
 		queue := fmt.Sprintf("队列/%d", i)
+		var config *computepb.ComputeConfigSummary
+		if i%2 != 0 {
+			config = &computepb.ComputeConfigSummary{}
+		}
+		if err := client.StartWorkerDeploymentVersion(t.Context(), ns, "deployment", build, "deployment workflow parent", fmt.Sprintf("start-%d", i), "modifier", config); err != nil {
+			t.Fatal(err)
+		}
 		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_NEXUS} {
 			if err := client.RegisterTaskQueueWorker(t.Context(), ns, "deployment", build, queue, kind, "matching service"); err != nil {
 				t.Fatal(err)

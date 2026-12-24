@@ -382,7 +382,12 @@ fn start(global: &Parsed, local: &Parsed, env: Env<'_>) -> Outcome {
         return Outcome::fail(stderr, 1);
     }
 
-    let implemented = |service: &str| IMPLEMENTED.iter().any(|name| name.as_str() == service);
+    let implemented = |service: &str| {
+        IMPLEMENTED.iter().any(|name| name.as_str() == service)
+            || (cfg!(feature = "worker-batch")
+                && service == "worker"
+                && env("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some_and(|name| !name.is_empty()))
+    };
     let missing: Vec<&str> = services
         .iter()
         .map(String::as_str)

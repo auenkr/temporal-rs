@@ -24,7 +24,7 @@ use tonic::{
     transport::Channel,
 };
 
-use super::{Call, Chain, Invoke, Reply, telemetry::type_name};
+use super::{Call, Chain, Invoke, Reply};
 use crate::{
     redirection::{API_HEADER, CONTEXT_HEADER, SOURCE_CELL_HEADER, is_global, is_selected},
     request::ApiRequest,
@@ -144,7 +144,7 @@ impl Chain {
             if let Err(error) = &result {
                 CLIENT_REDIRECTION_FAILURES
                     .with(&metrics)
-                    .record_with(1, &[tags::service_error_type(&type_name(error))]);
+                    .record_with(1, &[tags::service_error_type(&error.type_name())]);
             }
         }
         result

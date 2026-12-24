@@ -5,11 +5,12 @@
 //! the current ones in a trailer, and retry once if their numbers were too far off.
 
 use prost::Message;
+use temporal_common::baggage;
 use temporal_dynamicconfig::keys::PartitionScaleAllowedDrift;
 use temporal_proto::temporal::server::api::taskqueue::v1::{
     ClientPartitionCounts, PartitionScaleInfo,
 };
-use tonic::metadata::{MetadataMap, MetadataValue};
+use tonic::metadata::MetadataMap;
 
 use crate::error::{Error, ErrorKind, Result};
 
@@ -43,8 +44,13 @@ impl ClientView {
     }
 }
 
-/// Tells the client the current numbers. Zeros make it use its configuration.
-pub fn set_trailer(trailer: &mut MetadataMap, scale: Option<&PartitionScaleInfo>) {
+/// Tells the client of the current request the current numbers. Zeros make it use its
+/// configuration.
+pub fn send(scale: Option<&PartitionScaleInfo>) {
+    baggage::set_trailer(COUNTS, encode(scale));
+}
+
+fn encode(scale: Option<&PartitionScaleInfo>) -> Vec<u8> {
     let counts = scale.map_or_else(ClientPartitionCounts::default, |scale| {
         ClientPartitionCounts {
             read: scale.read,
@@ -54,8 +60,7 @@ pub fn set_trailer(trailer: &mut MetadataMap, scale: Option<&PartitionScaleInfo>
             backlog_cap: scale.backlog_cap & 0xff,
         }
     });
-    let value = MetadataValue::from_bytes(&counts.encode_to_vec());
-    trailer.insert_bin(COUNTS, value);
+    counts.encode_to_vec()
 }
 
 fn stale(message: &str) -> Error {
@@ -109,6 +114,7 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tonic::metadata::MetadataValue;
 
     fn scale(read: i32, write: i32) -> PartitionScaleInfo {
         PartitionScaleInfo {
@@ -192,7 +198,7 @@ mod tests {
             backlog_cap: 300,
             ..scale(4, 2)
         };
-        set_trailer(&mut map, Some(&info));
+        map.insert_bin(COUNTS, MetadataValue::from_bytes(&encode(Some(&info))));
         map.insert(ESTIMATED_TASKS, "12".parse().unwrap());
         let want = ClientView {
             counts: Some(ClientPartitionCounts {
@@ -205,7 +211,7 @@ mod tests {
         };
         assert_eq!(ClientView::from_headers(&map), want);
 
-        set_trailer(&mut map, None);
+        map.insert_bin(COUNTS, MetadataValue::from_bytes(&encode(None)));
         map.insert(ESTIMATED_TASKS, "-1".parse().unwrap());
         let view = ClientView::from_headers(&map);
         assert_eq!(view.counts, Some(ClientPartitionCounts::default()));
