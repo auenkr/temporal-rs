@@ -205,7 +205,7 @@ pub struct MutableState {
     pending: Pending,
     chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
     new_chasm_root: Option<VersionedTransition>,
-    callback_update: Option<String>,
+    callback_updates: BTreeSet<String>,
     callback_regeneration: bool,
     callback_workflow_task: bool,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
@@ -296,7 +296,7 @@ impl MutableState {
             pending: Pending::default(),
             chasm_nodes: BTreeMap::new(),
             new_chasm_root: None,
-            callback_update: None,
+            callback_updates: BTreeSet::new(),
             callback_regeneration: false,
             callback_workflow_task: false,
             history,
@@ -727,7 +727,7 @@ impl MutableState {
 
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
-        (self.callback_update.is_some() && !self.callback_regeneration)
+        (!self.callback_updates.is_empty() && !self.callback_regeneration)
             || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated

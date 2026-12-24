@@ -761,3 +761,11 @@ callback_multi identifies two callbacks by full URL because destination alone
 is shared. Correlate each URL to its CHASM path, persisted attempt and physical
 task before responding. Require a succeeded sibling and backing-off primary
 before swapping. Verify independent terminal attempts 1 and 2 after reload.
+Multi-callback CHASM transactions check the root, collection and every callback
+before scheduling or external I/O. Go tree.closeTransactionUpdateComponentTasks
+uses offsets starting at one across the transaction, not per callback. Paths
+identify siblings even when Go's map traversal assigns offsets in a different
+order. Only the earliest pure task needs a physical timer. When it fires,
+resume all due callbacks and arm the next unmaterialized deadline atomically.
+The three-callback handoff fixture exercises immediate success, retry success
+and permanent failure after retry, stale tasks and an unknown sibling.

@@ -85,6 +85,9 @@ fn logical(state: &CallbackState, vt: VersionedTransition) -> Result<Logical> {
 }
 
 fn validate_tasks(attrs: &ChasmComponentAttributes, state: &CallbackState) -> Result<()> {
+    if (state.status() == CallbackStatus::BackingOff) != state.next_attempt_schedule_time.is_some() {
+        return Err(unsupported());
+    }
     let (side, pure) = (
         attrs.side_effect_tasks.as_slice(),
         attrs.pure_tasks.as_slice(),
@@ -106,7 +109,7 @@ fn validate_tasks(attrs: &ChasmComponentAttributes, state: &CallbackState) -> Re
 }
 
 impl MutableState {
-    /// One workflow callback per tree. The invocation and its completion are fenced by
+    /// The invocation and its completion are fenced by
     /// the local component incarnation and the logical task's transition and offset.
     /// None means stale, duplicate, or already materialized. No transaction was closed.
     pub fn close_callback_transaction(
@@ -129,51 +132,65 @@ impl MutableState {
     ) -> Result<bool> {
         if (!workflow_task && (self.is_dirty() || self.is_state_dirty()))
             || self.new_chasm_root.is_some()
-            || self.callback_update.is_some()
+            || !self.callback_updates.is_empty()
         {
             return Err(invalid("callback transaction must start clean"));
         }
         let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
         let state = self.checked_callback(key)?;
         let node = self.chasm_nodes[&path].clone();
-        self.apply_callback_event(key, path, event, workflow_task, state, node)
+        let changed = self.apply_callback_event(key, path, event, workflow_task, state, node)?;
+        if changed { self.arm_callback_timer()?; }
+        Ok(changed)
     }
 
     pub(crate) fn checked_callback(&self, key: &str) -> Result<Stored<CallbackState>> {
-        let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
-        let state = self.workflow_callback(key)?.ok_or_else(unsupported)?;
+        self.checked_callbacks()?.remove(key).ok_or_else(unsupported)
+    }
+
+    fn checked_callbacks(&self) -> Result<BTreeMap<String, Stored<CallbackState>>> {
+        let mut callbacks = BTreeMap::new();
         let root = self.chasm_nodes.get("").ok_or_else(unsupported)?;
         let map = self.chasm_nodes.get("Callbacks").ok_or_else(unsupported)?;
-        let node = &self.chasm_nodes[&path];
+
         let root_data: Stored<WorkflowState> =
             Stored::from_blob(root.data.as_ref().ok_or_else(unsupported)?).map_err(invalid)?;
         let plain = ChasmComponentAttributes {
             type_id: workflow_archetype_id(),
             ..Default::default()
         };
-        if self.chasm_nodes.len() != 3
+        if self.chasm_nodes.len() < 3
             || self
                 .chasm_nodes
                 .values()
                 .any(|n| n.metadata.has_unknown_fields())
             || root_data.has_unknown_fields()
-            || state.has_unknown_fields()
             || !matches!(&root.metadata.attributes, Some(Attributes::ComponentAttributes(a)) if a == &plain)
             || !matches!(
                 map.metadata.attributes,
                 Some(Attributes::CollectionAttributes(_))
             )
             || map.data.is_some()
-            || state.attempt < 0
         {
             return Err(unsupported());
         }
-        destination(&state)?;
+        for (path, node) in &self.chasm_nodes {
+            if path.is_empty() || path == "Callbacks" { continue; }
+            let names = temporal_chasm::path::decode(path)?;
+            let [collection, key] = names.as_slice() else { return Err(unsupported()); };
+            if collection != "Callbacks" || key.is_empty() || temporal_chasm::path::encode(&names, true)? != *path {
+                return Err(unsupported());
+            }
+            let state = self.workflow_callback(key)?.ok_or_else(unsupported)?;
+            if state.has_unknown_fields() || state.attempt < 0 { return Err(unsupported()); }
+            destination(&state)?;
         let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
             return Err(unsupported());
         };
         validate_tasks(attrs, &state)?;
-        Ok(state)
+        callbacks.insert(key.clone(), state);
+        }
+        Ok(callbacks)
     }
 
     fn apply_callback_event(
@@ -262,7 +279,7 @@ impl MutableState {
                 if task.physical_task_status != 0 {
                     return Ok(false);
                 }
-                task.physical_task_status = 1;
+                if state.status() == CallbackStatus::Scheduled { task.physical_task_status = 1; }
             }
             _ => return Ok(false),
         }
@@ -274,10 +291,15 @@ impl MutableState {
             last = Some(vt);
             attrs.side_effect_tasks.clear();
             attrs.pure_tasks.clear();
-            match state.status() {
-                CallbackStatus::Scheduled => attrs.side_effect_tasks.push(logical(&state, vt)?),
-                CallbackStatus::BackingOff => attrs.pure_tasks.push(logical(&state, vt)?),
-                _ => {}
+            if matches!(state.status(), CallbackStatus::Scheduled | CallbackStatus::BackingOff) {
+                let mut task = logical(&state, vt)?;
+                task.versioned_transition_offset = self.callback_updates.len() as i64 + 1;
+                if state.status() == CallbackStatus::Scheduled {
+                    attrs.side_effect_tasks.push(task);
+                } else {
+                    task.physical_task_status = 0;
+                    attrs.pure_tasks.push(task);
+                }
             }
             node.data = Some(state.to_blob().map_err(invalid)?);
         }
@@ -301,38 +323,68 @@ impl MutableState {
             };
             self.add_task(self.new_task(time::ZERO, TaskKind::Chasm(Box::new(task))));
         }
-        if let Some(t) = attrs.pure_tasks.first() {
-            let when = time_value(t.scheduled_time.as_ref());
-            self.add_task(self.new_task(when, TaskKind::ChasmPure { archetype_id }));
-        }
         node.metadata.last_update_versioned_transition = last;
         self.chasm_nodes.insert(path.clone(), node);
-        self.callback_update = Some(path);
+        self.callback_updates.insert(path);
         self.callback_regeneration = regenerate;
         Ok(true)
     }
 }
 
 impl MutableState {
-    pub(crate) fn single_callback_key(&self) -> Result<Option<String>> {
-        let Some(path) = self
-            .chasm_nodes
-            .keys()
-            .find(|p| p.starts_with("Callbacks#"))
-        else {
-            return Ok(None);
-        };
-        let names = temporal_chasm::path::decode(path)?;
-        match names.as_slice() {
-            [collection, key] if collection == "Callbacks" => Ok(Some(key.clone())),
-            _ => Err(unsupported()),
+    // Go materializes only the earliest logical pure task across the tree.
+    fn arm_callback_timer(&mut self) -> Result<()> {
+        let next = self.chasm_nodes.iter().filter_map(|(path, node)| {
+            let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else { return None; };
+            let task = attrs.pure_tasks.first()?;
+            let vt = task.versioned_transition.unwrap_or_default();
+            Some((time_value(task.scheduled_time.as_ref()), vt.namespace_failover_version, vt.transition_count, task.versioned_transition_offset, path.clone()))
+        }).min();
+        let Some((when, _, _, _, path)) = next else { return Ok(()); };
+        let node = self.chasm_nodes.get_mut(&path).ok_or_else(unsupported)?;
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else { return Err(unsupported()); };
+        let task = &mut attrs.pure_tasks[0];
+        if task.physical_task_status == 0 {
+            task.physical_task_status = 1;
+            self.callback_updates.insert(path);
+            self.add_task(self.new_task(when, TaskKind::ChasmPure { archetype_id: workflow_archetype_id() }));
         }
+        Ok(())
     }
 
     pub(crate) fn prepare_callback_workflow_task(&mut self) -> Result<()> {
-        if let Some(key) = self.single_callback_key()? {
-            self.stage_callback(&key, CallbackEvent::Schedule, true)?;
+        if !self.chasm_nodes.keys().any(|p| p.starts_with("Callbacks#")) { return Ok(()); }
+        let callbacks = self.checked_callbacks()?;
+        if self.new_chasm_root.is_some() || !self.callback_updates.is_empty()
+            || callbacks.values().any(|cb| cb.status() != CallbackStatus::Standby) {
+            return Err(unsupported());
+        }
+        for (key, cb) in callbacks {
+            let path = temporal_chasm::path::encode(&["Callbacks", &key], true)?;
+            let node = self.chasm_nodes[&path].clone();
+            self.apply_callback_event(&key, path, CallbackEvent::Schedule, true, cb, node)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn resume_callback_timers(&mut self, visibility: Time, now: Time) -> Result<bool> {
+        if self.is_dirty() || self.is_state_dirty() || self.new_chasm_root.is_some() || !self.callback_updates.is_empty() {
+            return Err(invalid("callback transaction must start clean"));
+        }
+        let callbacks = self.checked_callbacks()?;
+        let due = |cb: &CallbackState| cb.next_attempt_schedule_time.as_ref().map(|at| time_value(Some(at)));
+        let earliest = callbacks.values().filter_map(|cb| due(cb)).min();
+        let Some(first) = earliest else { return Ok(false); };
+        if first.timestamp_millis() != visibility.timestamp_millis() { return Ok(false); }
+        if first > now { return Err(Error::unavailable("callback timer not due")); }
+        for (key, cb) in callbacks {
+            if due(&cb).is_none_or(|at| at > now) { continue; }
+            let path = temporal_chasm::path::encode(&["Callbacks", &key], true)?;
+            let node = self.chasm_nodes[&path].clone();
+            let event = CallbackEvent::Resume { attempt: cb.attempt, now };
+            self.apply_callback_event(&key, path, event, false, cb, node)?;
+        }
+        self.arm_callback_timer()?;
+        Ok(!self.callback_updates.is_empty())
     }
 }
