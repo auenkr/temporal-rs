@@ -37,4 +37,7 @@ a Go twin of `functional_host`, which does not exist yet.
 
 ## Results
 
-None yet.
+To recompare artifacts before their seven-day expiry, dispatch with both `go_run` and
+`rust_run`. The PostgreSQL table counts log lines, including the external server logs.
+A single rejected connection can produce several lines. Ordinary RPC connection refusals
+during startup do not indicate PostgreSQL pool exhaustion.

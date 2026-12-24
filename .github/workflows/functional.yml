@@ -10,6 +10,9 @@ on:
       services:
         description: Services that run in Rust, separated by commas
         default: matching
+      rust_run:
+        description: Recompare existing Rust artifacts (also supply go_run)
+        default: ''
       go_run:
         description: ID of a run whose results of the Go services are used again
         default: ''
@@ -34,6 +37,7 @@ env:
 
 jobs:
   build:
+    if: ${{ !inputs.rust_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -142,7 +146,7 @@ jobs:
 
   compare:
     needs: test
-    if: always() && needs.test.result != 'skipped'
+    if: always() && (inputs.rust_run || needs.test.result != 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -152,6 +156,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/results
+          run-id: ${{ inputs.rust_run || github.run_id }}
+          github-token: ${{ github.token }}
+          pattern: ${{ inputs.go_run && 'rust-*' || '*-*' }}
       - if: inputs.go_run
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
