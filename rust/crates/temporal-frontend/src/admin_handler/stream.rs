@@ -45,22 +45,48 @@ impl AdminHandler {
         // Either peer ending the stream stops both directions. Dropping the
         // response also aborts a blocked send and releases the upstream call.
         let output = stream::unfold(
-            (send, call.responses),
-            |(mut send, mut responses)| async move {
+            (send, call.responses, history.clone()),
+            move |(mut send, mut responses, history)| async move {
                 use history::stream_workflow_replication_messages_response::Attributes::Messages;
                 tokio::select! {
                     _ = &mut send => None,
                     item = responses.next() => {
-                        let Ok(response) = item? else { return None };
+                        let response = match item? {
+                            Ok(response) => response,
+                            Err(status) => {
+                                refresh_owner(history.as_ref(), server.shard_id, status).await;
+                                return None;
+                            }
+                        };
                         let Messages(messages) = response.attributes?;
                         let answer = StreamWorkflowReplicationMessagesResponse {
                             attributes: Some(stream_workflow_replication_messages_response::Attributes::Messages(messages)),
                         };
-                        Some((Ok(answer), (send, responses)))
+                        Some((Ok(answer), (send, responses, history)))
                     }
                 }
             },
         );
         Ok(Response::new(Box::pin(output)))
     }
+}
+
+// A streaming failure arrives after the redirector has finished opening the
+// call. A shard-routed unary probe refreshes its owner for the next stream.
+async fn refresh_owner(client: &dyn HistoryClient, shard_id: i32, status: Status) {
+    use temporal_common::error::ErrorKind;
+    if status.code() != tonic::Code::Unavailable
+        && !matches!(ServiceError::from(status).kind(), ErrorKind::ShardOwnershipLost(_))
+    {
+        return;
+    }
+    let request = Request::new(history::DescribeHistoryHostRequest {
+        shard_id,
+        ..Default::default()
+    });
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.describe_history_host(request),
+    )
+    .await;
 }
