@@ -47,7 +47,11 @@ fn started(peers: &Peers) -> (String, String, BatchOperationInput) {
     let input = &start.input.unwrap().payloads[0];
     assert_eq!(input.metadata["encoding"], "json/protobuf");
     let input = json::decode(&input.data, false).unwrap();
-    (start.workflow_id, text(&memo["batch_operation_type"]), input)
+    (
+        start.workflow_id,
+        text(&memo["batch_operation_type"]),
+        input,
+    )
 }
 
 #[tokio::test]

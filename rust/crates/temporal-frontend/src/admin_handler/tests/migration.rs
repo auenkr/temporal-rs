@@ -136,10 +136,7 @@ async fn migrates_to_chasm() {
 
     type Change = fn(&mut MigrateScheduleRequest);
     let cases: [(Change, &str); 5] = [
-        (
-            |r| r.namespace.clear(),
-            "Namespace is not set on request.",
-        ),
+        (|r| r.namespace.clear(), "Namespace is not set on request."),
         (
             |r| r.schedule_id.clear(),
             "ScheduleId is not set on request.",

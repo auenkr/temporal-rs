@@ -361,11 +361,7 @@ mod tests {
                 "TemporalScheduleId = 'my-sched'",
                 "WorkflowId = '{p}my-sched'",
             ),
-            (
-                false,
-                "ScheduleId IS NOT NULL",
-                "WorkflowId is not null",
-            ),
+            (false, "ScheduleId IS NOT NULL", "WorkflowId is not null"),
             (
                 true,
                 "ScheduleId = 'my-sched'",

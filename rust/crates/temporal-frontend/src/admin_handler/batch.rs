@@ -313,7 +313,8 @@ mod tests {
     #[test]
     fn checks_requests() {
         type Change = fn(&mut StartAdminBatchOperationRequest);
-        let terminate = Operation::DelegationOperation(BatchOperationType::TerminateWorkflow.into());
+        let terminate =
+            Operation::DelegationOperation(BatchOperationType::TerminateWorkflow.into());
         validate(&refresh("", true)).unwrap();
         let request = StartAdminBatchOperationRequest {
             operation: Some(terminate),
