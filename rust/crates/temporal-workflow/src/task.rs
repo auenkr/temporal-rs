@@ -613,7 +613,9 @@ impl Run {
         self.new_commands.extend(env.commands.take(true));
         let mut commands = std::mem::take(&mut self.new_commands);
         if let Some(query) = &task.query {
-            return Some(Completion::Query(Box::new(self.options.answer(task, &env, query))));
+            return Some(Completion::Query(Box::new(
+                self.options.answer(task, &env, query),
+            )));
         }
         let mut heartbeat = !wait;
         if let Some(End::Finished(result)) = &execution.ended {

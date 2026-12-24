@@ -83,12 +83,18 @@ impl Shared {
         let activity = match self.registry.find_activity(&info.activity_type) {
             Ok(activity) => activity,
             Err(message) => {
-                return self.respond(&task, &resource, Err(unregistered(message)), false).await;
+                return self
+                    .respond(&task, &resource, Err(unregistered(message)), false)
+                    .await;
             }
         };
         let deadline = Instant::now() + left;
         let name = info.activity_type.clone();
-        let context = ActivityContext { info, cancel: cancel.clone(), heartbeat: Some(heartbeat) };
+        let context = ActivityContext {
+            info,
+            cancel: cancel.clone(),
+            heartbeat: Some(heartbeat),
+        };
         let run = tokio::spawn(activity(context, task.input.take()));
 
         let mut requested = false;
@@ -96,7 +102,9 @@ impl Shared {
             // Ends with the activity, which holds the sender.
             while beats.changed().await.is_ok() {
                 let details = beats.borrow_and_update().clone();
-                requested |= self.beat(&task, &resource, details, interval, &cancel).await;
+                requested |= self
+                    .beat(&task, &resource, details, interval, &cancel)
+                    .await;
                 tokio::time::sleep(interval).await;
             }
             std::future::pending::<()>().await;
@@ -115,7 +123,8 @@ impl Shared {
         if result.is_err() && beats.has_changed().unwrap_or(false) {
             // The next attempt can go on from there.
             let details = beats.borrow_and_update().clone();
-            self.beat(&task, &resource, details, interval, &cancel).await;
+            self.beat(&task, &resource, details, interval, &cancel)
+                .await;
         }
         self.respond(&task, &resource, result, requested).await;
     }
@@ -220,8 +229,11 @@ impl Shared {
                     .map(drop)
             }
             Err(error) => {
-                let failure =
-                    if error.is_canceled() { unexpected_cancel(error) } else { error.into() };
+                let failure = if error.is_canceled() {
+                    unexpected_cancel(error)
+                } else {
+                    error.into()
+                };
                 let request = RespondActivityTaskFailedRequest {
                     task_token,
                     failure: Some(failure),
@@ -234,7 +246,9 @@ impl Shared {
                     ..Default::default()
                 };
                 self.client
-                    .call(request, |mut c, r| async move { c.respond_activity_task_failed(r).await })
+                    .call(request, |mut c, r| async move {
+                        c.respond_activity_task_failed(r).await
+                    })
                     .await
                     .map(drop)
             }
@@ -251,15 +265,27 @@ mod tests {
 
     #[test]
     fn heartbeats_leave_time_before_the_timeout() {
-        assert_eq!(heartbeat_interval(go::Duration::from_secs(10)), Duration::from_secs(8));
-        assert_eq!(heartbeat_interval(go::Duration::from_secs(600)), Duration::from_secs(60));
-        assert_eq!(heartbeat_interval(go::Duration::ZERO), Duration::from_secs(30));
+        assert_eq!(
+            heartbeat_interval(go::Duration::from_secs(10)),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            heartbeat_interval(go::Duration::from_secs(600)),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            heartbeat_interval(go::Duration::ZERO),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
     fn a_cancellation_that_nobody_asked_for_is_a_failure() {
         let failure = unexpected_cancel(Error::canceled(None));
-        assert_eq!(failure.message, "unexpected activity cancel error: canceled");
+        assert_eq!(
+            failure.message,
+            "unexpected activity cancel error: canceled"
+        );
         assert!(failure.cause.is_some());
     }
 }

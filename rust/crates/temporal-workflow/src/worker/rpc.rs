@@ -17,7 +17,10 @@ use temporal_proto::temporal::api::{
 use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status, metadata::MetadataValue, transport::Channel};
 
-use crate::{HistoryPages, task::{SDK_NAME, SDK_VERSION}};
+use crate::{
+    HistoryPages,
+    task::{SDK_NAME, SDK_VERSION},
+};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The frontend refuses polls without a deadline. It answers after a minute.
@@ -31,13 +34,22 @@ pub(super) struct Client(Service);
 
 /// The errors that the Go SDK repeats a call after.
 pub(super) fn is_retryable(error: &ServiceError) -> bool {
-    let codes = [Code::Aborted, Code::ResourceExhausted, Code::Unavailable, Code::Unknown];
+    let codes = [
+        Code::Aborted,
+        Code::ResourceExhausted,
+        Code::Unavailable,
+        Code::Unknown,
+    ];
     codes.contains(&Code::from(error.status().code)) && !is_too_large(error)
 }
 
 pub(super) fn is_too_large(error: &ServiceError) -> bool {
     // From grpc-go, and from tonic.
-    let texts = ["message larger than max", "larger than max (", "message length too large"];
+    let texts = [
+        "message larger than max",
+        "larger than max (",
+        "message length too large",
+    ];
     texts.iter().any(|text| error.message().contains(text))
 }
 
@@ -168,7 +180,9 @@ impl HistoryPages for Pages {
         };
         let response = self
             .client
-            .call(request, |mut c, r| async move { c.get_workflow_execution_history(r).await })
+            .call(request, |mut c, r| async move {
+                c.get_workflow_execution_history(r).await
+            })
             .await
             .map_err(|error| error.to_string())?;
         let mut events = response.history.unwrap_or_default().events;
@@ -176,7 +190,10 @@ impl HistoryPages for Pages {
             events.clear();
             for blob in response.raw_history {
                 if blob.encoding_type() != EncodingType::Proto3 {
-                    return Err(format!("unknown encoding of history: {:?}", blob.encoding_type()));
+                    return Err(format!(
+                        "unknown encoding of history: {:?}",
+                        blob.encoding_type()
+                    ));
                 }
                 let history = History::decode(blob.data).map_err(|error| error.to_string())?;
                 events.extend(history.events);
@@ -206,7 +223,9 @@ mod tests {
     #[test]
     fn calls_are_repeated_after_some_errors() {
         assert!(is_retryable(&Status::unavailable("x").into()));
-        assert!(is_retryable(&Status::resource_exhausted("slow down").into()));
+        assert!(is_retryable(
+            &Status::resource_exhausted("slow down").into()
+        ));
         assert!(!is_retryable(&Status::not_found("x").into()));
         assert!(!is_retryable(&Status::deadline_exceeded("x").into()));
         let large = "grpc: received message larger than max (5 vs. 4)";

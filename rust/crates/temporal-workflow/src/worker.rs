@@ -134,8 +134,10 @@ pub async fn run(
         }) => info?,
     };
     let capabilities = info.capabilities.unwrap_or_default();
-    let describe =
-        DescribeNamespaceRequest { namespace: config.namespace.clone(), ..Default::default() };
+    let describe = DescribeNamespaceRequest {
+        namespace: config.namespace.clone(),
+        ..Default::default()
+    };
     let namespace = tokio::select! {
         () = stop.cancelled() => return Ok(()),
         namespace = client.call(describe, |mut c, r| async move {
@@ -190,11 +192,16 @@ impl Shared {
         // Without help from the server a poll that is under way has to be given up.
         let give_up = CancellationToken::new();
         let mut pollers = JoinSet::new();
-        let (workflows, activities) = (self.registry.has_workflows(), self.registry.has_activities());
+        let (workflows, activities) = (
+            self.registry.has_workflows(),
+            self.registry.has_activities(),
+        );
         if workflows {
             let slots = Arc::new(Semaphore::new(self.config.concurrent_workflow_tasks));
             for _ in 0..self.config.workflow_pollers {
-                let poller = self.clone().poll_workflows(slots.clone(), stop.clone(), give_up.clone());
+                let poller =
+                    self.clone()
+                        .poll_workflows(slots.clone(), stop.clone(), give_up.clone());
                 pollers.spawn(poller);
             }
         }
@@ -202,7 +209,8 @@ impl Shared {
             let slots = Arc::new(Semaphore::new(self.config.concurrent_activities));
             for _ in 0..self.config.activity_pollers {
                 let poller =
-                    self.clone().poll_activities(slots.clone(), stop.clone(), give_up.clone());
+                    self.clone()
+                        .poll_activities(slots.clone(), stop.clone(), give_up.clone());
                 pollers.spawn(poller);
             }
         }
@@ -275,7 +283,10 @@ impl Shared {
         };
         let result = self
             .client
-            .once(request, |mut c, r| async move { c.shutdown_worker(r).await })
+            .once(
+                request,
+                |mut c, r| async move { c.shutdown_worker(r).await },
+            )
             .await;
         if let Err(error) = result
             && !matches!(error.kind(), ErrorKind::Unimplemented)
@@ -303,7 +314,11 @@ impl Shared {
                 normal_name: normal,
             }
         } else {
-            TaskQueue { name: normal, kind: kind as i32, ..Default::default() }
+            TaskQueue {
+                name: normal,
+                kind: kind as i32,
+                ..Default::default()
+            }
         };
         PollWorkflowTaskQueueRequest {
             namespace: self.config.namespace.clone(),
@@ -340,7 +355,11 @@ impl Shared {
             };
             if !self.options.sticky_queue.is_empty() {
                 let backlog = polled.as_ref().map_or(0, |response| {
-                    if response.task_token.is_empty() { 0 } else { response.backlog_count_hint }
+                    if response.task_token.is_empty() {
+                        0
+                    } else {
+                        response.backlog_count_hint
+                    }
                 });
                 lock(&self.balance).done(kind, backlog);
             }
@@ -409,7 +428,10 @@ impl Shared {
 
     fn workflow_task(&self, response: PollWorkflowTaskQueueResponse) -> WorkflowTask {
         let pages = Pages::new(self.client.clone(), &self.config.namespace, &response);
-        WorkflowTask { response, pages: Box::new(pages) }
+        WorkflowTask {
+            response,
+            pages: Box::new(pages),
+        }
     }
 
     async fn process_workflow_task(&self, response: PollWorkflowTaskQueueResponse) {
@@ -421,7 +443,9 @@ impl Shared {
             let cached = if is_query && has_full_history(&task.response) {
                 None
             } else {
-                self.cache.take(&execution.run_id).filter(|run| run.accepts(&task.response))
+                self.cache
+                    .take(&execution.run_id)
+                    .filter(|run| run.accepts(&task.response))
             };
             let keep = cached.is_some() || !is_query;
             let mut run =
@@ -511,14 +535,18 @@ impl Shared {
                 request.cause = cause as i32;
             }
             self.client
-                .call(request, |mut c, r| async move { c.respond_query_task_completed(r).await })
+                .call(request, |mut c, r| async move {
+                    c.respond_query_task_completed(r).await
+                })
                 .await?;
         } else if task.attempt == 1 {
             // Later attempts time out, so that the server and the worker do not spin.
             let mut request = self.options.failed(task, error);
             request.cause = cause as i32;
             self.client
-                .call(request, |mut c, r| async move { c.respond_workflow_task_failed(r).await })
+                .call(request, |mut c, r| async move {
+                    c.respond_workflow_task_failed(r).await
+                })
                 .await?;
         }
         Ok(())
@@ -599,7 +627,11 @@ impl PollRetry {
             tracing::warn!(%error, "Failed to poll for task");
         }
         self.attempts += 1;
-        let initial = Duration::from_millis(if error.is_resource_exhausted() { 1000 } else { 200 });
+        let initial = Duration::from_millis(if error.is_resource_exhausted() {
+            1000
+        } else {
+            200
+        });
         let delay = backoff::exponential(initial, 2.0, self.attempts).min(Duration::from_secs(10));
         tokio::select! {
             () = tokio::time::sleep(backoff::jitter(delay, 0.2).to_std()) => {}
@@ -628,7 +660,10 @@ mod tests {
         assert_eq!(balance.next(), TaskQueueKind::Sticky);
         balance.done(TaskQueueKind::Sticky, 0);
         balance.done(TaskQueueKind::Normal, 7);
-        assert_eq!((balance.normal, balance.sticky, balance.sticky_backlog), (0, 1, 0));
+        assert_eq!(
+            (balance.normal, balance.sticky, balance.sticky_backlog),
+            (0, 1, 0)
+        );
         assert_eq!(balance.next(), TaskQueueKind::Normal);
     }
 
@@ -638,7 +673,11 @@ mod tests {
         let mut retry = PollRetry::default();
         let start = Instant::now();
         loop {
-            if retry.wait(ServiceError::invalid_argument("no"), &stop).await.is_err() {
+            if retry
+                .wait(ServiceError::invalid_argument("no"), &stop)
+                .await
+                .is_err()
+            {
                 break;
             }
             assert!(retry.attempts < 100);
@@ -647,7 +686,10 @@ mod tests {
 
         let mut retry = PollRetry::default();
         for _ in 0..50 {
-            retry.wait(ServiceError::unavailable("gone"), &stop).await.unwrap();
+            retry
+                .wait(ServiceError::unavailable("gone"), &stop)
+                .await
+                .unwrap();
         }
     }
 }

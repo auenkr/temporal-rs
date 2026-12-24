@@ -1,9 +1,6 @@
 //! Workflow runs that wait for their next workflow task.
 
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-};
+use std::{collections::HashMap, sync::Mutex};
 
 use crate::{Run, env::lock};
 
@@ -21,7 +18,10 @@ pub(super) struct Cache {
 
 impl Cache {
     pub fn new(limit: usize) -> Self {
-        Self { limit, runs: Mutex::default() }
+        Self {
+            limit,
+            runs: Mutex::default(),
+        }
     }
 
     pub fn take(&self, run_id: &str) -> Option<Run> {
