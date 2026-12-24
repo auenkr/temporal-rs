@@ -42,9 +42,9 @@ type unfinishedOperation struct {
 	nexus.UnimplementedOperation[string, string]
 }
 
-func (unfinishedOperation) Name() string { return dlqOperation }
+func (*unfinishedOperation) Name() string { return dlqOperation }
 
-func (unfinishedOperation) Start(context.Context, string, nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[string], error) {
+func (*unfinishedOperation) Start(context.Context, string, nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[string], error) {
 	return &nexus.HandlerStartOperationResultAsync{OperationToken: "token"}, nil
 }
 
@@ -108,7 +108,7 @@ func startUnfinishedOperation(ctx context.Context, env *Env) (client.WorkflowRun
 		return nil, nil, fmt.Errorf("create endpoint: %w", err)
 	}
 	service := nexus.NewService(dlqService)
-	if err := service.Register(unfinishedOperation{}); err != nil {
+	if err := service.Register(&unfinishedOperation{}); err != nil {
 		return nil, nil, err
 	}
 	w := worker.New(env.Client, queue, worker.Options{})
