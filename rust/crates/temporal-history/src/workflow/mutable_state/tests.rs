@@ -25,8 +25,10 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     NamespaceConfig, NamespaceDetail, NamespaceInfo,
 };
 
+use temporal_searchattribute::sadefs as attributes;
+
+use super::versioning::decode_keyword_list;
 use super::*;
-use crate::shared::search_attributes::{self as attributes, decode_keyword_list};
 use crate::tasks::TaskKind;
 
 const NOW: Time = match Time::from_timestamp(1_700_000_000, 0) {
@@ -397,7 +399,7 @@ fn retries_are_transient() {
 #[test]
 fn reported_problems() {
     let (mut state, _) = scheduled_run();
-    let name = attributes::REPORTED_PROBLEMS;
+    let name = attributes::TEMPORAL_REPORTED_PROBLEMS;
     for attempt in 1..=5 {
         if attempt > 1 {
             schedule(&mut state, WorkflowTaskType::Normal);

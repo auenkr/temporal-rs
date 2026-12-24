@@ -364,7 +364,7 @@ fn activity() {
     // Kept, because the other cluster sent no retry policy.
     assert_eq!(synced.retry_maximum_attempts, ai.retry_maximum_attempts);
     let search_attributes = &state.execution_info().search_attributes;
-    assert!(search_attributes.contains_key(attributes::PAUSE_INFO));
+    assert!(search_attributes.contains_key(attributes::TEMPORAL_PAUSE_INFO));
     // The search attribute is not counted.
     assert!(drift(&state) < drift_before);
 

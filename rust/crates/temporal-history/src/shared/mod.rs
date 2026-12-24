@@ -3,5 +3,3 @@
 //! `doc/memory/history.md` lists them.
 
 pub mod persistence;
-pub(crate) mod search_attributes;
-pub(crate) mod version_history;

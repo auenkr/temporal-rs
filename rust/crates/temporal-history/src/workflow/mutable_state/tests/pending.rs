@@ -79,7 +79,7 @@ fn assert_pending_size(state: &MutableState) {
     assert_eq!(pending.size(), sizes.iter().sum::<usize>() as i64);
 }
 
-fn size_of_items<'a, T: prost::Message + 'a>(
+fn size_of_items<'a, T: prost::Message + Default + prost::Name + 'a>(
     items: impl Iterator<Item = &'a Stored<T>>,
     key: impl Fn(&T) -> usize,
 ) -> usize {
@@ -281,7 +281,7 @@ fn paused_activity() {
     let ai = state.pending.activity(SCHEDULED).unwrap();
     assert!(ai.paused);
     assert_eq!(ai.stamp, 1);
-    let list = &state.execution_info().search_attributes[attributes::PAUSE_INFO];
+    let list = &state.execution_info().search_attributes[attributes::TEMPORAL_PAUSE_INFO];
     assert_eq!(
         decode_keyword_list(list).unwrap(),
         ["property:activityType=activity"]
@@ -303,7 +303,7 @@ fn paused_activity() {
     ));
     assert_eq!(task.visibility_time, state.now());
     let search_attributes = &state.execution_info().search_attributes;
-    assert!(!search_attributes.contains_key(attributes::PAUSE_INFO));
+    assert!(!search_attributes.contains_key(attributes::TEMPORAL_PAUSE_INFO));
 }
 
 #[test]

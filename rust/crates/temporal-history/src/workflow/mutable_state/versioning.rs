@@ -4,7 +4,8 @@ use temporal_common::enums::GoEnum;
 use temporal_proto::temporal::api::common::v1::{Payload, WorkerVersionStamp};
 use temporal_proto::temporal::api::deployment::v1::{Deployment, WorkerDeploymentVersion};
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewVersioningBehavior, TimeoutType, VersioningBehavior, WorkflowTaskFailedCause,
+    ContinueAsNewVersioningBehavior, IndexedValueType, TimeoutType, VersioningBehavior,
+    WorkflowTaskFailedCause,
 };
 use temporal_proto::temporal::api::workflow::v1::versioning_override::Override;
 use temporal_proto::temporal::api::workflow::v1::{
@@ -14,13 +15,15 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
+use temporal_searchattribute::{
+    Value, decode_value, encode_keyword, encode_keyword_list, sadefs as attributes,
+};
 use temporal_worker_versioning::{overrides, search_attributes, version};
 
 use super::sticky::is_session_activity;
 use super::{MutableState, StickyClearReason};
 use crate::constants::EMPTY_EVENT_ID;
 use crate::error::{Error, Result};
-use crate::shared::search_attributes::{self as attributes, encode_keyword, encode_keyword_list};
 use crate::time::{self, Duration, from_proto_timestamp, to_proto_timestamp};
 use crate::workflow::activity::timer_task_status;
 use crate::workflow::versioning_info;
@@ -288,16 +291,19 @@ impl MutableState {
 
     fn keyword_list(&self, name: &str) -> Result<Vec<String>> {
         self.search_attribute(name)
-            .map_or_else(|| Ok(Vec::new()), attributes::decode_keyword_list)
+            .map_or_else(|| Ok(Vec::new()), decode_keyword_list)
     }
 
     fn keyword(&self, name: &str) -> Result<String> {
         let Some(payload) = self.search_attribute(name) else {
             return Ok(String::new());
         };
-        attributes::decode_keyword(payload)?.ok_or_else(|| {
-            Error::internal(format!("invalid search attribute value stored for {name}"))
-        })
+        match decode_value(payload, IndexedValueType::Keyword, false).map_err(attribute_error)? {
+            Some(Value::String(value)) => Ok(value),
+            _ => Err(Error::internal(format!(
+                "invalid search attribute value stored for {name}"
+            ))),
+        }
     }
 
     pub(super) fn update_versioning_search_attributes(
@@ -321,11 +327,11 @@ impl MutableState {
         max_value_size: usize,
     ) -> Result<bool> {
         let old_build_ids = self.keyword_list(attributes::BUILD_IDS)?;
-        let old_used = self.keyword_list(attributes::USED_WORKER_DEPLOYMENT_VERSIONS)?;
+        let old_used = self.keyword_list(attributes::TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS)?;
         let old_deployment = [
-            self.keyword(attributes::WORKER_DEPLOYMENT)?,
-            self.keyword(attributes::WORKER_DEPLOYMENT_VERSION)?,
-            self.keyword(attributes::VERSIONING_BEHAVIOR)?,
+            self.keyword(attributes::TEMPORAL_WORKER_DEPLOYMENT)?,
+            self.keyword(attributes::TEMPORAL_WORKER_DEPLOYMENT_VERSION)?,
+            self.keyword(attributes::TEMPORAL_WORKFLOW_VERSIONING_BEHAVIOR)?,
         ];
 
         let build_ids = self.add_build_id(&old_build_ids, stamp);
@@ -350,28 +356,28 @@ impl MutableState {
             let keep_first = build_ids
                 .first()
                 .is_some_and(|v| search_attributes::is_unversioned_or_assigned(v));
-            let payload = trimmed_keyword_list(build_ids, keep_first, max_value_size)?;
+            let payload = trimmed_keyword_list(build_ids, keep_first, max_value_size);
             changes.push((attributes::BUILD_IDS, payload));
         }
         if used != old_used {
-            let payload = trimmed_keyword_list(used, false, max_value_size)?;
-            changes.push((attributes::USED_WORKER_DEPLOYMENT_VERSIONS, payload));
+            let payload = trimmed_keyword_list(used, false, max_value_size);
+            changes.push((attributes::TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS, payload));
         }
         if deployment != old_deployment {
             let names = [
-                attributes::WORKER_DEPLOYMENT,
-                attributes::WORKER_DEPLOYMENT_VERSION,
-                attributes::VERSIONING_BEHAVIOR,
+                attributes::TEMPORAL_WORKER_DEPLOYMENT,
+                attributes::TEMPORAL_WORKER_DEPLOYMENT_VERSION,
+                attributes::TEMPORAL_WORKFLOW_VERSIONING_BEHAVIOR,
             ];
             for (name, value) in names.into_iter().zip(deployment) {
                 // An empty payload deletes the search attribute.
                 let payload = match value.as_str() {
                     "" => Payload::default(),
-                    value => encode_keyword(value)?,
+                    value => encode_keyword(value),
                 };
                 if payload.data.len() <= max_value_size {
                     changes.push((name, payload));
-                } else if name == attributes::WORKER_DEPLOYMENT_VERSION {
+                } else if name == attributes::TEMPORAL_WORKER_DEPLOYMENT_VERSION {
                     // Go keeps the old value of the other two.
                     changes.push((name, Payload::default()));
                 }
@@ -433,22 +439,22 @@ impl MutableState {
             }
             None => Vec::new(),
         };
-        if self.keyword_list(attributes::REPORTED_PROBLEMS)? == problems {
+        if self.keyword_list(attributes::TEMPORAL_REPORTED_PROBLEMS)? == problems {
             return Ok(());
         }
-        let payload = encode_keyword_list(&problems)?;
-        self.update_search_attributes([(attributes::REPORTED_PROBLEMS.to_owned(), payload)]);
+        let payload = encode_keyword_list(&problems);
+        self.update_search_attributes([(attributes::TEMPORAL_REPORTED_PROBLEMS.to_owned(), payload)]);
         self.generate_upsert_visibility_task();
         Ok(())
     }
 
     pub(super) fn remove_reported_problems(&mut self) {
         if self
-            .search_attribute(attributes::REPORTED_PROBLEMS)
+            .search_attribute(attributes::TEMPORAL_REPORTED_PROBLEMS)
             .is_some()
         {
             self.execution_info.last_workflow_task_failure = None;
-            let name = attributes::REPORTED_PROBLEMS.to_owned();
+            let name = attributes::TEMPORAL_REPORTED_PROBLEMS.to_owned();
             self.update_search_attributes([(name, Payload::default())]);
             self.generate_upsert_visibility_task();
         }
@@ -496,7 +502,7 @@ impl MutableState {
             .map(|point| point.binary_checksum.clone())
             .filter(|checksum| !checksum.is_empty())
             .collect();
-        let payload = encode_keyword_list(&checksums)?;
+        let payload = encode_keyword_list(&checksums);
         if self.search_attribute(attributes::BINARY_CHECKSUMS) != Some(&payload) {
             self.update_search_attributes([(attributes::BINARY_CHECKSUMS.to_owned(), payload)]);
             self.generate_upsert_visibility_task();
@@ -521,16 +527,29 @@ impl MutableState {
     }
 }
 
+fn attribute_error(error: temporal_searchattribute::Error) -> Error {
+    Error::internal(error.to_string())
+}
+
+/// Null and the empty list are the same.
+pub(super) fn decode_keyword_list(payload: &Payload) -> Result<Vec<String>> {
+    match decode_value(payload, IndexedValueType::KeywordList, false).map_err(attribute_error)? {
+        Some(Value::StringList(values)) => Ok(values),
+        None => Ok(Vec::new()),
+        Some(_) => Err(Error::internal("invalid search attribute value")),
+    }
+}
+
 /// Drops the oldest values until the rest fits. With `keep_first`, the first value goes last.
 fn trimmed_keyword_list(
     mut values: Vec<String>,
     keep_first: bool,
     max_size: usize,
-) -> Result<Payload> {
+) -> Payload {
     loop {
-        let payload = encode_keyword_list(&values)?;
+        let payload = encode_keyword_list(&values);
         if values.is_empty() || payload.data.len() <= max_size {
-            return Ok(payload);
+            return payload;
         }
         values.remove(usize::from(keep_first && values.len() > 1));
     }

@@ -32,6 +32,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use temporal_chasm::transition_history;
 use temporal_common::error::{ErrorKind, ServiceError};
+use temporal_persistence::version_history;
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
@@ -44,6 +45,8 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 };
 
 pub use temporal_namespace::Namespace;
+pub use temporal_persistence::Stored;
+pub use temporal_persistence::manager::execution::{WorkflowEvents, WorkflowMutableState};
 
 pub use self::activities::ActivityStart;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
@@ -63,10 +66,7 @@ use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::persistence::{
-    Stored, WorkflowEvents, WorkflowMutableState, WorkflowMutation, WorkflowSnapshot,
-};
-use crate::shared::version_history;
+pub use crate::shared::persistence::{WorkflowMutation, WorkflowSnapshot};
 use crate::tasks::{Category, Key, Task, WorkflowKey};
 use crate::time::{
     Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
@@ -554,9 +554,9 @@ impl MutableState {
 
     fn current_version_history(&self) -> Result<&VersionHistory> {
         let histories = self.execution_info.version_histories.as_ref();
-        histories
-            .ok_or_else(|| Error::internal("version histories index is out of range."))
-            .and_then(version_history::current)
+        let histories = histories
+            .ok_or_else(|| Error::internal("version histories index is out of range."))?;
+        Ok(version_history::current(histories)?)
     }
 
     pub fn current_branch_token(&self) -> Result<&[u8]> {
@@ -565,7 +565,8 @@ impl MutableState {
 
     /// The version of the cluster that wrote an event of this run.
     pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
-        version_history::event_version(self.current_version_history()?, event_id)
+        let history = self.current_version_history()?;
+        Ok(version_history::event_version(history, event_id)?)
     }
 
     /// The latest state transition, if transition history is enabled.

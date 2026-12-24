@@ -17,7 +17,9 @@ serde = { workspace = true }
 temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
 temporal-namespace = { path = "../temporal-namespace" }
+temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
@@ -25,6 +27,8 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]

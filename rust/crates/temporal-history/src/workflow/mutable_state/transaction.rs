@@ -310,7 +310,7 @@ impl MutableState {
                 namespace_id: info.namespace_id.clone(),
                 workflow_id: info.workflow_id.clone(),
                 run_id: self.execution_state.run_id.clone(),
-                branch_token: branch_token.clone(),
+                branch_token: branch_token.to_vec(),
                 prev_transaction_id: previous,
                 transaction_id,
                 events: batch,

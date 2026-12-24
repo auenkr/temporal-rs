@@ -12,7 +12,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
 use super::close::{complete_workflow, with_namespace};
-use super::pending::{SCHEDULED, last_task, run_with_activity};
+use super::pending::{SCHEDULED, last_task, run_with_activity, start_activity};
 use super::*;
 use TransactionPolicy::{Active, Passive};
 
@@ -188,8 +188,10 @@ fn only_the_active_cluster_adds_events() {
     signal(&mut state);
     let error = ServiceError::namespace_not_active("namespace-id", "active", "standby");
     assert_eq!(
-        state.close_transaction_as_mutation(Active, None),
-        Err(error.into())
+        state
+            .close_transaction_as_mutation(Active, None)
+            .unwrap_err(),
+        error.into()
     );
 }
 
@@ -477,8 +479,10 @@ fn reset_because_of_a_bad_binary() {
     state.execution_info.auto_reset_points = Some(ResetPoints { points });
     let key = NamespaceKey::Id("namespace-id".to_owned());
     assert_eq!(
-        state.close_transaction_as_snapshot(Active, None),
-        Err(Error::NamespaceNotLoaded(key))
+        state
+            .close_transaction_as_snapshot(Active, None)
+            .unwrap_err(),
+        Error::NamespaceNotLoaded(key)
     );
 }
 
@@ -507,4 +511,47 @@ fn slots_of_activities_are_released_at_the_end() {
     };
     let transfer = &mutation.tasks[&Category::TRANSFER];
     assert_eq!(transfer.last().unwrap().kind, expected);
+}
+
+/// A newer server may have written the record. Its fields must survive a change by this one.
+#[test]
+fn unknown_fields_survive_a_transaction() {
+    /// Field 5000 with the value 1.
+    const UNKNOWN: [u8; 4] = [0xc0, 0xb8, 0x02, 0x01];
+
+    fn extend<T: prost::Message + Default + prost::Name>(stored: &mut Stored<T>) {
+        let mut blob = stored.to_blob().unwrap();
+        blob.data.extend(UNKNOWN);
+        *stored = Stored::from_blob(&blob).unwrap();
+        assert!(stored.has_unknown_fields());
+    }
+
+    fn is_kept<T: prost::Message + Default + prost::Name>(stored: &Stored<T>) -> bool {
+        let blob = stored.to_blob().unwrap();
+        blob.data.windows(4).any(|window| window == UNKNOWN)
+    }
+
+    let mut state = run_with_activity(None);
+    let (snapshot, _) = state.close_transaction_as_snapshot(Active, None).unwrap();
+    let mut record = state.to_record();
+    extend(&mut record.execution_info);
+    extend(&mut record.execution_state);
+    extend(record.activity_infos.get_mut(&SCHEDULED).unwrap());
+
+    let mut loaded = MutableState::from_record(
+        Arc::new(TestShard::default()),
+        Settings::default(),
+        Arc::new(local()),
+        record,
+        snapshot.db_record_version,
+    )
+    .unwrap();
+    assert!(!begin(&mut loaded, local()));
+    start_activity(&mut loaded).unwrap();
+    let (mutation, _) = commit(&mut loaded);
+    assert!(is_kept(&mutation.execution_info));
+    assert!(is_kept(&mutation.execution_state));
+    let activity = &mutation.upsert_activity_infos[&SCHEDULED];
+    assert_eq!(activity.request_id, "activity-request");
+    assert!(is_kept(activity));
 }
