@@ -3286,6 +3286,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-worker"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "temporal-common",
+ "temporal-proto",
+ "temporal-searchattribute",
+ "temporal-worker-versioning",
+]
+
+[[package]]
 name = "temporal-worker-versioning"
 version = "0.1.0"
 dependencies = [
