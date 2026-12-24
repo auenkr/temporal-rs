@@ -15,5 +15,9 @@ temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 
+[dev-dependencies]
+prost.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true
