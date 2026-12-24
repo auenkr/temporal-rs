@@ -77,6 +77,12 @@ pub struct ShardImplFactory {
     sequence: AtomicI64,
 }
 
+impl Controller<ShardImplFactory> {
+    pub(crate) fn services(&self) -> &ShardServices {
+        &self.factory.services
+    }
+}
+
 impl ShardImplFactory {
     pub fn new(services: Arc<ShardServices>) -> Self {
         Self {

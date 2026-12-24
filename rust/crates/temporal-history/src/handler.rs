@@ -60,6 +60,36 @@ pub struct HistoryHandler {
 }
 
 impl HistoryHandler {
+    fn describe_host(&self, input: DescribeHistoryHostRequest) -> Result<DescribeHistoryHostResponse> {
+        use temporal_proto::temporal::server::api::namespace::v1::NamespaceCacheInfo;
+        if !input.namespace_id.is_empty() && let Some(execution) = input.workflow_execution {
+            self.controller.shard_of_workflow(&input.namespace_id, &execution.workflow_id)?;
+        } else if input.shard_id > 0 {
+            self.controller.shard(input.shard_id)?;
+        }
+        let (ids, names) = self.controller.services().namespaces.registry_size();
+        let shard_ids = self.controller.shard_ids();
+        Ok(DescribeHistoryHostResponse {
+            shards_number: shard_ids.len() as i32,
+            shard_ids,
+            namespace_cache: Some(NamespaceCacheInfo {
+                items_in_cache_by_id_count: ids,
+                items_in_cache_by_name_count: names,
+            }),
+            address: self.current_host.clone(),
+        })
+    }
+
+    async fn mutable_state(&self, input: GetMutableStateRequest, deadline: Option<crate::time::Time>) -> std::result::Result<GetMutableStateResponse, Status> {
+        if input.namespace_id.is_empty() {
+            return Err(Status::invalid_argument("Namespace not set on request."));
+        }
+        let execution = input.execution.as_ref().ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+        let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+        let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        api.get_mutable_state(input, deadline).await.map_err(|e| self.status(e))
+    }
+
     async fn engine(&self, namespace: &str, workflow: &str) -> Result<Arc<dyn Engine>> {
         self.controller
             .shard_of_workflow(namespace, workflow)?
@@ -99,6 +129,56 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)* $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn describe_history_host(&self, request: Request<DescribeHistoryHostRequest>) -> std::result::Result<Response<DescribeHistoryHostResponse>, Status> {
+                self.describe_host(request.into_inner()).map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn get_shard(&self, request: Request<GetShardRequest>) -> std::result::Result<Response<GetShardResponse>, Status> {
+                let id = request.into_inner().shard_id;
+                let shard = self.controller.services().shard_manager.get_or_create_shard(id, None)
+                    .await.map_err(|e| self.status(e.into()))?;
+                Ok(Response::new(GetShardResponse { shard_info: Some(shard.into_message()) }))
+            }
+
+            async fn close_shard(&self, request: Request<CloseShardRequest>) -> std::result::Result<Response<CloseShardResponse>, Status> {
+                self.controller.close_shard(request.into_inner().shard_id).await;
+                Ok(Response::new(CloseShardResponse {}))
+            }
+
+            async fn get_mutable_state(&self, request: Request<GetMutableStateRequest>) -> std::result::Result<Response<GetMutableStateResponse>, Status> {
+                let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
+                self.mutable_state(request.into_inner(), deadline).await.map(Response::new)
+            }
+
+            async fn poll_mutable_state(&self, request: Request<PollMutableStateRequest>) -> std::result::Result<Response<PollMutableStateResponse>, Status> {
+                let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
+                let input = request.into_inner();
+                let response = self.mutable_state(GetMutableStateRequest {
+                    namespace_id: input.namespace_id,
+                    execution: input.execution,
+                    expected_next_event_id: input.expected_next_event_id,
+                    current_branch_token: input.current_branch_token,
+                    version_history_item: input.version_history_item,
+                    versioned_transition: None,
+                }, deadline).await?;
+                Ok(Response::new(PollMutableStateResponse {
+                    execution: response.execution,
+                    workflow_type: response.workflow_type,
+                    next_event_id: response.next_event_id,
+                    previous_started_event_id: response.previous_started_event_id,
+                    last_first_event_id: response.last_first_event_id,
+                    last_first_event_txn_id: response.last_first_event_txn_id,
+                    task_queue: response.task_queue,
+                    sticky_task_queue: response.sticky_task_queue,
+                    sticky_task_queue_schedule_to_start_timeout: response.sticky_task_queue_schedule_to_start_timeout,
+                    current_branch_token: response.current_branch_token,
+                    version_histories: response.version_histories,
+                    workflow_state: response.workflow_state,
+                    workflow_status: response.workflow_status,
+                    first_execution_run_id: response.first_execution_run_id,
+                }))
+            }
+
             async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
                 let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
@@ -247,7 +327,6 @@ workflow_methods! {
     update_workflow_execution_options UpdateWorkflowExecutionOptionsRequest UpdateWorkflowExecutionOptionsResponse update_request.workflow_execution,
     verify_first_workflow_task_scheduled VerifyFirstWorkflowTaskScheduledRequest VerifyFirstWorkflowTaskScheduledResponse workflow_execution,
     verify_child_execution_completion_recorded VerifyChildExecutionCompletionRecordedRequest VerifyChildExecutionCompletionRecordedResponse parent_execution,
-    get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,
     record_activity_task_started RecordActivityTaskStartedRequest RecordActivityTaskStartedResponse workflow_execution[component_ref],
     start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
     signal_with_start_workflow_execution SignalWithStartWorkflowExecutionRequest SignalWithStartWorkflowExecutionResponse signal_with_start_request,

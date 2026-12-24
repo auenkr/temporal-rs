@@ -1756,7 +1756,7 @@ async fn run_workflow(with_activity: bool) {
         execution: Some(execution.clone()),
         expected_next_event_id: token.started_event_id + 1,
         ..Default::default()
-    }));
+    }, None));
     let finish = Box::pin(api.respond_workflow_task_completed(
         token,
         api::RespondWorkflowTaskCompletedRequest {
