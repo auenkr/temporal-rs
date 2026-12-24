@@ -13,6 +13,7 @@ temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-frontend = { path = "../temporal-frontend" }
+temporal-matching = { path = "../temporal-matching" }
 temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
@@ -21,6 +22,7 @@ temporal-persistence = { path = "../temporal-persistence" }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-validation = { path = "../temporal-validation" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }

@@ -151,7 +151,30 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return fmt.Errorf("set up scenarios: %w", err)
 	}
 	defer env.Close()
-	for _, scenario := range scenarios.All {
+	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_history" {
+		selected = nil
+		for _, scenario := range scenarios.All {
+			if scenario.Name == "workflow_complete" || scenario.Name == "workflow_activity" {
+				selected = append(selected, scenario)
+			}
+		}
+		selected = append(selected, scenarios.MatchingHistoryRestart(impl["matching"], impl["history"]))
+	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_handoff" {
+		selected = []scenarios.Scenario{scenarios.MatchingHandoff(impl["matching"])}
+	}
+	for _, scenario := range selected {
+		focus := os.Getenv("EVALS_SCENARIO")
+		if focus == "matching_tasks" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" {
+			continue
+		}
+		if (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
+			continue
+		}
 		n := iterations
 		if scenario.Once {
 			n = 1

@@ -240,8 +240,8 @@ rate limits, partition scaling decisions, flow control, the matcher with its for
 validator.
 
 Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The traits in
-`client.rs` have no implementation that sends requests yet. Nothing is wired into `temporal-server`. See the M4 row in
+Missing: partition manager lifecycle and routing, engine, RPC handlers. The deployment registration adapter in
+`client/registration.rs` uses the worker request builders. See the M4 row in
 [plan.md](plan.md).
 
 ## Physical queue and partition statistics
@@ -256,3 +256,128 @@ A ramp to unversioned leaves its share on the default queue. The Matching refere
 evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
 PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
 PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.
+
+## Matching service wiring
+
+The server factory in temporal-server/src/services/matching.rs accepts the generated matching
+and history service traits implemented by temporal-client. Supply the shared routed clients from
+the process bean and the worker deployment client. The caller retains ownership of their shutdown.
+MatchingRpc handles forwarding, scaling and user data. HistoryRpc validates tasks and unbinds
+sessions. Forward the caller headers, bound the call by the remaining deadline, and read limiter
+hints from metadata on errors as well as successful responses.
+
+ListTaskQueuePartitions resolves each RPC name directly through matching membership using the
+configured write count per task type. GetBuildIdTaskQueueMapping reads the classic task manager.
+The startup integration test mounts these RPCs on the real internode listener. Keep the CLI
+implementation list unchanged until the partition engine and task dispatch
+are available. All other inbound matching methods still return UNIMPLEMENTED.
+
+After contention, outstanding() excludes redeliveries from an owner that finished a task but
+lost its lease before writing the ack. The approximate count can also hit zero before all
+readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such tasks on the
+next lease. Use the final owner's draining signal, then check the count and reopen with both
+implementations to verify that neither receives tasks.
+
+## Shared clients and registration
+
+Use Shared.matching() for the raw matching client and Shared.clients.history() with the history
+retry policy. Shared owns shutdown. The server factory accepts the visibility manager used for
+new deployment counts. Incomplete updates must reuse the original ExecuteMultiOperation request
+so a retry on another partition cannot start a second logical update. The Go worker runs the
+deployment workflow. A real deployment registration against that worker remains an integration
+test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
+
+## Matching transport
+
+Go client/clientfactory.go resolves a matching partition with LookupN and passes the host
+address to CreateMatchingGRPCConnection. This direct dial differs from the frontend SDK
+membership target with an empty endpoint. Use the common transport fix tracked by M5 for
+empty authorities. Matching accepts gzip on the server and the startup test sends compressed
+metadata requests. A real Go caller against the Rust listener still needs a swap evaluation.
+
+## Activity starts
+
+HistoryRpc::record_activity_task_started maps task data, dispatch revision, limiter refs and poll
+identity to history. Generate the request ID once before invoking the retrying history client.
+Use a one-second cap for sync match and ten seconds for backlog tasks, bounded by the poll.
+The routed history client selects the workflow shard or decodes the CHASM component reference.
+client::activity::poll_response returns the Go token format, including the attempt stamp only on
+component tasks and a non-nil schedule-to-close timeout for older scheduled events. The reference
+job compares 2,000 encoded responses with Go's real matching builder. The inbound add and poll
+RPCs still need a partition manager and completion handling before a Rust matching swap.
+## Partition ownership
+
+PartitionEngine keeps one manager per PartitionKey. Resolve a miss before locking and reread the
+cached namespace under the lock. A delayed callback must compare manager identity before removal.
+Count a single-session sticky partition once per namespace, using integer division of the global
+cap by at least one member. Failed builds and failed initialization must free admission. The
+manager's start method only signals background tasks and must not reenter the map. Recheck the
+route after propagation delay and retain ownership on lookup failure. A concrete partition manager,
+membership scheduling and RPC dispatch still need to use this registry.
+
+After deployment routing, apply build_id_route for legacy task directives. Compatibility sets
+spool on the default queue. A build ID redirect changes only the dispatch queue. Forwarded
+requests take the source partition's destination and cannot spool again.
+
+### Production task dispatch candidate
+
+On worker/m4-production (fde652f plus the shared client and partition work), the
+Matching process uses Shared.matching() and Shared.clients.history(). The Go
+cluster checks temporal.api.workflowservice.v1.MatchingService for health.
+Register that alias as well as the actual server service name. The manual Evals
+selection matching_tasks compares workflow_complete and workflow_activity
+with fresh Go peers. The default remains all scenarios.
+
+The initial scope is unversioned workflow and activity queues. Session and
+versioned dispatch, deployment visibility counts, remote concurrency slots,
+autoscaling, query and Nexus still need integration. Treat this as a candidate
+until the Go-peer runs return evidence.
+
+### Matching restart probe
+
+Use the matching_handoff Evals selection on PostgreSQL. Start a workflow on
+a unique queue with no poller. Observe exactly one allocated task in tasks
+or tasks_v2 and compare its decoded contents after changing the Matching
+binary. A real SDK worker then receives a token for that run and completes it.
+Check the scheduled and started event IDs, attempt, and single completion in
+Go History. Run both directions, and use two Go restarts for the baseline.
+
+### First mixed production evidence and paired restart
+
+Actions 51513518923 at 2752f0b passed workflow_complete and workflow_activity
+on Go and in both Rust Matching runs (one iteration each). No h2 override
+was needed. A separate wip/m4-history branch includes cef0027 from History.
+The matching_history selection retains the individual and joint matrix,
+restarts both processes on a pending task, checks executable identity,
+the shard range increase, allocated task contents and worker token, then
+rereads all five ordered events and the completion payload through History.
+
+Actions 51514350580 job 159203032601 at bb48a34 verified both directions
+twice. PostgreSQL retained one identical AllocatedTaskInfo in each takeover.
+The SDK intercepted a workflow poll token whose namespace and execution
+matched the stored task, scheduled event 2, started event 3 and attempt 1.
+Rust PIDs 18460 and 18922 were checked against the release executable.
+The handoff uses a new queue for each direction so a previous poller cannot
+consume the task before its replacement starts. The all-Go control restarts
+Matching twice. This probe covers unversioned workflow tasks.
+
+The all-Go baseline of 51516494095 restarted History at shard range 1→2
+before the worker polled. It produced two pending allocations for a single
+scheduled event. A History takeover can replay an unacknowledged transfer.
+The paired probe therefore verifies every row's execution, scheduled event,
+namespace and stamp and requires the original allocation to survive exactly.
+It also counts SDK poll deliveries and checks a single start and completion.
+The Matching-only probe still requires exactly one row.
+
+Replay evidence uses the Go transfer_queue_task_executor_base.go
+pushWorkflowTask contract. Clock.Clock is the transfer task ID and Clock.ShardId
+selects its shard. Before restarting History, read that exact transfer_tasks
+row and decode TransferTaskInfo. The normal transfer ack interval is 30s,
+so a persisted transfer can outlive the first successful AddWorkflowTask and
+be picked up again by the new shard owner. Extra matching rows without that
+proof fail. Compare the complete TaskInfo including clock and priority, with
+Matching's own creation timestamp removed and expiry expressed as TTL. The
+original allocation must remain byte-equivalent after decoding. Keep the SDK
+worker polling and require zero rows for this run in tasks and tasks_v2
+within 110s, then check one delivery and one history start and completion.
+The default Matching ack interval is 60s and deletion interval is 15s.

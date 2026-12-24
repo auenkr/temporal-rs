@@ -21,3 +21,46 @@ pub struct Services {
     pub metrics: Handler,
     pub time: Arc<dyn TimeSource>,
 }
+
+/// Process dependencies supplied by server startup, including the routed service clients.
+pub struct ServiceParts {
+    pub namespaces: Arc<Registry>,
+    pub current_cluster: Arc<str>,
+    pub tasks: Arc<temporal_persistence::manager::task::TaskManager>,
+    pub fair_tasks: Arc<temporal_persistence::manager::task::TaskManager>,
+    pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
+    pub history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    pub deployments: Arc<dyn DeploymentClient>,
+    pub metrics: Handler,
+}
+
+/// A node shares one matching client across task forwarding and user data requests.
+pub struct NodeServices {
+    pub history: Arc<crate::client::HistoryRpc>,
+    pub queues: Arc<Services>,
+    pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
+    pub user_data_client: Arc<dyn crate::client::UserDataClient>,
+}
+
+impl NodeServices {
+    pub fn new(parts: ServiceParts) -> Self {
+        let matching = Arc::new(crate::client::MatchingRpc(parts.matching));
+        let history = Arc::new(crate::client::HistoryRpc(parts.history));
+        Self {
+            history: history.clone(),
+            user_data_store: parts.tasks.clone(),
+            user_data_client: matching.clone(),
+            queues: Arc::new(Services {
+                namespaces: parts.namespaces,
+                current_cluster: parts.current_cluster,
+                task_store: parts.tasks,
+                fair_task_store: parts.fair_tasks,
+                matching,
+                history,
+                deployments: parts.deployments,
+                metrics: parts.metrics,
+                time: Arc::new(crate::clock::RealTimeSource),
+            }),
+        }
+    }
+}
