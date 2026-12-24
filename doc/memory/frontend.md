@@ -967,3 +967,11 @@ all ten dispatch cases, callback outcomes and the Go → Rust → Go swap.
 Actions 51662568894 passed on 7fb15879 with M1 c06edbb7 and Rust History
 taking over pending callbacks. The Rust code on dda055b9 is identical
 to fb991cad, which passed the check job of 51662366066.
+
+Official Rust SDK 1.4.0 passed with the Nexus Frontend changes on
+wip/m5-nexus-sdk at 546f64a3 in 51662621709. This combines dda055b9
+with M4 3d10e1f8. Only Frontend changed between the two runs on the
+existing gRPC address. Duplicate start preserved the run ID, missing
+query returned NotFound, query returned 3, result was 7 and replay
+passed. M4 also passed 51662461112 independently. No server correction
+was indicated by these cases. This does not test Nexus over the SDK.
