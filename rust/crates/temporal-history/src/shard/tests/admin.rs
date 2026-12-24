@@ -10,7 +10,7 @@ use super::*;
 use crate::error::Error;
 
 impl Run {
-    async fn describe(
+    pub(super) async fn describe(
         &self,
         skip_force_reload: bool,
         run_id: &str,

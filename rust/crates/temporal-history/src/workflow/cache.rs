@@ -348,6 +348,15 @@ impl Lease {
         };
         state.record_write(&written);
         effects.0.apply();
+        self.notify();
+        Ok(self)
+    }
+
+    /// Wakes the callers that wait for events of the run, after a write.
+    pub(crate) fn notify(&self) {
+        let Some(state) = &self.context.state else {
+            return;
+        };
         let workflow = state.workflow_key();
         if self.notifier.has_subscribers(&workflow) {
             let info = state.execution_info();
@@ -363,7 +372,6 @@ impl Lease {
                 transition_history: info.transition_history.clone(),
             });
         }
-        Ok(self)
     }
 
     /// Install a newly persisted run or a record loaded under this lock.

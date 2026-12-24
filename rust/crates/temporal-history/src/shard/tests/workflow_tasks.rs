@@ -56,7 +56,7 @@ fn invalid_timer() -> Command {
     command(CommandType::StartTimer, attributes)
 }
 
-fn activity(retry_policy: Option<ProtoRetryPolicy>) -> Command {
+pub(super) fn activity(retry_policy: Option<ProtoRetryPolicy>) -> Command {
     let attributes = ScheduleActivityTaskCommandAttributes {
         activity_id: "a".into(),
         activity_type: Some(ActivityType {
@@ -126,7 +126,9 @@ impl Run {
     }
 
     fn last_transfer(&self) -> Task {
-        self.host.store.tasks(Category::TRANSFER).pop().unwrap()
+        let mut tasks = self.host.store.tasks(Category::TRANSFER);
+        tasks.retain(|task| task.workflow_key.run_id == self.execution.run_id);
+        tasks.pop().unwrap()
     }
 
     fn token(&self) -> Token {

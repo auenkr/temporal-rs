@@ -354,10 +354,14 @@ impl MutableState {
         for event in events {
             found.add_event(event)?;
         }
+        self.add_external_payloads(&found);
+        Ok(())
+    }
+
+    pub(crate) fn add_external_payloads(&mut self, found: &ExternalPayloads) {
         let stats = self.execution_info.execution_stats.get_or_insert_default();
         stats.external_payload_count += found.count;
         stats.external_payload_size += found.size;
-        Ok(())
     }
 
     fn stamp_principal(&mut self, closed: &mut ClosedTransaction, principal: &Principal) {

@@ -35,7 +35,7 @@ impl Outcome {
     }
 }
 
-fn is_not_found(error: &Error) -> bool {
+pub(super) fn is_not_found(error: &Error) -> bool {
     match error {
         Error::Persistence(PersistenceError::NotFound(_)) => true,
         Error::Service(error) => error.code() == Code::NotFound,

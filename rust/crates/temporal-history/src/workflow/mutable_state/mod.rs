@@ -16,6 +16,7 @@ mod pause;
 mod rebuild;
 mod refresh;
 mod replication;
+mod reset;
 mod start;
 mod state_sync;
 mod sticky;
@@ -56,6 +57,7 @@ pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
+pub use self::reset::ResetPoint;
 pub use self::sticky::StickyClearReason;
 pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
@@ -608,7 +610,7 @@ impl MutableState {
     }
 
     /// The version of the cluster that wrote an event of this run.
-    pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
+    pub(crate) fn event_version(&self, event_id: i64) -> Result<i64> {
         let history = self.current_version_history()?;
         Ok(version_history::event_version(history, event_id)?)
     }

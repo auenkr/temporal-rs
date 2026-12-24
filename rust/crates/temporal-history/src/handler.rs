@@ -236,6 +236,7 @@ workflow_methods! {
     record_workflow_task_started RecordWorkflowTaskStartedRequest RecordWorkflowTaskStartedResponse workflow_execution,
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,
     is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution[component_ref],
+    reset_workflow_execution ResetWorkflowExecutionRequest ResetWorkflowExecutionResponse reset_request.workflow_execution,
     reset_sticky_task_queue ResetStickyTaskQueueRequest ResetStickyTaskQueueResponse execution,
     remove_signal_mutable_state RemoveSignalMutableStateRequest RemoveSignalMutableStateResponse workflow_execution,
 }

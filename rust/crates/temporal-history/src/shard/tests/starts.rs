@@ -82,7 +82,7 @@ impl Run {
         self.commands(&token, vec![complete]).await.unwrap();
     }
 
-    async fn types(&self) -> Vec<EventType> {
+    pub(super) async fn types(&self) -> Vec<EventType> {
         types(&self.history().await)
     }
 }

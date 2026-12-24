@@ -5,6 +5,7 @@ mod context;
 mod controller;
 mod queues;
 mod race;
+mod reset;
 mod starts;
 mod workflow_tasks;
 
@@ -118,11 +119,14 @@ impl Rows {
     // A rejected task may evict the run. A subsequent read must see the
     // committed mutation, including removed activities and the next task.
     fn apply_mutation(&mut self, change: &types::WorkflowMutation) {
-        let Some(row) = self.snapshot.as_mut().filter(|row| {
+        let is_changed = |row: &types::WorkflowSnapshot| {
             row.namespace_id == change.namespace_id
                 && row.workflow_id == change.workflow_id
                 && row.run_id == change.run_id
-        }) else {
+        };
+        let is_current = self.snapshot.as_ref().is_some_and(is_changed);
+        let mut runs = self.snapshot.iter_mut().chain(&mut self.previous_runs);
+        let Some(row) = runs.find(|row| is_changed(row)) else {
             return;
         };
         row.execution_info.clone_from(&change.execution_info);
@@ -155,6 +159,9 @@ impl Rows {
             .retain(|key| !change.delete_signal_requested_ids.contains(key));
         row.signal_requested_ids
             .extend(change.upsert_signal_requested_ids.iter().cloned());
+        if !is_current {
+            return;
+        }
         if change.clear_buffered_events {
             self.buffered_events.clear();
         }
@@ -420,14 +427,39 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ConflictResolveWorkflowExecutionRequest,
     ) -> StoreResult<()> {
-        let tasks = request.reset_workflow_snapshot.tasks.clone();
+        let base = &request.reset_workflow_snapshot;
+        let new = request.new_workflow_snapshot.iter();
+        let current = request.current_workflow_mutation.iter();
+        let tasks = base.tasks.clone().into_iter();
+        let tasks = tasks
+            .chain(new.flat_map(|new| new.tasks.clone()))
+            .chain(current.flat_map(|current| current.tasks.clone()));
         self.write(
             "conflict_resolve",
             request.shard_id,
             request.range_id,
             tasks,
         )
-        .await
+        .await?;
+        let mut rows = self.rows();
+        for events in [
+            &request.reset_workflow_new_events,
+            &request.new_workflow_new_events,
+            &request.current_workflow_new_events,
+        ] {
+            rows.history.extend_from_slice(events);
+        }
+        let mut runs = rows.previous_runs.iter_mut();
+        if let Some(row) = runs.find(|row| row.run_id == base.run_id) {
+            row.clone_from(base);
+        }
+        if let Some(current) = &request.current_workflow_mutation {
+            rows.apply_mutation(current);
+        }
+        if let Some(new) = &request.new_workflow_snapshot {
+            rows.set_current(new);
+        }
+        Ok(())
     }
 
     async fn set_workflow_execution(
@@ -481,6 +513,13 @@ impl ExecutionStore for FakeStore {
                     && s.run_id == request.run_id
             })
             .ok_or_else(|| PersistenceError::NotFound("run".into()))?;
+        let current = rows.snapshot.as_ref();
+        let is_current = current.is_some_and(|row| row.run_id == request.run_id);
+        let buffered_events = if is_current {
+            rows.buffered_events.clone()
+        } else {
+            Vec::new()
+        };
         Ok(types::GetWorkflowExecutionResponse {
             db_record_version: snapshot.db_record_version,
             state: types::WorkflowMutableState {
@@ -496,7 +535,7 @@ impl ExecutionStore for FakeStore {
                 signal_requested_ids: snapshot.signal_requested_ids.iter().cloned().collect(),
                 chasm_nodes: snapshot.chasm_nodes.clone(),
                 checksum: snapshot.checksum.clone(),
-                buffered_events: rows.buffered_events.clone(),
+                buffered_events,
             },
         })
     }
@@ -603,7 +642,7 @@ impl ExecutionStore for FakeStore {
             .history
             .iter()
             .filter(|batch| {
-                batch.branch_token == request.branch_token
+                batch.branch_info.branch_id == request.branch_id
                     && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)
             })
             .map(|batch| batch.node.clone())
@@ -614,8 +653,9 @@ impl ExecutionStore for FakeStore {
         })
     }
 
+    // The token of the new branch names its ancestors, and reads ask for them.
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {
-        unimplemented!()
+        self.call("fork", |_| Ok(())).await
     }
 
     async fn delete_history_branch(

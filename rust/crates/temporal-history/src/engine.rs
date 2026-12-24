@@ -11,6 +11,7 @@ mod describe;
 mod history;
 mod query;
 pub(crate) mod query_deadline;
+mod reset;
 mod signal;
 mod signal_with_start;
 mod start;
