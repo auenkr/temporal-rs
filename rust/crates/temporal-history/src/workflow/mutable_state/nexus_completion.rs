@@ -61,7 +61,9 @@ impl NodeBackend for Backend<'_> {
         false
     }
     fn update_state_status(&mut self, state: State, status: Status) -> Result<bool, ServiceError> {
-        self.state.update_state_status(state, status).map_err(|error| ServiceError::internal(error.to_string()))
+        self.state
+            .update_state_status(state, status)
+            .map_err(|error| ServiceError::internal(error.to_string()))
     }
     fn add_task(&mut self, task: PhysicalTask) {
         self.tasks.push(task);
@@ -157,18 +159,29 @@ impl MutableState {
         let tasks = backend.tasks;
         for task in tasks {
             let (time, kind) = match task {
-                PhysicalTask::Pure { scheduled_time, archetype_id } =>
-                    (scheduled_time, TaskKind::ChasmPure { archetype_id }),
-                PhysicalTask::SideEffect { category, scheduled_time, destination, info } => {
+                PhysicalTask::Pure {
+                    scheduled_time,
+                    archetype_id,
+                } => (scheduled_time, TaskKind::ChasmPure { archetype_id }),
+                PhysicalTask::SideEffect {
+                    category,
+                    scheduled_time,
+                    destination,
+                    info,
+                } => {
                     let category = match category {
                         SideEffectCategory::Visibility => Category::VISIBILITY,
                         SideEffectCategory::Timer => Category::TIMER,
                         SideEffectCategory::Transfer => Category::TRANSFER,
                         SideEffectCategory::Outbound => Category::OUTBOUND,
                     };
-                    let task_type = registry.task_type(info.type_id).ok_or(Error::NotPorted("unknown CHASM task"))?;
+                    let task_type = registry
+                        .task_type(info.type_id)
+                        .ok_or(Error::NotPorted("unknown CHASM task"))?;
                     let task = Chasm {
-                        category, destination, info: *info,
+                        category,
+                        destination,
+                        info: *info,
                         outbound_task_group: task_type.task_group().to_owned(),
                     };
                     (scheduled_time, TaskKind::Chasm(Box::new(task)))
@@ -177,7 +190,9 @@ impl MutableState {
             self.add_task(self.new_task(time.unwrap_or(crate::time::ZERO), kind));
         }
         if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id()
-            && self.execution_state.state() == State::Completed && self.execution_state_updated {
+            && self.execution_state.state() == State::Completed
+            && self.execution_state_updated
+        {
             let now = self.now();
             self.execution_info.close_time = Some(to_proto_timestamp(now));
             self.add_task(self.delete_history_event_task(now, self.retention()?)?);

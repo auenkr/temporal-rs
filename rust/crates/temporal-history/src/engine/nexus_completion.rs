@@ -12,7 +12,10 @@ impl WorkflowApi {
         completion: ChasmNexusCompletion,
     ) -> Result<()> {
         let workflow = reference.archetype_id == workflow_archetype_id();
-        if !workflow && reference.archetype_id != temporal_chasm::type_id::generate_type_id("nexusoperation.operation") {
+        if !workflow
+            && reference.archetype_id
+                != temporal_chasm::type_id::generate_type_id("nexusoperation.operation")
+        {
             return Err(Error::NotPorted("unsupported CHASM completion archetype"));
         }
         let mut invoked = false;
@@ -22,7 +25,10 @@ impl WorkflowApi {
         let result = self
             .apply_chasm_completion(creation, &completion, &mut invoked)
             .await;
-        if workflow && !invoked && !completion.request_id.is_empty() && result.as_ref().is_err_and(is_not_found)
+        if workflow
+            && !invoked
+            && !completion.request_id.is_empty()
+            && result.as_ref().is_err_and(is_not_found)
         {
             // A reset may have moved the operation. Only the operation request ID
             // can disambiguate reuse of its path after dropping both transitions.
@@ -88,6 +94,15 @@ impl WorkflowApi {
         if workflow {
             return super::callback::persist(lease, shard.as_ref()).await;
         }
-        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 }
