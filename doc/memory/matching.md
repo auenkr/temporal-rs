@@ -353,25 +353,84 @@ from Matching while real RPCs pass on the stock production transport.
 Compared with `handler.go`, `config.go`, `fx.go` and the goroutines of `go/service/matching`, on
 `wip/m4-ownership`. Keep this list current.
 
-RPCs. Every RPC has a Rust handler; these return UNIMPLEMENTED for a part of the requests:
-
-- Polls with session options, and tasks and queries with a session directive.
-- DrainSessionWorkerQueue: only the checks of the request.
+RPCs: every RPC has a Rust handler, and none returns UNIMPLEMENTED for a part of its requests.
 
 Dynamic config that has no effect:
 
-- `matching.fairnessKeyRateLimitCacheSize`, `matching.queryWorkflowTaskTimeoutLogRate`,
-  `matching.throttledLogRPS`, `matching.workerControllerNoPollerHookWindow`, `system.enableDeployments`.
-- `system.visibilityDisableOrderByClause`, `system.visibilityEnableManualPagination`.
+- `matching.throttledLogRPS`: Rust has no throttled logger.
 - Wide events, which need an OTEL logger: `matching.enableWorkerConfigEvents`,
   `matching.enableWorkerMetricsEvents`, `matching.workerMetricsEventInterval`,
   `system.taskQueueUserDataReplicationEvents`.
 
-`matching.maxTaskQueuesInDeployment` is loaded in Go too, but not used there.
+These have no effect in Go's Matching either: `matching.maxTaskQueuesInDeployment` and
+`system.enableDeployments` are loaded but not used, `matching.fairnessKeyRateLimitCacheSize` is only the
+size of a cache that nothing but tests reads, and `system.visibilityDisableOrderByClause` and
+`system.visibilityEnableManualPagination` only change list queries on Elasticsearch, while Matching only
+counts.
 
-Background jobs: the drain of the session queue of an expired worker is missing. The others are ported:
-the scale manager (`scaling.rs`), and `emitLogicalBacklogMetrics`, `updateEphemeralData` and
-`ephemeralDataChanged` (`partition_jobs.rs`).
+Task hooks (`hooks.rs`) are never called. The Go server has no implementation of them either, except in
+tests, and `matching.workerControllerNoPollerHookWindow` is only for them.
+
+Background jobs: all are ported. The latest are the scale manager (`scaling.rs`), and
+`emitLogicalBacklogMetrics`, `updateEphemeralData` and `ephemeralDataChanged` (`partition_jobs.rs`).
+
+## Sessions
+
+`sessions.rs` connects the session parts of the matcher and the backlog with the engine.
+
+- A task with a session directive loads the sticky queue of its worker also if nobody polls it. The worker
+  of several sessions counts as gone if it has not polled for 10 s and DescribeWorker does not find it. An
+  exclusive worker is never checked, but a workflow task makes sure that the queue is assigned to the
+  workflow.
+- DrainSessionWorkerQueue answers at once. Until the drain ends, new tasks get StickyWorkerUnavailable.
+- On a sticky queue whose user data is older than the task, the task stays on its version (`route` in
+  `partition_routing.rs`).
+
+## Errors while a task is added
+
+If a poller gets a new task but history cannot start it, only BusyWorkflow and a flow control limit put the
+task into the backlog. After any other error the caller gets that error, and History adds the task again.
+Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
+stored without trying pollers.
+
+## Settings that change while a partition is loaded
+
+Like Go, a loaded partition subscribes to the two admin dispatch rates and the number of read partitions
+(`RateLimits::follow`) and to `matching.enableFairness` (`Manager::follow_settings`). When its fairness
+changes, it is unloaded, so that the next load uses the other tables and drains the old ones. Rust used to
+read these values only when it loaded the partition. Go's functional tests found it
+(`TestFairnessSuite/TestMigration_*`).
+
+## Found by Go's functional tests
+
+Differences from Go that no unit test, reference case or eval had shown:
+
+- Poller IDs are not unique. The sticky poll of a single-session worker is forwarded to the normal queue
+  with its poller ID, so one host can have two polls with the same ID. Go's map then keeps the later one.
+  Rust refused the second as a duplicate, so no single-session worker could be acquired.
+  `OutstandingPolls` now holds all of them, and a cancellation ends all.
+- A Nexus task is routed with the directive `UseAssignmentRules`. Without a directive it only reached
+  unversioned workers.
+- A task in the backlog of a build ID (assignment rules) is assigned to that build ID, whatever its stored
+  directive says (`info_in_backlog`). Otherwise it is assigned again and may go to a newer build.
+- A pinned activity can wait in the unversioned backlog because no worker of its version had polled for
+  activities. Once one has, the task moves to the backlog of the version (`Manager::add_spooled_task`).
+- Queries of workflows pinned to a drained version without pollers fail at once on the root partition
+  (`check_query_answerable`).
+- A partition that is loaded again right after it was unloaded (`ForceUnloadTaskQueuePartition`, a changed
+  setting) must see the last state of its predecessor. Rust saves it in the background, after the partition
+  has left the map, so the new one could take the lease first. Then the last write failed, finished tasks
+  came back, and the count of the backlog was too high or 0. Each backlog now holds a `LeaseTurn` of its
+  node from before it takes the lease until its last write (`lease_turns.rs`).
+
+## Requests end with their client
+
+tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the
+request, unlike Go, where the context of the request is canceled. After a Frontend stopped, a poll that had
+been forwarded to the root stayed there until its deadline and swallowed the next task: the workflow only
+went on after the workflow task timeout of 10 s. `restart_history` in the evals took 15.4 s instead of 5.4 s
+in about half of the runs, right after `restart_frontend`. `Incoming` in `handler.rs` now cancels the
+`CallContext` when the handler ends or is dropped. Other services need the same for work they spawn.
 
 ## The way of requests to the handler
 

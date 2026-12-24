@@ -15,6 +15,7 @@ use temporal_proto::temporal::api::common::v1::{
 };
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentOptions;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
+use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::session::v1::{SingleSessionOptions, WorkerSessionOptions};
 use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
@@ -1442,6 +1443,27 @@ async fn session_queues_are_drained_without_rate_limit() {
     assert!(!drain.is_finished());
     f.stop.cancel();
     assert!(!drain.await.unwrap());
+}
+
+/// Otherwise the parent would give a task to a worker that is gone.
+#[tokio::test(start_paused = true)]
+async fn forwarded_polls_end_with_the_request() {
+    let mut setup = Setup::new(child());
+    let mut calls = answered_by_test(&mut setup);
+    let f = setup.start().await;
+    settle().await;
+    let idle = f.matcher.data.waiting();
+    let request = call(None);
+    let poll = f.start_poll(PollMetadata::default(), request.clone());
+    let forwarded = recv(&mut calls).await;
+    // The server drops the handler and cancels the request if the client goes away.
+    poll.abort();
+    settle().await;
+    assert!(!forwarded.is_closed());
+    request.canceled.cancel();
+    settle().await;
+    assert!(forwarded.is_closed());
+    assert_eq!(f.matcher.data.waiting(), idle);
 }
 
 #[tokio::test(start_paused = true)]

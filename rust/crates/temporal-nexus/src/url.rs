@@ -314,7 +314,13 @@ impl fmt::Display for Url {
                 // Otherwise the segment would look like a scheme.
                 f.write_str("./")?;
             }
-            f.write_str(&path)?;
+            match path.strip_prefix('/') {
+                // Otherwise the path would look like an authority.
+                Some(rest) if self.omit_host && !has_authority && rest.starts_with('/') => {
+                    write!(f, "%2F{rest}")?;
+                }
+                _ => f.write_str(&path)?,
+            }
         } else {
             f.write_str(&self.opaque)?;
         }
@@ -374,6 +380,9 @@ mod tests {
             ("mailto:a@b", "mailto:a@b"),
             ("a:/b", "a:/b"),
             ("a:///b", "a:///b"),
+            ("a:/%2fb^", "a:%2F/b%5E"),
+            ("a:/%2fb", "a:/%2fb"),
+            ("a:////b", "a:////b"),
             ("a://", "a:"),
             ("a%3Ab é", "./a:b%20%C3%A9"),
             ("../..///../", "../..///../"),

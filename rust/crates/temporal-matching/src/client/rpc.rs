@@ -230,6 +230,16 @@ impl WorkerClient for MatchingRpc {
             .into_inner())
     }
 
+    async fn describe_worker(
+        &self,
+        request: DescribeWorkerRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeWorkerResponse> {
+        Ok(call(request, deadline, |r| self.0.describe_worker(r))
+            .await?
+            .into_inner())
+    }
+
     async fn drain_worker_queue(
         &self,
         request: DrainSessionWorkerQueueRequest,

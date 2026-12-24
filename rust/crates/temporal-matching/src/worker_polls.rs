@@ -1,7 +1,7 @@
 //! Cancels the polls of workers that shut down, so that they do not get tasks anymore.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use temporal_common::cache::{Lru, Options};
@@ -17,21 +17,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::call::CallContext;
 use crate::engine::Engine;
-use crate::error::{Error, Result};
-use crate::lock;
+use crate::error::Result;
+use crate::outstanding::{OutstandingPoll, OutstandingPolls};
 use crate::physical_queue::IO_TIMEOUT;
 use crate::workers::Expired;
 
-#[derive(Default)]
-struct Outstanding {
-    /// By worker instance key and a number of the poll.
-    polls: HashMap<String, HashMap<u64, CancellationToken>>,
-    next: u64,
-}
-
 /// The outstanding polls of each worker, and the workers that shut down recently.
 pub struct WorkerPolls {
-    outstanding: Mutex<Outstanding>,
+    outstanding: OutstandingPolls,
     shut_down: Lru<String, ()>,
 }
 
@@ -42,17 +35,10 @@ impl Default for WorkerPolls {
             ..Default::default()
         };
         Self {
-            outstanding: Mutex::default(),
+            outstanding: OutstandingPolls::default(),
             shut_down: Lru::new(10_000, options),
         }
     }
-}
-
-/// An outstanding poll, until it is dropped.
-pub struct WorkerPoll<'a> {
-    polls: &'a WorkerPolls,
-    worker: &'a str,
-    id: u64,
 }
 
 impl WorkerPolls {
@@ -61,21 +47,8 @@ impl WorkerPolls {
         &'a self,
         worker: &'a str,
         cancel: &CancellationToken,
-    ) -> Option<WorkerPoll<'a>> {
-        let mut outstanding = lock(&self.outstanding);
-        let id = outstanding.next;
-        outstanding.next += 1;
-        outstanding
-            .polls
-            .entry(worker.to_owned())
-            .or_default()
-            .insert(id, cancel.clone());
-        drop(outstanding);
-        let poll = WorkerPoll {
-            polls: self,
-            worker,
-            id,
-        };
+    ) -> Option<OutstandingPoll<'a>> {
+        let poll = self.outstanding.register(worker, cancel);
         // `shut_down` does this in the opposite order, so one of the two sees the other.
         self.shut_down
             .get(&worker.to_owned())
@@ -89,24 +62,7 @@ impl WorkerPolls {
             return 0;
         }
         self.shut_down.put(worker.to_owned(), ());
-        let polls = lock(&self.outstanding).polls.remove(worker);
-        let polls = polls.unwrap_or_default();
-        for cancel in polls.values() {
-            cancel.cancel();
-        }
-        polls.len() as i32
-    }
-}
-
-impl Drop for WorkerPoll<'_> {
-    fn drop(&mut self) {
-        let mut outstanding = lock(&self.polls.outstanding);
-        if let Some(polls) = outstanding.polls.get_mut(self.worker) {
-            polls.remove(&self.id);
-            if polls.is_empty() {
-                outstanding.polls.remove(self.worker);
-            }
-        }
+        self.outstanding.cancel(worker) as i32
     }
 }
 
@@ -276,28 +232,6 @@ impl Engine {
             }
         }
     }
-
-    /// Validates the request. Session queues are not ported, so there is never anything to drain.
-    pub(crate) async fn drain_session_queue(
-        &self,
-        request: DrainSessionWorkerQueueRequest,
-    ) -> Result<()> {
-        let partition = Partition::from_partition_proto(
-            &request.task_queue_partition.unwrap_or_default(),
-            &request.namespace_id,
-        );
-        if partition.sticky_name().is_none() {
-            return Err(Error::invalid_argument(
-                "only a sticky task queue partition can be drained",
-            ));
-        }
-        let queues = &self.services.queues;
-        let namespace = queues.namespaces.by_id(&request.namespace_id).await?;
-        if !namespace.is_active_in(&queues.current_cluster) {
-            return Ok(());
-        }
-        Err(Error::unimplemented("session worker queues"))
-    }
 }
 
 #[cfg(test)]
@@ -318,7 +252,7 @@ mod tests {
         assert_eq!(polls.shut_down("a"), 0);
         assert!(polls.register("a", &tokens[3]).is_none());
         drop((second, other));
-        assert!(lock(&polls.outstanding).polls.is_empty());
+        assert!(polls.outstanding.is_empty());
         assert_eq!(polls.shut_down(""), 0);
     }
 }

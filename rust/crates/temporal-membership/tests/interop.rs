@@ -860,16 +860,31 @@ async fn real_server() {
     let matching = rust.members("matching").await;
     assert_eq!(matching.into_keys().collect::<Vec<_>>(), ["127.0.0.1:7235"]);
 
-    // Both sides agree on membership in detail, too.
-    let ours = cluster.stats(&rust).await;
+    // Both sides agree on membership in detail, too. The frontend above is another member than the
+    // history host asked here, which may get the gossip about the Rust node later.
     let server = "127.0.0.1:6934";
-    let request = json!({});
-    let limit = Duration::from_secs(5);
-    let stats = cluster
-        .channel
-        .call_json(server, "ringpop", "/admin/stats", &request, limit);
-    let theirs: Value = stats.await.unwrap();
-    assert_eq!(ours["membership"], theirs["membership"]);
+    let start = Instant::now();
+    let ours = loop {
+        let ours = cluster.stats(&rust).await;
+        let request = json!({});
+        let limit = Duration::from_secs(5);
+        let stats = cluster
+            .channel
+            .call_json(server, "ringpop", "/admin/stats", &request, limit);
+        let theirs: Value = stats.await.unwrap();
+        if ours["membership"] == theirs["membership"] {
+            break ours;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no agreement with the history host: {ours} {theirs}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    };
+    println!(
+        "real_server: the history host agrees after {:?}",
+        start.elapsed()
+    );
     assert_eq!(ours["membership"]["members"].as_array().unwrap().len(), 4);
 
     let shards: Vec<_> = all.iter().map(u64::to_string).collect();
