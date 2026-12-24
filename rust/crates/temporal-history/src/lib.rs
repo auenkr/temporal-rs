@@ -12,6 +12,8 @@ pub mod error;
 pub mod events;
 pub mod handler;
 pub mod history_builder;
+pub mod queues;
+pub mod scheduler;
 pub mod shard;
 pub mod tasks;
 pub mod time;

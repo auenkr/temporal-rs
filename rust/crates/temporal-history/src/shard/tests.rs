@@ -2,6 +2,7 @@
 
 mod context;
 mod controller;
+mod queues;
 mod race;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
