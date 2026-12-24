@@ -272,8 +272,8 @@ async fn cancels_abandoned_polls() {
         () = setup.wait_for(|requests| requests.poll_activity.len()) => {}
     }
     // Nothing is left to do for the poll once its tasks end.
-    service.poll_tasks().close();
-    service.poll_tasks().wait().await;
+    setup.handler.poll_tasks().close();
+    setup.handler.poll_tasks().wait().await;
     let requests = lock(&setup.matching.requests);
     let cancel = &requests.cancel_poll[0];
     assert_eq!(cancel.namespace_id, format!("{NAMESPACE}-id"));

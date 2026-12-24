@@ -172,7 +172,7 @@ fn rewrite_expr(expr: &mut Expr, chasm: bool, names: &Names<'_>) -> bool {
             let compare = |right: Box<Expr>| {
                 Box::new(Expr::Comparison {
                     left: Box::new(workflow_id()),
-                    operator: *operator,
+                    operator,
                     right,
                     escape: None,
                 })
