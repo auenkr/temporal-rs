@@ -1,8 +1,8 @@
 //! Preserve the Go workflow root without running component logic. Never rebuild opaque children.
 
+use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_persistence::blob::DataBlob;
 use temporal_persistence::manager::execution::ChasmNode;
-use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmComponentAttributes, ChasmNodeMetadata, chasm_node_metadata::Attributes,
 };

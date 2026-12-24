@@ -23,12 +23,20 @@ fn go_root_handoff() {
     };
     let nodes = BTreeMap::from([(String::new(), node)]);
     let (mut creating, _) = new_run(local(), Settings::default());
-    let (snapshot, _) = creating.close_transaction_as_snapshot(Active, None).unwrap();
+    let (snapshot, _) = creating
+        .close_transaction_as_snapshot(Active, None)
+        .unwrap();
     assert_eq!(snapshot.chasm_nodes, nodes);
     let (mut creating, _) = new_run(local(), Settings::default());
     let (initial, _) = commit(&mut creating);
     assert_eq!(initial.upsert_chasm_nodes, nodes);
     assert!(initial.delete_chasm_nodes.is_empty());
+    let created = initial.upsert_chasm_nodes.into_values().next().unwrap();
+    let created = pb::ChasmNode {
+        metadata: Some(created.metadata.into_message()),
+        data: created.data.map(Into::into),
+    };
+    std::fs::write(format!("{path}.created"), created.encode_to_vec()).unwrap();
     let mut state = load(nodes.clone());
     assert!(!begin(&mut state, local()));
     start(&mut state);

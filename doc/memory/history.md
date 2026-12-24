@@ -641,3 +641,14 @@ its workflow task, then Go read the closed run. That job did not test Go
 writing a Rust-created workflow. The follow-up adds that reverse mutation
 and requires one persisted root, comparing decoded metadata across creators
 and swaps. Keep the original job evidence separate from the new assertions.
+### Default root creation
+
+The Go constructor assigns the root initial transition using namespace
+failover version and count 1 (0 with transition history disabled). Applying
+WorkflowExecutionStarted marks it dirty when EnableChasm and
+EnableCHASMWorkflowRootOnStart are true. Serialize on first close before
+advancing transition history. WorkflowState encodes to an empty Proto3 blob.
+Subsequent ordinary mutations leave the root untouched. The random Go
+historyref world explicitly disables CHASM, so its Rust settings do too.
+The dedicated handoff suite compares initial mutations and snapshots, then
+Go attaches a request ID to the Rust-created tree and reloads the change.
