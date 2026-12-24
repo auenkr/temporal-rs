@@ -705,3 +705,9 @@ Rust reads the exact run and rejects a signal before any write, then Go
 finishes the workflow and delivers the callback. The harness checks payload,
 state, persisted callback success and a post-delivery reload. The default
 production matrix retains its original dynamic config and scenario set.
+
+The callback reload check compares the ordered PostgreSQL CHASM rows for
+the root and callback byte-for-byte across the read-only takeover. A fresh
+shard range and unchanged next event ID exclude a stale host or committed
+signal. After Go delivery, require changed persisted nodes and next ID 6,
+then reread all five events and decode the result on the replacement host.

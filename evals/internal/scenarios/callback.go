@@ -80,6 +80,10 @@ func CallbackHandoff(original string) Scenario {
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
+		open, err := inspectNodes(ctx, id, run, 2)
+		if err != nil {
+			return err
+		}
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
@@ -120,6 +124,13 @@ func CallbackHandoff(original string) Scenario {
 		if err := checkOpen(); err != nil {
 			return err
 		}
+		guarded, err := inspectNodes(ctx, id, run, 2)
+		if err != nil {
+			return err
+		}
+		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != 3 || guarded.next != 3 || open.nodeBytes != guarded.nodeBytes {
+			return fmt.Errorf("callback handoff failed ownership or persisted state check for %s", start.RunId)
+		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
 		}
@@ -156,7 +167,14 @@ func CallbackHandoff(original string) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
-		if err := env.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED, 1); err != nil {
+		closed, err := inspectNodes(ctx, id, run, 2)
+		if err != nil {
+			return err
+		}
+		if closed.next != 6 || closed.nodeBytes == guarded.nodeBytes || closed.epoch <= guarded.epoch {
+			return fmt.Errorf("missing persisted callback transition for %s", start.RunId)
+		}
+		if err := reread(ctx, env.Namespace, id, run, original, closed, want); err != nil {
 			return err
 		}
 		select {
