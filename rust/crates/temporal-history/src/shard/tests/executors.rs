@@ -625,7 +625,6 @@ async fn a_rejected_update_leaves_no_trace() {
                 name: "sticky".into(),
                 ..Default::default()
             }),
-            task_queue: Some(TaskQueue::default()),
             schedule_to_start_timeout: seconds(5),
         }),
         ..Default::default()
