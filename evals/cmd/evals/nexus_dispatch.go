@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -39,6 +41,11 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 		{direct, "", "async", "application/json", "null", "json/plain"},
 		{byID, "/cancel", "cancel", "", "", ""},
 		{direct, "", "error", "application/json", "42", "json/plain"},
+		{byID, "", "handler", "application/json", "42", "json/plain"},
+		{direct, "", "failed", "application/json", "42", "json/plain"},
+		{direct, "", "canceled", "application/json", "42", "json/plain"},
+		{direct, "", "typed", "application/x-protobuf; message-type=echo.Message", "abc", "binary/protobuf"},
+		{byID, "", "unknown", "text/plain; charset=utf-8", "hello", "unknown/nexus-content"},
 	} {
 		call, cancel := context.WithTimeout(ctx, 25*time.Second)
 		req, err := http.NewRequestWithContext(call, http.MethodPost, "http://127.0.0.1:7243"+trial.prefix+"svc/echo"+trial.suffix, strings.NewReader(trial.body))
@@ -86,6 +93,14 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 					done <- fmt.Errorf("unexpected start: %v", input)
 					return
 				}
+				if trial.kind == "handler" {
+					_, err = wf.RespondNexusTaskFailed(call, &workflowservice.RespondNexusTaskFailedRequest{
+						Namespace: ns, Identity: "http-echo", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
+						Failure: &failurepb.Failure{Message: "retry later", FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{Type: "UNAVAILABLE", RetryBehavior: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE}}},
+					})
+					done <- err
+					return
+				}
 				if trial.kind == "error" {
 					_, err = wf.RespondNexusTaskFailed(call, &workflowservice.RespondNexusTaskFailedRequest{
 						Namespace: ns, Identity: "http-echo", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
@@ -99,6 +114,13 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 				}}
 				if trial.kind == "async" {
 					out.Variant = &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "async-token"}}
+				}
+				if trial.kind == "failed" || trial.kind == "canceled" {
+					failure := &failurepb.Failure{Message: "operation " + trial.kind, FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "Example"}}}
+					if trial.kind == "canceled" {
+						failure.FailureInfo = &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}}
+					}
+					out.Variant = &nexuspb.StartOperationResponse_Failure{Failure: failure}
 				}
 				reply.Variant = &nexuspb.Response_StartOperation{StartOperation: out}
 			}
