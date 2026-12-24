@@ -4,8 +4,7 @@ name: Matching
 
 on:
   push:
-    branches: [main, "worker/m4-*"]
-    paths-ignore: ["doc/**", "**.md"]
+    branches: [main, "worker/**"]
   workflow_dispatch:
 
 permissions:
@@ -27,8 +26,7 @@ jobs:
 
   test:
     needs: affected
-    # ci.yml does the same on main.
-    if: needs.affected.outputs.run == 'true' && github.ref != 'refs/heads/main'
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
