@@ -232,7 +232,9 @@ impl NamespaceManager {
                         let started = next.clone();
                         let child = token.clone();
                         let task = tokio::spawn(async move {
-                            runtime.run(ns, started.components, started.plan, child).await
+                            runtime
+                                .run(ns, started.components, started.plan, child)
+                                .await
                         });
                         active = Some((next, token, task));
                     }
