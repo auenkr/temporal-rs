@@ -213,9 +213,7 @@ mod tests {
         drop(dropped);
         assert_eq!(registry.query(&id), Err(missing()));
         let unblocked = QueryCompletion::Unblocked;
-        registry
-            .complete(answered.id(), unblocked.clone())
-            .unwrap();
+        registry.complete(answered.id(), unblocked.clone()).unwrap();
 
         drop(registry);
         assert_eq!(answered.wait().await, unblocked);
