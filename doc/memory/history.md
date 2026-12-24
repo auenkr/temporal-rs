@@ -1135,3 +1135,10 @@ build through Matching. For both pinned and one-time overrides it checks the exa
 rejection and unchanged current run, then the accepted update event and persisted
 override after Go History takes over. It does not exercise delivery to a versioned
 worker, the independent running-workflow options RPC, or inactive-version reactivation.
+
+The reset_reactivation comparison adds a passive recipient at the deployment
+workflow ID. After Go takeover it checks the signal name, identity, empty
+payload and deterministic request IDs for pinned revision 17 and one-time
+revision 18. Draining, duplicate and older revisions must add no signals.
+M4 verified this fixture in 51649560571. A passive recipient cannot show
+whether a deployment worker moves the version from INACTIVE to DRAINING.
