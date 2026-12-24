@@ -72,7 +72,7 @@ func CallbackHandoff(original string) Scenario {
 		start, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: uuid.NewString(),
 			WorkflowType: &commonpb.WorkflowType{Name: "completeWorkflow"},
-			TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
 			CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: server.URL + path}}}},
 		})
 		if err != nil {
