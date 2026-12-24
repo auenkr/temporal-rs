@@ -45,7 +45,7 @@ pub(crate) async fn sync_user_data(
             }
             if let Some(data) = args.upsert_version_data.as_ref() {
                 req.upsert_versions_data
-                    .insert(version.build_id.clone(), data.clone());
+                    .insert(version.build_id.clone(), *data);
             }
         }
         writes.push(async move {
