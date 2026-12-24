@@ -255,7 +255,6 @@ impl Caller<'_> {
                         reset_attempts: operation.reset_attempts,
                         reset_heartbeat: operation.reset_heartbeat,
                         jitter: operation.jitter,
-                        ..Default::default()
                     }
                 );
             }
@@ -287,7 +286,6 @@ impl Caller<'_> {
                         keep_paused: operation.keep_paused,
                         jitter: operation.jitter,
                         restore_original_options: operation.restore_original_options,
-                        ..Default::default()
                     }
                 );
             }
@@ -308,7 +306,6 @@ impl Caller<'_> {
                         update_mask: operation.update_mask.clone(),
                         activity: Some(activity),
                         restore_original: operation.restore_original,
-                        ..Default::default()
                     }
                 );
             }
