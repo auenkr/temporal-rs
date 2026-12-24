@@ -22,8 +22,11 @@ pub fn effective_weight(overrides: &WeightOverrides, priority: Option<&Priority>
     // Zero means the default weight; a negative one makes no sense and is treated the same.
     if weight <= 0.0 {
         1.0
+    } else if weight < MIN_WEIGHT {
+        MIN_WEIGHT
     } else {
-        weight.max(MIN_WEIGHT)
+        // This keeps NaN, as Go does, for which the stride is 1.
+        weight
     }
 }
 
@@ -38,7 +41,7 @@ pub fn stride(weight: f32) -> i64 {
 /// and block keys with a higher weight. Established keys are not affected, because their next pass
 /// is higher than any result of this.
 pub fn dither_pass(hasher: &impl BuildHasher, key: &str, base: i64, inc: i64) -> i64 {
-    base + (hasher.hash_one(key) % inc.max(1) as u64) as i64
+    base.wrapping_add((hasher.hash_one(key) % inc.max(1) as u64) as i64)
 }
 
 /// Applies changes to the overrides. The caller has checked that `set` and `unset` are disjoint.
@@ -101,6 +104,9 @@ mod tests {
         );
         assert_eq!(stride(1.0), 1000);
         assert_eq!(stride(1e9), 1);
+        let nan = effective_weight(&overrides, Some(&priority("b", f32::NAN)));
+        assert!(nan.is_nan());
+        assert_eq!(stride(nan), 1);
     }
 
     #[test]

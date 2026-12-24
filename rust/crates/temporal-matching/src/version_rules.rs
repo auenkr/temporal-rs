@@ -25,7 +25,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     AssignmentRule, RedirectRule, VersioningData,
 };
 
-use crate::clock::{NANOS_PER_SECOND, TimeSource, duration_nanos, unix_nanos};
+use crate::clock::{TimeSource, duration_nanos, unix_nanos};
 use crate::error::{Error, Result};
 use crate::hlc::{self, Clock};
 use crate::version_sets::find_build_id;
@@ -308,10 +308,10 @@ pub fn commit_build_id(
 /// The active rules, with `clock` as the conflict token.
 pub fn timestamped_rules(data: &VersioningData, clock: &Clock) -> GetWorkerVersioningRulesResponse {
     let create_time = |clock: Option<&Clock>| {
-        let nanos = hlc::unix_nanos(Some(clock?));
+        let millis = clock?.wall_clock;
         Some(prost_types::Timestamp {
-            seconds: nanos.div_euclid(NANOS_PER_SECOND),
-            nanos: nanos.rem_euclid(NANOS_PER_SECOND) as i32,
+            seconds: millis.div_euclid(1000),
+            nanos: millis.rem_euclid(1000) as i32 * 1_000_000,
         })
     };
     let assignment_rules = data.assignment_rules.iter();
