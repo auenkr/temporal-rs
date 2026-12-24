@@ -2,7 +2,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use temporal_history::shard::{Engine, EngineFactory, ShardContext, TaskMap};
+use temporal_common::primitives::SYSTEM_NAMESPACE_ID;
+use temporal_history::shard::{AddTasksRequest, Engine, EngineFactory, ShardContext, TaskMap};
+use temporal_history::tasks::{Category, Key, Task, TaskKind, WorkflowKey, serialization};
+use temporal_history::time::{Time, ZERO};
+use temporal_persistence::types::GetHistoryTasksRequest;
 use temporal_server::services::history::{ShardController, shard_controller};
 
 use super::*;
@@ -74,6 +78,54 @@ impl Service for RunningHistory {
     }
 }
 
+/// Use a second connection to read a mixed write, just as a queue reader would.
+async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactory) {
+    let key = WorkflowKey::new(SYSTEM_NAMESPACE_ID, "history-round-trip", uuid::Uuid::new_v4().to_string());
+    let shard = controller.shard_of_workflow(&key.namespace_id, &key.workflow_id).unwrap();
+    let transfer = TaskKind::Workflow {
+        task_queue: "history-round-trip".into(),
+        scheduled_event_id: 2,
+        version: 7,
+        stamp: 3,
+    };
+    let timer = TaskKind::UserTimer { event_id: 5 };
+    let mut tasks = TaskMap::new();
+    for kind in [transfer.clone(), timer.clone()] {
+        let task = Task::new(key.clone(), ZERO, kind);
+        tasks.insert(task.category(), vec![task]);
+    }
+    shard.add_tasks(AddTasksRequest {
+        namespace_id: key.namespace_id.clone(),
+        workflow_id: key.workflow_id.clone(),
+        archetype_id: 0,
+        tasks,
+    }).await.unwrap();
+
+    let reader = managers.execution_manager().unwrap();
+    let immediate_end = shard.queue_exclusive_high_read_watermark(Category::TRANSFER);
+    let timer_end = Key::new(Time::from_timestamp_nanos(i64::MAX), 0);
+    for (category, expected, end) in [
+        (Category::TRANSFER, transfer, immediate_end),
+        (Category::TIMER, timer, timer_end),
+    ] {
+        let result = reader.get_history_tasks(&GetHistoryTasksRequest {
+            shard_id: shard.shard_id(),
+            task_category: category,
+            inclusive_min_task_key: Key::MIN,
+            exclusive_max_task_key: end,
+            batch_size: 10,
+            next_page_token: Vec::new(),
+        }).await.unwrap();
+        assert_eq!(result.tasks.len(), 1);
+        let row = &result.tasks[0];
+        let task = serialization::deserialize(category, &row.blob).unwrap();
+        assert_eq!(task.workflow_key, key);
+        assert_eq!(task.kind, expected);
+        assert_eq!(task.key(), row.key);
+        assert_eq!(task.task_id >> temporal_history::shard::RANGE_SIZE_BITS, shard.range_id());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn history_acquires_and_releases_sqlite_shards() {
     let mut config = config("history-shards");
@@ -112,6 +164,7 @@ async fn history_acquires_and_releases_sqlite_shards() {
         assert_eq!(saved.range_id, shard.range_id());
         assert!(Arc::ptr_eq(first.event_cache(), shard.event_cache()));
     }
+    round_trip_tasks(&controller, &managers).await;
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     assert_eq!(services.engines.stopped.load(Ordering::SeqCst), 4);
