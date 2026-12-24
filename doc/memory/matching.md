@@ -256,3 +256,13 @@ A ramp to unversioned leaves its share on the default queue. The Matching refere
 evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
 PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
 PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.
+
+## Partition ownership
+
+PartitionEngine keeps one manager per PartitionKey. Resolve a miss before locking and reread the
+cached namespace under the lock. A delayed callback must compare manager identity before removal.
+Count a single-session sticky partition once per namespace, using integer division of the global
+cap by at least one member. Failed builds and failed initialization must free admission. The
+manager's start method only signals background tasks and must not reenter the map. Recheck the
+route after propagation delay and retain ownership on lookup failure. A concrete partition manager,
+membership scheduling and RPC dispatch still need to use this registry.
