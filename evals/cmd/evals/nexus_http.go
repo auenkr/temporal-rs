@@ -168,7 +168,17 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 			return nil, err
 		}
 		fmt.Printf("Nexus callback %s %d %q\n", trial.path, resp.StatusCode, body)
-		results = append(results, recordNexusHTTP(resp, body))
+		result := recordNexusHTTP(resp, body)
+		if index == 3 && strings.HasSuffix(os.Getenv("DYNAMIC_CONFIG"), "nexus-chasm.yaml") {
+			// Each side completes a different workflow. Require its own ID in
+			// History's duplicate error before comparing the remaining bytes.
+			const prefix = "workflow not found for ID: "
+			if !strings.Contains(result.Body, prefix+c.run.GetID()+"\"") {
+				return nil, fmt.Errorf("duplicate for %s: %s", c.run.GetID(), body)
+			}
+			result.Body = strings.Replace(result.Body, prefix+c.run.GetID(), prefix+"<workflow>", 1)
+		}
+		results = append(results, result)
 	}
 	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status != 200 || results[3].Status != 404 {
 		return nil, fmt.Errorf("Nexus callback statuses %+v", results)
