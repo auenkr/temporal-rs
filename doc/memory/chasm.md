@@ -292,3 +292,22 @@ cases, a separate invocation in 51595519075 passed the parent three times
 on each side and all 14 callback leaves. The overall comparison still
 failed on 13 metric and trace assertions. The split isolates scheduling
 contention and does not establish metric or trace parity.
+
+## Callback retries with rounded shard timer keys
+
+A physical timer key can follow its logical CHASM deadline. The shard adds
+a millisecond and truncates to millisecond precision, and its queue cursor
+can move the key farther ahead. Compare full timestamps. Reject a key
+earlier than the first pending deadline, and separately require that the
+deadline has arrived. Replaying a consumed key must leave state unchanged.
+
+On 4717b8c8 the rounded-key handoff control failed in Actions 51608692091.
+On 20650370 the same-owner callback_timer control in 51608852139 passed
+on Go but Rust skipped the retry for the entire 15-second observation
+window. Its physical key was 506.711 microseconds after the deadline.
+Switching to Go before the retry falls due can hide this failure.
+
+With d1bf4a16, 51609020844 passed all four handoff tests including stale,
+early, rounded and repeated keys. In 51609015904 callback_timer passed
+16/16 across eight configurations with the original owner persisting
+success before Go takeover.

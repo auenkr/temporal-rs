@@ -472,10 +472,16 @@ fn go_multi_callback_handoff() {
             .is_none()
     );
     assert!(!state.resume_callback_timers(at(119), at(121)).unwrap());
+    let stale = at(120) - chrono::TimeDelta::milliseconds(1);
+    assert!(!state.resume_callback_timers(stale, at(121)).unwrap());
+    assert!(state.resume_callback_timers(at(120), at(119)).is_err());
     for (key, deadline) in [("multi-0", 120), ("multi-2", 130)] {
         assert!(
             state
-                .resume_callback_timers(at(deadline), at(deadline))
+                .resume_callback_timers(
+                    at(deadline) + chrono::TimeDelta::milliseconds(1),
+                    at(deadline)
+                )
                 .unwrap()
         );
         let (change, _) = commit(&mut state);
