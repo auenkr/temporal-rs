@@ -13,17 +13,21 @@ temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-frontend = { path = "../temporal-frontend" }
+temporal-matching = { path = "../temporal-matching" }
 temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-namespace-store = { path = "../temporal-namespace-store" }
+temporal-nexus = { path = "../temporal-nexus" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
-temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-validation = { path = "../temporal-validation" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }
+temporal-worker = { path = "../temporal-worker" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
@@ -32,6 +36,11 @@ tonic-health = "0.14"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+prost = { workspace = true }
+
+[features]
+worker-batch = ["temporal-worker/sdk"]
 
 [lints]
 workspace = true

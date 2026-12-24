@@ -110,6 +110,19 @@ macro_rules! workflow_methods {
                 }).await
             }
 
+            async fn update_workflow_execution(&self, request: Request<UpdateWorkflowExecutionRequest>) -> std::result::Result<Response<UpdateWorkflowExecutionResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, async {
+                    if input.namespace_id.is_empty() {
+                        return Err(Status::invalid_argument("Namespace not set on request."));
+                    }
+                    let execution = input.request.as_ref().and_then(|r| r.workflow_execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                    let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+                    let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                    api.update_workflow_execution(input, self.matching.as_ref()).await.map(Response::new).map_err(|e| self.status(e))
+                }).await
+            }
+
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
                 let input = request.into_inner();
                 let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
@@ -220,8 +233,8 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    delete_workflow_execution DeleteWorkflowExecutionRequest DeleteWorkflowExecutionResponse workflow_execution,
     terminate_workflow_execution TerminateWorkflowExecutionRequest TerminateWorkflowExecutionResponse terminate_request.workflow_execution,
-    update_workflow_execution UpdateWorkflowExecutionRequest UpdateWorkflowExecutionResponse request.workflow_execution,
     poll_workflow_execution_update PollWorkflowExecutionUpdateRequest PollWorkflowExecutionUpdateResponse request.update_ref.workflow_execution,
     describe_mutable_state DescribeMutableStateRequest DescribeMutableStateResponse execution,
     describe_workflow_execution DescribeWorkflowExecutionRequest DescribeWorkflowExecutionResponse request.execution,
@@ -238,5 +251,6 @@ workflow_methods! {
     is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution[component_ref],
     reset_workflow_execution ResetWorkflowExecutionRequest ResetWorkflowExecutionResponse reset_request.workflow_execution,
     reset_sticky_task_queue ResetStickyTaskQueueRequest ResetStickyTaskQueueResponse execution,
+    unbind_session UnbindSessionRequest UnbindSessionResponse execution,
     remove_signal_mutable_state RemoveSignalMutableStateRequest RemoveSignalMutableStateResponse workflow_execution,
 }

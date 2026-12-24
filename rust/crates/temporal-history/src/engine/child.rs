@@ -9,12 +9,12 @@ use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRe
 use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::server::api::workflow::v1::{ParentExecutionInfo, RootExecutionInfo};
 
-fn require_active(state: &MutableState, shard: &dyn ShardContext) -> Result<()> {
+pub(super) fn require_active(state: &MutableState, shard: &dyn ShardContext) -> Result<()> {
     if !state
         .namespace()
         .is_active_in(shard.services().clusters.current_cluster_name())
     {
-        return Err(Error::unavailable("standby child transfer"));
+        return Err(Error::unavailable("standby history task"));
     }
     Ok(())
 }
@@ -130,7 +130,7 @@ fn loader(shard: &dyn ShardContext) -> EventLoader {
     }
 }
 
-async fn persist(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
+pub(super) async fn persist(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
     lease
         .persist(
             shard,
@@ -407,14 +407,14 @@ impl WorkflowApi {
             false,
             terminate.links,
         )?;
-        persist(lease, shard.as_ref()).await?;
+        self.close_terminated(&shard, lease).await?;
         Ok(api::TerminateWorkflowExecutionResponse {})
     }
 
     pub async fn prepare_parent_notification(&self, task: &Task) -> Result<Vec<CloseTransfer>> {
         let TaskKind::CloseExecution {
             version,
-            delete_after_close: false,
+            delete_after_close,
             ..
         } = task.kind
         else {
@@ -435,7 +435,8 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;
-        if state.is_running() || state.close_version()? != version {
+        // A deletion goes on whatever version closed the run.
+        if state.is_running() || (!delete_after_close && state.close_version()? != version) {
             lease.release()?;
             return Ok(Vec::new());
         }

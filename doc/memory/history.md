@@ -835,7 +835,10 @@ A mistake in a command drops all changes (WriteEffects are cancelled), reloads t
 and records WorkflowTaskFailed. From the second attempt on nothing is written, so that
 the task times out, as in Go. Differences from Go, all intended to be closed later:
 
-- Updates without other work schedule a normal instead of a speculative workflow task.
+- Updates that are left when a workflow task completes get a normal instead of a speculative
+  workflow task. `update_workflow_execution` itself uses a speculative one, as Go does.
+- A completion is written only if it has an event, fails or needs a new task. A speculative task
+  whose updates were all rejected leaves no trace.
 - Requests for eager activities are ignored: the activity goes through Matching.
 - Pagination of completions is UNIMPLEMENTED if the namespace enables it.
 - Search attributes of children and continue-as-new are neither unaliased nor validated.
@@ -891,21 +894,20 @@ workflow between Go and the candidate and requires the same exact histories of b
 Its cases: base is current, base is older than a closed or running current run,
 buffered signals, repeated request.
 
-### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands)
+### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands after the merge of 521a0e6f)
 
-Compared service.proto with handler.rs: 27 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 29 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
-1. Activity retry and timeout timers (see above).
-2. Commands: UpsertWorkflowSearchAttributes, SignalExternalWorkflowExecution,
-   RequestCancelExternalWorkflowExecution (the last two also need their transfer
-   tasks, M2 side), Nexus operations.
-3. In respond_workflow_task_completed: eager activities, speculative tasks, pagination.
+1. (Done: activity retry and timeout timers.)
+2. Commands: UpsertWorkflowSearchAttributes, Nexus operations.
+3. In respond_workflow_task_completed: eager activities, pagination. A task that only delivers
+   more updates is normal instead of speculative there.
 4. Start: execute_multi_operation (40), eager start, completion callbacks (see
    "Starts on a workflow ID in use").
-5. delete_workflow_execution (53), force_delete, get_workflow_execution_history_reverse, raw history.
-6. Versioned workflow and activity polls, versioned transfers, sessions,
-   update_workflow_execution_options (74), unbind_session.
+5. force_delete, get_workflow_execution_history_reverse, raw history.
+6. Versioned workflow and activity polls, versioned transfers,
+   update_workflow_execution_options (74).
 7. pause/unpause/reset_activity, update_activity_options, pause/unpause_workflow_execution.
 8. verify_first_workflow_task_scheduled, verify_child_execution_completion_recorded,
    refresh_workflow_tasks, rebuild_mutable_state, poll_mutable_state.
@@ -915,6 +917,6 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 11. Replication: replicate_events_v2, replicate_workflow_state, sync_*, reapply_events,
     import_workflow_execution, stream_workflow_replication_messages, get_*replication*.
 
-Existing methods still refuse: standalone activities, limited polls, speculative task
-timers, cross-namespace, versioned or cron children, continue-as-new of a versioned run
+Existing methods still refuse: standalone activities, limited polls,
+cross-namespace, versioned or cron children, continue-as-new of a versioned run
 to another task queue, update completion callbacks.

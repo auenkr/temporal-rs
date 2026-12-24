@@ -426,6 +426,11 @@ impl Task {
     pub fn reprocess(&self) {
         self.respond(TaskOutcome::Reprocess, Vec::new());
     }
+
+    /// For a task from a backlog that is stored in the backlog of another queue now.
+    pub fn moved(&self) {
+        self.respond(TaskOutcome::Started(Ok(())), Vec::new());
+    }
 }
 
 fn original_create_time(forward_info: Option<&TaskForwardInfo>) -> Option<Timestamp> {

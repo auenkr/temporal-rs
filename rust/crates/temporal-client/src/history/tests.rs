@@ -7,6 +7,10 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     GetDlqTasksRequest, IsActivityTaskValidRequest,
 };
 use temporal_proto::temporal::server::api::replication::v1::ReplicationToken;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::{
+    ConcurrencyServiceBatchRequest, ConcurrencyServiceWaitRequest,
+};
 use tonic::Code;
 
 use super::*;
@@ -106,6 +110,33 @@ async fn routes_to_the_owner_of_the_shard() {
         let response = cluster.client.is_activity_task_valid(Request::new(request));
         response.await.unwrap();
         assert_eq!(cluster.owner(shard).take_subjects(), ["another"]);
+    }
+}
+
+#[tokio::test]
+async fn limiters_belong_to_the_shard_of_their_key() {
+    let cluster = Cluster::start(3).await;
+    for i in 0..30 {
+        let key = format!("wholequeue/{i}/2/0");
+        let owner = cluster.owner(workflow_shard(NAMESPACE, &key, 128));
+        let batch = ConcurrencyServiceBatchRequest {
+            namespace_id: NAMESPACE.into(),
+            key: key.clone(),
+            ..Default::default()
+        };
+        cluster.client.batch(Request::new(batch)).await.unwrap();
+        let wait = ConcurrencyServiceWaitRequest {
+            namespace_id: NAMESPACE.into(),
+            key: key.clone(),
+            ..Default::default()
+        };
+        cluster.client.wait(Request::new(wait)).await.unwrap();
+        let seen: Vec<_> = owner
+            .take()
+            .into_iter()
+            .map(|seen| (seen.method, seen.subject))
+            .collect();
+        assert_eq!(seen, [("Batch", key.clone()), ("Wait", key)]);
     }
 }
 

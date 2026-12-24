@@ -8,6 +8,7 @@ use crate::workflow::mutable_state::{
 };
 use crate::workflow::update::AbortReason;
 use prost::Message as _;
+use std::collections::HashSet;
 use temporal_common::enums::GoEnum;
 use temporal_dynamicconfig::keys;
 use temporal_persistence::PersistenceError;
@@ -257,6 +258,7 @@ impl WorkflowApi {
                 buffered,
                 activity_canceled: false,
                 next: None,
+                children: HashSet::new(),
             };
             let result = Box::pin(commands.run(&request.commands)).await;
             buffered = commands.buffered;
@@ -369,19 +371,27 @@ impl WorkflowApi {
         } else {
             AbortReason::WorkflowCompleted
         });
-        let write = next.map_or(
-            Write::Update(UpdateWorkflowMode::UpdateCurrent),
-            Write::ContinueAsNew,
-        );
-        let persisted = lease
-            .persist(
-                shard.as_ref(),
-                write,
-                TransactionPolicy::Active,
-                None,
-                effects,
-            )
-            .await;
+        // Without an event there were no commands: the worker only rejected the updates of a
+        // speculative task, and nothing of that is written.
+        let must_persist = completed.is_some() || failure.is_some() || needs_task;
+        let persisted = if must_persist {
+            let write = next.map_or(
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                Write::ContinueAsNew,
+            );
+            lease
+                .persist(
+                    shard.as_ref(),
+                    write,
+                    TransactionPolicy::Active,
+                    None,
+                    effects,
+                )
+                .await
+        } else {
+            effects.0.apply();
+            Ok(lease)
+        };
         let mut lease = match persisted {
             Err(Error::Persistence(PersistenceError::TransactionSizeLimit(message))) => {
                 self.terminate_oversized(&shard, key, &message).await?;
@@ -428,7 +438,7 @@ impl WorkflowApi {
         started.sticky_execution_enabled = true;
         lease.release()?;
         let history = History {
-            events: super::tasks::read_history(shard.as_ref(), &started).await?,
+            events: super::tasks::read_history(shard.as_ref(), &started, true).await?,
         };
         response.new_workflow_task = Some(poll_response(&key, &started, history));
         response.started_response = Some(started);

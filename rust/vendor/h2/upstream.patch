@@ -1,0 +1,90 @@
+diff --git a/src/server.rs b/src/server.rs
+index 772b25c..e72245d 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1704,17 +1704,28 @@ impl proto::Peer for Peer {
+         // Convert the URI
+         let mut parts = uri::Parts::default();
+ 
+-        // A request translated from HTTP/1 must not include the :authority
+-        // header
+         if let Some(authority) = pseudo.authority {
+             let maybe_authority = uri::Authority::from_maybe_shared(authority.clone().into_inner());
+-            parts.authority = Some(maybe_authority.or_else(|why| {
+-                malformed!(
++            parts.authority = match maybe_authority {
++                Ok(parsed) => Some(parsed),
++                // grpc-go's membership resolver has an empty endpoint. Do not
++                // reinterpret Host, accept invalid nonempty values or change CONNECT.
++                Err(why) if authority.is_empty()
++                    && b.method_ref() == Some(&Method::POST)
++                    && fields.get("content-type").is_some_and(|v| v == "application/grpc")
++                    && !fields.contains_key("host") => {
++                    static FIRST: std::sync::Once = std::sync::Once::new();
++                    FIRST.call_once(|| {
++                        tracing::warn!(%why, "h2 decoded empty :authority on gRPC POST; treating it as absent");
++                    });
++                    None
++                }
++                Err(why) => malformed!(
+                     "malformed headers: malformed authority ({:?}): {}",
+                     authority,
+                     why,
+-                )
+-            })?);
++                ),
++            };
+         }
+ 
+         // A :scheme is required, except CONNECT.
+diff --git a/Cargo.toml b/Cargo.toml
+index eaa57d1..0685741 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -29,15 +29,6 @@ stream = []
+ # depends on this feature.
+ unstable = []
+ 
+-[workspace]
+-members = [
+-    "tests/h2-fuzz",
+-    "tests/h2-tests",
+-    "tests/h2-support",
+-    "util/genfixture",
+-    "util/genhuff",
+-]
+-
+ [dependencies]
+ atomic-waker = "1.0.0"
+ futures-core = { version = "0.3", default-features = false }
+@@ -51,30 +42,3 @@ fnv = "1.0.5"
+ slab = "0.4.2"
+ indexmap = { version = "2", features = ["std"] }
+ 
+-[dev-dependencies]
+-
+-# Fuzzing
+-quickcheck = { version = "1.0.3", default-features = false }
+-rand = "0.8.4"
+-
+-# HPACK fixtures
+-hex = "0.4.3"
+-walkdir = "2.3.2"
+-serde = "1.0.0"
+-serde_json = "1.0.0"
+-
+-# Examples
+-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net"] }
+-env_logger = { version = "0.10", default-features = false }
+-tokio-rustls = "0.26"
+-webpki-roots = "1"
+-
+-[lints.rust]
+-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+-
+-[package.metadata.docs.rs]
+-features = ["stream"]
+-
+-[[bench]]
+-name = "main"
+-harness = false

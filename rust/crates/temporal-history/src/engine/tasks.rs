@@ -8,7 +8,9 @@ use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_proto::temporal::api::common::v1::WorkflowType;
 use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
 use temporal_proto::temporal::api::history::v1::{History, HistoryEvent};
+use temporal_proto::temporal::api::session::v1::SessionInfo;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 
 /// `CreateRecordWorkflowTaskStartedResponse`, without the history. Marks the updates as sent.
 pub(super) fn started_response(
@@ -19,8 +21,11 @@ pub(super) fn started_response(
     resend_updates: bool,
 ) -> Result<api::RecordWorkflowTaskStartedResponse> {
     let info = state.execution_info();
-    let transient = state
-        .is_transient_workflow_task()
+    // A write may have turned a speculative task into a normal one with events.
+    let is_speculative = state
+        .pending_workflow_task()
+        .is_some_and(|task| task.kind == WorkflowTaskType::Speculative);
+    let transient = (state.is_transient_workflow_task() || is_speculative)
         .then(|| state.transient_workflow_task_info(&task, identity));
     let registry = state.query_registry();
     let queries = registry
@@ -55,16 +60,17 @@ pub(super) fn started_response(
     })
 }
 
-/// The events that a worker needs for a task: those after its cached state on a sticky queue,
+/// The events that a worker needs for a task: those after its cached state if it `has_cache`,
 /// otherwise all. Call it without the workflow lock.
 pub(super) async fn read_history(
     shard: &dyn ShardContext,
     started: &api::RecordWorkflowTaskStartedResponse,
+    has_cache: bool,
 ) -> Result<Vec<HistoryEvent>> {
     let mut read = ReadHistoryBranchRequest {
         shard_id: shard.shard_id(),
         branch_token: started.branch_token.to_vec(),
-        min_event_id: if started.sticky_execution_enabled {
+        min_event_id: if has_cache {
             started.previous_started_event_id + 1
         } else {
             1
@@ -121,6 +127,7 @@ impl WorkflowApi {
             )
             .into());
         }
+        super::session::check_worker(state, &poll)?;
         let task = if task.started_event_id != EMPTY_EVENT_ID {
             if task.request_id != req.request_id {
                 return Err(ServiceError::task_already_started("Workflow").into());
@@ -139,42 +146,48 @@ impl WorkflowApi {
             {
                 return Err(Error::NotPorted("versioned or limited workflow dispatch"));
             }
-            if state.is_sticky_task_queue_set()
-                && poll
-                    .task_queue
-                    .as_ref()
-                    .is_none_or(|queue| queue.name != state.execution_info().sticky_task_queue)
-            {
-                state.clear_sticky_task_queue(StickyClearReason::StartedOffStickyQueue);
-            }
+            super::session::check_queue(state, &poll)?;
+            let session_info = super::session::worker_queue(&poll)
+                .filter(|(queue, _)| !queue.is_empty())
+                .map(|(queue, exclusive_worker)| SessionInfo {
+                    exclusive_worker,
+                    worker_queue: queue.to_owned(),
+                });
             let (_, task) = state.add_workflow_task_started(WorkflowTaskStart {
                 scheduled_event_id: req.scheduled_event_id,
                 request_id: req.request_id,
-                task_queue: poll.task_queue,
+                task_queue: poll.task_queue.clone(),
+                session_info,
                 identity: poll.identity.clone(),
                 redirect_info: req.build_id_redirect_info,
                 target_deployment_version: req.target_deployment_version,
                 target_revision_number: req.task_dispatch_revision_number,
-                worker_control_queue: poll.worker_control_task_queue,
+                worker_control_queue: poll.worker_control_task_queue.clone(),
                 too_many_updates: updates.suggest_continue_as_new(),
                 ..Default::default()
             })?;
-            lease = lease
-                .persist(
-                    shard.as_ref(),
-                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                    TransactionPolicy::Active,
-                    None,
-                    WriteEffects::default(),
-                )
-                .await?;
+            let is_bound_anew = super::session::bind(state, &poll)?;
+            // A speculative task stays in memory if its start changed nothing else.
+            if task.kind != WorkflowTaskType::Speculative || is_bound_anew || state.is_dirty() {
+                lease = lease
+                    .persist(
+                        shard.as_ref(),
+                        Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                        TransactionPolicy::Active,
+                        None,
+                        WriteEffects::default(),
+                    )
+                    .await?;
+            }
             task
         };
         let (state, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
         // A replay or a new attempt gets the updates again.
         let mut response = started_response(state, updates, task, &poll.identity, true)?;
+        let has_cache =
+            response.sticky_execution_enabled && !super::session::has_no_cache(state, &poll);
         lease.release()?;
-        let events = read_history(shard.as_ref(), &response).await?;
+        let events = read_history(shard.as_ref(), &response, has_cache).await?;
         response.history = Some(History { events });
         Ok(response)
     }
@@ -248,11 +261,8 @@ impl WorkflowApi {
             return Ok(None);
         }
         let info = state.execution_info();
-        if state.session_info().is_some()
-            || !info.assigned_build_id.is_empty()
-            || state.effective_versioning_behavior() as i32 != 0
-        {
-            return Err(Error::NotPorted("session or versioned transfer"));
+        if !info.assigned_build_id.is_empty() || state.effective_versioning_behavior() as i32 != 0 {
+            return Err(Error::NotPorted("versioned transfer"));
         }
         let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);
         let request = AddWorkflowTaskRequest {
@@ -261,6 +271,7 @@ impl WorkflowApi {
                 workflow_id: key.workflow_id.clone(),
                 run_id: key.run_id.clone(),
             }),
+            session_directive: state.session_directive(&queue),
             task_queue: Some(queue),
             scheduled_event_id: *scheduled_event_id,
             schedule_to_start_timeout: timeout,

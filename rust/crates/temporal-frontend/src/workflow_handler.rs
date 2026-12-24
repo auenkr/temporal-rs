@@ -3,6 +3,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod activities;
+mod batch;
 mod build_ids;
 mod executions;
 mod histories;
@@ -56,6 +57,15 @@ pub use self::visibility::Stores;
 use crate::{chain::RequestInfo, errors};
 
 struct Limits {
+    batch_targets: Property<i64, Namespace>,
+    batch_memo_limit: Property<i64, Namespace>,
+    omit_targets: Property<bool, Global>,
+    batch_activity: Property<bool, Namespace>,
+    batch_nexus: Property<bool, Namespace>,
+    chasm: Property<bool, Namespace>,
+    standalone_nexus: Property<bool, Namespace>,
+    batch_enabled: Property<bool, Namespace>,
+    max_batches: Property<i64, Namespace>,
     max_id_length: Property<i64, Global>,
     blob_size_error: Property<i64, Namespace>,
     blob_size_warn: Property<i64, Namespace>,
@@ -118,6 +128,7 @@ pub struct WorkflowHandler {
 }
 
 /// What a handler knows about a request beside the message.
+#[derive(Clone)]
 struct Context {
     metadata: MetadataMap,
     extensions: Extensions,
@@ -168,6 +179,10 @@ impl Context {
 }
 
 impl WorkflowHandler {
+    pub fn stores(&self) -> &Stores {
+        &self.stores
+    }
+
     pub fn new(
         config: &Arc<Collection>,
         registry: Arc<Registry>,
@@ -202,6 +217,19 @@ impl WorkflowHandler {
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
+                batch_targets: keys::FRONTEND_MAX_EXECUTION_COUNT_BATCH_OPERATION_PER_NAMESPACE
+                    .get(config),
+                batch_memo_limit: keys::MEMO_SIZE_LIMIT_ERROR.get(config),
+                omit_targets: keys::FRONTEND_OMIT_BATCH_OPERATION_EXECUTIONS_IN_MEMO.get(config),
+                batch_activity: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_ACTIVITIES
+                    .get(config),
+                batch_nexus: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_NEXUS_OPERATIONS
+                    .get(config),
+                chasm: keys::ENABLE_CHASM.get(config),
+                standalone_nexus: keys::nexus_operation::ENABLED.get(config),
+                batch_enabled: keys::FRONTEND_ENABLE_BATCHER.get(config),
+                max_batches: keys::FRONTEND_MAX_CONCURRENT_BATCH_OPERATION_PER_NAMESPACE
+                    .get(config),
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
@@ -315,6 +343,10 @@ macro_rules! handlers {
 }
 
 handlers! {
+    stop_batch_operation: StopBatchOperationRequest => StopBatchOperationResponse,
+    describe_batch_operation: DescribeBatchOperationRequest => DescribeBatchOperationResponse,
+    list_batch_operations: ListBatchOperationsRequest => ListBatchOperationsResponse,
+    start_batch_operation: StartBatchOperationRequest => StartBatchOperationResponse,
     register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,
     list_namespaces: ListNamespacesRequest => ListNamespacesResponse,
     describe_namespace: DescribeNamespaceRequest => DescribeNamespaceResponse,

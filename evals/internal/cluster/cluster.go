@@ -274,6 +274,21 @@ func (c *Cluster) StopService(service string) error {
 	return nil
 }
 
+// CrashService simulates abrupt loss of a process. Reap the old process before
+// replacement so the two cannot poll concurrently.
+func (c *Cluster) CrashService(service string) error {
+	p := c.processes[service]
+	if p == nil {
+		return fmt.Errorf("%s is not running", service)
+	}
+	if err := p.cmd.Process.Kill(); err != nil {
+		return err
+	}
+	<-p.done
+	delete(c.processes, service)
+	return nil
+}
+
 // StartService starts a stopped service and waits for the whole cluster to be ready.
 func (c *Cluster) StartService(ctx context.Context, service string) error {
 	if c.processes[service] != nil {

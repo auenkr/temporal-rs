@@ -47,6 +47,8 @@ struct RunningHistory(Arc<ShardController>);
 #[async_trait]
 impl Services for History {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        let matching = shared.matching().unwrap();
+        assert!(Arc::ptr_eq(&matching, &shared.matching().unwrap()));
         let controller = shard_controller(shared, self.engines.clone())?;
         *self.controller.lock().unwrap() = Some(controller.clone());
         Ok(Box::new(RunningHistory(controller)))
@@ -143,25 +145,25 @@ async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactor
 
 #[tokio::test(flavor = "multi_thread")]
 async fn history_acquires_and_releases_sqlite_shards() {
-    let mut config = config("history-shards");
-    let section = config.services.remove("matching").unwrap();
-    config.services.insert("history".into(), section);
+    let _guard = STARTUP.lock().await;
+    let config = config("history-shards");
     let managers = managers(&config).await;
     let store = managers.shard_manager().unwrap();
     let services = Arc::new(History::default());
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn({
+    let mut server = tokio::spawn({
         let services = services.clone();
         async move {
             let stopped = async { stopped.await.unwrap() };
             run_until(config, &[ServiceName::History], true, &*services, stopped).await
         }
     });
-    let controller = eventually("history starts", async || {
-        assert!(!server.is_finished(), "history stopped during startup");
-        services.controller.lock().unwrap().clone()
-    })
-    .await;
+    let controller = tokio::select! {
+        result = &mut server => panic!("history exited during startup: {result:?}"),
+        controller = eventually("history starts", async || {
+            services.controller.lock().unwrap().clone()
+        }) => controller,
+    };
     tokio::time::timeout(
         Duration::from_secs(30),
         controller.initial_shards_acquired(),

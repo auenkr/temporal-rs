@@ -3,13 +3,16 @@
 use std::sync::Arc;
 
 use prost::Message;
+use temporal_common::baggage;
 use temporal_common::tqid::{Partition, PartitionKind};
 use temporal_proto::temporal::api::common::v1::Priority;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::{LimiterHint, LimiterHints, SlotOwner};
-use tonic::metadata::{MetadataMap, MetadataValue};
+use tonic::metadata::MetadataMap;
+#[cfg(test)]
+use tonic::metadata::MetadataValue;
 
 use crate::clock::{NANOS_PER_MILLI, proto_nanos};
 use crate::error::Result;
@@ -215,11 +218,16 @@ fn limits(params: Params) -> bool {
     params.limited() || params.never()
 }
 
-/// Adds the hints to the trailer of the response to the partition that forwarded a task.
-pub fn set_hints_trailer(trailer: &mut MetadataMap, hints: Vec<LimiterHint>) {
-    if hints.is_empty() {
-        return;
+/// Sends the hints in the trailer of the current request to the partition that forwarded a task.
+pub fn send_hints(hints: Vec<LimiterHint>) {
+    if !hints.is_empty() {
+        baggage::set_trailer(HINTS_TRAILER, LimiterHints { hints }.encode_to_vec());
     }
+}
+
+/// What a peer sends with [`send_hints`].
+#[cfg(test)]
+pub(crate) fn set_hints_trailer(trailer: &mut MetadataMap, hints: Vec<LimiterHint>) {
     let bytes = LimiterHints { hints }.encode_to_vec();
     trailer.insert_bin(HINTS_TRAILER, MetadataValue::from_bytes(&bytes));
 }
@@ -428,10 +436,13 @@ mod tests {
             available_slots_hint: 7,
         };
         let mut trailer = MetadataMap::new();
-        set_hints_trailer(&mut trailer, Vec::new());
-        assert!(trailer.is_empty());
         assert_eq!(hints_from_trailer(&trailer), []);
-        set_hints_trailer(&mut trailer, vec![hint.clone()]);
+        let sent = Arc::new(baggage::Baggage::default());
+        baggage::sync_scope(sent.clone(), || send_hints(Vec::new()));
+        assert!(sent.trailers().is_empty());
+        baggage::sync_scope(sent.clone(), || send_hints(vec![hint.clone()]));
+        let bytes = MetadataValue::from_bytes(&sent.trailers()[HINTS_TRAILER]);
+        trailer.insert_bin(HINTS_TRAILER, bytes);
         assert_eq!(hints_from_trailer(&trailer), [hint]);
 
         trailer.insert_bin(HINTS_TRAILER, MetadataValue::from_bytes(b"\xff\xff"));

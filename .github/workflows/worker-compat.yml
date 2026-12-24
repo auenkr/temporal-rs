@@ -23,12 +23,99 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_worker_eval
+      VISIBILITY_DBNAME: temporal_worker_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Build the SDK Core workflow worker and SDK activity worker
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build -p temporal-worker --locked --features sdk --example drainage
+          cargo test -p temporal-worker --locked --features sdk --lib
+          cargo build -p temporal-server --locked --features worker-batch
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go cluster and install its schema
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Compare deployment drainage and schedule reservation timers on Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
+            "$PWD/cmd/evals/standalone_test.go" "$PWD/worker/testdata/standalone_test.go" \
+            "$PWD/cmd/evals/worker_cli_test.go" "$PWD/worker/testdata/worker_cli_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
+            "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
+          grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestRustFrontendBatchReplay$' ./cmd/evals | tee "$RUNNER_TEMP/frontend-batch.log"
+          grep -F -- '--- PASS: TestRustFrontendBatchReplay' "$RUNNER_TEMP/frontend-batch.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestDeploymentDrainage$' ./cmd/evals | tee "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/visibility' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/schedule-live-handoff' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/schedule-state-eval-go-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/schedule-state-eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage-restart' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage-restart' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage-retry' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage-retry' "$RUNNER_TEMP/drainage.log"
+
   compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       WORKER_REGISTRATION: ${{ github.workspace }}/registration.bin
       WORKER_ALLOCATION: ${{ github.workspace }}/allocation.txt
+      WORKER_BUFFER: ${{ github.workspace }}/buffer.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,10 +141,18 @@ jobs:
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustWorkerAllocation$' ./service/worker
           test -s "$WORKER_ALLOCATION"
+      - name: Capture schedule overlap decisions from Go
+        working-directory: go
+        run: |
+          source="$GITHUB_WORKSPACE/evals/worker/testdata/buffer_test.go"
+          target="$PWD/service/worker/scheduler/rust_buffer_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustScheduleBuffer$' ./service/worker/scheduler
+          test -s "$WORKER_BUFFER"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Compare 768 registration request pairs including serialized SDK payloads
+      - name: Compare 256 version starts and 768 registration request pairs including serialized SDK payloads
         working-directory: rust
         run: |
           set -o pipefail
@@ -70,3 +165,10 @@ jobs:
           set -o pipefail
           cargo test -p temporal-worker --test go_allocation --locked -- --ignored | tee "$RUNNER_TEMP/allocation.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/allocation.log"
+      - name: Compare schedule overlap, replay versions and action history
+        working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test -p temporal-worker --locked --lib scheduler::tests
+          cargo test -p temporal-worker --test go_schedule_buffer --locked -- --ignored | tee "$RUNNER_TEMP/buffer.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/buffer.log"

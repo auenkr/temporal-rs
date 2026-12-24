@@ -9,6 +9,7 @@ pub mod mutable_state;
 pub mod pending;
 pub mod query;
 pub mod retry;
+pub mod rules;
 pub mod state_status;
 pub mod storage_usage;
 pub mod timer_sequence;

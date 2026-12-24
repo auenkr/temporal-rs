@@ -211,10 +211,6 @@ impl WorkflowApi {
                     }
                 }
             }
-            if state.session_info().is_some() {
-                lease.release()?;
-                return Err(Error::NotPorted("session-bound query"));
-            }
             request.execution = Some(WorkflowExecution {
                 workflow_id: key.workflow_id.clone(),
                 run_id: key.run_id.clone(),
@@ -226,6 +222,7 @@ impl WorkflowApi {
             };
             let sticky = state.is_sticky_task_queue_set()
                 && keys::ENABLE_STICKY_QUERY.get(config).value(&namespace);
+            let session = info.session_state;
             let timeout = info
                 .sticky_schedule_to_start_timeout
                 .and_then(|d| std::time::Duration::try_from(d).ok());
@@ -233,6 +230,7 @@ impl WorkflowApi {
                 namespace_id: key.namespace_id.clone(),
                 query_request: Some(request),
                 priority: info.priority.clone(),
+                session_directive: state.session_directive(&state.current_task_queue()),
                 task_queue: Some(state.current_task_queue()),
                 version_directive: workflow_task_directive(WorkflowTaskVersioning {
                     inherited_build_id: &info.inherited_build_id,
@@ -247,15 +245,24 @@ impl WorkflowApi {
                 ..Default::default()
             };
             lease.release()?;
-            if sticky && let Some(limit) = timeout {
-                match dispatch(client, dispatch_request.clone(), Some(limit)).await {
+            // A bound run has no timeout. Its query waits for the worker as long as the caller does.
+            if sticky && (session.is_some() || timeout.is_some()) {
+                match dispatch(client, dispatch_request.clone(), timeout).await {
                     Ok(result) => return Ok(response(namespace, &key, result)),
+                    Err(e)
+                        if session.is_some_and(|session| {
+                            session.exclusive_worker
+                                || !matches!(e.kind(), ErrorKind::StickyWorkerUnavailable)
+                        }) =>
+                    {
+                        return Err(e.into());
+                    }
                     Err(e)
                         if matches!(e.code(), Code::DeadlineExceeded | Code::Cancelled)
                             || matches!(e.kind(), ErrorKind::StickyWorkerUnavailable) => {}
                     Err(e) => return Err(e.into()),
                 }
-                if running {
+                if running && session.is_none() {
                     let reset = api::ResetStickyTaskQueueRequest {
                         namespace_id: key.namespace_id.clone(),
                         execution: dispatch_request
@@ -271,6 +278,7 @@ impl WorkflowApi {
                 }
             }
             dispatch_request.task_queue = Some(normal);
+            dispatch_request.session_directive = None;
             return Ok(response(
                 namespace,
                 &key,

@@ -145,13 +145,16 @@ pub(super) fn activity(
             "Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement",
         ));
     }
-    if in_session {
-        return Err(Error::NotPorted("session activity").into());
-    }
     if command.use_workflow_build_id && info.assigned_build_id.is_empty() && !same_queue {
         return Err(fail(
             cause,
             "Activity with UseCompatibleVersion cannot run on different task queue.",
+        ));
+    }
+    if in_session && state.session_worker_queue().is_empty() {
+        return Err(fail(
+            cause,
+            "Workflow-session activities require the workflow to be bound to a worker servicing sessions, and it is not bound now",
         ));
     }
     Ok(())

@@ -165,8 +165,14 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
 		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "retention" {
+		selected = []scenarios.Scenario{scenarios.Retention}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "dlq_handoff" {
+		selected = []scenarios.Scenario{scenarios.DLQHandoff(impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
@@ -181,11 +187,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
 			continue
 		}
-		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new") && scenario.Name != focus {
+		if os.Getenv("EVALS_SCENARIO") == "matching_tasks" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" {
+			continue
+		}
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new" || focus == "restart_frontend" || focus == "queue_executors" || focus == "transfer_dispatch") && scenario.Name != focus {
 			continue
 		}
 		n := iterations
-		if scenario.Once {
+		// A restart that is chosen alone repeats, to find failures that depend on timing.
+		if scenario.Once && os.Getenv("EVALS_SCENARIO") != scenario.Name {
 			n = 1
 		}
 		s := runScenario(ctx, env, scenario, n)
@@ -217,6 +227,9 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
 	}
+	if os.Getenv("EVALS_SCENARIO") == "retention" {
+		dynamicConfig, err = filepath.Abs("config/retention.yaml")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +247,7 @@ func serverEnvironment() ([]string, error) {
 		"BIND_ON_IP=127.0.0.1",
 		"TEMPORAL_BROADCAST_ADDRESS=127.0.0.1",
 		"DYNAMIC_CONFIG_FILE_PATH=" + dynamicConfig,
+		"LOG_LEVEL=" + getenv("EVALS_LOG_LEVEL", "info"),
 	}, nil
 }
 

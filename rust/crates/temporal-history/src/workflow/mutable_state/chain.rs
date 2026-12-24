@@ -1,14 +1,16 @@
 //! The next run of a workflow: continue-as-new, cron and retry.
 
+use temporal_common::backoff::cron;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;
 use temporal_proto::temporal::api::common::v1::{
-    Link, Payloads, WorkerVersionStamp, WorkflowExecution, WorkflowType,
+    Link, Payloads, RetryPolicy, WorkerVersionStamp, WorkflowExecution, WorkflowType,
 };
 use temporal_proto::temporal::api::deployment::v1::{
     InheritedAutoUpgradeInfo, WorkerDeploymentVersion,
 };
 use temporal_proto::temporal::api::enums::v1::{
-    ContinueAsNewInitiator, ContinueAsNewVersioningBehavior, TaskQueueKind, VersioningBehavior,
+    ContinueAsNewInitiator, ContinueAsNewVersioningBehavior, RetryState, TaskQueueKind,
+    VersioningBehavior,
 };
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::api::history::v1::{
@@ -28,6 +30,7 @@ use crate::history_builder::{EventAttributes, factory};
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, time_value, to_proto_duration,
 };
+use crate::workflow::retry;
 
 const CONTINUE_AS_NEW: &str = "add-continue-as-new-event";
 
@@ -106,7 +109,7 @@ impl MutableState {
         Ok(())
     }
 
-    fn first_run_id(&self, start_event: &HistoryEvent) -> Result<String> {
+    pub(crate) fn first_run_id(&self, start_event: &HistoryEvent) -> Result<String> {
         let known = [
             &self.execution_state.first_execution_run_id,
             &self.execution_info.first_execution_run_id,
@@ -117,6 +120,42 @@ impl MutableState {
         // Runs of very old servers.
         let start = WorkflowExecutionStartedEventAttributes::of(start_event)?;
         Ok(start.first_execution_run_id.clone())
+    }
+
+    /// Time until the next run if this one ends with `failure`, or why there is none.
+    pub fn retry_backoff(&self, failure: &Failure) -> Result<Duration, RetryState> {
+        let info = &self.execution_info;
+        if !info.has_retry_policy {
+            return Err(RetryState::RetryPolicyNotSet);
+        }
+        if !retry::is_retryable(Some(failure), &info.retry_non_retryable_error_types) {
+            return Err(RetryState::NonRetryableFailure);
+        }
+        let policy = RetryPolicy {
+            initial_interval: info.retry_initial_interval,
+            backoff_coefficient: info.retry_backoff_coefficient,
+            maximum_interval: info.retry_maximum_interval,
+            maximum_attempts: info.retry_maximum_attempts,
+            ..Default::default()
+        };
+        let expiration = info.workflow_execution_expiration_time.as_ref();
+        retry::next_backoff(
+            self.now(),
+            info.attempt,
+            &policy,
+            expiration.map(|time| from_proto_timestamp(Some(time))),
+            retry::requested_delay(Some(failure)),
+        )
+    }
+
+    /// Time until the next run of the cron schedule.
+    pub fn cron_backoff(&self) -> Option<Duration> {
+        let info = &self.execution_info;
+        if info.cron_schedule.is_empty() {
+            return None;
+        }
+        let execution_time = time_value(info.execution_time.as_ref());
+        cron::next_backoff(&info.cron_schedule, execution_time, self.now())
     }
 
     /// The version whose task queues matter for continue-as-new, because the new run may stay on

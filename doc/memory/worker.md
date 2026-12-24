@@ -42,7 +42,93 @@ returns an error and should retry. `WorkerPlan` applies the per-namespace SDK de
 multiplies concurrent poller and execution limits by the local allocation. Activity rates are
 not multiplied. The Go overlay compares 5,850 placements on rings of 1 to 12 hosts.
 
-## What still needs an SDK runtime
+Go keeps a worker start reservation through startup retries and changes to the enabled
+components. It releases that reservation and resets retry backoff when the namespace no
+longer needs a local worker. Startup errors and a fatal NamespaceNotFound during polling
+are retryable. Other fatal SDK errors wait for a later refresh. The lifecycle test uses
+a burst of one token with a 100 second refill interval to catch erroneous reservations.
+
+## SDK and polling
+
+The optional `sdk` feature uses the official Temporal Rust SDK 1.4.0 and SDK Core 0.13.
+Cargo feature unification enables vendored protox for SDK definitions. The SDK has its own
+generated API messages. Keep them on the SDK side of the boundary. Use RawValue for the
+Go SDK's binary/protobuf payload and decode the internal message with temporal-proto.
+The Rust worker uses its namespace-bound frontend client for visibility counts. The Go
+worker uses the visibility manager directly. The SDK eval routes the original Go activity's
+manager through the frontend too, so both count in the same PostgreSQL database.
+
+The eval overlays an adapter and test into the pinned server and eval command. One Go
+workflow schedules GetVersionDrainageStatus on two isolated queues. The Go SDK decodes
+both results. The test starts a pinned Go execution, waits for the visibility count to
+reach one, and checks that both workers report draining. A missing deployment with the
+same build ID must report drained. After cancellation the count must reach zero and both
+workers must report drained. Both results need fresh check timestamps and no changed
+timestamp. Rust accepts binary protobuf input, not legacy JSON.
+
+The same worker registers the schedule ID reservation workflow, named
+`temporal-sys-dummy-workflow` in Go. CHASM uses this to reserve the V1 schedule ID during
+a rollout. It must create a durable 15 minute timer. The Go driver starts it on both
+queues, reads each TimerStarted event, checks StartToFireTimeout, requests cancellation
+and requires Canceled from both runs. This exercises actual workflow polling without
+waiting for the timer to fire. Each complete cancellation history is read back from the
+server and replayed through both SDKs. No marker, timer ID, metadata or event is rewritten.
+This leaves timer expiry and replay of open runs as separate cases.
+
+The restart variant stops each SDK after TimerStarted and replaces it before requesting
+cancellation. Both workers use the same identity so the raw TimerCanceled attributes can
+be compared directly. The test logs both TimerStarted and TimerCanceled and compares every
+field, including command event IDs. Both replayers are attempted even if one fails.
+
+Go SDK 1.51 uses commandsHelper.getNextID for timers, derived from the next command's
+event ID. Rust SDK 1.4 starts its per-workflow timer counter at 1. TimerOptions exposes
+duration, cancellation and summary but no ID override. A matching duration is therefore
+insufficient evidence of replay compatibility. SDK Core exposes StartTimer.seq as a u32.
+Any alternative sequence allocation must be verified in both directions with the original
+histories before the system queue can be used.
+
+GitHub job 159192641268 confirmed that the high-level SDK implementation fails both
+directions. Go emitted timer ID 5. Its replayer rejected the Rust timer command. Rust
+replay encountered Go's TimerCanceled at event 10 where it expected workflow cancellation.
+Also, starting a pinned execution immediately after Worker.Start can race matching's
+first versioned poll. Retry only the missing-version-in-task-queue error for one minute
+using the same workflow ID. This does not skip or weaken the visibility assertions.
+
+The SDK Core experiment uses activation.history_length plus two for the reservation's
+first command. The intervening event is WorkflowTaskCompleted. It uses this sequence for
+both StartTimer and CancelTimer. The live poller and replayer share the same activation
+handler. This applies only to the single-timer reservation workflow. Other workflow types,
+queries and updates are unsupported on this isolated queue.
+
+The retry regression stops the SDK worker, polls the first workflow task with the Go
+frontend client and reports an explicit task failure. Its replacement must issue the
+timer at the new command event ID. After stopping that worker, the driver sends the same
+cancel request twice before restarting. It requires consecutive event IDs, one timer
+start, one cancellation request, one cancellation of that same timer and a final canceled
+workflow. The two original cross-replay cases stay in the suite alongside these runs.
+
+The manager registers membership and namespace listeners, refreshes every ten minutes,
+subscribes to namespace worker count and options, rate limits starts and drains the old
+worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment
+is deliberately separate from the production manager until the shared queue is safe.
+
+### Per-namespace registration inventory
+
+Go registers the following on `temporal-sys-per-ns-tq`. Matching does not dispatch by
+registered type. Before polling a task kind on this queue, implement every enabled type
+of that kind and compare against Go histories. In particular, a worker that implements
+one activity cannot join the shared activity queue. External workflows are also prevented
+from targeting internal per-namespace queues by CheckInternalPerNsTaskQueueAllowed.
+
+| Component | Workflow names | Activity names |
+| --- | --- | --- |
+| Deployment | temporal-sys-worker-deployment-workflow | SyncWorkerDeploymentVersion, SyncUnversionedRamp, CheckUnversionedRampUserDataPropagation, IsVersionMissingTaskQueues, DeleteWorkerDeploymentVersion, RegisterWorkerInVersion, DescribeVersionFromWorkerDeployment, SyncDeploymentVersionUserDataFromWorkerDeployment, StartWorkerDeploymentVersionWorkflow, UpdateWorkerControllerInstanceFromDeployment, DeleteWorkerControllerInstanceFromDeployment |
+| Version | temporal-sys-worker-deployment-version-workflow | StartWorkerDeploymentWorkflow, SyncDeploymentVersionUserData, CheckWorkerDeploymentUserDataPropagation, CheckIfTaskQueuesHavePollers, GetVersionDrainageStatus, DescribeWorkerControllerInstanceStatus, UpdateWorkerControllerInstance, DeleteWorkerControllerInstance |
+| Scheduler when enabled | temporal-sys-scheduler-workflow | StartWorkflow, WatchWorkflow, CancelWorkflow, TerminateWorkflow, MigrateScheduleToChasm |
+| Batcher when enabled | temporal-sys-batch-workflow, temporal-sys-batch-workflow-protobuf | BatchActivityWithProtobuf |
+| CHASM schedule ID reservation | temporal-sys-dummy-workflow | None |
+
+## Remaining service work
 
 - `service/worker/worker.go` starts the default system worker and dedicated workflow and activity
   workers. Dedicated activities remain registered on the default worker during rolling upgrades.
@@ -61,3 +147,132 @@ not multiplied. The Go overlay compares 5,850 placements on rings of 1 to 12 hos
 The builder does not perform history calls. The matching adapter holds the deadline, routed
 history client, visibility manager and dynamic settings. The Go system worker can execute these
 workflows during a matching swap before a Rust workflow runtime is available.
+
+### Matching activities on isolated SDK queues
+
+The enhanced DescribeTaskQueue request uses a v32 deployment ID in the deprecated
+build_ids field. The top-level matching version stays unset. Only workflow,
+activity and Nexus pollers for that ID count. Both propagation checks wait for
+all task queues even after the first error. Go's versioned check measures the
+10-second slow-propagation threshold from the first scheduled activity time,
+including previous attempts. The unversioned check does not report this metric.
+
+Only the eval adapter connects directly to the single matching process on
+7235. Pass the routed matching service, namespace ID and metrics handler to
+the activity registration in a server. The live comparison waits for the
+pinned worker to register before checking version 1 and querying present
+and absent pollers. Keep this queue isolated until every activity is ported.
+
+### Batch workflow interoperability
+
+The frontend submits BatchOperationInput as JSON protobuf, but the Go system
+worker's PreferProtoDataConverter emits binary protobuf activity arguments.
+Preserve the real task queue during offline history replay. Both persisted
+batch names run the same workflow. The activity ID is the next command event
+number. The batch_operation_stats memo precedes completion and uses NumSuccess
+and NumFailure, whereas the heartbeat uses SuccessCount and ErrorCount.
+
+TestRustFrontendBatchReplay starts a real Rust frontend, stops the Go worker,
+submits a termination job, restarts the worker and replays its unmodified
+system-queue history with both SDKs. TestDeploymentDrainage also runs live
+Go and Rust workers on isolated queues with legacy and explicit target lists,
+including a missing execution. Rust currently handles workflow termination,
+cancel, signal and delete with explicit targets or a visibility query.
+Visibility pagination records only complete pages in the heartbeat. Repeated
+signals and cancellations use Go's UUID v5 with the nil namespace and the
+same colon-delimited job and target fields. Query batches filter for running
+or paused workflows except for deletion and workflow reset. Workflow resets
+search forward or backward for a completed task, retaining the first scheduled
+task plus one as fallback. Build-ID resets can change the target run before
+constructing the deterministic request ID. Workflow options updates and
+workflow-bound activity reset, unpause and option updates use the original
+batch selector. Standalone activity and Nexus operations use their own
+visibility count/list APIs and use the operation's identity and reason,
+not the enclosing batch reason. A failed precondition is terminal for
+standalone cancellation or termination. The Go frontend is required
+until those APIs are routed by the Rust frontend. Admin batches remain.
+
+### Server startup
+
+The namespace service registers the namespace callback and membership listener
+before reporting the Go WorkerService health name. Ring ownership follows
+membership join. Drain marks health unavailable and cancels processing.
+Stop joins the manager before the shared clients and registry shut down.
+The SQLite startup test uses a recording runtime to check real ownership
+of the system namespace. The CLI stays disabled until the global and shared
+queue components can handle every registered task.
+
+### Dedicated batch namespace CLI
+
+The worker-batch feature requires TEMPORAL_WORKER_BATCH_NAMESPACE and
+TEMPORAL_WORKER_FRONTEND_URL. Use only a dedicated batch namespace. No
+wildcards or system namespaces are registered. The regular server continues
+to reject worker startup. The default page size is 1000. For the recovery
+eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 15
+targets. The CLI identity contains the PID of the actual Rust server.
+
+TestWorkerCLI uses distinct clusters for the Go and Rust services with a Rust
+frontend and no SDK poller on the targets. It checks the worker executable,
+argument vector, activity heartbeat identity, initial and replacement
+workflow task identities, retried activity identity, completion memo,
+and one signal per target. Process loss is injected only after a nonempty
+page token is persisted. The replacement reuses the namespace, job and
+database. The original history is replayed through both SDKs.
+
+SDK Core can evict a workflow with WorkflowExecutionEnding after a successful
+terminal command, or CacheMiss when a restarted process receives partial
+history. Acknowledge those evictions and discard local state. Nondeterminism
+and workflow activation failures still fail the replay check.
+
+### Scheduler and deployment activities
+
+Go's two deployment user-data writers have distinct request shapes. The
+version activity uses the version's deployment name, sends both forms of
+forget, and propagates routing and version upserts. The deployment activity
+uses the outer deployment name and only the original operation. Both
+wait for every RPC and retain the maximum version per queue.
+
+Scheduler cancellation and termination send only the workflow ID in the
+target and use the original run ID as FirstExecutionRunId. Watch polls
+history directly. It follows retry and continue-as-new runs, treats paused
+as running, and only fetches the close event after history reports closure.
+The close result allowance leaves 1024 bytes for the record. Start overrides
+the input namespace with the registered namespace. This is activity support
+only. The stateful scheduler workflow and CHASM migration remain separate.
+
+### Standalone target RPC comparison
+
+The standalone eval keeps the SDK client, matching, history and workers live.
+Only the six final standalone operation RPCs are sent to a recording gRPC
+server. Compare the full request including deduplication ID, per-operation
+reason and identity. Delete returns NotFound, which counts as success.
+Terminate and cancel return FailedPrecondition, which counts as one failure
+without retries. The recorder does not verify actual persistence of standalone
+operations. End-to-end testing still needs a frontend with those APIs.
+
+### Replay regression evidence
+
+High-level SDK jobs 159192641268 and 159198648890 exposed the mismatch:
+Go generated timer ID 5 and the Rust SDK generated ID 1. Neither replayer
+accepted the other history. Do not normalize the history. Use a Core
+StartTimer sequence equal to the next command event ID, cancel that same
+sequence, then issue CancelWorkflowExecution. The first Core compilation
+in 159204863633 also showed that WorkerConfig::build returns a String
+error. Convert it with anyhow::Error::msg.
+
+Job 159216729914 passed all six live reservation histories and all twelve
+Go and Rust replays, plus the matching activity and visibility comparisons.
+Both SDKs recorded timer ID 5 normally and after a process restart, then
+ID 8 after a failed first workflow task. The duplicate cancel request
+produced one cancellation. Run 51518912072 passed both registration
+comparison and SDK job 159217785682. Both replayers accepted all four
+12-event batch histories from the two workflows on both implementations.
+CI 51513461595 verified the manager's startup retry and shutdown behavior.
+This integration excludes the experimental server CLI.
+
+Run 51519736217 passed the mixed frontend test in job 159220474157.
+The test submitted the job through the Rust frontend while the Go worker
+was stopped. After restart, termination and completion counts matched.
+Both replayers accepted the 12 original system-queue events. The same job
+passed the isolated live worker suite in 10.14 seconds. This evidence is
+for edf99e3, before transplanting the worker files onto 55053f0.

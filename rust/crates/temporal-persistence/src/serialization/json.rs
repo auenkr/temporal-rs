@@ -33,7 +33,7 @@ pub fn decode<T: Message + Default + Name>(data: &[u8], discard_unknown: bool) -
     T::decode(message.encode_to_vec().as_slice()).map_err(|e| error(&e))
 }
 
-pub(super) fn encode<T: Message + Name>(message: &T) -> Result<Vec<u8>> {
+pub fn encode<T: Message + Name>(message: &T) -> Result<Vec<u8>> {
     let error = |e: &dyn std::fmt::Display| {
         PersistenceError::Serialization(format!("error serializing using Json encoding: {e}"))
     };

@@ -20,7 +20,8 @@ use temporal_proto::temporal::api::command::v1::{
     ContinueAsNewWorkflowExecutionCommandAttributes, FailWorkflowExecutionCommandAttributes,
     ModifyWorkflowPropertiesCommandAttributes, ProtocolMessageCommandAttributes,
     RecordMarkerCommandAttributes, RequestCancelActivityTaskCommandAttributes,
-    ScheduleActivityTaskCommandAttributes, StartChildWorkflowExecutionCommandAttributes,
+    RequestCancelExternalWorkflowExecutionCommandAttributes, ScheduleActivityTaskCommandAttributes,
+    SignalExternalWorkflowExecutionCommandAttributes, StartChildWorkflowExecutionCommandAttributes,
     StartTimerCommandAttributes,
 };
 use temporal_proto::temporal::api::common::v1::{Memo, Payloads, RetryPolicy};
@@ -34,6 +35,7 @@ use temporal_proto::temporal::api::history::v1::{
 };
 use temporal_proto::temporal::api::protocol::v1::Message;
 use temporal_validation::size;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::history_builder::EventAttributes;
@@ -112,6 +114,9 @@ pub(super) struct Limits {
     memo: i64,
     activities: i64,
     children: i64,
+    cancel_requests: i64,
+    signals: i64,
+    external: super::external::Limits,
     parent_close_policy: bool,
     pub task_timeout: Duration,
     pub activity_retry: DefaultRetrySettings,
@@ -139,6 +144,13 @@ impl Limits {
             children: keys::NUM_PENDING_CHILD_EXECUTIONS_LIMIT_ERROR
                 .get(config)
                 .value(namespace),
+            cancel_requests: keys::NUM_PENDING_CANCEL_REQUESTS_LIMIT_ERROR
+                .get(config)
+                .value(namespace),
+            signals: keys::NUM_PENDING_SIGNALS_LIMIT_ERROR
+                .get(config)
+                .value(namespace),
+            external: super::external::Limits::new(config),
             parent_close_policy: keys::ENABLE_PARENT_CLOSE_POLICY
                 .get(config)
                 .value(namespace),
@@ -242,6 +254,8 @@ pub(super) struct Commands<'a> {
     pub activity_canceled: bool,
     /// The run that follows this one.
     pub next: Option<Box<MutableState>>,
+    /// Workflow IDs of the children that this workflow task starts.
+    pub children: HashSet<String>,
 }
 
 impl Commands<'_> {
@@ -305,6 +319,14 @@ impl Commands<'_> {
                 Type::StartChildWorkflowExecution,
                 Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)),
             ) => self.start_child(command).map(Some),
+            (
+                Type::RequestCancelExternalWorkflowExecution,
+                Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(command)),
+            ) => self.cancel_external(command).await.map(Some),
+            (
+                Type::SignalExternalWorkflowExecution,
+                Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(command)),
+            ) => self.signal_external(command).await.map(Some),
             (
                 Type::ModifyWorkflowProperties,
                 Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(command)),
@@ -480,9 +502,77 @@ impl Commands<'_> {
         )?;
         attributes::child_policies(&mut command, self.limits.parent_close_policy);
         let namespace_id = self.state.namespace().id().to_owned();
+        let workflow_id = command.workflow_id.clone();
         let event =
             self.state
                 .add_start_child_workflow_initiated(self.completed, command, namespace_id)?;
+        self.children.insert(workflow_id);
+        Ok(event.event_id)
+    }
+
+    async fn cancel_external(
+        &mut self,
+        command: RequestCancelExternalWorkflowExecutionCommandAttributes,
+    ) -> Step<i64> {
+        let target = super::external::validate_cancel(
+            self.state,
+            &self.shard.services().namespaces,
+            &self.limits.external,
+            &self.children,
+            &command,
+        )
+        .await;
+        let target = check(
+            Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            target,
+        )?;
+        count(
+            Cause::PendingRequestCancelLimitExceeded,
+            "requests to cancel external workflows",
+            self.state.pending().request_cancels().items().len(),
+            self.limits.cancel_requests,
+        )?;
+        let request_id = Uuid::new_v4().to_string();
+        let event = self.state.add_request_cancel_external_initiated(
+            self.completed,
+            request_id,
+            command,
+            target,
+        )?;
+        Ok(event.event_id)
+    }
+
+    async fn signal_external(
+        &mut self,
+        command: SignalExternalWorkflowExecutionCommandAttributes,
+    ) -> Step<i64> {
+        let cause = Cause::BadSignalWorkflowExecutionAttributes;
+        let target = super::external::validate_signal(
+            self.state,
+            &self.shard.services().namespaces,
+            &self.limits.external,
+            &command,
+        )
+        .await;
+        let target = check(cause, target)?;
+        count(
+            Cause::PendingSignalsLimitExceeded,
+            "signals to external workflows",
+            self.state.pending().signals().items().len(),
+            self.limits.signals,
+        )?;
+        self.limits.payload(
+            cause,
+            size::optional_payloads(command.input.as_ref()),
+            "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.",
+        )?;
+        let request_id = Uuid::new_v4().to_string();
+        let event = self.state.add_signal_external_initiated(
+            self.completed,
+            request_id,
+            command,
+            target,
+        )?;
         Ok(event.event_id)
     }
 
@@ -800,9 +890,15 @@ fn missing_attributes(kind: CommandType, buffered: bool) -> Stop {
         CommandType::ProtocolMessage => {
             (Cause::BadUpdateWorkflowExecutionMessage, "ProtocolMessage")
         }
+        CommandType::RequestCancelExternalWorkflowExecution => (
+            Cause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            "RequestCancelExternalWorkflowExecution",
+        ),
+        CommandType::SignalExternalWorkflowExecution => (
+            Cause::BadSignalWorkflowExecutionAttributes,
+            "SignalExternalWorkflowExecution",
+        ),
         CommandType::Unspecified
-        | CommandType::RequestCancelExternalWorkflowExecution
-        | CommandType::SignalExternalWorkflowExecution
         | CommandType::UpsertWorkflowSearchAttributes
         | CommandType::ScheduleNexusOperation
         | CommandType::RequestCancelNexusOperation => {
