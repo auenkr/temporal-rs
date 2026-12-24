@@ -2,24 +2,38 @@
 
 use std::sync::Arc;
 
-use temporal_matching::client::DeploymentClient;
+use temporal_matching::client::{DeploymentVisibility, Deployments};
+use temporal_common::{backoff::policies, error::ServiceError};
+use temporal_dynamicconfig::keys;
+use temporal_client::Retryable;
 use temporal_matching::handler::Handler;
 use temporal_matching::services::{NodeServices, ServiceParts};
 use temporal_membership::ServiceName;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::{
-    MatchingService, MatchingServiceServer,
+    MatchingServiceServer,
 };
 
 use crate::startup::Shared;
 
 /// The caller owns the shared clients and closes them after the service stops.
-pub fn server(
+pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
-    matching: Arc<dyn MatchingService>,
-    history: Arc<dyn HistoryService>,
-    deployments: Arc<dyn DeploymentClient>,
+    visibility: Arc<V>,
 ) -> Result<MatchingServiceServer<Handler>, String> {
+    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
+    let history: Arc<dyn HistoryService> = Arc::new(Retryable::new(
+        shared.clients.history(),
+        policies::history_client(move || extended.get()),
+        ServiceError::is_client_transient,
+    ));
+    let deployments = Arc::new(Deployments {
+        history: history.clone(),
+        visibility,
+        config: shared.dynamic_config.clone(),
+        metrics: shared.metrics.clone(),
+    });
     let resolver = shared
         .monitor
         .resolver(ServiceName::Matching)

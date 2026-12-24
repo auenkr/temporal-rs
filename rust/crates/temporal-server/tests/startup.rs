@@ -14,7 +14,6 @@ use temporal_membership::ServiceName;
 use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory, RetryPolicy};
 use temporal_persistence::sql::SqlFactory;
 use temporal_persistence::types::GetNamespaceRequest;
-use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
 use temporal_server::startup::{Listener, Service, Services, Shared, run_until};
 use tokio::sync::oneshot;
@@ -44,22 +43,12 @@ impl Services for Stubs {
     }
 }
 
-struct UnusedPeer;
-
-impl HistoryService for UnusedPeer {}
-impl matching::matching_service_server::MatchingService for UnusedPeer {}
+struct UnusedVisibility;
 
 #[async_trait]
-impl temporal_matching::client::DeploymentClient for UnusedPeer {
-    async fn register_task_queue_worker(
-        &self,
-        _: &temporal_namespace::Namespace,
-        _: &temporal_proto::temporal::api::deployment::v1::Deployment,
-        _: &str,
-        _: temporal_proto::temporal::api::enums::v1::TaskQueueType,
-        _: Option<tokio::time::Instant>,
-    ) -> temporal_matching::error::Result<()> {
-        panic!("metadata requests must not register workers")
+impl temporal_matching::client::DeploymentVisibility for UnusedVisibility {
+    async fn count(&self, _: &temporal_namespace::Namespace) -> temporal_matching::error::Result<i64> {
+        panic!("metadata requests must not count deployments")
     }
 }
 
@@ -80,14 +69,7 @@ impl Service for Stub {
     fn routes(&self) -> Routes {
         let routes = Routes::new(health_reporter().1);
         if self.shared.name == ServiceName::Matching {
-            let peer = Arc::new(UnusedPeer);
-            let service = temporal_server::services::matching::server(
-                &self.shared,
-                peer.clone(),
-                peer.clone(),
-                peer,
-            )
-            .unwrap();
+            let service = temporal_server::services::matching::server(&self.shared, Arc::new(UnusedVisibility)).unwrap();
             routes.add_service(service)
         } else {
             routes

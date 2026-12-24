@@ -22,6 +22,8 @@ use tokio::time::Instant;
 
 use crate::error::Result;
 
+mod registration;
+pub use registration::{DeploymentVisibility, Deployments};
 mod rpc;
 pub use rpc::{HistoryRpc, MatchingRpc};
 

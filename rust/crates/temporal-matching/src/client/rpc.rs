@@ -16,7 +16,7 @@ pub struct MatchingRpc(pub Arc<dyn MatchingService>);
 /// Used by backlog validation and session unbinding.
 pub struct HistoryRpc(pub Arc<dyn HistoryService>);
 
-async fn call<I, O, F>(
+pub(super) async fn call<I, O, F>(
     input: I,
     deadline: Deadline,
     send: impl FnOnce(Request<I>) -> F,

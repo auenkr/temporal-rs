@@ -240,8 +240,8 @@ rate limits, partition scaling decisions, flow control, the matcher with its for
 validator.
 
 Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The remaining work in
-`client.rs` is deployment workflow registration. See the M4 row in
+Missing: partition manager lifecycle and routing, engine, RPC handlers. The deployment registration adapter in
+`client/registration.rs` uses the worker request builders. See the M4 row in
 [plan.md](plan.md).
 
 ## Physical queue and partition statistics
@@ -269,7 +269,7 @@ hints from metadata on errors as well as successful responses.
 ListTaskQueuePartitions resolves each RPC name directly through matching membership using the
 configured write count per task type. GetBuildIdTaskQueueMapping reads the classic task manager.
 The startup integration test mounts these RPCs on the real internode listener. Keep the CLI
-implementation list unchanged until the partition engine, task dispatch and deployment registration
+implementation list unchanged until the partition engine and task dispatch
 are available. All other inbound matching methods still return UNIMPLEMENTED.
 
 After contention, outstanding() excludes redeliveries from an owner that finished a task but
@@ -277,3 +277,12 @@ lost its lease before writing the ack. The approximate count can also hit zero b
 readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such tasks on the
 next lease. Use the final owner's draining signal, then check the count and reopen with both
 implementations to verify that neither receives tasks.
+
+## Shared clients and registration
+
+Use Shared.matching() for the raw matching client and Shared.clients.history() with the history
+retry policy. Shared owns shutdown. The server factory accepts the visibility manager used for
+new deployment counts. Incomplete updates must reuse the original ExecuteMultiOperation request
+so a retry on another partition cannot start a second logical update. The Go worker runs the
+deployment workflow. A real deployment registration against that worker remains an integration
+test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
