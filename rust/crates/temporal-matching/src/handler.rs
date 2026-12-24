@@ -64,8 +64,8 @@ impl MatchingService for Handler {
                 
                 ..Default::default()
             };
-            let hints = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
-            let mut response = Response::new(AddWorkflowTaskResponse::default());
+            let (hints,assigned_build_id) = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
+            let mut response = Response::new(AddWorkflowTaskResponse {assigned_build_id});
             crate::fc_manager::set_hints_trailer(response.metadata_mut(),hints);
             Ok(response)
         }).await
@@ -105,8 +105,8 @@ impl MatchingService for Handler {
                 component_ref:r.component_ref,
                 ..Default::default()
             };
-            let hints = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
-            let mut response = Response::new(AddActivityTaskResponse::default());
+            let (hints,assigned_build_id) = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
+            let mut response = Response::new(AddActivityTaskResponse {assigned_build_id});
             crate::fc_manager::set_hints_trailer(response.metadata_mut(),hints);
             Ok(response)
         }).await

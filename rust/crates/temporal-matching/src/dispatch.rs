@@ -26,7 +26,7 @@ impl Drop for Registration<'_> {
 }
 
 impl Engine {
-    pub async fn add(self: &Arc<Self>, p: Partition, mut info: TaskInfo, timeout: Option<prost_types::Duration>, forward: Option<TaskForwardInfo>, call: CallContext) -> Result<Vec<LimiterHint>> {
+    pub async fn add(self: &Arc<Self>, p: Partition, mut info: TaskInfo, timeout: Option<prost_types::Duration>, forward: Option<TaskForwardInfo>, call: CallContext) -> Result<(Vec<LimiterHint>,String)> {
         let now = crate::clock::unix_nanos(self.services.queues.time.as_ref());
         let timestamp = |n:i64| prost_types::Timestamp {seconds:n.div_euclid(1_000_000_000), nanos:n.rem_euclid(1_000_000_000) as i32};
         info.create_time = Some(timestamp(now));
@@ -37,26 +37,28 @@ impl Engine {
         }
         let (m,_) = self.load(&p).await?;
         m.check_config()?;
-        let user_data = m.user_data.user_data()?;
-        let versions = user_data.as_ref().and_then(|d| d.data.as_ref()?.versioning_data.as_ref());
-        let route = crate::partition_routing::build_id_route(sticky,info.version_directive.as_ref().and_then(|v| v.build_id.as_ref()),forward.as_ref(),versions.unwrap_or(&Default::default()),&info.run_id)?;
-        if route.dispatch.is_versioned() || route.spool.as_ref().is_some_and(|q|q.is_versioned()) || info.session_directive.is_some() || info.version_directive.as_ref().is_some_and(|v| v.behavior != 0 || v.deployment_version.is_some() || v.deployment.is_some()) {
-            return Err(Error::unimplemented("versioned and session queues"));
-        }
-        let (task,reply) = Task::for_sync_match(info.clone(),forward);
-        let offered = m.queue().try_sync_match(Arc::new(task),reply,call).await;
+        if info.session_directive.is_some() { return Err(Error::unimplemented("session queues")); }
+        let route=m.route(&info,forward.as_ref())?;
+        let dispatch=m.physical(route.queues.dispatch.clone()).await?;
+        let (mut task,reply) = Task::for_sync_match(info.clone(),forward);
+        route.apply(&mut task,None);
+        let offered = dispatch.try_sync_match(Arc::new(task),reply,call).await;
+        let mut assigned=String::new();
         if offered.outcome != SyncMatchOutcome::Success || offered.error.is_some() {
-            if route.spool.is_none() {
+            let Some(version)=route.queues.spool else {
                 return Err(offered.error.unwrap_or_else(crate::call::canceled));
+            };
+            if matches!(info.version_directive.as_ref().and_then(|d|d.build_id.as_ref()),Some(temporal_proto::temporal::server::api::taskqueue::v1::task_version_directive::BuildId::UseAssignmentRules(_))) {
+                assigned=version.v2_build_id().into();
             }
-            m.queue().spool_task(info).await?;
+            m.physical(version).await?.spool_task(info).await?;
         }
-        Ok(offered.hints)
+        Ok((offered.hints,assigned))
     }
 
     pub(crate) async fn poll(self: &Arc<Self>, p: Partition, meta: PollMetadata, poll: Poll, call: CallContext) -> Result<Option<StartedTask>> {
-        if meta.session_options.is_some() || meta.worker_version_capabilities.as_ref().is_some_and(|c| c.use_versioning) || temporal_worker_versioning::capabilities::deployment_version(meta.deployment_options.as_ref()).is_some() {
-            return Err(Error::unimplemented("versioned and session polls"));
+        if meta.session_options.is_some() {
+            return Err(Error::unimplemented("session polls"));
         }
         let start = crate::clock::unix_nanos(self.services.queues.time.as_ref());
         let _registration = if !meta.forwarded_from.is_empty() || meta.poller_id.is_empty() { None } else {
@@ -67,7 +69,7 @@ impl Engine {
         };
         let (m,_) = self.load(&p).await?;
         m.check_config()?;
-        let q = m.queue();
+        let q = m.physical(m.poll_version(&meta).await?).await?;
         let meta = Arc::new(meta);
         if meta.forwarded_from.is_empty() { q.update_poller(&meta.identity,meta.clone()); }
         loop {

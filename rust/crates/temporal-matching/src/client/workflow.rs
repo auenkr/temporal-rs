@@ -35,7 +35,7 @@ impl HistoryRpc {
             version_directive: data.version_directive.clone(),
             stamp: data.stamp,
             task_dispatch_revision_number: task.dispatch_revision,
-            target_deployment_version: None,
+            target_deployment_version: task.target_version.as_ref().map(temporal_worker_versioning::version::to_external),
             limiters,
         };
         let end = Instant::now() + Duration::from_secs(if task.is_sync_match() {1} else {10});

@@ -332,3 +332,12 @@ The initial scope is unversioned workflow and activity queues. Session and
 versioned dispatch, deployment visibility counts, remote concurrency slots,
 autoscaling, query and Nexus still need integration. Treat this as a candidate
 until the Go-peer runs return evidence.
+
+### Routing follow-up
+
+worker/m4-routing builds the visibility manager with the namespace registry,
+cluster search attributes, and configured primary/secondary stores as in M5.
+Use the worker deployment registration adapter for counts. Physical queues
+keep V2 redirects on the source build's backlog and unpinned deployment work
+on the default backlog. Re-read routing data when dispatching persisted work.
+The registration workflow still needs the relevant History and worker RPCs.

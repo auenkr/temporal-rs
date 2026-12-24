@@ -103,7 +103,7 @@ impl Engine {
             });
             Manager {
                 engine: Arc::downgrade(self), this: weak.clone(), partition: partition.clone(),
-                queue: OnceLock::new(), user_data: Arc::new(user_data), rates: rates.clone(),
+                queue: OnceLock::new(), versions: Mutex::default(), config: config.clone(),fair,closed: CancellationToken::new(), user_data: Arc::new(user_data), rates: rates.clone(),
                 scale: Mutex::default(),
             }
         });
@@ -114,8 +114,8 @@ impl Engine {
             queue: QueueKey::unversioned(partition.clone()), is_fair: fair, fc: Arc::new(fc),
             rate_limits: rates.clone(), user_data: manager.user_data.watch_user_data(), host: Arc::downgrade(&host),
         })?;
-        let weak = Arc::downgrade(&queue);
-        rates.on_change(move || { if let Some(queue) = weak.upgrade() { queue.refresh_limiters(); } });
+        let weak = Arc::downgrade(&manager);
+        rates.on_change(move || { if let Some(m) = weak.upgrade() { m.queue().refresh_limiters(); for q in lock(&m.versions).values() { q.refresh_limiters(); } } });
         manager.queue.get_or_init(|| queue);
         Ok(manager)
     }
@@ -124,8 +124,12 @@ impl Engine {
 pub struct Manager {
     engine: Weak<Engine>,
     this: Weak<Self>,
-    partition: Partition,
+    pub(crate) partition: Partition,
     queue: OnceLock<Arc<PhysicalQueue>>,
+    versions: Mutex<HashMap<QueueVersion,Arc<PhysicalQueue>>>,
+    pub(crate) config: Arc<QueueConfig>,
+    fair: bool,
+    closed: CancellationToken,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
     scale: Mutex<Option<PartitionScaleState>>,
@@ -134,6 +138,38 @@ pub struct Manager {
 impl Manager {
     pub fn queue(&self) -> &Arc<PhysicalQueue> {
         self.queue.get().expect("queue installed before publication")
+    }
+
+    pub(crate) async fn physical(&self, version: QueueVersion) -> Result<Arc<PhysicalQueue>> {
+        if version == QueueVersion::Unversioned { return Ok(self.queue().clone()); }
+        self.queue().mark_alive();
+        let queue = {
+            let mut versions = lock(&self.versions);
+            if self.closed.is_cancelled() { return Err(crate::user_data::task_queue_closed()); }
+            if let Some(q) = versions.get(&version) { q.clone() } else {
+                let engine = self.engine.upgrade().ok_or_else(crate::user_data::task_queue_closed)?;
+                let host:Arc<dyn QueueHost> = self.this.upgrade().ok_or_else(crate::user_data::task_queue_closed)?;
+                let services = engine.services.queues.clone();
+                let fc = FcManager::new(&self.partition,self.rates.clone(),engine.readiness.clone(),Box::new(||Ok(None)));
+                let q = PhysicalQueue::new(PhysicalQueueParts {
+                    metrics:services.metrics.clone(), services,config:self.config.clone(),
+                    queue:QueueKey::new(self.partition.clone(),version.clone()),is_fair:self.fair,
+                    fc:Arc::new(fc),rate_limits:self.rates.clone(),user_data:self.user_data.watch_user_data(),host:Arc::downgrade(&host),
+                })?;
+                versions.insert(version,q.clone());
+                q.start();
+                q
+            }
+        };
+        if let Err(e) = queue.wait_until_initialized().await {
+            self.unload_queue(queue,UnloadCause::InitError);
+            return Err(e);
+        }
+        Ok(queue)
+    }
+
+    pub(crate) fn revisions(&self) -> bool {
+        self.engine.upgrade().is_some_and(|e|keys::USE_REVISION_NUMBER_FOR_WORKER_VERSIONING.get(&e.config).value(self.config.namespace()))
     }
 
     fn unload(&self, cause: UnloadCause) {
@@ -160,16 +196,37 @@ impl ManagedPartition for Manager {
     fn start(&self) {
         self.user_data.start();
         self.queue().start();
+        let mut data = self.user_data.watch_user_data();
+        let weak = self.this.clone();
+        let closed = self.closed.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = closed.cancelled() => return,
+                    changed = data.changed() => if changed.is_err() { return },
+                }
+                let Some(m) = weak.upgrade() else {return};
+                m.queue().user_data_changed();
+                let queues:Vec<_> = lock(&m.versions).values().cloned().collect();
+                for q in queues { q.user_data_changed(); }
+            }
+        });
     }
     async fn initialized(&self) -> Result<()> {
         self.user_data.wait_until_initialized().await?;
         self.queue().wait_until_initialized().await
     }
     fn stop(&self, cause: UnloadCause) {
+        self.closed.cancel();
+        let versions = std::mem::take(&mut *lock(&self.versions));
         let queue = self.queue().clone();
         let user_data = self.user_data.clone();
         if let Some(engine) = self.engine.upgrade() {
             engine.stopping.spawn(async move {
+                for q in versions.into_values() {
+                    q.stop(cause).await;
+                    q.stopped().await;
+                }
                 queue.stop(cause).await;
                 user_data.stop();
                 queue.stopped().await;
@@ -182,13 +239,29 @@ impl ManagedPartition for Manager {
 #[async_trait]
 impl QueueHost for Manager {
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause) {
-        if Arc::ptr_eq(self.queue(), &queue) { self.unload(cause); }
+        if Arc::ptr_eq(self.queue(), &queue) { self.unload(cause); return; }
+        let mut versions = lock(&self.versions);
+        let key = &queue.key().version;
+        if versions.get(key).is_some_and(|q|Arc::ptr_eq(q,&queue)) {
+            versions.remove(key);
+            if let Some(engine)=self.engine.upgrade() {
+                engine.stopping.spawn(async move {
+                    queue.stop(cause).await;
+                    queue.reprocess_redirected_tasks_after_stop();
+                    queue.stopped().await;
+                });
+            }
+        }
     }
     fn start_scale_manager(&self, state: Option<PartitionScaleState>) {
         *lock(&self.scale) = state;
     }
     async fn add_spooled_task(&self, task: Task, queue: &PhysicalQueue) -> Result<()> {
-        queue.add_task_to_matcher(&Arc::new(task))
+        let mut task = task;
+        let route = self.route(task.event_data().ok_or_else(||Error::internal("missing task event"))?,None)?;
+        route.apply(&mut task,Some(&queue.key().version));
+        let target = self.physical(route.queues.dispatch).await?;
+        target.add_task_to_matcher(&Arc::new(task))
     }
     fn count_queue(&self, _: &QueueVersion, delta: i64) {
         if let Some(engine) = self.engine.upgrade() {
