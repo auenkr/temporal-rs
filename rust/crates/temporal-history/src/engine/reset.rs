@@ -19,13 +19,15 @@ impl WorkflowApi {
         if !state.is_running() {
             // Read the pointer directly while holding the run lock. Taking the
             // current-execution lock here would reverse the starting lock order.
-            let current = shard.get_current_execution(WorkflowKeyRequest {
-                shard_id: shard.shard_id(),
-                namespace_id: key.namespace_id.clone(),
-                workflow_id: key.workflow_id.clone(),
-                run_id: String::new(),
-                archetype_id,
-            }).await?;
+            let current = shard
+                .get_current_execution(WorkflowKeyRequest {
+                    shard_id: shard.shard_id(),
+                    namespace_id: key.namespace_id.clone(),
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: String::new(),
+                    archetype_id,
+                })
+                .await?;
             if current.run_id != key.run_id {
                 lease.release()?;
                 return Ok(());

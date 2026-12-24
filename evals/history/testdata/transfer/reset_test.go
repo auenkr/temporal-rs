@@ -23,22 +23,22 @@ func (s *transferQueueActiveTaskExecutorSuite) TestResetWithoutBadBinary() {
 	execution := &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: uuid.NewString()}
 	state := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.WorkflowId, execution.RunId)
 	event, err := state.AddWorkflowExecutionStartedEvent(execution, &historyservice.StartWorkflowExecutionRequest{
-		Attempt: 1,
+		Attempt:     1,
 		NamespaceId: s.namespaceID.String(),
 		StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-			WorkflowType: &commonpb.WorkflowType{Name: "type"},
-			TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"},
+			WorkflowType:             &commonpb.WorkflowType{Name: "type"},
+			TaskQueue:                &taskqueuepb.TaskQueue{Name: "task-queue"},
 			WorkflowExecutionTimeout: durationpb.New(time.Minute),
-			WorkflowTaskTimeout: durationpb.New(time.Second),
+			WorkflowTaskTimeout:      durationpb.New(time.Second),
 		},
 	})
 	s.Require().NoError(err)
 	stored := s.createPersistenceMutableState(state, event.GetEventId(), event.GetVersion())
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: stored}, nil)
 	task := &tasks.ResetWorkflowTask{
-		WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.WorkflowId, execution.RunId),
-		TaskID: s.mustGenerateTaskID(),
-		Version: s.version,
+		WorkflowKey:         definition.NewWorkflowKey(s.namespaceID.String(), execution.WorkflowId, execution.RunId),
+		TaskID:              s.mustGenerateTaskID(),
+		Version:             s.version,
 		VisibilityTimestamp: s.now,
 	}
 	s.Require().NoError(s.transferQueueActiveTaskExecutor.processResetWorkflow(context.Background(), task))
