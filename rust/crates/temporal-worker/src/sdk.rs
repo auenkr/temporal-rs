@@ -3,8 +3,8 @@
 
 use std::{sync::Arc, time::SystemTime};
 mod schedule;
-use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_common::quotas::SimpleRateLimiter;
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 
 use anyhow::{Context, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -21,8 +21,9 @@ use temporal_proto::temporal::{
     },
     server::api::{
         deployment::v1::{
-            CheckTaskQueuesHavePollersActivityArgs, CheckWorkerDeploymentUserDataPropagationRequest,
-            SyncDeploymentVersionUserDataRequest, SyncDeploymentVersionUserDataResponse,
+            CheckTaskQueuesHavePollersActivityArgs,
+            CheckWorkerDeploymentUserDataPropagationRequest, SyncDeploymentVersionUserDataRequest,
+            SyncDeploymentVersionUserDataResponse,
         },
         matchingservice::v1::{self as matching, matching_service_server::MatchingService},
     },
@@ -58,60 +59,80 @@ pub struct NamespaceMatching {
 }
 
 impl NamespaceMatching {
-    fn record_slow_propagation(&self,ctx:&ActivityContext) {
+    fn record_slow_propagation(&self, ctx: &ActivityContext) {
         if let Some(duration) = ctx.info().scheduled_time.and_then(|t| t.elapsed().ok())
             && duration > std::time::Duration::from_secs(10)
         {
             tracing::warn!(namespace = %self.name, ?duration, "slow deployment user data propagation");
-            temporal_common::metrics::defs::SLOW_VERSIONING_DATA_PROPAGATION_COUNTER.with(&self.metrics).record(1);
+            temporal_common::metrics::defs::SLOW_VERSIONING_DATA_PROPAGATION_COUNTER
+                .with(&self.metrics)
+                .record(1);
         }
     }
 
     #[allow(deprecated)]
-    async fn sync_user_data(&self, input:RawValue, from_version:bool)->anyhow::Result<RawValue>{
+    async fn sync_user_data(
+        &self,
+        input: RawValue,
+        from_version: bool,
+    ) -> anyhow::Result<RawValue> {
         use matching::sync_deployment_user_data_request::Operation;
-        let args=decode::<SyncDeploymentVersionUserDataRequest>(input)?;
-        let version=args.version.unwrap_or_default();
-        let mut writes=FuturesUnordered::new();
+        let args = decode::<SyncDeploymentVersionUserDataRequest>(input)?;
+        let version = args.version.unwrap_or_default();
+        let mut writes = FuturesUnordered::new();
         for entry in args.sync {
-            let mut req=matching::SyncDeploymentUserDataRequest{
-                namespace_id:self.id.clone(),
-                task_queue:entry.name.clone(),
-                task_queue_types:entry.types,
-                deployment_name:if from_version {version.deployment_name.clone()}else{args.deployment_name.clone()},
-                operation:if args.forget_version{
+            let mut req = matching::SyncDeploymentUserDataRequest {
+                namespace_id: self.id.clone(),
+                task_queue: entry.name.clone(),
+                task_queue_types: entry.types,
+                deployment_name: if from_version {
+                    version.deployment_name.clone()
+                } else {
+                    args.deployment_name.clone()
+                },
+                operation: if args.forget_version {
                     Some(Operation::ForgetVersion(version.clone()))
-                }else if from_version{
+                } else if from_version {
                     entry.data.map(Operation::UpdateVersionData)
-                }else{
+                } else {
                     Some(Operation::UpdateVersionData(entry.data.unwrap_or_default()))
                 },
                 ..Default::default()
             };
             if from_version {
-                req.update_routing_config=args.update_routing_config.clone();
-                if args.forget_version { req.forget_versions.push(version.build_id.clone()); }
-                if let Some(data)=args.upsert_version_data.as_ref(){
-                    req.upsert_versions_data.insert(version.build_id.clone(),data.clone());
+                req.update_routing_config = args.update_routing_config.clone();
+                if args.forget_version {
+                    req.forget_versions.push(version.build_id.clone());
+                }
+                if let Some(data) = args.upsert_version_data.as_ref() {
+                    req.upsert_versions_data
+                        .insert(version.build_id.clone(), data.clone());
                 }
             }
             writes.push(async move {
-                let result=self.service.sync_deployment_user_data(tonic::Request::new(req)).await;
-                (entry.name,result)
+                let result = self
+                    .service
+                    .sync_deployment_user_data(tonic::Request::new(req))
+                    .await;
+                (entry.name, result)
             });
         }
-        let mut first=None;
-        let mut response=SyncDeploymentVersionUserDataResponse::default();
-        while let Some((name,result))=writes.next().await {
-            match result{
-                Ok(data)=>{
-                    let current=response.task_queue_max_versions.entry(name).or_default();
-                    *current=(*current).max(data.into_inner().version);
+        let mut first = None;
+        let mut response = SyncDeploymentVersionUserDataResponse::default();
+        while let Some((name, result)) = writes.next().await {
+            match result {
+                Ok(data) => {
+                    let current = response.task_queue_max_versions.entry(name).or_default();
+                    *current = (*current).max(data.into_inner().version);
                 }
-                Err(err)=>{first.get_or_insert(err);}
+                Err(err) => {
+                    first.get_or_insert(err);
+                }
             }
         }
-        if let Some(err)=first{return Err(err.into())}
+        if let Some(err) = first {
+            return Err(err.into());
+        }
         Ok(encode(&response))
     }
 
@@ -228,16 +249,15 @@ fn drainage_result(count: usize) -> RawValue {
     encode(&info)
 }
 
-fn encode<T: Name>(info:&T)->RawValue{
+fn encode<T: Name>(info: &T) -> RawValue {
     let mut result = RawValue::empty();
     let payload = &mut result.payloads[0];
     payload
         .metadata
         .insert(ENCODING.into(), encoding::PROTO.as_bytes().to_vec());
-    payload.metadata.insert(
-        MESSAGE_TYPE.into(),
-        T::full_name().into_bytes(),
-    );
+    payload
+        .metadata
+        .insert(MESSAGE_TYPE.into(), T::full_name().into_bytes());
     payload.data = info.encode_to_vec();
     result
 }
@@ -250,7 +270,11 @@ impl VersionActivities {
         ctx: ActivityContext,
         input: RawValue,
     ) -> Result<(), ActivityError> {
-        let workflow = ctx.info().workflow_id.as_deref().context("missing parent workflow")?;
+        let workflow = ctx
+            .info()
+            .workflow_id
+            .as_deref()
+            .context("missing parent workflow")?;
         let request = crate::deployment::start_version(
             &self.matching.name,
             &self.matching.id,
@@ -258,41 +282,73 @@ impl VersionActivities {
             decode(input)?,
             SystemTime::now(),
             self.matching.max_id_length,
-        ).map_err(|err| ActivityError::application(temporalio_common::error::ApplicationFailure::non_retryable(err)))?;
-        self.matching.history.start_workflow_execution(tonic::Request::new(request)).await?;
+        )
+        .map_err(|err| {
+            ActivityError::application(temporalio_common::error::ApplicationFailure::non_retryable(
+                err,
+            ))
+        })?;
+        self.matching
+            .history
+            .start_workflow_execution(tonic::Request::new(request))
+            .await?;
         Ok(())
     }
 
-    #[activity(name="StartWorkflow")]
-    async fn schedule_start(self:Arc<Self>,_ctx:ActivityContext,input:RawValue)->Result<RawValue,ActivityError>{
-        schedule::start(&self.matching,decode(input)?).await
+    #[activity(name = "StartWorkflow")]
+    async fn schedule_start(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        schedule::start(&self.matching, decode(input)?).await
     }
 
-    #[activity(name="WatchWorkflow")]
-    async fn schedule_watch(self:Arc<Self>,ctx:ActivityContext,input:RawValue)->Result<RawValue,ActivityError>{
-        schedule::watch(&self.matching,ctx,decode(input)?).await
+    #[activity(name = "WatchWorkflow")]
+    async fn schedule_watch(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        schedule::watch(&self.matching, ctx, decode(input)?).await
     }
 
-    #[activity(name="CancelWorkflow")]
-    async fn schedule_cancel(self:Arc<Self>,_ctx:ActivityContext,input:RawValue)->Result<(),ActivityError>{
-        schedule::cancel(&self.matching,decode(input)?).await
+    #[activity(name = "CancelWorkflow")]
+    async fn schedule_cancel(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
+        schedule::cancel(&self.matching, decode(input)?).await
     }
 
-    #[activity(name="TerminateWorkflow")]
-    async fn schedule_terminate(self:Arc<Self>,_ctx:ActivityContext,input:RawValue)->Result<(),ActivityError>{
-        schedule::terminate(&self.matching,decode(input)?).await
+    #[activity(name = "TerminateWorkflow")]
+    async fn schedule_terminate(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
+        schedule::terminate(&self.matching, decode(input)?).await
     }
 
     #[activity(name = "SyncDeploymentVersionUserData")]
-    async fn sync_version(self:Arc<Self>,ctx:ActivityContext,input:RawValue)->Result<RawValue,ActivityError>{
-        let result=self.matching.sync_user_data(input,true).await;
+    async fn sync_version(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        let result = self.matching.sync_user_data(input, true).await;
         self.matching.record_slow_propagation(&ctx);
         Ok(result?)
     }
 
     #[activity(name = "SyncDeploymentVersionUserDataFromWorkerDeployment")]
-    async fn sync_deployment(self:Arc<Self>,_ctx:ActivityContext,input:RawValue)->Result<RawValue,ActivityError>{
-        Ok(self.matching.sync_user_data(input,false).await?)
+    async fn sync_deployment(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        Ok(self.matching.sync_user_data(input, false).await?)
     }
 
     #[activity(name = "BatchActivityWithProtobuf")]
@@ -396,7 +452,7 @@ fn activity_worker(
 
 #[derive(Clone)]
 pub struct BatchRuntime {
-    pub history:Arc<dyn HistoryService>,
+    pub history: Arc<dyn HistoryService>,
     pub namespace: String,
     pub frontend: String,
     pub page_size: i32,
@@ -476,14 +532,24 @@ impl BatchRuntime {
             connection.clone(),
             ClientOptions::new(self.namespace.clone()).build(),
         )?;
-        let rps=keys::SCHEDULER_NAMESPACE_START_WORKFLOW_RPS.get(&self.config).value(&self.namespace)
-            *plan.allocation.local as f64/plan.allocation.total as f64;
+        let rps = keys::SCHEDULER_NAMESPACE_START_WORKFLOW_RPS
+            .get(&self.config)
+            .value(&self.namespace)
+            * plan.allocation.local as f64
+            / plan.allocation.total as f64;
         let deps = NamespaceMatching {
             max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(&self.config).get(),
-            history:self.history.clone(),
-            max_blob_size:usize::try_from(keys::BLOB_SIZE_LIMIT_ERROR.get(&self.config).value(&self.namespace))?,
-            start_limit:SimpleRateLimiter::new(rps,(rps.ceil() as i64).max(1)),
-            local_sleep:keys::SCHEDULER_LOCAL_ACTIVITY_SLEEP_LIMIT.get(&self.config).value(&self.namespace).to_std(),
+            history: self.history.clone(),
+            max_blob_size: usize::try_from(
+                keys::BLOB_SIZE_LIMIT_ERROR
+                    .get(&self.config)
+                    .value(&self.namespace),
+            )?,
+            start_limit: SimpleRateLimiter::new(rps, (rps.ceil() as i64).max(1)),
+            local_sleep: keys::SCHEDULER_LOCAL_ACTIVITY_SLEEP_LIMIT
+                .get(&self.config)
+                .value(&self.namespace)
+                .to_std(),
             frontend: WorkflowServiceClient::connect(self.frontend.clone()).await?,
             batch_rps: keys::BATCHER_RPS.get(&self.config).value(&self.namespace) as f64,
             batch_concurrency: usize::try_from(

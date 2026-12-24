@@ -31,8 +31,8 @@ import (
 	batchspb "go.temporal.io/server/api/batch/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
-	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
@@ -130,33 +130,49 @@ func TestRustFrontendBatchReplay(t *testing.T) {
 	replayHistory(t, ctx, full, "rust-frontend-go-worker")
 }
 
-func exerciseSchedule(ctx workflow.Context,queue string)(*commonpb.WorkflowExecution,error){
-	act:=workflow.WithActivityOptions(ctx,workflow.ActivityOptions{
-		TaskQueue:queue,StartToCloseTimeout:20*time.Second,ScheduleToCloseTimeout:45*time.Second,HeartbeatTimeout:15*time.Second,
+func exerciseSchedule(ctx workflow.Context, queue string) (*commonpb.WorkflowExecution, error) {
+	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		TaskQueue: queue, StartToCloseTimeout: 20 * time.Second, ScheduleToCloseTimeout: 45 * time.Second, HeartbeatTimeout: 15 * time.Second,
 	})
-	id:="scheduler-target-"+queue
-	start:=&schedulespb.StartWorkflowRequest{Request:&workflowservice.StartWorkflowExecutionRequest{
-		Namespace:"must-be-overridden",WorkflowId:id,WorkflowType:&commonpb.WorkflowType{Name:"waiting"},
-		TaskQueue:&taskqueuepb.TaskQueue{Name:"no-target-worker"},Identity:identity,RequestId:"start-"+id,
+	id := "scheduler-target-" + queue
+	start := &schedulespb.StartWorkflowRequest{Request: &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: "must-be-overridden", WorkflowId: id, WorkflowType: &commonpb.WorkflowType{Name: "waiting"},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: "no-target-worker"}, Identity: identity, RequestId: "start-" + id,
 	}}
 	var started schedulespb.StartWorkflowResponse
-	if err:=workflow.ExecuteActivity(act,"StartWorkflow",start).Get(ctx,&started);err!=nil{return nil,err}
-	if started.RunId=="" || !started.RealStartTime.IsValid(){return nil,temporal.NewNonRetryableApplicationError("missing schedule start information","invalid",nil)}
-	target:=&commonpb.WorkflowExecution{WorkflowId:id,RunId:started.RunId}
-	watch:=&schedulespb.WatchWorkflowRequest{Execution:&commonpb.WorkflowExecution{WorkflowId:id},FirstExecutionRunId:started.RunId}
+	if err := workflow.ExecuteActivity(act, "StartWorkflow", start).Get(ctx, &started); err != nil {
+		return nil, err
+	}
+	if started.RunId == "" || !started.RealStartTime.IsValid() {
+		return nil, temporal.NewNonRetryableApplicationError("missing schedule start information", "invalid", nil)
+	}
+	target := &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunId}
+	watch := &schedulespb.WatchWorkflowRequest{Execution: &commonpb.WorkflowExecution{WorkflowId: id}, FirstExecutionRunId: started.RunId}
 	var running schedulespb.WatchWorkflowResponse
-	if err:=workflow.ExecuteActivity(act,"WatchWorkflow",watch).Get(ctx,&running);err!=nil{return nil,err}
-	if running.Status!=enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || running.CloseTime!=nil{return nil,temporal.NewNonRetryableApplicationError("not running","invalid",nil)}
-	cancel:=&schedulespb.CancelWorkflowRequest{Execution:target,RequestId:"cancel-"+id,Identity:identity,Reason:"cancel from schedule"}
-	if err:=workflow.ExecuteActivity(act,"CancelWorkflow",cancel).Get(ctx,nil);err!=nil{return nil,err}
-	watch.LongPoll=true
-	done:=workflow.ExecuteActivity(act,"WatchWorkflow",watch)
-	terminate:=&schedulespb.TerminateWorkflowRequest{Execution:target,Identity:identity,Reason:"terminate from schedule"}
-	if err:=workflow.ExecuteActivity(act,"TerminateWorkflow",terminate).Get(ctx,nil);err!=nil{return nil,err}
+	if err := workflow.ExecuteActivity(act, "WatchWorkflow", watch).Get(ctx, &running); err != nil {
+		return nil, err
+	}
+	if running.Status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || running.CloseTime != nil {
+		return nil, temporal.NewNonRetryableApplicationError("not running", "invalid", nil)
+	}
+	cancel := &schedulespb.CancelWorkflowRequest{Execution: target, RequestId: "cancel-" + id, Identity: identity, Reason: "cancel from schedule"}
+	if err := workflow.ExecuteActivity(act, "CancelWorkflow", cancel).Get(ctx, nil); err != nil {
+		return nil, err
+	}
+	watch.LongPoll = true
+	done := workflow.ExecuteActivity(act, "WatchWorkflow", watch)
+	terminate := &schedulespb.TerminateWorkflowRequest{Execution: target, Identity: identity, Reason: "terminate from schedule"}
+	if err := workflow.ExecuteActivity(act, "TerminateWorkflow", terminate).Get(ctx, nil); err != nil {
+		return nil, err
+	}
 	var closed schedulespb.WatchWorkflowResponse
-	if err:=done.Get(ctx,&closed);err!=nil{return nil,err}
-	if closed.Status!=enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || !closed.CloseTime.IsValid(){return nil,temporal.NewNonRetryableApplicationError("not terminated","invalid",nil)}
-	return target,nil
+	if err := done.Get(ctx, &closed); err != nil {
+		return nil, err
+	}
+	if closed.Status != enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED || !closed.CloseTime.IsValid() {
+		return nil, temporal.NewNonRetryableApplicationError("not terminated", "invalid", nil)
+	}
+	return target, nil
 }
 
 func compareMatching(ctx workflow.Context, name string) ([]bool, error) {
@@ -165,23 +181,27 @@ func compareMatching(ctx workflow.Context, name string) ([]bool, error) {
 		act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 			TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 45 * time.Second,
 		})
-		version:=&deploymentspb.WorkerDeploymentVersion{DeploymentName:"eval-sync",BuildId:"build"}
-		target:="sync-"+queue
-		sync:=&deploymentspb.SyncDeploymentVersionUserDataRequest{DeploymentName:version.DeploymentName,Version:version}
-		for _,typ:=range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW,enumspb.TASK_QUEUE_TYPE_ACTIVITY}{
-			sync.Sync=append(sync.Sync,&deploymentspb.SyncDeploymentVersionUserDataRequest_SyncUserData{
-				Name:target,Types:[]enumspb.TaskQueueType{typ},
-				Data:&deploymentspb.DeploymentVersionData{Version:version,RoutingUpdateTime:timestamppb.New(workflow.Now(ctx))},
+		version := &deploymentspb.WorkerDeploymentVersion{DeploymentName: "eval-sync", BuildId: "build"}
+		target := "sync-" + queue
+		sync := &deploymentspb.SyncDeploymentVersionUserDataRequest{DeploymentName: version.DeploymentName, Version: version}
+		for _, typ := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			sync.Sync = append(sync.Sync, &deploymentspb.SyncDeploymentVersionUserDataRequest_SyncUserData{
+				Name: target, Types: []enumspb.TaskQueueType{typ},
+				Data: &deploymentspb.DeploymentVersionData{Version: version, RoutingUpdateTime: timestamppb.New(workflow.Now(ctx))},
 			})
 		}
-		for i,activity:=range []string{"SyncDeploymentVersionUserData","SyncDeploymentVersionUserDataFromWorkerDeployment"}{
-			sync.ForgetVersion=i==1
+		for i, activity := range []string{"SyncDeploymentVersionUserData", "SyncDeploymentVersionUserDataFromWorkerDeployment"} {
+			sync.ForgetVersion = i == 1
 			var out deploymentspb.SyncDeploymentVersionUserDataResponse
-			if err:=workflow.ExecuteActivity(act,activity,sync).Get(ctx,&out);err!=nil{return nil,err}
-			if len(out.TaskQueueMaxVersions)!=1 || out.TaskQueueMaxVersions[target]!=int64(2*(i+1)){
-				return nil,temporal.NewNonRetryableApplicationError("wrong max version",activity,nil,out.TaskQueueMaxVersions)
+			if err := workflow.ExecuteActivity(act, activity, sync).Get(ctx, &out); err != nil {
+				return nil, err
 			}
-			if err:=workflow.ExecuteActivity(act,"CheckWorkerDeploymentUserDataPropagation",&deploymentspb.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions:out.TaskQueueMaxVersions}).Get(ctx,nil);err!=nil{return nil,err}
+			if len(out.TaskQueueMaxVersions) != 1 || out.TaskQueueMaxVersions[target] != int64(2*(i+1)) {
+				return nil, temporal.NewNonRetryableApplicationError("wrong max version", activity, nil, out.TaskQueueMaxVersions)
+			}
+			if err := workflow.ExecuteActivity(act, "CheckWorkerDeploymentUserDataPropagation", &deploymentspb.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions: out.TaskQueueMaxVersions}).Get(ctx, nil); err != nil {
+				return nil, err
+			}
 		}
 		for _, activity := range []string{"CheckWorkerDeploymentUserDataPropagation", "CheckUnversionedRampUserDataPropagation"} {
 			input := &deploymentspb.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions: map[string]int64{name: 1}}
@@ -288,10 +308,12 @@ func TestDeploymentDrainage(t *testing.T) {
 	defer conn.Close()
 	versions, deployments := workerdeployment.DrainageForEval(env.Namespace, ns.NamespaceInfo.Id, cli, matchingservice.NewMatchingServiceClient(conn))
 	t.Run("standalone", func(t *testing.T) { verifyStandalone(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id) })
-	historyConn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err!=nil {t.Fatal(err)}
+	historyConn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer historyConn.Close()
-	schedule:=scheduler.ActivitiesForEval(env.Namespace,ns.NamespaceInfo.Id,cli.WorkflowService(),historyservice.NewHistoryServiceClient(historyConn))
+	schedule := scheduler.ActivitiesForEval(env.Namespace, ns.NamespaceInfo.Id, cli.WorkflowService(), historyservice.NewHistoryServiceClient(historyConn))
 	startGo := func(t *testing.T) func() {
 		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
 		w.RegisterWorkflow(compareDrainage)
@@ -352,27 +374,39 @@ func TestDeploymentDrainage(t *testing.T) {
 			}
 		}()
 	}
-	for _,queue:=range []string{goQueue,rustQueue}{
-		t.Run("schedule-"+queue,func(t *testing.T){
-			run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"schedule-control-"+queue,TaskQueue:goQueue},exerciseSchedule,queue)
-			if err!=nil{t.Fatal(err)}
+	for _, queue := range []string{goQueue, rustQueue} {
+		t.Run("schedule-"+queue, func(t *testing.T) {
+			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "schedule-control-" + queue, TaskQueue: goQueue}, exerciseSchedule, queue)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var target commonpb.WorkflowExecution
-			if err:=run.Get(ctx,&target);err!=nil{t.Fatal(err)}
-			events:=cli.GetWorkflowHistory(ctx,target.WorkflowId,target.RunId,false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
-			cancelled,terminated:=0,0
-			for events.HasNext(){
-				event,err:=events.Next()
-				if err!=nil{t.Fatal(err)}
-				if a:=event.GetWorkflowExecutionCancelRequestedEventAttributes();a!=nil{
-					if a.Identity!=identity || a.Cause!="cancel from schedule"{t.Fatalf("cancel attributes: %v",a)}
+			if err := run.Get(ctx, &target); err != nil {
+				t.Fatal(err)
+			}
+			events := cli.GetWorkflowHistory(ctx, target.WorkflowId, target.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			cancelled, terminated := 0, 0
+			for events.HasNext() {
+				event, err := events.Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if a := event.GetWorkflowExecutionCancelRequestedEventAttributes(); a != nil {
+					if a.Identity != identity || a.Cause != "cancel from schedule" {
+						t.Fatalf("cancel attributes: %v", a)
+					}
 					cancelled++
 				}
-				if a:=event.GetWorkflowExecutionTerminatedEventAttributes();a!=nil{
-					if a.Identity!=identity || a.Reason!="terminate from schedule" || cancelled!=1{t.Fatalf("termination attributes: %v",a)}
+				if a := event.GetWorkflowExecutionTerminatedEventAttributes(); a != nil {
+					if a.Identity != identity || a.Reason != "terminate from schedule" || cancelled != 1 {
+						t.Fatalf("termination attributes: %v", a)
+					}
 					terminated++
 				}
 			}
-			if cancelled!=1 || terminated!=1{t.Fatalf("cancel %d terminated %d",cancelled,terminated)}
+			if cancelled != 1 || terminated != 1 {
+				t.Fatalf("cancel %d terminated %d", cancelled, terminated)
+			}
 		})
 	}
 	for _, queue := range []string{goQueue, rustQueue} {
@@ -797,7 +831,7 @@ func verifyScheduleState(t *testing.T, ctx context.Context, cli client.Client, n
 		},
 		InitialPatch: &schedulepb.SchedulePatch{
 			TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{ScheduledTime: timestamppb.New(at)},
-			Pause: "remember this pause",
+			Pause:              "remember this pause",
 		},
 	}
 	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, scheduler.WorkflowType, args)
