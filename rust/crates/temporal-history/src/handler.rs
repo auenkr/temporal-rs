@@ -151,6 +151,8 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    schedule_workflow_task ScheduleWorkflowTaskRequest ScheduleWorkflowTaskResponse workflow_execution,
+    record_child_execution_completed RecordChildExecutionCompletedRequest RecordChildExecutionCompletedResponse parent_execution,
     signal_workflow_execution SignalWorkflowExecutionRequest SignalWorkflowExecutionResponse signal_request.workflow_execution,
     request_cancel_workflow_execution RequestCancelWorkflowExecutionRequest RequestCancelWorkflowExecutionResponse cancel_request.workflow_execution,
     get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,

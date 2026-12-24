@@ -204,6 +204,9 @@ impl WorkflowApi {
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
         for command in &request.commands {
         match &command.attributes {
+        Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)) => {
+            super::child::initiate(state, event.event_id, command.clone())?;
+        }
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
         }
