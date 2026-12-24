@@ -152,6 +152,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "concurrency_slots" {
+		selected = []scenarios.Scenario{scenarios.ConcurrencySlots(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
 	}
