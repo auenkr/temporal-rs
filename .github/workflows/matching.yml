@@ -103,6 +103,7 @@ jobs:
           echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
       - name: Test
         run: |
+          set -o pipefail
           rust/crates/temporal-matching/reference/backlog_interop.sh ${{ matrix.database }} \
             "$BACKLOG_NODE_BINARY" 2>&1 | tee test.log
       - name: Summarize
