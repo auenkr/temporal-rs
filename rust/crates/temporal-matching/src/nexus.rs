@@ -26,7 +26,8 @@ impl Engine {
         let req=request.request.as_ref().ok_or_else(||Error::invalid_argument("missing Nexus request"))?;
         let operation=req.header.get("operation-timeout").and_then(|v|Duration::parse(v).ok()).and_then(|d|now.checked_add(d.to_std()));
         let wait=self.nexus.register(&request.namespace_id);
-        let (task,reply)=Task::nexus(wait.id(),request,end,operation,self.timestamp());
+        let (mut task,reply)=Task::nexus(wait.id(),request,end,operation,self.timestamp());
+        m.default_priority(&mut task);
         let route=m.route(&Default::default(),None)?;
         let q=m.physical(route.queues.dispatch).await?;
         let result=match q.dispatch_nexus_task(Arc::new(task),reply,call.clone()).await {

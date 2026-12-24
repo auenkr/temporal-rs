@@ -43,6 +43,7 @@ impl Engine {
         let dispatch=m.physical(route.queues.dispatch.clone()).await?;
         let (mut task,reply) = Task::for_sync_match(info.clone(),forward);
         route.apply(&mut task,None);
+        m.default_priority(&mut task);
         let offered = dispatch.try_sync_match(Arc::new(task),reply,call).await;
         let mut assigned=String::new();
         if offered.outcome != SyncMatchOutcome::Success || offered.error.is_some() {
@@ -71,6 +72,7 @@ impl Engine {
         let (m,_) = self.load(&p).await?;
         m.check_config()?;
         let q = m.physical(m.poll_version(&meta).await?).await?;
+        m.rates.set_worker_rps(meta.task_queue_metadata.as_ref().and_then(|v|v.max_tasks_per_second));
         let meta = Arc::new(meta);
         if meta.forwarded_from.is_empty() { q.update_poller(&meta.identity,meta.clone()); }
         loop {

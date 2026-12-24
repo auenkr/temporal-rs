@@ -52,6 +52,61 @@ fn partitions(
 
 #[tonic::async_trait]
 impl MatchingService for Handler {
+    async fn force_unload_task_queue(&self,request:Request<ForceUnloadTaskQueueRequest>)->Result<Response<ForceUnloadTaskQueueResponse>,Status>{
+        let r=request.into_inner();
+        let p=Partition::from_rpc_name(&r.task_queue,&r.namespace_id,r.task_queue_type())?;
+        let was_loaded=self.engine.partitions.unload(&p,None,crate::unload::UnloadCause::Force);
+        Ok(Response::new(ForceUnloadTaskQueueResponse{was_loaded}))
+    }
+
+    async fn describe_task_queue(&self,request:Request<DescribeTaskQueueRequest>)->Result<Response<DescribeTaskQueueResponse>,Status>{
+        let (headers,_,r)=request.into_parts();
+        scope::scope(headers,async {
+            let desc=r.desc_request.ok_or_else(||Status::invalid_argument("missing describe request"))?;
+            if desc.api_mode()==temporal_proto::temporal::api::enums::v1::DescribeTaskQueueMode::Enhanced {
+                return Err(Status::unimplemented("enhanced aggregate describe"));
+            }
+            let p=Partition::from_proto(desc.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing queue"))?,&r.namespace_id,desc.task_queue_type)?;
+            let (manager,_)=self.engine.load(&p).await?;
+            manager.queue().mark_alive();
+            Ok(Response::new(manager.queue().legacy_describe(desc.include_task_queue_status)))
+        }).await
+    }
+
+    async fn describe_task_queue_partition(&self,request:Request<DescribeTaskQueuePartitionRequest>)->Result<Response<DescribeTaskQueuePartitionResponse>,Status>{
+        use crate::{physical_queue::PartitionStats,queue_key::QueueVersion};
+        use temporal_worker_versioning::version;
+        use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueueVersionInfoInternal;
+        let (headers,_,r)=request.into_parts();
+        scope::scope(headers,async {
+            let selection=r.versions.ok_or_else(||Status::invalid_argument("versions must not be nil"))?;
+            let p=Partition::from_partition_proto(&r.task_queue_partition.unwrap_or_default(),&r.namespace_id);
+            let m=if r.only_if_loaded {
+                self.engine.partitions.lookup(&p).ok_or_else(||Status::failed_precondition("partition was not loaded"))?
+            } else {self.engine.load(&p).await?.0};
+            let active=m.active_versions();
+            let mut versions=std::collections::HashSet::new();
+            if selection.all_active {versions.extend(active.iter().cloned());}
+            if selection.unversioned {versions.insert(QueueVersion::Unversioned);}
+            for id in selection.build_ids {
+                let existing=active.iter().find(|v|v.to_deployment_version().is_some_and(|d|version::to_string_v31(Some(&d))==id));
+                let queue=if let Some(v)=existing { v.clone() }
+                    else if let Ok(Some(d))=version::from_string_v32(&id){ QueueVersion::deployment(&d.deployment_name,&d.build_id) }
+                    else { QueueVersion::build_id(&id) };
+                versions.insert(queue);
+            }
+            let stats=r.report_stats.then(||PartitionStats::capture(m.queue())).transpose()?;
+            let mut response=DescribeTaskQueuePartitionResponse{scale_info:m.user_data.partition_scale(),..Default::default()};
+            for v in versions {
+                let key=v.to_deployment_version().map(|d|version::to_string_v32(Some(&d))).unwrap_or_else(||v.v2_build_id().into());
+                let q=m.physical(v).await?;
+                if !r.only_if_loaded {q.mark_alive();}
+                let info=q.describe(stats.as_ref(),r.report_pollers,r.report_internal_task_queue_status);
+                response.versions_info_internal.insert(key,TaskQueueVersionInfoInternal{physical_task_queue_info:Some(info)});
+            }
+            Ok(Response::new(response))
+        }).await
+    }
     async fn dispatch_nexus_task(&self,request:Request<DispatchNexusTaskRequest>)->Result<Response<DispatchNexusTaskResponse>,Status>{
         let (headers,_,r)=request.into_parts();
         scope::scope(headers,async {Ok(Response::new(self.engine.dispatch_nexus(r,context()).await?))}).await

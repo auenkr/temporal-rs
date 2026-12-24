@@ -24,7 +24,8 @@ impl Engine {
         let route=manager.route(&info,r.forward_info.as_ref())?;
         let queue=manager.physical(route.queues.dispatch).await?;
         let wait=self.queries.register(&r.namespace_id);
-        let (task,reply)=Task::query(wait.id(),r,self.timestamp());
+        let (mut task,reply)=Task::query(wait.id(),r,self.timestamp());
+        manager.default_priority(&mut task);
         if let Some(response)=queue.dispatch_query(Arc::new(task),reply,ctx.clone()).await? {return Ok(*response);}
         wait.receive(&ctx).await
     }

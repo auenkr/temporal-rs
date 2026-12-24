@@ -141,6 +141,8 @@ pub struct Manager {
 }
 
 impl Manager {
+    pub(crate) fn active_versions(&self)->Vec<QueueVersion>{lock(&self.versions).keys().cloned().collect()}
+    pub(crate) fn default_priority(&self,task:&mut Task){if task.effective_priority==0 {task.effective_priority=crate::task::EFFECTIVE_PRIORITY_FACTOR*self.config.default_priority_key();}}
     pub fn queue(&self) -> &Arc<PhysicalQueue> {
         self.queue.get().expect("queue installed before publication")
     }
