@@ -23,8 +23,8 @@ use tokio::time::Instant;
 use crate::error::Result;
 
 pub mod activity;
-pub mod workflow;
 mod registration;
+pub mod workflow;
 pub use registration::{DeploymentVisibility, Deployments};
 mod rpc;
 pub use rpc::{HistoryRpc, MatchingRpc};
