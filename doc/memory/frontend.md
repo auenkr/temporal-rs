@@ -824,3 +824,9 @@ Coverage still needed includes interrupted restores, in-flight heartbeat
 and ETA comparisons, peer outages during convergence, and dynamic transport
 changes. Startup support for the legacy queue does not establish parity
 for all multi-cluster operations.
+
+Run 51617187602 at 95c7b812 also matched all three rejection statuses
+including details and confirmed the job was unchanged after a restore
+on the standby, a stale close, and an invalid close state. CI 51614466339
+passed at b5e2bfba with the same Rust tree. All later changes were to
+the live comparison and these notes.
