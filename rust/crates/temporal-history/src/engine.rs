@@ -3,6 +3,7 @@
 pub(crate) mod background;
 mod activity;
 mod history;
+mod signal;
 mod start;
 mod tasks;
 
