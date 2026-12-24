@@ -55,71 +55,170 @@ fn added<T>(response: Result<Response<T>, Status>) -> Added {
 
 #[async_trait]
 impl MatchingClient for MatchingRpc {
-    async fn add_workflow_task(&self, request: AddWorkflowTaskRequest, deadline: Deadline) -> Added {
+    async fn add_workflow_task(
+        &self,
+        request: AddWorkflowTaskRequest,
+        deadline: Deadline,
+    ) -> Added {
         added(call(request, deadline, |r| self.0.add_workflow_task(r)).await)
     }
 
-    async fn add_activity_task(&self, request: AddActivityTaskRequest, deadline: Deadline) -> Added {
+    async fn add_activity_task(
+        &self,
+        request: AddActivityTaskRequest,
+        deadline: Deadline,
+    ) -> Added {
         added(call(request, deadline, |r| self.0.add_activity_task(r)).await)
     }
 
-    async fn query_workflow(&self, request: QueryWorkflowRequest, deadline: Deadline) -> Result<QueryWorkflowResponse> {
-        Ok(call(request, deadline, |r| self.0.query_workflow(r)).await?.into_inner())
+    async fn query_workflow(
+        &self,
+        request: QueryWorkflowRequest,
+        deadline: Deadline,
+    ) -> Result<QueryWorkflowResponse> {
+        Ok(call(request, deadline, |r| self.0.query_workflow(r))
+            .await?
+            .into_inner())
     }
 
-    async fn dispatch_nexus_task(&self, request: DispatchNexusTaskRequest, deadline: Deadline) -> Result<DispatchNexusTaskResponse> {
-        Ok(call(request, deadline, |r| self.0.dispatch_nexus_task(r)).await?.into_inner())
+    async fn dispatch_nexus_task(
+        &self,
+        request: DispatchNexusTaskRequest,
+        deadline: Deadline,
+    ) -> Result<DispatchNexusTaskResponse> {
+        Ok(call(request, deadline, |r| self.0.dispatch_nexus_task(r))
+            .await?
+            .into_inner())
     }
 
-    async fn poll_workflow_task_queue(&self, request: PollWorkflowTaskQueueRequest, deadline: Deadline) -> Result<PollWorkflowTaskQueueResponse> {
-        Ok(call(request, deadline, |r| self.0.poll_workflow_task_queue(r)).await?.into_inner())
+    async fn poll_workflow_task_queue(
+        &self,
+        request: PollWorkflowTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<PollWorkflowTaskQueueResponse> {
+        Ok(
+            call(request, deadline, |r| self.0.poll_workflow_task_queue(r))
+                .await?
+                .into_inner(),
+        )
     }
 
-    async fn poll_activity_task_queue(&self, request: PollActivityTaskQueueRequest, deadline: Deadline) -> Result<PollActivityTaskQueueResponse> {
-        Ok(call(request, deadline, |r| self.0.poll_activity_task_queue(r)).await?.into_inner())
+    async fn poll_activity_task_queue(
+        &self,
+        request: PollActivityTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<PollActivityTaskQueueResponse> {
+        Ok(
+            call(request, deadline, |r| self.0.poll_activity_task_queue(r))
+                .await?
+                .into_inner(),
+        )
     }
 
-    async fn poll_nexus_task_queue(&self, request: PollNexusTaskQueueRequest, deadline: Deadline) -> Result<PollNexusTaskQueueResponse> {
-        Ok(call(request, deadline, |r| self.0.poll_nexus_task_queue(r)).await?.into_inner())
+    async fn poll_nexus_task_queue(
+        &self,
+        request: PollNexusTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<PollNexusTaskQueueResponse> {
+        Ok(call(request, deadline, |r| self.0.poll_nexus_task_queue(r))
+            .await?
+            .into_inner())
     }
 
-    async fn describe_task_queue_partition(&self, request: DescribeTaskQueuePartitionRequest, deadline: Deadline) -> Result<DescribeTaskQueuePartitionResponse> {
-        Ok(call(request, deadline, |r| self.0.describe_task_queue_partition(r)).await?.into_inner())
+    async fn describe_task_queue_partition(
+        &self,
+        request: DescribeTaskQueuePartitionRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeTaskQueuePartitionResponse> {
+        Ok(call(request, deadline, |r| {
+            self.0.describe_task_queue_partition(r)
+        })
+        .await?
+        .into_inner())
     }
 
-    async fn force_load_task_queue_partition(&self, request: ForceLoadTaskQueuePartitionRequest, deadline: Deadline) -> Result<ForceLoadTaskQueuePartitionResponse> {
-        Ok(call(request, deadline, |r| self.0.force_load_task_queue_partition(r)).await?.into_inner())
+    async fn force_load_task_queue_partition(
+        &self,
+        request: ForceLoadTaskQueuePartitionRequest,
+        deadline: Deadline,
+    ) -> Result<ForceLoadTaskQueuePartitionResponse> {
+        Ok(call(request, deadline, |r| {
+            self.0.force_load_task_queue_partition(r)
+        })
+        .await?
+        .into_inner())
     }
 }
 
 #[async_trait]
 impl UserDataClient for MatchingRpc {
-    async fn get_task_queue_user_data(&self, request: GetTaskQueueUserDataRequest, deadline: Deadline) -> Result<GetTaskQueueUserDataResponse> {
-        Ok(call(request, deadline, |r| self.0.get_task_queue_user_data(r)).await?.into_inner())
+    async fn get_task_queue_user_data(
+        &self,
+        request: GetTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<GetTaskQueueUserDataResponse> {
+        Ok(
+            call(request, deadline, |r| self.0.get_task_queue_user_data(r))
+                .await?
+                .into_inner(),
+        )
     }
 
-    async fn update_task_queue_user_data(&self, request: UpdateTaskQueueUserDataRequest, deadline: Deadline) -> Result<()> {
+    async fn update_task_queue_user_data(
+        &self,
+        request: UpdateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()> {
         call(request, deadline, |r| self.0.update_task_queue_user_data(r)).await?;
         Ok(())
     }
 
-    async fn replicate_task_queue_user_data(&self, request: ReplicateTaskQueueUserDataRequest, deadline: Deadline) -> Result<()> {
-        call(request, deadline, |r| self.0.replicate_task_queue_user_data(r)).await?;
+    async fn replicate_task_queue_user_data(
+        &self,
+        request: ReplicateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()> {
+        call(request, deadline, |r| {
+            self.0.replicate_task_queue_user_data(r)
+        })
+        .await?;
         Ok(())
     }
 }
 
 #[async_trait]
 impl HistoryClient for HistoryRpc {
-    async fn is_workflow_task_valid(&self, request: IsWorkflowTaskValidRequest, deadline: Deadline) -> Result<bool> {
-        Ok(call(request, deadline, |r| self.0.is_workflow_task_valid(r)).await?.into_inner().is_valid)
+    async fn is_workflow_task_valid(
+        &self,
+        request: IsWorkflowTaskValidRequest,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        Ok(
+            call(request, deadline, |r| self.0.is_workflow_task_valid(r))
+                .await?
+                .into_inner()
+                .is_valid,
+        )
     }
 
-    async fn is_activity_task_valid(&self, request: IsActivityTaskValidRequest, deadline: Deadline) -> Result<bool> {
-        Ok(call(request, deadline, |r| self.0.is_activity_task_valid(r)).await?.into_inner().is_valid)
+    async fn is_activity_task_valid(
+        &self,
+        request: IsActivityTaskValidRequest,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        Ok(
+            call(request, deadline, |r| self.0.is_activity_task_valid(r))
+                .await?
+                .into_inner()
+                .is_valid,
+        )
     }
 
-    async fn unbind_session(&self, request: UnbindSessionRequest, deadline: Deadline) -> Result<()> {
+    async fn unbind_session(
+        &self,
+        request: UnbindSessionRequest,
+        deadline: Deadline,
+    ) -> Result<()> {
         call(request, deadline, |r| self.0.unbind_session(r)).await?;
         Ok(())
     }
@@ -169,7 +268,9 @@ mod tests {
             if request.into_inner().namespace_id.is_empty() {
                 return std::future::pending().await;
             }
-            Ok(Response::new(IsWorkflowTaskValidResponse { is_valid: true }))
+            Ok(Response::new(IsWorkflowTaskValidResponse {
+                is_valid: true,
+            }))
         }
     }
 
