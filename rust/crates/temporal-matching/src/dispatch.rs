@@ -152,7 +152,8 @@ impl Engine {
             && matches!(poll, Poll::Workflow(_));
         let exclusive_worker = single_session && p.sticky_name().is_some();
         let poller_id = meta.poller_id.clone();
-        let _poll = (!poller_id.is_empty()).then(|| self.polls.register(&poller_id, &call.canceled));
+        let _poll =
+            (!poller_id.is_empty()).then(|| self.polls.register(&poller_id, &call.canceled));
         let worker = &meta.worker_instance_key.clone();
         let _worker_poll = if worker.is_empty() {
             None
