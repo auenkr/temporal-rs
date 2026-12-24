@@ -1,4 +1,4 @@
-//! Starts a server whose services only answer health checks.
+//! Starts a server with health checks and matching metadata RPCs.
 
 #[path = "startup/history.rs"]
 mod history;
@@ -17,6 +17,7 @@ use temporal_membership::ServiceName;
 use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory, RetryPolicy};
 use temporal_persistence::sql::SqlFactory;
 use temporal_persistence::types::GetNamespaceRequest;
+use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
 use temporal_server::startup::{Listener, Service, Services, Shared, run_until};
 use tokio::sync::oneshot;
 use tonic::service::Routes;
@@ -45,6 +46,18 @@ impl Services for Stubs {
     }
 }
 
+struct UnusedVisibility;
+
+#[async_trait]
+impl temporal_matching::client::DeploymentVisibility for UnusedVisibility {
+    async fn count(
+        &self,
+        _: &temporal_namespace::Namespace,
+    ) -> temporal_matching::error::Result<i64> {
+        panic!("metadata requests must not count deployments")
+    }
+}
+
 struct Stub {
     shared: Shared,
     events: Events,
@@ -60,7 +73,17 @@ impl Stub {
 #[async_trait]
 impl Service for Stub {
     fn routes(&self) -> Routes {
-        Routes::new(health_reporter().1)
+        let routes = Routes::new(health_reporter().1);
+        if self.shared.name == ServiceName::Matching {
+            let service = temporal_server::services::matching::server(
+                &self.shared,
+                Arc::new(UnusedVisibility),
+            )
+            .unwrap();
+            routes.add_service(service)
+        } else {
+            routes
+        }
     }
 
     fn listener(&self) -> Listener {
@@ -218,6 +241,42 @@ async fn serves_until_it_is_told_to_stop() {
                     (resolver.member_count() == 1).then_some(())
                 })
                 .await;
+            }
+            if shared.name == ServiceName::Matching {
+                let channel = tonic::transport::Endpoint::from_shared(url.clone())
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+                let mut rpc =
+                    matching::matching_service_client::MatchingServiceClient::new(channel)
+                        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+                let request = matching::ListTaskQueuePartitionsRequest {
+                    namespace: "temporal-system".into(),
+                    task_queue: Some(temporal_proto::temporal::api::taskqueue::v1::TaskQueue {
+                        name: "orders".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let info = rpc
+                    .list_task_queue_partitions(request)
+                    .await
+                    .unwrap()
+                    .into_inner();
+                for partitions in [
+                    info.activity_task_queue_partitions,
+                    info.workflow_task_queue_partitions,
+                ] {
+                    assert_eq!(partitions[0].key, "orders");
+                    assert_eq!(partitions[0].owner_host_name, shared.host.address());
+                }
+                let request = matching::GetBuildIdTaskQueueMappingRequest {
+                    namespace_id: "32049b68-7872-4094-8e63-d0dd59896a83".into(),
+                    build_id: "no-build".into(),
+                };
+                let result = rpc.get_build_id_task_queue_mapping(request).await.unwrap();
+                assert!(result.into_inner().task_queues.is_empty());
             }
             // Through the membership, too.
             let mut client = HealthClient::new(shared.rpc.local_frontend());

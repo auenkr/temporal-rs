@@ -24,7 +24,7 @@ use temporal_proto::temporal::api::taskqueue::v1::{
 use temporal_proto::temporal::server::api::persistence::v1::AssignmentRule;
 
 /// The least number of cases of each kind, so that a broken generator does not pass.
-const KINDS: [(&str, usize); 9] = [
+const KINDS: [(&str, usize); 10] = [
     ("queue_name", 10_000),
     ("build_id_hash", 10_000),
     ("ramp", 10_000),
@@ -34,6 +34,7 @@ const KINDS: [(&str, usize); 9] = [
     ("limiter", 2_000),
     ("bits", 2_000),
     ("stats_split", 2_000),
+    ("activity_poll", 2_000),
 ];
 
 #[test]
@@ -76,6 +77,7 @@ fn run(kind: &str, input: &Json) -> Json {
     match kind {
         "queue_name" => queue_name(input),
         "stats_split" => stats_split(input),
+        "activity_poll" => activity_poll(input),
         "build_id_hash" => json!(hash_build_id(input.as_str().unwrap())),
         "ramp" => ramp(input),
         "compact8" => {
@@ -202,4 +204,20 @@ fn stats_split(input: &Json) -> Json {
         s.tasks_dispatch_rate.to_bits(),
         s.rate_limiting_active,
     )))
+}
+
+fn activity_poll(input: &Json) -> Json {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use prost::Message;
+    use temporal_matching::client::activity::poll_response;
+    use temporal_proto::temporal::server::api::historyservice::v1::RecordActivityTaskStartedResponse;
+    use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
+
+    let [task, started]: [String; 2] = parse(input);
+    let task = TaskInfo::decode(STANDARD.decode(task).unwrap().as_slice()).unwrap();
+    let started =
+        RecordActivityTaskStartedResponse::decode(STANDARD.decode(started).unwrap().as_slice())
+            .unwrap();
+    let response = poll_response(&task, started, None).unwrap();
+    json!(STANDARD.encode(response.encode_to_vec()))
 }
