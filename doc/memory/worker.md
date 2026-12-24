@@ -156,3 +156,20 @@ Only the eval adapter connects directly to the single matching process on
 the activity registration in a server. The live comparison waits for the
 pinned worker to register before checking version 1 and querying present
 and absent pollers. Keep this queue isolated until every activity is ported.
+
+### Batch workflow interoperability
+
+The frontend submits BatchOperationInput as JSON protobuf, but the Go system
+worker's PreferProtoDataConverter emits binary protobuf activity arguments.
+Preserve the real task queue during offline history replay. Both persisted
+batch names run the same workflow. The activity ID is the next command event
+number. The batch_operation_stats memo precedes completion and uses NumSuccess
+and NumFailure, whereas the heartbeat uses SuccessCount and ErrorCount.
+
+TestRustFrontendBatchReplay starts a real Rust frontend, stops the Go worker,
+submits a termination job, restarts the worker and replays its unmodified
+system-queue history with both SDKs. TestDeploymentDrainage also runs live
+Go and Rust workers on isolated queues with legacy and explicit target lists,
+including a missing execution. Rust's batch activity currently supports
+explicit workflow termination only. Other operations and visibility scans
+must be added before the Rust worker can poll the shared queue.

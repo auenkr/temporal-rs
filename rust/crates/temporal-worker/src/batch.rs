@@ -37,8 +37,13 @@ struct Stats {
 
 pub fn schedule(start: InitializeWorkflow, seq: u32, queue: &str) -> anyhow::Result<Command> {
     let [mut payload]: [Payload; 1] = start.arguments.try_into().map_err(|_| anyhow::anyhow!("expected one batch input"))?;
-    ensure!(payload.metadata.get(ENCODING).is_some_and(|v| v.as_slice() == encoding::PROTO.as_bytes()), "expected binary batch protobuf");
-    let mut input = BatchOperationInput::decode(payload.data.as_slice())?;
+    let wire = payload.metadata.get(ENCODING).context("missing batch input encoding")?;
+    let mut input: BatchOperationInput = if wire.as_slice() == encoding::PROTO_JSON.as_bytes() {
+        temporal_persistence::serialization::json::decode(&payload.data, false)?
+    } else {
+        ensure!(wire.as_slice() == encoding::PROTO.as_bytes(), "expected protobuf batch input");
+        BatchOperationInput::decode(payload.data.as_slice())?
+    };
     if input.attempts_on_retryable_error < 1 {
         input.attempts_on_retryable_error = 50;
     }
@@ -50,6 +55,9 @@ pub fn schedule(start: InitializeWorkflow, seq: u32, queue: &str) -> anyhow::Res
     } else {
         Duration::from_nanos(timeout.min(i128::from(i64::MAX)) as u64)
     };
+    // Both frontends may submit JSON protobuf. The worker's PreferProtoDataConverter
+    // always serializes activity arguments as binary protobuf.
+    payload.metadata.insert(ENCODING.to_owned(), encoding::PROTO.as_bytes().to_vec());
     payload.metadata.insert(MESSAGE_TYPE.to_owned(), BatchOperationInput::full_name().into_bytes());
     payload.data = input.encode_to_vec();
     Ok(Command::ScheduleActivity(ScheduleActivity {

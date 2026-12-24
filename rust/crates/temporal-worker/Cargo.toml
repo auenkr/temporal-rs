@@ -23,6 +23,7 @@ temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
+temporal-persistence = { path = "../temporal-persistence", optional = true }
 temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
@@ -36,7 +37,7 @@ tonic = { workspace = true, optional = true }
 workspace = true
 
 [features]
-sdk = ["dep:tonic", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
+sdk = ["dep:temporal-persistence", "dep:tonic", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
 [[example]]
 name = "drainage"

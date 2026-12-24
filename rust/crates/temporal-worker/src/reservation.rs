@@ -29,10 +29,6 @@ use tokio_util::sync::CancellationToken;
 const WORKFLOW: &str = "temporal-sys-dummy-workflow";
 
 fn config(namespace: &str, queue: &str) -> anyhow::Result<WorkerConfig> {
-    ensure!(
-        !queue.is_empty() && !queue.starts_with("temporal-sys-"),
-        "use an isolated queue"
-    );
     WorkerConfig::builder()
         .namespace(namespace.to_owned())
         .task_queue(queue.to_owned())
@@ -179,6 +175,9 @@ pub async fn run(
     queue: &str,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
+    // Offline replay needs the original queue name for scheduled activities.
+    // Only live polling risks consuming work for an unported component.
+    ensure!(!queue.is_empty() && !queue.starts_with("temporal-sys-"), "use an isolated queue");
     let runtime = CoreRuntime::new_assume_tokio(Default::default())?;
     let worker = init_worker(&runtime, config(namespace, queue)?, connection)?;
     worker.validate().await?;

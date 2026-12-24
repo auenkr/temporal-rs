@@ -3866,6 +3866,7 @@ dependencies = [
  "temporal-dynamicconfig",
  "temporal-membership",
  "temporal-namespace",
+ "temporal-persistence",
  "temporal-proto",
  "temporal-searchattribute",
  "temporal-worker-versioning",

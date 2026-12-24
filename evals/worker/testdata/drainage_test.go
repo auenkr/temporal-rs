@@ -42,6 +42,58 @@ const goQueue = "eval-go-drainage"
 const rustQueue = "eval-rust-drainage"
 const identity = "temporal-system@eval@worker"
 
+// A real frontend job must keep its original system queue, input and memo.
+// Only the complete Go service polls that queue. Both SDKs replay its history.
+func TestRustFrontendBatchReplay(t *testing.T) {
+	ctx,cancel:=context.WithTimeout(t.Context(),3*time.Minute)
+	defer cancel()
+	serverEnv,err:=serverEnvironment()
+	if err!=nil { t.Fatal(err) }
+	impl:=map[string]string{}
+	for _,service:=range cluster.Services {impl[service]=cluster.Go}
+	impl["frontend"]=cluster.Rust
+	c,err:=cluster.Start(ctx,cluster.Config{
+		Binaries: map[string]string{cluster.Go:os.Getenv("GO_SERVER"),cluster.Rust:os.Getenv("RUST_SERVER")},
+		Impl:impl,Env:serverEnv,LogDir:t.TempDir(),
+	})
+	if err!=nil {t.Fatal(err)}
+	defer c.Kill()
+	env,err:=scenarios.Setup(ctx,c)
+	if err!=nil {t.Fatal(err)}
+	defer env.Close()
+	cli:=env.Client
+	if err:=c.StopService("worker");err!=nil {t.Fatal(err)}
+	job:="eval-rust-frontend-"+env.Namespace
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:"batch-replay-target"},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	svc:=cli.WorkflowService()
+	_,err=svc.StartBatchOperation(ctx,&workflowservice.StartBatchOperationRequest{
+		Namespace:env.Namespace,JobId:job,Reason:"test worker recovery",
+		TargetExecutions:[]*commonpb.Execution{{BusinessId:target.GetID(),RunId:target.GetRunID(),Type:enumspb.EXECUTION_TYPE_WORKFLOW}},
+		Operation:&workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation:&batchpb.BatchOperationTermination{Identity:identity},
+		},
+	})
+	if err!=nil {t.Fatal(err)}
+	if err:=c.StartService(ctx,"worker");err!=nil {t.Fatal(err)}
+	if err:=target.Get(ctx,nil);!temporal.IsTerminatedError(err){t.Fatalf("target outcome: %v",err)}
+	run:=cli.GetWorkflow(ctx,job,"")
+	if err:=run.Get(ctx,nil);err!=nil {t.Fatal(err)}
+	desc,err:=svc.DescribeBatchOperation(ctx,&workflowservice.DescribeBatchOperationRequest{Namespace:env.Namespace,JobId:job})
+	if err!=nil {t.Fatal(err)}
+	if desc.State!=enumspb.BATCH_OPERATION_STATE_COMPLETED || desc.CompleteOperationCount!=1 || desc.TotalOperationCount!=1 || desc.FailureOperationCount!=0 {t.Fatalf("batch after restart: %v",desc)}
+	full:=&historypb.History{}
+	events:=cli.GetWorkflowHistory(ctx,job,"",false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext(){
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		full.Events=append(full.Events,event)
+	}
+	start:=full.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	if start.GetTaskQueue().GetName()!="temporal-sys-per-ns-tq" || start.GetWorkflowType().GetName()!=batcher.BatchWFTypeProtobufName || string(start.Input.Payloads[0].Metadata["encoding"])!="json/protobuf" {t.Fatalf("unexpected frontend start: %v",start)}
+	replayHistory(t,ctx,full,"rust-frontend-go-worker")
+}
+
 func compareMatching(ctx workflow.Context, name string) ([]bool, error) {
 	var results []bool
 	for _, queue := range []string{goQueue, rustQueue} {
