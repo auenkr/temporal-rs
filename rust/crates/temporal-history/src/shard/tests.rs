@@ -109,9 +109,13 @@ impl Rows {
     // A rejected task may evict the run. A subsequent read must see the
     // committed mutation, including removed activities and the next task.
     fn apply_mutation(&mut self, change: &types::WorkflowMutation) {
-        let Some(row) = self.snapshot.as_mut().filter(|row|
-            row.namespace_id == change.namespace_id && row.workflow_id == change.workflow_id && row.run_id == change.run_id
-        ) else { return };
+        let Some(row) = self.snapshot.as_mut().filter(|row| {
+            row.namespace_id == change.namespace_id
+                && row.workflow_id == change.workflow_id
+                && row.run_id == change.run_id
+        }) else {
+            return;
+        };
         row.execution_info.clone_from(&change.execution_info);
         row.execution_state.clone_from(&change.execution_state);
         row.next_event_id = change.next_event_id;
@@ -126,16 +130,27 @@ impl Rows {
         }
         patch!(activity_infos, upsert_activity_infos, delete_activity_infos);
         patch!(timer_infos, upsert_timer_infos, delete_timer_infos);
-        patch!(child_execution_infos, upsert_child_execution_infos, delete_child_execution_infos);
+        patch!(
+            child_execution_infos,
+            upsert_child_execution_infos,
+            delete_child_execution_infos
+        );
         patch!(signal_infos, upsert_signal_infos, delete_signal_infos);
-        patch!(request_cancel_infos, upsert_request_cancel_infos, delete_request_cancel_infos);
+        patch!(
+            request_cancel_infos,
+            upsert_request_cancel_infos,
+            delete_request_cancel_infos
+        );
         patch!(chasm_nodes, upsert_chasm_nodes, delete_chasm_nodes);
-        row.signal_requested_ids.retain(|key| !change.delete_signal_requested_ids.contains(key));
-        row.signal_requested_ids.extend(change.upsert_signal_requested_ids.iter().cloned());
+        row.signal_requested_ids
+            .retain(|key| !change.delete_signal_requested_ids.contains(key));
+        row.signal_requested_ids
+            .extend(change.upsert_signal_requested_ids.iter().cloned());
         if change.clear_buffered_events {
             self.buffered_events.clear();
         }
-        self.buffered_events.extend(change.new_buffered_events.iter().cloned());
+        self.buffered_events
+            .extend(change.new_buffered_events.iter().cloned());
     }
 
     fn check_range(&self, shard_id: i32, range_id: i64) -> StoreResult<()> {

@@ -27,7 +27,7 @@ func policyChild(ctx workflow.Context, fail bool) (string, error) {
 
 func policyParent(ctx workflow.Context, policy enumspb.ParentClosePolicy, fail bool) (string, error) {
 	ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-		WorkflowID: workflow.GetInfo(ctx).WorkflowExecution.ID + "-child",
+		WorkflowID:        workflow.GetInfo(ctx).WorkflowExecution.ID + "-child",
 		ParentClosePolicy: policy,
 	})
 	future := workflow.ExecuteChildWorkflow(ctx, policyChild, fail)
@@ -49,7 +49,7 @@ func policyParent(ctx workflow.Context, policy enumspb.ParentClosePolicy, fail b
 func verifyChildPolicies(ctx context.Context, e *Env) error {
 	for _, tc := range []struct {
 		policy enumspb.ParentClosePolicy
-		end enumspb.EventType
+		end    enumspb.EventType
 	}{
 		{enumspb.PARENT_CLOSE_POLICY_TERMINATE, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED},
 		{enumspb.PARENT_CLOSE_POLICY_TERMINATE, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED},
