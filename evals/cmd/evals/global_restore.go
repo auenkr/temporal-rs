@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -11,8 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -295,6 +299,15 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		for i := 0; i < 3; i++ {
+			fmt.Printf("immediate failback trial %d\n", i+1)
+			if err := compareFailover(ctx, active, standby); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if err := compareFailover(ctx, active, standby); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
@@ -429,7 +442,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	if err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
-	var takeover *commonpb.WorkflowExecution
+	var takeover, competing *commonpb.WorkflowExecution
+	var prior *historypb.History
+	var namespaceID string
+	var terminatedAt time.Time
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	sourceIndex := 0
 	if mode == "receiver-reverse" {
@@ -442,6 +458,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	for i, version := range versions {
 		target := []*restoreCluster{active, standby, active}[i]
 		if i > 0 {
+			if i == 2 && !terminatedAt.IsZero() {
+				fmt.Printf("failback after %s run=%s ns=%s\n", time.Since(terminatedAt), takeover.RunId, namespaceID)
+			}
 			if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
 				Namespace: name, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: target.name},
 			}); err != nil {
@@ -454,6 +473,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				if err != nil {
 					return err
 				}
+				namespaceID = ns.NamespaceInfo.Id
 				if !ns.IsGlobalNamespace || ns.FailoverVersion != version || ns.GetReplicationConfig().GetActiveClusterName() != target.name ||
 					len(ns.FailoverHistory) != i+1 || ns.FailoverHistory[i].FailoverVersion != version {
 					return fmt.Errorf("unexpected failover state %v", ns)
@@ -465,30 +485,41 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		}
 		if i > 0 {
 			previous := []*restoreCluster{active, standby}[i-1]
-			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
+			if err := checkFailoverRouting(ctx, name, previous, target, version, &competing, &prior); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
-				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
-					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
-				}); err != nil {
-					return fmt.Errorf("terminate original run after takeover: %w", err)
-				}
-				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				// Pause only the Go Frontend carrying the reverse Admin stream.
+				// Terminate on the local History service while that stream cannot
+				// deliver the event. The original cluster remains reachable.
+				conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 				if err != nil {
 					return err
 				}
-				events := closed.GetHistory().GetEvents()
-				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
-					return fmt.Errorf("unexpected takeover events %v", events)
+				defer conn.Close()
+				if err := standby.frontend.Process.Signal(syscall.SIGSTOP); err != nil {
+					return err
 				}
-				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+				defer standby.frontend.Process.Signal(syscall.SIGCONT)
+				time.AfterFunc(5*time.Second, func() { _ = standby.frontend.Process.Signal(syscall.SIGCONT) })
+				_, err = historyservice.NewHistoryServiceClient(conn).TerminateWorkflowExecution(local, &historyservice.TerminateWorkflowExecutionRequest{
+					NamespaceId: namespaceID,
+					TerminateRequest: &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover"},
+				})
+				if err != nil {
+					return fmt.Errorf("direct takeover termination: %w", err)
+				}
+				terminatedAt = time.Now()
+				fmt.Println("reverse stream paused for five seconds, terminated via History")
 			}
 		}
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
+			if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+				request.WorkflowId = shardOneWorkflow(namespaceID)
+			}
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
 				started, err := target.workflow.StartWorkflowExecution(ctx, request)
 				if err != nil {
@@ -518,6 +549,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
+	}
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		return observeFailback(ctx, active, standby, name, namespaceID, takeover, competing, prior, terminatedAt)
 	}
 	return nil
 }
@@ -670,7 +704,7 @@ func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoc
 // DescribeNamespace reads persistence before the History caches converge.
 // Signal a nonexistent execution locally to probe ownership without creating
 // a workflow on a stale owner, then exercise forwarding from the old active.
-func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64) error {
+func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64, competing **commonpb.WorkflowExecution, prior **historypb.History) error {
 	probe := &wf.SignalWorkflowExecutionRequest{
 		Namespace: name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()},
 		SignalName: "probe", RequestId: uuid.NewString(),
@@ -703,15 +737,173 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
-	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
+	starter := previous.workflow
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		// Isolate History convergence from the independent Frontend start cache.
+		starter = target.workflow
+	}
+	execution, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
+	}
+	if version == 2 {
+		*competing = execution
+		*prior = history
+		fmt.Printf("completed competing run %s\n", execution.RunId)
 	}
 	for _, event := range history.Events {
 		if event.Version != version {
 			return fmt.Errorf("event %d has version %d, want %d", event.EventId, event.Version, version)
 		}
 	}
-	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
+	fmt.Printf("started on %s and completed five events at version %d\n", target.name, version)
+	return nil
+}
+
+// Match Go common.WorkflowIDToHistoryShard for four shards.
+func shardOneWorkflow(ns string) string {
+	for {
+		id := uuid.NewString()
+		if farm.Fingerprint32([]byte(ns+"_"+id))%4 == 0 {
+			return id
+		}
+	}
+}
+
+func observeFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, original, competing *commonpb.WorkflowExecution, prior *historypb.History, terminated time.Time) error {
+	request := smokeStartRequest(name)
+	request.WorkflowId = shardOneWorkflow(ns)
+	start, err := active.workflow.StartWorkflowExecution(ctx, request)
+	if err != nil {
+		return err
+	}
+	canary := &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: start.RunId}
+	fmt.Printf("shard 1 original=%s canary=%s\n", original.RunId, canary.RunId)
+	var peers []historyservice.HistoryServiceClient
+	for _, address := range []string{"127.0.0.1:7234", "127.0.0.1:8234"} {
+		conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		peers = append(peers, historyservice.NewHistoryServiceClient(conn))
+	}
+	var targets [2]int64
+	for {
+		converged := true
+		var observed [2][3]*historypb.History
+		for i, c := range []*restoreCluster{active, standby} {
+			attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
+			local := metadata.AppendToOutgoingContext(attempt, "xdc-redirection", "false")
+			remote := []*restoreCluster{standby, active}[i].name
+			statuses, err := peers[i].GetReplicationStatus(local, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
+			acked := false
+			for _, shard := range statuses.GetShards() {
+				if shard.ShardId == 1 {
+					ack := shard.RemoteClusters[remote].GetAckedTaskId()
+					if targets[i] == 0 {
+						targets[i] = shard.MaxReplicationTaskId
+					}
+					acked = ack >= targets[i]
+					fmt.Printf("age=%s owner=%s shard=1 ack=%d target=%d max=%d\n", time.Since(terminated), c.name, ack, targets[i], shard.MaxReplicationTaskId)
+				}
+			}
+			if err != nil || !acked {
+				converged = false
+			}
+			for j, run := range []*commonpb.WorkflowExecution{original, canary, competing} {
+				h, err := c.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: run})
+				observed[i][j] = h.GetHistory()
+				events := h.GetHistory().GetEvents()
+				fmt.Printf("cell=%s run=%s error=%v history=", c.name, run.RunId, err)
+				for _, e := range events {
+					fmt.Printf("%d@%d:%s ", e.EventId, e.Version, e.EventType)
+					if f := e.GetWorkflowTaskFailedEventAttributes(); f != nil {
+						fmt.Printf("cause=%s ", f.Cause)
+					}
+				}
+				fmt.Println()
+				if j == 0 && (len(events) != 3 || events[2].Version != 2 || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED) {
+					converged = false
+				}
+				if j == 1 && (len(events) != 2 || events[1].Version != 11) {
+					converged = false
+				}
+			}
+			cancel()
+		}
+		for j := range observed[0] {
+			if observed[0][j] == nil || !proto.Equal(observed[0][j], observed[1][j]) {
+				converged = false
+			}
+		}
+		if converged {
+			if !proto.Equal(prior, observed[1][2]) {
+				if err := retainedCompletion(ctx, peers[1], ns, competing, prior, observed[1][2]); err != nil {
+					return err
+				}
+			}
+			fmt.Println("shard 1 recovered with termination and canary on both cells")
+			return nil
+		}
+		if time.Since(terminated) > 180*time.Second {
+			return fmt.Errorf("shard 1 failed to converge after immediate failback")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5*time.Second):
+		}
+	}
+}
+
+func retainedCompletion(ctx context.Context, client historyservice.HistoryServiceClient, ns string, execution *commonpb.WorkflowExecution, prior, current *historypb.History) error {
+	state, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: execution})
+	if err != nil {
+		return err
+	}
+	histories := state.VersionHistories
+	if len(histories.GetHistories()) != 2 || len(prior.Events) != 5 || len(current.Events) < 4 || current.Events[3].Version != 11 || state.NextEventId != int64(len(current.Events)+1) {
+		return fmt.Errorf("expected one retained fork and version-11 winner, got %v", histories)
+	}
+	old := histories.Histories[1-histories.CurrentVersionHistoryIndex]
+	if len(old.Items) != 1 || old.Items[0].Version != 2 || old.Items[0].EventId != 5 {
+		return fmt.Errorf("lost original completion branch: %v", old.Items)
+	}
+	var branch persistencepb.HistoryBranch
+	if err := proto.Unmarshal(old.BranchToken, &branch); err != nil {
+		return err
+	}
+	tree, err := uuid.Parse(branch.TreeId)
+	if err != nil {
+		return err
+	}
+	id, err := uuid.Parse(branch.BranchId)
+	if err != nil {
+		return err
+	}
+	query := fmt.Sprintf("SELECT encode(data,'hex') FROM history_node WHERE shard_id=1 AND tree_id=decode('%x','hex') AND branch_id=decode('%x','hex') ORDER BY node_id,txn_id", tree[:], id[:])
+	cmd := exec.CommandContext(ctx, "psql", "-h", os.Getenv("SQL_HOST"), "-U", os.Getenv("SQL_USER"), "-d", "global_standby", "-Atc", query)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	retained := &historypb.History{}
+	for _, encoded := range strings.Fields(string(out)) {
+		raw, err := hex.DecodeString(encoded)
+		if err != nil {
+			return err
+		}
+		var batch historypb.History
+		if err := proto.Unmarshal(raw, &batch); err != nil {
+			return err
+		}
+		retained.Events = append(retained.Events, batch.Events...)
+	}
+	if !proto.Equal(retained, prior) {
+		return fmt.Errorf("retained completion history mismatch: %v", retained)
+	}
+	fmt.Println("verified retained five-event completion from original branch and winning history on both cells")
 	return nil
 }
