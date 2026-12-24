@@ -252,16 +252,28 @@ impl Call<'_> {
                 .map_err(|_| bad("invalid start time"))?
                 .into(),
         };
-        let links = self.links().filter_map(|link| link.to_link().ok()).collect();
+        let links = self
+            .links()
+            .filter_map(|link| link.to_link().ok())
+            .collect();
         let client = shared.clients.history();
         let result = if !completion.component_ref.is_empty() {
             use history::complete_nexus_operation_chasm_request::Outcome as Chasm;
             use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
             let outcome = match failure {
                 Some(f) => {
-                    let mut failure = f.unwrapped().to_temporal().map_err(|_| bad("invalid failure content"))?;
-                    if state == "canceled" && !matches!(failure.failure_info, Some(FailureInfo::CanceledFailureInfo(_))) {
-                        failure.failure_info = Some(FailureInfo::CanceledFailureInfo(Default::default()));
+                    let mut failure = f
+                        .unwrapped()
+                        .to_temporal()
+                        .map_err(|_| bad("invalid failure content"))?;
+                    if state == "canceled"
+                        && !matches!(
+                            failure.failure_info,
+                            Some(FailureInfo::CanceledFailureInfo(_))
+                        )
+                    {
+                        failure.failure_info =
+                            Some(FailureInfo::CanceledFailureInfo(Default::default()));
                     }
                     Chasm::Failure(failure)
                 }
@@ -269,32 +281,46 @@ impl Call<'_> {
             };
             let close_time = match self.header("nexus-operation-close-time") {
                 "" => None,
-                value => Some(httpdate::parse_http_date(value).map_err(|_| bad("invalid close time"))?.into()),
+                value => Some(
+                    httpdate::parse_http_date(value)
+                        .map_err(|_| bad("invalid close time"))?
+                        .into(),
+                ),
             };
             let request = history::CompleteNexusOperationChasmRequest {
-                completion: Some(completion), operation_token: token.into(), outcome: Some(outcome),
-                start_time: (!self.header("nexus-operation-start-time").is_empty()).then_some(start_time),
-                close_time, links,
+                completion: Some(completion),
+                operation_token: token.into(),
+                outcome: Some(outcome),
+                start_time: (!self.header("nexus-operation-start-time").is_empty())
+                    .then_some(start_time),
+                close_time,
+                links,
             };
-            headers::scope::scope(admission.metadata, client.complete_nexus_operation_chasm(tonic::Request::new(request))).await.map(|_| ())
+            headers::scope::scope(
+                admission.metadata,
+                client.complete_nexus_operation_chasm(tonic::Request::new(request)),
+            )
+            .await
+            .map(|_| ())
         } else {
-        let outcome = match failure {
-            Some(f) => Outcome::Failure(proto_failure(f, 0)?),
-            None => Outcome::Success(self.payload(ns.name(), "result")?),
-        };
-        let request = history::CompleteNexusOperationRequest {
-            completion: Some(completion),
-            state: state.into(),
-            operation_token: token.into(),
-            outcome: Some(outcome),
-            start_time: Some(start_time),
-            links,
-        };
-        headers::scope::scope(
-            admission.metadata,
-            client.complete_nexus_operation(tonic::Request::new(request)),
-        )
-        .await.map(|_| ())
+            let outcome = match failure {
+                Some(f) => Outcome::Failure(proto_failure(f, 0)?),
+                None => Outcome::Success(self.payload(ns.name(), "result")?),
+            };
+            let request = history::CompleteNexusOperationRequest {
+                completion: Some(completion),
+                state: state.into(),
+                operation_token: token.into(),
+                outcome: Some(outcome),
+                start_time: Some(start_time),
+                links,
+            };
+            headers::scope::scope(
+                admission.metadata,
+                client.complete_nexus_operation(tonic::Request::new(request)),
+            )
+            .await
+            .map(|_| ())
         };
         result.map_err(|status| {
             if status.code() == tonic::Code::NotFound {
