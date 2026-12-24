@@ -1,0 +1,156 @@
+# Runs Go's functional tests twice: with all services in Go, and with some of them in Rust.
+# See doc/memory/functional-tests.md.
+name: Functional tests
+
+on:
+  push:
+    branches: [wip/m4-functional]
+  workflow_dispatch:
+    inputs:
+      services:
+        description: Services that run in Rust, separated by commas
+        default: matching
+
+permissions:
+  contents: read
+
+concurrency:
+  group: functional-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  SERVICES: ${{ inputs.services || 'matching' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build the tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          git -C go apply ../evals/functional/onebox.patch
+          cp evals/functional/external.go go/tests/testcore/
+          cd go
+          go vet -tags disable_grpc_modules,test_dep ./tests/testcore
+          CGO_ENABLED=0 go test -c -tags disable_grpc_modules,test_dep -o "$RUNNER_TEMP/bin/functional.test" ./tests
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          cache-on-failure: true
+      - name: Build the Rust services
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --release -p temporal-server --example functional_host
+          cp target/release/examples/functional_host "$RUNNER_TEMP/bin/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin
+          path: ${{ runner.temp }}/bin
+          retention-days: 3
+
+  test:
+    name: ${{ matrix.group }} (${{ matrix.matching }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        matching: [go, rust]
+        group: [task-queue, priority, versioning, versioning-old, deployment, nexus, session]
+        include:
+          - group: task-queue
+            run: ^Test(TaskQueueSuite|TaskQueueStats_Pri_Suite|StickyTqTestSuite|PollerScalingFunctionalSuite|PartitionScalingSuite|FlowControlTestSuite|DescribeTestSuite|QueryWorkflowSuite|EagerActivityDispatchSuite|WorkerRegistryTestSuite|WorkerHeartbeatDescribeWorker)$
+          - group: priority
+            run: ^Test(PrioritySuite|FairnessSuite)$
+          - group: versioning
+            run: ^TestVersioning3
+          - group: versioning-old
+            run: ^TestVersioningFunctionalSuite$
+          - group: deployment
+            run: ^Test(WorkerDeploymentSuite|DeploymentVersionSuite)$
+          - group: nexus
+            run: ^TestNexus
+          - group: session
+            run: ^Test.*Session
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bin
+          path: ${{ runner.temp }}/bin
+      - name: Start the database
+        run: docker compose -f go/develop/github/docker-compose.yml up --detach --wait postgresql
+      - name: Test
+        working-directory: go/tests
+        env:
+          TESTS: ${{ matrix.run }}
+          TEMPORAL_TEST_EXTERNAL_SERVICES: ${{ matrix.matching == 'rust' && env.SERVICES || '' }}
+          TEMPORAL_TEST_LOG_LEVEL: warn
+        run: |
+          logs="$RUNNER_TEMP/logs"
+          mkdir -p "$logs/external"
+          chmod +x "$RUNNER_TEMP"/bin/*
+          export TEMPORAL_TEST_EXTERNAL_SERVER="$RUNNER_TEMP/bin/functional_host"
+          export TEMPORAL_TEST_EXTERNAL_LOGS="$logs/external"
+          status=0
+          "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m -test.run "$TESTS" \
+            -persistenceType=sql -persistenceDriver=postgres12 > "$logs/output.txt" 2>&1 || status=$?
+          go tool test2json -t < "$logs/output.txt" > "$logs/results.jsonl"
+          grep -aE '^\S?\s*--- (FAIL|SKIP)|^panic:|^FAIL|^ok|^PASS' "$logs/output.txt" | head -300 || true
+          echo "exit status $status"
+          # The comparison decides. Without any result the test did not run at all.
+          grep -q '"Action":"\(pass\|fail\)","Test"\|"Action":"\(pass\|fail\)".*"Test"' "$logs/results.jsonl"
+      - name: Compress the logs
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/logs"
+          mkdir -p "$RUNNER_TEMP/results"
+          cp results.jsonl "$RUNNER_TEMP/results/${{ matrix.group }}.jsonl" || true
+          tar -czf "$RUNNER_TEMP/results/${{ matrix.group }}-logs.tgz" output.txt external
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.matching }}-${{ matrix.group }}
+          path: ${{ runner.temp }}/results
+          retention-days: 7
+
+  compare:
+    needs: test
+    if: always() && needs.test.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/results
+      - name: Compare
+        run: |
+          cd "$RUNNER_TEMP/results"
+          mkdir -p go rust
+          mv go-* go/ && mv rust-* rust/
+          set -o pipefail
+          python3 "$GITHUB_WORKSPACE/evals/functional/compare.py" go rust | tee -a "$GITHUB_STEP_SUMMARY"

@@ -11,6 +11,7 @@ mod running;
 mod serve;
 mod shared;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -127,12 +128,35 @@ fn interrupted() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
+/// What programs that embed the server can replace.
+#[derive(Clone, Default)]
+pub struct Overrides {
+    /// Go's `WithDynamicConfigClient`. Wins over `dynamicConfigClient` in the configuration.
+    pub dynamic_config: Option<Arc<dyn Client>>,
+    /// Go's `WithStaticHosts`: the addresses of all services, instead of gossip. The first address
+    /// of a service that runs here is its own.
+    pub static_hosts: Option<HashMap<ServiceName, Vec<String>>>,
+}
+
 /// Like [`run`], but stops when `stop` completes, and leaves signals and the logger alone.
 pub async fn run_until(
     config: Config,
     names: &[ServiceName],
     allow_no_auth: bool,
     services: &dyn Services,
+    stop: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let overrides = Overrides::default();
+    run_with(config, names, allow_no_auth, services, overrides, stop).await
+}
+
+/// Like [`run_until`]. `stop` is polled for the first time when all services have started.
+pub async fn run_with(
+    config: Config,
+    names: &[ServiceName],
+    allow_no_auth: bool,
+    services: &dyn Services,
+    overrides: Overrides,
     stop: impl Future<Output = ()>,
 ) -> Result<(), String> {
     tracing::info!(
@@ -159,7 +183,7 @@ pub async fn run_until(
         claim_mapper,
         allow_no_auth,
     };
-    let server = Server::new(config, names, access, services)
+    let server = Server::new(config, names, access, services, overrides)
         .await
         .map_err(|e| format!("Unable to create server. Error: {e}."))?;
     server
@@ -193,6 +217,7 @@ struct Process {
     dynamic_config: Arc<dyn Client>,
     tls: Arc<TlsProvider>,
     access: Access,
+    static_hosts: Option<HashMap<ServiceName, Vec<String>>>,
 }
 
 struct Server {
@@ -209,15 +234,18 @@ impl Server {
         names: &[ServiceName],
         access: Access,
         services: &dyn Services,
+        overrides: Overrides,
     ) -> Result<Self, String> {
         reject_unsupported(&config)?;
         let database = persistence::verify_versions(&config.persistence).await?;
         let metrics = metrics(&config)?;
         count_conflicts_in(metrics.clone());
-        let dynamic_config: Arc<dyn Client> = match &config.dynamic_config_client {
-            Some(settings) => FileBasedClient::new(settings, metrics.clone())
+        let settings = &config.dynamic_config_client;
+        let dynamic_config: Arc<dyn Client> = match (overrides.dynamic_config, settings) {
+            (Some(client), _) => client,
+            (None, Some(settings)) => FileBasedClient::new(settings, metrics.clone())
                 .map_err(|e| format!("unable to create dynamic config client: {e}"))?,
-            None => {
+            (None, None) => {
                 tracing::info!("Dynamic config client is not configured. Using default values.");
                 Arc::new(StaticClient::default())
             }
@@ -231,6 +259,7 @@ impl Server {
             dynamic_config,
             tls,
             access,
+            static_hosts: overrides.static_hosts,
         };
         let mut built = Vec::new();
         for name in START_ORDER {

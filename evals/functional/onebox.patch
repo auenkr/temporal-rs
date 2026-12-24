@@ -1,0 +1,44 @@
+--- a/tests/testcore/onebox.go	2026-12-24 07:57:42.957793438 +0000
++++ b/tests/testcore/onebox.go	2026-12-24 07:57:42.972854225 +0000
+@@ -61,6 +61,8 @@
+ 
+ 		captureMetricsHandler *metricstest.CaptureHandler
+ 
++		external *externalServer
++
+ 		chasmEngine        chasm.Engine
+ 		chasmVisibilityMgr chasm.VisibilityManager
+ 
+@@ -134,6 +136,7 @@
+ 		workerConfig:              params.WorkerConfig,
+ 		replicationStreamRecorder: NewReplicationStreamRecorder(),
+ 	}
++	impl.external = newExternalServer(impl.dcClient)
+ 	for _, register := range params.Failpoints {
+ 		register(impl.failpointRegistry)
+ 	}
+@@ -280,6 +283,16 @@
+ 		cfg.Services[string(serviceName)] = config.Service{RPC: rpcConfig}
+ 	}
+ 
++	if c.external != nil {
++		if c.tlsConfigProvider != nil || c.tokenProvider != nil {
++			return errors.New("external services do not support TLS or tokens")
++		}
++		var err error
++		if serviceNames, err = c.external.start(&cfg, serviceNames, hostsByService); err != nil {
++			return err
++		}
++	}
++
+ 	options := []temporal.ServerOption{
+ 		temporal.WithConfig(&cfg),
+ 		temporal.ForServices(serviceNames),
+@@ -316,6 +329,7 @@
+ 	if c.server != nil {
+ 		errs = append(errs, c.server.Stop())
+ 	}
++	errs = append(errs, c.external.stop())
+ 	errs = append(errs, c.close()...)
+ 	return multierr.Combine(errs...)
+ }

@@ -15,6 +15,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [client.md](client.md): clients of the services: how to use them, routing, differences from Go
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [validation.md](validation.md): request checks shared by services, URL parsing, comparison with Go
+- [functional-tests.md](functional-tests.md): Go's functional tests with services in Rust: approach, limits, results
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
 

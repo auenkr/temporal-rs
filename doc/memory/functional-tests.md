@@ -1,0 +1,40 @@
+# Go's functional tests against Rust services
+
+`go/tests` starts all services in the test process (`tests/testcore/onebox.go`). The workflow
+`functional.yml` runs these tests with some services in a Rust process instead, and once more
+with all services in Go as the baseline. It reports the tests that fail only with Rust.
+
+## How it works
+
+- `evals/functional/onebox.patch` and `external.go` are applied to the `go` submodule in CI only.
+  With `TEMPORAL_TEST_EXTERNAL_SERVICES=matching` each test cluster leaves out that service and
+  starts `TEMPORAL_TEST_EXTERNAL_SERVER` for it. Without the variable nothing changes.
+- The program is `rust/crates/temporal-server/examples/functional_host.rs`: the normal startup
+  of the server (`startup::run_with`) with two things replaced (`startup::Overrides`):
+  - Membership: the test cluster has static hosts and no ringpop, so the Rust process gets the
+    list of addresses (`temporal_membership::StaticMonitor`).
+  - Dynamic config: the tests change settings in the memory of their process. Each change goes to
+    the Rust process as one line of JSON, and the change returns only once Rust answers `ok`.
+- The database is PostgreSQL, because both processes need to share it. SQLite in memory cannot.
+- To run Frontend or History this way, dispatch the workflow with `services=frontend` or
+  `services=history` (names separated by commas) and add groups of tests to the matrix.
+  The names are the same as in the server configuration. Not tried yet with these services.
+
+## What cannot work with a service in another process
+
+Do not count these as differences of the Rust service, and do not remove them from the report:
+
+- Test hooks that act inside the service (`common/testing/testhooks`). In Matching:
+  `MatchingTaskHookFactory`, `MatchingIgnoreRoutingConfigRevisionCheck`,
+  `MatchingDeploymentRegisterErrorBackoff`, `MatchingForwardTaskDelay`,
+  `MatchingSingleSessionAssignmentError`. The hooks `MatchingLBForce*Partition` act in the
+  client and still work if the client is in Go.
+- Metrics and logs of that service that a test captures.
+- Clusters with TLS or token authorization: `external.go` returns an error for them.
+
+A run with Go's own server binary as the external program would show exactly these tests. It needs
+a Go twin of `functional_host`, which does not exist yet.
+
+## Results
+
+None yet.

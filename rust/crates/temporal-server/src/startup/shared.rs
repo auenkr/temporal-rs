@@ -5,7 +5,7 @@ use temporal_common::authorization::{Authorizer, ClaimMapper};
 use temporal_common::metrics::{Handler, tags};
 use temporal_config::{Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc};
 use temporal_dynamicconfig::{Collection, keys};
-use temporal_membership::{HostInfo, Monitor, RingpopMonitor, ServiceName};
+use temporal_membership::{HostInfo, Monitor, ServiceName, StaticMonitor};
 use temporal_namespace::{Metadata, Registry};
 use temporal_persistence::manager::ManagerFactory;
 use temporal_rpc::client::Target;
@@ -40,7 +40,8 @@ pub struct Shared {
     pub authorizer: Arc<dyn Authorizer>,
     pub claim_mapper: Arc<dyn ClaimMapper>,
     pub allow_no_auth: bool,
-    channel: Channel,
+    /// For the gossip.
+    channel: Option<Channel>,
 }
 
 impl Shared {
@@ -59,20 +60,31 @@ impl Shared {
             .cluster_metadata_manager()
             .map_err(|e| e.to_string())?;
 
-        let (monitor, channel) = membership::monitor(
-            name,
-            config,
-            &dynamic_config,
-            &process.tls,
-            clusters.clone(),
-        )
-        .await?;
+        let (monitor, host, channel): (Arc<dyn Monitor>, _, _) = match &process.static_hosts {
+            Some(hosts) => {
+                let own = hosts.get(&name).and_then(|hosts| hosts.first());
+                let own = own.ok_or_else(|| format!("hosts for {name} are missing"))?;
+                let host = HostInfo::new(own.as_str(), Default::default());
+                (Arc::new(StaticMonitor::new(hosts)), host, None)
+            }
+            None => {
+                let (monitor, channel) = membership::monitor(
+                    name,
+                    config,
+                    &dynamic_config,
+                    &process.tls,
+                    clusters.clone(),
+                )
+                .await?;
+                let host = monitor.host_info().map_err(|e| e.to_string())?;
+                (monitor, host, Some(channel))
+            }
+        };
         let resolver = monitor.resolver(name).map_err(|e| e.to_string())?;
         // Nobody else has it, so this cannot fail.
         let _ = members.set(resolver);
-        let host = monitor.host_info().map_err(|e| e.to_string())?;
 
-        let rpc = connections(config, &dynamic_config, &process.tls, &monitor, &metrics)?;
+        let rpc = connections(config, &dynamic_config, &process.tls, &*monitor, &metrics)?;
         let settings = config.cluster_metadata.clone().unwrap_or_default();
         let cluster = Metadata::new(
             &settings,
@@ -154,7 +166,9 @@ impl Shared {
         self.namespaces.stop();
         self.cluster.stop();
         self.monitor.stop().await;
-        self.channel.close();
+        if let Some(channel) = &self.channel {
+            channel.close();
+        }
         self.rpc.close();
         self.dynamic_config.stop();
         self.persistence.close().await;
@@ -165,7 +179,7 @@ fn connections(
     config: &Config,
     dynamic_config: &Arc<Collection>,
     tls: &Arc<TlsProvider>,
-    monitor: &RingpopMonitor,
+    monitor: &dyn Monitor,
     metrics: &Handler,
 ) -> Result<Factory, String> {
     let internal = ServiceName::InternalFrontend;
