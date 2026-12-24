@@ -116,6 +116,7 @@ impl WorkflowApi {
     pub async fn get_mutable_state(
         &self,
         req: api::GetMutableStateRequest,
+        caller_deadline: Option<crate::time::Time>,
     ) -> Result<api::GetMutableStateResponse> {
         use temporal_chasm::transition_history::{StalenessError, check_staleness};
         use temporal_persistence::version_history;
@@ -125,9 +126,11 @@ impl WorkflowApi {
         use temporal_proto::temporal::server::api::{
             enums::v1::WorkflowTaskType, errordetails::v1::CurrentBranchChangedFailure,
         };
+        validate_namespace(&req.namespace_id)?;
         let mut key = key(req.namespace_id, req.execution)?;
         let shard = self.shard()?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut deadline = None;
+        let mut item = req.version_history_item;
         loop {
             let mut lease = self
                 .cache
@@ -162,23 +165,42 @@ impl WorkflowApi {
                     _ => {}
                 }
             }
-            if let Some(item) = &req.version_history_item {
-                let histories = info
-                    .version_histories
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("missing version histories"))?;
-                if !version_history::contains_item(version_history::current(histories)?, item) {
+            let histories = info
+                .version_histories
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing version histories"))?;
+            let current = version_history::current(histories)?;
+            if let Some(reference) = &item {
+                if !version_history::contains_item(current, reference) {
                     return Err(changed().into());
                 }
+            } else {
+                // Keep the original branch reference across notifier wakeups.
+                item = Some(version_history::last_item(current)?);
             }
             if req.expected_next_event_id >= state.next_event_id()
-                && state.is_running()
-                && tokio::time::Instant::now() < deadline
+                && execution.status()
+                    == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running
             {
-                let mut watch = self.cache.notifier.watch(key.clone());
-                lease.release()?;
-                let _ = tokio::time::timeout_at(deadline, watch.next()).await;
-                continue;
+                let end = *deadline.get_or_insert_with(|| {
+                    let mut timeout =
+                        temporal_dynamicconfig::keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
+                            .get(&self.dynamic)
+                            .value(state.namespace().name())
+                            .to_std();
+                    if let Some(end) = caller_deadline {
+                        let remaining = crate::time::sub(end, chrono::Utc::now()).to_std();
+                        timeout = timeout
+                            .min(remaining.saturating_sub(std::time::Duration::from_secs(1)));
+                    }
+                    tokio::time::Instant::now() + timeout
+                });
+                if tokio::time::Instant::now() < end {
+                    let mut watch = self.cache.notifier.watch(key.clone());
+                    lease.release()?;
+                    let _ = tokio::time::timeout_at(end, watch.next()).await;
+                    continue;
+                }
             }
             let transient = state
                 .pending_workflow_task()
