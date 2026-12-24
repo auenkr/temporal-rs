@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -235,19 +234,25 @@ const (
 // succeed and the others must fail with an error that lost accepts.
 func contend(t *testing.T, round func(round int) (attempt func(useGo bool, writer int) error), lost func(error) bool) {
 	wins := map[bool]int{}
+	var simultaneous int
 	for i := range contentionRounds {
 		attempt := round(i)
 		var mu sync.Mutex
 		var wg sync.WaitGroup
+		var ready sync.WaitGroup
+		ready.Add(2 * writersPerBackend)
 		start := make(chan struct{})
 		winners := 0
 		for writer := range 2 * writersPerBackend {
 			useGo := writer%2 == 0
 			wg.Go(func() {
+				ready.Done()
 				<-start
 				if useGo && i%2 == 1 {
-					// Calls to Rust take a detour through its process. Let both sides win some rounds.
-					time.Sleep(time.Duration(rand.Int63n(int64(5 * time.Millisecond))))
+					// The Rust bridge serializes the request and crosses a process boundary.
+					// Use one delay per round. Independent delays let the fastest of four
+					// Go writers start much earlier than the chosen range suggests.
+					time.Sleep(time.Duration(1+(i/2)%5) * time.Millisecond)
 				}
 				err := attempt(useGo, writer)
 				mu.Lock()
@@ -255,16 +260,21 @@ func contend(t *testing.T, round func(round int) (attempt func(useGo bool, write
 				if err == nil {
 					winners++
 					wins[useGo]++
+					if !useGo && i%2 == 0 {
+						simultaneous++
+					}
 				} else if !lost(err) {
 					t.Errorf("round %d, go=%v: unexpected error %T: %v", i, useGo, err, err)
 				}
 			})
 		}
+		ready.Wait()
 		close(start)
 		wg.Wait()
 		require.Equal(t, 1, winners, "winners in round %d", i)
 	}
 	t.Logf("%d rounds: Go won %d, Rust won %d", contentionRounds, wins[true], wins[false])
+	t.Logf("Rust wins by start: simultaneous=%d staggered=%d", simultaneous, wins[false]-simultaneous)
 	require.Positive(t, wins[true])
 	require.Positive(t, wins[false])
 }
