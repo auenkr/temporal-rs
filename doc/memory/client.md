@@ -61,3 +61,9 @@ and no errors. In-flight retries can stall the eight traffic generators until
 ownership converges. Allow up to 120 seconds to complete the >500 request
 sample before stopping them. The separate five-second post-recovery check
 still requires zero failures.
+
+Run 51499427629 lost history-1 before it joined the ring. Its server log
+showed SaveClusterMetadata expected version 2 but found 3 twice during
+ApplyClusterMetadataConfigProvider. Each Go process updates metadata.
+Start each after the preceding RPC listener binds, including after the
+first matching server. A single initial sleep does not serialize startup.
