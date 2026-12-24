@@ -15,6 +15,7 @@ use temporal_proto::temporal::server::chasm::lib::{
 mod build_ids;
 mod deployment_limits;
 mod deployment_updates;
+mod deployment_versions;
 mod deployments;
 mod executions;
 mod histories;
@@ -414,6 +415,7 @@ handlers! {
     create_worker_deployment: CreateWorkerDeploymentRequest => CreateWorkerDeploymentResponse,
     create_worker_deployment_version: CreateWorkerDeploymentVersionRequest => CreateWorkerDeploymentVersionResponse,
     describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
+    describe_worker_deployment_version: DescribeWorkerDeploymentVersionRequest => DescribeWorkerDeploymentVersionResponse,
     delete_worker_deployment: DeleteWorkerDeploymentRequest => DeleteWorkerDeploymentResponse,
     delete_worker_deployment_version: DeleteWorkerDeploymentVersionRequest => DeleteWorkerDeploymentVersionResponse,
     set_worker_deployment_manager: SetWorkerDeploymentManagerRequest => SetWorkerDeploymentManagerResponse,

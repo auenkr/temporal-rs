@@ -649,3 +649,11 @@ can start the deployment only with allow_no_pollers. Check that the
 deployment workflow is running before deciding whether to charge the
 visibility limit. The SDK sends __unversioned__ with zero percent to unset a
 ramp. A positive percentage and empty build ID ramps to unversioned.
+
+Run 51580424216 passed on 23be48d3 with 83 standalone answers including
+the version routing and creation errors. Run 51579745063 passed the check
+job on 173966dd, prior to the routing changes. Describe version queries
+describe-version and then describe-wci. The controller module is
+temporalio/temporal-auto-scaled-workers at 782664acf475. Controller query
+responses use Go JSON structs under spec.scaling_group_specs. Stats requests
+route by the first sorted (queue, type) and must have a reply for every pair.
