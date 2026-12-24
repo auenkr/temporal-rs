@@ -2960,6 +2960,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-namespace-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-proto",
+ "tokio",
+]
+
+[[package]]
 name = "temporal-nexus"
 version = "0.1.0"
 dependencies = [
@@ -3007,6 +3020,9 @@ dependencies = [
  "serde_json",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
  "temporal-proto",
  "tokio",

@@ -162,7 +162,10 @@ mod tests {
         let (callers, factory) = factory("namespaces").await;
         let namespaces = Namespaces(factory.metadata_manager().unwrap());
         let manager = &namespaces.0;
-        manager.create_namespace(&detail(ID, "one"), false).await.unwrap();
+        manager
+            .create_namespace(&detail(ID, "one"), false)
+            .await
+            .unwrap();
         callers.take();
 
         for lookup in [Lookup::Id(ID), Lookup::Name("one")] {
@@ -195,14 +198,19 @@ mod tests {
                 cluster_name: name.into(),
                 ..Default::default()
             });
-            let row = VersionedClusterMetadata { metadata, version: 0 };
+            let row = VersionedClusterMetadata {
+                metadata,
+                version: 0,
+            };
             assert!(clusters.0.save_cluster_metadata(name, &row).await.unwrap());
         }
         callers.take();
 
         let (mut names, mut token) = (Vec::new(), Vec::new());
         loop {
-            let page = in_request(clusters.list_cluster_metadata(2, token)).await.unwrap();
+            let page = in_request(clusters.list_cluster_metadata(2, token))
+                .await
+                .unwrap();
             names.extend(page.clusters.into_iter().map(|c| c.metadata.cluster_name));
             token = page.next_page_token;
             if token.is_empty() {
@@ -213,6 +221,10 @@ mod tests {
         let caller = CallerInfo::system(caller_type::BACKGROUND_HIGH);
         let calls = callers.take();
         assert!(calls.len() >= 2);
-        assert!(calls.iter().all(|c| *c == ("ListClusterMetadata", caller.clone())));
+        assert!(
+            calls
+                .iter()
+                .all(|c| *c == ("ListClusterMetadata", caller.clone()))
+        );
     }
 }
