@@ -77,7 +77,9 @@ pub(super) async fn start(
     let response = deps
         .frontend
         .workflow_service()
-        .start_workflow_execution(Request::new(sdk_message(&req).map_err(|e|error("StartWorkflowExecution",e))?))
+        .start_workflow_execution(Request::new(
+            sdk_message(&req).map_err(|e| error("StartWorkflowExecution", e))?,
+        ))
         .await
         .map_err(|e| error("StartWorkflowExecution", e))?
         .into_inner();
@@ -238,21 +240,28 @@ async fn poll(
         });
     }
     let request = api::GetWorkflowExecutionHistoryRequest {
-            namespace: deps.name.clone(),
-            execution: response.execution,
-            maximum_page_size: 1,
-            history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
-            skip_archival: true,
-            ..Default::default()
-        };
-    let result = deps.frontend.workflow_service()
+        namespace: deps.name.clone(),
+        execution: response.execution,
+        maximum_page_size: 1,
+        history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
+        skip_archival: true,
+        ..Default::default()
+    };
+    let result = deps
+        .frontend
+        .workflow_service()
         .get_workflow_execution_history(Request::new(sdk_message(&request)?))
-        .await?.into_inner();
+        .await?
+        .into_inner();
     let event = result
         .history
         .and_then(|h| h.events.into_iter().next())
         .ok_or_else(|| Status::failed_precondition("GetEvents didn't return any events"))?;
-    closed(status, sdk_message(&event)?, deps.max_blob_size.saturating_sub(1024))
+    closed(
+        status,
+        sdk_message(&event)?,
+        deps.max_blob_size.saturating_sub(1024),
+    )
 }
 
 pub(super) async fn watch(
