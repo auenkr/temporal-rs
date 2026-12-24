@@ -25,7 +25,9 @@ use temporal_membership::{
     Monitor, MonitorConfig, PruneClusterMembershipRequest, RingpopMonitor, ServiceName,
     ServiceResolver, StoreError, UpsertClusterMembershipRequest,
 };
-use temporal_persistence::manager::{Calls, ClusterMetadataManager, ExecutionOptions, ManagerFactory};
+use temporal_persistence::manager::{
+    Calls, ClusterMetadataManager, ExecutionOptions, ManagerFactory,
+};
 use temporal_persistence::sql::SqlFactory;
 use temporal_persistence::types;
 use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};
@@ -233,7 +235,9 @@ async fn has_members(resolver: &dyn ServiceResolver, expected: &[&str]) {
     let expected: BTreeSet<_> = expected.iter().map(|&address| address.to_owned()).collect();
     wait(&format!("the ring has {expected:?}"), async || {
         let members = members(resolver);
-        (members == expected).then_some(()).ok_or(format!("{members:?}"))
+        (members == expected)
+            .then_some(())
+            .ok_or(format!("{members:?}"))
     })
     .await;
 }
@@ -497,7 +501,9 @@ async fn go_cluster() {
             for id in 0..PARTITIONS {
                 let partition = family.task_queue(task_type).normal_partition(id.into());
                 let identity = format!("rust {} {task_type:?}", partition.rpc_name());
-                *owners.entry(matching.route(&partition).unwrap()).or_default() += 1;
+                *owners
+                    .entry(matching.route(&partition).unwrap())
+                    .or_default() += 1;
                 let (matching, namespace_id) = (matching.clone(), namespace_id.clone());
                 partitions.push((partition.clone(), identity.clone()));
                 polls.spawn(async move {
@@ -569,7 +575,10 @@ async fn go_cluster() {
             .any(|poller| poller.identity == *identity);
         assert!(found, "{identity} is not in {versions:?}");
     }
-    println!("Go knows the pollers of all {} partitions", partitions.len());
+    println!(
+        "Go knows the pollers of all {} partitions",
+        partitions.len()
+    );
 
     // Replication streams. The headers tell the shards.
     let shard = |cluster_id, shard_id| ClusterShardId {
@@ -580,7 +589,10 @@ async fn go_cluster() {
     let mut call = history.open(metadata).await.unwrap();
     let error = ServiceError::from(call.responses.next().await.unwrap().unwrap_err());
     assert_eq!(error.message(), "wrong cluster: target: 99, current: 1");
-    assert!(matches!(error.kind(), ErrorKind::InvalidArgument), "{error:?}");
+    assert!(
+        matches!(error.kind(), ErrorKind::InvalidArgument),
+        "{error:?}"
+    );
     for id in 1..=SHARDS {
         let metadata = encode_cluster_shards(shard(1, id), shard(1, id));
         let mut call = history.open(metadata).await.unwrap();
