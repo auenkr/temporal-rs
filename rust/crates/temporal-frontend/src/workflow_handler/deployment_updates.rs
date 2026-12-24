@@ -1,6 +1,7 @@
 //! Worker deployment mutations are updates on the system workflows in the user namespace.
 mod create;
 mod delete;
+mod routing;
 use temporal_common::{
     backoff::{self, Exponential},
     error::{ErrorKind, ServiceError},
@@ -43,7 +44,7 @@ fn retryable(error: &ServiceError) -> bool {
 fn outcome(
     response: Option<UpdateWorkflowExecutionResponse>,
     target: Option<&str>,
-    operation: &str,
+    operation: &str, routing: Option<&routing::Change>,
 ) -> Result<Payloads, ServiceError> {
     let response =
         response.ok_or_else(|| ServiceError::internal("failed to update deployment workflow"))?;
@@ -62,6 +63,7 @@ fn outcome(
         }
     };
     let creating_version = operation == "create-deployment-version";
+    if let Some(change) = routing && let Some(result) = change.failure(&failure) { return result; }
     let compute = operation == "update-version-compute-config";
     if operation == "delete-version" {
         if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info.as_ref()
@@ -161,6 +163,7 @@ impl WorkflowHandler {
             .as_ref()
             .map(|input| input.name.clone())
             .unwrap_or_default();
+        let routing = routing::Change::from_update(&update)?;
         let request = history::UpdateWorkflowExecutionRequest {
             namespace_id,
             request: Some(UpdateWorkflowExecutionRequest {
@@ -185,7 +188,7 @@ impl WorkflowHandler {
                     .history
                     .update_workflow_execution(context.call(request.clone()))
                     .await?;
-                outcome(response.into_inner().response, target, &operation)
+                outcome(response.into_inner().response, target, &operation, routing.as_ref())
             },
         )
         .await

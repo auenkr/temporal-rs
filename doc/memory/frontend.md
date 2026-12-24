@@ -643,3 +643,9 @@ version string inside CreateWorkerDeploymentVersionArgs and "_create_version_"
 plus the request ID for the update. A missing parent is reported with the
 same message as DescribeWorkerDeployment. The SDK payload helper takes
 prost::Name, which already implies Message.
+
+SetWorkerDeploymentCurrentVersion and SetWorkerDeploymentRampingVersion
+can start the deployment only with allow_no_pollers. Check that the
+deployment workflow is running before deciding whether to charge the
+visibility limit. The SDK sends __unversioned__ with zero percent to unset a
+ramp. A positive percentage and empty build ID ramps to unversioned.

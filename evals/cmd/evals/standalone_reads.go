@@ -139,6 +139,14 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		created, err := svc.CreateWorkerDeployment(ctx, &workflowservice.CreateWorkerDeploymentRequest{Namespace: ns, DeploymentName: name})
 		add("invalid create deployment "+name, created, err)
 	}
+	for _, raw := range []string{"invalid", "other.v1", "missing.v1"} {
+		current, err := svc.SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{Namespace: ns, DeploymentName: "missing", Version: raw})
+		add("current version "+raw, current, err)
+	}
+	for _, percent := range []float32{-1, 0, 25, 101} {
+		ramp, err := svc.SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{Namespace: ns, DeploymentName: "missing", Percentage: percent})
+		add(fmt.Sprintf("ramping version %v", percent), ramp, err)
+	}
 	deleted, err := svc.DeleteWorkerDeployment(ctx, &workflowservice.DeleteWorkerDeploymentRequest{Namespace: ns, DeploymentName: "missing"})
 	add("delete missing worker deployment", deleted, err)
 	for _, version := range []string{"", "invalid", "missing.v1"} {

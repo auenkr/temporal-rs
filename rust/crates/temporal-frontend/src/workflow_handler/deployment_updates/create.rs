@@ -115,16 +115,27 @@ impl WorkflowHandler {
                     ) => {}
             Err(error) => return Err(error),
         }
+        self.check_deployment_count(context.clone(), &namespace).await?;
+        let identity = request.identity;
+        let args = deployment::CreateWorkerDeploymentArgs { identity: identity.clone(), request_id: request_id.clone() };
+        let mut update = input("create-deployment", &args, identity);
+        update.meta.get_or_insert_default().update_id = format!("_create_{request_id}");
+        let payloads = self.start_deployment_update(context, namespace, id, name, request_id, update).await?;
+        let result: deployment::CreateWorkerDeploymentResponse = value::to_message(value::first(Some(&payloads))).map_err(|e| Status::unknown(e.to_string()))?;
+        Ok(CreateWorkerDeploymentResponse { conflict_token: result.conflict_token })
+    }
+
+    pub(super) async fn check_deployment_count(&self, context: Context, namespace: &str) -> Result<(), Status> {
         let count = self
             .count_workflow_executions(
-                context.clone(),
+                context,
                 CountWorkflowExecutionsRequest {
-                    namespace: namespace.clone(),
+                    namespace: namespace.into(),
                     query: worker::VISIBILITY_QUERY.into(),
                 },
             )
             .await?;
-        let limit = self.limits.max_deployments.value(&namespace);
+        let limit = self.limits.max_deployments.value(namespace);
         if count.count >= limit {
             return Err(ServiceError::resource_exhausted(
                 ResourceExhaustedCause::WorkerDeploymentLimits,
@@ -133,7 +144,13 @@ impl WorkflowHandler {
             )
             .into());
         }
-        let identity = request.identity;
+        Ok(())
+    }
+
+    pub(super) async fn start_deployment_update(&self, context: Context, namespace: String, id: String, name: String, request_id: String, update: update::Request) -> Result<Payloads, Status> {
+        let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{name}");
+        let identity = update.meta.as_ref().map(|m| m.identity.clone()).unwrap_or_default();
+        let operation = update.input.as_ref().map(|i| i.name.clone()).unwrap_or_default();
         let args = deployment::WorkerDeploymentWorkflowArgs {
             namespace_name: namespace.clone(),
             namespace_id: id.clone(),
@@ -141,7 +158,7 @@ impl WorkflowHandler {
             state: Some(deployment::WorkerDeploymentLocalState {
                 sync_batch_size: 25,
                 create_request_id: request_id.clone(),
-                last_modifier_identity: identity.clone(),
+                last_modifier_identity: if operation == "create-deployment" { identity.clone() } else { String::new() },
                 ..Default::default()
             }),
         };
@@ -153,12 +170,7 @@ impl WorkflowHandler {
             &request_id,
             value::single(value::message(&args)),
         );
-        let args = deployment::CreateWorkerDeploymentArgs {
-            identity: identity.clone(),
-            request_id: request_id.clone(),
-        };
-        let mut update = input("create-deployment", &args, identity);
-        update.meta.get_or_insert_default().update_id = format!("_create_{request_id}");
+        let routing = routing::Change::from_update(&update)?;
         let update = UpdateWorkflowExecutionRequest {
             namespace,
             workflow_execution: Some(WorkflowExecution {
@@ -205,16 +217,11 @@ impl WorkflowHandler {
                 {
                     return Err(exists(&name, false));
                 }
-                outcome(updated, None, "create-deployment")
+                outcome(updated, None, &operation, routing.as_ref())
             },
         )
         .await?;
-        let result: deployment::CreateWorkerDeploymentResponse =
-            value::to_message(value::first(Some(&payloads)))
-                .map_err(|e| Status::unknown(e.to_string()))?;
-        Ok(CreateWorkerDeploymentResponse {
-            conflict_token: result.conflict_token,
-        })
+        Ok(payloads)
     }
 }
 
