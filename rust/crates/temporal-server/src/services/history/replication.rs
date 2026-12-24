@@ -219,14 +219,33 @@ mod tests {
     #[test]
     fn tiered_ack_waits_for_both_and_tracks_slower_lane() {
         let mut progress = Progress::default();
-        assert!(progress.advance(&batch(TaskPriority::High, 10)).unwrap().is_none());
-        let ack = progress.advance(&batch(TaskPriority::Low, 5)).unwrap().unwrap();
+        assert!(
+            progress
+                .advance(&batch(TaskPriority::High, 10))
+                .unwrap()
+                .is_none()
+        );
+        let ack = progress
+            .advance(&batch(TaskPriority::Low, 5))
+            .unwrap()
+            .unwrap();
         assert_eq!(ack.inclusive_low_watermark, 5);
         assert_eq!(ack.high_priority_state.unwrap().inclusive_low_watermark, 10);
         assert_eq!(ack.low_priority_state.unwrap().inclusive_low_watermark, 5);
-        assert_eq!(progress.advance(&batch(TaskPriority::Low, 12)).unwrap().unwrap().inclusive_low_watermark, 10);
+        assert_eq!(
+            progress
+                .advance(&batch(TaskPriority::Low, 12))
+                .unwrap()
+                .unwrap()
+                .inclusive_low_watermark,
+            10
+        );
         assert!(progress.advance(&batch(TaskPriority::Low, 11)).is_err());
-        assert!(progress.advance(&batch(TaskPriority::Unspecified, 20)).is_err());
+        assert!(
+            progress
+                .advance(&batch(TaskPriority::Unspecified, 20))
+                .is_err()
+        );
     }
 
     #[test]
