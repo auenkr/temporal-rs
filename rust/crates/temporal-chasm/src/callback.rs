@@ -70,14 +70,19 @@ pub fn standby(
     }
 }
 
+/// Scheme and host of a URL.
+pub(crate) fn origin(url: &str) -> Result<String, ServiceError> {
+    let url = Url::parse(url)
+        .map_err(|error| ServiceError::internal(format!("failed to parse URL: {error}")))?;
+    let host = String::from_utf8_lossy(&url.host);
+    Ok(format!("{}://{host}", url.scheme))
+}
+
 /// What the outbound queue limits deliveries by. Without one the task goes to the transfer queue.
 pub fn destination(callback: Option<&pb::Callback>) -> Result<String, ServiceError> {
     match callback.and_then(|callback| callback.variant.as_ref()) {
         Some(pb::callback::Variant::Nexus(nexus)) => {
-            let url = Url::parse(&nexus.url)
-                .map_err(|error| ServiceError::internal(format!("failed to parse URL: {error}")))?;
-            let host = String::from_utf8_lossy(&url.host);
-            Ok(format!("{}://{host}", url.scheme))
+            origin(&nexus.url)
         }
         Some(pb::callback::Variant::NexusHandler(handler)) => {
             Ok(format!("nexus-handler://{}", handler.task_queue_name))
@@ -123,7 +128,7 @@ pub enum Outcome {
     Failed(String),
 }
 
-fn failure(message: String, non_retryable: bool) -> Failure {
+pub(crate) fn failure(message: String, non_retryable: bool) -> Failure {
     Failure {
         message,
         failure_info: Some(FailureInfo::ApplicationFailureInfo(

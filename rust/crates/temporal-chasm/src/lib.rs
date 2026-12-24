@@ -7,6 +7,7 @@ pub mod callback;
 pub mod component;
 pub mod component_ref;
 pub mod context;
+pub mod hsm;
 pub mod live;
 pub mod nexus;
 pub mod nexus_operation;
