@@ -38,7 +38,7 @@ fn unsupported() -> Error {
     Error::NotPorted("unsupported callback tree or task")
 }
 
-fn destination(state: &CallbackState) -> Result<String> {
+pub(in crate::workflow::mutable_state) fn destination(state: &CallbackState) -> Result<String> {
     match state.callback.as_ref().and_then(|cb| cb.variant.as_ref()) {
         Some(Variant::Nexus(nexus)) => {
             let (scheme, rest) = nexus.url.split_once("://").ok_or_else(unsupported)?;
