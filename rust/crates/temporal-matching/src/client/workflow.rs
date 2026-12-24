@@ -1,6 +1,6 @@
 //! Start workflow tasks through History and encode the worker completion token.
-use std::time::Duration;
 use prost::Message;
+use std::time::Duration;
 use temporal_proto::temporal::api::common::v1::WorkflowExecution;
 use temporal_proto::temporal::api::history::v1::History;
 use temporal_proto::temporal::api::workflowservice::v1::PollWorkflowTaskQueueRequest;
@@ -11,18 +11,26 @@ use temporal_proto::temporal::server::api::token::v1::Task as Token;
 use temporal_worker_versioning::capabilities::directive_deployment;
 use tokio::time::Instant;
 
-use super::{HistoryRpc,rpc::call};
-use crate::error::{Error,Result};
+use super::{HistoryRpc, rpc::call};
+use crate::error::{Error, Result};
 use crate::task::Task;
 
 impl HistoryRpc {
     #[allow(deprecated)]
     pub async fn start_workflow(
-        &self, task: &Task, poll: PollWorkflowTaskQueueRequest,
-        limiters: Vec<LimiterRef>, deadline: Option<Instant>,
+        &self,
+        task: &Task,
+        poll: PollWorkflowTaskQueueRequest,
+        limiters: Vec<LimiterRef>,
+        deadline: Option<Instant>,
     ) -> Result<PollWorkflowTaskQueueResponse> {
-        let data = task.event_data().ok_or_else(|| Error::internal("missing workflow event"))?;
-        let execution = WorkflowExecution { workflow_id: data.workflow_id.clone(), run_id: data.run_id.clone() };
+        let data = task
+            .event_data()
+            .ok_or_else(|| Error::internal("missing workflow event"))?;
+        let execution = WorkflowExecution {
+            workflow_id: data.workflow_id.clone(),
+            run_id: data.run_id.clone(),
+        };
         let request = RecordWorkflowTaskStartedRequest {
             namespace_id: data.namespace_id.clone(),
             workflow_execution: Some(execution.clone()),
@@ -35,11 +43,18 @@ impl HistoryRpc {
             version_directive: data.version_directive.clone(),
             stamp: data.stamp,
             task_dispatch_revision_number: task.dispatch_revision,
-            target_deployment_version: task.target_version.as_ref().map(temporal_worker_versioning::version::to_external),
+            target_deployment_version: task
+                .target_version
+                .as_ref()
+                .map(temporal_worker_versioning::version::to_external),
             limiters,
         };
-        let end = Instant::now() + Duration::from_secs(if task.is_sync_match() {1} else {10});
-        let started = call(request,Some(deadline.map_or(end,|d| d.min(end))),|r| self.0.record_workflow_task_started(r)).await?.into_inner();
+        let end = Instant::now() + Duration::from_secs(if task.is_sync_match() { 1 } else { 10 });
+        let started = call(request, Some(deadline.map_or(end, |d| d.min(end))), |r| {
+            self.0.record_workflow_task_started(r)
+        })
+        .await?
+        .into_inner();
         let token = Token {
             namespace_id: data.namespace_id.clone(),
             workflow_id: data.workflow_id.clone(),
@@ -54,7 +69,10 @@ impl HistoryRpc {
         };
         let mut raw_history = started.raw_history;
         for batch in started.raw_history_bytes {
-            raw_history.get_or_insert_with(History::default).merge(batch.as_ref()).map_err(|e| Error::data_loss(e.to_string()))?;
+            raw_history
+                .get_or_insert_with(History::default)
+                .merge(batch.as_ref())
+                .map_err(|e| Error::data_loss(e.to_string()))?;
         }
         Ok(PollWorkflowTaskQueueResponse {
             task_token: token.encode_to_vec().into(),

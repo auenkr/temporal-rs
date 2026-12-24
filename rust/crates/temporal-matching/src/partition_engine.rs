@@ -254,8 +254,8 @@ mod tests {
         assert_eq!(*lock(&owner.stops), [UnloadCause::Membership]);
         assert_eq!(engine.estimated_sessions("active"), 0);
         let (replacement, _) = load().await.unwrap();
-        assert_eq!(engine.loaded().len(),1);
-        assert!(!engine.reconcile(&owner,"local",|_|Ok("remote".into())));
+        assert_eq!(engine.loaded().len(), 1);
+        assert!(!engine.reconcile(&owner, "local", |_| Ok("remote".into())));
         assert!(!engine.unload(&p, Some(&owner), UnloadCause::Conflict));
         engine.shutdown();
         assert_eq!(*lock(&replacement.stops), [UnloadCause::ShuttingDown]);

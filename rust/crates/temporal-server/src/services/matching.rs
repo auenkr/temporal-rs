@@ -13,21 +13,27 @@ use temporal_proto::temporal::server::api::historyservice::v1::history_service_s
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
 
 use crate::startup::Shared;
-use crate::startup::{Listener,Service};
+use crate::startup::{Listener, Service};
+use async_trait::async_trait;
 use temporal_matching::engine::Engine;
 use tonic::service::Routes;
-use tonic_health::{ServingStatus,server::{HealthReporter,health_reporter}};
-use async_trait::async_trait;
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
 
 /// The caller owns the shared clients and closes them after the service stops.
 pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
 ) -> Result<MatchingServiceServer<Handler>, String> {
-    Ok(parts(shared,visibility)?.0)
+    Ok(parts(shared, visibility)?.0)
 }
 
-fn parts<V: DeploymentVisibility + ?Sized + 'static>(shared: &Shared,visibility: Arc<V>) -> Result<(MatchingServiceServer<Handler>,Arc<Engine>),String> {
+fn parts<V: DeploymentVisibility + ?Sized + 'static>(
+    shared: &Shared,
+    visibility: Arc<V>,
+) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
     let history: Arc<dyn HistoryService> = Arc::new(Retryable::new(
@@ -63,28 +69,37 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(shared: &Shared,visibility:
         deployments,
         metrics: shared.metrics.clone(),
     });
-    let engine = Engine::new(services,shared.dynamic_config.clone(),resolver.clone());
-    Ok((MatchingServiceServer::new(Handler {
-        engine:engine.clone(),
-        resolver,
-        config: shared.dynamic_config.clone(),
-    })
-    .accept_compressed(tonic::codec::CompressionEncoding::Gzip),engine))
+    let engine = Engine::new(services, shared.dynamic_config.clone(), resolver.clone());
+    Ok((
+        MatchingServiceServer::new(Handler {
+            engine: engine.clone(),
+            resolver,
+            config: shared.dynamic_config.clone(),
+        })
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        engine,
+    ))
 }
 
 use temporal_common::clock::RealTimeSource;
 use temporal_namespace_store::SearchAttributes;
-use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager, query::ChasmMapper,store::{ChasmRegistry, SearchAttributeSources}};
+use temporal_persistence_visibility::{
+    ManagerConfig, ManagerParams, new_manager,
+    query::ChasmMapper,
+    store::{ChasmRegistry, SearchAttributeSources},
+};
 use temporal_persistence_visibility_manager::VisibilityManager;
 use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
 
 // Deployment counts query workflow executions only.
 struct WorkflowExecutions;
 impl ChasmRegistry for WorkflowExecutions {
-    fn mapper(&self, _:u32) -> Option<Arc<dyn ChasmMapper>> { None }
+    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
+        None
+    }
 }
 
-async fn visibility(shared:&Shared) -> Result<Arc<dyn VisibilityManager>,String> {
+async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, String> {
     let config = &shared.dynamic_config;
     let persistence = &shared.config.persistence;
     let metadata = shared
@@ -128,11 +143,11 @@ async fn visibility(shared:&Shared) -> Result<Arc<dyn VisibilityManager>,String>
 }
 
 use temporal_matching::partition_engine::ManagedPartition;
-use tokio_util::{sync::CancellationToken,task::TaskTracker};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 struct Matching {
-    stop:CancellationToken,
-    jobs:TaskTracker,
+    stop: CancellationToken,
+    jobs: TaskTracker,
     visibility: Arc<dyn VisibilityManager>,
     shared: Shared,
     routes: Routes,
@@ -140,60 +155,84 @@ struct Matching {
     engine: Arc<Engine>,
 }
 
-pub async fn build(shared:&Shared) -> Result<Box<dyn Service>,String> {
+pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let visibility = visibility(shared).await?;
-    let (server,engine) = parts(shared,visibility.clone())?;
-    let (health,reporter) = health_reporter();
-    let service = Matching {stop:CancellationToken::new(),jobs:TaskTracker::new(),visibility,shared:shared.clone(),routes:Routes::new(reporter).add_service(server),health,engine};
+    let (server, engine) = parts(shared, visibility.clone())?;
+    let (health, reporter) = health_reporter();
+    let service = Matching {
+        stop: CancellationToken::new(),
+        jobs: TaskTracker::new(),
+        visibility,
+        shared: shared.clone(),
+        routes: Routes::new(reporter).add_service(server),
+        health,
+        engine,
+    };
     service.status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
 }
 
 impl Matching {
-    fn watch_ownership(&self)->Result<(),String>{
-        let resolver=self.shared.monitor.resolver(ServiceName::Matching).map_err(|e|e.to_string())?;
-        let matching=self.shared.matching().map_err(|e|e.to_string())?;
-        let delay=keys::MATCHING_MEMBERSHIP_UNLOAD_DELAY.get(&self.shared.dynamic_config);
-        let local=self.shared.host.address().to_owned();
-        let engine=self.engine.clone();
-        let stop=self.stop.clone();
-        let (tx,mut events)=tokio::sync::mpsc::channel(1);
-        let name=format!("matching-{}",uuid::Uuid::new_v4());
-        resolver.add_listener(&name,tx).map_err(|e|e.to_string())?;
+    fn watch_ownership(&self) -> Result<(), String> {
+        let resolver = self
+            .shared
+            .monitor
+            .resolver(ServiceName::Matching)
+            .map_err(|e| e.to_string())?;
+        let matching = self.shared.matching().map_err(|e| e.to_string())?;
+        let delay = keys::MATCHING_MEMBERSHIP_UNLOAD_DELAY.get(&self.shared.dynamic_config);
+        let local = self.shared.host.address().to_owned();
+        let engine = self.engine.clone();
+        let stop = self.stop.clone();
+        let (tx, mut events) = tokio::sync::mpsc::channel(1);
+        let name = format!("matching-{}", uuid::Uuid::new_v4());
+        resolver
+            .add_listener(&name, tx)
+            .map_err(|e| e.to_string())?;
         self.jobs.spawn(async move {
-            let mut next=None;
+            let mut next = None;
             loop {
-                let timer=async {
+                let timer = async {
                     match next {
-                        Some(at)=>tokio::time::sleep_until(at).await,
-                        None=>std::future::pending().await,
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
                     }
                 };
-                tokio::select!{
+                tokio::select! {
                     _=stop.cancelled()=>break,
                     event=events.recv()=>if event.is_none(){break},
                     _=engine.published.notified()=>{},
                     _=timer=>{},
                 }
-                let wait=delay.get().to_std();
-                next=None;
-                if wait.is_zero(){continue;}
-                // During gradual changes ownership can move without another ring event.
-                let now=engine.services.queues.time.now();
-                let mut lost=Vec::new();
-                for manager in engine.partitions.loaded(){
-                    let p=manager.partition();
-                    if let Some(at)=matching.next_route_change(p) {
-                        let after=(at-now).to_std().unwrap_or_default();
-                        let due=tokio::time::Instant::now()+after+std::time::Duration::from_millis(100);
-                        next=Some(next.map_or(due,|old|due.min(old)));
-                    }
-                    if matching.route(p).is_ok_and(|host|host!=local){lost.push(manager);}
+                let wait = delay.get().to_std();
+                next = None;
+                if wait.is_zero() {
+                    continue;
                 }
-                if lost.is_empty(){continue;}
-                tokio::select!{_=stop.cancelled()=>break,_=tokio::time::sleep(wait)=>{}}
+                // During gradual changes ownership can move without another ring event.
+                let now = engine.services.queues.time.now();
+                let mut lost = Vec::new();
+                for manager in engine.partitions.loaded() {
+                    let p = manager.partition();
+                    if let Some(at) = matching.next_route_change(p) {
+                        let after = (at - now).to_std().unwrap_or_default();
+                        let due = tokio::time::Instant::now()
+                            + after
+                            + std::time::Duration::from_millis(100);
+                        next = Some(next.map_or(due, |old| due.min(old)));
+                    }
+                    if matching.route(p).is_ok_and(|host| host != local) {
+                        lost.push(manager);
+                    }
+                }
+                if lost.is_empty() {
+                    continue;
+                }
+                tokio::select! {_=stop.cancelled()=>break,_=tokio::time::sleep(wait)=>{}}
                 for manager in lost {
-                    engine.partitions.reconcile(&manager,&local,|p|matching.route(p));
+                    engine
+                        .partitions
+                        .reconcile(&manager, &local, |p| matching.route(p));
                 }
             }
             resolver.remove_listener(&name);
@@ -201,18 +240,26 @@ impl Matching {
         Ok(())
     }
 
-    async fn status(&self,status:ServingStatus) {
-        for name in ["","temporal.api.workflowservice.v1.MatchingService","temporal.server.api.matchingservice.v1.MatchingService"] {
-            self.health.set_service_status(name,status).await;
+    async fn status(&self, status: ServingStatus) {
+        for name in [
+            "",
+            "temporal.api.workflowservice.v1.MatchingService",
+            "temporal.server.api.matchingservice.v1.MatchingService",
+        ] {
+            self.health.set_service_status(name, status).await;
         }
     }
 }
 
 #[async_trait]
 impl Service for Matching {
-    fn routes(&self) -> Routes {self.routes.clone()}
-    fn listener(&self) -> Listener {Listener::Internode}
-    async fn start(&self) -> Result<(),String> {
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+    fn listener(&self) -> Listener {
+        Listener::Internode
+    }
+    async fn start(&self) -> Result<(), String> {
         self.watch_ownership()?;
         self.engine.start();
         self.status(ServingStatus::Serving).await;
@@ -228,8 +275,13 @@ impl Service for Matching {
         self.stop.cancel();
         self.jobs.close();
         self.jobs.wait().await;
-        self.engine.stop().await;self.visibility.close().await;}
+        self.engine.stop().await;
+        self.visibility.close().await;
+    }
     fn grace(&self) -> std::time::Duration {
-        keys::MATCHING_SHUTDOWN_DRAIN_DURATION.get(&self.shared.dynamic_config).get().to_std()
+        keys::MATCHING_SHUTDOWN_DRAIN_DURATION
+            .get(&self.shared.dynamic_config)
+            .get()
+            .to_std()
     }
 }

@@ -16,10 +16,15 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
 use tonic::{Request, Response, Status};
 
 use crate::error::{Error, Result};
-use crate::{engine::Engine,call::CallContext,dispatch::Poll,poll::{PollMetadata,StartedTask}};
-use temporal_common::tqid::Partition;
-use temporal_proto::temporal::server::api::{matchingservice::v1::*,persistence::v1::TaskInfo};
+use crate::{
+    call::CallContext,
+    dispatch::Poll,
+    engine::Engine,
+    poll::{PollMetadata, StartedTask},
+};
 use std::time::Duration;
+use temporal_common::tqid::Partition;
+use temporal_proto::temporal::server::api::{matchingservice::v1::*, persistence::v1::TaskInfo};
 
 pub struct Handler {
     pub engine: Arc<Engine>,
@@ -52,228 +57,495 @@ fn partitions(
 
 #[tonic::async_trait]
 impl MatchingService for Handler {
-    async fn force_unload_task_queue(&self,request:Request<ForceUnloadTaskQueueRequest>)->Result<Response<ForceUnloadTaskQueueResponse>,Status>{
-        let r=request.into_inner();
-        let p=Partition::from_rpc_name(&r.task_queue,&r.namespace_id,r.task_queue_type())?;
-        let was_loaded=self.engine.partitions.unload(&p,None,crate::unload::UnloadCause::Force);
-        Ok(Response::new(ForceUnloadTaskQueueResponse{was_loaded}))
+    async fn force_unload_task_queue(
+        &self,
+        request: Request<ForceUnloadTaskQueueRequest>,
+    ) -> Result<Response<ForceUnloadTaskQueueResponse>, Status> {
+        let r = request.into_inner();
+        let p = Partition::from_rpc_name(&r.task_queue, &r.namespace_id, r.task_queue_type())?;
+        let was_loaded = self
+            .engine
+            .partitions
+            .unload(&p, None, crate::unload::UnloadCause::Force);
+        Ok(Response::new(ForceUnloadTaskQueueResponse { was_loaded }))
     }
 
-    async fn describe_task_queue(&self,request:Request<DescribeTaskQueueRequest>)->Result<Response<DescribeTaskQueueResponse>,Status>{
-        let (headers,_,r)=request.into_parts();
-        scope::scope(headers,async {
-            let desc=r.desc_request.ok_or_else(||Status::invalid_argument("missing describe request"))?;
-            if desc.api_mode()==temporal_proto::temporal::api::enums::v1::DescribeTaskQueueMode::Enhanced {
+    async fn describe_task_queue(
+        &self,
+        request: Request<DescribeTaskQueueRequest>,
+    ) -> Result<Response<DescribeTaskQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let desc = r
+                .desc_request
+                .ok_or_else(|| Status::invalid_argument("missing describe request"))?;
+            if desc.api_mode()
+                == temporal_proto::temporal::api::enums::v1::DescribeTaskQueueMode::Enhanced
+            {
                 return Err(Status::unimplemented("enhanced aggregate describe"));
             }
-            let p=Partition::from_proto(desc.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing queue"))?,&r.namespace_id,desc.task_queue_type)?;
-            let (manager,_)=self.engine.load(&p).await?;
+            let p = Partition::from_proto(
+                desc.task_queue
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("missing queue"))?,
+                &r.namespace_id,
+                desc.task_queue_type,
+            )?;
+            let (manager, _) = self.engine.load(&p).await?;
             manager.queue().mark_alive();
-            Ok(Response::new(manager.queue().legacy_describe(desc.include_task_queue_status)))
-        }).await
+            Ok(Response::new(
+                manager
+                    .queue()
+                    .legacy_describe(desc.include_task_queue_status),
+            ))
+        })
+        .await
     }
 
-    async fn describe_task_queue_partition(&self,request:Request<DescribeTaskQueuePartitionRequest>)->Result<Response<DescribeTaskQueuePartitionResponse>,Status>{
-        use crate::{physical_queue::PartitionStats,queue_key::QueueVersion};
-        use temporal_worker_versioning::version;
+    async fn describe_task_queue_partition(
+        &self,
+        request: Request<DescribeTaskQueuePartitionRequest>,
+    ) -> Result<Response<DescribeTaskQueuePartitionResponse>, Status> {
+        use crate::{physical_queue::PartitionStats, queue_key::QueueVersion};
         use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueueVersionInfoInternal;
-        let (headers,_,r)=request.into_parts();
-        scope::scope(headers,async {
-            let selection=r.versions.ok_or_else(||Status::invalid_argument("versions must not be nil"))?;
-            let p=Partition::from_partition_proto(&r.task_queue_partition.unwrap_or_default(),&r.namespace_id);
-            let m=if r.only_if_loaded {
-                self.engine.partitions.lookup(&p).ok_or_else(||Status::failed_precondition("partition was not loaded"))?
-            } else {self.engine.load(&p).await?.0};
-            let active=m.active_versions();
-            let mut versions=std::collections::HashSet::new();
-            if selection.all_active {versions.extend(active.iter().cloned());}
-            if selection.unversioned {versions.insert(QueueVersion::Unversioned);}
+        use temporal_worker_versioning::version;
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let selection = r
+                .versions
+                .ok_or_else(|| Status::invalid_argument("versions must not be nil"))?;
+            let p = Partition::from_partition_proto(
+                &r.task_queue_partition.unwrap_or_default(),
+                &r.namespace_id,
+            );
+            let m = if r.only_if_loaded {
+                self.engine
+                    .partitions
+                    .lookup(&p)
+                    .ok_or_else(|| Status::failed_precondition("partition was not loaded"))?
+            } else {
+                self.engine.load(&p).await?.0
+            };
+            let active = m.active_versions();
+            let mut versions = std::collections::HashSet::new();
+            if selection.all_active {
+                versions.extend(active.iter().cloned());
+            }
+            if selection.unversioned {
+                versions.insert(QueueVersion::Unversioned);
+            }
             for id in selection.build_ids {
-                let existing=active.iter().find(|v|v.to_deployment_version().is_some_and(|d|version::to_string_v31(Some(&d))==id));
-                let queue=if let Some(v)=existing { v.clone() }
-                    else if let Ok(Some(d))=version::from_string_v32(&id){ QueueVersion::deployment(&d.deployment_name,&d.build_id) }
-                    else { QueueVersion::build_id(&id) };
+                let existing = active.iter().find(|v| {
+                    v.to_deployment_version()
+                        .is_some_and(|d| version::to_string_v31(Some(&d)) == id)
+                });
+                let queue = if let Some(v) = existing {
+                    v.clone()
+                } else if let Ok(Some(d)) = version::from_string_v32(&id) {
+                    QueueVersion::deployment(&d.deployment_name, &d.build_id)
+                } else {
+                    QueueVersion::build_id(&id)
+                };
                 versions.insert(queue);
             }
-            let stats=r.report_stats.then(||PartitionStats::capture(m.queue())).transpose()?;
-            let mut response=DescribeTaskQueuePartitionResponse{scale_info:m.user_data.partition_scale(),..Default::default()};
+            let stats = r
+                .report_stats
+                .then(|| PartitionStats::capture(m.queue()))
+                .transpose()?;
+            let mut response = DescribeTaskQueuePartitionResponse {
+                scale_info: m.user_data.partition_scale(),
+                ..Default::default()
+            };
             for v in versions {
-                let key=v.to_deployment_version().map(|d|version::to_string_v32(Some(&d))).unwrap_or_else(||v.v2_build_id().into());
-                let q=m.physical(v).await?;
-                if !r.only_if_loaded {q.mark_alive();}
-                let info=q.describe(stats.as_ref(),r.report_pollers,r.report_internal_task_queue_status);
-                response.versions_info_internal.insert(key,TaskQueueVersionInfoInternal{physical_task_queue_info:Some(info)});
+                let key = v
+                    .to_deployment_version()
+                    .map(|d| version::to_string_v32(Some(&d)))
+                    .unwrap_or_else(|| v.v2_build_id().into());
+                let q = m.physical(v).await?;
+                if !r.only_if_loaded {
+                    q.mark_alive();
+                }
+                let info = q.describe(
+                    stats.as_ref(),
+                    r.report_pollers,
+                    r.report_internal_task_queue_status,
+                );
+                response.versions_info_internal.insert(
+                    key,
+                    TaskQueueVersionInfoInternal {
+                        physical_task_queue_info: Some(info),
+                    },
+                );
             }
             Ok(Response::new(response))
-        }).await
+        })
+        .await
     }
-    async fn dispatch_nexus_task(&self,request:Request<DispatchNexusTaskRequest>)->Result<Response<DispatchNexusTaskResponse>,Status>{
-        let (headers,_,r)=request.into_parts();
-        scope::scope(headers,async {Ok(Response::new(self.engine.dispatch_nexus(r,context()).await?))}).await
-    }
-
-    async fn poll_nexus_task_queue(&self,request:Request<PollNexusTaskQueueRequest>)->Result<Response<PollNexusTaskQueueResponse>,Status>{
-        let (headers,_,r)=request.into_parts();
-        scope::scope(headers,async {
-            let poll=r.request.ok_or_else(||Status::invalid_argument("missing Nexus poll"))?;
-            let p=Partition::from_proto(poll.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing Nexus task queue"))?,&r.namespace_id,TaskQueueType::Nexus as i32)?;
-            let meta=PollMetadata{
-                poller_id:r.poller_id,identity:poll.identity,conditions:r.conditions,forwarded_from:r.forwarded_source,
-                worker_instance_key:poll.worker_instance_key,worker_version_capabilities:poll.worker_version_capabilities,
-                deployment_options:poll.deployment_options,..Default::default()
-            };
-            match self.engine.poll(p,meta,Poll::Nexus,context()).await?{
-                Some(StartedTask::Nexus(response))=>Ok(Response::new(*response)),
-                None=>Ok(Response::new(Default::default())),
-                _=>Err(Status::internal("wrong forwarded task type")),
-            }
-        }).await
+    async fn dispatch_nexus_task(
+        &self,
+        request: Request<DispatchNexusTaskRequest>,
+    ) -> Result<Response<DispatchNexusTaskResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.dispatch_nexus(r, context()).await?,
+            ))
+        })
+        .await
     }
 
-    async fn respond_nexus_task_completed(&self,request:Request<RespondNexusTaskCompletedRequest>)->Result<Response<RespondNexusTaskCompletedResponse>,Status>{
-        let r=request.into_inner();
-        let response=r.request.and_then(|r|r.response).ok_or_else(||Status::invalid_argument("missing Nexus response"))?;
-        self.engine.nexus.deliver(&r.namespace_id,&r.task_id,Ok(DispatchNexusTaskResponse{outcome:Some(dispatch_nexus_task_response::Outcome::Response(response))}))?;
-        Ok(Response::new(Default::default()))
-    }
-
-    async fn respond_nexus_task_failed(&self,request:Request<RespondNexusTaskFailedRequest>)->Result<Response<RespondNexusTaskFailedResponse>,Status>{
-        use dispatch_nexus_task_response::Outcome;
-        let r=request.into_inner();
-        let failure=r.request.ok_or_else(||Status::invalid_argument("missing Nexus failure"))?;
-        let outcome=failure.error.map(Outcome::HandlerError).or_else(||failure.failure.map(Outcome::Failure)).ok_or_else(||Status::invalid_argument("missing Nexus error or failure"))?;
-        self.engine.nexus.deliver(&r.namespace_id,&r.task_id,Ok(DispatchNexusTaskResponse{outcome:Some(outcome)}))?;
-        Ok(Response::new(Default::default()))
-    }
-    async fn query_workflow(&self,request:Request<QueryWorkflowRequest>)->Result<Response<QueryWorkflowResponse>,Status>{
-        let (headers,_,r)=request.into_parts();
-        scope::scope(headers,async { Ok(Response::new(self.engine.query(r,context()).await?)) }).await
-    }
-
-    async fn respond_query_task_completed(&self,request:Request<RespondQueryTaskCompletedRequest>)->Result<Response<RespondQueryTaskCompletedResponse>,Status>{
-        use temporal_proto::temporal::api::enums::v1::QueryResultType;
-        let r=request.into_inner();
-        let completed=r.completed_request.ok_or_else(||Status::invalid_argument("missing query completion"))?;
-        let result=match completed.completed_type(){
-            QueryResultType::Answered=>Ok(QueryWorkflowResponse{query_result:completed.query_result,query_rejected:None}),
-            QueryResultType::Failed=>Err(Error::query_failed(completed.error_message,completed.failure)),
-            _=>Err(Error::internal("unknown query completed type")),
-        };
-        self.engine.queries.deliver(&r.namespace_id,&r.task_id,result)?;
-        Ok(Response::new(Default::default()))
-    }
-    async fn add_workflow_task(&self, request: Request<AddWorkflowTaskRequest>) -> Result<Response<AddWorkflowTaskResponse>,Status> {
-        let (headers,_,r) = request.into_parts();
-        scope::scope(headers,async {
-            let p = Partition::from_proto(&r.task_queue.unwrap_or_default(),&r.namespace_id,TaskQueueType::Workflow as i32)?;
-            let execution = r.execution.ok_or_else(|| Status::invalid_argument("missing execution"))?;
-            let info = TaskInfo {
-                namespace_id:r.namespace_id, workflow_id:execution.workflow_id, run_id:execution.run_id,
-                scheduled_event_id:r.scheduled_event_id,clock:r.clock,version_directive:r.version_directive,
-                priority:r.priority,stamp:r.stamp,session_directive:r.session_directive,
-                
-                ..Default::default()
-            };
-            let (hints,assigned_build_id) = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
-            let mut response = Response::new(AddWorkflowTaskResponse {assigned_build_id});
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(),hints);
-            Ok(response)
-        }).await
-    }
-
-    async fn poll_workflow_task_queue(&self, request: Request<PollWorkflowTaskQueueRequest>) -> Result<Response<PollWorkflowTaskQueueResponse>,Status> {
-        let (headers,_,r) = request.into_parts();
-        scope::scope(headers,async {
-            let poll = r.poll_request.ok_or_else(||Status::invalid_argument("missing poll request"))?;
-            let p = Partition::from_proto(poll.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing task queue"))?,&r.namespace_id,TaskQueueType::Workflow as i32)?;
+    async fn poll_nexus_task_queue(
+        &self,
+        request: Request<PollNexusTaskQueueRequest>,
+    ) -> Result<Response<PollNexusTaskQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let poll = r
+                .request
+                .ok_or_else(|| Status::invalid_argument("missing Nexus poll"))?;
+            let p = Partition::from_proto(
+                poll.task_queue
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("missing Nexus task queue"))?,
+                &r.namespace_id,
+                TaskQueueType::Nexus as i32,
+            )?;
             let meta = PollMetadata {
-                poller_id:r.poller_id, identity:poll.identity.clone(), conditions:r.conditions,
-                forwarded_from:r.forwarded_source, worker_instance_key:poll.worker_instance_key.clone(),
-                worker_control_task_queue:poll.worker_control_task_queue.clone(),
-                session_options:poll.session_options.clone(),worker_version_capabilities:poll.worker_version_capabilities.clone(),
-                deployment_options:poll.deployment_options.clone(),
-                workflow_task_capabilities:poll.capabilities,
+                poller_id: r.poller_id,
+                identity: poll.identity,
+                conditions: r.conditions,
+                forwarded_from: r.forwarded_source,
+                worker_instance_key: poll.worker_instance_key,
+                worker_version_capabilities: poll.worker_version_capabilities,
+                deployment_options: poll.deployment_options,
                 ..Default::default()
             };
-            match self.engine.poll(p,meta,Poll::Workflow(poll),context()).await? {
+            match self.engine.poll(p, meta, Poll::Nexus, context()).await? {
+                Some(StartedTask::Nexus(response)) => Ok(Response::new(*response)),
+                None => Ok(Response::new(Default::default())),
+                _ => Err(Status::internal("wrong forwarded task type")),
+            }
+        })
+        .await
+    }
+
+    async fn respond_nexus_task_completed(
+        &self,
+        request: Request<RespondNexusTaskCompletedRequest>,
+    ) -> Result<Response<RespondNexusTaskCompletedResponse>, Status> {
+        let r = request.into_inner();
+        let response = r
+            .request
+            .and_then(|r| r.response)
+            .ok_or_else(|| Status::invalid_argument("missing Nexus response"))?;
+        self.engine.nexus.deliver(
+            &r.namespace_id,
+            &r.task_id,
+            Ok(DispatchNexusTaskResponse {
+                outcome: Some(dispatch_nexus_task_response::Outcome::Response(response)),
+            }),
+        )?;
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn respond_nexus_task_failed(
+        &self,
+        request: Request<RespondNexusTaskFailedRequest>,
+    ) -> Result<Response<RespondNexusTaskFailedResponse>, Status> {
+        use dispatch_nexus_task_response::Outcome;
+        let r = request.into_inner();
+        let failure = r
+            .request
+            .ok_or_else(|| Status::invalid_argument("missing Nexus failure"))?;
+        let outcome = failure
+            .error
+            .map(Outcome::HandlerError)
+            .or_else(|| failure.failure.map(Outcome::Failure))
+            .ok_or_else(|| Status::invalid_argument("missing Nexus error or failure"))?;
+        self.engine.nexus.deliver(
+            &r.namespace_id,
+            &r.task_id,
+            Ok(DispatchNexusTaskResponse {
+                outcome: Some(outcome),
+            }),
+        )?;
+        Ok(Response::new(Default::default()))
+    }
+    async fn query_workflow(
+        &self,
+        request: Request<QueryWorkflowRequest>,
+    ) -> Result<Response<QueryWorkflowResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.query(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn respond_query_task_completed(
+        &self,
+        request: Request<RespondQueryTaskCompletedRequest>,
+    ) -> Result<Response<RespondQueryTaskCompletedResponse>, Status> {
+        use temporal_proto::temporal::api::enums::v1::QueryResultType;
+        let r = request.into_inner();
+        let completed = r
+            .completed_request
+            .ok_or_else(|| Status::invalid_argument("missing query completion"))?;
+        let result = match completed.completed_type() {
+            QueryResultType::Answered => Ok(QueryWorkflowResponse {
+                query_result: completed.query_result,
+                query_rejected: None,
+            }),
+            QueryResultType::Failed => Err(Error::query_failed(
+                completed.error_message,
+                completed.failure,
+            )),
+            _ => Err(Error::internal("unknown query completed type")),
+        };
+        self.engine
+            .queries
+            .deliver(&r.namespace_id, &r.task_id, result)?;
+        Ok(Response::new(Default::default()))
+    }
+    async fn add_workflow_task(
+        &self,
+        request: Request<AddWorkflowTaskRequest>,
+    ) -> Result<Response<AddWorkflowTaskResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let p = Partition::from_proto(
+                &r.task_queue.unwrap_or_default(),
+                &r.namespace_id,
+                TaskQueueType::Workflow as i32,
+            )?;
+            let execution = r
+                .execution
+                .ok_or_else(|| Status::invalid_argument("missing execution"))?;
+            let info = TaskInfo {
+                namespace_id: r.namespace_id,
+                workflow_id: execution.workflow_id,
+                run_id: execution.run_id,
+                scheduled_event_id: r.scheduled_event_id,
+                clock: r.clock,
+                version_directive: r.version_directive,
+                priority: r.priority,
+                stamp: r.stamp,
+                session_directive: r.session_directive,
+
+                ..Default::default()
+            };
+            let (hints, assigned_build_id) = self
+                .engine
+                .add(
+                    p,
+                    info,
+                    r.schedule_to_start_timeout,
+                    r.forward_info,
+                    context(),
+                )
+                .await?;
+            let mut response = Response::new(AddWorkflowTaskResponse { assigned_build_id });
+            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
+            Ok(response)
+        })
+        .await
+    }
+
+    async fn poll_workflow_task_queue(
+        &self,
+        request: Request<PollWorkflowTaskQueueRequest>,
+    ) -> Result<Response<PollWorkflowTaskQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let poll = r
+                .poll_request
+                .ok_or_else(|| Status::invalid_argument("missing poll request"))?;
+            let p = Partition::from_proto(
+                poll.task_queue
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("missing task queue"))?,
+                &r.namespace_id,
+                TaskQueueType::Workflow as i32,
+            )?;
+            let meta = PollMetadata {
+                poller_id: r.poller_id,
+                identity: poll.identity.clone(),
+                conditions: r.conditions,
+                forwarded_from: r.forwarded_source,
+                worker_instance_key: poll.worker_instance_key.clone(),
+                worker_control_task_queue: poll.worker_control_task_queue.clone(),
+                session_options: poll.session_options.clone(),
+                worker_version_capabilities: poll.worker_version_capabilities.clone(),
+                deployment_options: poll.deployment_options.clone(),
+                workflow_task_capabilities: poll.capabilities,
+                ..Default::default()
+            };
+            match self
+                .engine
+                .poll(p, meta, Poll::Workflow(poll), context())
+                .await?
+            {
                 Some(StartedTask::Workflow(r)) => Ok(Response::new(*r)),
                 None => Ok(Response::new(Default::default())),
                 _ => Err(Status::internal("wrong forwarded task type")),
             }
-        }).await
+        })
+        .await
     }
 
-    async fn add_activity_task(&self, request: Request<AddActivityTaskRequest>) -> Result<Response<AddActivityTaskResponse>,Status> {
-        let (headers,_,r) = request.into_parts();
-        scope::scope(headers,async {
-            let p = Partition::from_proto(&r.task_queue.unwrap_or_default(),&r.namespace_id,TaskQueueType::Activity as i32)?;
-            let execution = r.execution.ok_or_else(|| Status::invalid_argument("missing execution"))?;
+    async fn add_activity_task(
+        &self,
+        request: Request<AddActivityTaskRequest>,
+    ) -> Result<Response<AddActivityTaskResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let p = Partition::from_proto(
+                &r.task_queue.unwrap_or_default(),
+                &r.namespace_id,
+                TaskQueueType::Activity as i32,
+            )?;
+            let execution = r
+                .execution
+                .ok_or_else(|| Status::invalid_argument("missing execution"))?;
             let info = TaskInfo {
-                namespace_id:r.namespace_id, workflow_id:execution.workflow_id, run_id:execution.run_id,
-                scheduled_event_id:r.scheduled_event_id,clock:r.clock,version_directive:r.version_directive,
-                priority:r.priority,stamp:r.stamp,session_directive:r.session_directive,
-                component_ref:r.component_ref,
+                namespace_id: r.namespace_id,
+                workflow_id: execution.workflow_id,
+                run_id: execution.run_id,
+                scheduled_event_id: r.scheduled_event_id,
+                clock: r.clock,
+                version_directive: r.version_directive,
+                priority: r.priority,
+                stamp: r.stamp,
+                session_directive: r.session_directive,
+                component_ref: r.component_ref,
                 ..Default::default()
             };
-            let (hints,assigned_build_id) = self.engine.add(p,info,r.schedule_to_start_timeout,r.forward_info,context()).await?;
-            let mut response = Response::new(AddActivityTaskResponse {assigned_build_id});
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(),hints);
+            let (hints, assigned_build_id) = self
+                .engine
+                .add(
+                    p,
+                    info,
+                    r.schedule_to_start_timeout,
+                    r.forward_info,
+                    context(),
+                )
+                .await?;
+            let mut response = Response::new(AddActivityTaskResponse { assigned_build_id });
+            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
             Ok(response)
-        }).await
+        })
+        .await
     }
 
-    async fn poll_activity_task_queue(&self, request: Request<PollActivityTaskQueueRequest>) -> Result<Response<PollActivityTaskQueueResponse>,Status> {
-        let (headers,_,r) = request.into_parts();
-        scope::scope(headers,async {
-            let poll = r.poll_request.ok_or_else(||Status::invalid_argument("missing poll request"))?;
-            let p = Partition::from_proto(poll.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing task queue"))?,&r.namespace_id,TaskQueueType::Activity as i32)?;
+    async fn poll_activity_task_queue(
+        &self,
+        request: Request<PollActivityTaskQueueRequest>,
+    ) -> Result<Response<PollActivityTaskQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let poll = r
+                .poll_request
+                .ok_or_else(|| Status::invalid_argument("missing poll request"))?;
+            let p = Partition::from_proto(
+                poll.task_queue
+                    .as_ref()
+                    .ok_or_else(|| Status::invalid_argument("missing task queue"))?,
+                &r.namespace_id,
+                TaskQueueType::Activity as i32,
+            )?;
             let meta = PollMetadata {
-                poller_id:r.poller_id, identity:poll.identity.clone(), conditions:r.conditions,
-                forwarded_from:r.forwarded_source, worker_instance_key:poll.worker_instance_key.clone(),
-                worker_control_task_queue:poll.worker_control_task_queue.clone(),
-                session_options:poll.session_options.clone(),worker_version_capabilities:poll.worker_version_capabilities.clone(),
-                deployment_options:poll.deployment_options.clone(),
-                task_queue_metadata:poll.task_queue_metadata,
+                poller_id: r.poller_id,
+                identity: poll.identity.clone(),
+                conditions: r.conditions,
+                forwarded_from: r.forwarded_source,
+                worker_instance_key: poll.worker_instance_key.clone(),
+                worker_control_task_queue: poll.worker_control_task_queue.clone(),
+                session_options: poll.session_options.clone(),
+                worker_version_capabilities: poll.worker_version_capabilities.clone(),
+                deployment_options: poll.deployment_options.clone(),
+                task_queue_metadata: poll.task_queue_metadata,
                 ..Default::default()
             };
-            match self.engine.poll(p,meta,Poll::Activity(poll),context()).await? {
+            match self
+                .engine
+                .poll(p, meta, Poll::Activity(poll), context())
+                .await?
+            {
                 Some(StartedTask::Activity(r)) => Ok(Response::new(*r)),
                 None => Ok(Response::new(Default::default())),
                 _ => Err(Status::internal("wrong forwarded task type")),
             }
-        }).await
+        })
+        .await
     }
 
-    async fn get_task_queue_user_data(&self, request: Request<GetTaskQueueUserDataRequest>) -> Result<Response<GetTaskQueueUserDataResponse>,Status> {
-        let (headers,_,r) = request.into_parts();
-        scope::scope(headers,async {
-            let p = Partition::from_rpc_name(&r.task_queue,&r.namespace_id,r.task_queue_type())?;
+    async fn get_task_queue_user_data(
+        &self,
+        request: Request<GetTaskQueueUserDataRequest>,
+    ) -> Result<Response<GetTaskQueueUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let p = Partition::from_rpc_name(&r.task_queue, &r.namespace_id, r.task_queue_type())?;
             let manager = if r.only_if_loaded {
-                self.engine.partitions.lookup(&p).ok_or_else(|| Status::not_found("partition not loaded"))?
-            } else { self.engine.load(&p).await?.0 };
-            if r.wait_new_data { manager.queue().mark_alive(); }
-            Ok(Response::new(manager.user_data.handle_get(&r,&context()).await?))
-        }).await
+                self.engine
+                    .partitions
+                    .lookup(&p)
+                    .ok_or_else(|| Status::not_found("partition not loaded"))?
+            } else {
+                self.engine.load(&p).await?.0
+            };
+            if r.wait_new_data {
+                manager.queue().mark_alive();
+            }
+            Ok(Response::new(
+                manager.user_data.handle_get(&r, &context()).await?,
+            ))
+        })
+        .await
     }
 
-    async fn cancel_outstanding_poll(&self, request:Request<CancelOutstandingPollRequest>) -> Result<Response<CancelOutstandingPollResponse>,Status> {
-        if let Some(token) = crate::lock(&self.engine.polls).get(&request.get_ref().poller_id) { token.cancel(); }
+    async fn cancel_outstanding_poll(
+        &self,
+        request: Request<CancelOutstandingPollRequest>,
+    ) -> Result<Response<CancelOutstandingPollResponse>, Status> {
+        if let Some(token) = crate::lock(&self.engine.polls).get(&request.get_ref().poller_id) {
+            token.cancel();
+        }
         Ok(Response::new(Default::default()))
     }
 
-    async fn force_load_task_queue_partition(&self, request:Request<ForceLoadTaskQueuePartitionRequest>) -> Result<Response<ForceLoadTaskQueuePartitionResponse>,Status> {
-        let r=request.into_inner();
-        let p=Partition::from_partition_proto(&r.task_queue_partition.unwrap_or_default(),&r.namespace_id);
-        let (manager,was_unloaded)=self.engine.load(&p).await?;
+    async fn force_load_task_queue_partition(
+        &self,
+        request: Request<ForceLoadTaskQueuePartitionRequest>,
+    ) -> Result<Response<ForceLoadTaskQueuePartitionResponse>, Status> {
+        let r = request.into_inner();
+        let p = Partition::from_partition_proto(
+            &r.task_queue_partition.unwrap_or_default(),
+            &r.namespace_id,
+        );
+        let (manager, was_unloaded) = self.engine.load(&p).await?;
         manager.queue().mark_alive();
-        Ok(Response::new(ForceLoadTaskQueuePartitionResponse{was_unloaded}))
+        Ok(Response::new(ForceLoadTaskQueuePartitionResponse {
+            was_unloaded,
+        }))
     }
 
-    async fn force_unload_task_queue_partition(&self, request:Request<ForceUnloadTaskQueuePartitionRequest>) -> Result<Response<ForceUnloadTaskQueuePartitionResponse>,Status> {
-        let r=request.into_inner();
-        let p=Partition::from_partition_proto(&r.task_queue_partition.unwrap_or_default(),&r.namespace_id);
-        let was_loaded=self.engine.partitions.unload(&p,None,crate::unload::UnloadCause::Force);
-        Ok(Response::new(ForceUnloadTaskQueuePartitionResponse{was_loaded}))
+    async fn force_unload_task_queue_partition(
+        &self,
+        request: Request<ForceUnloadTaskQueuePartitionRequest>,
+    ) -> Result<Response<ForceUnloadTaskQueuePartitionResponse>, Status> {
+        let r = request.into_inner();
+        let p = Partition::from_partition_proto(
+            &r.task_queue_partition.unwrap_or_default(),
+            &r.namespace_id,
+        );
+        let was_loaded = self
+            .engine
+            .partitions
+            .unload(&p, None, crate::unload::UnloadCause::Force);
+        Ok(Response::new(ForceUnloadTaskQueuePartitionResponse {
+            was_loaded,
+        }))
     }
     async fn list_task_queue_partitions(
         &self,
@@ -282,7 +554,8 @@ impl MatchingService for Handler {
         let (metadata, _, request) = request.into_parts();
         scope::scope(metadata, async {
             let namespace = self
-                .engine.services
+                .engine
+                .services
                 .queues
                 .namespaces
                 .by_name(&request.namespace)
@@ -311,7 +584,8 @@ impl MatchingService for Handler {
     ) -> Result<Response<GetBuildIdTaskQueueMappingResponse>, Status> {
         let (metadata, _, request) = request.into_parts();
         let lookup = self
-            .engine.services
+            .engine
+            .services
             .user_data_store
             .get_task_queues_by_build_id(&request.namespace_id, &request.build_id);
         let task_queues = scope::scope(metadata, lookup).await.map_err(Error::from)?;
@@ -338,12 +612,12 @@ fn parse_timeout(value: &str) -> Option<Duration> {
     })
 }
 
-
 fn context() -> CallContext {
-    let deadline = scope::current().get("grpc-timeout")
-        .and_then(|t|parse_timeout(t.to_str().ok()?))
-        .and_then(|d|tokio::time::Instant::now().checked_add(d));
-    CallContext::new(deadline,Default::default())
+    let deadline = scope::current()
+        .get("grpc-timeout")
+        .and_then(|t| parse_timeout(t.to_str().ok()?))
+        .and_then(|d| tokio::time::Instant::now().checked_add(d));
+    CallContext::new(deadline, Default::default())
 }
 
 #[cfg(test)]
