@@ -73,8 +73,13 @@ impl Delivery {
                 continue;
             }
             let name = format!("content-{key}");
-            let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) else {
-                return Ok(CallbackOutcome::Failed("invalid Nexus content header".into()));
+            let (Ok(name), Ok(value)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(&value),
+            ) else {
+                return Ok(CallbackOutcome::Failed(
+                    "invalid Nexus content header".into(),
+                ));
             };
             headers.insert(name, value);
         }
