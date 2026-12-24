@@ -33,6 +33,15 @@ transport and a running deployment, and compares 768 pairs of Describe and Execu
 requests. Outer protobufs are compared as messages, including the exact serialized SDK payload
 bytes. This does not exercise a real history server, visibility limits or workflow replay.
 
+## Namespace worker placement
+
+`per_namespace::Allocation` takes the first N owners in the worker membership ring keyed by
+namespace ID, then distributes the configured count evenly with the remainder going to the
+first owners. A zero count stops polling even with no hosts. A positive count with no hosts
+returns an error and should retry. `WorkerPlan` applies the per-namespace SDK defaults and
+multiplies concurrent poller and execution limits by the local allocation. Activity rates are
+not multiplied. The Go overlay compares 5,850 placements on rings of 1 to 12 hosts.
+
 ## What still needs an SDK runtime
 
 - `service/worker/worker.go` starts the default system worker and dedicated workflow and activity

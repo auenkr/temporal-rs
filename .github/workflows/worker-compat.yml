@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 40
     env:
       WORKER_REGISTRATION: ${{ github.workspace }}/registration.bin
+      WORKER_ALLOCATION: ${{ github.workspace }}/allocation.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,6 +46,14 @@ jobs:
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustWorkerRegistration$' ./service/worker/workerdeployment
           test -s "$WORKER_REGISTRATION"
+      - name: Get placements from the Go per-namespace worker manager
+        working-directory: go
+        run: |
+          source="$GITHUB_WORKSPACE/evals/worker/testdata/allocation_test.go"
+          target="$PWD/service/worker/rust_allocation_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustWorkerAllocation$' ./service/worker
+          test -s "$WORKER_ALLOCATION"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
@@ -55,3 +64,9 @@ jobs:
           rustup toolchain install --no-self-update
           cargo test -p temporal-worker --test go_registration --locked -- --ignored | tee "$RUNNER_TEMP/worker.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/worker.log"
+      - name: Compare 5,850 allocations including absent hosts
+        working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test -p temporal-worker --test go_allocation --locked -- --ignored | tee "$RUNNER_TEMP/allocation.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/allocation.log"
