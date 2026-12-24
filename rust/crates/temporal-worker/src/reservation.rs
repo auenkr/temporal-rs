@@ -29,9 +29,9 @@ use temporalio_sdk_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-mod schedule;
 pub mod go_marker;
 pub mod handoff;
+mod schedule;
 
 const WORKFLOW: &str = "temporal-sys-dummy-workflow";
 
@@ -62,17 +62,26 @@ impl Reservations {
         activation: WorkflowActivation,
     ) -> anyhow::Result<WorkflowActivationCompletion> {
         let id = activation.run_id.clone();
-        let scheduler = activation.jobs.iter().any(|job| matches!(
-            job.variant.as_ref(),
-            Some(Job::InitializeWorkflow(start)) if start.workflow_type == schedule::NAME
-        ));
+        let scheduler = activation.jobs.iter().any(|job| {
+            matches!(
+                job.variant.as_ref(),
+                Some(Job::InitializeWorkflow(start)) if start.workflow_type == schedule::NAME
+            )
+        });
         if scheduler {
-            ensure!(!self.queue.starts_with("temporal-sys-"), "scheduler requires an isolated queue");
+            ensure!(
+                !self.queue.starts_with("temporal-sys-"),
+                "scheduler requires an isolated queue"
+            );
             self.schedules.insert(id.clone(), schedule::Run::default());
             self.initialized = true;
         }
         if let Some(run) = self.schedules.get_mut(&id) {
-            if !activation.jobs.iter().any(|job| matches!(job.variant.as_ref(), Some(Job::RemoveFromCache(_)))) {
+            if !activation
+                .jobs
+                .iter()
+                .any(|job| matches!(job.variant.as_ref(), Some(Job::RemoveFromCache(_))))
+            {
                 return run.activate(activation, &self.queue);
             }
             self.schedules.remove(&id);

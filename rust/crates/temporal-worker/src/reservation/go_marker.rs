@@ -6,11 +6,7 @@ use prost::{Message, Name};
 use serde::Deserialize;
 use temporal_common::payload::{ENCODING, encoding};
 use temporal_proto::temporal::{
-    api::{
-        common::v1::Payload,
-        failure::v1::Failure,
-        history::v1::MarkerRecordedEventAttributes,
-    },
+    api::{common::v1::Payload, failure::v1::Failure, history::v1::MarkerRecordedEventAttributes},
     server::api::schedule::v1::StartWorkflowResponse,
 };
 
@@ -37,14 +33,24 @@ pub struct LocalActivity<'a> {
 
 impl<'a> LocalActivity<'a> {
     pub fn read(event: &'a MarkerRecordedEventAttributes) -> anyhow::Result<Self> {
-        ensure!(event.marker_name == "LocalActivity", "not a Go local activity");
+        ensure!(
+            event.marker_name == "LocalActivity",
+            "not a Go local activity"
+        );
         let data = event.details.get("data").context("missing marker data")?;
         let [metadata] = data.payloads.as_slice() else {
             anyhow::bail!("expected one marker data payload");
         };
-        ensure!(metadata.metadata.get(ENCODING).map(|wire| &wire[..]) == Some(encoding::JSON.as_bytes()), "expected JSON marker metadata");
+        ensure!(
+            metadata.metadata.get(ENCODING).map(|wire| &wire[..])
+                == Some(encoding::JSON.as_bytes()),
+            "expected JSON marker metadata"
+        );
         let metadata: Metadata = serde_json::from_slice(&metadata.data)?;
-        ensure!(!metadata.activity_id.is_empty() && metadata.attempt > 0, "invalid activity identity or attempt");
+        ensure!(
+            !metadata.activity_id.is_empty() && metadata.attempt > 0,
+            "invalid activity identity or attempt"
+        );
         let outcome = if let Some(failure) = event.failure.as_ref() {
             Outcome::Failed(failure)
         } else {
@@ -63,18 +69,33 @@ impl<'a> LocalActivity<'a> {
     }
 
     pub fn start_result(&self) -> anyhow::Result<StartWorkflowResponse> {
-        ensure!(self.metadata.activity_type == "StartWorkflow", "unexpected activity type");
+        ensure!(
+            self.metadata.activity_type == "StartWorkflow",
+            "unexpected activity type"
+        );
         let Outcome::Completed(Some(result)) = &self.outcome else {
             anyhow::bail!("missing successful StartWorkflow response");
         };
         if let Some(name) = result.metadata.get(temporal_common::payload::MESSAGE_TYPE) {
-            ensure!(name == StartWorkflowResponse::full_name().as_bytes(), "wrong response type");
+            ensure!(
+                name == StartWorkflowResponse::full_name().as_bytes(),
+                "wrong response type"
+            );
         }
-        let wire = result.metadata.get(ENCODING).context("missing result encoding")?;
+        let wire = result
+            .metadata
+            .get(ENCODING)
+            .context("missing result encoding")?;
         if wire == encoding::PROTO_JSON.as_bytes() {
-            return Ok(temporal_persistence::serialization::json::decode(&result.data, false)?);
+            return Ok(temporal_persistence::serialization::json::decode(
+                &result.data,
+                false,
+            )?);
         }
-        ensure!(wire == encoding::PROTO.as_bytes(), "expected protobuf result");
+        ensure!(
+            wire == encoding::PROTO.as_bytes(),
+            "expected protobuf result"
+        );
         Ok(StartWorkflowResponse::decode(&result.data[..])?)
     }
 }
@@ -90,11 +111,15 @@ mod tests {
             "ActivityID": "17", "ActivityType": "StartWorkflow",
             "ReplayTime": "2026-02-01T02:03:04.000000123Z",
             "Attempt": 3, "Backoff": 12_000_000_001_i64
-        })).unwrap();
+        }))
+        .unwrap();
         let mut event = MarkerRecordedEventAttributes {
             marker_name: "LocalActivity".into(),
             details: [("data".to_owned(), payloads([metadata]))].into(),
-            failure: Some(Failure { message: "unavailable".into(), ..Default::default() }),
+            failure: Some(Failure {
+                message: "unavailable".into(),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let marker = LocalActivity::read(&event).unwrap();

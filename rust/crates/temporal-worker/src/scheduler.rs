@@ -92,7 +92,9 @@ pub fn process_buffer(buffer: Vec<BufferedStart>, running: bool, current: Policy
             _ if !running && action.non_overlapping_start.is_none() => {
                 action.non_overlapping_start = Some(start);
             }
-            Some(Policy::BufferOne) if action.new_buffer.is_empty() => action.new_buffer.push(start),
+            Some(Policy::BufferOne) if action.new_buffer.is_empty() => {
+                action.new_buffer.push(start)
+            }
             Some(policy @ (Policy::Skip | Policy::BufferOne)) => {
                 *action.overlap_skipped_by_policy.entry(policy).or_default() += 1;
             }
@@ -162,13 +164,13 @@ mod tests {
             ..Default::default()
         };
         let mut internal = InternalState::default();
-        let mut take = |manual, consume| {
-            can_take_scheduled_action(&mut state, &mut internal, manual, consume)
-        };
+        let mut take =
+            |manual, consume| can_take_scheduled_action(&mut state, &mut internal, manual, consume);
         assert!(!take(false, true));
         assert!(take(true, true));
         state.paused = false;
-        let mut take = |consume| can_take_scheduled_action(&mut state, &mut internal, false, consume);
+        let mut take =
+            |consume| can_take_scheduled_action(&mut state, &mut internal, false, consume);
         assert!(take(false));
         assert!(take(true));
         assert!(!take(true));

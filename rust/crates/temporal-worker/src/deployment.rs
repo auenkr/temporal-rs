@@ -116,9 +116,16 @@ pub fn start_version(
     };
     use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
 
-    version::validate_field(version::DEPLOYMENT_NAME_FIELD, &request.deployment_name, max_id_length)?;
+    version::validate_field(
+        version::DEPLOYMENT_NAME_FIELD,
+        &request.deployment_name,
+        max_id_length,
+    )?;
     version::validate_field(version::BUILD_ID_FIELD, &request.build_id, max_id_length)?;
-    let version = Version { deployment_name: request.deployment_name, build_id: request.build_id };
+    let version = Version {
+        deployment_name: request.deployment_name,
+        build_id: request.build_id,
+    };
     let workflow_id = format!(
         "{}{}{}",
         WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,
@@ -141,7 +148,14 @@ pub fn start_version(
     };
     Ok(history::StartWorkflowExecutionRequest {
         namespace_id: namespace_id.into(),
-        start_request: Some(start_workflow(namespace, workflow_id, VERSION_WORKFLOW_TYPE, identity, &request.request_id, input(&args))),
+        start_request: Some(start_workflow(
+            namespace,
+            workflow_id,
+            VERSION_WORKFLOW_TYPE,
+            identity,
+            &request.request_id,
+            input(&args),
+        )),
         ..Default::default()
     })
 }
@@ -204,7 +218,14 @@ impl Registration<'_> {
                 ..Default::default()
             }),
         };
-        let start = start_workflow(self.namespace, workflow_id.clone(), WORKFLOW_TYPE, identity, &id, input(&args));
+        let start = start_workflow(
+            self.namespace,
+            workflow_id.clone(),
+            WORKFLOW_TYPE,
+            identity,
+            &id,
+            input(&args),
+        );
         let args = RegisterWorkerInWorkerDeploymentArgs {
             task_queue_name: self.task_queue.into(),
             task_queue_type: self.task_type as i32,

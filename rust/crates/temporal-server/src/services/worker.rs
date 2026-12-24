@@ -36,7 +36,7 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
         return Err("batch page size must be between 1 and 1000".into());
     }
     let runtime = temporal_worker::sdk::BatchRuntime {
-        history:shared.clients.history(),
+        history: shared.clients.history(),
         namespace,
         page_size,
         frontend: std::env::var("TEMPORAL_WORKER_FRONTEND_URL").map_err(|e| e.to_string())?,
