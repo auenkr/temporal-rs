@@ -1,4 +1,4 @@
-//! Production gRPC startup for single-cluster SQL deployments.
+//! Production gRPC startup for SQL deployments.
 use std::sync::Arc;
 
 use temporal_common::error::ServiceError;
@@ -45,7 +45,13 @@ impl ChasmRegistry for Unsupported {
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     if shared.cluster.is_global_namespace_enabled() {
-        return Err("the Rust frontend does not yet support global namespace replication".into());
+        let mode = temporal_dynamicconfig::keys::NAMESPACE_REPLICATION_TRANSPORT_MODE.get(&shared.dynamic_config).get();
+        if mode != "legacy" {
+            return Err("global namespaces require the legacy namespace replication transport".into());
+        }
+        if !matches!(shared.config.dc_redirection_policy.policy.as_str(), "" | "noop") {
+            return Err("global namespaces require noop DC redirection until remote routing is available".into());
+        }
     }
     tracing::warn!(
         "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, archival reads and worker state RPCs are unavailable"
