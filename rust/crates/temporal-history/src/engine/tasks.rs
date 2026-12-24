@@ -35,7 +35,7 @@ impl WorkflowApi {
             .ok_or_else(|| Error::not_found("Workflow task not found."))?;
         if task.stamp != req.stamp {
             return Err(ServiceError::new(
-                ErrorKind::ObsoleteMatchingTask(Default::default()),
+                ErrorKind::ObsoleteMatchingTask,
                 "Workflow task stamp mismatch",
             )
             .into());
