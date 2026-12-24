@@ -944,8 +944,26 @@ request IDs, missing machines and invalid transitions produce no event. Other
 errors abort reset. The reset_nexus comparison forks a Go history between the
 operation start and timeout and checks the timeout attributes after Go takeover.
 
+Legacy name-only references are loaded from the namespace registry before
+applying each reset batch. Only resolve a nonempty name with an absent ID.
+Go's mutable state rebuilder fills in the parent ID at workflow start. Its task
+generator resolves child, external signal and cancellation targets by name.
+Keep those bindings across passive close, which otherwise clears the cache
+before task regeneration. Propagate lookup errors before applying the batch.
+
+The reset_legacy comparison uses Go to create a completed parent and a failed
+child. In the disposable PostgreSQL database it removes the namespace IDs
+from the child's start and the parent's initiation in their original batches.
+It restarts History, resets both workflows and verifies the parent ID,
+namespace ID and workflow result after Go takeover. Control 51642263652
+on 1a4f4202 plus the fixture failed at 18:25:59.814 UTC on 2026-12-24.
+Go Frontend masked Rust History's missing namespace lookup as Internal
+(hash 567fc8f0). Run 51642254060 passed all eight combinations with the fix.
+The separate reset_refreshes_name_only_transfers_with_the_resolved_namespace
+test checks the target IDs of pending transfers after passive close.
+
 Remaining gaps include Matching checks for pinned or targeted overrides, time
-skipping, very old name-only child namespaces and CHASM update callbacks.
+skipping and CHASM update callbacks.
 The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
