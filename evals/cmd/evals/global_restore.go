@@ -295,6 +295,14 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("HISTORY_FORK") == "true" {
+		for i := 0; i < 3; i++ {
+			if err := compareFailover(ctx, active, standby); err != nil {
+				return fmt.Errorf("fork trial %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
 	if err := compareFailover(ctx, active, standby); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
@@ -430,6 +438,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		return fmt.Errorf("promote: %w", err)
 	}
 	var takeover *commonpb.WorkflowExecution
+	var fork *forkProbe
+	if os.Getenv("HISTORY_FORK") == "true" {
+		fork = &forkProbe{}
+	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	sourceIndex := 0
 	if mode == "receiver-reverse" {
@@ -454,6 +466,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				if err != nil {
 					return err
 				}
+				if fork != nil {
+					fork.ns = ns.NamespaceInfo.Id
+				}
 				if !ns.IsGlobalNamespace || ns.FailoverVersion != version || ns.GetReplicationConfig().GetActiveClusterName() != target.name ||
 					len(ns.FailoverHistory) != i+1 || ns.FailoverHistory[i].FailoverVersion != version {
 					return fmt.Errorf("unexpected failover state %v", ns)
@@ -465,8 +480,14 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		}
 		if i > 0 {
 			previous := []*restoreCluster{active, standby}[i-1]
-			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
+			if err := checkFailoverRouting(ctx, name, previous, target, version, fork); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
+			}
+			if fork != nil && i == 1 {
+				if err := fork.terminate(ctx, name, takeover); err != nil {
+					return err
+				}
+				continue
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
@@ -489,6 +510,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
+			if fork != nil {
+				request.WorkflowId = shardOneWorkflow(fork.ns)
+			}
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
 				started, err := target.workflow.StartWorkflowExecution(ctx, request)
 				if err != nil {
@@ -518,6 +542,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
+	}
+	if fork != nil {
+		return fork.observe(ctx, active, standby, name, takeover)
 	}
 	return nil
 }
@@ -670,7 +697,7 @@ func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoc
 // DescribeNamespace reads persistence before the History caches converge.
 // Signal a nonexistent execution locally to probe ownership without creating
 // a workflow on a stale owner, then exercise forwarding from the old active.
-func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64) error {
+func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64, fork *forkProbe) error {
 	probe := &wf.SignalWorkflowExecutionRequest{
 		Namespace: name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()},
 		SignalName: "probe", RequestId: uuid.NewString(),
@@ -702,6 +729,12 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		return nil
 	}); err != nil {
 		return err
+	}
+	if fork != nil {
+		if version == 2 {
+			return fork.completeDuringPartition(ctx, previous, target, name)
+		}
+		return nil
 	}
 	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
