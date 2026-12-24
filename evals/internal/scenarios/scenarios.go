@@ -53,6 +53,7 @@ var All = []Scenario{
 	{Name: "continue_as_new", Run: continueAsNew},
 	{Name: "cancellation", Run: cancellation},
 	{Name: "visibility_list", Run: visibilityList},
+	{Name: "build_id_visibility", Run: buildIDVisibility},
 	{Name: "queue_executors", Run: queueExecutors},
 	{Name: "transfer_dispatch", Run: transferDispatch},
 	{Name: "restart_frontend", Once: true, Run: restart("frontend")},

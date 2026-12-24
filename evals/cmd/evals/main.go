@@ -187,7 +187,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if os.Getenv("EVALS_SCENARIO") == "matching_tasks" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" {
 			continue
 		}
-		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new" || focus == "restart_frontend" || focus == "queue_executors" || focus == "transfer_dispatch") && scenario.Name != focus {
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "build_id_visibility" || focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new" || focus == "restart_frontend" || focus == "queue_executors" || focus == "transfer_dispatch") && scenario.Name != focus {
 			continue
 		}
 		n := iterations
