@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	errorpb "go.temporal.io/api/errordetails/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
@@ -224,6 +225,25 @@ func globalRestore() (err error) {
 		})
 		if err != nil {
 			return fmt.Errorf("connect %s: %w", pair[0].name, err)
+		}
+	}
+	// A new remote reader starts at the current high watermark. Wait until
+	// every active Go History shard has opened its sender before writing.
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "go" || mode == "matching" {
+		if err := awaitRestore(ctx, "all four Go History senders started", func(context.Context) error {
+			logs, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "active-peers.log"))
+			if err != nil {
+				return err
+			}
+			for shard := 1; shard <= 4; shard++ {
+				if !strings.Contains(string(logs), fmt.Sprintf(`"msg":"StreamSender started.","shard-id":%d,`, shard)) {
+					return fmt.Errorf("waiting for sender on shard %d", shard)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	// First prove the failover expectations with both Go frontends.
@@ -471,6 +491,22 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 // also read the replicated events locally on the standby. Rust History has
 // no replication stream consumer yet, independently of frontend forwarding.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string) error {
+	// Explicit opt-out must preserve the standby rejection and routing details.
+	probe := smokeStartRequest(name)
+	if err := awaitRestore(ctx, "standby rejected start with redirection disabled", func(ctx context.Context) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		_, err := standby.workflow.StartWorkflowExecution(local, probe)
+		if status.Code(err) == codes.FailedPrecondition {
+			for _, detail := range status.Convert(err).Details() {
+				if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.CurrentCluster == standby.name && d.ActiveCluster == active.name {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("expected NamespaceNotActive on standby, got %v", err)
+	}); err != nil {
+		return err
+	}
 	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name)
 	if err != nil {
 		return err

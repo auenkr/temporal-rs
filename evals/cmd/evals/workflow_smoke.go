@@ -24,17 +24,21 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	return workflowSmokeFrom(ctx, client, client, namespace)
 }
 
-// A standby may forward the start, but poll and completion always go to the active cluster.
-func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
+func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecutionRequest {
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: "smoke-" + id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	req := &workflowservice.StartWorkflowExecutionRequest{
+	return &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &commonpb.WorkflowType{Name: "SmokeWorkflow"}, TaskQueue: queue,
 		WorkflowExecutionTimeout: durationpb.New(2 * time.Minute),
 		WorkflowTaskTimeout:      durationpb.New(20 * time.Second),
 		Identity:                 "mixed-frontend-smoke",
 	}
+}
+
+func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
+	req := smokeStartRequest(namespace)
+	id, queue := req.WorkflowId, req.TaskQueue
 	// Let the Go peers learn the new namespace and the new frontend join
 	// membership. Keep the same request ID across transient startup failures.
 	startCtx, cancelStart := context.WithTimeout(ctx, 45*time.Second)
