@@ -78,3 +78,40 @@ Run 51505577905 exposed a nondeterministic wrapper fixture. Matching allows
 two attempts. Injecting a failure on each of two servers lets a randomly
 rerouted retry hit another failure. Use a single host and verify exactly
 four attempts for three successful logical requests.
+
+## Shared production startup for matching and frontend
+
+The client-only integration branch is `worker/m1-client-shutdown` based on
+`worker/client` (8422892). It includes the Bean and excludes CHASM. The
+transport-only change is 96738fa plus 8135c89 for runner formatting.
+
+Start cluster metadata, the namespace registry and membership before
+building the shared client set. Use the configured shard count and the
+process RPC factory. The following assumes `registry` is an Arc to the
+started namespace registry and `clusters` is an Arc to cluster Metadata.
+
+```rust
+use std::sync::Arc;
+use temporal_client::{Bean, ClientBean, ClientFactory, NamespaceNames};
+use temporal_common::error::ServiceError;
+use temporal_namespace::Lookup;
+
+let factory = Arc::new(ClientFactory { rpc, monitor, metrics, config, shards });
+let bean: Arc<dyn Bean> = Arc::new(ClientBean::new(factory, clusters)?);
+let names: NamespaceNames = Arc::new(move |id| {
+    registry.cached(Lookup::Id(id))
+        .map(|ns| ns.name().to_owned())
+        .ok_or_else(|| ServiceError::namespace_not_found(id))
+});
+let matching = bean.matching(names)?;
+let history = bean.history();
+```
+
+A cache miss here reports namespace not found. Refresh asynchronously
+outside this synchronous callback if the service requires read-through.
+The first successful matching call installs the resolver for the lifetime
+of the Bean. Share Arc clones with handlers and background workers.
+Use bean.frontend() for local workflow RPCs and bean.admin(cluster)? for
+administration. Drain callers before the process owner calls bean.close()
+once. It unregisters the metadata callback and closes history and matching.
+Stop membership afterwards. The RPC factory owns the other connections.
