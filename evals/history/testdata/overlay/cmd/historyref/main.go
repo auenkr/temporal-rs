@@ -32,10 +32,22 @@ func main() {
 	failures := make(map[string]int)
 	panics := make(map[string]int)
 	written := 0
-	for i := range count {
+	// Keep the cases that exposed heartbeat accounting, tombstone order,
+	// grouped cancellations, nested sync tasks and workflow unpause.
+	regressions := []int64{
+		51485202269144975, 51485202269143638, 51485202269145800,
+		51499567270238397, 51499567270239893,
+	}
+	for i := range count + len(regressions) {
 		caseSeed := seed*1_000_003 + int64(i)
+		if i >= count {
+			caseSeed = regressions[i-count]
+		}
 		c, panicked := runCase(world, caseSeed)
 		if panicked != "" {
+			if i >= count {
+				panic(fmt.Sprintf("regression case %d: %s", caseSeed, panicked))
+			}
 			// The input was not valid enough for the Go server.
 			panics[panicked]++
 			continue
@@ -60,7 +72,7 @@ func main() {
 		"Errors":     failures,
 		"Panics":     panics,
 	}))
-	if written*10 < count*9 {
+	if (written-len(regressions))*10 < count*9 {
 		fmt.Fprintln(os.Stderr, "too many cases were dropped")
 		os.Exit(1)
 	}

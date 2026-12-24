@@ -727,11 +727,10 @@ fn from_outbound(info: pb::OutboundTaskInfo) -> Result<Task> {
 
 #[cfg(test)]
 mod tests {
-    use temporal_persistence::EncodingType;
-
     use super::*;
     use crate::time::{EPOCH, ZERO};
     use bytes::Bytes;
+    use temporal_persistence::EncodingType;
     use temporal_proto::temporal::api::enums::v1::TimeoutType;
     use temporal_proto::temporal::server::api::enums::v1::{TaskPriority, WorkflowBackoffType};
     use temporal_proto::temporal::server::api::history::v1::{VersionHistory, VersionHistoryItem};
