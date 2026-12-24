@@ -56,6 +56,13 @@ jobs:
         run: ../.github/scripts/check-api-pin.sh
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Check that nothing depends on the crate farmhash
+        if: ${{ !cancelled() }}
+        run: |
+          if grep -n '^name = "farmhash"$' Cargo.lock; then
+            echo '::error::farmhash differs from Go for some keys. Use temporal_common::farm.'
+            exit 1
+          fi
       - name: Install the Rust toolchain
         if: ${{ !cancelled() }}
         run: rustup toolchain install --no-self-update

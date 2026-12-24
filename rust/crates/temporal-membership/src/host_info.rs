@@ -1,4 +1,6 @@
-use crate::{farm::fingerprint64, swim::Labels};
+use temporal_common::farm::fingerprint64;
+
+use crate::swim::Labels;
 
 pub(crate) const SERVICE_NAME: &str = "serviceName";
 pub(crate) const SERVICE_PORT: &str = "servicePort";
