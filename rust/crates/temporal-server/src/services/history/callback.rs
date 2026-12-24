@@ -121,8 +121,8 @@ impl Delivery {
             ("nexus-link", link),
         ] {
             if headers.get(key).is_none_or(HeaderValue::is_empty) {
-                let value = HeaderValue::from_str(&value)
-                    .map_err(|_| TaskError::DependencyNotCompleted)?;
+                let value =
+                    HeaderValue::from_str(&value).map_err(|_| TaskError::DependencyNotCompleted)?;
                 headers.insert(key, value);
             }
         }
