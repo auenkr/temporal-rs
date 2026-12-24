@@ -210,10 +210,7 @@ mod tests {
             counter.record_with(1, &[Tag::new("kind", value)]);
         }
         let text = recorder.render();
-        for line in [
-            "my_requests 1",
-            "prometheus_metric_definition_conflicts 2",
-        ] {
+        for line in ["my_requests 1", "prometheus_metric_definition_conflicts 2"] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
     }
