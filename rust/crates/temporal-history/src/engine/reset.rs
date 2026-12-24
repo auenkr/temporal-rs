@@ -421,6 +421,7 @@ impl WorkflowApi {
                         payloads.add_event(event)?;
                     }
                 }
+                run.load_reset_namespaces(&shard.services().namespaces, &batch.events).await?;
                 let events = batch.events.into_iter().map(Stored::new).collect();
                 run.apply_events(&reset.request_id, vec![events], NewRun::default())?;
             }
