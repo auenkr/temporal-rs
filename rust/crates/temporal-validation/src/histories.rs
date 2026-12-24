@@ -58,6 +58,7 @@ pub fn fix_follow_events(history: &mut History, view: View) {
     }
 }
 
+#[allow(deprecated)] // failure
 fn as_continued_as_new(event: &HistoryEvent) -> Option<HistoryEvent> {
     let (run_id, result, failure) = match event.attributes.as_ref()? {
         Attributes::WorkflowExecutionCompletedEventAttributes(a) => {
@@ -141,6 +142,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // failure
     fn replaces_close_events_for_old_clients() {
         let run_id = "new-run".to_owned();
         let completed = |new_execution_run_id| {
