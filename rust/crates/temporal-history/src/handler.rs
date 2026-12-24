@@ -203,6 +203,11 @@ macro_rules! workflow_methods {
                 }))
             }
 
+            async fn complete_nexus_operation_chasm(&self, request: Request<CompleteNexusOperationChasmRequest>) -> std::result::Result<Response<CompleteNexusOperationChasmResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, self.complete_chasm_operation(input)).await
+            }
+
             async fn complete_nexus_operation(&self, request: Request<CompleteNexusOperationRequest>) -> std::result::Result<Response<CompleteNexusOperationResponse>, Status> {
                 let (headers, _, input) = request.into_parts();
                 temporal_common::headers::scope::scope(headers, self.complete_operation(input)).await

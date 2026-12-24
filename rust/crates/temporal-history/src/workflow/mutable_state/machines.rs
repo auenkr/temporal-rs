@@ -353,7 +353,7 @@ impl MutableState {
 }
 
 /// `GenerateEventLoadToken`.
-fn event_load_token(batch_id: i64, event: &HistoryEvent) -> Result<Bytes, ServiceError> {
+pub(super) fn event_load_token(batch_id: i64, event: &HistoryEvent) -> Result<Bytes, ServiceError> {
     let event_type = event.event_type();
     if event.event_id == BUFFERED_EVENT_ID {
         return Err(ServiceError::internal(format!(

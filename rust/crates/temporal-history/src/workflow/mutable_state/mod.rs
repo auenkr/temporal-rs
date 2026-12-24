@@ -12,6 +12,7 @@ mod children;
 mod close;
 mod external;
 mod machines;
+mod nexus_completion;
 mod options;
 mod pause;
 mod rebuild;
@@ -215,6 +216,7 @@ pub struct MutableState {
     new_chasm_root: Option<VersionedTransition>,
     start_callbacks: Option<chasm::StartCallbacks>,
     chasm_updates: BTreeSet<String>,
+    chasm_deletes: BTreeSet<String>,
     callback_regeneration: bool,
     callback_workflow_task: bool,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
@@ -312,6 +314,7 @@ impl MutableState {
             new_chasm_root: None,
             start_callbacks: None,
             chasm_updates: BTreeSet::new(),
+            chasm_deletes: BTreeSet::new(),
             callback_regeneration: false,
             callback_workflow_task: false,
             history,
@@ -763,6 +766,7 @@ impl MutableState {
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
         (!self.chasm_updates.is_empty() && !self.callback_regeneration)
+            || !self.chasm_deletes.is_empty()
             || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated

@@ -69,3 +69,43 @@ impl HistoryHandler {
         Ok(Response::new(CompleteNexusOperationResponse {}))
     }
 }
+
+impl HistoryHandler {
+    pub(super) async fn complete_chasm_operation(
+        &self,
+        input: CompleteNexusOperationChasmRequest,
+    ) -> std::result::Result<Response<CompleteNexusOperationChasmResponse>, Status> {
+        use complete_nexus_operation_chasm_request::Outcome;
+        use temporal_chasm::component_ref::ComponentRef;
+        use temporal_proto::temporal::server::api::persistence::v1::{
+            ChasmNexusCompletion, chasm_nexus_completion::Outcome as Stored,
+        };
+
+        let token = input.completion.unwrap_or_default();
+        let reference = ComponentRef::deserialize(&token.component_ref).map_err(Status::from)?;
+        let outcome = match input.outcome {
+            Some(Outcome::Success(result)) => Stored::Success(result),
+            Some(Outcome::Failure(failure)) => Stored::Failure(failure),
+            None => return Err(Status::unimplemented("unhandled Nexus operation outcome")),
+        };
+        let completion = ChasmNexusCompletion {
+            request_id: token.request_id,
+            operation_token: input.operation_token,
+            start_time: input.start_time,
+            close_time: input.close_time,
+            links: input.links,
+            outcome: Some(outcome),
+        };
+        let engine = self
+            .engine(&reference.key.namespace_id, &reference.key.business_id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        api.complete_chasm_operation(reference, completion)
+            .await
+            .map_err(|e| self.status(e))?;
+        Ok(Response::new(CompleteNexusOperationChasmResponse {}))
+    }
+}

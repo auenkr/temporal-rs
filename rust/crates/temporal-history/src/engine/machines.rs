@@ -455,7 +455,11 @@ impl WorkflowApi {
             .expiration(Duration::ZERO)
     }
 
-    async fn load_target(&self, shard: &Arc<dyn ShardContext>, key: &WorkflowKey) -> Result<Lease> {
+    pub(super) async fn load_target(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: &WorkflowKey,
+    ) -> Result<Lease> {
         let archetype = workflow_archetype_id();
         let mut lease = self
             .cache
