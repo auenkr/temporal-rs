@@ -425,6 +425,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	if err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
+	var takeover *commonpb.WorkflowExecution
 	for i, version := range []int64{1, 2, 11} {
 		target := []*restoreCluster{active, standby, active}[i]
 		if i > 0 {
@@ -449,10 +450,58 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
+		if i == 0 && (os.Getenv("RESTORE_RUST_PEERS") == "receiver" || os.Getenv("RESTORE_RUST_PEERS") == "go") {
+			request := smokeStartRequest(name)
+			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
+				started, err := active.workflow.StartWorkflowExecution(ctx, request)
+				if err != nil {
+					return err
+				}
+				takeover = &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: started.RunId}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
+				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
+				before, err := active.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				copy, err := standby.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				if len(before.History.Events) != 2 || before.History.Events[0].Version != 1 || !proto.Equal(before.History, copy.History) {
+					return fmt.Errorf("open run differs: %v vs %v", before.History, copy.History)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		if i > 0 {
 			previous := []*restoreCluster{active, standby}[i-1]
 			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
+			}
+			if i == 1 && takeover != nil {
+				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
+					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
+				}); err != nil {
+					return fmt.Errorf("terminate original run after takeover: %w", err)
+				}
+				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				if err != nil {
+					return err
+				}
+				events := closed.GetHistory().GetEvents()
+				if len(events) != 3 || events[0].Version != 1 || events[1].Version != 1 || events[2].Version != 2 || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+					return fmt.Errorf("unexpected takeover events %v", events)
+				}
+				fmt.Println("new owner terminated original replicated run at version 2")
 			}
 		}
 	}
@@ -488,9 +537,7 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 	}, nil
 }
 
-// The active host must receive a start sent to the standby. With Go History
-// also read the replicated events locally on the standby. Rust History has
-// no replication stream consumer yet, independently of frontend forwarding.
+// Require local standby state whenever the active History has a stream sender.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	if mode == "go" || mode == "matching" || mode == "receiver" {

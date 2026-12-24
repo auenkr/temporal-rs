@@ -202,3 +202,49 @@ impl Progress {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
+
+    fn batch(priority: TaskPriority, end: i64) -> WorkflowReplicationMessages {
+        WorkflowReplicationMessages {
+            priority: priority as i32,
+            exclusive_high_watermark: end,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tiered_ack_waits_for_both_and_tracks_slower_lane() {
+        let mut progress = Progress::default();
+        assert!(progress.advance(&batch(TaskPriority::High, 10)).unwrap().is_none());
+        let ack = progress.advance(&batch(TaskPriority::Low, 5)).unwrap().unwrap();
+        assert_eq!(ack.inclusive_low_watermark, 5);
+        assert_eq!(ack.high_priority_state.unwrap().inclusive_low_watermark, 10);
+        assert_eq!(ack.low_priority_state.unwrap().inclusive_low_watermark, 5);
+        assert_eq!(progress.advance(&batch(TaskPriority::Low, 12)).unwrap().unwrap().inclusive_low_watermark, 10);
+        assert!(progress.advance(&batch(TaskPriority::Low, 11)).is_err());
+        assert!(progress.advance(&batch(TaskPriority::Unspecified, 20)).is_err());
+    }
+
+    #[test]
+    fn untyped_stream_accepts_prioritized_tasks_below_exclusive_end() {
+        let mut progress = Progress::default();
+        let mut frame = batch(TaskPriority::Unspecified, 8);
+        frame.replication_tasks.push(ReplicationTask {
+            priority: TaskPriority::High as i32,
+            source_task_id: 7,
+            ..Default::default()
+        });
+        let ack = progress.advance(&frame).unwrap().unwrap();
+        assert_eq!(ack.inclusive_low_watermark, 8);
+        assert!(ack.high_priority_state.is_none());
+        frame.replication_tasks[0].source_task_id = 8;
+        assert!(progress.advance(&frame).is_err());
+        frame.priority = TaskPriority::Low as i32;
+        frame.exclusive_high_watermark = 9;
+        assert!(Progress::default().advance(&frame).is_err());
+    }
+}
