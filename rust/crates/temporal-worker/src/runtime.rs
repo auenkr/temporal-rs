@@ -58,7 +58,11 @@ struct Slot {
     stop: CancellationToken,
 }
 
-type Active = (Desired, CancellationToken, tokio::task::JoinHandle<Result<(), String>>);
+type Active = (
+    Desired,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<(), String>>,
+);
 
 impl NamespaceManager {
     /// The registry and dynamic configuration must already be running.
@@ -68,9 +72,11 @@ impl NamespaceManager {
         self.resolver.add_listener(&listener, events)?;
         let changed = Arc::new(Notify::new());
         let signal = changed.clone();
-        let callback = self.registry.register_callback("namespace workers", move |_, _| {
-            signal.notify_one();
-        });
+        let callback = self
+            .registry
+            .register_callback("namespace workers", move |_, _| {
+                signal.notify_one();
+            });
         let rate = keys::WORKER_PER_NAMESPACE_WORKER_START_RATE.get(&self.config);
         let limiter = Arc::new(DynamicRateLimiter::outgoing(move || rate.get()));
         let mut slots = HashMap::<String, Slot>::new();
@@ -97,7 +103,10 @@ impl NamespaceManager {
                 if slots.contains_key(&id) {
                     continue;
                 }
-                let slot = Slot { changed: Arc::new(Notify::new()), stop: stop.child_token() };
+                let slot = Slot {
+                    changed: Arc::new(Notify::new()),
+                    stop: stop.child_token(),
+                };
                 let (manager, limiter) = (self.clone(), limiter.clone());
                 let (signal, stopped) = (slot.changed.clone(), slot.stop.clone());
                 slots.insert(id.clone(), slot);
@@ -121,11 +130,17 @@ impl NamespaceManager {
         if components.is_empty() {
             return Ok(None);
         }
-        let count = keys::WORKER_PER_NAMESPACE_WORKER_COUNT.get(&self.config).value(ns.name());
+        let count = keys::WORKER_PER_NAMESPACE_WORKER_COUNT
+            .get(&self.config)
+            .value(ns.name());
         let allocation = Allocation::resolve(count, ns.id(), &self.host, self.resolver.as_ref())?;
-        let options = keys::WORKER_PER_NAMESPACE_WORKER_OPTIONS.get(&self.config).value(ns.name());
-        Ok(WorkerPlan::new(ns.name(), &self.hostname, allocation, &options)
-            .map(|plan| Desired { components, plan }))
+        let options = keys::WORKER_PER_NAMESPACE_WORKER_OPTIONS
+            .get(&self.config)
+            .value(ns.name());
+        Ok(
+            WorkerPlan::new(ns.name(), &self.hostname, allocation, &options)
+                .map(|plan| Desired { components, plan }),
+        )
     }
 
     async fn manage(
@@ -137,12 +152,17 @@ impl NamespaceManager {
     ) {
         let count = keys::WORKER_PER_NAMESPACE_WORKER_COUNT.get(&self.config);
         let options = keys::WORKER_PER_NAMESPACE_WORKER_OPTIONS.get(&self.config);
-        let mut retry = Retrier::new(Exponential::new(go::Duration::SECOND), Arc::new(RealTimeSource));
+        let mut retry = Retrier::new(
+            Exponential::new(go::Duration::SECOND),
+            Arc::new(RealTimeSource),
+        );
         let mut subscriptions = None;
         let mut subscribed_name = String::new();
         let mut active: Option<Active> = None;
         loop {
-            let Some(ns) = self.registry.cached(Lookup::Id(id)) else { break };
+            let Some(ns) = self.registry.cached(Lookup::Id(id)) else {
+                break;
+            };
             if stop.is_cancelled() {
                 break;
             }
@@ -158,32 +178,34 @@ impl NamespaceManager {
             match self.desired(&ns) {
                 Err(error) => failed = Some(error.to_string()),
                 Ok(desired) if active.as_ref().map(|a| &a.0) != desired.as_ref() => {
-                        if let Some((_, token, worker)) = active.take() {
-                            token.cancel();
-                            let _ = worker.await;
-                        }
-                        if let Some(next) = desired {
-                            let token = stop.child_token();
-                            let runtime = self.runtime.clone();
-                            let started = next.clone();
-                            let child = token.clone();
-                            let limiter_wait = limiter.wait_n(1, None);
-                            tokio::select! {
-                                () = stop.cancelled() => break,
-                                () = signal.notified() => continue,
-                                result = limiter_wait => {
-                                    if let Err(error) = result {
-                                        failed = Some(error.to_string());
-                                    }
+                    if let Some((_, token, worker)) = active.take() {
+                        token.cancel();
+                        let _ = worker.await;
+                    }
+                    if let Some(next) = desired {
+                        let token = stop.child_token();
+                        let runtime = self.runtime.clone();
+                        let started = next.clone();
+                        let child = token.clone();
+                        let limiter_wait = limiter.wait_n(1, None);
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = signal.notified() => continue,
+                            result = limiter_wait => {
+                                if let Err(error) = result {
+                                    failed = Some(error.to_string());
                                 }
                             }
-                            if failed.is_none() {
-                                let task = tokio::spawn(async move {
-                                    runtime.run(ns, started.components, started.plan, child).await
-                                });
-                                active = Some((next, token, task));
-                            }
                         }
+                        if failed.is_none() {
+                            let task = tokio::spawn(async move {
+                                runtime
+                                    .run(ns, started.components, started.plan, child)
+                                    .await
+                            });
+                            active = Some((next, token, task));
+                        }
+                    }
                 }
                 Ok(_) => {}
             }
