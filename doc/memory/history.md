@@ -754,3 +754,11 @@ again. Closed executions still support queries unless rejected by the
 caller's condition. Session-bound queries remain unsupported. The query
 selection in Evals runs the existing open-query, signal, result and
 closed-query assertions from the full comparison.
+
+All four restart scenarios begin by querying the phased workflow. The Go
+worker restart also starts the per-namespace batcher. Its activity records
+progress with RecordActivityTaskHeartbeat, and the workflow upserts memo
+through ModifyWorkflowProperties before closing. Go IsActivityTaskNotFoundForToken
+prefers a nonzero start version on both sides over the mutable last-write
+version. Heartbeats persist details, time, identity and current version without
+scheduling another workflow task.

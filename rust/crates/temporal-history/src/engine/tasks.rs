@@ -224,6 +224,9 @@ impl WorkflowApi {
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
         }
+        Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(properties)) => {
+            state.add_workflow_properties_modified(event.event_id, properties.clone())?;
+        }
         Some(Attributes::CancelTimerCommandAttributes(timer)) => {
             state.add_timer_canceled(event.event_id, timer.timer_id.clone(), request.identity.clone())?;
         }
