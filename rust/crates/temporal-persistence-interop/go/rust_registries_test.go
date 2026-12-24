@@ -3,8 +3,10 @@ package tests
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	rulespb "go.temporal.io/api/rules/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
@@ -22,6 +25,7 @@ import (
 	"go.temporal.io/server/common/namespace/nsregistry"
 	p "go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/searchattribute"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -388,4 +392,166 @@ func TestRustClusterMetadata(t *testing.T) {
 	save(stored.ClusterMetadata, stored.Version)
 	require.NoError(t, manager.DeleteClusterMetadata(ctx, &p.DeleteClusterMetadataRequest{ClusterName: "plain"}))
 	requireSame(rustTestCluster, "standby", "newer")
+}
+
+type searchAttributesView struct {
+	Custom, All map[string]enumspb.IndexedValueType
+}
+
+// TestRustSearchAttributes lets both servers save custom search attributes, and each reads those of
+// the other. When both save at once, the version of the metadata must keep them from losing a change.
+func TestRustSearchAttributes(t *testing.T) {
+	env := selectedDatabase(t).start(t, allRust)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	store := open(t, env.factory.goFactory.NewClusterMetadataStore)
+	metadata := p.NewClusterMetadataManagerImpl(store, serialization.NewSerializer(), rustTestCluster, env.logger)
+	goManager := func() searchattribute.Manager {
+		return searchattribute.NewManager(clock.NewRealTimeSource(), metadata, env.logger, dynamicconfig.GetBoolPropertyFn(false))
+	}
+	rustGet := func(index string, force bool) searchAttributesView {
+		t.Helper()
+		args := map[string]any{"Index": index, "Force": force}
+		view, err := fetchValue[searchAttributesView](ctx, env.factory.rustServer, "SearchAttributes.Get", args)
+		require.NoError(t, err)
+		return view
+	}
+	rustSave := func(index string, custom map[string]enumspb.IndexedValueType) error {
+		// As numbers, because the enum has names in JSON.
+		numbers := map[string]int32{}
+		for name, valueType := range custom {
+			numbers[name] = int32(valueType)
+		}
+		return env.factory.rustServer.call(ctx, "SearchAttributes.Save", map[string]any{"Index": index, "Custom": numbers}, nil)
+	}
+	requireSame := func(index string, custom map[string]enumspb.IndexedValueType) {
+		t.Helper()
+		types, err := goManager().GetSearchAttributes(index, true)
+		require.NoError(t, err)
+		got := rustGet(index, true)
+		require.Equal(t, types.All(), got.All)
+		require.Len(t, types.Custom(), len(custom))
+		require.Len(t, got.Custom, len(custom))
+		for name, valueType := range custom {
+			require.Equal(t, valueType, types.Custom()[name], name)
+			require.Equal(t, valueType, got.Custom[name], name)
+		}
+	}
+	requireSameError := func(want, got error) {
+		t.Helper()
+		require.Error(t, want)
+		require.Error(t, got)
+		require.IsType(t, want, got)
+		require.Equal(t, want.Error(), got.Error())
+	}
+	current := func() *p.GetClusterMetadataResponse {
+		t.Helper()
+		response, err := metadata.GetCurrentClusterMetadata(ctx)
+		require.NoError(t, err)
+		return response
+	}
+	byGo := map[string]enumspb.IndexedValueType{
+		"GoText":        enumspb.INDEXED_VALUE_TYPE_TEXT,
+		"GoKeyword":     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"GoInt":         enumspb.INDEXED_VALUE_TYPE_INT,
+		"GoDouble":      enumspb.INDEXED_VALUE_TYPE_DOUBLE,
+		"GoBool":        enumspb.INDEXED_VALUE_TYPE_BOOL,
+		"GoDatetime":    enumspb.INDEXED_VALUE_TYPE_DATETIME,
+		"GoKeywordList": enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	}
+	byRust := map[string]enumspb.IndexedValueType{
+		"RustKeyword": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"RustInt":     enumspb.INDEXED_VALUE_TYPE_INT,
+	}
+
+	// Before the cluster has metadata.
+	requireSame("", nil)
+	requireSameError(goManager().SaveSearchAttributes(ctx, "", byGo), rustSave("", byRust))
+
+	cluster := withUnknownFields(&persistencespb.ClusterMetadata{
+		ClusterName:       rustTestCluster,
+		HistoryShardCount: 4,
+		ClusterId:         uuid.NewString(),
+	})
+	_, err := metadata.SaveClusterMetadata(ctx, &p.SaveClusterMetadataRequest{ClusterMetadata: cluster})
+	require.NoError(t, err)
+	requireSame("", nil)
+
+	require.NoError(t, goManager().SaveSearchAttributes(ctx, "by-go", byGo))
+	require.Empty(t, rustGet("by-go", false).Custom, "from the cache")
+	requireSame("by-go", byGo)
+
+	// Rust keeps everything else, also what it does not know.
+	want := current()
+	want.IndexSearchAttributes["by-rust"] = &persistencespb.IndexSearchAttributes{CustomSearchAttributes: byRust}
+	require.NoError(t, rustSave("by-rust", byRust))
+	got := current()
+	requireSameMessage(t, want.ClusterMetadata, got.ClusterMetadata)
+	require.Equal(t, want.Version+1, got.Version)
+	requireSame("by-rust", byRust)
+	requireSame("by-go", byGo)
+	requireSame("missing", nil)
+	require.NoError(t, rustSave("by-go", byRust))
+	requireSame("by-go", byRust)
+	require.NoError(t, rustSave("by-go", nil))
+	requireSame("by-go", nil)
+
+	// Each server refuses to save what the other changed in the meantime.
+	stale := current()
+	require.NoError(t, goManager().SaveSearchAttributes(ctx, "by-go", byGo))
+	encoded, err := proto.Marshal(stale.ClusterMetadata)
+	require.NoError(t, err)
+	staleArgs := map[string]any{"ClusterMetadata": encoded, "Version": stale.Version}
+	rustErr := env.factory.rustServer.call(ctx, "SearchAttributes.SaveVersion", staleArgs, nil)
+	_, goErr := metadata.SaveClusterMetadata(ctx, &p.SaveClusterMetadataRequest{ClusterMetadata: stale.ClusterMetadata, Version: stale.Version})
+	requireSameError(goErr, rustErr)
+	var unavailable *serviceerror.Unavailable
+	require.ErrorAs(t, rustErr, &unavailable)
+	stale = current()
+	require.NoError(t, rustSave("by-rust", byGo))
+	_, goErr = metadata.SaveClusterMetadata(ctx, &p.SaveClusterMetadataRequest{ClusterMetadata: stale.ClusterMetadata, Version: stale.Version})
+	require.ErrorAs(t, goErr, &unavailable)
+	requireSame("by-go", byGo)
+	requireSame("by-rust", byGo)
+
+	// Concurrent changes of different indexes, each repeated until it succeeds.
+	before := current().Version
+	const writers, saves = 4, 5
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*saves)
+	for writer := range writers {
+		save := rustSave
+		if writer%2 == 0 {
+			save = func(index string, custom map[string]enumspb.IndexedValueType) error {
+				return goManager().SaveSearchAttributes(ctx, index, custom)
+			}
+		}
+		wg.Go(func() {
+			for i := range saves {
+				for {
+					err := save(fmt.Sprintf("index-%d-%d", writer, i), byRust)
+					if err == nil {
+						break
+					}
+					// Also when a database reports a conflict of transactions.
+					var conflict *serviceerror.Unavailable
+					if !errors.As(err, &conflict) || ctx.Err() != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	for writer := range writers {
+		for i := range saves {
+			requireSame(fmt.Sprintf("index-%d-%d", writer, i), byRust)
+		}
+	}
+	require.Equal(t, before+writers*saves, current().Version)
 }

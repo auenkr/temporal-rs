@@ -1,6 +1,6 @@
-//! The production implementations of the traits through which `temporal-namespace` reads the
-//! database. They are a crate of their own so that `temporal-namespace` and the services that use it
-//! do not depend on persistence.
+//! The production implementations of the traits through which `temporal-namespace` and
+//! `temporal-searchattribute` use the database. They are a crate of their own so that those two and the
+//! services that use them do not depend on persistence.
 
 use async_trait::async_trait;
 use temporal_common::error::ServiceError;
@@ -9,8 +9,12 @@ use temporal_namespace::cluster::{ClusterMetadataPage, ClusterMetadataRecord};
 use temporal_namespace::{
     ClusterMetadataPersistence, Lookup, NamespacePage, NamespacePersistence, NamespaceRecord,
 };
-use temporal_persistence::manager::{ClusterMetadataManager, MetadataManager, metadata};
+use temporal_persistence::manager::{
+    ClusterMetadataManager, MetadataManager, cluster_metadata, metadata,
+};
 use temporal_persistence::types::{GetNamespaceRequest, PageRequest};
+use temporal_persistence::{PersistenceError, Stored};
+use temporal_searchattribute::{ClusterMetadataStore, VersionedClusterMetadata};
 
 /// Feeds the cluster metadata cache.
 pub struct Clusters(pub ClusterMetadataManager);
@@ -84,8 +88,50 @@ impl NamespacePersistence for Namespaces {
     }
 }
 
-/// `TestRustNamespaceRegistry` and `TestRustClusterMetadata` in `temporal-persistence-interop` compare
-/// the results with Go. These tests cover what Go cannot see.
+/// Where `temporal_searchattribute::CachedManager` keeps the custom search attributes of the cluster.
+pub struct SearchAttributes(pub ClusterMetadataManager);
+
+#[async_trait]
+impl ClusterMetadataStore for SearchAttributes {
+    async fn current_cluster_metadata(
+        &self,
+        caller: &CallerInfo,
+    ) -> Result<VersionedClusterMetadata, ServiceError> {
+        let get = self.0.get_current_cluster_metadata();
+        let row = scope::with_caller(caller.clone(), get).await?;
+        Ok(VersionedClusterMetadata {
+            metadata: row.metadata.into_message(),
+            version: row.version,
+        })
+    }
+
+    async fn save_cluster_metadata(
+        &self,
+        caller: &CallerInfo,
+        metadata: VersionedClusterMetadata,
+    ) -> Result<bool, ServiceError> {
+        let save = async {
+            // The caller does not have the fields that this version does not know. If someone else
+            // changed the row since the caller read it, the version makes the save fail.
+            let mut stored = match self.0.get_current_cluster_metadata().await {
+                Ok(row) => row.metadata,
+                Err(PersistenceError::NotFound(_)) => Stored::default(),
+                Err(e) => return Err(e),
+            };
+            *stored = metadata.metadata;
+            let name = stored.cluster_name.clone();
+            let row = cluster_metadata::VersionedClusterMetadata {
+                metadata: stored,
+                version: metadata.version,
+            };
+            self.0.save_cluster_metadata(&name, &row).await
+        };
+        Ok(scope::with_caller(caller.clone(), save).await?)
+    }
+}
+
+/// `go/rust_registries_test.go` in `temporal-persistence-interop` compares the results with Go. These
+/// tests cover what Go cannot see.
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -95,12 +141,10 @@ mod tests {
     use temporal_common::headers::current_caller;
     use temporal_common::metrics::Handler;
     use temporal_config::Sql;
-    use temporal_persistence::manager::cluster_metadata::VersionedClusterMetadata;
     use temporal_persistence::manager::{
         Call, Calls, ExecutionOptions, Interceptor, ManagerFactory, RetryPolicy,
     };
     use temporal_persistence::sql::SqlFactory;
-    use temporal_persistence::{PersistenceError, Stored};
     use temporal_proto::temporal::server::api::persistence::v1::{
         ClusterMetadata, NamespaceConfig, NamespaceDetail, NamespaceInfo,
     };
@@ -198,7 +242,7 @@ mod tests {
                 cluster_name: name.into(),
                 ..Default::default()
             });
-            let row = VersionedClusterMetadata {
+            let row = cluster_metadata::VersionedClusterMetadata {
                 metadata,
                 version: 0,
             };
@@ -226,5 +270,37 @@ mod tests {
                 .iter()
                 .all(|c| *c == ("ListClusterMetadata", caller.clone()))
         );
+    }
+
+    #[tokio::test]
+    async fn saves_search_attributes_for_the_caller() {
+        let (callers, factory) = factory("search-attributes").await;
+        let store = SearchAttributes(factory.cluster_metadata_manager().unwrap());
+        let operator = CallerInfo::system(caller_type::OPERATOR);
+        let missing = in_request(store.current_cluster_metadata(&operator)).await;
+        assert!(matches!(missing.unwrap_err().kind(), ErrorKind::NotFound(_)));
+
+        let first = VersionedClusterMetadata {
+            metadata: ClusterMetadata {
+                cluster_name: "active".into(),
+                ..Default::default()
+            },
+            version: 0,
+        };
+        let saved = in_request(store.save_cluster_metadata(&operator, first.clone())).await;
+        assert!(saved.unwrap());
+        let mut current = store.current_cluster_metadata(&operator).await.unwrap();
+        assert_eq!((&current.metadata, current.version), (&first.metadata, 1));
+
+        // A version that is no longer the stored one.
+        let stale = store.save_cluster_metadata(&operator, first).await;
+        assert_eq!(*stale.unwrap_err().kind(), ErrorKind::Unavailable);
+        // A change that is not allowed.
+        current.metadata.history_shard_count = 4;
+        assert!(store.save_cluster_metadata(&operator, current.clone()).await.unwrap());
+        current.metadata.history_shard_count = 8;
+        current.version = 2;
+        assert!(!store.save_cluster_metadata(&operator, current).await.unwrap());
+        assert!(callers.take().iter().all(|(_, caller)| *caller == operator));
     }
 }

@@ -1,4 +1,4 @@
-//! The namespace registry and the cluster metadata on top of the Rust managers.
+//! The namespace registry, the cluster metadata and the search attributes on top of the Rust managers.
 //! `go/rust_registries_test.go` compares what they say with Go.
 
 use std::collections::BTreeMap;
@@ -6,17 +6,24 @@ use std::sync::Arc;
 
 use prost::Message as _;
 use serde_json::{Value, json};
+use temporal_common::clock::RealTimeSource;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_common::go::Duration;
+use temporal_common::headers::{CallerInfo, caller_type};
 use temporal_common::metrics::Handler;
 use temporal_config::{ClusterInformation, ClusterMetadata};
 use temporal_dynamicconfig::Property;
 use temporal_namespace::archival::ArchivalConfigState;
 use temporal_namespace::{Lookup, Metadata, Namespace, Registry};
-use temporal_namespace_store::{Clusters, Namespaces};
+use temporal_namespace_store::{Clusters, Namespaces, SearchAttributes};
 use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory};
 use temporal_persistence::store::DataStoreFactory;
 use temporal_persistence::{PersistenceError, Result};
+use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+use temporal_searchattribute::{
+    CachedManager, ClusterMetadataStore as _, Manager as _, Provider as _, TypeMap,
+    VersionedClusterMetadata,
+};
 
 use crate::go_json::{Go, base64};
 
@@ -27,6 +34,9 @@ const FAILOVER_VERSION_INCREMENT: i64 = 1000;
 pub struct Registries {
     namespaces: Arc<Registry>,
     clusters: Arc<Metadata>,
+    search_attributes: CachedManager,
+    /// What `search_attributes` uses.
+    search_attribute_store: Arc<SearchAttributes>,
 }
 
 fn persistence_error(error: ServiceError) -> PersistenceError {
@@ -34,6 +44,8 @@ fn persistence_error(error: ServiceError) -> PersistenceError {
         ErrorKind::NamespaceNotFound(details) => {
             PersistenceError::NamespaceNotFound(details.namespace.clone())
         }
+        ErrorKind::Unavailable => PersistenceError::Unavailable(error.message().to_owned()),
+        ErrorKind::NotFound(_) => PersistenceError::NotFound(error.message().to_owned()),
         ErrorKind::InvalidArgument => PersistenceError::InvalidArgument(error.message().to_owned()),
         _ => PersistenceError::Other(error.to_string()),
     }
@@ -108,7 +120,14 @@ impl Registries {
             )]),
             ..ClusterMetadata::default()
         };
+        let store = Arc::new(SearchAttributes(factory.cluster_metadata_manager()?));
         Ok(Self {
+            search_attributes: CachedManager::new(
+                Arc::new(RealTimeSource),
+                store.clone(),
+                Property::fixed(false),
+            ),
+            search_attribute_store: store,
             namespaces: Registry::new(
                 Arc::new(Namespaces(factory.metadata_manager()?)),
                 cluster_name,
@@ -131,6 +150,9 @@ impl Registries {
             "NamespaceRegistry.Get" => self.get_namespace(a).await,
             "NamespaceRegistry.Refresh" => self.refresh_namespaces(a).await,
             "ClusterRegistry.Refresh" => self.refresh_clusters().await,
+            "SearchAttributes.Get" => self.get_search_attributes(a).await,
+            "SearchAttributes.Save" => self.save_search_attributes(a).await,
+            "SearchAttributes.SaveVersion" => self.save_version(a).await,
             _ => return None,
         })
     }
@@ -151,6 +173,44 @@ impl Registries {
         let clusters = a.strings("Clusters");
         let all = self.namespaces.all();
         Ok(all.iter().map(|ns| namespace(ns, &clusters)).collect())
+    }
+
+    async fn get_search_attributes(&self, a: Go<'_>) -> Result<Value> {
+        let types = self
+            .search_attributes
+            .search_attributes(a.str("Index"), a.bool("Force"))
+            .await
+            .map_err(persistence_error)?;
+        let numbers = |types: &TypeMap| -> BTreeMap<String, i32> {
+            types.iter().map(|(k, v)| (k.clone(), *v as i32)).collect()
+        };
+        Ok(json!({ "Custom": numbers(types.custom()), "All": numbers(&types.all()) }))
+    }
+
+    async fn save_search_attributes(&self, a: Go<'_>) -> Result<Value> {
+        let custom = a.object("Custom").map(|(name, number)| {
+            let number = number.0.as_i64().and_then(|n| i32::try_from(n).ok());
+            let value_type = number.and_then(|n| IndexedValueType::try_from(n).ok());
+            (name.clone(), value_type.expect("type"))
+        });
+        let caller = CallerInfo::system(caller_type::OPERATOR);
+        self.search_attributes
+            .save_search_attributes(&caller, a.str("Index"), custom.collect())
+            .await
+            .map_err(persistence_error)?;
+        Ok(Value::Null)
+    }
+
+    /// Saves metadata that the caller read before, so that it can be too old.
+    async fn save_version(&self, a: Go<'_>) -> Result<Value> {
+        let metadata = VersionedClusterMetadata {
+            metadata: a.message("ClusterMetadata").into_message(),
+            version: a.i64("Version"),
+        };
+        let caller = CallerInfo::system(caller_type::OPERATOR);
+        let store = &self.search_attribute_store;
+        let saved = store.save_cluster_metadata(&caller, metadata).await;
+        Ok(saved.map_err(persistence_error)?.into())
     }
 
     async fn refresh_clusters(&self) -> Result<Value> {

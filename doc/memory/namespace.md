@@ -20,7 +20,8 @@ history, matching and worker use it, so it has no types of a single service.
 Persistence is behind the traits `NamespacePersistence` and `ClusterMetadataPersistence`. The crate
 `temporal-namespace-store` implements them on the persistence managers (`Namespaces`, `Clusters`) and sets
 the caller type for the persistence rate limits. It is separate so that services which only use the
-registry do not depend on persistence. `TestRustNamespaceRegistry` and `TestRustClusterMetadata` in
+registry do not depend on persistence. It also has `SearchAttributes`, on which
+`temporal_searchattribute::CachedManager` keeps the custom search attributes of the cluster. `TestRustNamespaceRegistry` and `TestRustClusterMetadata` in
 `temporal-persistence-interop` compare both caches with Go's on data written by Go, on all three databases.
 
 Differences from Go:
