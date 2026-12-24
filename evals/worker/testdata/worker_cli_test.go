@@ -25,15 +25,21 @@ import (
 
 func TestWorkerCLI(t *testing.T) {
 	// Separate clusters. No Go SDK worker polls any queue in this test.
-	want := runBatchCLI(t, cluster.Go, cluster.Go)
-	got := runBatchCLI(t, cluster.Rust, cluster.Go)
+	want := runBatchCLI(t, cluster.Go, cluster.Go, cluster.Go)
+	got := runBatchCLI(t, cluster.Rust, cluster.Go, cluster.Go)
 	if !slices.Equal(got, want) {
 		t.Fatalf("per-target signal counts: Go %v Rust %v", want, got)
 	}
 	t.Run("rust-matching", func(t *testing.T) {
-		got := runBatchCLI(t, cluster.Rust, cluster.Rust)
+		got := runBatchCLI(t, cluster.Rust, cluster.Rust, cluster.Go)
 		if !slices.Equal(got, want) {
 			t.Fatalf("per-target signal counts with Rust Matching: Go %v Rust %v", want, got)
+		}
+	})
+	t.Run("all-rust", func(t *testing.T) {
+		got := runBatchCLI(t, cluster.Rust, cluster.Rust, cluster.Rust)
+		if !slices.Equal(got, want) {
+			t.Fatalf("per-target signal counts with all Rust services: Go %v Rust %v", want, got)
 		}
 	})
 }
@@ -68,7 +74,7 @@ func serviceProcess(t *testing.T, c *cluster.Cluster, service, binary string) in
 	return pid
 }
 
-func runBatchCLI(t *testing.T, impl, matching string) []int {
+func runBatchCLI(t *testing.T, impl, matching, history string) []int {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -79,7 +85,7 @@ func runBatchCLI(t *testing.T, impl, matching string) []int {
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
-	services := map[string]string{"frontend": cluster.Rust, "history": cluster.Go, "matching": matching, "worker": impl}
+	services := map[string]string{"frontend": cluster.Rust, "history": history, "matching": matching, "worker": impl}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)

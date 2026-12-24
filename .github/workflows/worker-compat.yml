@@ -107,6 +107,7 @@ jobs:
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI/rust-matching' "$RUNNER_TEMP/worker-cli.log"
+          grep -F -- '--- PASS: TestWorkerCLI/all-rust' "$RUNNER_TEMP/worker-cli.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerServiceSchedule$' ./cmd/evals | tee "$RUNNER_TEMP/worker-schedule.log"
           grep -F -- '--- PASS: TestWorkerServiceSchedule' "$RUNNER_TEMP/worker-schedule.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestRustFrontendBatchReplay$' ./cmd/evals | tee "$RUNNER_TEMP/frontend-batch.log"
