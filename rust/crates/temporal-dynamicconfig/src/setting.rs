@@ -228,25 +228,9 @@ impl<T: SettingType, P: Precedence> GenericSetting for Setting<T, P> {
     }
 
     fn lookup(&self, collection: &Collection, constraints: &Constraints) -> Value {
-        use crate::constraints::field;
-        let all = constraints.as_ref();
         let list: Vec<_> = P::COMBINATIONS
             .iter()
-            .map(|fields| {
-                let has = |field: u8| fields & field != 0;
-                let text = |field, value| if has(field) { value } else { "" };
-                let number = |field, value| if has(field) { value } else { 0 };
-                ConstraintsRef {
-                    namespace: text(field::NAMESPACE, all.namespace),
-                    namespace_id: text(field::NAMESPACE_ID, all.namespace_id),
-                    task_queue_name: text(field::TASK_QUEUE_NAME, all.task_queue_name),
-                    destination: text(field::DESTINATION, all.destination),
-                    chasm_task_type: text(field::CHASM_TASK_TYPE, all.chasm_task_type),
-                    task_queue_type: number(field::TASK_QUEUE_TYPE, all.task_queue_type),
-                    shard_id: number(field::SHARD_ID, all.shard_id),
-                    task_type: number(field::TASK_TYPE, all.task_type),
-                }
-            })
+            .map(|fields| constraints.as_ref().only(*fields))
             .collect();
         let values = collection.client().get_value(self.key);
         self.resolve(collection, values.as_deref(), &list).0.dump()

@@ -69,3 +69,36 @@ jobs:
           gh workflow run evals.yml --ref "$BRANCH"
       - name: Check that generated files are current
         run: git diff --exit-code --stat
+
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Produce cases with the Go server
+        run: |
+          rust/crates/temporal-common/reference/build.sh "$RUNNER_TEMP/rustref"
+          seed=${{ github.run_id }}${{ github.run_attempt }}
+          for kind in routing numbers messages settings; do
+            "$RUNNER_TEMP/rustref" "$kind" "$seed" > "$RUNNER_TEMP/$kind.jsonl"
+          done
+          wc "$RUNNER_TEMP"/*.jsonl
+      - name: Compare
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          export ROUTING_CASES="$RUNNER_TEMP/routing.jsonl"
+          export NUMBERS_CASES="$RUNNER_TEMP/numbers.jsonl"
+          export MESSAGES_CASES="$RUNNER_TEMP/messages.jsonl"
+          export SETTINGS_CASES="$RUNNER_TEMP/settings.jsonl"
+          cargo test --locked --no-fail-fast --package temporal-common --package temporal-dynamicconfig \
+            --test reference -- --ignored --nocapture
