@@ -10,11 +10,11 @@ pub struct Duration(pub i64);
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ParseDurationError {
-    #[error("time: invalid duration {}", super::strconv::quote(.0))]
+    #[error("time: invalid duration {}", quote(.0))]
     Invalid(String),
-    #[error("time: missing unit in duration {}", super::strconv::quote(.0))]
+    #[error("time: missing unit in duration {}", quote(.0))]
     MissingUnit(String),
-    #[error("time: unknown unit {} in duration {}", super::strconv::quote(.unit), super::strconv::quote(.input))]
+    #[error("time: unknown unit {} in duration {}", quote(.unit), quote(.input))]
     UnknownUnit { unit: String, input: String },
 }
 
@@ -33,19 +33,19 @@ impl Duration {
     }
 
     pub const fn from_millis(n: i64) -> Self {
-        Self(n * Self::MILLISECOND.0)
+        Self(n.wrapping_mul(Self::MILLISECOND.0))
     }
 
     pub const fn from_secs(n: i64) -> Self {
-        Self(n * Self::SECOND.0)
+        Self(n.wrapping_mul(Self::SECOND.0))
     }
 
     pub const fn from_mins(n: i64) -> Self {
-        Self(n * Self::MINUTE.0)
+        Self(n.wrapping_mul(Self::MINUTE.0))
     }
 
     pub const fn from_hours(n: i64) -> Self {
-        Self(n * Self::HOUR.0)
+        Self(n.wrapping_mul(Self::HOUR.0))
     }
 
     /// `time.Duration(f)`: truncates like Go on amd64 and arm64 for in-range values.
@@ -152,10 +152,11 @@ impl Duration {
                     return Err(invalid());
                 }
             }
-            total = total
-                .checked_add(v)
-                .filter(|&t| t <= 1 << 63)
-                .ok_or_else(invalid)?;
+            // Go does not notice when two halves of the range add up to zero.
+            total = total.wrapping_add(v);
+            if total > 1 << 63 {
+                return Err(invalid());
+            }
         }
         if neg {
             return Ok(Self((total as i64).wrapping_neg()));
@@ -281,7 +282,7 @@ impl Mul<i64> for Duration {
 impl Div<i64> for Duration {
     type Output = Self;
     fn div(self, rhs: i64) -> Self {
-        Self(self.0 / rhs)
+        Self(self.0.wrapping_div(rhs))
     }
 }
 
@@ -290,6 +291,21 @@ impl Neg for Duration {
     fn neg(self) -> Self {
         Self(self.0.wrapping_neg())
     }
+}
+
+/// The `time` package quotes unlike `strconv`: bytes outside of ASCII and control characters are
+/// written in hexadecimal.
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' => out.extend(['\\', char::from(b)]),
+            b' '..=0x7f => out.push(char::from(b)),
+            _ => out.push_str(&format!("\\x{b:02x}")),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -341,5 +357,14 @@ mod tests {
         ] {
             assert_eq!(Duration(nanos).to_string(), want);
         }
+    }
+
+    #[test]
+    fn errors_escape_bytes() {
+        let error = Duration::parse("1µ\"\n").unwrap_err().to_string();
+        assert_eq!(
+            error,
+            r#"time: unknown unit "\xc2\xb5\"\x0a" in duration "1\xc2\xb5\"\x0a""#
+        );
     }
 }

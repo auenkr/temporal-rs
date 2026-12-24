@@ -215,7 +215,7 @@ impl Visit for Collector {
             let sign = if value > 0.0 { '+' } else { '-' };
             format!("\"{sign}Inf\"")
         } else {
-            value.to_string()
+            crate::go::strconv::decimal(value)
         };
         self.fields.set(field.name(), text);
     }

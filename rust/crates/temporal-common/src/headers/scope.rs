@@ -59,8 +59,7 @@ pub fn sync_scope<T>(headers: impl Into<Arc<MetadataMap>>, f: impl FnOnce() -> T
 }
 
 /// Runs `future` with the headers that are current when it first runs, and this caller
-/// (`SetCallerInfo`). Empty fields keep
-/// the value of the outer scope.
+/// (`SetCallerInfo`). Empty fields keep the value of the outer scope.
 pub async fn with_caller<F: Future>(caller: CallerInfo, future: F) -> F::Output {
     let mut headers = MetadataMap::clone(&current());
     caller.apply(&mut headers);

@@ -1,12 +1,21 @@
 //! Claims from JSON web tokens.
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine, alphabet, engine::GeneralPurpose, engine::general_purpose::NO_PAD};
 use chrono::Utc;
 use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::{AuthInfo, ClaimMapper, Claims, KeySet, Role};
-use crate::error::ServiceError;
+use crate::{
+    error::ServiceError,
+    go::{json, regexp, strconv::f64_to_i64},
+};
+
+/// Like Go this ignores unused bits at the end.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    NO_PAD.with_decode_allow_trailing_bits(true),
+);
 
 /// Reads permissions like `my-namespace:write` or `temporal-system:admin` from a claim of the
 /// token, which must have a valid signature.
@@ -21,7 +30,7 @@ impl JwtClaimMapper {
     /// otherwise must have groups named `namespace` and `role`; if not, it is ignored with a
     /// warning.
     pub fn new(keys: KeySet, permissions_claim: &str, permissions_regex: &str) -> Self {
-        let regex = match Regex::new(permissions_regex) {
+        let regex = match regexp::compile(permissions_regex) {
             _ if permissions_regex.is_empty() => None,
             Ok(regex) => {
                 let has = |group| regex.capture_names().flatten().any(|name| name == group);
@@ -129,12 +138,11 @@ fn parse(
     else {
         return Err("token contains an invalid number of segments".into());
     };
-    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|e| e.to_string());
-    let object = |part: &str| -> Result<Map<String, Value>, String> {
-        serde_json::from_slice(&decode(part)?).map_err(|e| e.to_string())
-    };
-    let header_fields = object(header)?;
-    let claims_fields = object(claims)?;
+    let decode = |part: &str| BASE64.decode(part).map_err(|e| e.to_string());
+    let header_fields: Map<String, Value> =
+        json::from_slice(&decode(header)?).map_err(|e| e.to_string())?;
+    let claims_fields: Map<String, Value> =
+        json::from_start(&decode(claims)?).map_err(|e| e.to_string())?;
     let algorithm = header_fields
         .get("alg")
         .and_then(Value::as_str)
@@ -155,12 +163,16 @@ fn parse(
 
 /// Fields that are missing or zero are not checked.
 fn check_time(claims: &Map<String, Value>, now: i64) -> Result<(), &'static str> {
-    // Whole seconds, like the original.
+    // Whole seconds since the year 1, like the original. This makes times that are far too large
+    // very early ones, so an expiry of 1e300 has passed.
+    let internal = |seconds: i64| seconds.wrapping_add(62_135_596_800);
     let time = |name| match claims.get(name) {
         None => Some(None),
-        Some(value) => value.as_f64().map(|t| (t != 0.0).then_some(t.trunc())),
+        Some(value) => value
+            .as_f64()
+            .map(|t| (t != 0.0).then_some(internal(f64_to_i64(t)))),
     };
-    let now = now as f64;
+    let now = internal(now);
     if !time("exp").is_some_and(|t| t.is_none_or(|t| now < t)) {
         return Err("Token is expired");
     }
@@ -201,6 +213,8 @@ mod tests {
         assert!(!check(json!({"exp": 100})));
         assert!(!check(json!({"iat": 101})));
         assert!(!check(json!({"nbf": 101})));
+        assert!(!check(json!({"exp": 1e300})) && !check(json!({"exp": 9.2233720368e18})));
+        assert!(check(json!({"iat": 1e300, "nbf": 1e300})));
         assert!(!check(json!({"exp": "101"})) && !check(json!({"exp": null})));
     }
 

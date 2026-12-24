@@ -2,7 +2,7 @@
 
 use regex::Regex;
 use temporal_common::go::template::Template;
-use temporal_common::go::{Duration, Time, Value, strconv};
+use temporal_common::go::{Duration, Time, Value, regexp, strconv};
 use temporal_proto::temporal::server::api::enums::v1::TaskType;
 
 use crate::convert::{self, FromValue};
@@ -379,7 +379,7 @@ fn dlq_error_rule(value: &Value, path: &str, errors: &mut Vec<String>) -> TaskDl
     let regex = if error_pattern.trim().is_empty() {
         Err("ErrorPattern is required".into())
     } else {
-        Regex::new(&error_pattern).map_err(|e| format!("invalid ErrorPattern: {e}"))
+        regexp::compile(&error_pattern).map_err(|e| format!("invalid ErrorPattern: {e}"))
     };
     TaskDlqErrorRule {
         error_pattern,
