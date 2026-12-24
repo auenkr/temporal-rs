@@ -1006,3 +1006,16 @@ The matrix does not imply coverage of the unimplemented RPCs and commands above.
   The two workflow-task writes both prepare callbacks. Preserve machine scheduling
   before speculative conversion, the buffered-event flag passed to prepare_tasks,
   and callback and machine cleanup. Matching must land before final integration.
+
+### Follow-up and callback integration evidence
+
+- 06949c78 passed CI and matrix 51591869148. History had 437 tests passing and
+  five ignored in the ordinary run. The SQL alias and deadline tests both ran.
+  Live history_handoff 51591398221 passed all nine selections at b5535b3e,
+  before the last two tests, formatting and notes.
+- The callback preview c7b43f11 passed CI and matrix 51591479464, callback_multi
+  51591483942, pause 51591550338 and reset 51591554907.
+- wip/m6-after-matching at 372af26a merges Matching 96d0d3cd and M1 94be975f
+  into that preview, without the separate 06949c78 follow-up. Focused checks
+  passed for callback_handoff 51595137451, callback_retry 51595131604,
+  callback_multi 51595116004, pause 51595121122 and reset 51595126496.
