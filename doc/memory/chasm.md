@@ -275,3 +275,20 @@ which case use a request reference so buffered events work.
 When merging M6 workflow task completion, keep prepare_callback_workflow_task
 before persistence at both start and completion. Preserve the CHASM callback
 and HSM cleanup in transaction.rs, including buffered-event handling.
+
+### Standalone Nexus suite timing versus callback delivery
+
+The standalone Nexus functional suite exercises a different path from
+the Go-created workflow handoff in callback_multi. In 51587864664 the
+parent's testcontext expired after 90 seconds. The parent was active for
+0.01 seconds, its longest child for 1.03 seconds. Adjacent UTC service
+logs show about 34 seconds waiting for parallel children and another
+74 seconds for the nested RejectNonNexusCallbacks cases. Cleanup at
+testcontext/context.go:310 reports the deadline after the children finish.
+
+M4 repeated the loaded control in 51595220548. The parent failed three
+times on Rust and zero times on Go. With the same binaries, deadlines and
+cases, a separate invocation in 51595519075 passed the parent three times
+on each side and all 14 callback leaves. The overall comparison still
+failed on 13 metric and trace assertions. The split isolates scheduling
+contention and does not establish metric or trace parity.
