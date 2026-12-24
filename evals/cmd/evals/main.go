@@ -174,6 +174,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "dlq_handoff" {
 		selected = []scenarios.Scenario{scenarios.DLQHandoff(impl["history"])}
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "limiter_dispatch" || focus == "limiter_redrive" {
+		selected = []scenarios.Scenario{scenarios.LimiterDispatch(impl["frontend"], impl["history"], focus == "limiter_redrive")}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
