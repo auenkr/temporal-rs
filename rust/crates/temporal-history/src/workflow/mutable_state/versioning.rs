@@ -361,7 +361,10 @@ impl MutableState {
         }
         if used != old_used {
             let payload = trimmed_keyword_list(used, false, max_value_size);
-            changes.push((attributes::TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS, payload));
+            changes.push((
+                attributes::TEMPORAL_USED_WORKER_DEPLOYMENT_VERSIONS,
+                payload,
+            ));
         }
         if deployment != old_deployment {
             let names = [
@@ -443,7 +446,10 @@ impl MutableState {
             return Ok(());
         }
         let payload = encode_keyword_list(&problems);
-        self.update_search_attributes([(attributes::TEMPORAL_REPORTED_PROBLEMS.to_owned(), payload)]);
+        self.update_search_attributes([(
+            attributes::TEMPORAL_REPORTED_PROBLEMS.to_owned(),
+            payload,
+        )]);
         self.generate_upsert_visibility_task();
         Ok(())
     }
@@ -541,11 +547,7 @@ pub(super) fn decode_keyword_list(payload: &Payload) -> Result<Vec<String>> {
 }
 
 /// Drops the oldest values until the rest fits. With `keep_first`, the first value goes last.
-fn trimmed_keyword_list(
-    mut values: Vec<String>,
-    keep_first: bool,
-    max_size: usize,
-) -> Payload {
+fn trimmed_keyword_list(mut values: Vec<String>, keep_first: bool, max_size: usize) -> Payload {
     loop {
         let payload = encode_keyword_list(&values);
         if values.is_empty() || payload.data.len() <= max_size {
