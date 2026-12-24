@@ -10,7 +10,6 @@ use prost::Message;
 use super::*;
 use crate::queues::testing::TestQueueScheduler;
 use crate::queues::{Queue, convert};
-use crate::scheduler::Task as _;
 use crate::tasks::TaskState;
 use crate::tasks::predicates::Predicate;
 
