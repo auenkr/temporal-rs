@@ -125,9 +125,13 @@ func (s *rustServer) conn() (*rustConn, error) {
 	return &rustConn{Conn: c, reader: bufio.NewReader(c)}, nil
 }
 
+type traceRun struct{}
+
 // call sends args and decodes the answer into result, which may be nil.
 func (s *rustServer) call(ctx context.Context, method string, args any, result any) error {
+	start := time.Now().UnixNano()
 	request, err := json.Marshal(map[string]any{"method": method, "args": args})
+	marshaled := time.Now().UnixNano()
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
@@ -137,7 +141,11 @@ func (s *rustServer) call(ctx context.Context, method string, args any, result a
 	}
 	// Closing the connection makes the server drop the call.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	connected := time.Now().UnixNano()
 	_, err = conn.Write(append(request, '\n'))
+	if run, ok := ctx.Value(traceRun{}).(string); ok {
+		defer fmt.Printf("TRACE %s bridge %d %d %d %d\n", run, start, marshaled, connected, time.Now().UnixNano())
+	}
 	var line []byte
 	if err == nil {
 		line, err = conn.reader.ReadBytes('\n')
@@ -722,6 +730,7 @@ func (s *rustExecutionStore) CreateWorkflowExecution(ctx context.Context, r *p.I
 	if s.routing.goes("CreateWorkflowExecution") {
 		return s.ExecutionStore.CreateWorkflowExecution(ctx, r)
 	}
+	ctx = context.WithValue(ctx, traceRun{}, r.NewWorkflowSnapshot.RunID)
 	args := struct {
 		*p.InternalCreateWorkflowExecutionRequest
 		NewWorkflowSnapshot *snapshotJSON

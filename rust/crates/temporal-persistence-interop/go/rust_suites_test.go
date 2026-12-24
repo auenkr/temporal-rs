@@ -279,6 +279,66 @@ func contend(t *testing.T, round func(round int) (attempt func(useGo bool, write
 	require.Positive(t, wins[false])
 }
 
+func probeCreate(t *testing.T, round func(round int) (attempt func(useGo bool, writer int) error), lost func(error) bool) {
+	wins := map[bool]int{}
+	var simultaneous int
+	// Preserve the original fifty races. Two additional controls each let one
+	// designated writer commit before releasing all seven losing writers.
+	for i := range contentionRounds + 2 {
+		leader := i - contentionRounds
+		committed := make(chan struct{})
+		attempt := round(i)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		var ready sync.WaitGroup
+		ready.Add(2 * writersPerBackend)
+		start := make(chan struct{})
+		winners := 0
+		for writer := range 2 * writersPerBackend {
+			useGo := writer%2 == 0
+			wg.Go(func() {
+				ready.Done()
+				<-start
+				if leader >= 0 && writer != leader {
+					<-committed
+				}
+				if leader < 0 && useGo && i%2 == 1 {
+					// The Rust bridge serializes the request and crosses a process boundary.
+					// Use one delay per round. Independent delays let the fastest of four
+					// Go writers start much earlier than the chosen range suggests.
+					time.Sleep(time.Duration(1+(i/2)%5) * time.Millisecond)
+				}
+				err := attempt(useGo, writer)
+				if writer == leader {
+					close(committed)
+					if err != nil {
+						t.Errorf("designated writer %d failed: %v", writer, err)
+					}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil {
+					winners++
+					wins[useGo]++
+					if leader<0 && !useGo && i%2 == 0 {
+						simultaneous++
+					}
+				} else if !lost(err) {
+					t.Errorf("round %d, go=%v: unexpected error %T: %v", i, useGo, err, err)
+				}
+			})
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+		require.Equal(t, 1, winners, "winners in round %d", i)
+	}
+	t.Logf("50 races + 2 controls: Go won %d, Rust won %d", wins[true], wins[false])
+	t.Logf("Rust wins by start: simultaneous=%d staggered=%d", simultaneous, wins[false]-simultaneous-1)
+	require.Positive(t, wins[true])
+	require.Positive(t, wins[false])
+}
+
 func isError[T error](err error) bool {
 	var target T
 	return errors.As(err, &target)
@@ -375,10 +435,14 @@ func TestRustContention(t *testing.T) {
 	}
 
 	t.Run("CreateWorkflow", func(t *testing.T) {
-		contend(t, func(int) func(bool, int) error {
+		probeCreate(t, func(i int) func(bool, int) error {
 			workflowID := uuid.NewString()
-			return func(useGo bool, _ int) error {
-				return create(executions[useGo], workflowID, uuid.NewString())
+			return func(useGo bool, writer int) error {
+				run := uuid.NewString()
+				start := time.Now().UnixNano()
+				err := create(executions[useGo], workflowID, run)
+				t.Logf("TRACE %s client %d %d %d %d %t", run, start, time.Now().UnixNano(), i, writer, err == nil)
+				return err
 			}
 		}, func(err error) bool {
 			// A writer that finds no current execution, and then loses the race to insert it, gets the

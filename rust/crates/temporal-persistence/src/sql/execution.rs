@@ -381,7 +381,11 @@ async fn write_snapshot_maps(
         )))
 }
 
-async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) -> Result<()> {
+fn stamp() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+}
+
+async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest, times: &mut [u128;2]) -> Result<()> {
     let new = &request.new_workflow_snapshot;
     let workflow_id = &new.workflow_id;
     let key = CurrentKey {
@@ -395,7 +399,9 @@ async fn create_tx(tx: &mut Tx<'_>, request: &CreateWorkflowExecutionRequest) ->
         run_id: uuid_bytes::parse(&new.run_id)?,
         ..CurrentRow::new(&state, &new.execution_state, new.last_write_version)?
     };
+    times[0] = stamp();
     let current = key.lock_if_exists(tx).await?;
+    times[1] = stamp();
 
     let failed = "Workflow execution creation condition failed. workflow ID";
     let check_run_id = |current: &CurrentRow| {
@@ -569,10 +575,15 @@ impl ExecutionStore for SqlExecutionStore {
         &self,
         request: &CreateWorkflowExecutionRequest,
     ) -> Result<()> {
+        let store = stamp();
         self.append_all(&request.new_workflow_new_events).await?;
-        shard_locked!(self, "CreateWorkflowExecution", request, |tx| create_tx(
-            tx, request
-        ))
+        let appended = stamp();
+        let mut times = [0;2];
+        let result = shard_locked!(self, "CreateWorkflowExecution", request, |tx| create_tx(
+            tx, request, &mut times
+        ));
+        eprintln!("TRACE {} sql {} {} {} {} {}",request.new_workflow_snapshot.run_id,store,appended,times[0],times[1],stamp());
+        result
     }
 
     async fn update_workflow_execution(

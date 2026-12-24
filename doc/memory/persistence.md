@@ -228,3 +228,7 @@ cycle the other 25 through one to five milliseconds of delay shared by all
 four Go writers. Log Rust wins for both groups separately. This exercises
 both winner paths and is not a throughput benchmark. Keep the one-winner,
 expected loser errors and positive win count checks on each backend.
+
+### Isolated CreateWorkflow contention probe
+
+Job 159668373342 again saw 50 Go wins and no Rust wins, including no staggered wins. All per-round assertions held. On wip/m3-contention-probe only, correlate the eight writers by run ID on the runner clock. Capture client launch, JSON marshal, connection, socket read, parse, store entry, history append, current-row lock call and return, and transaction end. Log the lock timestamps after the transaction. Keep 25 simultaneous and 25 staggered races, then run two independent controls where one selected writer finishes before the other seven launch. Preserve one winner and accepted loser types in every round. The ordered controls test winner coverage independently of transport scheduling. Never merge the instrumentation.

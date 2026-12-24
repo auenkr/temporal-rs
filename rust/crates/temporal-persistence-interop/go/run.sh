@@ -19,6 +19,7 @@ trap 'rm -f "$overlay"' EXIT
     printf '%s"%s":"%s"' "$separator" "$target/$(basename "$file")" "$file"
     separator=,
   done
+  printf ',"%s":"%s"' "$repo/go/common/persistence/sql/execution.go" "$RUNNER_TEMP/probe-execution.go"
   printf '}}'
 } >"$overlay"
 

@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        database: [postgresql, mysql, sqlite]
+        database: [mysql, postgresql, sqlite]
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
@@ -62,7 +62,10 @@ jobs:
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
+          set -o pipefail
+          python3 evals/scripts/contention-probe.py overlay
+          bash rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} -run '^TestRustContention$/(ShardRangeID|CreateWorkflow)$' -count 3 2>&1 | tee test.log
+          python3 evals/scripts/contention-probe.py summarize
       - name: Summarize
         if: always()
         run: |

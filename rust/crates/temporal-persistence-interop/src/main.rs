@@ -91,13 +91,20 @@ async fn serve(stream: UnixStream, server: Arc<Server>) -> anyhow::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
+        let received = std::time::SystemTime::now();
         let request: Value = serde_json::from_str(&line)?;
+        let parsed = std::time::SystemTime::now();
         let method = request["method"].as_str().context("no method")?;
         let result = tokio::select! {
             result = server.call(method, &request["args"]) => result,
             // The client sends nothing until it has the answer, so this is the end of the stream.
             _ = lines.next_line() => return Ok(()),
         };
+        if method == "Execution.CreateWorkflowExecution" {
+            let run = request["args"]["NewWorkflowSnapshot"]["RunID"].as_str().unwrap();
+            let nanos = |ts: std::time::SystemTime| ts.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            eprintln!("TRACE {run} server {} {}", nanos(received), nanos(parsed));
+        }
         let answer = match result {
             Ok(result) => json!({ "result": result }),
             Err(e) => json!({ "error": go_json::error(&e) }),
