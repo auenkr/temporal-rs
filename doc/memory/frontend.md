@@ -702,3 +702,8 @@ it. TLS listeners are currently skipped to avoid a plaintext downgrade.
 The namespace swap checks both DescribeNamespace aliases on port 7243.
 Missing HTTP features include payload shorthand, richer query decoding,
 status details, streaming, OpenAPI, Nexus and TLS.
+
+Admin GetReplicationMessages delegates shard fanout to the History client
+after checking cluster name. SyncWorkflowState validates the execution but
+forwards the supplied namespace ID, target cluster ID and archetype verbatim.
+Compare empty tokens and absent execution without mutating peer state.

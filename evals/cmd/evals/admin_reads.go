@@ -32,6 +32,12 @@ func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminService
 		answers = append(answers, standaloneAnswer{name, resp, err})
 	}
 	ns, valid := t.namespace, t.execution
+	for _, cluster := range []string{"", "other"} {
+		messages, err := svc.GetReplicationMessages(ctx, &adminservice.GetReplicationMessagesRequest{ClusterName: cluster})
+		add("replication messages "+cluster, messages, err)
+	}
+	synced, err := svc.SyncWorkflowState(ctx, &adminservice.SyncWorkflowStateRequest{NamespaceId: t.namespaceID})
+	add("sync without execution", synced, err)
 	missing := &commonpb.WorkflowExecution{WorkflowId: "missing", RunId: valid.GetRunId()}
 
 	for _, name := range []string{"", "missing"} {

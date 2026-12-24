@@ -3,6 +3,7 @@
 
 mod batch;
 mod migration;
+mod replication;
 #[cfg(test)]
 mod tests;
 
@@ -929,6 +930,8 @@ handlers! {
     describe_task_queue_partition: DescribeTaskQueuePartitionRequest => DescribeTaskQueuePartitionResponse,
     force_unload_task_queue_partition: ForceUnloadTaskQueuePartitionRequest => ForceUnloadTaskQueuePartitionResponse,
     generate_last_history_replication_tasks: GenerateLastHistoryReplicationTasksRequest => GenerateLastHistoryReplicationTasksResponse,
+    get_replication_messages: GetReplicationMessagesRequest => GetReplicationMessagesResponse,
+    sync_workflow_state: SyncWorkflowStateRequest => SyncWorkflowStateResponse,
     get_dlq_replication_messages: GetDlqReplicationMessagesRequest => GetDlqReplicationMessagesResponse,
     get_dlq_tasks: GetDlqTasksRequest => GetDlqTasksResponse,
     get_namespace: GetNamespaceRequest => GetNamespaceResponse,
