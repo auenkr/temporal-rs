@@ -236,9 +236,9 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
 | PollWorkflowExecutionUpdate | yes |  |
 | StartBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
-| StopBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
-| DescribeBatchOperation | no | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
-| ListBatchOperations | no | GET `/namespaces/{namespace}/batch-operations` |
+| StopBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
+| DescribeBatchOperation | partial | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
+| ListBatchOperations | partial | GET `/namespaces/{namespace}/batch-operations` |
 | PollNexusTaskQueue | yes |  |
 | RespondNexusTaskCompleted | yes |  |
 | RespondNexusTaskFailed | yes |  |
@@ -445,8 +445,32 @@ does not verify every endpoint or establish production cold-start parity.
 
 Run 51510467275 verified cold startup of the public Rust server with Go peers.
 13/14 core scenarios passed. RestartWorker failed on StartBatchOperation.
-The new path starts the Go protobuf batch workflow on temporal-sys-per-ns-tq
-with visibility query selectors, Go-compatible legacy operation numbers, JSON
-protobuf input, memo, search attributes and the namespace concurrency limit.
-Signal, terminate, cancel and delete are handled. Explicit execution lists,
-other batch operation types and batch administration remain unsupported.
+The follow-up f7c400d adds all four workflow batch methods. The methods use
+the public authorization chain and the namespace batch feature flag. Start
+checks selector exclusivity, per-namespace execution and concurrency limits,
+standalone operation gates, reset and activity options. Explicit lists use
+the input as durable storage and optionally include a complete memo copy.
+Stop requires a matching workflow type, queue, division and pinned run ID.
+The Go worker still executes these jobs. Standalone activity and Nexus
+operations need downstream APIs that this frontend does not yet provide.
+
+The restart_worker eval stops the service, rejects stopping an ordinary
+workflow, inspects and stops an explicit job, then queues a visibility-based
+signal. It requires zero signal events while offline. After restart it checks
+the workflow result, two activity completions and the query job's counts.
+
+### Dispatch inventory
+
+Evals runs `python3 evals/scripts/frontend-inventory.py` and uploads
+`frontend-rpcs.tsv`. It compares the pinned Workflow and Operator API
+declarations and Go's Admin proto with production routes, the handler
+macro and explicit trait methods. A handler can still lack a backend or
+reject a variant. A tonic-default method returns UNIMPLEMENTED. An
+unregistered service has no route. The script does not infer implementation
+from generated interceptor methods.
+
+At f7c400d the totals were Workflow 70 of 123, Admin 1 of 52, Operator
+unregistered (15 methods). Missing groups include namespace updates,
+archived listing, schedules, deployments, workflow rules, standalone
+activities and standalone Nexus operations. Only DescribeCluster is
+explicit on Admin. See the per-method tables above for details.
