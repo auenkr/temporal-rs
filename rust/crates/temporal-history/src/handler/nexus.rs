@@ -1,4 +1,5 @@
 //! HSM completions delivered by the Frontend Nexus HTTP handler.
+use temporal_chasm::transition_history::StalenessError;
 use temporal_nexus::failure::NexusFailure;
 use temporal_proto::temporal::server::api::historyservice::v1::complete_nexus_operation_request::Outcome;
 
@@ -58,7 +59,13 @@ impl HistoryHandler {
             result,
         })
         .await
-        .map_err(|e| self.status(e))?;
+        .map_err(|error| match error {
+            // The engine already retried against the current run after a reset.
+            Error::Stale(StalenessError::StaleReference(_)) => {
+                Status::not_found("operation not found")
+            }
+            other => self.status(other),
+        })?;
         Ok(Response::new(CompleteNexusOperationResponse {}))
     }
 }
