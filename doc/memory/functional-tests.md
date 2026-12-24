@@ -96,3 +96,15 @@ variants on both Go and Rust, with no skips. The functional build supplies the f
 read partition to the second client in Matching. This moves the two unresolved leaves
 to the hook category (15 hook-related, 57 capture-related). One run does not rule out
 an intermittent failure. No production routing change was required.
+
+Versioning follow-up 51577640045 with the rollback hook passed
+TestPinnedCaN_FailedTransientNotificationRefiresDespiteStaleMatching (0.36 s).
+Go passed 139 and Rust 138. Both skipped the same three upstream PinnedCaN cases
+(CrossTQ_Inherit, CrossTQ_NoInherit, SameTQ). One of the nine rollback failures
+persisted despite the hook. TestAutoUpgradeWorkflows_NoBouncingBetweenVersions
+read b_1 after rollback to b_0. Run 51583056475 reused the same binaries and failed
+all five Rust attempts while Go passed all five. This is a reproducible difference.
+The idle b_0 poll starts concurrently with the rollback. Check registration reads
+in physical_queue.rs before changing routing itself. The isolated repeat branch
+uses the test binary exit code because compare.py indexes by name and repeated
+attempts with the same name overwrite earlier results.
