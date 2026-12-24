@@ -15,16 +15,24 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
+fn versioned(state: &MutableState) -> bool {
+    let info = state.execution_info();
+    !info.assigned_build_id.is_empty() || info.most_recent_worker_version_stamp.as_ref().is_some_and(|stamp| stamp.use_versioning) || state.effective_versioning_behavior() as i32 != 0
+}
+
 pub(super) fn schedule(state: &mut MutableState, completed: i64, mut command: ScheduleActivityTaskCommandAttributes) -> Result<()> {
     if command.activity_id.is_empty() || command.activity_type.as_ref().is_none_or(|t| t.name.is_empty()) {
         return Err(Error::invalid_argument("Activity ID and type are required"));
     }
-    if command.session_options.is_some() || command.use_workflow_build_id {
+    if command.session_options.as_ref().is_some_and(|options| options.placement.is_some()) || versioned(state) {
         return Err(Error::NotPorted("versioned or session activity"));
     }
     let queue = command.task_queue.get_or_insert_default();
     if queue.name.is_empty() {
         queue.name.clone_from(&state.execution_info().task_queue);
+    }
+    if command.use_workflow_build_id && queue.name != state.execution_info().task_queue {
+        return Err(Error::invalid_argument("Activity with UseCompatibleVersion cannot run on different task queue."));
     }
     queue.kind = TaskQueueKind::Normal as i32;
     let run = from_proto_duration(state.execution_info().workflow_run_timeout.as_ref());
@@ -73,7 +81,7 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(None);
         };
-        if ai.session_state.is_some() || ai.build_id_info.is_some() || ai.use_compatible_version {
+        if ai.session_state.is_some() || ai.build_id_info.is_some() || versioned(state) {
             return Err(Error::NotPorted("versioned or session activity"));
         }
         let request = AddActivityTaskRequest {

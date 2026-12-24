@@ -629,3 +629,11 @@ then reread after wake or timeout. Notify only after persistence commits and
 the stored task keys are applied. The shard tests race a GetMutableState
 wait with the final completion and require it to return within one second,
 well before the ten-second long poll expires.
+
+Activity eval 51511685981 reported RST_STREAM CANCEL at the three-minute
+deadline. Earlier SDK logs showed the actionable error, versioned or
+session activity. Go SDK uses UseWorkflowBuildId on same-queue activities
+even when the workflow worker is unversioned. Check actual workflow
+versioning and session placement, allow the compatibility bit on that
+queue, and reject a different queue as Go does. The persisted activity
+can therefore have use_compatible_version even without a versioned worker.

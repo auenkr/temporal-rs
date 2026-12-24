@@ -1622,6 +1622,7 @@ async fn run_workflow(with_activity: bool) {
         use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
         use temporal_proto::temporal::api::common::v1::ActivityType;
         let schedule = ScheduleActivityTaskCommandAttributes {
+            use_workflow_build_id: true,
             activity_id: "echo-1".into(),
             activity_type: Some(ActivityType { name: "echo".into() }),
             start_to_close_timeout: Some(crate::time::to_proto_duration(Duration::from_secs(10))),
