@@ -62,7 +62,7 @@ func LimiterDispatch(frontend, history string, redrive bool) Scenario {
 				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
 					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
 						ActivityId: "activity", ActivityType: &commonpb.ActivityType{Name: "limited"},
-						TaskQueue: queue, StartToCloseTimeout: durationpb.New(2*time.Minute),
+						TaskQueue: queue, StartToCloseTimeout: durationpb.New(2 * time.Minute),
 					},
 				},
 			}},
