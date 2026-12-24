@@ -1,5 +1,7 @@
 //! Both persisted batch workflow names dispatch to Go's BatchWorkflowProtobuf.
 
+mod reset;
+
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -142,6 +144,57 @@ async fn apply(
         uuid::Uuid::new_v5(&uuid::Uuid::nil(), key.as_bytes()).to_string()
     };
     match request.operation.as_ref() {
+        Some(Operation::ResetOperation(op)) => {
+            reset::run(client,request,execution,op).await?;
+        }
+        Some(Operation::UpdateWorkflowOptionsOperation(op)) => {
+            client.update_workflow_execution_options(api::UpdateWorkflowExecutionOptionsRequest{
+                namespace,workflow_execution,identity:op.identity.clone(),
+                workflow_execution_options:op.workflow_execution_options.clone(),update_mask:op.update_mask.clone(),
+            }).await?;
+        }
+        Some(Operation::UnpauseActivitiesOperation(op)) => {
+            use temporal_proto::temporal::api::batch::v1::batch_operation_unpause_activities::Activity as Source;
+            use api::unpause_activity_request::Activity;
+            let activity=Some(match op.activity.as_ref(){
+                Some(Source::Type(name))=>Activity::Type(name.clone()),
+                Some(Source::MatchAll(_))=>Activity::UnpauseAll(true),
+                None=>return Err(tonic::Status::invalid_argument("missing activity selector")),
+            });
+            client.unpause_activity(api::UnpauseActivityRequest{
+                namespace,execution:workflow_execution,activity,identity:op.identity.clone(),
+                reset_attempts:op.reset_attempts,reset_heartbeat:op.reset_heartbeat,jitter:op.jitter,
+                ..Default::default()
+            }).await?;
+        }
+        Some(Operation::ResetActivitiesOperation(op)) => {
+            use temporal_proto::temporal::api::batch::v1::batch_operation_reset_activities::Activity as Source;
+            use api::reset_activity_request::Activity;
+            let activity=Some(match op.activity.as_ref(){
+                Some(Source::Type(name))=>Activity::Type(name.clone()),
+                Some(Source::MatchAll(_))=>Activity::MatchAll(true),
+                None=>return Err(tonic::Status::invalid_argument("missing activity selector")),
+            });
+            client.reset_activity(api::ResetActivityRequest{
+                namespace,execution:workflow_execution,activity,identity:op.identity.clone(),
+                reset_heartbeat:op.reset_heartbeat,jitter:op.jitter,keep_paused:op.keep_paused,
+                restore_original_options:op.restore_original_options,..Default::default()
+            }).await?;
+        }
+        Some(Operation::UpdateActivityOptionsOperation(op)) => {
+            use temporal_proto::temporal::api::batch::v1::batch_operation_update_activity_options::Activity as Source;
+            use api::update_activity_options_request::Activity;
+            let activity=Some(match op.activity.as_ref(){
+                Some(Source::Type(name))=>Activity::Type(name.clone()),
+                Some(Source::MatchAll(_))=>Activity::MatchAll(true),
+                None=>return Err(tonic::Status::invalid_argument("missing activity selector")),
+            });
+            client.update_activity_options(api::UpdateActivityOptionsRequest{
+                namespace,execution:workflow_execution,activity,identity:op.identity.clone(),
+                update_mask:op.update_mask.clone(),activity_options:op.activity_options.clone(),
+                restore_original:op.restore_original,..Default::default()
+            }).await?;
+        }
         Some(Operation::TerminationOperation(op)) => {
             client.terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
                 namespace, workflow_execution, reason:request.reason.clone(), identity:op.identity.clone(), details:op.details.clone(), ..Default::default()
@@ -186,7 +239,8 @@ pub async fn execute(
     }
     let running_only = match request.operation.as_ref() {
         Some(Operation::TerminationOperation(_) | Operation::CancellationOperation(_) | Operation::SignalOperation(_)) => true,
-        Some(Operation::DeletionOperation(_)) => false,
+        Some(Operation::UpdateWorkflowOptionsOperation(_) | Operation::UnpauseActivitiesOperation(_) | Operation::ResetActivitiesOperation(_) | Operation::UpdateActivityOptionsOperation(_)) => true,
+        Some(Operation::DeletionOperation(_) | Operation::ResetOperation(_)) => false,
         _ => return Err(reject("unsupported workflow batch operation")),
     };
     let query = if !request.visibility_query.is_empty() && running_only {
@@ -259,6 +313,7 @@ pub async fn execute(
                 match tokio::time::timeout(Duration::from_secs(30), send).await {
                     Ok(Ok(_)) => return true,
                     Ok(Err(err)) if err.code() == Code::NotFound => return true,
+                    Ok(Err(err)) if matches!(request.operation.as_ref(), Some(Operation::UpdateWorkflowOptionsOperation(_))) && err.message().contains("is not present in task queue") => return false,
                     Ok(Err(err)) if err.code() == Code::InvalidArgument || terminal.iter().any(|s| s == err.message()) => return false,
                     _ => {}
                 }

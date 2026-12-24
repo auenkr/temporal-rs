@@ -209,6 +209,7 @@ func TestDeploymentDrainage(t *testing.T) {
 		w.RegisterWorkflow(compareDrainage)
 		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 		w.RegisterWorkflow(compareMatching)
+		w.RegisterWorkflow(pinnedExecution)
 		for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
 			w.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: name})
 		}
@@ -316,6 +317,11 @@ func TestDeploymentDrainage(t *testing.T) {
 		t.Run("signal-query-"+queue,func(t *testing.T) {
 			verifySignalBatch(t,ctx,cli,env.Namespace,ns.NamespaceInfo.Id,queue)
 		})
+		for _,typ:=range []enumspb.ResetType{enumspb.RESET_TYPE_FIRST_WORKFLOW_TASK,enumspb.RESET_TYPE_LAST_WORKFLOW_TASK}{
+			t.Run("reset-"+queue+"-"+typ.String(),func(t *testing.T) {
+				verifyResetBatch(t,ctx,cli,env.Namespace,ns.NamespaceInfo.Id,queue,typ)
+			})
+		}
 	}
 	for _, suffix := range []string{"", "-restart", "-retry"} {
 		timers := make(map[string]timerEvents)
@@ -555,6 +561,61 @@ func verifySignalBatch(t *testing.T, ctx context.Context, cli client.Client, nam
 		}
 	}
 	if signals!=1 {t.Fatalf("wanted one deduplicated signal, got %d",signals)}
+}
+
+func verifyResetBatch(t *testing.T,ctx context.Context,cli client.Client,namespace,id,queue string,typ enumspb.ResetType) {
+	ctx,cancel:=context.WithTimeout(ctx,time.Minute)
+	defer cancel()
+	job:="reset-"+queue+"-"+typ.String()
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:goQueue},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	defer cli.TerminateWorkflow(ctx,target.GetID(),"","cleanup")
+	history:=cli.GetWorkflowHistory(ctx,target.GetID(),target.GetRunID(),true,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for history.HasNext(){
+		event,err:=history.Next()
+		if err!=nil {t.Fatal(err)}
+		if event.GetTimerStartedEventAttributes()!=nil {break}
+	}
+	// Give the reverse search a different completed task from the first.
+	if err:=cli.SignalWorkflow(ctx,target.GetID(),target.GetRunID(),"wake",nil);err!=nil {t.Fatal(err)}
+	var last int64
+	for history.HasNext() {
+		event,err:=history.Next()
+		if err!=nil {t.Fatal(err)}
+		if event.GetWorkflowTaskCompletedEventAttributes()!=nil {last=event.EventId;break}
+	}
+	if last<=4 {t.Fatalf("missing second completed task: %d",last)}
+	input:=&batchspb.BatchOperationInput{
+		NamespaceId:id,BatchType:enumspb.BATCH_OPERATION_TYPE_RESET_WORKFLOW,AttemptsOnRetryableError:1,
+		Request:&workflowservice.StartBatchOperationRequest{
+			Namespace:namespace,JobId:job,Reason:"reset position",
+			TargetExecutions:[]*commonpb.Execution{{Type:enumspb.EXECUTION_TYPE_WORKFLOW,BusinessId:target.GetID(),RunId:target.GetRunID()}},
+			Operation:&workflowservice.StartBatchOperationRequest_ResetOperation{
+				ResetOperation:&batchpb.BatchOperationReset{Identity:identity,ResetType:typ},
+			},
+		},
+	}
+	run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job,TaskQueue:queue},batcher.BatchWFTypeProtobufName,input)
+	if err!=nil {t.Fatal(err)}
+	var result batcher.HeartBeatDetails
+	if err:=run.Get(ctx,&result);err!=nil {t.Fatal(err)}
+	if result.SuccessCount!=1 || result.ErrorCount!=0 {t.Fatalf("reset: %+v",result)}
+	current,err:=cli.DescribeWorkflowExecution(ctx,target.GetID(),"")
+	if err!=nil {t.Fatal(err)}
+	replacement:=current.WorkflowExecutionInfo.Execution.RunId
+	if replacement=="" || replacement==target.GetRunID(){t.Fatalf("expected a replacement execution, got %q",replacement)}
+	want:=int64(4)
+	if typ==enumspb.RESET_TYPE_LAST_WORKFLOW_TASK {want=last}
+	events:=cli.GetWorkflowHistory(ctx,target.GetID(),replacement,false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext(){
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		if failed:=event.GetWorkflowTaskFailedEventAttributes();failed!=nil && failed.Cause==enumspb.WORKFLOW_TASK_FAILED_CAUSE_RESET_WORKFLOW {
+			if event.EventId!=want {t.Fatalf("reset at event %d, expected %d",event.EventId,want)}
+			return
+		}
+	}
+	t.Fatal("reset event missing from replacement history")
 }
 
 func verifyBatch(t *testing.T, ctx context.Context, cli client.Client, namespace,id,queue,name string) {

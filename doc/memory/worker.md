@@ -175,8 +175,12 @@ cancel, signal and delete with explicit targets or a visibility query.
 Visibility pagination records only complete pages in the heartbeat. Repeated
 signals and cancellations use Go's UUID v5 with the nil namespace and the
 same colon-delimited job and target fields. Query batches filter for running
-or paused workflows except for deletion. Reset, updates, standalone
-activities, Nexus and admin operations still need handlers.
+or paused workflows except for deletion and workflow reset. Workflow resets
+search forward or backward for a completed task, retaining the first scheduled
+task plus one as fallback. Build-ID resets can change the target run before
+constructing the deterministic request ID. Workflow options updates and
+workflow-bound activity reset, unpause and option updates use the original
+batch selector. Standalone activities, Nexus and admin operations remain.
 
 ### Server startup
 
