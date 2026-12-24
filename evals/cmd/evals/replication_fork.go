@@ -14,22 +14,21 @@ import (
 	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
-	historypb "go.temporal.io/api/history/v1"
-	persistencepb "go.temporal.io/server/api/persistence/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 )
 
-
 type forkProbe struct {
-	ns string
-	competing *commonpb.WorkflowExecution
-	prior *historypb.History
+	ns         string
+	competing  *commonpb.WorkflowExecution
+	prior      *historypb.History
 	terminated time.Time
 }
 
@@ -40,7 +39,7 @@ func (p *forkProbe) terminate(ctx context.Context, name string, run *commonpb.Wo
 	}
 	defer conn.Close()
 	_, err = historyservice.NewHistoryServiceClient(conn).TerminateWorkflowExecution(ctx, &historyservice.TerminateWorkflowExecutionRequest{
-		NamespaceId: p.ns,
+		NamespaceId:      p.ns,
 		TerminateRequest: &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"},
 	})
 	p.terminated = time.Now()
@@ -141,7 +140,7 @@ func (p *forkProbe) observe(ctx context.Context, active, standby *restoreCluster
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(5*time.Second):
+		case <-time.After(5 * time.Second):
 		}
 	}
 }
