@@ -23,7 +23,9 @@ fn go_root_handoff() {
     };
     let nodes = BTreeMap::from([(String::new(), node)]);
     let (mut creating, _) = new_run(local(), Settings::default());
-    let (snapshot, _) = creating.close_transaction_as_snapshot(Active, None).unwrap();
+    let (snapshot, _) = creating
+        .close_transaction_as_snapshot(Active, None)
+        .unwrap();
     assert_eq!(snapshot.chasm_nodes, nodes);
     let (mut creating, _) = new_run(local(), Settings::default());
     let (initial, _) = commit(&mut creating);
