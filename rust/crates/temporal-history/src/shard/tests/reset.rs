@@ -309,3 +309,40 @@ async fn reject_resets() {
     assert_eq!(run.types().await.len(), 7);
     run.close().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn auto_reset_replays_the_first_bad_task_once() {
+    let mut run = Run::start(None).await;
+    let first = run.execution.run_id.clone();
+    let (_, token) = run.poll().await;
+    run.complete(&token, frontend::RespondWorkflowTaskCompletedRequest {
+        binary_checksum: "bad-v1".into(),
+        ..Default::default()
+    }).await.unwrap();
+    run.signal("before").await;
+    run.complete_empty_task().await;
+
+    *lock(&run.host.namespace_store.bad_binary) = Some("bad-v1".into());
+    run.host.services.namespaces.refresh_by_id(LOCAL_NS).await.unwrap();
+    run.signal("after").await;
+    let task = run.host.store.tasks(Category::TRANSFER).into_iter()
+        .find(|task| matches!(task.kind, TaskKind::ResetWorkflow { .. }))
+        .expect("the next transaction must enqueue a reset");
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert!(info.workflow_was_reset);
+    assert_ne!(info.reset_run_id, first);
+    assert!(!info.reset_run_id.is_empty());
+    // A redelivery after persistence must not fork a second replacement.
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    assert_eq!(run.stored_state().await.execution_info.unwrap().reset_run_id, info.reset_run_id);
+    run.execution.run_id = info.reset_run_id;
+    assert_eq!(run.signals().await, ["before", "after"]);
+    let events = run.history().await;
+    let Some(EventAttributes::WorkflowTaskFailedEventAttributes(failed)) = &events[3].attributes else {
+        panic!("{:?}", events[3])
+    };
+    assert_eq!(failed.base_run_id, first);
+    assert_eq!(failed.new_run_id, run.execution.run_id);
+    assert_eq!(failed.failure.as_ref().unwrap().message, "quarantined");
+}
