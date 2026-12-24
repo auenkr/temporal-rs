@@ -1,6 +1,8 @@
-//! Namespace-scoped aliases backed by preallocated SQL visibility fields.
+//! OperatorService: namespace-scoped aliases backed by preallocated SQL visibility fields, and Nexus
+//! endpoints.
 use crate::{
     namespace_handler::ALLOCATED,
+    nexus_endpoints::NexusEndpoints,
     workflow_handler::{Context, WorkflowHandler},
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -24,6 +26,7 @@ pub struct Operator {
     /// that count against the rate limits and are authorized, not by calling the handler.
     pub frontend: Arc<dyn WorkflowService>,
     pub current_cluster: String,
+    pub endpoints: NexusEndpoints,
 }
 
 impl Operator {
@@ -233,6 +236,41 @@ impl OperatorService for Operator {
                 .collect(),
             storage_schema: Default::default(),
         }))
+    }
+
+    async fn create_nexus_endpoint(
+        &self,
+        request: Request<CreateNexusEndpointRequest>,
+    ) -> Result<Response<CreateNexusEndpointResponse>, Status> {
+        self.endpoints.create(request).await.map(Response::new)
+    }
+
+    async fn update_nexus_endpoint(
+        &self,
+        request: Request<UpdateNexusEndpointRequest>,
+    ) -> Result<Response<UpdateNexusEndpointResponse>, Status> {
+        self.endpoints.update(request).await.map(Response::new)
+    }
+
+    async fn delete_nexus_endpoint(
+        &self,
+        request: Request<DeleteNexusEndpointRequest>,
+    ) -> Result<Response<DeleteNexusEndpointResponse>, Status> {
+        self.endpoints.delete(request).await.map(Response::new)
+    }
+
+    async fn get_nexus_endpoint(
+        &self,
+        request: Request<GetNexusEndpointRequest>,
+    ) -> Result<Response<GetNexusEndpointResponse>, Status> {
+        self.endpoints.get(request).await.map(Response::new)
+    }
+
+    async fn list_nexus_endpoints(
+        &self,
+        request: Request<ListNexusEndpointsRequest>,
+    ) -> Result<Response<ListNexusEndpointsResponse>, Status> {
+        self.endpoints.list(request).await.map(Response::new)
     }
 }
 

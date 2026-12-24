@@ -121,18 +121,12 @@ fn resolve_archetype(name: &str, id: u32) -> Result<u32, ServiceError> {
 }
 
 fn parse_host_id(id: &str) -> Result<Vec<u8>, ServiceError> {
-    uuid::Uuid::try_parse(id)
-        .map(|id| id.as_bytes().to_vec())
-        .map_err(|_| {
-            let problem = match id.len() {
-                32 | 36 | 38 | 45 => "invalid UUID format".to_owned(),
-                length => format!("invalid UUID length: {length}"),
-            };
-            ServiceError::invalid_argument(format!(
-                "host ID {} is not a valid UUID: {problem}",
-                quote(id)
-            ))
-        })
+    errors::parse_uuid(id).map_err(|problem| {
+        ServiceError::invalid_argument(format!(
+            "host ID {} is not a valid UUID: {problem}",
+            quote(id)
+        ))
+    })
 }
 
 impl AdminHandler {

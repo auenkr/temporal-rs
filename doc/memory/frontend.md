@@ -297,11 +297,11 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | AddOrUpdateRemoteCluster | no |  |
 | RemoveRemoteCluster | no |  |
 | ListClusters | no |  |
-| GetNexusEndpoint | no | GET `/cluster/nexus/endpoints/{id}` |
-| CreateNexusEndpoint | no | POST `/cluster/nexus/endpoints` |
-| UpdateNexusEndpoint | no | POST `/cluster/nexus/endpoints/{id}/update` |
-| DeleteNexusEndpoint | no | DELETE `/cluster/nexus/endpoints/{id}` |
-| ListNexusEndpoints | no | GET `/cluster/nexus/endpoints` |
+| GetNexusEndpoint | yes | GET `/cluster/nexus/endpoints/{id}` |
+| CreateNexusEndpoint | yes | POST `/cluster/nexus/endpoints` |
+| UpdateNexusEndpoint | yes | POST `/cluster/nexus/endpoints/{id}/update` |
+| DeleteNexusEndpoint | yes | DELETE `/cluster/nexus/endpoints/{id}` |
+| ListNexusEndpoints | yes | GET `/cluster/nexus/endpoints` |
 
 ### AdminService (52 RPCs, 0 HTTP bindings)
 
@@ -424,7 +424,9 @@ The workflow table describes handler implementations. A handler marked yes can
 still require a backend that is unavailable in this binary.
 
 - AdminService has 30 of 52 methods behind the same authorization chain. The
-  others use generated UNIMPLEMENTED defaults. OperatorService serves SQL search attribute add, remove and list.
+  others use generated UNIMPLEMENTED defaults. OperatorService has 8 of 15: SQL search attribute add,
+  remove and list, and the five Nexus endpoint methods. Those write through matching and read the
+  database (`nexus_endpoints.rs`); `endpoint_answers.go` in the evals compares them with Go.
   Reflection, HTTP and internal-frontend are not registered.
 - Global namespace replication is rejected at startup. Archive destinations
   have no provider, and archived history cannot be read. CHASM worker state

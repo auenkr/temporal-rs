@@ -1,6 +1,6 @@
 //! Errors that several handlers return (`service/frontend/errors.go`).
 
-use temporal_common::error::ServiceError;
+use temporal_common::{error::ServiceError, go::strconv::quote};
 
 macro_rules! invalid_arguments {
     ($($name:ident: $message:literal,)*) => {
@@ -96,4 +96,52 @@ pub fn multi_session_workers_disabled() -> ServiceError {
 
 pub fn standalone_activities_disabled() -> ServiceError {
     ServiceError::unimplemented("Standalone activity is disabled")
+}
+
+/// `uuid.Parse`, with its error texts.
+pub(crate) fn parse_uuid(id: &str) -> Result<Vec<u8>, String> {
+    const URN: usize = 9;
+    let invalid = || "invalid UUID format".to_owned();
+    let bytes = id.as_bytes();
+    let bytes = match bytes.len() {
+        36 => bytes,
+        45 if bytes[..URN].eq_ignore_ascii_case(b"urn:uuid:") => &bytes[URN..],
+        45 => {
+            let prefix = String::from_utf8_lossy(&bytes[..URN]);
+            return Err(format!("invalid urn prefix: {}", quote(&prefix)));
+        }
+        // Go does not look at the characters around the ID.
+        38 => &bytes[1..37],
+        32 => bytes,
+        length => return Err(format!("invalid UUID length: {length}")),
+    };
+    let id = uuid::Uuid::try_parse_ascii(bytes).map_err(|_| invalid())?;
+    Ok(id.as_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uuid;
+
+    #[test]
+    fn parses_like_go() {
+        let id = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
+        let bytes = parse_uuid(id).unwrap();
+        assert_eq!((bytes.len(), bytes[0]), (16, 0xd2));
+        for id in [
+            id.replace('-', ""),
+            format!("URN:uuid:{id}"),
+            format!("{{{id}}}"),
+            format!("x{id}y"),
+        ] {
+            assert_eq!(parse_uuid(&id).as_ref(), Ok(&bytes));
+        }
+        for (id, error) in [
+            (String::new(), "invalid UUID length: 0"),
+            ("x".repeat(36), "invalid UUID format"),
+            (format!("urn:uuix:{id}"), r#"invalid urn prefix: "urn:uuix:""#),
+        ] {
+            assert_eq!(parse_uuid(&id).unwrap_err(), error);
+        }
+    }
 }

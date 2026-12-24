@@ -52,6 +52,7 @@ pub async fn workflow_service(
             workflow: workflow.clone(),
             frontend: shared.clients.frontend(),
             current_cluster: shared.cluster.current_cluster_name().to_owned(),
+            endpoints: endpoints::client(shared)?,
         }),
     );
     let intercepted = Intercepted::new(chain.clone(), workflow);
@@ -210,6 +211,7 @@ pub async fn namespace_handler(
 }
 
 mod admin;
+mod endpoints;
 mod production;
 pub use production::build;
 mod workflows;

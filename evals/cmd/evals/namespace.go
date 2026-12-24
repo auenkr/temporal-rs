@@ -13,6 +13,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
@@ -47,7 +48,7 @@ func namespaceSmoke() (err error) {
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
 	var targets standaloneTargets
-	var rustAnswers, rustAdmin []standaloneAnswer
+	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
@@ -137,11 +138,16 @@ func namespaceSmoke() (err error) {
 				time.Sleep(2 * time.Second)
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName)
 				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
 				return err
 			}
 			if i == 2 {
 				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
+					return err
+				}
+				// Two endpoints are created, updated and deleted.
+				if err := compareAnswers("Nexus endpoint", 11, endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName), rustEndpoints); err != nil {
 					return err
 				}
 				// Two activities and one Nexus operation are described and polled.

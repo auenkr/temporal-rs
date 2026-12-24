@@ -8,6 +8,7 @@ mod errors;
 mod field_mask;
 pub mod namespace_handler;
 pub mod namespace_rules;
+pub mod nexus_endpoints;
 pub mod operator;
 pub mod redirection;
 pub mod request;
