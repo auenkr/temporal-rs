@@ -121,7 +121,8 @@ impl Shared {
 
     pub fn matching(
         &self,
-    ) -> Result<Arc<dyn temporal_client::MatchingClient>, temporal_common::error::ServiceError> {
+    ) -> Result<Arc<dyn temporal_client::MatchingClient>, temporal_common::error::ServiceError>
+    {
         let namespaces = self.namespaces.clone();
         self.clients.matching(Arc::new(move |id| {
             namespaces
