@@ -93,7 +93,10 @@ impl Run {
         self.respond(&task, request).await;
     }
 
-    async fn poll(&self, dispatch: AddWorkflowTaskRequest) -> api::RecordWorkflowTaskStartedResponse {
+    async fn poll(
+        &self,
+        dispatch: AddWorkflowTaskRequest,
+    ) -> api::RecordWorkflowTaskStartedResponse {
         self.api
             .record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
                 namespace_id: LOCAL_NS.into(),
