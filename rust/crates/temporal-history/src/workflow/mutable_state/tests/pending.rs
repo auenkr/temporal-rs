@@ -370,6 +370,27 @@ fn user_timers() {
 }
 
 #[test]
+fn user_timer_wakeup_drains_only_due_timers_once() {
+    let (mut state, _) = run_after_first_task();
+    for (id, seconds) in [("late", 20), ("one", 10), ("two", 10), ("canceled", 9)] {
+        start_timer(&mut state, id, seconds).unwrap();
+    }
+    state
+        .add_timer_canceled(4, "canceled".to_owned(), String::new())
+        .unwrap();
+    let due = state.now() + chrono::Duration::seconds(10);
+    assert_eq!(state.fire_due_user_timers(due), Ok(true));
+    assert_eq!(state.fire_due_user_timers(due), Ok(false));
+    assert_eq!(state.pending.timers().items().len(), 1);
+    assert!(state.pending.timer("late").is_some());
+    assert_eq!(state.create_next_user_timer(), Ok(true));
+    assert_eq!(
+        last_task(&state, Category::TIMER).kind,
+        TaskKind::UserTimer { event_id: 5 }
+    );
+}
+
+#[test]
 fn timers_after_the_run_get_no_task() {
     let (mut state, _) = run_after_first_task();
     start_timer(&mut state, "timer", 1000).unwrap();
