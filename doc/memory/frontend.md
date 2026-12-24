@@ -720,3 +720,9 @@ Admin and Operator RemoveRemoteCluster both check references from replicated
 namespaces participating on the current host. Operator also requires a cached
 cluster and wraps persistence failures as Internal. Admin directly propagates
 the storage error. The comparison asks Operator for a nonexistent cluster.
+
+Run 51585138986 reached the Rust standalone Nexus scenario after both HTTP
+aliases passed. Returning 404 for a missing Nexus dispatch handler permanently
+closed the operation. Until dispatch is wired, return 503 on both Nexus
+dispatch routes so History can retry instead. Keep the explicit termination
+assertion in the comparison. In-process tonic Routes readiness is infallible.

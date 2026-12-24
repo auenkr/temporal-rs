@@ -264,6 +264,11 @@ async fn invoke(
         return Err(Status::permission_denied("Host not allowed"));
     }
     let path: Vec<_> = uri.path().split('/').collect();
+    // A 404 permanently fails a Nexus operation. Preserve retryability while
+    // this frontend lacks a dispatch handler, as when no listener was present.
+    if matches!(path.as_slice(), ["", "namespaces", _, "task-queues", _, "nexus-services", ..] | ["", "nexus", "endpoints", _, "services", ..]) {
+        return Err(Status::unavailable("Nexus HTTP dispatch is not implemented"));
+    }
     let binding = gateway
         .bindings
         .iter()
@@ -312,7 +317,7 @@ async fn invoke(
         .http_additional_forwarded_headers;
     for (name, value) in headers_in {
         let key = name.as_str();
-        if matches!(
+        let forward = matches!(
             key,
             "authorization"
                 | "authorization-extras"
@@ -324,19 +329,17 @@ async fn invoke(
             pattern
                 .strip_suffix('*')
                 .map_or(pattern == key, |prefix| key.starts_with(prefix))
-        }) {
+        });
+        if !forward { continue; }
             if let (Ok(key), Ok(value)) = (
                 tonic::metadata::MetadataKey::<tonic::metadata::Ascii>::from_bytes(key.as_bytes()),
                 tonic::metadata::MetadataValue::try_from(value.as_bytes()),
             ) {
                 metadata.insert(key, value);
             }
-        }
     }
     let mut grpc = Grpc::new(gateway.routes.clone());
-    grpc.ready()
-        .await
-        .map_err(|e| Status::unavailable(e.to_string()))?;
+    grpc.ready().await.expect("in-process Routes is infallible");
     let response = grpc
         .unary(request, binding.path.clone(), Wire(binding.method.output()))
         .await?;
