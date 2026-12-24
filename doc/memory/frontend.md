@@ -369,3 +369,13 @@ crate dependency. Its eval wrapper requires the Go registry, cluster metadata
 and search attribute comparisons to pass on each database.
 The uncommitted namespace RPC work from the m5-namespaces checkout is preserved
 separately on worker/m5-namespaces-snapshot for follow-up.
+
+### Namespace RPC follow-up
+
+Register, describe, list and deprecate are routed via WorkflowHandler::with_namespaces.
+Update, restore and workflow rule modules were absent from the recovered checkout.
+The server's services::frontend::workflow_service constructor wraps WorkflowService
+with Intercepted, publishes health and selects the public or internode listener.
+It still needs production history, matching, replication, archival and visibility
+dependencies before adding frontend to IMPLEMENTED. Operator, admin and HTTP
+endpoints are not registered by this constructor.
