@@ -762,6 +762,13 @@ through ModifyWorkflowProperties before closing. Go IsActivityTaskNotFoundForTok
 prefers a nonzero start version on both sides over the mutable last-write
 version. Heartbeats persist details, time, identity and current version without
 scheduling another workflow task.
+For a run with no workflow task yet, Go QueryWorkflow compares the caller
+deadline against start time plus first-workflow-task backoff. Rust persists
+that sum as execution_info.execution_time in mutable_state/start.rs. Capture
+the deadline at RPC receipt before shard acquisition. A missing deadline or
+a deadline earlier than execution time returns WorkflowNotReady. Equality
+can wait. This check precedes registration, so it consumes no query slot.
+
 ### Child workflow transfers
 
 Full gate 51513648642 exposed the missing child command. Record the
@@ -813,3 +820,9 @@ returned 2. Each history contained two acceptance/completion pairs.
 Go reads history.longPollExpirationInterval and the four update limits by
 namespace. Abort accepted updates through transaction effects on close,
 then notify remaining waiters after commit, distinguishing continuation.
+
+A run that follows another one never goes through start_transaction, so
+next_run_in_chain copies the namespace lookups of the previous run. Without
+them, inherited auto-reset points made close_transaction_as_snapshot fail with
+NamespaceNotLoaded, which the Go frontend shows as "something went wrong,
+please retry" (run 51524767544).

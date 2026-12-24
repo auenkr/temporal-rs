@@ -57,7 +57,7 @@ async fn dispatch(client:&dyn MatchingService,input:matching::QueryWorkflowReque
 }
 
 impl WorkflowApi {
-    pub async fn query_workflow(&self,input:api::QueryWorkflowRequest,client:&dyn MatchingService,config:&Arc<Collection>)->Result<api::QueryWorkflowResponse>{
+    pub async fn query_workflow(&self,input:api::QueryWorkflowRequest,client:&dyn MatchingService,config:&Arc<Collection>,deadline:Option<crate::time::Time>)->Result<api::QueryWorkflowResponse>{
         validate_namespace(&input.namespace_id)?;
         let mut request=input.request.ok_or_else(||Error::invalid_argument("Missing query request."))?;
         let query=request.query.clone().ok_or_else(||Error::invalid_argument("Missing query."))?;
@@ -81,6 +81,12 @@ impl WorkflowApi {
                 return Err(ServiceError::workflow_not_ready("Workflow execution closed before WorkflowTaskStarted event").into());
             }
             let info=state.execution_info();
+            if !state.had_or_has_workflow_task()
+                && !super::query_deadline::can_wait(info.execution_time.as_ref(), deadline)
+            {
+                lease.release()?;
+                return Err(ServiceError::workflow_not_ready("Workflow task is not scheduled yet.").into());
+            }
             if info.workflow_task_attempt>=3 {
                 lease.release()?;
                 return Err(ServiceError::workflow_not_ready("Unable to query workflow due to Workflow Task in failed state.").into());
