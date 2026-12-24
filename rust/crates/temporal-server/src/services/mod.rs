@@ -1,6 +1,8 @@
 //! The services that this binary can run.
 
 pub mod frontend;
+pub mod history;
+
 use async_trait::async_trait;
 use temporal_membership::ServiceName;
 

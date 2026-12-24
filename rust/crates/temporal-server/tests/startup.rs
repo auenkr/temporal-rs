@@ -1,5 +1,8 @@
 //! Starts a server whose services only answer health checks.
 
+#[path = "startup/history.rs"]
+mod history;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
