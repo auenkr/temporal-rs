@@ -724,3 +724,12 @@ workflow, destination, decoded CHASM path, component initial transition,
 logical task transition and offset. The logical task holds the attempt.
 After success only a stale physical task may remain. This compares the live
 Go invocation after handoff. Forced regeneration is a separate fixture.
+### Callback mutation boundary
+
+close_callback_transaction is a dedicated active transaction for a single
+workflow-level callback. It returns the persistence mutation and tasks
+together. Persist them atomically using the run's normal DB record version.
+The general write guard still rejects callback-bearing workflows.
+Regeneration acts only on a missing physical creation mark and preserves
+the logical transition and offset. A terminal callback has no pending
+tasks. Queue delivery and history RPC wiring remain separate work.
