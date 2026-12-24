@@ -125,7 +125,15 @@ async fn main() -> anyhow::Result<()> {
     );
     let specs = Arc::new(SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 0));
     let mut registry = Registry::new();
-    temporal_worker::deployment::workflow::register(&mut registry, || 2);
+    use temporal_worker::deployment::workflow::{DrainageSettings, register_with_drainage};
+    register_with_drainage(
+        &mut registry,
+        || 2,
+        DrainageSettings {
+            grace_ns: || 4_000_000_000,
+            refresh_ns: || 3_000_000_000,
+        },
+    );
     register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
 
     if env::args().nth(1).as_deref() == Some("--replay") {
@@ -141,6 +149,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let address = env::var("TEMPORAL_ADDRESS")?;
+    let options =
+        temporalio_client::ConnectionOptions::new(temporalio_client::Url::parse(&address)?)
+            .identity(env::var("TEMPORAL_IDENTITY")?)
+            .build();
+    let sdk = temporalio_client::Client::new(
+        temporalio_client::Connection::connect(options).await?,
+        temporalio_client::ClientOptions::new(namespace.clone()).build(),
+    )?;
     let address = address.trim_start_matches("http://").to_owned();
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
@@ -156,11 +172,18 @@ async fn main() -> anyhow::Result<()> {
         }),
         migration: None,
     };
+    let matching = Arc::new(EvalMatching(
+        MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
+    ));
+    temporal_worker::sdk::register_lifecycle(
+        &mut registry,
+        sdk,
+        matching.clone(),
+        activities.namespace_id.clone(),
+    );
     temporal_worker::deployment::workflow::register_matching(
         &mut registry,
-        Arc::new(EvalMatching(
-            MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
-        )),
+        matching,
         activities.namespace_id.clone(),
     );
     temporal_worker::deployment::workflow::register_start(

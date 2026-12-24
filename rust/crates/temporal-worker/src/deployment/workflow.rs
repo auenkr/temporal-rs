@@ -34,9 +34,30 @@ use super::WORKFLOW_TYPE;
 const DELETED: &str = "worker deployment deleted";
 const EXISTS: &str = "worker deployment already exists";
 
+#[derive(Clone, Copy)]
+pub struct DrainageSettings {
+    pub grace_ns: fn() -> i64,
+    pub refresh_ns: fn() -> i64,
+}
+
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
+    register_with_drainage(
+        registry,
+        version,
+        DrainageSettings {
+            grace_ns: || 180_000_000_000,
+            refresh_ns: || 300_000_000_000,
+        },
+    );
+}
+
+pub fn register_with_drainage(
+    registry: &mut Registry,
+    version: fn() -> i64,
+    settings: DrainageSettings,
+) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
-        version::run(ctx, input, version)
+        version::run(ctx, input, version, settings)
     });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| run(ctx, input, version));
 }
