@@ -222,6 +222,12 @@ impl Registry {
         self.read().find(lookup)
     }
 
+    /// Counts from one snapshot, in the order returned by Go's GetRegistrySize.
+    pub fn registry_size(&self) -> (i64, i64) {
+        let maps = self.read();
+        (maps.by_id.len() as i64, maps.name_to_id.len() as i64)
+    }
+
     /// All cached namespaces, including deleted ones that are still in the database.
     pub fn all(&self) -> Vec<Arc<Namespace>> {
         self.read().by_id.values().cloned().collect()

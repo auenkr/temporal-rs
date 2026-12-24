@@ -996,11 +996,11 @@ workflow between Go and the candidate while an activity or the workflow is pause
 
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands after the merge of 521a0e6f)
 
-Compared service.proto with handler.rs: 40 of 79 RPCs exist. Everything else
+With the four RPCs on wip/m6-live-followup, 44 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. (Done: activity retry and timeout timers.)
-2. Commands: UpsertWorkflowSearchAttributes, Nexus operations.
+2. Commands: Nexus operations. (UpsertWorkflowSearchAttributes on wip/m6-live-followup.)
 3. In respond_workflow_task_completed: eager activities, pagination. A task that only delivers
    more updates is normal instead of speculative there.
 4. Start: execute_multi_operation (40), eager start, completion callbacks (see
@@ -1010,16 +1010,14 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
    update_workflow_execution_options refuses pinned and one-time overrides, which Matching
    has to check, and time skipping.
 7. (Done: pauses, resets and options of activities, pauses of workflows.)
-8. rebuild_mutable_state, poll_mutable_state. (Done: refresh_workflow_tasks, and the two
+8. rebuild_mutable_state. (Done: refresh_workflow_tasks, and the two
    verify_* checks without the resend from another cluster.)
 9. Nexus operations and invoke_state_machine_method (HSM and CHASM runtime), time skipping.
-10. Admin: describe_history_host, close_shard, get_shard, add_tasks, list_tasks,
+10. Admin: add_tasks, list_tasks,
     remove_task, list_queues, DLQ methods, deep_health_check.
 11. Replication: replicate_events_v2, replicate_workflow_state, sync_*, reapply_events,
     import_workflow_execution, stream_workflow_replication_messages, get_*replication*.
 
-History responses (both directions) do not translate search attribute aliases, which Go
-does in History (`ProcessOutgoingSearchAttributes`). Port it with UpsertWorkflowSearchAttributes.
 
 Existing methods still refuse: standalone activities, limited polls,
 cross-namespace, versioned or cron children, continue-as-new of a versioned run
@@ -1064,6 +1062,53 @@ Both M6 branches tested the same commit, 764687e0. GitHub Actions passed:
 
 The matrix does not imply coverage of the unimplemented RPCs and commands above.
 
+### Live follow-up to 751bb476
+
+- PollMutableState uses the same lease and notifier as GetMutableState. A missing
+  run ID resolves once. The first version-history item used for comparison stays
+  fixed across wakes. A poll waits only while Running, using the namespace long
+  poll interval and leaving one second for the caller, as in WithDeadlineBuffer.
+- DescribeHistoryHost checks ownership by namespace/workflow or by shard and reads
+  both namespace index counts under one lock. GetShard reads the persisted record
+  without acquiring ownership. CloseShard removes and closes an owned shard.
+  The history_handoff scenario checks that a subsequent poll reacquires it with
+  a higher range ID, and compares complete poll responses across process swaps.
+- UpsertWorkflowSearchAttributes resolves aliases before type and size checks.
+  History validates merged size before recording an event and scheduling visibility.
+  Reverse history and workflow task replies need outgoing type and alias translation.
+  The forward history RPC sends the internal history field, so Frontend performs
+  that translation. Translating it twice loses custom SQL aliases.
+- The live comparison writes TemporalChangeVersion on each host, then checks the
+  next host's description, reverse events and worker replay. The shard test covers
+  the custom alias AliasForKeyword01 with the SQL search attribute test provider.
+- The separate callback reconciliation at c7b43f11 merges 751bb476 and M1 5d81bf25.
+  The two workflow-task writes both prepare callbacks. Preserve machine scheduling
+  before speculative conversion, the buffered-event flag passed to prepare_tasks,
+  and callback and machine cleanup. Matching must land before final integration.
+
+### Follow-up and callback integration evidence
+
+- 06949c78 passed CI and matrix 51591869148. History had 437 tests passing and
+  five ignored in the ordinary run. The SQL alias and deadline tests both ran.
+  Live history_handoff 51591398221 passed all nine selections at b5535b3e,
+  before the last two tests, formatting and notes.
+- The callback preview c7b43f11 passed CI and matrix 51591479464, callback_multi
+  51591483942, pause 51591550338 and reset 51591554907.
+- wip/m6-after-matching at 372af26a merges Matching 96d0d3cd and M1 94be975f
+  into that preview, without the separate 06949c78 follow-up. Focused checks
+  passed for callback_handoff 51595137451, callback_retry 51595131604,
+  callback_multi 51595116004, pause 51595121122 and reset 51595126496.
+
+### Main verification of 20650370
+
+Persistence run 51608614782 failed only the MySQL CreateWorkflow contention
+coverage assertion at rust_suites_test.go:269. All 50 rounds had one winner
+and accepted loser errors, but Go won all 50. The same main SHA passed on retry
+159523182438 with Go 46 and Rust 4. M3's a0301250 independently showed 50/0
+then 48/2 (jobs 159499007460 and 159514633659). M3 owns the separate harness
+change 033d763f. Its ready barrier and common Go delay retain all assertions.
+Do not infer equal latency from the win counts, since the Rust interop bridge
+serializes requests and the staggered rounds deliberately offset start times.
 ### M6 integration after Matching
 
 Commit 372af26a contains Matching 96d0d3cd, callbacks 94be975f and M6 751bb476.
