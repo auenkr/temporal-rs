@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use temporal_common::cache::{Lru, Options};
 use temporal_common::clock::{RealTimeSource, TimeSource};
 
+use crate::shard::ShardContext;
 use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
 use temporal_common::metrics::Handler;
-use crate::shard::ShardContext;
-use temporal_persistence::manager::execution::{CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest};
-use temporal_persistence::types::{CreateWorkflowMode, UpdateWorkflowMode};
+use temporal_persistence::manager::execution::{
+    CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
+};
 use temporal_persistence::types::{ArchetypeId, WorkflowKeyRequest};
+use temporal_persistence::types::{CreateWorkflowMode, UpdateWorkflowMode};
 
 use super::event_loader::EventLoader;
 use super::mutable_state::{MutableState, Settings, TransactionPolicy};
@@ -140,7 +142,9 @@ impl Cache {
             return Err(Error::invalid_argument("WorkflowId is not set on request."));
         }
         let archetype = match archetype {
-            temporal_persistence::types::UNSPECIFIED_ARCHETYPE_ID => temporal_persistence::types::workflow_archetype_id(),
+            temporal_persistence::types::UNSPECIFIED_ARCHETYPE_ID => {
+                temporal_persistence::types::workflow_archetype_id()
+            }
             id => id,
         };
         let identity = (archetype, key);
@@ -245,28 +249,62 @@ pub enum Write {
 impl Lease {
     /// Consume the lease so even a cancelled write cannot cache the closed,
     /// potentially uncommitted transaction. The shard fences and assigns keys.
-    pub async fn persist(mut self, shard: &dyn ShardContext, write: Write, policy: TransactionPolicy, principal: Option<&temporal_proto::temporal::api::common::v1::Principal>, mut effects: WriteEffects) -> Result<Self> {
+    pub async fn persist(
+        mut self,
+        shard: &dyn ShardContext,
+        write: Write,
+        policy: TransactionPolicy,
+        principal: Option<&temporal_proto::temporal::api::common::v1::Principal>,
+        mut effects: WriteEffects,
+    ) -> Result<Self> {
         let shard_id = self.request.shard_id;
         let archetype_id = self.request.archetype_id;
         if shard_id != shard.shard_id() {
             return Err(Error::internal("wrong shard for workflow write"));
         }
-        let state = self.context.state.as_mut().ok_or_else(|| Error::internal("no mutable state to persist"))?;
+        let state = self
+            .context
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::internal("no mutable state to persist"))?;
         let written = match write {
-            Write::Create { mode, previous_run_id, previous_last_write_version, check_run_already_exists } => {
+            Write::Create {
+                mode,
+                previous_run_id,
+                previous_last_write_version,
+                check_run_already_exists,
+            } => {
                 let (snapshot, events) = state.close_transaction_as_snapshot(policy, principal)?;
-                shard.create_workflow_execution(CreateWorkflowExecutionRequest {
-                    shard_id, range_id: 0, archetype_id, mode, previous_run_id, previous_last_write_version, check_run_already_exists,
-                    new_workflow_snapshot: snapshot, new_workflow_events: events,
-                }).await?
+                shard
+                    .create_workflow_execution(CreateWorkflowExecutionRequest {
+                        shard_id,
+                        range_id: 0,
+                        archetype_id,
+                        mode,
+                        previous_run_id,
+                        previous_last_write_version,
+                        check_run_already_exists,
+                        new_workflow_snapshot: snapshot,
+                        new_workflow_events: events,
+                    })
+                    .await?
             }
             Write::Update(mode) => {
                 let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
-                shard.update_workflow_execution(UpdateWorkflowExecutionRequest {
-                    shard_id, range_id: 0, archetype_id, mode, check_run_already_exists: false,
-                    update_workflow_mutation: mutation, update_workflow_events: events,
-                    new_workflow_snapshot: None, new_workflow_events: Vec::new(),
-                }).await?.updated
+                shard
+                    .update_workflow_execution(UpdateWorkflowExecutionRequest {
+                        shard_id,
+                        range_id: 0,
+                        archetype_id,
+                        mode,
+                        check_run_already_exists: false,
+                        update_workflow_mutation: mutation,
+                        update_workflow_events: events,
+                        new_workflow_snapshot: None,
+                        new_workflow_events: Vec::new(),
+                    })
+                    .await?
+                    .updated
             }
         };
         state.record_write(&written);
@@ -297,33 +335,41 @@ impl Lease {
 
     /// Like Go LoadMutableState, persist a workflow task ended by failover
     /// before returning control to the caller. The second begin must be clean.
-    pub async fn load_ready(mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Self> {
+    pub async fn load_ready(
+        mut self,
+        shard: Arc<dyn ShardContext>,
+        settings: Settings,
+    ) -> Result<Self> {
         if self.load(shard.clone(), settings.clone()).await? == Start::FlushBeforeUse {
-            self = self.persist(
-                shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                TransactionPolicy::Active,
-                None,
-                WriteEffects::default(),
-            ).await?;
+            self = self
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?;
             if self.load(shard, settings).await? == Start::FlushBeforeUse {
-                return Err(Error::internal("workflow still requires a flush after failover"));
+                return Err(Error::internal(
+                    "workflow still requires a flush after failover",
+                ));
             }
         }
         Ok(self)
     }
 
-    async fn load(
-        &mut self,
-        shard: Arc<dyn ShardContext>,
-        settings: Settings,
-    ) -> Result<Start> {
+    async fn load(&mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Start> {
         if self.request.run_id.is_empty() || self.request.shard_id != shard.shard_id() {
             return Err(Error::invalid_argument(
                 "expected a concrete run in the locked namespace",
             ));
         }
-        let namespace = shard.services().namespaces.by_id(&self.request.namespace_id).await?;
+        let namespace = shard
+            .services()
+            .namespaces
+            .by_id(&self.request.namespace_id)
+            .await?;
         if self.context.state.is_none() {
             let response = shard.get_workflow_execution(self.request.clone()).await?;
             self.install(MutableState::from_record(
@@ -403,8 +449,16 @@ mod tests {
         let cache = Cache::new(1, 2, Duration::HOUR);
         let key = WorkflowKey::new("ns", "wf", "run");
         let first = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
-        let second = cache.acquire(key, temporal_persistence::types::workflow_archetype_id(), Priority::High);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), second).await.is_err());
+        let second = cache.acquire(
+            key,
+            temporal_persistence::types::workflow_archetype_id(),
+            Priority::High,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), second)
+                .await
+                .is_err()
+        );
         first.release().unwrap();
     }
 

@@ -959,7 +959,8 @@ impl Managers {
                 Ok(Value::Null)
             }
             "HistoryMutableState" => {
-                crate::workflow::modify(&self.execution, a.workflow_key(), a.i64("RangeID")).await?;
+                crate::workflow::modify(&self.execution, a.workflow_key(), a.i64("RangeID"))
+                    .await?;
                 Ok(Value::Null)
             }
             "Workflow" => {

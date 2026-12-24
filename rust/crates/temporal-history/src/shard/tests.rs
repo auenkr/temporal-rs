@@ -345,7 +345,14 @@ impl ExecutionStore for FakeStore {
         request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetWorkflowExecutionResponse> {
         let rows = self.rows();
-        let snapshot = rows.snapshot.as_ref().filter(|s| s.namespace_id == request.namespace_id && s.workflow_id == request.workflow_id && s.run_id == request.run_id)
+        let snapshot = rows
+            .snapshot
+            .as_ref()
+            .filter(|s| {
+                s.namespace_id == request.namespace_id
+                    && s.workflow_id == request.workflow_id
+                    && s.run_id == request.run_id
+            })
             .ok_or_else(|| PersistenceError::NotFound("run".into()))?;
         Ok(types::GetWorkflowExecutionResponse {
             db_record_version: snapshot.db_record_version,
