@@ -211,6 +211,8 @@ pub(crate) struct Env {
     pub local: Vec<LocalTask>,
     pub local_counter: i64,
     pub local_attempts_completed: u32,
+    /// Local activities to try again: how long to wait, and the last attempt.
+    pub local_retries: HashMap<FutureId, (Duration, i32)>,
 }
 
 /// A panic of the workflow code ends the run, but its state is still read afterwards.
@@ -254,6 +256,7 @@ impl Env {
             local: Vec::new(),
             local_counter: 0,
             local_attempts_completed: 0,
+            local_retries: HashMap::new(),
         };
         let done = env.new_channel(0);
         env.scopes.push(Scope { parent: None, children: Vec::new(), done, canceled: false });
@@ -270,6 +273,11 @@ impl Env {
             self.replay_time = time;
             self.replay_time_set = Instant::now();
         }
+    }
+
+    pub fn next_local_id(&mut self) -> String {
+        self.local_counter += 1;
+        self.local_counter.to_string()
     }
 
     fn registration(&mut self, callback: Callback) -> Registration {

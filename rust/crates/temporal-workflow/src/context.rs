@@ -206,18 +206,21 @@ impl<T> ReceiveChannel<T> {
     /// dropped.
     pub async fn receive(&self) -> Option<T> {
         loop {
-            let (received, waited) = match lock(&self.env).try_receive(self.id) {
+            // Not in the `match`, which would keep the lock.
+            let received = lock(&self.env).try_receive(self.id);
+            let ((received, open), waited) = match received {
                 Received::Closed => return None,
                 Received::Value(received) => ((received, true), false),
                 Received::Empty => (self.wait().await, true),
             };
-            let (received, open) = received;
             if waited && !open {
                 lock(&self.env).kept_blocked = false;
                 return None;
             }
             if let Some(decoded) = self.decode(&received) {
-                lock(&self.env).kept_blocked = false;
+                if waited {
+                    lock(&self.env).kept_blocked = false;
+                }
                 return Some(decoded);
             }
         }
