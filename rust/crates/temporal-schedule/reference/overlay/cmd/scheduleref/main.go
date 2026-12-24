@@ -308,6 +308,14 @@ func structured(valid bool) *schedulepb.StructuredCalendarSpec {
 	if chance(30) {
 		s.Year = f(6)
 	}
+	if s.Second == nil || s.Minute == nil || s.Hour == nil {
+		// Never matches, and Go tries every second until the year 2100. Other days than one are left out,
+		// because an interval in the same spec would repeat that for each of its times. See neverMatches.
+		one := func(f field) []*schedulepb.Range {
+			return []*schedulepb.Range{{Start: int32(f.min + rnd.IntN(f.max-f.min+1))}}
+		}
+		s.DayOfMonth, s.Month, s.Year = one(fields[3]), one(fields[4]), one(fields[6])
+	}
 	return s
 }
 
@@ -439,6 +447,22 @@ func randomSpec() {
 	run(spec, pick(0, -1, 1, 2, 50), limit, 5, starts...)
 }
 
+// neverMatches searches in calendars without seconds, minutes or hours, from the last year on.
+func neverMatches() {
+	all := func(f field) []*schedulepb.Range { return []*schedulepb.Range{{Start: int32(f.min), End: int32(f.max)}} }
+	for missing := range 3 {
+		s := &schedulepb.StructuredCalendarSpec{
+			Second: all(fields[0]), Minute: all(fields[1]), Hour: all(fields[2]), DayOfMonth: all(fields[3]),
+			Month: all(fields[4]), DayOfWeek: []*schedulepb.Range{{End: 6}},
+		}
+		*[]*[]*schedulepb.Range{&s.Second, &s.Minute, &s.Hour}[missing] = nil
+		spec := &schedulepb.ScheduleSpec{
+			StructuredCalendar: []*schedulepb.StructuredCalendarSpec{s}, TimezoneName: pick(zones...),
+		}
+		run(spec, 0, 0, 1, time.Unix(4_100_000_000+rnd.Int64N(30_000_000), 0).UTC())
+	}
+}
+
 // transitions searches around every change of a zone's offset from 1970 to 2100.
 func transitions(spec *schedulepb.ScheduleSpec, location *time.Location) {
 	const step = 6 * 60 * 60
@@ -491,6 +515,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "part %d: %d specs after %v, slowest %v\n", part, i+1, time.Since(began), slowest)
 		}
 	}
+	neverMatches()
 	around := func(name string, data []byte, location *time.Location) {
 		transitions(&schedulepb.ScheduleSpec{
 			TimezoneName: name,
