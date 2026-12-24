@@ -271,3 +271,9 @@ configured write count per task type. GetBuildIdTaskQueueMapping reads the class
 The startup integration test mounts these RPCs on the real internode listener. Keep the CLI
 implementation list unchanged until the partition engine, task dispatch and deployment registration
 are available. All other inbound matching methods still return UNIMPLEMENTED.
+
+After contention, outstanding() excludes redeliveries from an owner that finished a task but
+lost its lease before writing the ack. The approximate count can also hit zero before all
+readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such tasks on the
+next lease. Use the final owner's draining signal, then check the count and reopen with both
+implementations to verify that neither receives tasks.
