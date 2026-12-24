@@ -744,3 +744,13 @@ that sum as execution_info.execution_time in mutable_state/start.rs. Capture
 the deadline at RPC receipt before shard acquisition. A missing deadline or
 a deadline earlier than execution time returns WorkflowNotReady. Equality
 can wait. This check precedes registration, so it consumes no query slot.
+
+Query production evidence (2026-12-24). Actions 51524817546 at 07febf08
+passed three open, signal, completion and closed query cycles per selection
+with Rust History and Go peers. Actions 51524945028 at 412b97a3 then passed
+the same scenario three times each with all Go, Rust History, Rust Matching,
+and both Rust services together. Frontend and Worker remained Go throughout.
+The matrix checks service PIDs and executable identity. CI 51527244671 on
+the formatted History branch found two redundant struct initializers and the
+shard test store eviction bug fixed by 58eeb4dc. These production results
+precede the delayed first-task deadline follow-up.

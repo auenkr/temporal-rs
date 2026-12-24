@@ -68,7 +68,6 @@ fn response(
                     workflow_id: key.workflow_id.clone(),
                     run_id: key.run_id.clone(),
                     reason: reason.into(),
-                    ..Default::default()
                 })),
             }),
         }),
