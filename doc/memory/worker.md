@@ -54,16 +54,20 @@ manager through the frontend too, so both count in the same PostgreSQL database.
 
 The eval overlays an adapter and test into the pinned server and eval command. One Go
 workflow schedules GetVersionDrainageStatus on two isolated queues. The Go SDK decodes
-both results. The test expects drained, a fresh check timestamp and no changed timestamp.
-The nonzero branch has separate Rust coverage. This does not create pinned workflows or
-test lag after a visibility update. Rust accepts binary protobuf input, not legacy JSON.
+both results. The test starts a pinned Go execution, waits for the visibility count to
+reach one, and checks that both workers report draining. A missing deployment with the
+same build ID must report drained. After cancellation the count must reach zero and both
+workers must report drained. Both results need fresh check timestamps and no changed
+timestamp. Rust accepts binary protobuf input, not legacy JSON.
 
 The same worker registers the schedule ID reservation workflow, named
 `temporal-sys-dummy-workflow` in Go. CHASM uses this to reserve the V1 schedule ID during
 a rollout. It must create a durable 15 minute timer. The Go driver starts it on both
 queues, reads each TimerStarted event, checks StartToFireTimeout, requests cancellation
 and requires Canceled from both runs. This exercises actual workflow polling without
-waiting for the timer to fire. It does not prove that a migrated open history will replay.
+waiting for the timer to fire. Each complete cancellation history is read back from the
+server and replayed through both SDKs. No marker, timer ID, metadata or event is rewritten.
+This leaves timer expiry and replay of open runs as separate cases.
 
 The manager registers membership and namespace listeners, refreshes every ten minutes,
 subscribes to namespace worker count and options, rate limits starts and drains the old

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -12,15 +13,18 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/protobuf/proto"
 )
 
 const goQueue = "eval-go-drainage"
@@ -204,4 +208,27 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
+	events := cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	full := &historypb.History{}
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil { t.Fatal(err) }
+		full.Events = append(full.Events,event)
+	}
+	if len(full.Events)==0 || full.Events[len(full.Events)-1].GetWorkflowExecutionCanceledEventAttributes()==nil {
+		t.Fatal("expected complete, canceled workflow history")
+	}
+	encoded, err := proto.Marshal(full)
+	if err != nil { t.Fatal(err) }
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflowWithOptions(dummy.DummyWorkflow,workflow.RegisterOptions{Name:dummy.DummyWFTypeName})
+	if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),full); err != nil {
+		t.Fatalf("Go replay: %v",err)
+	}
+	replay := exec.CommandContext(ctx,os.Getenv("DRAINAGE_WORKER"),"--replay-reservation")
+	replay.Stdin = bytes.NewReader(encoded)
+	if output, err := replay.CombinedOutput(); err != nil {
+		t.Fatalf("Rust replay: %v: %s",err,output)
+	}
+	t.Logf("Go and Rust replayed %d events from %s",len(full.Events),queue)
 }

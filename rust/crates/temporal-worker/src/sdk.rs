@@ -104,6 +104,20 @@ impl ScheduleReservation {
     }
 }
 
+/// Replay an unmodified binary History from either SDK against the Rust implementation.
+pub async fn replay_reservation(history: &[u8]) -> anyhow::Result<()> {
+    use temporalio_common::protos::temporal::api::history::v1::History;
+    use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
+
+    let options = WorkflowReplayerOptions::new()
+        .register_workflow::<ScheduleReservation>()?
+        .build();
+    WorkflowReplayer::new(options)?
+        .replay_workflow(History::decode(history)?.into())
+        .await?;
+    Ok(())
+}
+
 /// Use a namespace-bound SDK client. Register workflow and activity polling together.
 pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow::Result<Worker> {
     ensure!(

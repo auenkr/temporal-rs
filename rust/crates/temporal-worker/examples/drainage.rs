@@ -3,6 +3,12 @@ use temporalio_sdk::Runtime;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--replay-reservation") {
+        use std::io::Read;
+        let mut history = Vec::new();
+        std::io::stdin().read_to_end(&mut history)?;
+        return temporal_worker::sdk::replay_reservation(&history).await;
+    }
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let url = Url::parse(&std::env::var("TEMPORAL_ADDRESS")?)?;
     let connection = Connection::connect(ConnectionOptions::new(url).build()).await?;
