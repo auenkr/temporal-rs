@@ -2,8 +2,8 @@
 //! this object, so keep only a weak reference back to the shard.
 mod activity;
 pub(crate) mod background;
-mod continuation;
 pub mod child;
+mod continuation;
 mod history;
 mod query;
 pub(crate) mod query_deadline;

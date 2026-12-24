@@ -5,10 +5,10 @@ use std::time::Duration;
 use crate::startup::Shared;
 use async_trait::async_trait;
 use temporal_client::{HistoryClient, MatchingClient};
-use temporal_history::engine::child::{ChildTransfer, CloseTransfer};
 use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_dynamicconfig::keys;
+use temporal_history::engine::child::{ChildTransfer, CloseTransfer};
 use temporal_history::queues::{
     DlqOptions, DlqWriter, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions,
     PriorityAssigner, QueueContext, QueueEngineFactory, QueueOptions, Rescheduler, TaskError,
@@ -49,7 +49,11 @@ impl Transfer {
                 None => return Ok(()),
                 Some(ChildTransfer::Schedule(request)) => Some(request),
                 Some(ChildTransfer::Start(request)) => {
-                    let response = match self.history.start_workflow_execution(tonic::Request::new(*request)).await {
+                    let response = match self
+                        .history
+                        .start_workflow_execution(tonic::Request::new(*request))
+                        .await
+                    {
                         Ok(response) => response,
                         Err(status) if status.code() == tonic::Code::AlreadyExists => {
                             api.child_already_exists(task).await?;
@@ -61,16 +65,31 @@ impl Transfer {
                 }
             };
             if let Some(request) = next {
-                self.history.schedule_workflow_task(tonic::Request::new(request)).await.map_err(ServiceError::from)?;
+                self.history
+                    .schedule_workflow_task(tonic::Request::new(request))
+                    .await
+                    .map_err(ServiceError::from)?;
             }
             return Ok(());
         }
         if matches!(task.kind, TaskKind::CloseExecution { .. }) {
             for action in api.prepare_parent_notification(task).await? {
                 let result = match action {
-                    CloseTransfer::Notify(req) => self.history.record_child_execution_completed(tonic::Request::new(*req)).await.map(drop),
-                    CloseTransfer::Terminate(req) => self.history.terminate_workflow_execution(tonic::Request::new(*req)).await.map(drop),
-                    CloseTransfer::Cancel(req) => self.history.request_cancel_workflow_execution(tonic::Request::new(*req)).await.map(drop),
+                    CloseTransfer::Notify(req) => self
+                        .history
+                        .record_child_execution_completed(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
+                    CloseTransfer::Terminate(req) => self
+                        .history
+                        .terminate_workflow_execution(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
+                    CloseTransfer::Cancel(req) => self
+                        .history
+                        .request_cancel_workflow_execution(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
                 };
                 match result {
                     Ok(()) => {}

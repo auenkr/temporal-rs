@@ -317,8 +317,14 @@ impl WorkflowApi {
         Ok(response)
     }
 
-    pub async fn record_activity_task_heartbeat(&self, mut token: Token, req: api::RecordActivityTaskHeartbeatRequest) -> Result<api::RecordActivityTaskHeartbeatResponse> {
-        let request = req.heartbeat_request.ok_or_else(|| Error::invalid_argument("Missing activity heartbeat"))?;
+    pub async fn record_activity_task_heartbeat(
+        &self,
+        mut token: Token,
+        req: api::RecordActivityTaskHeartbeatRequest,
+    ) -> Result<api::RecordActivityTaskHeartbeatResponse> {
+        let request = req
+            .heartbeat_request
+            .ok_or_else(|| Error::invalid_argument("Missing activity heartbeat"))?;
         if !token.component_ref.is_empty() || req.namespace_id != token.namespace_id {
             return Err(Error::invalid_argument("Invalid activity token"));
         }
@@ -330,7 +336,9 @@ impl WorkflowApi {
             state.pending().activity_by_id(&token.activity_id)
         } else {
             state.pending().activity(token.scheduled_event_id)
-        }.filter(|ai| valid_attempt(&token, ai)).ok_or_else(|| Error::not_found("Activity task not found"))?;
+        }
+        .filter(|ai| valid_attempt(&token, ai))
+        .ok_or_else(|| Error::not_found("Activity task not found"))?;
         let response = api::RecordActivityTaskHeartbeatResponse {
             cancel_requested: ai.cancel_requested,
             activity_paused: ai.paused,
@@ -346,22 +354,42 @@ impl WorkflowApi {
                 ai.retry_last_worker_identity = request.identity;
             }
         })?;
-        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active,None,WriteEffects::default()).await?.release()?;
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
         Ok(response)
     }
 
-    pub async fn respond_activity_task_completed(&self, mut token: Token, req: api::RespondActivityTaskCompletedRequest) -> Result<api::RespondActivityTaskCompletedResponse> {
-        let request = req.complete_request.ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
-        if !token.component_ref.is_empty() || token.run_id.is_empty() || req.namespace_id != token.namespace_id {
+    pub async fn respond_activity_task_completed(
+        &self,
+        mut token: Token,
+        req: api::RespondActivityTaskCompletedRequest,
+    ) -> Result<api::RespondActivityTaskCompletedResponse> {
+        let request = req
+            .complete_request
+            .ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
+        if !token.component_ref.is_empty()
+            || token.run_id.is_empty()
+            || req.namespace_id != token.namespace_id
+        {
             return Err(Error::invalid_argument("Invalid activity token"));
         }
         let shard = self.shard()?;
-        let key = WorkflowKey::new(&token.namespace_id,&token.workflow_id,&token.run_id);
-        let mut lease = self.running(&shard,key,token.clock.take()).await?;
+        let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
+        let mut lease = self.running(&shard, key, token.clock.take()).await?;
         let state = lease.state().expect("loaded");
-        let ai = state.pending().activity(token.scheduled_event_id).filter(|ai|
-            ai.activity_id == token.activity_id && valid_attempt(&token, ai)
-        ).ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let ai = state
+            .pending()
+            .activity(token.scheduled_event_id)
+            .filter(|ai| ai.activity_id == token.activity_id && valid_attempt(&token, ai))
+            .ok_or_else(|| Error::not_found("Activity task not found"))?;
         let attributes = ActivityTaskCompletedEventAttributes {
             scheduled_event_id: token.scheduled_event_id,
             started_event_id: ai.started_event_id,
@@ -387,7 +415,10 @@ impl WorkflowApi {
     }
 }
 
-fn valid_attempt(token: &Token, ai: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo) -> bool {
+fn valid_attempt(
+    token: &Token,
+    ai: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
+) -> bool {
     ai.started_event_id != EMPTY_EVENT_ID
         && (token.scheduled_event_id == EMPTY_EVENT_ID || ai.attempt == token.attempt)
         && if token.start_version != 0 && ai.start_version != 0 {

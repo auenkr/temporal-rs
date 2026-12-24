@@ -24,9 +24,22 @@ fn verify_parent(
 }
 
 impl WorkflowApi {
-    pub(super) async fn request_lease(&self, shard: &Arc<dyn ShardContext>, key: WorkflowKey) -> Result<Lease> {
-        let mut lease = self.cache.acquire_run(shard.as_ref(),key.clone(),workflow_archetype_id(),Priority::High).await?
-            .load_ready(shard.clone(),(self.settings)(&key.namespace_id)).await?;
+    pub(super) async fn request_lease(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: WorkflowKey,
+    ) -> Result<Lease> {
+        let mut lease = self
+            .cache
+            .acquire_run(
+                shard.as_ref(),
+                key.clone(),
+                workflow_archetype_id(),
+                Priority::High,
+            )
+            .await?
+            .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+            .await?;
         let namespace = lease.state().expect("loaded").namespace();
         let cluster = shard.current_cluster_name();
         if !namespace.is_active_in(&cluster) {
