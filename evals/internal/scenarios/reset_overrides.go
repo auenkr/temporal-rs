@@ -27,28 +27,38 @@ import (
 func ResetOverrides(original string) Scenario {
 	return Scenario{Name: "reset_overrides", Once: true, Run: func(ctx context.Context, env *Env) error {
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer conn.Close()
 		matching := matchingservice.NewMatchingServiceClient(conn)
 		type result struct {
-			w resetWorkflow
-			run string
+			w    resetWorkflow
+			run  string
 			want *workflowpb.VersioningOverride
 		}
 		var results []result
 		for _, kind := range []string{"pinned", "one-time"} {
 			queue := "reset-" + kind + "-" + uuid.NewString()
 			run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, "reset")
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			w := resetWorkflow{env: env, namespaceID: ns.GetNamespaceInfo().GetId(), id: run.GetID(), queue: queue}
 			first := run.GetRunID()
-			if err := w.completeTask(ctx, first, false); err != nil { return err }
+			if err := w.completeTask(ctx, first, false); err != nil {
+				return err
+			}
 			// The same deployment and build on an activity queue must not satisfy a workflow check.
 			for _, queueType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY, enumspb.TASK_QUEUE_TYPE_WORKFLOW} {
 				build := "member"
-				if queueType == enumspb.TASK_QUEUE_TYPE_ACTIVITY { build = "activity-only" }
+				if queueType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+					build = "activity-only"
+				}
 				_, err = matching.SyncDeploymentUserData(ctx, &matchingservice.SyncDeploymentUserDataRequest{
 					NamespaceId: w.namespaceID, TaskQueue: queue, DeploymentName: "reset-deployment",
 					TaskQueueTypes: []enumspb.TaskQueueType{queueType},
@@ -56,7 +66,9 @@ func ResetOverrides(original string) Scenario {
 						build: {Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, RevisionNumber: 1},
 					},
 				})
-				if err != nil { return fmt.Errorf("seed %s: %w", queueType, err) }
+				if err != nil {
+					return fmt.Errorf("seed %s: %w", queueType, err)
+				}
 			}
 			for _, build := range []string{"activity-only", "member"} {
 				version := &deploymentpb.WorkerDeploymentVersion{DeploymentName: "reset-deployment", BuildId: build}
@@ -71,7 +83,7 @@ func ResetOverrides(original string) Scenario {
 				op := &workflowpb.PostResetOperation{Variant: &workflowpb.PostResetOperation_UpdateWorkflowOptions_{
 					UpdateWorkflowOptions: &workflowpb.PostResetOperation_UpdateWorkflowOptions{
 						WorkflowExecutionOptions: &workflowpb.WorkflowExecutionOptions{VersioningOverride: override},
-						UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}},
+						UpdateMask:               &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}},
 					},
 				}}
 				response, err := env.Client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
@@ -82,37 +94,59 @@ func ResetOverrides(original string) Scenario {
 				if build == "activity-only" {
 					var failed *serviceerror.FailedPrecondition
 					want := fmt.Sprintf("Pinned version 'reset-deployment:activity-only' is not present in task queue '%s' of type 'Workflow'", queue)
-					if !errors.As(err, &failed) || failed.Error() != want { return fmt.Errorf("%s rejection: got %v, want %s", kind, err, want) }
+					if !errors.As(err, &failed) || failed.Error() != want {
+						return fmt.Errorf("%s rejection: got %v, want %s", kind, err, want)
+					}
 					current, err := env.Client.DescribeWorkflowExecution(ctx, w.id, "")
-					if err != nil { return err }
-					if err := equal("current run after rejected override", current.GetWorkflowExecutionInfo().GetExecution().GetRunId(), first); err != nil { return err }
+					if err != nil {
+						return err
+					}
+					if err := equal("current run after rejected override", current.GetWorkflowExecutionInfo().GetExecution().GetRunId(), first); err != nil {
+						return err
+					}
 					continue
 				}
-				if err != nil { return fmt.Errorf("%s member: %w", kind, err) }
+				if err != nil {
+					return fmt.Errorf("%s member: %w", kind, err)
+				}
 				events, err := w.history(ctx, response.GetRunId())
-				if err != nil { return err }
+				if err != nil {
+					return err
+				}
 				found := 0
 				for _, event := range events {
 					if attrs := event.GetWorkflowExecutionOptionsUpdatedEventAttributes(); attrs != nil {
 						found++
-						if !proto.Equal(attrs.GetVersioningOverride(), override) { return fmt.Errorf("%s reset event: %v", kind, attrs) }
+						if !proto.Equal(attrs.GetVersioningOverride(), override) {
+							return fmt.Errorf("%s reset event: %v", kind, attrs)
+						}
 					}
 				}
-				if found != 1 { return fmt.Errorf("%s reset: %d options events", kind, found) }
+				if found != 1 {
+					return fmt.Errorf("%s reset: %d options events", kind, found)
+				}
 				results = append(results, result{w, response.GetRunId(), override})
 			}
 		}
-		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil { return err }
+		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
 		history, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer history.Close()
 		for _, r := range results {
 			state, err := historyservice.NewHistoryServiceClient(history).DescribeMutableState(ctx, &historyservice.DescribeMutableStateRequest{
 				NamespaceId: r.w.namespaceID, Execution: r.w.execution(r.run),
 			})
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			got := state.GetDatabaseMutableState().GetExecutionInfo().GetVersioningInfo().GetVersioningOverride()
-			if !proto.Equal(got, r.want) { return fmt.Errorf("override after Go takeover: got %v, want %v", got, r.want) }
+			if !proto.Equal(got, r.want) {
+				return fmt.Errorf("override after Go takeover: got %v, want %v", got, r.want)
+			}
 		}
 		return env.Cluster.SwapHistory(ctx, original)
 	}}

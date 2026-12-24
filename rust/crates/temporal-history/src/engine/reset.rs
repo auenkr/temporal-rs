@@ -254,7 +254,14 @@ impl WorkflowApi {
         }
         let excluded = excluded_types(&request);
         let mut signals = Vec::new();
-        let updates = post_reset_updates(self.reset_versions.as_deref(), &key.namespace_id, &state.execution_info().task_queue, &mut signals, request.post_reset_operations).await?;
+        let updates = post_reset_updates(
+            self.reset_versions.as_deref(),
+            &key.namespace_id,
+            &state.execution_info().task_queue,
+            &mut signals,
+            request.post_reset_operations,
+        )
+        .await?;
         let mut runs = self.lock_current(&shard, base, key).await?;
         if let Some(lease) = runs.current() {
             let execution = loaded(lease).execution_state();
@@ -311,7 +318,11 @@ impl WorkflowApi {
             );
         let run_id = reset.workflow.run_id.clone();
         Box::pin(self.reset(&shard, &namespace, runs, reset)).await?;
-        if let Some(versions) = &self.reset_versions && keys::ENABLE_VERSION_REACTIVATION_SIGNALS.get(&self.dynamic).get() {
+        if let Some(versions) = &self.reset_versions
+            && keys::ENABLE_VERSION_REACTIVATION_SIGNALS
+                .get(&self.dynamic)
+                .get()
+        {
             for (id, revision) in signals {
                 versions.reactivate(namespace.id(), name, id, revision);
             }
