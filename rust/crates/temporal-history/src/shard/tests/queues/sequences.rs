@@ -10,7 +10,6 @@ use prost::Message;
 use super::*;
 use crate::queues::testing::TestQueueScheduler;
 use crate::queues::{Queue, convert};
-use crate::scheduler::Task as _;
 use crate::tasks::TaskState;
 use crate::tasks::predicates::Predicate;
 
@@ -146,9 +145,7 @@ impl Rig {
                 let predicate = match &scope.predicate {
                     Predicate::Universal => "*".to_owned(),
                     Predicate::Empty => "-".to_owned(),
-                    Predicate::Namespace(ids) => {
-                        ids.iter().cloned().collect::<Vec<_>>().join("+")
-                    }
+                    Predicate::Namespace(ids) => ids.iter().cloned().collect::<Vec<_>>().join("+"),
                     other => panic!("unexpected predicate {other:?}"),
                 };
                 let (min, max) = (format_key(scope.range.min), format_key(scope.range.max));
@@ -325,7 +322,11 @@ async fn sequences_match_go() {
         }
         count += 1;
     }
-    assert!(different.is_empty(), "{} differ: {different:?}", different.len());
+    assert!(
+        different.is_empty(),
+        "{} differ: {different:?}",
+        different.len()
+    );
     let expected: usize = std::env::var("QUEUE_SEQUENCE_COUNT")
         .unwrap()
         .parse()

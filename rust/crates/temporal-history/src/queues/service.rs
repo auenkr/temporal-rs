@@ -300,8 +300,13 @@ async fn process(
     let ctx = &options.context;
     let mut queue = Queue::restore(shard.clone(), category, options.clone())?;
     let poll = options.poll_interval.max(Interval::from_millis(1));
-    let until_checkpoint =
-        || jitter((options.checkpoint_interval)(), (options.checkpoint_jitter)()).to_std();
+    let until_checkpoint = || {
+        jitter(
+            (options.checkpoint_interval)(),
+            (options.checkpoint_jitter)(),
+        )
+        .to_std()
+    };
     let mut last_checkpoint = Instant::now();
     let mut next_checkpoint = last_checkpoint + until_checkpoint();
     let mut retry = CHECKPOINT_RETRY;

@@ -496,7 +496,10 @@ impl ExecutionStore for FakeStore {
         };
         let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
         let range = min..request.exclusive_max_task_key;
-        for (key, task) in tasks.into_iter().flat_map(|tasks| tasks.range(range.clone())) {
+        for (key, task) in tasks
+            .into_iter()
+            .flat_map(|tasks| tasks.range(range.clone()))
+        {
             let is_first = page.tasks.is_empty();
             if is_first && !was_empty && window > 0 && key.task_id % window == 1 {
                 page.next_page_token = format!("{}!", token(*key)).into_bytes();
