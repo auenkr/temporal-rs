@@ -405,3 +405,22 @@ fn ended_signal(event: &HistoryEvent) -> Option<i64> {
         ExternalWorkflowExecutionSignaledEventAttributes);
     id.copied()
 }
+
+impl MutableState {
+    /// Preserve the old branch and the database compare-and-swap condition
+    /// while selecting the newly forked prefix for the incoming events.
+    pub(crate) fn adopt_replication_fork(&mut self, old: &Self) -> Result<()> {
+        let prefix = self.current_version_history()?.clone();
+        let mut histories = old.execution_info.version_histories.clone().ok_or_else(|| Error::internal("missing original histories"))?;
+        let index = version_history::add(&mut histories, prefix)?;
+        version_history::set_current_index(&mut histories, index)?;
+        self.execution_info.version_histories = Some(histories);
+        self.execution_info.execution_stats = old.execution_info.execution_stats;
+        self.execution_info.previous_transition_history.clone_from(&old.execution_info.previous_transition_history);
+        self.execution_info.last_transition_history_break_point = old.execution_info.last_transition_history_break_point;
+        self.execution_info.mutable_state_rebuild_time = old.execution_info.mutable_state_rebuild_time;
+        let (next, record) = old.update_condition();
+        self.set_update_condition(next, record);
+        Ok(())
+    }
+}
