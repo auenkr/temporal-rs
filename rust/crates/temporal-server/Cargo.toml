@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+temporal-client = { path = "../temporal-client" }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
@@ -16,6 +17,9 @@ temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-namespace-store = { path = "../temporal-namespace-store" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-validation = { path = "../temporal-validation" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }

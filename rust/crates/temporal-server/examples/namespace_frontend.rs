@@ -1,5 +1,5 @@
-//! Single-cluster namespace RPC fixture. The production CLI still rejects an
-//! incomplete frontend. No workflow, archival or cross-cluster calls are served.
+//! Single-cluster frontend fixture with real history and matching clients.
+//! Archival, worker state machines and cross-cluster calls are unavailable.
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,18 +7,19 @@ use temporal_common::error::ServiceError;
 use temporal_config::{Source, load};
 use temporal_frontend::{
     chain::RemoteFrontends,
-    namespace_handler::{ArchivalUris, NamespaceHandler},
+    namespace_handler::ArchivalUris,
 };
 use temporal_membership::ServiceName;
 use temporal_proto::temporal::{
-    api::workflowservice::v1::{workflow_service_server::WorkflowService, *},
+    server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService,
     server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
 };
 use temporal_server::{
-    services::frontend::{interceptor_chain, namespace_handler, serve_workflow},
+    services::frontend::{interceptor_chain, namespace_handler, workflow_handler, workflow_service},
     startup::{self, Service, Services, Shared},
 };
-use tonic::{Request, Response, Status, transport::Channel};
+use tonic::transport::Channel;
+use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
 
 struct Local;
 impl RemoteFrontends for Local {
@@ -39,39 +40,10 @@ impl ArchivalUris for Local {
 
 impl NamespaceReplicationService for Local {}
 
-struct Namespaces(Arc<NamespaceHandler>);
+impl WorkerService for Local {}
 
-#[tonic::async_trait]
-impl WorkflowService for Namespaces {
-    async fn register_namespace(
-        &self,
-        req: Request<RegisterNamespaceRequest>,
-    ) -> Result<Response<RegisterNamespaceResponse>, Status> {
-        self.0.register(req.into_inner()).await?;
-        Ok(Response::new(RegisterNamespaceResponse::default()))
-    }
-
-    async fn describe_namespace(
-        &self,
-        req: Request<DescribeNamespaceRequest>,
-    ) -> Result<Response<DescribeNamespaceResponse>, Status> {
-        Ok(Response::new(self.0.describe(req.into_inner()).await?))
-    }
-
-    async fn list_namespaces(
-        &self,
-        req: Request<ListNamespacesRequest>,
-    ) -> Result<Response<ListNamespacesResponse>, Status> {
-        Ok(Response::new(self.0.list(req.into_inner()).await?))
-    }
-
-    async fn deprecate_namespace(
-        &self,
-        req: Request<DeprecateNamespaceRequest>,
-    ) -> Result<Response<DeprecateNamespaceResponse>, Status> {
-        self.0.deprecate(&req.into_inner().namespace).await?;
-        Ok(Response::new(DeprecateNamespaceResponse::default()))
-    }
+impl ChasmRegistry for Local {
+    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> { None }
 }
 
 #[async_trait]
@@ -79,7 +51,8 @@ impl Services for Local {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         let chain = interceptor_chain(shared, Arc::new(Local))?;
         let handler = namespace_handler(shared, Arc::new(Local), Arc::new(Local)).await?;
-        Ok(serve_workflow(shared, chain, Arc::new(Namespaces(handler))).await)
+        let workflow = workflow_handler(shared, Arc::new(Local), Arc::new(Local), false).await?;
+        Ok(workflow_service(shared, chain, workflow, handler).await)
     }
 }
 
