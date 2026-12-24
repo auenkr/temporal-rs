@@ -10,9 +10,13 @@ on:
       services:
         description: Services that run in Rust, separated by commas
         default: matching
+      go_run:
+        description: ID of a run whose results of the Go services are used again
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: functional-${{ github.ref }}
@@ -69,7 +73,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        matching: [go, rust]
+        matching: ${{ fromJSON(inputs.go_run && '["rust"]' || '["go", "rust"]') }}
         group: [task-queue, priority, versioning, versioning-old, deployment, nexus, session]
         include:
           - group: task-queue
@@ -147,6 +151,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/results
+      - if: inputs.go_run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/results
+          pattern: go-*
+          run-id: ${{ inputs.go_run }}
+          github-token: ${{ github.token }}
       - name: Compare
         run: |
           cd "$RUNNER_TEMP/results"
