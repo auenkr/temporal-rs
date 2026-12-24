@@ -75,7 +75,8 @@ func runBatchCLI(t *testing.T, impl string) []int {
 		}
 	}
 	wait("namespace",func()bool{_,err:=cli.CountWorkflow(ctx,&workflowservice.CountWorkflowExecutionsRequest{Namespace:namespace});return err==nil})
-	const count=14
+	// A partial final page avoids a backend-specific empty terminal page.
+	const count=15
 	var targets []client.WorkflowRun
 	for i:=range count {
 		run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:fmt.Sprintf("target-%02d",i),TaskQueue:"no-pollers"},pinnedExecution)
@@ -128,7 +129,7 @@ func runBatchCLI(t *testing.T, impl string) []int {
 	var details batcher.HeartBeatDetails
 	if err:=run.Get(ctx,&details);err!=nil {t.Fatal(err)}
 	if details.SuccessCount!=count || details.TotalEstimate!=count || details.ErrorCount!=0 || len(details.PageToken)!=0 {t.Fatalf("batch progress: %+v",details)}
-	if impl==cluster.Rust && details.CurrentPage!=count/2 {t.Fatalf("wrong page count: %+v",details)}
+	if impl==cluster.Rust && details.CurrentPage!=(count+1)/2 {t.Fatalf("wrong page count: %+v",details)}
 	desc,err:=svc.DescribeBatchOperation(ctx,&workflowservice.DescribeBatchOperationRequest{Namespace:namespace,JobId:job})
 	if err!=nil || desc.GetCompleteOperationCount()!=count || desc.GetFailureOperationCount()!=0 || desc.GetState()!=enumspb.BATCH_OPERATION_STATE_COMPLETED {t.Fatalf("batch after restart: %v %v",desc,err)}
 	full:=&historypb.History{}

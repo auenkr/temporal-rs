@@ -203,6 +203,7 @@ fn activity_worker(runtime: &Runtime,client:Client,queue:&str,matching:Namespace
     Ok(Worker::new(runtime, client, options)?)
 }
 
+#[derive(Clone)]
 pub struct BatchRuntime {
     pub namespace: String,
     pub frontend: String,
@@ -231,7 +232,16 @@ impl NamespaceRuntime for BatchRuntime {
         if ns.name()!=self.namespace || plan.namespace!=self.namespace || components!=["batcher"] {
             return Err(RuntimeError::Fatal("batch worker namespace mismatch".into()));
         }
-        self.serve(ns.id().to_owned(),plan,stop).await.map_err(|e|RuntimeError::Start(e.to_string()))
+        // The SDK runs a Tokio LocalSet even for an activity-only worker.
+        // Construct it and drive it on one thread, joining it on shutdown.
+        let handle = tokio::runtime::Handle::current();
+        let runtime = self.clone();
+        let child = stop.child_token();
+        let _cancel = child.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(runtime.serve(ns.id().to_owned(),plan,child))
+        }).await.map_err(|e|RuntimeError::Fatal(e.to_string()))?
+            .map_err(|e|RuntimeError::Start(e.to_string()))
     }
 }
 

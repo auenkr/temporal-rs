@@ -194,7 +194,7 @@ The worker-batch feature requires TEMPORAL_WORKER_BATCH_NAMESPACE and
 TEMPORAL_WORKER_FRONTEND_URL. Use only a dedicated batch namespace. No
 wildcards or system namespaces are registered. The regular server continues
 to reject worker startup. The default page size is 1000. For the recovery
-eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 14
+eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 15
 targets. The CLI identity contains the PID of the actual Rust server.
 
 TestWorkerCLI uses distinct clusters for the Go and Rust services with a Rust
