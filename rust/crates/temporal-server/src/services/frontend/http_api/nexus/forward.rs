@@ -114,15 +114,17 @@ impl Call<'_> {
                 .map_err(|_| internal())?,
         );
         if let Some(tls) = tls {
-            return Ok(match tokio::time::timeout(
-                Duration::from_secs(60),
-                forward_tls(tls, &authority, &path, headers, self.body.clone()),
-            )
-            .await
-            {
-                Ok(Ok(response)) => response,
-                _ => transport_failure(),
-            });
+            return Ok(
+                match tokio::time::timeout(
+                    Duration::from_secs(60),
+                    forward_tls(tls, &authority, &path, headers, self.body.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => response,
+                    _ => transport_failure(),
+                },
+            );
         }
         let Ok(mut remote) = self
             .gateway
