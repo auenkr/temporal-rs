@@ -161,7 +161,8 @@ impl Execution {
             {
                 let mut env = lock(&self.env);
                 let first = std::mem::take(&mut env.spawned_eagerly);
-                self.coroutines.splice(..0, first.into_iter().map(Coroutine::new));
+                self.coroutines
+                    .splice(..0, first.into_iter().map(Coroutine::new));
                 let last = std::mem::take(&mut env.spawned);
                 self.coroutines.extend(last.into_iter().map(Coroutine::new));
             }

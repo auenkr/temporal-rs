@@ -94,7 +94,12 @@ fn add(id: &str, name: &str, n: i64) -> Request {
 
 fn sent(id: &str, name: &str, n: i64, event_id: i64) -> Message {
     let body = add(id, name, n);
-    request(format!("{id}/request"), id.to_owned(), event_id, Some(&body))
+    request(
+        format!("{id}/request"),
+        id.to_owned(),
+        event_id,
+        Some(&body),
+    )
 }
 
 /// Numbers the events from 1.
@@ -287,7 +292,10 @@ async fn an_update_that_comes_with_the_first_task_waits_for_its_handler() {
         id: "u".to_owned(),
         name: "add".to_owned(),
     };
-    assert_eq!(first.commands[1].event_group_markers, [event_group(&update)]);
+    assert_eq!(
+        first.commands[1].event_group_markers,
+        [event_group(&update)]
+    );
 
     let second = process(&mut run, &history[..9], 3, 3, Vec::new())
         .await

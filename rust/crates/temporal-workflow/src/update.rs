@@ -291,8 +291,7 @@ impl Env {
     /// if there are none.
     pub fn start_unhandled_updates(&mut self) -> bool {
         let queued = std::mem::take(&mut self.queued_updates);
-        self.spawned_eagerly
-            .extend(queued.into_values().flatten());
+        self.spawned_eagerly.extend(queued.into_values().flatten());
         !self.spawned_eagerly.is_empty()
     }
 }
@@ -383,14 +382,17 @@ async fn run(
     let reject = |error| context.with(|env| env.reject_update(&instance, error));
     let handler = {
         let env = lock(&context.env);
-        env.update_handlers.get(&update.name).cloned().ok_or_else(|| {
-            let known: Vec<_> = env.update_handlers.keys().map(String::as_str).collect();
-            plain(format!(
-                "unknown update {}. KnownUpdates=[{}]",
-                update.name,
-                known.join(" ")
-            ))
-        })
+        env.update_handlers
+            .get(&update.name)
+            .cloned()
+            .ok_or_else(|| {
+                let known: Vec<_> = env.update_handlers.keys().map(String::as_str).collect();
+                plain(format!(
+                    "unknown update {}. KnownUpdates=[{}]",
+                    update.name,
+                    known.join(" ")
+                ))
+            })
     };
     let handler = match handler {
         Ok(handler) => handler,

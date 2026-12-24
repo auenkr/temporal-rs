@@ -839,7 +839,10 @@ impl Context {
 
     /// Waits until the condition holds, which is checked whenever the workflow runs. It must not
     /// change anything. Fails if the scope is cancelled before.
-    pub async fn wait_until(&self, mut condition: impl FnMut() -> bool + Send) -> Result<(), Error> {
+    pub async fn wait_until(
+        &self,
+        mut condition: impl FnMut() -> bool + Send,
+    ) -> Result<(), Error> {
         let result = loop {
             if condition() {
                 break Ok(());
