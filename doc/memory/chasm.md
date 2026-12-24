@@ -120,3 +120,15 @@ component namespaces and ascending numeric iteration. Only component ID
 zero is reserved by Go's registry. The overlay exports the test library and
 CoreLibrary registrations from TestNodeSuite. Rust type binding, library
 registration, handlers and context value checks remain open.
+
+## Tree snapshots
+
+Recovered the original backend, component and task definitions in
+worker/chasm-tree at 87622ca. The backend is exported. Component and task
+definitions still need Context, MutableContext and SearchAttribute binding.
+NodesSnapshot operates on already persisted nodes. Partitioned snapshots
+filter each node independently by its last transition, then extract physical
+statuses without modifying the source. Restore by position only on a final
+local snapshot. Replication mutations require task identity matching instead.
+The Go overlay supplies live and clean WorkflowMutableState messages plus
+ChasmLocalState from the same Go tree to check the split and round trip.

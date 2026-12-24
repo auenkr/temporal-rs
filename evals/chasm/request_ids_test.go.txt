@@ -6,10 +6,23 @@ import (
 	"os"
 	"time"
 
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 func (s *nodeSuite) TestRustRequestIDs() {
+	root, err := s.newTestTree(s.partitionedSnapshotTestNodes())
+	s.Require().NoError(err)
+	clean, local := root.PartitionedSnapshot(nil)
+	write := func(suffix string, message proto.Message) {
+		data, err := proto.Marshal(message)
+		s.Require().NoError(err)
+		s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS")+"."+suffix, data, 0600))
+	}
+	write("live", &persistencespb.WorkflowMutableState{ChasmNodes: root.Snapshot(nil).Nodes})
+	write("clean", &persistencespb.WorkflowMutableState{ChasmNodes: clean.Nodes})
+	write("local", local)
+
 	var types bytes.Buffer
 	for id, component := range s.registry.Components() {
 		fmt.Fprintf(&types, "component %d %s\n", id, component.FullyQualifiedName())
