@@ -26,10 +26,7 @@ use temporal_dynamicconfig::{
 };
 use temporal_namespace::Registry;
 use temporal_proto::temporal::{
-    api::{
-        common::v1::WorkflowExecution,
-        workflowservice::v1::*,
-    },
+    api::{common::v1::WorkflowExecution, workflowservice::v1::*},
     server::api::historyservice::v1::history_service_server::HistoryService,
 };
 use temporal_validation::{
@@ -128,6 +125,7 @@ impl WorkflowHandler {
                 enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
                 enable_async_updates:
                     keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED.get(config),
+                standalone_activities: keys::activity::ENABLED.get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),

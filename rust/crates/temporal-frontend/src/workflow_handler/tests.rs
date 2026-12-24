@@ -8,7 +8,7 @@ use temporal_namespace::NamespaceRecord;
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityOptions,
-        common::v1::{Link, Payload, Priority, TimeSkippingConfig, WorkflowType, link},
+        common::v1::{Link, Payload, Payloads, Priority, TimeSkippingConfig, WorkflowType, link},
         enums::v1::{
             ResetReapplyType, WorkflowExecutionStatus, WorkflowIdConflictPolicy,
             WorkflowIdReusePolicy,
@@ -526,7 +526,9 @@ fn delete(run_id: &str) -> Request<DeleteWorkflowExecutionRequest> {
 #[tokio::test]
 async fn deletes() {
     let (handler, history) = handler(&[]);
-    let result = handler.delete_workflow_execution(Request::new(Default::default())).await;
+    let result = handler
+        .delete_workflow_execution(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "Execution is not set on request.");
     let empty = Request::new(DeleteWorkflowExecutionRequest {
         workflow_execution: Some(WorkflowExecution::default()),
@@ -577,7 +579,9 @@ async fn deletes_only_on_the_active_cluster() {
 #[tokio::test]
 async fn checks_commands_for_activities() {
     let (handler, history) = handler(&[]);
-    let result = handler.pause_activity(Request::new(Default::default())).await;
+    let result = handler
+        .pause_activity(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "WorkflowId is not set on request.");
     let mut request = PauseActivityRequest {
         namespace: NAMESPACE.into(),

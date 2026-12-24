@@ -1,10 +1,7 @@
 use prost::{Message, bytes::Bytes};
 use temporal_common::farm;
 use temporal_proto::temporal::{
-    api::{
-        common::v1::Payloads,
-        failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
-    },
+    api::failure::v1::{ApplicationFailureInfo, Failure, failure::FailureInfo},
     server::api::{persistence::v1::ChasmComponentRef, token::v1::Task},
 };
 
