@@ -975,3 +975,34 @@ existing gRPC address. Duplicate start preserved the run ID, missing
 query returned NotFound, query returned 3, result was 7 and replay
 passed. M4 also passed 51662461112 independently. No server correction
 was indicated by these cases. This does not test Nexus over the SDK.
+
+### Cross-cluster Nexus HTTP
+
+The joint base 68c4b787 combines Worker eee4d7a0, HTTP 2f91195a, M1
+History completion c06edbb7 and the official SDK example 3d10e1f8. Keep
+the Worker's unconditional futures dependency and include temporalio-workflow
+in the sdk feature. Actions 51665602901 passed the Frontend swap,
+51665606809 passed the History takeover, and 51665614517 passed the
+direct completion baseline and all seven candidate combinations.
+
+Dispatch namespace-smoke.yml with global_restore=true on the forwarding
+branch. Send requests to the previous owner after failover versions 2 and
+11 and poll the new owner. Endpoints are local to a cluster. By default
+the receiver resolves the worker target and forwards by namespace and
+queue, preserving an escaped slash in the queue. The endpoint forwarding
+flag instead preserves the endpoint URL. With xdc-redirection=false an
+inactive cluster returns 503. Resolve the destination only from cluster
+metadata and disable HTTP redirects. Do not use plaintext for peers
+configured for remote TLS. TLS forwarding is still unsupported.
+
+Sending a Vec through Axum added application/octet-stream to empty 202
+cancellation responses in 51666050000 and 200 completions in 51666519144.
+Use an explicit Body and copy the upstream headers. The Go baseline also
+occasionally returned NamespaceNotActive on failback after both History
+servers had converged. Probe forwarding through the previous Frontend
+with a missing execution before starting the workflow.
+
+The callback comparison uses a dedicated replicated namespace so the
+restore job's exact visibility counts stay unchanged. Only configurations
+with Go History can schedule the initial workflow operation on this base.
+Compare terminal histories on the active cluster after posting to standby.
