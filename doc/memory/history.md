@@ -1166,3 +1166,10 @@ on all four shards, snapshot each current maximum task ID and require every
 acknowledgement to reach its target. After the write require an advancing shard
 to acknowledge since the write began. The exact local history and mutable-state
 checks remain independent of this queue progress check.
+
+Actions 51648504180 at 5bcfd028 passed all eight global_restore jobs. Rust-to-Go
+and Rust-to-Rust each passed twice, through Go and then Rust Frontends, alongside
+the Go control. Both verified all four acknowledgement targets, exact local
+five-event history, the completed execution and version history, and termination
+of the original open run at version 2 after takeover. These sender cases used
+history.enableTransitionHistory=false. No state-based parity is implied.
