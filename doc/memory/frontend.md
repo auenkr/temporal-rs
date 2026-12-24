@@ -517,7 +517,9 @@ now are scenarios of their own that pause between iterations. The limit itself i
 `namespace_rate_limit`: the size of the burst, cause, scope and message, and that adding a search
 attribute counts. Run 51533643304 showed that Go hides a single rejection there: the innermost
 interceptor repeats the handler after 200 ms if it returns Unavailable, and by then there are new
-tokens. So the scenario keeps taking the tokens while it adds the attribute.
+tokens. So the scenario keeps taking the tokens while it adds the attribute. Those requests need a new
+namespace each: one namespace has its own limit (10 per second, burst 100), which comes first and also
+counts what the host's limit rejects. With one name the requests stopped there (run 51537867754).
 
 ### Production frontend integration on fde652f
 
