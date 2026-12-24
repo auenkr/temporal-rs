@@ -22,6 +22,13 @@ fn go_root_handoff() {
         data: root.data.map(DataBlob::try_from).transpose().unwrap(),
     };
     let nodes = BTreeMap::from([(String::new(), node)]);
+    let (mut creating, _) = new_run(local(), Settings::default());
+    let (snapshot, _) = creating.close_transaction_as_snapshot(Active, None).unwrap();
+    assert_eq!(snapshot.chasm_nodes, nodes);
+    let (mut creating, _) = new_run(local(), Settings::default());
+    let (initial, _) = commit(&mut creating);
+    assert_eq!(initial.upsert_chasm_nodes, nodes);
+    assert!(initial.delete_chasm_nodes.is_empty());
     let mut state = load(nodes.clone());
     assert!(!begin(&mut state, local()));
     start(&mut state);
@@ -64,4 +71,32 @@ fn opaque_nodes_survive_reads_and_block_writes() {
         Err(Error::NotPorted(_))
     ));
     assert_eq!(state.to_record().chasm_nodes, nodes);
+}
+
+#[test]
+fn creates_root_once_and_respects_transition_settings() {
+    for enabled in [false, true] {
+        let settings = Settings {
+            enable_transition_history: enabled,
+            ..Settings::default()
+        };
+        let (mut state, _) = new_run(replicated(11), settings);
+        let (first, _) = commit(&mut state);
+        let root = &first.upsert_chasm_nodes[""];
+        let expected = Some(transition(11, i64::from(enabled)));
+        assert_eq!(root.metadata.initial_versioned_transition, expected);
+        assert_eq!(root.metadata.last_update_versioned_transition, expected);
+        assert_eq!(root.data, Some(DataBlob::proto3(Vec::new())));
+        assert!(!begin(&mut state, replicated(11)));
+        start(&mut state);
+        let (next, _) = commit(&mut state);
+        assert!(next.upsert_chasm_nodes.is_empty());
+        assert!(next.delete_chasm_nodes.is_empty());
+    }
+    let settings = Settings {
+        chasm_workflow_root_on_start: false,
+        ..Settings::default()
+    };
+    let (mut state, _) = new_run(local(), settings);
+    assert!(commit(&mut state).0.upsert_chasm_nodes.is_empty());
 }
