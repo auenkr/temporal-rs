@@ -373,6 +373,85 @@ against the context and cache interfaces, but runs nothing before they exist.
   a workflow task (`version_to_check_for_continue_as_new`).
 - `HistoryReader` in `events/cache.rs` stands in for M3's execution manager.
 
+### What mutable state needs from CHASM and HSM
+
+For M1, who ports both into `temporal-chasm`. Read from the Go source, nothing of it is built yet;
+change what does not fit and tell M6. Mutable state calls the types directly, no trait is needed on
+this side.
+
+In Go the tree holds a pointer to mutable state, and mutable state owns the tree. In Rust the backend
+is an argument: mutable state takes the tree out of itself, calls `tree.method(&mut self, ..)` and
+puts it back. While the tree is out, backend methods cannot ask it anything, so the tree must not
+rely on `IsWorkflow` or on the archetype that Go's `AddTasks` reads: it knows its archetype itself.
+All methods are synchronous. After an error the caller drops mutable state with the tree.
+
+**CHASM tree** (`interfaces/chasm_tree.go`). Records use
+`temporal_persistence::manager::execution::ChasmNode`. The metadata must stay in its `Stored` from
+load to write, and a node of an unregistered type must be written back unchanged.
+
+| Method | Called |
+|---|---|
+| `from_db(nodes, registry)`, `new_empty(registry)` | on load and for a new run. No nodes means a workflow without a root |
+| `archetype_id`, `is_dirty`, `is_state_dirty`, `speculative_transition_failover_version` | dirty checks, task attributes, unloading |
+| `prepare_close(backend, is_active)` | after the workflow task step, before `is_state_dirty` is read. Can add events |
+| `finish_close(backend, is_active, principal)` | after event IDs are final; returns updated nodes and deleted paths, both by encoded path |
+| `close_if_clean(verify_only)` | instead of a transaction, only for archetypes other than workflow |
+| `snapshot(min_transition)`, `partitioned_snapshot` | snapshots, the checksum (paths only), replication |
+| `apply_mutation`, `apply_snapshot` | replicated state; tombstones arrive as deleted paths |
+| `refresh_tasks`, `terminate`, `is_stale` | refresher, size limits, stale references |
+| `component_by_path` with a read-only or mutable context | typed access to the root |
+
+Later stages also need `each_pure_task`, the side effect methods, memory wake-ups (executors, M2) and
+time skipping (M6). Mutable state counts the size of each node as path length plus encoded size, on
+load and after `finish_close`, so the returned nodes must be the ones that are written.
+
+**Backend for the tree** (`NodeBackend` in `go/chasm/tree.go`). A trait in `temporal-chasm`; M6
+implements it for `MutableState`:
+
+- Reading: execution info and state, workflow key, namespace, current version, next transition count,
+  current versioned transition, approximate size, `now`, `has_any_buffered_event(filter)`, and the
+  three settings `ChasmSkipPersistenceEnabled`, `ChasmLogicalTaskCountAlertThreshold` and
+  `ChasmDLQScheduledPureTaskOnValidationEnabled`.
+- Writing: `add_history_event(attributes)` returns the event, whose type follows from the attributes;
+  `update_state_status`; `delete_physical_pure_tasks(max_time)`; `add_tasks`; the memory timers.
+- `add_tasks` takes a type of `temporal-chasm`, because `Task` lives in `temporal-history`, which
+  depends on this crate. It needs what Go puts into `tasks.ChasmTask` and `ChasmTaskPure`: category,
+  visibility time, destination and `ChasmTaskInfo`.
+- Completions (`GetNexusCompletion`, `GetNexusUpdateCompletion`) and `LoadHistoryEvent` read events
+  from the database. Keep them out of the synchronous trait: the async executor calls them on
+  mutable state's `EventLoader`.
+
+**Workflow component** (`go/chasm/lib/workflow/workflow.go`). Go writes this root for every new run by
+default (`EnableCHASMWorkflowRootOnStart`), so it is part of the first step, not of the later
+component libraries. Needed for interchange: `Workflow::new`, its lifecycle state read from the
+backend, and the registration of the root with its four child maps (callbacks, Nexus operations,
+incoming signals, updates), so that the nodes load. Mutable state then calls
+`add_incoming_signal_event`, `update_incoming_signal_event`, `has_incoming_signal_event`,
+`set_callback_attachment_event_reference_event_id`, and, once the callback library exists,
+`add_completion_callbacks`, `add_update_completion_callbacks`, `reject_update`,
+`process_update_callbacks`, `process_all_update_close_callbacks` and `process_close_callbacks`.
+Until then a run whose tree holds callbacks or Nexus operations is refused.
+
+**HSM** (`hsm/tree.go`, `hsm/registry.go`). The nodes are a field of the execution info
+(`sub_state_machines_by_type`), which is `Stored`. So the tree keeps only its cache, the dirty flags
+and the operation log, and works on `&mut` that map; it must not hold a copy of the nodes. Mutable
+state needs:
+
+| Method | Called |
+|---|---|
+| `is_dirty`, `op_log` (compacted), `clear_transaction_state` | closing: tasks, tombstones of deleted nodes |
+| `child(path)`, `walk`, node data, transitions, `Collection` | stamping transitions, refresh, callbacks |
+| `InternalRepr`, `InvalidateCache` | replication writes nodes directly, see `applyUpdatesToStateMachineNodes` |
+| Registry: machines, task serializers, event definitions (`Apply`, `CherryPick`) | rebuild applies events of unknown types through them; closing serializes tasks |
+
+A task offers type, deadline, destination, `validate(ref, node)`; a machine offers `regenerate_tasks`.
+Its backend is a subset of the one above plus the workflow type. The timer groups
+(`state_machine_timers.go`) and `generateSubStateMachineTask` stay in `temporal-history`.
+
+M6 connects both when they are on main; the refusals are the uses of `Error::NotPorted` in
+`workflow/mutable_state`. Useful to land first: the tree with `from_db`, `snapshot`,
+`prepare_close`, `finish_close` and the workflow root. That alone lets Rust load runs that Go wrote.
+
 ### Open tests
 
 - When M3's crate is on main: a record with unknown fields survives a full read, change and write of
