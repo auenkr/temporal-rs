@@ -39,7 +39,7 @@ A branch needs a complete green run of its own first. If main moved after that r
    indirectly. Changes to `rust/Cargo.toml`, the toolchain, `.github/`, `evals/`, `temporal-proto` or
    `temporal-server` never count as independent. Changes under `doc/` always do. Exception: a workflow
    file that tests only one component (`membership-interop.yml`, `persistence.yml`, `matching.yml`,
-   `common-compat.yml`) counts as part of the crates it tests. `ci.yml`, `evals.yml` and `lock.yml`
+   `common-compat.yml`, `validation.yml`) counts as part of the crates it tests. `ci.yml`, `evals.yml` and `lock.yml`
    stay shared.
 3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it. If the two sides are
    independent (rule 2) and the new lock file only adds packages compared with main, land as soon as

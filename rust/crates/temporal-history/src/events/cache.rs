@@ -50,6 +50,15 @@ pub trait HistoryReader: Send + Sync {
         min_event_id: i64,
         max_event_id: i64,
     ) -> Result<Vec<HistoryEvent>>;
+
+    /// The last batch before `max_event_id` (`ReadHistoryBranchReverse` with a page size of 1).
+    async fn read_last_history_batch(
+        &self,
+        shard_id: i32,
+        branch_token: &[u8],
+        max_event_id: i64,
+        last_first_transaction_id: i64,
+    ) -> Result<Vec<HistoryEvent>>;
 }
 
 /// Shared by a shard or by all shards of a host, depending on the configuration.
@@ -108,6 +117,10 @@ impl EventCache {
         Ok(event)
     }
 
+    pub fn reader(&self) -> &dyn HistoryReader {
+        &*self.reader
+    }
+
     /// Ignores incomplete keys, which would mix up events of different workflows.
     pub fn put(&self, key: EventKey, event: Arc<HistoryEvent>) {
         if key.is_valid() {
@@ -156,6 +169,16 @@ mod tests {
                 .filter(|event| range.contains(&event.event_id))
                 .cloned()
                 .collect())
+        }
+
+        async fn read_last_history_batch(
+            &self,
+            _: i32,
+            _: &[u8],
+            _: i64,
+            _: i64,
+        ) -> Result<Vec<HistoryEvent>> {
+            panic!("the cache does not read backwards");
         }
     }
 

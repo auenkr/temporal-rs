@@ -1,3 +1,11 @@
+mod chain;
+mod changes;
+mod close;
+mod pending;
+mod rebuild;
+mod state_sync;
+mod transaction;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -13,6 +21,9 @@ use temporal_proto::temporal::api::workflowservice::v1::{
 };
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    NamespaceConfig, NamespaceDetail, NamespaceInfo,
+};
 
 use super::*;
 use crate::shared::search_attributes::{self as attributes, decode_keyword_list};
@@ -26,12 +37,14 @@ const NOW: Time = match Time::from_timestamp(1_700_000_000, 0) {
 #[derive(Default)]
 struct TestShard {
     clock: AtomicI64,
+    /// How long the test runs.
+    seconds: AtomicI64,
     memory_tasks: Mutex<Vec<Task>>,
 }
 
 impl Shard for TestShard {
     fn now(&self) -> Time {
-        NOW
+        NOW + chrono::Duration::seconds(self.seconds.load(Ordering::SeqCst))
     }
 
     fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>> {
@@ -58,6 +71,33 @@ impl Shard for TestShard {
 
     fn cache_event(&self, _: &WorkflowKey, _: &HistoryEvent) {}
 
+    fn current_cluster_name(&self) -> String {
+        "active".to_owned()
+    }
+
+    fn cluster_name_for_failover_version(&self, _: bool, version: i64) -> String {
+        let cluster = if version % 10 == 2 {
+            "standby"
+        } else {
+            "active"
+        };
+        cluster.to_owned()
+    }
+
+    fn is_version_from_same_cluster(&self, a: i64, b: i64) -> bool {
+        (a - b) % 10 == 0
+    }
+
+    fn new_history_branch(
+        &self,
+        workflow: &WorkflowKey,
+        _: Duration,
+        _: Duration,
+        _: Duration,
+    ) -> Result<Bytes> {
+        Ok(format!("branch of {}", workflow.run_id).into())
+    }
+
     fn random(&self) -> f64 {
         0.0
     }
@@ -78,15 +118,32 @@ fn queue(name: &str) -> TaskQueue {
     }
 }
 
+fn namespace_detail() -> NamespaceDetail {
+    NamespaceDetail {
+        info: Some(NamespaceInfo {
+            id: "namespace-id".to_owned(),
+            name: "namespace".to_owned(),
+            ..Default::default()
+        }),
+        config: Some(NamespaceConfig {
+            retention: Some(to_proto_duration(Duration::HOUR)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// A started run without a workflow task.
 fn started_run(settings: Settings) -> (MutableState, HistoryEvent, Arc<TestShard>) {
+    started_run_in(Namespace::new(namespace_detail(), false, 0), settings)
+}
+
+fn started_run_in(
+    namespace: Namespace,
+    settings: Settings,
+) -> (MutableState, HistoryEvent, Arc<TestShard>) {
     let shard = Arc::new(TestShard::default());
-    let namespace = Arc::new(Namespace {
-        id: "namespace-id".to_owned(),
-        name: "namespace".to_owned(),
-        retention: Duration::HOUR,
-        ..Default::default()
-    });
+    let namespace = Arc::new(namespace);
     let execution = execution();
     let mut state = MutableState::new(
         Arc::clone(&shard) as Arc<dyn Shard>,
@@ -178,6 +235,13 @@ fn assert_size(state: &MutableState) {
 
 fn schedule(state: &mut MutableState, kind: WorkflowTaskType) -> WorkflowTask {
     state.add_workflow_task_scheduled(false, kind).unwrap()
+}
+
+/// Writes an event that came from outside of a workflow task, and returns its ID.
+fn flush(state: &mut MutableState, event: &HistoryEvent) -> i64 {
+    assert_eq!(event.event_id, BUFFERED_EVENT_ID);
+    state.flush_buffered_events();
+    state.next_event_id() - 1
 }
 
 fn timers(state: &MutableState) -> usize {
