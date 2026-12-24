@@ -18,6 +18,7 @@ use bytes::Bytes;
 use prost::Message;
 use serde::{Deserialize, Deserializer};
 use temporal_common::error::ServiceError;
+use temporal_history::constants::BUFFERED_EVENT_ID;
 use temporal_history::error::{Error, NamespaceKey, Result};
 use temporal_history::tasks::{Category, CategoryType, Key, Task, WorkflowKey, serialization};
 use temporal_history::time::{Duration, Time, from_proto_timestamp};
@@ -550,7 +551,15 @@ impl Replay {
         };
         match (&step.error, outcome) {
             (None, Ok(outcome)) => {
-                let event = step.event.as_ref().map(Blob::decode::<HistoryEvent>);
+                let mut event = step.event.as_ref().map(Blob::decode::<HistoryEvent>);
+                // Pausing fails the workflow task, which flushes the event out of the buffer. Go's
+                // caller sees that through its pointer to the event.
+                if step.op == "pause_workflow"
+                    && let (Some(go), Some(rust)) = (&mut event, &outcome.event)
+                    && rust.event_id == BUFFERED_EVENT_ID
+                {
+                    go.event_id = BUFFERED_EVENT_ID;
+                }
                 differences.compare("event", &event, &outcome.event);
                 differences.compare("result", &step.result, &outcome.result);
                 if step.op != "new" {
@@ -728,8 +737,14 @@ impl Replay {
             "signal" => state
                 .add_workflow_execution_signaled(step.required(0), step.rest(1))?
                 .into(),
-            "add_signal_request" => state.add_signal_requested(&step.s[0]).into(),
-            "delete_signal_request" => state.delete_signal_requested(&step.s[0]).into(),
+            "add_signal_request" => {
+                state.add_signal_requested(&step.s[0]);
+                ().into()
+            }
+            "delete_signal_request" => {
+                state.delete_signal_requested(&step.s[0]);
+                ().into()
+            }
             "request_cancel" => state
                 .add_workflow_execution_cancel_requested(step.required(0))?
                 .into(),
