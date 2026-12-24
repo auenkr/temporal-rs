@@ -91,7 +91,7 @@ impl Engine {
         let namespace = queues.namespaces.by_id(p.namespace_id()).await?;
         let mut was_forwarded = false;
         let version = loop {
-            let route = m.route(&info, forward.as_ref())?;
+            let route = m.route(&info, forward.as_ref()).await?;
             let dispatch = m.physical(route.queues.dispatch.clone()).await?;
             m.count_without_poller(crate::clock::unix_nanos(queues.time.as_ref()));
             if !namespace.is_active_in(&queues.current_cluster) {

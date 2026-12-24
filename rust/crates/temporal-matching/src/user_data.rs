@@ -172,7 +172,8 @@ pub struct UserDataManager {
     parts: UserDataParts,
     timing: Timing,
     is_owner: bool,
-    /// Held by the owner while it updates or refreshes the data. Readers do not need it.
+    /// Held by the owner while it updates or refreshes the data. Requests wait for it, see
+    /// [`Self::latest_user_data`].
     updates: tokio::sync::Mutex<()>,
     user_data: watch::Sender<UserDataState>,
     /// Set after the first attempt to get the data.
@@ -259,6 +260,14 @@ impl UserDataManager {
             return Err(task_queue_closed());
         }
         Ok(state.data.clone())
+    }
+
+    /// Like [`Self::user_data`], but waits if the owner is just updating or refreshing the data. Requests
+    /// need this: a task that is added while a version becomes current goes to that version. In Go all
+    /// readers wait, because the lock of the data is held meanwhile.
+    pub async fn latest_user_data(&self) -> Result<UserData> {
+        let _updates = self.updates.lock().await;
+        self.user_data()
     }
 
     /// To wait for changes of the user data. Go calls a function instead.
@@ -589,6 +598,13 @@ impl UserDataManager {
 
         let mut user_data = self.user_data.subscribe();
         let mut merged = self.merged.subscribe();
+        // The result is checked below. The update may take longer than the caller waits.
+        tokio::select! {
+            biased;
+            _ = self.latest_user_data() => {}
+            _ = context.ended() => return Ok(GetTaskQueueUserDataResponse::default()),
+            () = sleep_until(end) => return Ok(GetTaskQueueUserDataResponse::default()),
+        }
         loop {
             let state = user_data.borrow_and_update().clone();
             let ephemeral = merged.borrow_and_update().clone();
