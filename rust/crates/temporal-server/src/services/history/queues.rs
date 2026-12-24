@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
-use temporal_dynamicconfig::{Collection, keys};
+use temporal_dynamicconfig::{Collection, Global, Property, keys};
 use temporal_history::error::Error;
 use temporal_history::queues::{
     ActiveCluster, ActiveStandbyExecutor, DlqErrorRules, DlqOptions, DlqWriter, Executable,
