@@ -42,6 +42,12 @@ returns an error and should retry. `WorkerPlan` applies the per-namespace SDK de
 multiplies concurrent poller and execution limits by the local allocation. Activity rates are
 not multiplied. The Go overlay compares 5,850 placements on rings of 1 to 12 hosts.
 
+Go keeps a worker start reservation through startup retries and changes to the enabled
+components. It releases that reservation and resets retry backoff when the namespace no
+longer needs a local worker. Startup errors and a fatal NamespaceNotFound during polling
+are retryable. Other fatal SDK errors wait for a later refresh. The lifecycle test uses
+a burst of one token with a 100 second refill interval to catch erroneous reservations.
+
 ## What still needs an SDK runtime
 
 - `service/worker/worker.go` starts the default system worker and dedicated workflow and activity

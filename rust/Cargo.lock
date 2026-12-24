@@ -3282,6 +3282,7 @@ dependencies = [
 name = "temporal-worker"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "prost",
  "temporal-common",
  "temporal-dynamicconfig",
@@ -3291,6 +3292,9 @@ dependencies = [
  "temporal-searchattribute",
  "temporal-worker-versioning",
  "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
