@@ -763,3 +763,9 @@ aliases are absent. HTTP namespace swaps check a typed NamespaceNotFoundFailure
 alongside the successful aliases. Unknown Any types are skipped in the gateway.
 Other remaining gaps include HTTP shorthand, TLS, Nexus, OpenAPI, remote
 namespace restore, replication streams and namespace DLQ execution.
+
+Run 51597880163 verified Rust deployment creation and Go replay including
+the conflict token and typed HTTP error. In 51598608624 both the version
+and parent state matched, but replay caused the deployment to continue as
+new, changing Admin visibility from four executions to five. Use a separate
+deployment namespace so exact Admin list and count comparisons remain valid.

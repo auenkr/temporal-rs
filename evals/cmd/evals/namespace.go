@@ -50,6 +50,7 @@ func namespaceSmoke() (err error) {
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
 	var goID, rustID, deprecatedID string
 	deprecatedName := goName + "-deprecated"
+	deploymentName := goName + "-deployments"
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
 	var deployment deploymentState
@@ -111,10 +112,16 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return err
 				}
+				// Deployment updates can continue as new. Keep those changing visibility rows
+				// out of the namespaces used for exact Admin list and count comparisons.
+				_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: deploymentName, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if i == 1 {
-				deployment, err = deploymentSmoke(ctx, client, rustName)
+				deployment, err = deploymentSmoke(ctx, client, deploymentName)
 				if err != nil {
 					return fmt.Errorf("create deployment through Rust: %w", err)
 				}
@@ -164,7 +171,7 @@ func namespaceSmoke() (err error) {
 				return err
 			}
 			if i == 2 {
-				replayed, err := deploymentSmoke(ctx, client, rustName)
+				replayed, err := deploymentSmoke(ctx, client, deploymentName)
 				if err != nil {
 					return fmt.Errorf("replay deployment through Go: %w", err)
 				}
