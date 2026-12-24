@@ -1751,12 +1751,15 @@ async fn run_workflow(with_activity: bool) {
         )),
         ..Default::default()
     };
-    let wait = Box::pin(api.get_mutable_state(api::GetMutableStateRequest {
-        namespace_id: LOCAL_NS.into(),
-        execution: Some(execution.clone()),
-        expected_next_event_id: token.started_event_id + 1,
-        ..Default::default()
-    }, None));
+    let wait = Box::pin(api.get_mutable_state(
+        api::GetMutableStateRequest {
+            namespace_id: LOCAL_NS.into(),
+            execution: Some(execution.clone()),
+            expected_next_event_id: token.started_event_id + 1,
+            ..Default::default()
+        },
+        None,
+    ));
     let finish = Box::pin(api.respond_workflow_task_completed(
         token,
         api::RespondWorkflowTaskCompletedRequest {
