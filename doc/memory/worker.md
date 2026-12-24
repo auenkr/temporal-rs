@@ -305,3 +305,17 @@ are still missing. The isolated eval exercises an empty deployment only.
 The four-run manager handoff passed in Actions 51581273578. The extended case
 starts on Rust, decodes the initial memo with Go and sends force-continue-as-new
 with a manager override. Go must see that state before the original update sequence.
+
+The five-run handoff and service schedule swap passed on the History integration
+in Actions 51587548500. The standard cluster comparison still runs the Go worker.
+The deployment handoff uses an isolated queue and the service schedule swap
+requires the worker-batch feature.
+
+For the remaining deployment workflows use the 12 run directories under
+go/service/worker/workerdeployment/replaytester/testdata/v{0,1,2}. The two JSON
+files directly under workerdeployment/testdata are memo fixtures. Go's
+replaytester/replay_test.go runs each implementation version against its own and
+older histories, with both values of the demotion signal setting, a 100-version
+limit, five-minute refresh and three-minute grace. The version workflow receives
+no live version getter on replay. Read the recorded value. Keep the update
+context on commands inside handlers so they retain the update event group.

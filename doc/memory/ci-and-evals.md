@@ -40,7 +40,7 @@ Runs on `main` check everything. Runs on other branches compare the branch with 
 - everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
 
 Worker pushes use `worker-components.yml` to select Matching, Membership,
-Validation, Persistence and (on m2 branches only) Common. The selector reads
+Validation, Persistence, Worker compatibility and (on m2 branches only) Common. The selector reads
 the crate lists from those workflows and runs affected.py's merge-base
 analysis once. It calls the selected workflows at the event SHA. Only an
 explicit false from a successful selector skips a component. Unknown crate
@@ -163,3 +163,15 @@ has its own schema. The Linux harness checks /proc/PID/exe with os.SameFile
 after readiness and records executable and PID. The workflow verifies those
 records against the expected binaries. An empty registry explicitly reports
 zero production swaps and skips the combined candidate.
+
+### Worker compatibility selection
+
+The old path list missed main 322ae5ed even though the workflow builds
+temporal-server with worker-batch. Run both jobs on every non-documentation
+push to main and on manual dispatch. Worker branches select temporal-worker
+and temporal-server with their transitive dependencies, including optional
+SDK dependencies. Any eval change also selects Worker compatibility because
+the Go overlays use the shared cluster, CLI, configuration and schema scripts.
+The Actions selector test checks the repository manifests and a synthetic
+two-hop dependency. Look under Worker components for the sdk and compare
+jobs on worker pushes. Manual dispatch stays independent.

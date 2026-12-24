@@ -73,7 +73,7 @@ impl Engine {
         // lock of the user data. Here the update starts over if the data has changed meanwhile.
         let mut in_use = BTreeMap::new();
         loop {
-            let current = manager.user_data.user_data()?;
+            let current = manager.user_data.latest_user_data().await?;
             let current = current.as_ref().and_then(|d| d.data.clone());
             for build_id in removed_build_ids(&current.unwrap_or_default(), &incoming) {
                 if in_use.contains_key(&build_id) {
