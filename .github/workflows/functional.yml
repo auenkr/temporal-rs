@@ -50,6 +50,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           git -C go apply ../evals/functional/onebox.patch
           cp evals/functional/external.go.in go/tests/testcore/external.go
+          python3 evals/functional/timing.sed.py go
           cd go
           go vet -tags disable_grpc_modules,test_dep ./tests/testcore
           CGO_ENABLED=0 go test -c -tags disable_grpc_modules,test_dep -o "$RUNNER_TEMP/bin/functional.test" ./tests
