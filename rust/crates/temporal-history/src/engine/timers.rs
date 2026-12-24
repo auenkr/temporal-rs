@@ -115,7 +115,7 @@ impl WorkflowApi {
     }
 
     /// Writes the end of the run, then tells the callers that wait for its updates.
-    async fn close(
+    pub(super) async fn close(
         &self,
         shard: &Arc<dyn ShardContext>,
         lease: Lease,

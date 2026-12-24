@@ -6,8 +6,9 @@ use crate::queues::TaskError;
 use crate::queues::convert::is_task_acked;
 use crate::shard::{AddTasksRequest, DeleteWorkflowExecution};
 use crate::tasks::{Category, DeleteStage, Task, TaskKind};
-use crate::time::{EPOCH, time_value};
+use crate::time::{EPOCH, ZERO, time_value};
 use crate::workflow::event_loader::is_not_found;
+use crate::workflow::update::AbortReason;
 use temporal_dynamicconfig::keys::{
     TRANSFER_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE, VISIBILITY_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE,
 };
@@ -53,6 +54,68 @@ impl WorkflowApi {
             .acquire_run(shard.as_ref(), key.clone(), archetype_id, Priority::Low)
             .await?
             .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+            .await
+    }
+
+    /// Terminates a running workflow and deletes it when its close task runs. Closed runs, and all
+    /// runs in a standby cluster, get a deletion task.
+    pub async fn delete_workflow_execution(
+        &self,
+        req: api::DeleteWorkflowExecutionRequest,
+    ) -> Result<api::DeleteWorkflowExecutionResponse> {
+        let shard = self.shard()?;
+        let archetype_id = workflow_archetype_id();
+        let target = key(req.namespace_id, req.workflow_execution)?;
+        let mut lease = self.any_run(&shard, &target, archetype_id).await?;
+        let state = lease.state().expect("loaded");
+        if state.is_running() {
+            if req.closed_workflow_only {
+                lease.release()?;
+                return Ok(api::DeleteWorkflowExecutionResponse {});
+            }
+            if state.namespace().active_cluster_name() == shard.current_cluster_name() {
+                state.terminate_workflow(
+                    "Delete workflow execution",
+                    None,
+                    "history-service",
+                    true,
+                    Vec::new(),
+                )?;
+                self.close_terminated(&shard, lease).await?;
+                return Ok(api::DeleteWorkflowExecutionResponse {});
+            }
+        }
+        let task = Task {
+            workflow_key: state.workflow_key(),
+            // The shard sets both.
+            visibility_time: ZERO,
+            task_id: 0,
+            kind: TaskKind::DeleteExecution {
+                archetype_id,
+                stage: DeleteStage::default(),
+            },
+        };
+        // The write leaves the run as it is, so its lease can end first.
+        lease.release()?;
+        shard
+            .add_tasks(AddTasksRequest {
+                namespace_id: task.workflow_key.namespace_id.clone(),
+                workflow_id: task.workflow_key.workflow_id.clone(),
+                archetype_id,
+                tasks: [(Category::TRANSFER, vec![task])].into(),
+            })
+            .await?;
+        Ok(api::DeleteWorkflowExecutionResponse {})
+    }
+
+    /// Writes a termination and tells the callers that wait for updates of the run.
+    pub(super) async fn close_terminated(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        lease: Lease,
+    ) -> Result<()> {
+        let write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
+        self.close(shard, lease, write, AbortReason::WorkflowCompleted)
             .await
     }
 

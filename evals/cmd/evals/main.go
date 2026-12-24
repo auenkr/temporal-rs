@@ -165,6 +165,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
 		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "retention" {
+		selected = []scenarios.Scenario{scenarios.Retention}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
 	}
@@ -178,7 +181,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
 			continue
 		}
-		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new") && scenario.Name != focus {
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new" || focus == "queue_executors") && scenario.Name != focus {
 			continue
 		}
 		n := iterations
@@ -213,6 +216,9 @@ func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "retention" {
+		dynamicConfig, err = filepath.Abs("config/retention.yaml")
 	}
 	if err != nil {
 		return nil, err

@@ -350,3 +350,40 @@ async fn retention_deletes_the_run() {
         )
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_running_workflow_is_terminated_and_then_deleted() {
+    let run = Run::start(|_| {}).await;
+    let request = |closed_workflow_only| api::DeleteWorkflowExecutionRequest {
+        namespace_id: LOCAL_NS.into(),
+        workflow_execution: Some(run.execution.clone()),
+        closed_workflow_only,
+    };
+    let before = run.events().await;
+    let delete = run.api.delete_workflow_execution(request(true));
+    delete.await.unwrap();
+    assert_eq!(run.events().await, before);
+
+    let delete = run.api.delete_workflow_execution(request(false));
+    delete.await.unwrap();
+    assert_eq!(
+        run.events().await.last(),
+        Some(&EventType::WorkflowExecutionTerminated)
+    );
+    run.task(Category::TRANSFER, |kind| {
+        matches!(
+            kind,
+            TaskKind::CloseExecution {
+                delete_after_close: true,
+                ..
+            }
+        )
+    });
+
+    // Now it is closed, so it gets a task of its own.
+    let delete = run.api.delete_workflow_execution(request(false));
+    delete.await.unwrap();
+    run.task(Category::TRANSFER, |kind| {
+        matches!(kind, TaskKind::DeleteExecution { .. })
+    });
+}

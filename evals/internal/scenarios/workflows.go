@@ -31,6 +31,10 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(continueWorkflow)
 	w.RegisterWorkflow(cancelWorkflow)
 	w.RegisterWorkflow(phasedWorkflow)
+	w.RegisterWorkflow(timeoutsWorkflow)
+	w.RegisterActivity(slowFirstAttempt)
+	w.RegisterWorkflow(externalWorkflow)
+	w.RegisterWorkflow(externalTarget)
 }
 
 func echo(_ context.Context, value string) (string, error) {

@@ -474,7 +474,7 @@ impl WorkflowApi {
             false,
             terminate.links,
         )?;
-        persist(lease, shard.as_ref()).await?;
+        self.close_terminated(&shard, lease).await?;
         Ok(api::TerminateWorkflowExecutionResponse {})
     }
 

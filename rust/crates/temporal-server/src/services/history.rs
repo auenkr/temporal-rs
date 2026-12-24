@@ -133,6 +133,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let (workers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
+    let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
+    let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
+    let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
     let update_config = shared.dynamic_config.clone();
     let archival = ArchivalMetadata::new(
         dynamic,
@@ -155,6 +158,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let chasm = chasm.clone();
             let on_start = on_start.clone();
             let archival = archival.clone();
+            let archive_delay = archive_delay.clone();
+            let retention_jitter = retention_jitter.clone();
+            let execution_timer = execution_timer.clone();
             WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
@@ -162,6 +168,9 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
                     history_archival_configured: archival.history.is_enabled(),
                     visibility_archival_configured: archival.visibility.is_enabled(),
+                    archival_processor_archive_delay: archive_delay.get(),
+                    retention_timer_jitter_duration: retention_jitter.get(),
+                    enable_workflow_execution_timeout_timer: execution_timer.get(),
                     ..Default::default()
                 }
             })
