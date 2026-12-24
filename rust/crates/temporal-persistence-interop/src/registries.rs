@@ -20,6 +20,7 @@ use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory};
 use temporal_persistence::store::DataStoreFactory;
 use temporal_persistence::{PersistenceError, Result};
 use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+use temporal_proto::temporal::server::api::persistence;
 use temporal_searchattribute::{
     CachedManager, ClusterMetadataStore as _, Manager as _, Provider as _, TypeMap,
     VersionedClusterMetadata,
@@ -203,8 +204,9 @@ impl Registries {
 
     /// Saves metadata that the caller read before, so that it can be too old.
     async fn save_version(&self, a: Go<'_>) -> Result<Value> {
+        let metadata = a.message::<persistence::v1::ClusterMetadata>("ClusterMetadata");
         let metadata = VersionedClusterMetadata {
-            metadata: a.message("ClusterMetadata").into_message(),
+            metadata: metadata.into_message(),
             version: a.i64("Version"),
         };
         let caller = CallerInfo::system(caller_type::OPERATOR);

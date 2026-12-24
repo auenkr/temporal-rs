@@ -147,7 +147,8 @@ mod tests {
     use temporal_persistence::sql::SqlFactory;
     use temporal_proto::temporal::api::namespace::v1::BadBinaries;
     use temporal_proto::temporal::server::api::persistence::v1::{
-        ClusterMetadata, NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
+        ClusterMetadata, NamespaceConfig, NamespaceDetail, NamespaceInfo,
+        NamespaceReplicationConfig,
     };
 
     use super::*;
