@@ -263,11 +263,12 @@ impl Route {
                 routing_update_time: now,
                 ..Default::default()
             };
+            let mut signal = false;
             if demoting {
                 r.current_version = self.key.clone();
                 r.current_deployment_version = None;
                 r.current_version_changed_time = now;
-                demotion_mode(ctx)?;
+                signal = demotion_mode(ctx)?;
             } else if let Some(p) = self.percentage {
                 if r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
@@ -292,8 +293,11 @@ impl Route {
                 update.current_since_time = now;
             }
             update.routing_config = Some(r.clone());
-            let mut summary =
-                sync(ctx, state, name, &key, build, update, r.revision_number).await?;
+            let mut summary = if signal {
+                signal_demotion(ctx,state,&key,build,&r).await?
+            } else {
+                sync(ctx, state, name, &key, build, update, r.revision_number).await?
+            };
             if !demoting && self.percentage.is_none() {
                 summary.drainage_status = 0;
                 summary.drainage_info = Some(VersionDrainageInfo {
@@ -321,10 +325,9 @@ impl Route {
     }
 }
 
-fn demotion_mode(ctx: &Context) -> Result<(), Error> {
-    if ctx.get_version("commit-routing-first", -1, 0) >= 0
-        && ctx.get_version("version-demotion-signal-dynamic-config", -1, 0) >= 0
-    {
+fn demotion_mode(ctx: &Context) -> Result<bool, Error> {
+    if ctx.get_version("commit-routing-first", -1, 0) < 0 {return Ok(false);}
+    if ctx.get_version("version-demotion-signal-dynamic-config", -1, 0) < 0 {return Ok(true);}
         let mode = ctx.mutable_side_effect(
             "version-demotion-signal-enabled",
             || false,
@@ -336,11 +339,43 @@ fn demotion_mode(ctx: &Context) -> Result<(), Error> {
                     == Some(new)
             },
         );
-        if value::from_json::<bool>(value::first(Some(&mode))).unwrap_or(true) {
-            return Err(unsupported());
-        }
+    value::from_json(value::first(Some(&mode))).map_err(|_|unsupported())
+}
+
+async fn signal_demotion(ctx:&Context,state:&Shared,key:&str,build:String,routing:&RoutingConfig)->Result<WorkerDeploymentVersionSummary,Error>{
+    use temporal_proto::temporal::{api::enums::v1::VersionDrainageStatus,server::api::deployment::v1::DemoteVersionSignalArgs};
+    use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
+    let id=versions::from_string_v31(key).map_err(|_|unsupported())?.ok_or_else(unsupported)?;
+    let target=format!("{WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX}:{}",versions::to_string_v32(Some(&id)));
+    let revision=routing.revision_number;
+    {
+        let mut s=read(state);
+        s.data.routing_config=Some(routing.clone());
+        s.data.propagating_revisions.entry(build.clone()).or_default().revision_numbers.push(revision);
     }
-    Ok(())
+    let args=DemoteVersionSignalArgs{routing_config:Some(routing.clone())};
+    if let Err(error)=ctx.signal_workflow(&target,"","demote-version",[value::message(&args)]).get().await{
+        tracing::error!(?error,"could not signal demotion");
+        untrack(state,&build,revision);
+    }
+    let mut summary=read(state).data.versions.get(key).cloned().ok_or_else(unsupported)?;
+    let now=routing.current_version_changed_time;
+    summary.status=Status::Draining as i32;
+    summary.current_since_time=None;
+    summary.ramping_since_time=None;
+    summary.last_deactivation_time=now;
+    summary.routing_update_time=now;
+    summary.drainage_status=VersionDrainageStatus::Draining as i32;
+    summary.drainage_info=Some(VersionDrainageInfo{status:summary.drainage_status,last_checked_time:now,last_changed_time:now});
+    Ok(summary)
+}
+
+fn untrack(state:&Shared,build:&str,revision:i64){
+    let mut s=read(state);
+    if let Some(revs)=s.data.propagating_revisions.get_mut(build){
+        revs.revision_numbers.retain(|v|*v!=revision);
+        if revs.revision_numbers.is_empty(){s.data.propagating_revisions.remove(build);}
+    }
 }
 
 async fn sync(
@@ -379,13 +414,7 @@ async fn sync(
             res.summary.ok_or_else(unsupported)
         });
     if result.is_err() {
-        let mut s = read(state);
-        if let Some(revs) = s.data.propagating_revisions.get_mut(&build) {
-            revs.revision_numbers.retain(|v| *v != revision);
-            if revs.revision_numbers.is_empty() {
-                s.data.propagating_revisions.remove(&build);
-            }
-        }
+        untrack(state,&build,revision);
     }
     result
 }
@@ -499,7 +528,7 @@ async fn delete(
     let version = versions::external_from_string_v31(&args.version).ok_or_else(unsupported)?;
     let seed = format!(
         "{}:{}:{}",
-        ctx.info().current_run_id,
+        ctx.info().original_run_id,
         ctx.update_info().ok_or_else(unsupported)?.id,
         args.version
     );

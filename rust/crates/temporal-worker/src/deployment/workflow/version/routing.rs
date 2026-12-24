@@ -11,12 +11,10 @@ pub(super) fn target(data: &VersionLocalState, routing: &RoutingConfig) -> Resul
         Ok(Status::Current)
     } else if routing.ramping_deployment_version == version {
         Ok(Status::Ramping)
+    } else if data.current_since_time.is_some() || data.ramping_since_time.is_some() {
+        Ok(Status::Draining)
     } else {
-        if data.current_since_time.is_some() || data.ramping_since_time.is_some() {
-            Ok(Status::Draining)
-        } else {
-            Err(unsupported("routing unrelated to inactive version"))
-        }
+        Err(unsupported("routing unrelated to inactive version"))
     }
 }
 
