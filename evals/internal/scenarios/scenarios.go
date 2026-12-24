@@ -669,7 +669,7 @@ func restartWorker(ctx context.Context, e *Env) error {
 		if job.State != enumspb.BATCH_OPERATION_STATE_COMPLETED || job.Query != filter || job.CompleteOperationCount != 1 || job.FailureOperationCount != 0 || job.TotalOperationCount != 1 {
 			return fmt.Errorf("unexpected completed batch: %v", job)
 		}
-		return nil
+		return CheckBatchWire(ctx, e.Client, jobID, 1)
 	})
 }
 
