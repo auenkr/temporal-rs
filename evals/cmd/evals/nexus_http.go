@@ -10,11 +10,13 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type nexusHTTPResult struct {
@@ -157,4 +159,51 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 		return nil, fmt.Errorf("expected exactly one Nexus completion, got %d", count)
 	}
 	return results, nil
+}
+
+// Issue both tokens with Go and keep the databases and workflow runs intact
+// while replacing History and Frontend with their production Rust binaries.
+func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
+	ns := "http-" + uuid.NewString()
+	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})
+	if err != nil {
+		return err
+	}
+	defer sdk.Close()
+	wf := sdk.WorkflowService()
+	if _, err := wf.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+		Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+	}); err != nil {
+		return err
+	}
+	pending, err := prepareHTTPCompletions(ctx, ns)
+	if err != nil {
+		return err
+	}
+	want, err := pending[0].complete(ctx, wf, ns, true)
+	if err != nil {
+		return err
+	}
+	if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+		return err
+	}
+	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
+		return err
+	}
+	reconnected, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+	if err != nil {
+		return err
+	}
+	defer reconnected.Close()
+	got, err := pending[1].complete(ctx, reconnected.WorkflowService(), ns, false)
+	if err != nil {
+		return err
+	}
+	for i := range want {
+		if want[i] != got[i] {
+			return fmt.Errorf("HTTP completion %d Go %+v Rust %+v", i, want[i], got[i])
+		}
+	}
+	fmt.Println("Rust Frontend and History completed the Go-issued callback exactly once")
+	return nil
 }

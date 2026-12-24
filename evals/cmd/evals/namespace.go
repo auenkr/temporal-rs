@@ -47,6 +47,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("NEXUS_HISTORY_SWAP") == "true" {
+		return nexusHistorySwap(ctx, c)
+	}
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
 	var goID, rustID, deprecatedID string
 	deprecatedName := goName + "-deprecated"
