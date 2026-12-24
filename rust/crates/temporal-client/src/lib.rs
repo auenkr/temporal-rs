@@ -105,9 +105,9 @@ pub trait HistoryClient:
 
 impl<T> HistoryClient for T where
     T: HistoryService
-    + ConcurrencyService
-    + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
-    + Close
+        + ConcurrencyService
+        + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
+        + Close
 {
 }
 

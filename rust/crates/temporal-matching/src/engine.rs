@@ -317,7 +317,10 @@ impl Manager {
             let data = user_data.user_data()?;
             Ok(data.as_ref().and_then(|versioned| {
                 let per_type = &versioned.data.as_ref()?.per_type;
-                let config = per_type.get(&(TaskQueueType::Activity as i32))?.config.as_ref()?;
+                let config = per_type
+                    .get(&(TaskQueueType::Activity as i32))?
+                    .config
+                    .as_ref()?;
                 let limit = config.queue_concurrency_limit.as_ref()?.concurrency_limit?;
                 Some((limit, versioned.version))
             }))

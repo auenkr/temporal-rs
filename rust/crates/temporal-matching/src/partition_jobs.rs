@@ -168,11 +168,7 @@ impl Manager {
             .collect()
     }
 
-    async fn record_logical_backlog(
-        &self,
-        time: &dyn TimeSource,
-        recorded: &mut BTreeSet<Series>,
-    ) {
+    async fn record_logical_backlog(&self, time: &dyn TimeSource, recorded: &mut BTreeSet<Series>) {
         if self.initialized().await.is_err() {
             return;
         }
@@ -230,9 +226,7 @@ impl Manager {
 
     fn set_logical_backlog(&self, version: &str, priority: i32, count: f64, age_seconds: f64) {
         let by_build_id = self.config.breakdown_metrics_by_build_id();
-        let (deployment, build_id) = version
-            .split_once(version::DELIMITER)
-            .unwrap_or_default();
+        let (deployment, build_id) = version.split_once(version::DELIMITER).unwrap_or_default();
         let tags = [
             tags::worker_version(version, by_build_id),
             tags::worker_deployment_name(deployment, by_build_id),

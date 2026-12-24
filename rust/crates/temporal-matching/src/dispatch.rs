@@ -295,8 +295,7 @@ impl Engine {
                 hide(&mut request.worker_version_capabilities);
                 let started =
                     history.record_activity_task_started(task, request, limiters, deadline);
-                let response =
-                    crate::client::activity::poll_response(data, started.await?, None)?;
+                let response = crate::client::activity::poll_response(data, started.await?, None)?;
                 Ok(StartedTask::Activity(Box::new(response)))
             }
         }
@@ -490,10 +489,7 @@ mod tests {
                 empty(ErrorKind::ActivityStartDuringTransition),
                 Drop(DropReason::Invalid),
             ),
-            (
-                exhausted(ResourceExhaustedCause::BusyWorkflow),
-                KeepPolling,
-            ),
+            (exhausted(ResourceExhaustedCause::BusyWorkflow), KeepPolling),
             (exhausted(ResourceExhaustedCause::RpsLimit), Return),
             (
                 Error::unavailable("Namespace replication in Handover state."),
