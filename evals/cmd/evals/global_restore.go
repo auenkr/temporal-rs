@@ -17,6 +17,9 @@ import (
 	op "go.temporal.io/api/operatorservice/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -280,6 +283,10 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
+	baseline, err := restoreRejections(ctx, active, standby, name, want)
+	if err != nil {
+		return err
+	}
 	if err := standby.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
@@ -293,6 +300,13 @@ func globalRestore() (err error) {
 		return err
 	}
 	if err := check(standby); err != nil {
+		return err
+	}
+	candidate, err := restoreRejections(ctx, active, standby, name, want)
+	if err != nil {
+		return err
+	}
+	if err := compareAnswers("restore rejections", 0, baseline, candidate); err != nil {
 		return err
 	}
 	_, err = active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "via-rust"}})
@@ -377,4 +391,33 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		}
 	}
 	return nil
+}
+
+// Neither a standby nor a stale worker may supersede a completed job.
+func restoreRejections(ctx context.Context, active, standby *restoreCluster, name string, expected *op.DescribeNamespaceRestoreResponse) ([]standaloneAnswer, error) {
+	ns, err := active.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return nil, err
+	}
+	id := ns.GetNamespaceInfo().GetId()
+	_, inactive := standby.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{NamespaceId: id})
+	admin := adminservice.NewAdminServiceClient(active.conn)
+	_, stale := admin.CloseNamespaceRestore(ctx, &adminservice.CloseNamespaceRestoreRequest{
+		NamespaceId: id, RestoreId: "stale-job", State: enumspb.NAMESPACE_RESTORE_STATE_FAILED,
+	})
+	_, invalid := admin.CloseNamespaceRestore(ctx, &adminservice.CloseNamespaceRestoreRequest{
+		NamespaceId: id, RestoreId: "stale-job", State: enumspb.NAMESPACE_RESTORE_STATE_RUNNING,
+	})
+	if status.Code(inactive) != codes.FailedPrecondition || status.Code(stale) != codes.FailedPrecondition || status.Code(invalid) != codes.InvalidArgument {
+		return nil, fmt.Errorf("unexpected restore rejections: standby %v, stale %v, invalid %v", inactive, stale, invalid)
+	}
+	after, err := active.operator.DescribeNamespaceRestore(ctx, &op.DescribeNamespaceRestoreRequest{NamespaceId: id})
+	if err != nil || !proto.Equal(after, expected) {
+		return nil, fmt.Errorf("restore changed after rejected calls: %v, %v", after, err)
+	}
+	return []standaloneAnswer{
+		{name: "standby restore", err: inactive},
+		{name: "stale completion", err: stale},
+		{name: "invalid completion state", err: invalid},
+	}, nil
 }
