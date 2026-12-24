@@ -66,11 +66,13 @@ use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::persistence::{WorkflowMutation, WorkflowSnapshot};
 use crate::tasks::{Category, Key, Task, WorkflowKey};
 use crate::time::{
     Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
 };
+
+pub type WorkflowMutation = temporal_persistence::manager::execution::WorkflowMutation<Task>;
+pub type WorkflowSnapshot = temporal_persistence::manager::execution::WorkflowSnapshot<Task>;
 
 /// Request ID of a workflow task that has not started.
 const EMPTY_UUID: &str = "emptyUuid";
@@ -488,6 +490,19 @@ impl MutableState {
 
     /// Counts events that were written. Go's persistence layer does this in the execution info that
     /// it shares with mutable state.
+    pub(crate) fn record_write(&mut self, written: &crate::shard::Written) {
+        self.record_task_keys(&written.workflow_timeouts);
+        if let Some(id) = written.close_transfer_task_id {
+            self.execution_info.close_transfer_task_id = id;
+        }
+        if let Some(id) = written.close_visibility_task_id {
+            self.execution_info.close_visibility_task_id = id;
+        }
+        if let Some(history) = &written.stats.history_statistics {
+            self.add_history_size(history.size_diff as i64);
+        }
+    }
+
     pub fn add_history_size(&mut self, size: i64) {
         let stats = self.execution_info.execution_stats.get_or_insert_default();
         stats.history_size += size;

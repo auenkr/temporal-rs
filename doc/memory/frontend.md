@@ -159,11 +159,11 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 
 | RPC | Status | HTTP |
 |---|---|---|
-| RegisterNamespace | no | POST `/cluster/namespaces` |
-| DescribeNamespace | no | GET `/cluster/namespaces/{namespace}` |
-| ListNamespaces | no | GET `/cluster/namespaces` |
+| RegisterNamespace | partial | POST `/cluster/namespaces` |
+| DescribeNamespace | partial | GET `/cluster/namespaces/{namespace}` |
+| ListNamespaces | partial | GET `/cluster/namespaces` |
 | UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
-| DeprecateNamespace | no |  |
+| DeprecateNamespace | partial |  |
 | StartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
 | ExecuteMultiOperation | yes |  |
 | GetWorkflowExecutionHistory | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history` |
@@ -369,3 +369,22 @@ crate dependency. Its eval wrapper requires the Go registry, cluster metadata
 and search attribute comparisons to pass on each database.
 The uncommitted namespace RPC work from the m5-namespaces checkout is preserved
 separately on worker/m5-namespaces-snapshot for follow-up.
+
+### Namespace RPC follow-up
+
+Register, describe, list and deprecate are routed via WorkflowHandler::with_namespaces.
+Update, restore and workflow rule modules were absent from the recovered checkout.
+The server's services::frontend::workflow_service constructor wraps WorkflowService
+with Intercepted, publishes health and selects the public or internode listener.
+It still needs production history, matching, replication, archival and visibility
+dependencies before adding frontend to IMPLEMENTED. Operator, admin and HTTP
+endpoints are not registered by this constructor.
+
+### Namespace interoperability fixture
+
+The namespace-smoke workflow starts Go matching, history, frontend and worker,
+registers a namespace, swaps the frontend to the Rust namespace_frontend example,
+then returns to Go. The example uses the server startup, auth chain and SQL
+namespace handler. Only local namespace operations are exposed. The fixture
+checks all four health services during the Rust phase and Go AdminService
+membership before and after it. It does not establish full frontend support.

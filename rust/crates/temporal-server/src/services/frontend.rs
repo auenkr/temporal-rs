@@ -1,0 +1,190 @@
+//! WorkflowService lifecycle shared by external and internal frontends.
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use temporal_common::authorization::Gate;
+use temporal_dynamicconfig::keys;
+use temporal_frontend::{
+    chain::{Chain, Intercepted, Options, RemoteFrontends},
+    namespace_handler::{ArchivalUris, NamespaceHandler, Parts},
+    workflow_handler::WorkflowHandler,
+};
+use temporal_membership::ServiceName;
+use temporal_namespace::{Lookup, archival::ArchivalMetadata};
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
+use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
+use tonic::service::Routes;
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
+
+use crate::startup::{Listener, Service, Shared};
+
+const WORKFLOW: &str = "temporal.api.workflowservice.v1.WorkflowService";
+
+struct Frontend {
+    shared: Shared,
+    chain: Arc<Chain>,
+    routes: Routes,
+    health: HealthReporter,
+}
+
+/// Wrap all RPCs, including namespace calls, in the same interceptor chain.
+pub async fn workflow_service(
+    shared: &Shared,
+    chain: Arc<Chain>,
+    workflow: WorkflowHandler,
+    namespaces: Arc<NamespaceHandler>,
+) -> Box<dyn Service> {
+    let workflow = Arc::new(workflow.with_namespaces(namespaces));
+    serve_workflow(shared, chain, workflow).await
+}
+
+/// Attach a WorkflowService implementation to the shared frontend lifecycle.
+pub async fn serve_workflow<
+    T: temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService,
+>(
+    shared: &Shared,
+    chain: Arc<Chain>,
+    workflow: Arc<T>,
+) -> Box<dyn Service> {
+    let intercepted = Intercepted::new(chain.clone(), workflow);
+    let (health, reporter) = health_reporter();
+    let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted));
+    let service = Frontend {
+        shared: shared.clone(),
+        chain,
+        routes,
+        health,
+    };
+    service.set_status(ServingStatus::NotServing).await;
+    Box::new(service)
+}
+
+impl Frontend {
+    async fn set_status(&self, status: ServingStatus) {
+        for name in ["", WORKFLOW] {
+            self.health.set_service_status(name, status).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Service for Frontend {
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+
+    fn listener(&self) -> Listener {
+        match self.shared.name {
+            ServiceName::Frontend => Listener::Frontend,
+            _ => Listener::Internode,
+        }
+    }
+
+    async fn start(&self) -> Result<(), String> {
+        self.chain.set_healthy(true);
+        self.set_status(ServingStatus::Serving).await;
+        Ok(())
+    }
+
+    async fn drain(&self) {
+        self.set_status(ServingStatus::NotServing).await;
+        if let Err(error) = self.shared.monitor.set_draining(true) {
+            tracing::warn!(%error, "failed to mark frontend as draining");
+        }
+        let delay =
+            keys::FRONTEND_SHUTDOWN_FAIL_HEALTH_CHECK_DURATION.get(&self.shared.dynamic_config);
+        tokio::time::sleep(delay.get().to_std()).await;
+        self.chain.set_healthy(false);
+    }
+
+    async fn stop(&self) {
+        self.chain.set_healthy(false);
+    }
+
+    fn grace(&self) -> Duration {
+        let delay = keys::FRONTEND_SHUTDOWN_DRAIN_DURATION.get(&self.shared.dynamic_config);
+        delay.get().to_std().max(Duration::from_secs(1))
+    }
+}
+
+/// Build the interceptor chain from the same authorization and membership settings
+/// as the rest of this service. Both frontends share the public API.
+pub fn interceptor_chain(
+    shared: &Shared,
+    remote: Arc<dyn RemoteFrontends>,
+) -> Result<Arc<Chain>, String> {
+    let config = &shared.dynamic_config;
+    let auth = &shared.config.global.authorization;
+    let expose = keys::EXPOSE_AUTHORIZER_ERRORS.get(config);
+    let cross = keys::ENABLE_CROSS_NAMESPACE_COMMANDS.get(config);
+    let principal = keys::ENABLE_PRINCIPAL_HEADER.get(config);
+    let registry = shared.namespaces.clone();
+    let resolver = shared
+        .monitor
+        .resolver(shared.name)
+        .map_err(|e| e.to_string())?;
+    let gate = Gate {
+        claim_mapper: shared.claim_mapper.clone(),
+        authorizer: shared.authorizer.clone(),
+        metrics: shared.metrics.clone(),
+        namespace_exists: Arc::new(move |name| registry.cached(Lookup::Name(name)).is_some()),
+        audience: auth.audience.clone(),
+        auth_header: auth.auth_header_name.clone(),
+        auth_extra_header: auth.auth_extra_header_name.clone(),
+        expose_authorizer_errors: Arc::new(move || expose.get()),
+        enable_cross_namespace_commands: Arc::new(move || cross.get()),
+        enable_principal_header: Arc::new(move |name| principal.value(name)),
+    };
+    Chain::new(Options {
+        config: config.clone(),
+        registry: shared.namespaces.clone(),
+        current_cluster: shared.cluster.current_cluster_name().to_owned(),
+        redirection_policy: shared.config.dc_redirection_policy.policy.clone(),
+        remote,
+        gate,
+        members: Arc::new(move || resolver.available_member_count()),
+        internal: shared.name == ServiceName::InternalFrontend,
+        metrics: shared.metrics.clone(),
+    })
+    .map(Arc::new)
+}
+
+/// Use this service's rate-limited persistence managers for namespace RPCs.
+pub async fn namespace_handler(
+    shared: &Shared,
+    archival_uris: Arc<dyn ArchivalUris>,
+    replication: Arc<dyn NamespaceReplicationService>,
+) -> Result<Arc<NamespaceHandler>, String> {
+    let archival = ArchivalMetadata::new(
+        &shared.dynamic_config,
+        &shared.config.archival,
+        &shared.config.namespace_defaults.archival,
+    )?;
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let queue = shared
+        .persistence
+        .namespace_replication_queue()
+        .await
+        .map_err(|e| e.to_string())?;
+    let parts = Parts {
+        metadata,
+        registry: shared.namespaces.clone(),
+        clusters: shared.cluster.clone(),
+        queue,
+        archival,
+        archival_uris,
+        replication,
+        metrics: shared.metrics.clone(),
+    };
+    Ok(Arc::new(NamespaceHandler::new(
+        &shared.dynamic_config,
+        parts,
+    )))
+}

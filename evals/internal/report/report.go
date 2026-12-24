@@ -30,8 +30,9 @@ type Result struct {
 }
 
 type Service struct {
-	Impl string `json:"impl"`
-	PID  int    `json:"pid,omitempty"`
+	Executable string `json:"executable,omitempty"`
+	Impl       string `json:"impl"`
+	PID        int    `json:"pid,omitempty"`
 }
 
 type Scenario struct {

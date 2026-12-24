@@ -88,6 +88,8 @@ enum Plan {
 
 #[derive(Default)]
 struct Rows {
+    snapshot: Option<types::WorkflowSnapshot>,
+    mutation: Option<types::WorkflowMutation>,
     /// Range ID and info.
     shards: HashMap<i32, (i64, DataBlob)>,
     tasks: BTreeMap<(i32, Category), BTreeMap<Key, HistoryTask>>,
@@ -277,7 +279,9 @@ impl ExecutionStore for FakeStore {
     ) -> StoreResult<()> {
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
-            .await
+            .await?;
+        self.rows().snapshot = Some(request.new_workflow_snapshot.clone());
+        Ok(())
     }
 
     async fn update_workflow_execution(
@@ -289,7 +293,9 @@ impl ExecutionStore for FakeStore {
         let new = new.flat_map(|new| new.tasks.clone());
         let tasks = tasks.into_iter().chain(new);
         self.write("update", request.shard_id, request.range_id, tasks)
-            .await
+            .await?;
+        self.rows().mutation = Some(request.update_workflow_mutation.clone());
+        Ok(())
     }
 
     async fn conflict_resolve_workflow_execution(
@@ -336,9 +342,36 @@ impl ExecutionStore for FakeStore {
 
     async fn get_workflow_execution(
         &self,
-        _: &types::WorkflowKeyRequest,
+        request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetWorkflowExecutionResponse> {
-        unimplemented!()
+        let rows = self.rows();
+        let snapshot = rows
+            .snapshot
+            .as_ref()
+            .filter(|s| {
+                s.namespace_id == request.namespace_id
+                    && s.workflow_id == request.workflow_id
+                    && s.run_id == request.run_id
+            })
+            .ok_or_else(|| PersistenceError::NotFound("run".into()))?;
+        Ok(types::GetWorkflowExecutionResponse {
+            db_record_version: snapshot.db_record_version,
+            state: types::WorkflowMutableState {
+                execution_info: snapshot.execution_info.clone(),
+                execution_state: snapshot.execution_state.clone(),
+                next_event_id: snapshot.next_event_id,
+                db_record_version: snapshot.db_record_version,
+                activity_infos: snapshot.activity_infos.clone(),
+                child_execution_infos: snapshot.child_execution_infos.clone(),
+                timer_infos: snapshot.timer_infos.clone(),
+                request_cancel_infos: snapshot.request_cancel_infos.clone(),
+                signal_infos: snapshot.signal_infos.clone(),
+                signal_requested_ids: snapshot.signal_requested_ids.iter().cloned().collect(),
+                chasm_nodes: snapshot.chasm_nodes.clone(),
+                checksum: snapshot.checksum.clone(),
+                buffered_events: Vec::new(),
+            },
+        })
     }
 
     async fn list_concrete_executions(
@@ -438,7 +471,8 @@ impl ExecutionStore for FakeStore {
         &self,
         _: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        unimplemented!()
+        // A failed conditional write checks for history nodes to trim.
+        Ok(Default::default())
     }
 
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {

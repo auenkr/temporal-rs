@@ -12,6 +12,7 @@ mod go_json;
 mod managers;
 mod registries;
 mod visibility;
+mod workflow;
 
 use std::sync::Arc;
 

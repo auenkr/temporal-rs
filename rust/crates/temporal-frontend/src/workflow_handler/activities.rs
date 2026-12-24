@@ -59,41 +59,22 @@ macro_rules! activity_id {
     };
 }
 
-/// `validateActivityFailureNextRetryDelays`, with the errors of `durationpb`.
+/// `validateActivityFailureNextRetryDelays`.
 fn validate_next_retry_delays(failure: Option<&Failure>) -> Result<(), ServiceError> {
-    const MAX_SECONDS: i64 = 315_576_000_000;
-
     let failures = std::iter::successors(failure, |failure| failure.cause.as_deref());
     for failure in failures {
         let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
             continue;
         };
-        let Some(delay) = info.next_retry_delay else {
-            continue;
-        };
-        let (seconds, nanos) = (delay.seconds, delay.nanos);
-        let problem = if seconds < -MAX_SECONDS {
-            "exceeds -10000 years"
-        } else if seconds > MAX_SECONDS {
-            "exceeds +10000 years"
-        } else if !(-999_999_999..=999_999_999).contains(&nanos) {
-            "has out-of-range nanos"
-        } else if (seconds > 0 && nanos < 0) || (seconds < 0 && nanos > 0) {
-            "has seconds and nanos with different signs"
-        } else {
-            continue;
-        };
-        let mut fields = Vec::new();
-        if seconds != 0 {
-            fields.push(format!("seconds:{seconds}"));
+        if let Some(Err(problem)) = info
+            .next_retry_delay
+            .as_ref()
+            .map(crate::durations::check_valid)
+        {
+            return Err(ServiceError::invalid_argument(format!(
+                "NextRetryDelay is not a valid duration: {problem}"
+            )));
         }
-        if nanos != 0 {
-            fields.push(format!("nanos:{nanos}"));
-        }
-        return Err(ServiceError::invalid_argument(format!(
-            "NextRetryDelay is not a valid duration: proto: duration ({}) {problem}",
-            fields.join(" ")
-        )));
     }
     Ok(())
 }

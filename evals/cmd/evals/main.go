@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -29,6 +30,8 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "namespace-smoke":
+		err = namespaceSmoke()
 	case "run":
 		err = runCommand(args)
 	case "compare":
@@ -132,7 +135,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 	}()
 	for service, pid := range c.PIDs() {
-		result.Services[service] = report.Service{Impl: impl[service], PID: pid}
+		entry := report.Service{Impl: impl[service], PID: pid}
+		if runtime.GOOS == "linux" {
+			path, err := verifiedExecutable(pid, impl[service])
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", service, err)
+			}
+			entry.Executable = path
+		}
+		result.Services[service] = entry
 	}
 
 	env, err := scenarios.Setup(ctx, c)
@@ -258,4 +269,22 @@ func getenv(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// On Actions, verify the live process after readiness, before any restarts.
+func verifiedExecutable(pid int, impl string) (string, error) {
+	path := fmt.Sprintf("/proc/%d/exe", pid)
+	actual, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	expected := os.Getenv(strings.ToUpper(impl) + "_SERVER")
+	binary, err := os.Stat(expected)
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(actual, binary) {
+		return "", fmt.Errorf("pid %d is not running %s", pid, expected)
+	}
+	return os.Readlink(path)
 }
