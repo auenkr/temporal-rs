@@ -633,6 +633,7 @@ fn visibility_snapshots_follow_workflow_status() {
     assert_eq!(open.shard_id, 7);
     assert_eq!(open.task_queue, "queue");
     assert_eq!(open.status, Status::Running as i32);
+    close::with_namespace(&mut state);
     state
         .add_workflow_execution_completed(Default::default())
         .unwrap();
