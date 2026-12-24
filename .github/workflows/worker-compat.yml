@@ -39,6 +39,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           cargo build -p temporal-worker --locked --features sdk --example drainage
+          cargo test -p temporal-worker --locked --features sdk --lib
 
   compare:
     runs-on: ubuntu-24.04

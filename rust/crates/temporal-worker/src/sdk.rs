@@ -77,3 +77,21 @@ pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow
         .build();
     Ok(Worker::new(runtime, client, options)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drainage_payload_reports_only_the_check_time() {
+        for (count, expected) in [(0, VersionDrainageStatus::Drained), (2, VersionDrainageStatus::Draining)] {
+            let result = drainage_result(count);
+            let payload = &result.payloads[0];
+            assert_eq!(payload.metadata[MESSAGE_TYPE], VersionDrainageInfo::full_name().as_bytes());
+            let info = VersionDrainageInfo::decode(payload.data.as_slice()).unwrap();
+            assert_eq!(info.status, expected as i32);
+            assert!(info.last_checked_time.is_some());
+            assert!(info.last_changed_time.is_none());
+        }
+    }
+}
