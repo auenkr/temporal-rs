@@ -11,6 +11,7 @@ use temporal_frontend::{
     workflow_handler::WorkflowHandler,
 };
 use temporal_membership::ServiceName;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_namespace::{Lookup, archival::ArchivalMetadata};
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
@@ -33,6 +34,7 @@ struct Frontend {
     routes: Routes,
     health: HealthReporter,
     stores: temporal_frontend::workflow_handler::Stores,
+    endpoints: Option<Arc<EndpointRegistry>>,
 }
 
 /// Wrap all RPCs, including namespace calls, in the same interceptor chain.
@@ -44,6 +46,7 @@ pub async fn workflow_service(
 ) -> Result<Box<dyn Service>, String> {
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
+    let endpoints = workflow.endpoint_registry().cloned();
     let admin = Arc::new(admin::handler(shared, stores.clone())?);
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(
@@ -73,6 +76,7 @@ pub async fn workflow_service(
         routes,
         health,
         stores,
+        endpoints,
     };
     service.set_status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
@@ -105,6 +109,9 @@ impl Service for Frontend {
     }
 
     async fn start(&self) -> Result<(), String> {
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.start();
+        }
         self.chain.set_healthy(true);
         self.set_status(ServingStatus::Serving).await;
         Ok(())
@@ -122,6 +129,9 @@ impl Service for Frontend {
     }
 
     async fn stop(&self) {
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.stop();
+        }
         self.stores.visibility.close().await;
         self.chain.set_healthy(false);
     }

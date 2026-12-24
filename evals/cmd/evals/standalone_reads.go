@@ -20,7 +20,10 @@ import (
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
-const rustActivity = "from-rust"
+const (
+	rustActivity  = "from-rust"
+	rustOperation = "from-rust"
+)
 
 func activityStart(ns, id string) *workflowservice.StartActivityExecutionRequest {
 	return &workflowservice.StartActivityExecutionRequest{
@@ -29,6 +32,36 @@ func activityStart(ns, id string) *workflowservice.StartActivityExecutionRequest
 		TaskQueue:              &taskqueuepb.TaskQueue{Name: "standalone-reads"},
 		ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
 	}
+}
+
+func (s *standaloneTargets) nexusStart(ns, id string) *workflowservice.StartNexusOperationExecutionRequest {
+	return &workflowservice.StartNexusOperationExecutionRequest{
+		Namespace: ns, OperationId: id, RequestId: uuid.NewString(),
+		Endpoint: s.endpoint, Service: "Eval", Operation: "StartedByRust",
+		NexusHeader:            map[string]string{"Upper-Case": "value"},
+		ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
+	}
+}
+
+// startNexusThroughRust leaves a closed operation for standaloneAnswers.
+func (s *standaloneTargets) startNexusThroughRust(ctx context.Context, svc workflowservice.WorkflowServiceClient, ns string) error {
+	req := s.nexusStart(ns, rustOperation)
+	first, err := svc.StartNexusOperationExecution(ctx, req)
+	if err != nil {
+		return fmt.Errorf("start Nexus: %w", err)
+	}
+	if !first.GetStarted() || first.GetRunId() == "" {
+		return fmt.Errorf("unexpected Nexus start: %v", first)
+	}
+	again, err := svc.StartNexusOperationExecution(ctx, req)
+	if err != nil || again.GetRunId() != first.GetRunId() {
+		return fmt.Errorf("repeated Nexus start returned %v: %v", again, err)
+	}
+	_, err = svc.TerminateNexusOperationExecution(ctx, &workflowservice.TerminateNexusOperationExecutionRequest{Namespace: ns, OperationId: rustOperation, RunId: first.GetRunId(), Reason: "eval"})
+	if err != nil {
+		return fmt.Errorf("terminate Nexus: %w", err)
+	}
+	return nil
 }
 
 // startThroughRust leaves a closed activity for standaloneAnswers.
@@ -101,7 +134,7 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		poll, err := svc.PollActivityExecution(ctx, &workflowservice.PollActivityExecutionRequest{Namespace: ns, ActivityId: id})
 		add("poll activity "+id, poll, err)
 	}
-	for _, id := range []string{"target-1", "missing", ""} {
+	for _, id := range []string{rustOperation, "target-1", "missing", ""} {
 		describe, err := svc.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: ns, OperationId: id, IncludeInput: true, IncludeOutcome: true})
 		add("describe Nexus "+id, describe, err)
 		poll, err := svc.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{Namespace: ns, OperationId: id})
@@ -140,6 +173,31 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		change(req)
 		resp, err := svc.StartActivityExecution(ctx, req)
 		add("start with "+name, resp, err)
+	}
+
+	for name, change := range map[string]func(*workflowservice.StartNexusOperationExecutionRequest){
+		"no ID":             func(r *workflowservice.StartNexusOperationExecutionRequest) { r.OperationId = "" },
+		"long request ID":   func(r *workflowservice.StartNexusOperationExecutionRequest) { r.RequestId = strings.Repeat("a", 1001) },
+		"no endpoint":       func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "" },
+		"unknown endpoint":  func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "missing" },
+		"no service":        func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Service = "" },
+		"no operation":      func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Operation = "" },
+		"negative timeout":  func(r *workflowservice.StartNexusOperationExecutionRequest) { r.StartToCloseTimeout = durationpb.New(-1) },
+		"disallowed header": func(r *workflowservice.StartNexusOperationExecutionRequest) { r.NexusHeader = map[string]string{"Request-Timeout": "1s"} },
+		"large header":      func(r *workflowservice.StartNexusOperationExecutionRequest) { r.NexusHeader = map[string]string{"a": strings.Repeat("a", 8192)} },
+		"callbacks":         func(r *workflowservice.StartNexusOperationExecutionRequest) { r.CompletionCallbacks = []*commonpb.Callback{{}} },
+		"search attribute": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"Unknown": {}}}
+		},
+		"rejected duplicate": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.OperationId = rustOperation
+			r.IdReusePolicy = enumspb.NEXUS_OPERATION_ID_REUSE_POLICY_REJECT_DUPLICATE
+		},
+	} {
+		req := s.nexusStart(ns, "invalid")
+		change(req)
+		resp, err := svc.StartNexusOperationExecution(ctx, req)
+		add("start Nexus with "+name, resp, err)
 	}
 
 	// Commands are off for standalone activities, but not for those of workflows.

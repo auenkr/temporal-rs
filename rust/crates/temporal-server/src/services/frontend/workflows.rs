@@ -6,6 +6,7 @@ use temporal_common::{clock::RealTimeSource, error::ServiceError, tqid};
 use temporal_dynamicconfig::keys;
 use temporal_frontend::workflow_handler::{MatchingRoutes, Services, Stores, WorkflowHandler};
 use temporal_namespace_store::SearchAttributes;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_persistence_visibility::{
     ManagerConfig, ManagerParams, new_manager,
     store::{ChasmRegistry, SearchAttributeSources},
@@ -84,6 +85,12 @@ pub async fn workflow_handler(
         .ok_or("frontend requires a SQL execution store")?
         .plugin_name
         .clone();
+    let endpoints = shared.persistence.nexus_endpoint_manager();
+    let endpoints = EndpointRegistry::new(
+        config,
+        matching.clone(),
+        Arc::new(endpoints.map_err(|e| e.to_string())?),
+    );
     let services = Services {
         history: history.clone(),
         matching_routes: Some(Arc::new(Routes(matching.clone()))),
@@ -104,7 +111,8 @@ pub async fn workflow_handler(
         translator,
         shared.metrics.clone(),
     )
-    .with_standalone(history.clone(), history))
+    .with_standalone(history.clone(), history)
+    .with_endpoint_registry(endpoints))
 }
 
 // Resolve public standalone query names to the same preallocated columns

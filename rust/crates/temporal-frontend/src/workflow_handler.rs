@@ -6,6 +6,7 @@ mod activities;
 mod batch;
 mod standalone;
 mod standalone_activities;
+mod standalone_nexus;
 use temporal_proto::temporal::server::chasm::lib::{
     activity::proto::v1::activity_service_server::ActivityService,
     nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
@@ -44,6 +45,7 @@ use temporal_dynamicconfig::{
     Collection, Global, Namespace, Property, converters::CallbackKind, keys,
 };
 use temporal_namespace::Registry;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, workflowservice::v1::*},
     server::{
@@ -112,6 +114,7 @@ pub struct Services {
 pub struct WorkflowHandler {
     activity_client: Option<Arc<dyn ActivityService>>,
     nexus_client: Option<Arc<dyn NexusOperationService>>,
+    endpoint_registry: Option<Arc<EndpointRegistry>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     registry: Arc<Registry>,
     current_cluster: String,
@@ -124,6 +127,7 @@ pub struct WorkflowHandler {
     http_enabled: bool,
     limits: Limits,
     activities: standalone_activities::Settings,
+    nexus_operations: standalone_nexus::Settings,
     build_ids: build_ids::Settings,
     reachability: reachability::Settings,
     visibility: visibility::Settings,
@@ -162,6 +166,12 @@ impl Context {
         self.info()?.deadline
     }
 
+    /// The time that is left for this request.
+    fn remaining(&self) -> Option<Duration> {
+        let left = self.deadline()? - Utc::now();
+        Some(left.to_std().unwrap_or_default())
+    }
+
     /// A request to another service with the caller of this one.
     fn call_without_deadline<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
@@ -177,10 +187,7 @@ impl Context {
     /// Like [`Self::call`], but with at most the given time to answer.
     fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
         let mut request = self.call_without_deadline(message);
-        let remaining = self.deadline().map_or(Duration::MAX, |deadline| {
-            (deadline - Utc::now()).to_std().unwrap_or_default()
-        });
-        let timeout = timeout.min(remaining);
+        let timeout = timeout.min(self.remaining().unwrap_or(Duration::MAX));
         if timeout != Duration::MAX {
             request.set_timeout(timeout);
         }
@@ -191,6 +198,17 @@ impl Context {
 impl WorkflowHandler {
     pub(crate) fn attribute_sources(&self) -> &Translator {
         &self.search_attributes
+    }
+
+    /// Without this, Nexus operations cannot be started.
+    pub fn with_endpoint_registry(mut self, registry: Arc<EndpointRegistry>) -> Self {
+        self.endpoint_registry = Some(registry);
+        self
+    }
+
+    /// Whoever runs the service must start and stop it.
+    pub fn endpoint_registry(&self) -> Option<&Arc<EndpointRegistry>> {
+        self.endpoint_registry.as_ref()
     }
 
     pub fn stores(&self) -> &Stores {
@@ -212,6 +230,8 @@ impl WorkflowHandler {
         Self {
             activity_client: None,
             nexus_client: None,
+            endpoint_registry: None,
+            nexus_operations: standalone_nexus::Settings::new(config, metrics.clone()),
             namespaces: None,
             callbacks: callbacks::Validator::new(
                 callback_limits,
@@ -368,6 +388,7 @@ handlers! {
     unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
     reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,
     update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
+    start_nexus_operation_execution: StartNexusOperationExecutionRequest => StartNexusOperationExecutionResponse,
     describe_nexus_operation_execution: DescribeNexusOperationExecutionRequest => DescribeNexusOperationExecutionResponse,
     poll_nexus_operation_execution: PollNexusOperationExecutionRequest => PollNexusOperationExecutionResponse,
     list_activity_executions: ListActivityExecutionsRequest => ListActivityExecutionsResponse,

@@ -34,6 +34,7 @@ mod polls;
 mod queries;
 mod reachability;
 mod standalone_activities;
+mod standalone_nexus;
 mod start;
 mod task_queues;
 mod tasks;
@@ -133,6 +134,7 @@ struct MatchingRequests {
     get_rules: Vec<matching::GetWorkerVersioningRulesRequest>,
     user_data: Vec<matching::GetTaskQueueUserDataRequest>,
     mapping: Vec<matching::GetBuildIdTaskQueueMappingRequest>,
+    list_endpoints: Vec<matching::ListNexusEndpointsRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -195,6 +197,7 @@ struct StandaloneRequests {
     unpause: Vec<activity::UnpauseActivityExecutionRequest>,
     reset: Vec<activity::ResetActivityExecutionRequest>,
     options: Vec<activity::UpdateActivityExecutionOptionsRequest>,
+    start_nexus: Vec<nexus::StartNexusOperationRequest>,
     describe_nexus: Vec<nexus::DescribeNexusOperationRequest>,
     poll_nexus: Vec<nexus::PollNexusOperationRequest>,
     metadata: Vec<MetadataMap>,
@@ -414,6 +417,8 @@ mock! {
         => GetBuildIdTaskQueueMappingResponse {
             task_queues: vec!["first".into(), "second".into()],
         };
+    list_nexus_endpoints, list_endpoints: ListNexusEndpointsRequest
+        => ListNexusEndpointsResponse { ..standalone_nexus::endpoints() };
     get_worker_versioning_rules, get_rules: GetWorkerVersioningRulesRequest
         => GetWorkerVersioningRulesResponse {
             response: Some(GetWorkerVersioningRulesResponse {
@@ -463,6 +468,14 @@ mock! {
 
 mock! {
     Standalone: NexusOperationService, nexus;
+    start_nexus_operation, start_nexus: StartNexusOperationRequest
+        => StartNexusOperationResponse {
+            frontend_response: Some(StartNexusOperationExecutionResponse {
+                run_id: "run".into(),
+                started: true,
+                ..Default::default()
+            }),
+        };
     describe_nexus_operation, describe_nexus: DescribeNexusOperationRequest
         => DescribeNexusOperationResponse {
             frontend_response: Some(DescribeNexusOperationExecutionResponse {
@@ -521,16 +534,20 @@ fn plain_handler(
 
 fn standalone_handler(settings: &[(&str, Value)]) -> (Arc<dyn WorkflowService>, Arc<Standalone>) {
     let standalone = Arc::new(Standalone::default());
+    let matching = Arc::new(Matching::default());
     let registry = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]).registry();
     let services = Services {
         history: Arc::new(History::default()),
-        matching: Arc::new(Matching::default()),
+        matching: matching.clone(),
         matching_routes: None,
         worker_states: Arc::new(WorkerStates::default()),
         stores: visibility::stores(),
     };
-    let handler = plain_handler(&testing::config(settings), registry, services)
-        .with_standalone(standalone.clone(), standalone.clone());
+    let config = testing::config(settings);
+    let endpoints = standalone_nexus::registry(&config, matching);
+    let handler = plain_handler(&config, registry, services)
+        .with_standalone(standalone.clone(), standalone.clone())
+        .with_endpoint_registry(endpoints);
     (Arc::new(handler), standalone)
 }
 

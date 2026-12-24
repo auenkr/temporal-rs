@@ -1,6 +1,8 @@
 //! Nexus support shared by the services (`common/nexus`). Only what other crates need so far.
 
 pub mod callback_token;
+pub mod endpoint_registry;
+pub mod header_prefixes;
 pub mod url;
 
 /// Callback URL that routes completions within Temporal.

@@ -106,6 +106,9 @@ func namespaceSmoke() (err error) {
 				if err := startThroughRust(ctx, client, goName); err != nil {
 					return fmt.Errorf("standalone through Rust: %w", err)
 				}
+				if err := targets.startNexusThroughRust(ctx, client, goName); err != nil {
+					return fmt.Errorf("standalone through Rust: %w", err)
+				}
 				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
@@ -151,7 +154,7 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				// Two activities and one Nexus operation are described and polled.
-				if err := compareAnswers("standalone", 6, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+				if err := compareAnswers("standalone", 8, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
 					return err
 				}
 				goHistory, err := smokeHistory(ctx, client, rustName, execution)

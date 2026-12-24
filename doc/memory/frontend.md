@@ -262,7 +262,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | PauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
 | UnpauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
 | StartActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}` |
-| StartNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| StartNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
 | DescribeActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}` |
 | DescribeNexusOperationExecution | partial | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
 | PollActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
@@ -562,8 +562,11 @@ paginated reads and mutations through Rust.
 
 Start, describe, poll, pause, unpause, reset and update options of standalone
 activities are in `workflow_handler/standalone_activities.rs`. Describe and
-poll of standalone Nexus operations are in `standalone.rs`; starting one is
-still UNIMPLEMENTED, because it needs the endpoint registry. Things to know:
+poll of standalone Nexus operations are in `standalone.rs`; starting one is in
+`standalone_nexus.rs`. A start looks up the endpoint in
+`temporal_nexus::endpoint_registry`, which the frontend service starts and stops.
+The registry has no lookup by ID yet: the HTTP handlers for Nexus need it.
+Things to know:
 
 - Search attributes of a start are only checked. History gets the aliases.
 - Operator commands without a workflow ID are off by default

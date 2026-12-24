@@ -13,9 +13,9 @@ use temporal_proto::temporal::{
 
 use super::*;
 
-const NAMESPACE_ID: &str = "test-namespace-id";
+pub(super) const NAMESPACE_ID: &str = "test-namespace-id";
 
-fn seconds(seconds: i64) -> Option<Duration> {
+pub(super) fn seconds(seconds: i64) -> Option<Duration> {
     Some(Duration { seconds, nanos: 0 })
 }
 
@@ -398,7 +398,7 @@ async fn rejects_invalid_updates_of_options() {
     assert!(lock(&standalone.requests).options.is_empty());
 }
 
-fn nexus_enabled() -> Vec<(&'static str, Value)> {
+pub(super) fn nexus_enabled() -> Vec<(&'static str, Value)> {
     vec![
         (keys::nexus_operation::ENABLED.key(), Value::from(true)),
         (keys::ENABLE_CHASM.key(), Value::from(true)),

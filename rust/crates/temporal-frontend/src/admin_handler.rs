@@ -193,11 +193,11 @@ impl AdminHandler {
         };
         let database = &self.parts.database;
         let (clusters, next_page_token) = database
-            .clusters(page_size, request.next_page_token)
+            .clusters(page_size, request.next_page_token.into())
             .await?;
         Ok(ListClustersResponse {
             clusters,
-            next_page_token,
+            next_page_token: next_page_token.into(),
         })
     }
 
@@ -227,7 +227,7 @@ impl AdminHandler {
             session_started_after: after
                 .and_then(|after| time::from_proto(&after))
                 .filter(|after| *after != time::zero()),
-            next_page_token: request.next_page_token,
+            next_page_token: request.next_page_token.into(),
             page_size: request.page_size,
         };
         let response = self.parts.database.cluster_members(&members).await?;
@@ -250,7 +250,7 @@ impl AdminHandler {
         }
         Ok(ListClusterMembersResponse {
             active_members,
-            next_page_token: response.next_page_token,
+            next_page_token: response.next_page_token.into(),
         })
     }
 
@@ -780,12 +780,12 @@ impl AdminHandler {
             subqueue: request.subqueue as u32,
             page_size: request.batch_size,
             use_limit: false,
-            next_page_token: request.next_page_token,
+            next_page_token: request.next_page_token.into(),
         };
         let response = self.parts.database.tasks(fair, &tasks).await?;
         Ok(GetTaskQueueTasksResponse {
             tasks: response.tasks,
-            next_page_token: response.next_page_token,
+            next_page_token: response.next_page_token.into(),
         })
     }
 

@@ -1,5 +1,7 @@
 use std::sync::Mutex;
 
+use async_trait::async_trait;
+use temporal_persistence::PersistenceError;
 use temporal_proto::temporal::{
     api::common::v1::Payload,
     server::api::{clock::v1::HybridLogicalClock, persistence::v1::NexusEndpoint},
@@ -15,7 +17,7 @@ const ID: &str = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
 #[derive(Default)]
 struct Table {
     created: Mutex<Vec<NexusEndpointSpec>>,
-    pages: Mutex<Vec<PageRequest>>,
+    pages: Mutex<Vec<matching::ListNexusEndpointsRequest>>,
     fails: bool,
 }
 
@@ -32,7 +34,7 @@ fn stored(name: &str, namespace_id: &str) -> NexusEndpointSpec {
     }
 }
 
-fn row(id: &str, version: i64) -> Row {
+fn entry(id: &str, version: i64) -> NexusEndpointEntry {
     let endpoint = NexusEndpoint {
         clock: Some(HybridLogicalClock {
             wall_clock: 5000,
@@ -41,10 +43,10 @@ fn row(id: &str, version: i64) -> Row {
         spec: Some(stored(&format!("name-{id}"), "test-namespace-id")),
         created_time: Some(Default::default()),
     };
-    Row {
+    NexusEndpointEntry {
         id: id.into(),
         version,
-        endpoint: endpoint.into(),
+        endpoint: Some(endpoint),
     }
 }
 
@@ -56,7 +58,7 @@ impl MatchingService for Table {
     ) -> Result<Response<matching::CreateNexusEndpointResponse>, Status> {
         lock(&self.created).push(request.into_inner().spec.unwrap());
         Ok(Response::new(matching::CreateNexusEndpointResponse {
-            entry: Some(entry(row(ID, 1))),
+            entry: Some(entry(ID, 1)),
         }))
     }
 
@@ -71,29 +73,32 @@ impl MatchingService for Table {
 
 #[async_trait]
 impl Endpoints for Table {
-    async fn get(&self, id: &str) -> Result<Row, PersistenceError> {
+    async fn get(&self, id: &str) -> Result<NexusEndpointEntry, PersistenceError> {
         if self.fails {
             return Err(PersistenceError::Unavailable("secret".into()));
         }
         if id != ID {
             return Err(PersistenceError::NotFound("missing".into()));
         }
-        Ok(row(id, 2))
+        Ok(entry(id, 2))
     }
 
-    async fn list(&self, request: &PageRequest) -> Result<Page, PersistenceError> {
+    async fn list(
+        &self,
+        request: matching::ListNexusEndpointsRequest,
+    ) -> Result<matching::ListNexusEndpointsResponse, PersistenceError> {
         lock(&self.pages).push(request.clone());
         if self.fails {
             return Err(PersistenceError::Unavailable("secret".into()));
         }
-        let (id, next) = match request.next_page_token.as_slice() {
+        let (id, next) = match &*request.next_page_token {
             b"" => ("a", "b"),
             b"b" => ("b", "c"),
             _ => ("c", ""),
         };
-        Ok(Page {
+        Ok(matching::ListNexusEndpointsResponse {
             table_version: 1,
-            entries: vec![row(id, 1)],
+            entries: vec![entry(id, 1)],
             next_page_token: next.into(),
         })
     }

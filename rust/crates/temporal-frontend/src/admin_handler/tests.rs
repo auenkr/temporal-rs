@@ -12,7 +12,7 @@ use temporal_proto::temporal::{
         history::v1::TaskRange,
         persistence::v1::{
             NamespaceDetail, NamespaceInfo as StoredInfo,
-            NamespaceReplicationConfig as StoredReplication, TaskQueueTypeUserData,
+            NamespaceReplicationConfig as StoredReplication, StorageUsage, TaskQueueTypeUserData,
             TaskQueueUserData, VersionedTaskQueueUserData,
         },
     },
@@ -51,6 +51,11 @@ impl Peers {
     }
 }
 
+const STORAGE_USAGE: StorageUsage = StorageUsage {
+    mutable_state_byte_seconds: 7,
+    history_byte_seconds: 8,
+};
+
 macro_rules! peers {
     ($service:ident, $module:ident;
      $($name:ident: $request:ident => $response:ident { $($value:tt)* };)*) => {
@@ -70,7 +75,7 @@ macro_rules! peers {
 peers! {
     HistoryService, history;
     describe_mutable_state: DescribeMutableStateRequest => DescribeMutableStateResponse {
-        current_storage_usage: 7,
+        current_storage_usage: Some(STORAGE_USAGE),
         ..Default::default()
     };
     force_delete_workflow_execution: ForceDeleteWorkflowExecutionRequest
@@ -337,7 +342,7 @@ async fn describes_clusters() {
         let response = handler.list_clusters(Request::new(request)).await;
         let response = response.unwrap().into_inner();
         assert_eq!(response.clusters, [cluster("a")]);
-        assert_eq!(response.next_page_token, b"next");
+        assert_eq!(response.next_page_token, "next");
         assert_eq!(peers.sent::<(i32, Vec<u8>)>(), (used, b"token".to_vec()));
     }
 }
@@ -355,7 +360,7 @@ async fn lists_cluster_members() {
     assert_eq!(response.active_members[0].host_id, RUN_ID);
     assert_eq!(response.active_members[0].rpc_address, "127.0.0.1");
     assert_eq!(response.active_members[0].rpc_port, 7234);
-    assert_eq!(response.next_page_token, b"next");
+    assert_eq!(response.next_page_token, "next");
     let sent = peers.sent::<GetClusterMembersRequest>();
     assert_eq!(sent.rpc_address_equals, None);
     assert_eq!(sent.last_heartbeat_within, None);
@@ -420,7 +425,7 @@ async fn describes_mutable_state() {
     let shard = workflow_shard(NAMESPACE_ID, "workflow-id", 4);
     assert_eq!(response.shard_id, shard.to_string());
     assert_eq!(response.history_addr, format!("owner of {shard}"));
-    assert_eq!(response.current_storage_usage, 7);
+    assert_eq!(response.current_storage_usage, Some(STORAGE_USAGE));
     let sent = peers.sent::<history::DescribeMutableStateRequest>();
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
     assert_eq!(sent.archetype_id, type_id::workflow_archetype_id());
@@ -526,7 +531,7 @@ async fn checks_requests_for_raw_history() {
         handler.get_workflow_execution_raw_history_v2(Request::new(request))
     };
     let response = get(|_| ()).await.unwrap().into_inner();
-    assert_eq!(response.next_page_token, b"next");
+    assert_eq!(response.next_page_token, "next");
     let sent = peers.sent::<history::GetWorkflowExecutionRawHistoryV2Request>();
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
     assert_eq!(sent.request.as_ref(), Some(&valid));
@@ -559,7 +564,7 @@ async fn lists_history_tasks_if_allowed() {
     let response = allowed.list_history_tasks(Request::new(request.clone()));
     assert_eq!(
         response.await.unwrap().into_inner().next_page_token,
-        b"next"
+        "next"
     );
     let sent = peers.sent::<history::ListTasksRequest>();
     assert_eq!(sent.request.as_ref(), Some(&request));
@@ -660,7 +665,7 @@ async fn reads_tasks_of_task_queues() {
             ..Default::default()
         };
         let response = handler.get_task_queue_tasks(Request::new(request)).await;
-        assert_eq!(response.unwrap().into_inner().next_page_token, b"next");
+        assert_eq!(response.unwrap().into_inner().next_page_token, "next");
         let (table, sent) = peers.sent::<(bool, GetTasksRequest)>();
         assert_eq!(table, fair);
         assert_eq!(sent.exclusive_max_task_id, max);

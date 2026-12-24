@@ -8,8 +8,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use prost::Message as _;
+use prost::{Message as _, bytes::Bytes};
 use temporal_common::{
     clock::hybrid,
     error::{ErrorKind, ServiceError},
@@ -18,13 +17,8 @@ use temporal_common::{
 };
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
 use temporal_namespace::Registry;
-use temporal_nexus::url::Url;
-use temporal_persistence::{
-    PersistenceError,
-    manager::nexus_endpoint::{ListNexusEndpointsResponse as Page, NexusEndpointEntry as Row},
-    time,
-    types::ListNexusEndpointsRequest as PageRequest,
-};
+use temporal_nexus::{endpoint_registry::Endpoints, url::Url};
+use temporal_persistence::time;
 use temporal_proto::temporal::{
     api::{
         nexus::v1::{
@@ -47,14 +41,6 @@ use crate::{errors::parse_uuid, workflow_handler::Context};
 
 const NAME_PATTERN: &str = r"^[a-zA-Z][a-zA-Z0-9\-]*[a-zA-Z0-9]$";
 const LIST_ERROR: &str = "error listing Nexus endpoints";
-
-/// Reads the table of endpoints.
-#[async_trait]
-pub trait Endpoints: Send + Sync {
-    async fn get(&self, id: &str) -> Result<Row, PersistenceError>;
-
-    async fn list(&self, request: &PageRequest) -> Result<Page, PersistenceError>;
-}
 
 pub struct NexusEndpoints {
     registry: Arc<Registry>,
@@ -103,14 +89,6 @@ fn hide(error: ServiceError, message: &str) -> ServiceError {
     }
     tracing::error!(%error, "{message}");
     ServiceError::internal(message)
-}
-
-fn entry(row: Row) -> NexusEndpointEntry {
-    NexusEndpointEntry {
-        version: row.version,
-        id: row.id,
-        endpoint: Some(row.endpoint.into_message()),
-    }
 }
 
 impl NexusEndpoints {
@@ -339,28 +317,32 @@ impl NexusEndpoints {
         let id = request.into_inner().id;
         check(id_issues(&id))?;
         let message = format!("error looking up Nexus endpoint with ID `{id}`");
-        let row = self.endpoints.get(&id).await;
-        let row = row.map_err(|e| hide(e.into(), &message))?;
-        let endpoint = self.to_public(Some(entry(row))).await;
+        let entry = self.endpoints.get(&id).await;
+        let entry = entry.map_err(|e| hide(e.into(), &message))?;
+        let endpoint = self.to_public(Some(entry)).await;
         Ok(GetNexusEndpointResponse {
             endpoint: Some(endpoint.map_err(|e| hide(e, &message))?),
         })
     }
 
-    async fn page(&self, page_size: i32, next_page_token: Vec<u8>) -> Result<Page, ServiceError> {
-        let request = PageRequest {
-            last_known_table_version: 0,
+    async fn page(
+        &self,
+        page_size: i32,
+        next_page_token: Bytes,
+    ) -> Result<matching::ListNexusEndpointsResponse, ServiceError> {
+        let request = matching::ListNexusEndpointsRequest {
             next_page_token,
             page_size,
+            ..Default::default()
         };
-        self.endpoints.list(&request).await.map_err(|error| {
+        self.endpoints.list(request).await.map_err(|error| {
             tracing::error!(%error, page_size, "error listing Nexus endpoints from persistence");
             ServiceError::internal(LIST_ERROR)
         })
     }
 
-    async fn listed(&self, row: Row) -> Result<Endpoint, ServiceError> {
-        let endpoint = self.to_public(Some(entry(row))).await;
+    async fn listed(&self, entry: NexusEndpointEntry) -> Result<Endpoint, ServiceError> {
+        let endpoint = self.to_public(Some(entry)).await;
         endpoint.map_err(|e| hide(e, LIST_ERROR))
     }
 
@@ -389,8 +371,8 @@ impl NexusEndpoints {
         };
         let page = self.page(page_size, request.next_page_token).await?;
         let mut endpoints = Vec::with_capacity(page.entries.len());
-        for row in page.entries {
-            endpoints.push(self.listed(row).await?);
+        for entry in page.entries {
+            endpoints.push(self.listed(entry).await?);
         }
         Ok(ListNexusEndpointsResponse {
             next_page_token: page.next_page_token,
@@ -404,14 +386,16 @@ impl NexusEndpoints {
         name: &str,
         page_size: i32,
     ) -> Result<ListNexusEndpointsResponse, ServiceError> {
-        let mut token = Vec::new();
+        let mut token = Bytes::new();
         loop {
             let page = self.page(page_size, token).await?;
-            let mut rows = page.entries.into_iter();
-            let row = rows.find(|row| row.endpoint.spec.as_ref().is_some_and(|s| s.name == name));
-            if let Some(row) = row {
+            let has_name = |entry: &NexusEndpointEntry| {
+                let spec = entry.endpoint.as_ref().and_then(|e| e.spec.as_ref());
+                spec.is_some_and(|spec| spec.name == name)
+            };
+            if let Some(entry) = page.entries.into_iter().find(has_name) {
                 return Ok(ListNexusEndpointsResponse {
-                    endpoints: vec![self.listed(row).await?],
+                    endpoints: vec![self.listed(entry).await?],
                     ..Default::default()
                 });
             }

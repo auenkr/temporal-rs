@@ -14,7 +14,7 @@ use temporal_dynamicconfig::{Collection, Namespace, Property, converters::Callba
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityOptions,
-        common::v1::{OnConflictOptions, Priority, RetryPolicy},
+        common::v1::{Priority, RetryPolicy},
         enums::v1::{ActivityIdConflictPolicy, ActivityIdReusePolicy},
         sdk::v1::UserMetadata,
         workflowservice::v1::*,
@@ -74,15 +74,15 @@ const UPDATE_PATHS: [&str; 15] = [
     "startDelay",
 ];
 
-fn invalid(message: impl Into<String>) -> ServiceError {
+pub(super) fn invalid(message: impl Into<String>) -> ServiceError {
     ServiceError::invalid_argument(message.into())
 }
 
-fn len(size: usize) -> i64 {
+pub(super) fn len(size: usize) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
 }
 
-fn check_size(what: &str, limit_of: &str, size: usize, max: i64) -> Result<(), ServiceError> {
+pub(super) fn check_size(what: &str, limit_of: &str, size: usize, max: i64) -> Result<(), ServiceError> {
     let size = len(size);
     if size > max {
         return Err(invalid(format!(
@@ -92,7 +92,7 @@ fn check_size(what: &str, limit_of: &str, size: usize, max: i64) -> Result<(), S
     Ok(())
 }
 
-fn check_length(what: &str, value: &str, max: i64) -> Result<(), ServiceError> {
+pub(super) fn check_length(what: &str, value: &str, max: i64) -> Result<(), ServiceError> {
     check_size(what, "length", value.len(), max)
 }
 
@@ -191,19 +191,17 @@ fn normalize_timeouts(
     Ok(())
 }
 
-fn check_on_conflict_options(
-    options: Option<&OnConflictOptions>,
+pub(super) fn check_on_conflict_options(
+    attach_request_id: bool,
+    attach_callbacks: bool,
     has_attachments: bool,
 ) -> Result<(), ServiceError> {
-    let Some(options) = options else {
-        return Ok(());
-    };
-    if options.attach_completion_callbacks && !options.attach_request_id {
+    if attach_callbacks && !attach_request_id {
         return Err(invalid(
             "on_conflict_options: attach_completion_callbacks requires attach_request_id to be set",
         ));
     }
-    if options.attach_request_id && !has_attachments {
+    if attach_request_id && !has_attachments {
         return Err(invalid(
             "on_conflict_options: attach_request_id requires at least one completion callback or link",
         ));
@@ -301,7 +299,7 @@ impl WorkflowHandler {
         Ok(())
     }
 
-    fn check_user_metadata(
+    pub(super) fn check_user_metadata(
         &self,
         namespace: &str,
         metadata: Option<&UserMetadata>,
@@ -403,8 +401,10 @@ impl WorkflowHandler {
         }
         self.links
             .validate(&namespace, &request.links, &request.completion_callbacks)?;
+        let on_conflict = request.on_conflict_options.unwrap_or_default();
         check_on_conflict_options(
-            request.on_conflict_options.as_ref(),
+            on_conflict.attach_request_id,
+            on_conflict.attach_completion_callbacks,
             !request.completion_callbacks.is_empty() || !request.links.is_empty(),
         )
     }
