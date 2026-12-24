@@ -42,9 +42,9 @@ checkpoint encodings. This is not a cross-language persisted-store round trip. T
 retry test uses an in-memory store and an executor that fails once. The history-compat
 workflow compares mutable-state traces. The default service eval compares two Go servers.
 
-Remaining work includes persistence range deletion, scheduled lookahead, reader rate limits, slice
-mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
-after each batch. Replication needs its own path.
+Scheduled lookahead, reader rate limits, lower pending limits for later readers and slice
+mitigation are not ported. Replication needs its own path. See "Checkpoints" for deletion
+and cadence.
 
 ## Timer and visibility execution
 
@@ -161,3 +161,43 @@ signals and cancels, deletion and the timeout of a speculative workflow task.
 retention only runs by itself (-f scenario=retention), because it needs
 config/retention.yaml: the default minimum is an hour. Neither covers standby
 clusters, archival or tasks in the DLQ.
+
+## Checkpoints
+
+The queue-checkpoints workflow runs three Rust processes with an in-memory shard store.
+Only the serialized shard and transfer rows cross process boundaries. Go decodes them,
+checks IsTaskAcked, converts the queue state and reserializes the tasks between owners.
+The first owner leaves the second delivery pending. Its replacement must run only that
+task. The last owner must execute neither. This exercises codecs and process restart,
+without a database driver, a live lease race or a real Matching dispatch.
+
+A test clock held fixed must also set shard_first_update_interval to zero. In run
+51509113839 the first two owners completed tasks and forced updates by task count.
+The final owner had no work, so the initial time gate prevented its checkpoint.
+
+### Go's order of a checkpoint
+
+queues/queue.rs follows Go's queueBase: shrink the slices, drop empty readers, delete the
+finished rows, then store the state. If the deletion fails, the state is not stored, so the
+next owner delivers those tasks again. The first checkpoint of a new range ID deletes again.
+Checkpoints run on their own timer (interval and jitter from dynamic config, retry after
+100 ms to 5 s), not after every batch. New ranges join the last slice, except after five
+minutes. shrink can narrow a scope to the namespaces that still have pending tasks.
+QueueOptions therefore has new fields, and compact is now a dynamic property.
+
+### Generated sequences
+
+The sequences job has Go generate 200 random sequences of new tasks, ranges, reads, task
+results, checkpoints and changes of owner. evals/internal/historyqueues/testdata holds the
+generator, which an overlay builds into Go's queues package. It calls queueBase itself, with
+real readers, slices and executables. Rust repeats the steps (shard/tests/queues/sequences.rs)
+and must give the same scopes, deliveries, rows and results. Each new Rust owner starts from
+the state that Go stored. Go then repeats them from the states that Rust stored.
+
+Reads cover holes in the IDs, short and empty pages, and pages that fail. Checkpoints can fail
+to delete or to store. Go's job fails if the sequences miss one of these cases. Both sides use
+an in-memory store with the same paging rule. The timers, the scheduler, a database and
+concurrent steps are not part of this comparison.
+
+Go's reader forgets its position if shrink removes the slice that it reads. Only a new range
+or a merge sets it again, so the generator always follows a checkpoint with a range.
