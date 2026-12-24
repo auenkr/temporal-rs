@@ -289,6 +289,7 @@ impl BacklogContext<'_> {
             host: self.host.clone(),
             metrics: self.metrics.clone(),
             time: services.time.clone(),
+            lease_turns: services.lease_turns.clone(),
             stop,
             tasks: self.tasks.clone(),
             caller: self.caller.clone(),

@@ -645,13 +645,17 @@ impl ManagedPartition for Manager {
                 if let Some(scale) = &this.scale {
                     scale.stopped().await;
                 }
-                for q in versions.into_values() {
-                    q.stop(cause).await;
-                    q.stopped().await;
-                }
+                // All save their state before anything waits for jobs, because a job may wait until
+                // the partition is loaded again, which waits for the saved state.
                 queue.stop(cause).await;
+                for q in versions.values() {
+                    q.stop(cause).await;
+                }
                 user_data.stop();
                 queue.stopped().await;
+                for q in versions.values() {
+                    q.stopped().await;
+                }
                 user_data.stopped().await;
             });
         }
