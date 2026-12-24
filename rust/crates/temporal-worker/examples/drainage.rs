@@ -40,7 +40,6 @@ impl HistoryService for EvalHistory {
     }
 }
 
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--schedule-handoff") {

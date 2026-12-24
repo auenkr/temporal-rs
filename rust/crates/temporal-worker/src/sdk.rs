@@ -6,8 +6,8 @@ mod schedule;
 use temporal_common::quotas::SimpleRateLimiter;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 
-use anyhow::{Context, ensure};
 use crate::deployment::workflow::propagation;
+use anyhow::{Context, ensure};
 use prost::Name;
 use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::api::{
@@ -76,7 +76,9 @@ impl NamespaceMatching {
         from_version: bool,
     ) -> anyhow::Result<RawValue> {
         let args = decode::<SyncDeploymentVersionUserDataRequest>(input)?;
-        let response = propagation::sync_user_data(self.service.as_ref(), &self.id, args, from_version).await?;
+        let response =
+            propagation::sync_user_data(self.service.as_ref(), &self.id, args, from_version)
+                .await?;
         Ok(encode(&response))
     }
 
