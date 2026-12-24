@@ -1,68 +1,101 @@
 //! Existing controller instances publish JSON validation results. The version
 //! and its parent store the public protobuf projection, including failed checks.
 use super::*;
-use temporal_proto::temporal::api::deployment::v1::{ComputeStatus,compute_status::ProviderValidationStatus};
+use temporal_proto::temporal::api::deployment::v1::{
+    ComputeStatus, compute_status::ProviderValidationStatus,
+};
 
-const DESCRIBE:&str="DescribeWorkerControllerInstanceStatus";
+const DESCRIBE: &str = "DescribeWorkerControllerInstanceStatus";
 
-#[derive(Default,serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct Validation {
-    last_validation_time:String,
-    status:String,
+    last_validation_time: String,
+    status: String,
     #[serde(default)]
-    err_message:String,
+    err_message: String,
 }
 
 impl Validation {
-    fn project(self)->Result<ComputeStatus,value::DecodeError>{
-        let time=chrono::DateTime::parse_from_rfc3339(&self.last_validation_time)
-            .map_err(|e|value::DecodeError(e.to_string()))?;
-        Ok(ComputeStatus{provider_validation:Some(ProviderValidationStatus{
-            last_check_time:Some(to_proto_timestamp(time.to_utc())),
-            error_message:if self.status=="failed"{self.err_message}else{String::new()}
-        })})
+    fn project(self) -> Result<ComputeStatus, value::DecodeError> {
+        let time = chrono::DateTime::parse_from_rfc3339(&self.last_validation_time)
+            .map_err(|e| value::DecodeError(e.to_string()))?;
+        Ok(ComputeStatus {
+            provider_validation: Some(ProviderValidationStatus {
+                last_check_time: Some(to_proto_timestamp(time.to_utc())),
+                error_message: if self.status == "failed" {
+                    self.err_message
+                } else {
+                    String::new()
+                },
+            }),
+        })
     }
 }
 
-pub(super) fn decode_status(input:Option<&Payloads>)->Result<ComputeStatus,value::DecodeError>{
+pub(super) fn decode_status(input: Option<&Payloads>) -> Result<ComputeStatus, value::DecodeError> {
     value::from_json::<Validation>(value::first(input))?.project()
 }
 
-pub(super) async fn apply(ctx:&Context,handle:&Handle,status:ComputeStatus){
-    state(handle).data.compute_status=Some(status);
-    lifecycle::notify(ctx,handle).await;
+pub(super) async fn apply(ctx: &Context, handle: &Handle, status: ComputeStatus) {
+    state(handle).data.compute_status = Some(status);
+    lifecycle::notify(ctx, handle).await;
 }
 
-pub(super) fn bootstrap(ctx:&Context,handle:&Handle){
-    if ctx.get_version("sync-compute-validation-status",-1,0)<0{return;}
-    let id={
-        let v=state(handle);
-        if v.data.compute_status.is_some() || v.data.compute_config.is_none(){return;}
+pub(super) fn bootstrap(ctx: &Context, handle: &Handle) {
+    if ctx.get_version("sync-compute-validation-status", -1, 0) < 0 {
+        return;
+    }
+    let id = {
+        let v = state(handle);
+        if v.data.compute_status.is_some() || v.data.compute_config.is_none() {
+            return;
+        }
         v.data.version.clone().unwrap_or_default()
     };
-    let task=ctx.clone();
-    let handle=handle.clone();
-    ctx.spawn(async move{
-        let raw=match task.execute_activity(creation::activity_options(5),DESCRIBE,[value::message(&id)]).get().await{
-            Ok(raw)=>raw,
-            Err(error)=>{tracing::error!(?error,"failed to sync controller status");return;}
+    let task = ctx.clone();
+    let handle = handle.clone();
+    ctx.spawn(async move {
+        let raw = match task
+            .execute_activity(
+                creation::activity_options(5),
+                DESCRIBE,
+                [value::message(&id)],
+            )
+            .get()
+            .await
+        {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::error!(?error, "failed to sync controller status");
+                return;
+            }
         };
-        if let Ok(status)=decode::<ComputeStatus>(raw.as_ref()) && status.provider_validation.is_some(){
-            state(&handle).data.compute_status=Some(status);
-            if task.get_version("sync-compute-status-to-deployment",-1,0)>=0{
-                lifecycle::notify(&task,&handle).await;
+        if let Ok(status) = decode::<ComputeStatus>(raw.as_ref())
+            && status.provider_validation.is_some()
+        {
+            state(&handle).data.compute_status = Some(status);
+            if task.get_version("sync-compute-status-to-deployment", -1, 0) >= 0 {
+                lifecycle::notify(&task, &handle).await;
             }
         }
     });
 }
 
-#[cfg(feature="sdk")]
-pub(crate) fn register_status(registry:&mut Registry,client:temporalio_client::Client){
+#[cfg(feature = "sdk")]
+pub(crate) fn register_status(registry: &mut Registry, client: temporalio_client::Client) {
     use crate::sdk::sdk_message;
-    use temporal_proto::temporal::api::{common::v1::WorkflowExecution,query::v1::WorkflowQuery,workflowservice::v1::{QueryWorkflowRequest,QueryWorkflowResponse}};
-    #[derive(Default,serde::Deserialize)]
-    struct Description{validation_state:Option<Validation>}
-    fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"InvalidArgument",true)}
+    use temporal_proto::temporal::api::{
+        common::v1::WorkflowExecution,
+        query::v1::WorkflowQuery,
+        workflowservice::v1::{QueryWorkflowRequest, QueryWorkflowResponse},
+    };
+    #[derive(Default, serde::Deserialize)]
+    struct Description {
+        validation_state: Option<Validation>,
+    }
+    fn invalid(e: impl ToString) -> Error {
+        Error::application(e.to_string(), "InvalidArgument", true)
+    }
     registry.activity(DESCRIBE,move|ctx,input|{
         let client=client.clone();
         async move{

@@ -268,7 +268,7 @@ impl Route {
                 r.current_version = self.key.clone();
                 r.current_deployment_version = None;
                 r.current_version_changed_time = now;
-                signal = demotion_mode(ctx,read(state).signal_demotion)?;
+                signal = demotion_mode(ctx, read(state).signal_demotion)?;
             } else if let Some(p) = self.percentage {
                 if r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
@@ -305,7 +305,7 @@ impl Route {
                     last_checked_time: now,
                     ..Default::default()
                 });
-                demotion_mode(ctx,read(state).signal_demotion)?;
+                demotion_mode(ctx, read(state).signal_demotion)?;
             }
             let mut s = read(state);
             if let Some(old) = s.data.versions.get(&key) {
@@ -325,7 +325,7 @@ impl Route {
     }
 }
 
-fn demotion_mode(ctx: &Context,enabled:bool) -> Result<bool, Error> {
+fn demotion_mode(ctx: &Context, enabled: bool) -> Result<bool, Error> {
     if ctx.get_version("commit-routing-first", -1, 0) < 0 {
         return Ok(false);
     }

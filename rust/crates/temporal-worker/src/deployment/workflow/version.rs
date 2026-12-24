@@ -1,6 +1,6 @@
 //! Deployment version workflow and synchronous or revision-based propagation.
-mod lifecycle;
 pub(super) mod compute;
+mod lifecycle;
 mod routing;
 use temporal_proto::temporal::{
     api::enums::v1::{VersionDrainageStatus, WorkerDeploymentVersionStatus as Status},
@@ -244,13 +244,14 @@ pub(super) async fn run(
         lifecycle::refresh(&ctx, &handle, settings);
     }
     handlers(&ctx, &handle).await;
-    compute::bootstrap(&ctx,&handle);
+    compute::bootstrap(&ctx, &handle);
     let gate = ctx.get_version("wait-for-pending-propagations", -1, 1);
     let force = ctx.signal_channel("force-continue-as-new", decode::<ForceCanVersionSignalArgs>);
     // In Go these markers are recorded by the signal coroutine after the main coroutine waits.
-    let may_reactivate=ctx.get_version("reactivation-signal",-1,0)>=0;
-    let may_demote=ctx.get_version("demote-version-signal",-1,0)>=0;
-    let validation=(ctx.get_version("sync-validation-status-signal",-1,0)>=0).then(||ctx.signal_channel("sync-validation-status",compute::decode_status));
+    let may_reactivate = ctx.get_version("reactivation-signal", -1, 0) >= 0;
+    let may_demote = ctx.get_version("demote-version-signal", -1, 0) >= 0;
+    let validation = (ctx.get_version("sync-validation-status-signal", -1, 0) >= 0)
+        .then(|| ctx.signal_channel("sync-validation-status", compute::decode_status));
     let demote = ctx.signal_channel(
         "demote-version",
         decode::<temporal_proto::temporal::server::api::deployment::v1::DemoteVersionSignalArgs>,
@@ -261,7 +262,10 @@ pub(super) async fn run(
     let mut replacement = None;
     loop {
         ctx.wait_until(|| {
-            if (may_demote && !demote.is_empty()) || (may_reactivate && !reactivate.is_empty()) || validation.as_ref().is_some_and(|ch|!ch.is_empty()) {
+            if (may_demote && !demote.is_empty())
+                || (may_reactivate && !reactivate.is_empty())
+                || validation.as_ref().is_some_and(|ch| !ch.is_empty())
+            {
                 return true;
             }
             while let Some(signal) = force.try_receive() {
@@ -285,8 +289,8 @@ pub(super) async fn run(
             finished && (version.pending == 0 || may_skip) && (version.dirty || suggested || forced)
         })
         .await?;
-        if let Some(status)=validation.as_ref().and_then(|ch|ch.try_receive()){
-            compute::apply(&ctx,&handle,status).await;
+        if let Some(status) = validation.as_ref().and_then(|ch| ch.try_receive()) {
+            compute::apply(&ctx, &handle, status).await;
             continue;
         }
         if may_demote && let Some(args) = demote.try_receive() {

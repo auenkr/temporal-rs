@@ -383,7 +383,7 @@ pub fn register_lifecycle(
     fn failed(e: anyhow::Error) -> Error {
         Error::application(e.to_string(), "Internal", false)
     }
-    crate::deployment::workflow::register_status(registry,client.clone());
+    crate::deployment::workflow::register_status(registry, client.clone());
     registry.activity("GetVersionDrainageStatus",move|ctx,input|{
         let client=client.clone();
         async move{

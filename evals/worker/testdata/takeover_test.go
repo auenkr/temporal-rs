@@ -14,10 +14,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	commonpb "go.temporal.io/api/common/v1"
-    computepb "go.temporal.io/api/compute/v1"
-    controller "go.temporal.io/auto-scaled-workers/wci/workflow"
-    wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
-    wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -25,6 +22,9 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	controller "go.temporal.io/auto-scaled-workers/wci/workflow"
+	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -136,13 +136,15 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		return w.Stop
 	}
-	signalMode:=false
-    rustCommand := func(args ...string) *exec.Cmd {
+	signalMode := false
+	rustCommand := func(args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Getenv("SCHEDULER_WORKER"), args...)
 		cmd.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "HISTORY_ADDRESS=http://127.0.0.1:7234",
 			"TEMPORAL_NAMESPACE="+env.Namespace, "TEMPORAL_NAMESPACE_ID="+namespaceID, "TASK_QUEUE="+queue, "TEMPORAL_IDENTITY="+rustScheduler)
-        if signalMode && len(args)==0 {cmd.Env=append(cmd.Env,"EVAL_SIGNAL_DEMOTION=1")}
-        return cmd
+		if signalMode && len(args) == 0 {
+			cmd.Env = append(cmd.Env, "EVAL_SIGNAL_DEMOTION=1")
+		}
+		return cmd
 	}
 	startRust := func(kill bool) func() {
 		cmd := rustCommand()
@@ -549,7 +551,9 @@ func TestScheduleTakeover(t *testing.T) {
 		name, build := "rollout", "build-1"
 		if automatic {
 			name = "poller"
-            if signalMode{name="signalpoller"}
+			if signalMode {
+				name = "signalpoller"
+			}
 		}
 		key := name + "." + build
 		parent := workerdeployment.GenerateDeploymentWorkflowID(name)
@@ -609,7 +613,7 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		var firstVersion, deletedID, deletedStart string
 		if automatic {
-			family := "automatic-registration-"+name
+			family := "automatic-registration-" + name
 			before := deployment()
 			next(rust)
 			reject := func(method string, args any, reason string) {
@@ -702,7 +706,7 @@ func TestScheduleTakeover(t *testing.T) {
 			if !bytes.Equal(final.ConflictToken, promoted.ConflictToken) || final.RoutingConfig.CurrentVersion != key || final.RoutingConfig.RampingVersion != "" || describe().Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT {
 				t.Fatalf("Go takeover %v", final)
 			}
-			target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "deployment-pinned-"+name, TaskQueue: family, VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}}}, pinnedExecution)
+			target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "deployment-pinned-" + name, TaskQueue: family, VersioningOverride: &client.PinnedVersioningOverride{Version: worker.WorkerDeploymentVersion{DeploymentName: name, BuildID: build}}}, pinnedExecution)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -762,7 +766,7 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			// Use a separate, never-polled family. A stopped worker remains in Matching's poller cache.
 			const spare = "build-spare"
-			unused := "deployment-unused-"+name
+			unused := "deployment-unused-" + name
 			spareKey := name + "." + spare
 			deletedID = workerdeployment.GenerateVersionWorkflowID(name, spare)
 			var created deploymentspb.CreateWorkerDeploymentVersionResponse
@@ -790,57 +794,73 @@ func TestScheduleTakeover(t *testing.T) {
 			if !present() {
 				t.Fatal("missing revisioned spare registration after continuation")
 			}
-            var controllerRun client.WorkflowRun
-            if signalMode {
-                // Restore a version with an existing controller. The Go controller
-                // runs on a separate queue and serves its production query and delete update.
-                controllerQueue:="eval-controller"
-                cw:=worker.New(cli,controllerQueue,worker.Options{})
-                cw.RegisterWorkflowWithOptions(evalController,workflow.RegisterOptions{Name:wci.WorkerControllerInstanceWorkflowType})
-                if err:=cw.Start();err!=nil{t.Fatal(err)}
-                defer cw.Stop()
-                controllerID:=wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName:name,BuildId:spare})
-                checked:=time.Now().UTC().Truncate(time.Millisecond)
-                types:=[]enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}
-                spec:=&wci.WorkerControllerInstanceSpec{ScalingGroupSpecs:map[string]wci.ScalingGroupSpec{"primary":{TaskTypes:types,Compute:wci.ComputeProviderSpec{ProviderType:wci.ComputeProviderTypeTestInvoke}}}}
-                controllerRun,err=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:controllerID,TaskQueue:controllerQueue},wci.WorkerControllerInstanceWorkflowType,&wci.WorkerControllerInstanceWorkflowArgs{
-                    NamespaceName:env.Namespace,NamespaceId:namespaceID,DeploymentName:name,BuildId:spare,State:&wci.WorkerControllerInstanceLocalState{Spec:spec,ValidationStatus:wci.NewValidationStatusFailed(checked,"provider unavailable")},
-                })
-                if err!=nil{t.Fatal(err)}
-                var live wci.QueryDescribeWorkerControllerInstanceResponse
-                query(controllerID,wci.QueryDescribeWorkerControllerInstance,&live)
-                if live.ValidationStatus==nil||live.ValidationStatus.ErrMessage!="provider unavailable"{t.Fatalf("controller state %+v",live)}
-                spareState:=func()*deploymentspb.VersionLocalState{
-                    var v deploymentspb.QueryDescribeVersionResponse
-                    query(deletedID,workerdeployment.QueryDescribeVersion,&v)
-                    return v.VersionState
-                }
-                configured:=spareState()
-                configured.ComputeConfig=&computepb.ComputeConfigSummary{ScalingGroups:map[string]*computepb.ComputeConfigScalingGroupSummary{"primary":{TaskQueueTypes:types,ProviderType:string(wci.ComputeProviderTypeTestInvoke)}}}
-                if err:=cli.SignalWorkflow(ctx,deletedID,"",workerdeployment.ForceCANSignalName,&deploymentspb.ForceCANVersionSignalArgs{OverrideState:configured});err!=nil{t.Fatal(err)}
-                checkStatus:=func(at time.Time,reason string){
-                    t.Helper()
-                    for deadline:=time.Now().Add(15*time.Second);;{
-                        v:=spareState()
-                        summary:=deployment().Versions[spareKey]
-                        pv:=v.GetComputeStatus().GetProviderValidation()
-                        if pv!=nil && pv.GetLastCheckTime().AsTime().Equal(at) && pv.ErrorMessage==reason && proto.Equal(v.ComputeStatus,summary.GetComputeStatus()) && proto.Equal(configured.ComputeConfig,summary.GetComputeConfig()){return}
-                        if time.Now().After(deadline){t.Fatalf("controller projection version %v parent %v",v,summary)}
-                        time.Sleep(150*time.Millisecond)
-                    }
-                }
-                checkStatus(checked,"provider unavailable")
-                next(startGo)
-                checkStatus(checked,"provider unavailable")
-                recovered:=checked.Add(time.Second)
-                if err:=cli.SignalWorkflow(ctx,deletedID,"","sync-validation-status",wci.NewValidationStatusSuccess(recovered));err!=nil{t.Fatal(err)}
-                checkStatus(recovered,"")
-                next(rust)
-                checkStatus(recovered,"")
-                failed:=recovered.Add(time.Second)
-                if err:=cli.SignalWorkflow(ctx,deletedID,"","sync-validation-status",wci.NewValidationStatusFailed(failed,"provider rejected"));err!=nil{t.Fatal(err)}
-                checkStatus(failed,"provider rejected")
-            }
+			var controllerRun client.WorkflowRun
+			if signalMode {
+				// Restore a version with an existing controller. The Go controller
+				// runs on a separate queue and serves its production query and delete update.
+				controllerQueue := "eval-controller"
+				cw := worker.New(cli, controllerQueue, worker.Options{})
+				cw.RegisterWorkflowWithOptions(evalController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+				if err := cw.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer cw.Stop()
+				controllerID := wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: spare})
+				checked := time.Now().UTC().Truncate(time.Millisecond)
+				types := []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+				spec := &wci.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]wci.ScalingGroupSpec{"primary": {TaskTypes: types, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}
+				controllerRun, err = cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: controllerID, TaskQueue: controllerQueue}, wci.WorkerControllerInstanceWorkflowType, &wci.WorkerControllerInstanceWorkflowArgs{
+					NamespaceName: env.Namespace, NamespaceId: namespaceID, DeploymentName: name, BuildId: spare, State: &wci.WorkerControllerInstanceLocalState{Spec: spec, ValidationStatus: wci.NewValidationStatusFailed(checked, "provider unavailable")},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var live wci.QueryDescribeWorkerControllerInstanceResponse
+				query(controllerID, wci.QueryDescribeWorkerControllerInstance, &live)
+				if live.ValidationStatus == nil || live.ValidationStatus.ErrMessage != "provider unavailable" {
+					t.Fatalf("controller state %+v", live)
+				}
+				spareState := func() *deploymentspb.VersionLocalState {
+					var v deploymentspb.QueryDescribeVersionResponse
+					query(deletedID, workerdeployment.QueryDescribeVersion, &v)
+					return v.VersionState
+				}
+				configured := spareState()
+				configured.ComputeConfig = &computepb.ComputeConfigSummary{ScalingGroups: map[string]*computepb.ComputeConfigScalingGroupSummary{"primary": {TaskQueueTypes: types, ProviderType: string(wci.ComputeProviderTypeTestInvoke)}}}
+				if err := cli.SignalWorkflow(ctx, deletedID, "", workerdeployment.ForceCANSignalName, &deploymentspb.ForceCANVersionSignalArgs{OverrideState: configured}); err != nil {
+					t.Fatal(err)
+				}
+				checkStatus := func(at time.Time, reason string) {
+					t.Helper()
+					for deadline := time.Now().Add(15 * time.Second); ; {
+						v := spareState()
+						summary := deployment().Versions[spareKey]
+						pv := v.GetComputeStatus().GetProviderValidation()
+						if pv != nil && pv.GetLastCheckTime().AsTime().Equal(at) && pv.ErrorMessage == reason && proto.Equal(v.ComputeStatus, summary.GetComputeStatus()) && proto.Equal(configured.ComputeConfig, summary.GetComputeConfig()) {
+							return
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("controller projection version %v parent %v", v, summary)
+						}
+						time.Sleep(150 * time.Millisecond)
+					}
+				}
+				checkStatus(checked, "provider unavailable")
+				next(startGo)
+				checkStatus(checked, "provider unavailable")
+				recovered := checked.Add(time.Second)
+				if err := cli.SignalWorkflow(ctx, deletedID, "", "sync-validation-status", wci.NewValidationStatusSuccess(recovered)); err != nil {
+					t.Fatal(err)
+				}
+				checkStatus(recovered, "")
+				next(rust)
+				checkStatus(recovered, "")
+				failed := recovered.Add(time.Second)
+				if err := cli.SignalWorkflow(ctx, deletedID, "", "sync-validation-status", wci.NewValidationStatusFailed(failed, "provider rejected")); err != nil {
+					t.Fatal(err)
+				}
+				checkStatus(failed, "provider rejected")
+			}
 			deletion := &deploymentspb.DeleteVersionArgs{Identity: "operator", Version: spareKey}
 			if err := update(parent, workerdeployment.DeleteVersion, deletion, nil); err != nil {
 				t.Fatal(err)
@@ -855,10 +875,12 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				time.Sleep(200 * time.Millisecond)
 			}
-            if controllerRun!=nil{
-                if err:=controllerRun.Get(ctx,nil);err!=nil{t.Fatalf("controller did not complete: %v",err)}
-            }
-            if present() {
+			if controllerRun != nil {
+				if err := controllerRun.Get(ctx, nil); err != nil {
+					t.Fatalf("controller did not complete: %v", err)
+				}
+			}
+			if present() {
 				t.Fatal("Matching retained deleted version")
 			}
 			reject(workerdeployment.DeleteVersion, deletion, "not found in deployment")
@@ -1062,9 +1084,9 @@ func TestScheduleTakeover(t *testing.T) {
 		if deletedID != "" {
 			chains[deletedID] = deletedStart
 		}
-        sawDemotion:=false
-        sawDescribe:=false
-        for id, start := range chains {
+		sawDemotion := false
+		sawDescribe := false
+		for id, start := range chains {
 			last := current(id)
 			if id == deletedID {
 				last = ""
@@ -1083,9 +1105,13 @@ func TestScheduleTakeover(t *testing.T) {
 						t.Fatal(err)
 					}
 					history.Events = append(history.Events, event)
-                    if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName()=="demote-version"{sawDemotion=true}
-                    if event.GetActivityTaskScheduledEventAttributes().GetActivityType().GetName()=="DescribeWorkerControllerInstanceStatus"{sawDescribe=true}
-                    if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+					if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName() == "demote-version" {
+						sawDemotion = true
+					}
+					if event.GetActivityTaskScheduledEventAttributes().GetActivityType().GetName() == "DescribeWorkerControllerInstanceStatus" {
+						sawDescribe = true
+					}
+					if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
 						t.Fatalf("%s failed task: %v", id, failed)
 					}
 					if next := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); next != nil {
@@ -1113,12 +1139,14 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
-        if sawDemotion!=signalMode || sawDescribe!=signalMode{t.Fatalf("wrong history mode signal=%v describe=%v",sawDemotion,sawDescribe)}
+		if sawDemotion != signalMode || sawDescribe != signalMode {
+			t.Fatalf("wrong history mode signal=%v describe=%v", sawDemotion, sawDescribe)
+		}
 
 	}
 	t.Run("deployment-version", func(t *testing.T) { deploymentCase(t, false) })
 	t.Run("deployment-parent", func(t *testing.T) { deploymentCase(t, true) })
-    t.Run("deployment-controller",func(t *testing.T){signalMode=true;deploymentCase(t,true)})
+	t.Run("deployment-controller", func(t *testing.T) { signalMode = true; deploymentCase(t, true) })
 }
 
 func evalDeploymentVersion(ctx workflow.Context, args *deploymentspb.WorkerDeploymentVersionWorkflowArgs) error {
@@ -1133,6 +1161,8 @@ func evalDeployment(ctx workflow.Context, args *deploymentspb.WorkerDeploymentWo
 	}, func() int { return 100 }, func() bool { return false }, args)
 }
 
-func evalController(ctx workflow.Context,args *wci.WorkerControllerInstanceWorkflowArgs)error{
-    return controller.Workflow(ctx,func()controller.WorkerControllerInstanceWorkflowVersion{return controller.CheckWorkerControllerEnabledVersion},func()bool{return false},func()int{return 100},func()time.Duration{return time.Hour},args,&controller.Activities{})
+func evalController(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
+	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
+		return controller.CheckWorkerControllerEnabledVersion
+	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return time.Hour }, args, &controller.Activities{})
 }
