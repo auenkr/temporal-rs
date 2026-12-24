@@ -1,9 +1,9 @@
 //! Per-node matching queues and ownership of persistence leases.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::sync::atomic::{AtomicI64, Ordering};
 use async_trait::async_trait;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type};
 use temporal_common::tqid::Partition;
 use temporal_dynamicconfig::{Collection, keys};
@@ -17,8 +17,10 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::QueueConfig;
 use crate::error::{Error, Result};
+use crate::fc::client::{
+    BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse,
+};
 use crate::fc::{self, Readiness};
-use crate::fc::client::{BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse};
 use crate::fc_manager::FcManager;
 use crate::lock;
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
@@ -54,17 +56,36 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(services: NodeServices, config: Arc<Collection>, resolver: Arc<dyn ServiceResolver>) -> Arc<Self> {
+    pub fn new(
+        services: NodeServices,
+        config: Arc<Collection>,
+        resolver: Arc<dyn ServiceResolver>,
+    ) -> Arc<Self> {
         let limit = keys::MATCHING_MAX_LOADED_SINGLE_SESSION_QUEUES_GLOBAL.get(&config);
-        let partitions = PartitionEngine::new(services.queues.namespaces.clone(), move || resolver.member_count(), move || limit.get());
-        let readiness = Readiness::new(services.queues.time.clone(), Arc::new(RemoteSlots), fc::Config::new(&config));
+        let partitions = PartitionEngine::new(
+            services.queues.namespaces.clone(),
+            move || resolver.member_count(),
+            move || limit.get(),
+        );
+        let readiness = Readiness::new(
+            services.queues.time.clone(),
+            Arc::new(RemoteSlots),
+            fc::Config::new(&config),
+        );
         Arc::new(Self {
-            services, partitions, config, readiness, stopping: TaskTracker::new(),
-            polls: Mutex::default(), loaded: AtomicI64::new(0),
+            services,
+            partitions,
+            config,
+            readiness,
+            stopping: TaskTracker::new(),
+            polls: Mutex::default(),
+            loaded: AtomicI64::new(0),
         })
     }
 
-    pub fn start(&self) { self.readiness.start(); }
+    pub fn start(&self) {
+        self.readiness.start();
+    }
 
     pub async fn stop(&self) {
         self.partitions.shutdown();
@@ -74,48 +95,86 @@ impl Engine {
     }
 
     pub async fn load(self: &Arc<Self>, partition: &Partition) -> Result<(Arc<Manager>, bool)> {
-        self.partitions.load(partition, false, |ns| self.build(partition, ns.name())).await
+        self.partitions
+            .load(partition, false, |ns| self.build(partition, ns.name()))
+            .await
     }
 
     fn build(self: &Arc<Self>, partition: &Partition, namespace: &str) -> Result<Arc<Manager>> {
         let tq = partition.task_queue();
-        let kind = TaskQueueType::try_from(partition.task_type()).map_err(|_| Error::invalid_argument("invalid task type"))?;
+        let kind = TaskQueueType::try_from(partition.task_type())
+            .map_err(|_| Error::invalid_argument("invalid task type"))?;
         let args = (namespace, tq.name(), kind);
         let config = Arc::new(QueueConfig::new(&self.config, namespace, tq));
         let services = self.services.queues.clone();
         let rates = Arc::new(RateLimits::new(
-            keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE.get(&self.config).value(namespace),
-            keys::ADMIN_MATCHING_NAMESPACE_TASKQUEUE_TO_PARTITION_DISPATCH_RATE.get(&self.config).value(args),
-            config.num_read_partitions() as i32, Arc::new(|| 1.0),
+            keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE
+                .get(&self.config)
+                .value(namespace),
+            keys::ADMIN_MATCHING_NAMESPACE_TASKQUEUE_TO_PARTITION_DISPATCH_RATE
+                .get(&self.config)
+                .value(args),
+            config.num_read_partitions() as i32,
+            Arc::new(|| 1.0),
         ));
-        let fair = partition.supports_fairness() && keys::MATCHING_ENABLE_FAIRNESS.get(&self.config).value(args)
-            .value(partition.gradual_change_key().as_bytes(), services.time.now().fixed_offset());
+        let fair = partition.supports_fairness()
+            && keys::MATCHING_ENABLE_FAIRNESS
+                .get(&self.config)
+                .value(args)
+                .value(
+                    partition.gradual_change_key().as_bytes(),
+                    services.time.now().fixed_offset(),
+                );
         let manager = Arc::new_cyclic(|weak: &Weak<Manager>| {
             let owner = weak.clone();
             let user_data = UserDataManager::new(UserDataParts {
-                partition: partition.clone(), config: config.clone(),
-                store: self.services.user_data_store.clone(), client: self.services.user_data_client.clone(),
-                namespaces: services.namespaces.clone(), time: services.time.clone(),
+                partition: partition.clone(),
+                config: config.clone(),
+                store: self.services.user_data_store.clone(),
+                client: self.services.user_data_client.clone(),
+                namespaces: services.namespaces.clone(),
+                time: services.time.clone(),
                 unload: Box::new(move |cause| {
-                    if let Some(owner) = owner.upgrade() { owner.unload(cause); }
+                    if let Some(owner) = owner.upgrade() {
+                        owner.unload(cause);
+                    }
                 }),
                 caller: CallerInfo::background(namespace, caller_type::BACKGROUND_HIGH),
             });
             Manager {
-                engine: Arc::downgrade(self), this: weak.clone(), partition: partition.clone(),
-                queue: OnceLock::new(), user_data: Arc::new(user_data), rates: rates.clone(),
+                engine: Arc::downgrade(self),
+                this: weak.clone(),
+                partition: partition.clone(),
+                queue: OnceLock::new(),
+                user_data: Arc::new(user_data),
+                rates: rates.clone(),
                 scale: Mutex::default(),
             }
         });
         let host: Arc<dyn QueueHost> = manager.clone();
-        let fc = FcManager::new(partition, rates.clone(), self.readiness.clone(), Box::new(|| Ok(None)));
+        let fc = FcManager::new(
+            partition,
+            rates.clone(),
+            self.readiness.clone(),
+            Box::new(|| Ok(None)),
+        );
         let queue = PhysicalQueue::new(PhysicalQueueParts {
-            metrics: services.metrics.clone(), services, config,
-            queue: QueueKey::unversioned(partition.clone()), is_fair: fair, fc: Arc::new(fc),
-            rate_limits: rates.clone(), user_data: manager.user_data.watch_user_data(), host: Arc::downgrade(&host),
+            metrics: services.metrics.clone(),
+            services,
+            config,
+            queue: QueueKey::unversioned(partition.clone()),
+            is_fair: fair,
+            fc: Arc::new(fc),
+            rate_limits: rates.clone(),
+            user_data: manager.user_data.watch_user_data(),
+            host: Arc::downgrade(&host),
         })?;
         let weak = Arc::downgrade(&queue);
-        rates.on_change(move || { if let Some(queue) = weak.upgrade() { queue.refresh_limiters(); } });
+        rates.on_change(move || {
+            if let Some(queue) = weak.upgrade() {
+                queue.refresh_limiters();
+            }
+        });
         manager.queue.get_or_init(|| queue);
         Ok(manager)
     }
@@ -133,19 +192,25 @@ pub struct Manager {
 
 impl Manager {
     pub fn queue(&self) -> &Arc<PhysicalQueue> {
-        self.queue.get().expect("queue installed before publication")
+        self.queue
+            .get()
+            .expect("queue installed before publication")
     }
 
     fn unload(&self, cause: UnloadCause) {
         if let (Some(engine), Some(owner)) = (self.engine.upgrade(), self.this.upgrade()) {
-            engine.partitions.unload(&self.partition, Some(&owner), cause);
+            engine
+                .partitions
+                .unload(&self.partition, Some(&owner), cause);
         }
     }
 
     pub fn check_config(&self) -> Result<()> {
         let data = self.user_data.user_data()?;
         let data = data.as_ref().and_then(|d| d.data.as_ref());
-        let config = data.and_then(|d| d.per_type.get(&self.partition.task_type())).and_then(|d| d.config.as_ref());
+        let config = data
+            .and_then(|d| d.per_type.get(&self.partition.task_type()))
+            .and_then(|d| d.config.as_ref());
         if config.is_some_and(|c| c.queue_concurrency_limit.is_some()) {
             return Err(Error::unimplemented("matching concurrency limits"));
         }
@@ -156,7 +221,9 @@ impl Manager {
 
 #[async_trait]
 impl ManagedPartition for Manager {
-    fn partition(&self) -> &Partition { &self.partition }
+    fn partition(&self) -> &Partition {
+        &self.partition
+    }
     fn start(&self) {
         self.user_data.start();
         self.queue().start();
@@ -182,7 +249,9 @@ impl ManagedPartition for Manager {
 #[async_trait]
 impl QueueHost for Manager {
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause) {
-        if Arc::ptr_eq(self.queue(), &queue) { self.unload(cause); }
+        if Arc::ptr_eq(self.queue(), &queue) {
+            self.unload(cause);
+        }
     }
     fn start_scale_manager(&self, state: Option<PartitionScaleState>) {
         *lock(&self.scale) = state;

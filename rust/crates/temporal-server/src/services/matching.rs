@@ -13,21 +13,27 @@ use temporal_proto::temporal::server::api::historyservice::v1::history_service_s
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
 
 use crate::startup::Shared;
-use crate::startup::{Listener,Service};
+use crate::startup::{Listener, Service};
+use async_trait::async_trait;
 use temporal_matching::engine::Engine;
 use tonic::service::Routes;
-use tonic_health::{ServingStatus,server::{HealthReporter,health_reporter}};
-use async_trait::async_trait;
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
 
 /// The caller owns the shared clients and closes them after the service stops.
 pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
 ) -> Result<MatchingServiceServer<Handler>, String> {
-    Ok(parts(shared,visibility)?.0)
+    Ok(parts(shared, visibility)?.0)
 }
 
-fn parts<V: DeploymentVisibility + ?Sized + 'static>(shared: &Shared,visibility: Arc<V>) -> Result<(MatchingServiceServer<Handler>,Arc<Engine>),String> {
+fn parts<V: DeploymentVisibility + ?Sized + 'static>(
+    shared: &Shared,
+    visibility: Arc<V>,
+) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
     let history: Arc<dyn HistoryService> = Arc::new(Retryable::new(
@@ -63,20 +69,23 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(shared: &Shared,visibility:
         deployments,
         metrics: shared.metrics.clone(),
     });
-    let engine = Engine::new(services,shared.dynamic_config.clone(),resolver.clone());
-    Ok((MatchingServiceServer::new(Handler {
-        engine:engine.clone(),
-        resolver,
-        config: shared.dynamic_config.clone(),
-    })
-    .accept_compressed(tonic::codec::CompressionEncoding::Gzip),engine))
+    let engine = Engine::new(services, shared.dynamic_config.clone(), resolver.clone());
+    Ok((
+        MatchingServiceServer::new(Handler {
+            engine: engine.clone(),
+            resolver,
+            config: shared.dynamic_config.clone(),
+        })
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        engine,
+    ))
 }
 
 struct PendingVisibility;
 
 #[async_trait]
 impl DeploymentVisibility for PendingVisibility {
-    async fn count(&self,_:&temporal_namespace::Namespace) -> Result<i64,ServiceError> {
+    async fn count(&self, _: &temporal_namespace::Namespace) -> Result<i64, ServiceError> {
         Err(ServiceError::unimplemented("deployment visibility count"))
     }
 }
@@ -88,27 +97,40 @@ struct Matching {
     engine: Arc<Engine>,
 }
 
-pub async fn build(shared:&Shared) -> Result<Box<dyn Service>,String> {
-    let (server,engine) = parts(shared,Arc::new(PendingVisibility))?;
-    let (health,reporter) = health_reporter();
-    let service = Matching {shared:shared.clone(),routes:Routes::new(reporter).add_service(server),health,engine};
+pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    let (server, engine) = parts(shared, Arc::new(PendingVisibility))?;
+    let (health, reporter) = health_reporter();
+    let service = Matching {
+        shared: shared.clone(),
+        routes: Routes::new(reporter).add_service(server),
+        health,
+        engine,
+    };
     service.status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
 }
 
 impl Matching {
-    async fn status(&self,status:ServingStatus) {
-        for name in ["","temporal.api.workflowservice.v1.MatchingService","temporal.server.api.matchingservice.v1.MatchingService"] {
-            self.health.set_service_status(name,status).await;
+    async fn status(&self, status: ServingStatus) {
+        for name in [
+            "",
+            "temporal.api.workflowservice.v1.MatchingService",
+            "temporal.server.api.matchingservice.v1.MatchingService",
+        ] {
+            self.health.set_service_status(name, status).await;
         }
     }
 }
 
 #[async_trait]
 impl Service for Matching {
-    fn routes(&self) -> Routes {self.routes.clone()}
-    fn listener(&self) -> Listener {Listener::Internode}
-    async fn start(&self) -> Result<(),String> {
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+    fn listener(&self) -> Listener {
+        Listener::Internode
+    }
+    async fn start(&self) -> Result<(), String> {
         self.engine.start();
         self.status(ServingStatus::Serving).await;
         Ok(())
@@ -119,8 +141,13 @@ impl Service for Matching {
             tracing::warn!(%error,"failed to drain matching membership");
         }
     }
-    async fn stop(&self) {self.engine.stop().await;}
+    async fn stop(&self) {
+        self.engine.stop().await;
+    }
     fn grace(&self) -> std::time::Duration {
-        keys::MATCHING_SHUTDOWN_DRAIN_DURATION.get(&self.shared.dynamic_config).get().to_std()
+        keys::MATCHING_SHUTDOWN_DRAIN_DURATION
+            .get(&self.shared.dynamic_config)
+            .get()
+            .to_std()
     }
 }

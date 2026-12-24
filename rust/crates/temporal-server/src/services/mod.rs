@@ -18,7 +18,9 @@ pub struct Implementations;
 #[async_trait]
 impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
-        if shared.name == ServiceName::Matching { return matching::build(shared).await; }
+        if shared.name == ServiceName::Matching {
+            return matching::build(shared).await;
+        }
         Err(format!(
             "not implemented in the Rust server: {}",
             shared.name

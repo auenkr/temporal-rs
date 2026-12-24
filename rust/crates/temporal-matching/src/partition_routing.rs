@@ -30,16 +30,23 @@ pub fn build_id_route(
         } else {
             QueueVersion::version_set(&info.dispatch_version_set)
         };
-        return Ok(AddRoute { spool: None, dispatch });
+        return Ok(AddRoute {
+            spool: None,
+            dispatch,
+        });
     }
     let default = AddRoute {
         spool: Some(QueueVersion::Unversioned),
         dispatch: QueueVersion::Unversioned,
     };
-    let Some(directive) = directive else { return Ok(default) };
+    let Some(directive) = directive else {
+        return Ok(default);
+    };
     let assignment = matches!(directive, BuildId::UseAssignmentRules(_));
     let build = match directive {
-        BuildId::UseAssignmentRules(_) => version_rules::find_assignment_build_id(&data.assignment_rules, run_id),
+        BuildId::UseAssignmentRules(_) => {
+            version_rules::find_assignment_build_id(&data.assignment_rules, run_id)
+        }
         BuildId::AssignedBuildId(id) => id,
     };
     let mut set = String::new();
@@ -65,7 +72,10 @@ pub fn build_id_route(
         return Ok(default);
     }
     if !set.is_empty() {
-        return Ok(AddRoute { dispatch: QueueVersion::version_set(&set), ..default });
+        return Ok(AddRoute {
+            dispatch: QueueVersion::version_set(&set),
+            ..default
+        });
     }
     // Redirects apply again when the persisted task is read, so spool under its original ID.
     Ok(AddRoute {
@@ -91,12 +101,16 @@ mod tests {
             ..Default::default()
         });
         let assigned = BuildId::AssignedBuildId("old".into());
-        let route = |sticky, forward| build_id_route(sticky, Some(&assigned), forward, &data, "run");
+        let route =
+            |sticky, forward| build_id_route(sticky, Some(&assigned), forward, &data, "run");
         let local = route(false, None).unwrap();
         assert_eq!(local.spool, Some(QueueVersion::build_id("old")));
         assert_eq!(local.dispatch, QueueVersion::build_id("new"));
         assert!(route(true, None).is_err());
-        let info = TaskForwardInfo { dispatch_build_id: "old".into(), ..Default::default() };
+        let info = TaskForwardInfo {
+            dispatch_build_id: "old".into(),
+            ..Default::default()
+        };
         let forwarded = route(false, Some(&info)).unwrap();
         assert_eq!(forwarded.spool, None);
         assert_eq!(forwarded.dispatch, QueueVersion::build_id("old"));
@@ -108,7 +122,10 @@ mod tests {
         let directive = BuildId::UseAssignmentRules(());
         let route = build_id_route(false, Some(&directive), None, &data, "run").unwrap();
         assert_eq!(route.spool, Some(QueueVersion::Unversioned));
-        assert_eq!(route.dispatch, QueueVersion::version_set(&version_sets::hash_build_id("1")));
+        assert_eq!(
+            route.dispatch,
+            QueueVersion::version_set(&version_sets::hash_build_id("1"))
+        );
         assert!(build_id_route(true, Some(&directive), None, &data, "run").is_err());
         let unversioned = build_id_route(false, None, None, &data, "run").unwrap();
         assert_eq!(unversioned.dispatch, QueueVersion::Unversioned);
