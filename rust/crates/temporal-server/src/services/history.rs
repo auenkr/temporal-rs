@@ -7,7 +7,9 @@ use temporal_common::clock::RealTimeSource;
 use temporal_dynamicconfig::keys;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
-use temporal_history::shard::{Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices};
+use temporal_history::shard::{
+    Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices,
+};
 use temporal_history::tasks::CategoryRegistry;
 use temporal_history::workflow::cache::Cache;
 use temporal_membership::{Monitor, ServiceName};
@@ -27,7 +29,10 @@ struct History {
 }
 
 pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn Service>, String> {
-    let resolver = shared.monitor.resolver(ServiceName::History).map_err(|e| e.to_string())?;
+    let resolver = shared
+        .monitor
+        .resolver(ServiceName::History)
+        .map_err(|e| e.to_string())?;
     let count = shared.config.persistence.num_history_shards;
     if count <= 0 {
         return Err("History needs a positive shard count".into());
@@ -37,7 +42,9 @@ pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn 
     let ttl = keys::HISTORY_CACHE_TTL.get(dynamic).get();
     let bytes = keys::HISTORY_CACHE_SIZE_BASED_LIMIT.get(dynamic).get();
     let capacity = if bytes {
-        keys::HISTORY_CACHE_HOST_LEVEL_MAX_SIZE_BYTES.get(dynamic).get()
+        keys::HISTORY_CACHE_HOST_LEVEL_MAX_SIZE_BYTES
+            .get(dynamic)
+            .get()
     } else {
         keys::HISTORY_CACHE_HOST_LEVEL_MAX_SIZE.get(dynamic).get()
     };
@@ -47,7 +54,14 @@ pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn 
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
             let services = shard.services();
-            let cache = Cache::with_options(shard.shard_id(), capacity, ttl, bytes, services.time_source.clone(), services.metrics.clone());
+            let cache = Cache::with_options(
+                shard.shard_id(),
+                capacity,
+                ttl,
+                bytes,
+                services.time_source.clone(),
+                services.metrics.clone(),
+            );
             WorkflowApi::new(shard, cache, |_| Default::default())
         },
     };
@@ -58,29 +72,55 @@ pub fn build(shared: &Shared, queues: Arc<dyn EngineFactory>) -> Result<Box<dyn 
         namespaces: shared.namespaces.clone(),
         clusters: shared.cluster.clone(),
         categories: CategoryRegistry::default(),
-        shard_manager: shared.persistence.shard_manager().map_err(|e| e.to_string())?,
-        execution_manager: shared.persistence.execution_manager().map_err(|e| e.to_string())?,
+        shard_manager: shared
+            .persistence
+            .shard_manager()
+            .map_err(|e| e.to_string())?,
+        execution_manager: shared
+            .persistence
+            .execution_manager()
+            .map_err(|e| e.to_string())?,
         host_event_cache: None,
         engine_factory: Arc::new(factory),
         host_identity: shared.host.address().to_owned(),
         serialize_writes: false,
     });
-    let controller = Controller::new(config, ShardImplFactory::new(services), resolver.clone(), shared.host.clone(), &shared.metrics);
+    let controller = Controller::new(
+        config,
+        ShardImplFactory::new(services),
+        resolver.clone(),
+        shared.host.clone(),
+        &shared.metrics,
+    );
     let handler = HistoryHandler {
         controller: controller.clone(),
         current_host: shared.host.address().to_owned(),
-        owner: Box::new(move |id| resolver.lookup(&id.to_string()).ok().map(|host| host.address().to_owned())),
+        owner: Box::new(move |id| {
+            resolver
+                .lookup(&id.to_string())
+                .ok()
+                .map(|host| host.address().to_owned())
+        }),
     };
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter).add_service(Rpc::new(handler));
-    Ok(Box::new(History { monitor: shared.monitor.clone(), controller, health, routes }))
+    Ok(Box::new(History {
+        monitor: shared.monitor.clone(),
+        controller,
+        health,
+        routes,
+    }))
 }
 
 #[async_trait]
 impl Service for History {
-    fn routes(&self) -> Routes { self.routes.clone() }
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
 
-    fn listener(&self) -> Listener { Listener::Internode }
+    fn listener(&self) -> Listener {
+        Listener::Internode
+    }
 
     async fn start(&self) -> Result<(), String> {
         self.controller.start().map_err(|e| e.to_string())?;
@@ -95,5 +135,7 @@ impl Service for History {
         }
     }
 
-    async fn stop(&self) { self.controller.stop().await; }
+    async fn stop(&self) {
+        self.controller.stop().await;
+    }
 }

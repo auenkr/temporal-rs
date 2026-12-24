@@ -6,19 +6,39 @@ use temporal_common::error::ErrorKind;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
 use temporal_proto::temporal::api::common::v1::WorkflowType;
 use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
-use temporal_proto::temporal::api::history::v1::{History, WorkflowExecutionCompletedEventAttributes};
+use temporal_proto::temporal::api::history::v1::{
+    History, WorkflowExecutionCompletedEventAttributes,
+};
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
-    pub async fn record_workflow_task_started(&self, req: api::RecordWorkflowTaskStartedRequest) -> Result<api::RecordWorkflowTaskStartedResponse> {
+    pub async fn record_workflow_task_started(
+        &self,
+        req: api::RecordWorkflowTaskStartedRequest,
+    ) -> Result<api::RecordWorkflowTaskStartedResponse> {
         let shard = self.shard()?;
-        let poll = req.poll_request.ok_or_else(|| Error::invalid_argument("Missing poll request."))?;
-        let mut lease = self.running(&shard, key(req.namespace_id, req.workflow_execution)?, req.clock).await?;
+        let poll = req
+            .poll_request
+            .ok_or_else(|| Error::invalid_argument("Missing poll request."))?;
+        let mut lease = self
+            .running(
+                &shard,
+                key(req.namespace_id, req.workflow_execution)?,
+                req.clock,
+            )
+            .await?;
         let state = lease.state().expect("loaded");
-        let task = state.workflow_task_by_id(req.scheduled_event_id).filter(|t| t.scheduled_event_id > 0).ok_or_else(|| Error::not_found("Workflow task not found."))?;
+        let task = state
+            .workflow_task_by_id(req.scheduled_event_id)
+            .filter(|t| t.scheduled_event_id > 0)
+            .ok_or_else(|| Error::not_found("Workflow task not found."))?;
         if task.stamp != req.stamp {
-            return Err(ServiceError::new(ErrorKind::ObsoleteMatchingTask(Default::default()), "Workflow task stamp mismatch").into());
+            return Err(ServiceError::new(
+                ErrorKind::ObsoleteMatchingTask(Default::default()),
+                "Workflow task stamp mismatch",
+            )
+            .into());
         }
         let task = if task.started_event_id != EMPTY_EVENT_ID {
             if task.request_id != req.request_id {
@@ -26,12 +46,24 @@ impl WorkflowApi {
             }
             task
         } else {
-            if poll.worker_version_capabilities.as_ref().is_some_and(|caps| caps.use_versioning)
-                || poll.deployment_options.as_ref().is_some_and(|options| options.worker_versioning_mode > 1)
-                || !req.limiters.is_empty() {
+            if poll
+                .worker_version_capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.use_versioning)
+                || poll
+                    .deployment_options
+                    .as_ref()
+                    .is_some_and(|options| options.worker_versioning_mode > 1)
+                || !req.limiters.is_empty()
+            {
                 return Err(Error::NotPorted("versioned or limited workflow dispatch"));
             }
-            if state.is_sticky_task_queue_set() && poll.task_queue.as_ref().is_none_or(|queue| queue.name != state.execution_info().sticky_task_queue) {
+            if state.is_sticky_task_queue_set()
+                && poll
+                    .task_queue
+                    .as_ref()
+                    .is_none_or(|queue| queue.name != state.execution_info().sticky_task_queue)
+            {
                 state.clear_sticky_task_queue(StickyClearReason::StartedOffStickyQueue);
             }
             let (_, task) = state.add_workflow_task_started(WorkflowTaskStart {
@@ -45,7 +77,15 @@ impl WorkflowApi {
                 worker_control_queue: poll.worker_control_task_queue,
                 ..Default::default()
             })?;
-            lease = lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?;
+            lease = lease
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?;
             task
         };
         let state = lease.state().expect("loaded");
@@ -54,14 +94,20 @@ impl WorkflowApi {
         let sticky = state.is_sticky_task_queue_set();
         let token = state.current_branch_token()?.to_vec();
         let mut response = api::RecordWorkflowTaskStartedResponse {
-            workflow_type: Some(WorkflowType { name: info.workflow_type_name.clone() }),
+            workflow_type: Some(WorkflowType {
+                name: info.workflow_type_name.clone(),
+            }),
             previous_started_event_id: previous,
             scheduled_event_id: task.scheduled_event_id,
             started_event_id: task.started_event_id,
             next_event_id: state.next_event_id(),
             attempt: task.attempt,
             sticky_execution_enabled: sticky,
-            workflow_execution_task_queue: Some(TaskQueue { name: info.task_queue.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default() }),
+            workflow_execution_task_queue: Some(TaskQueue {
+                name: info.task_queue.clone(),
+                kind: TaskQueueKind::Normal as i32,
+                ..Default::default()
+            }),
             branch_token: token.clone().into(),
             scheduled_time: Some(to_proto_timestamp(task.scheduled_time)),
             started_time: Some(to_proto_timestamp(task.started_time)),
@@ -76,20 +122,29 @@ impl WorkflowApi {
             }
         }
         if state.is_transient_workflow_task() {
-            response.transient_workflow_task = Some(state.transient_workflow_task_info(&task, &poll.identity));
+            response.transient_workflow_task =
+                Some(state.transient_workflow_task_info(&task, &poll.identity));
         }
         lease.release()?;
         let mut read = ReadHistoryBranchRequest {
-            shard_id: shard.shard_id(), branch_token: token,
+            shard_id: shard.shard_id(),
+            branch_token: token,
             min_event_id: if sticky { previous + 1 } else { 1 },
             max_event_id: response.next_event_id,
-            page_size: 256, next_page_token: Vec::new(),
+            page_size: 256,
+            next_page_token: Vec::new(),
         };
         let mut events = Vec::new();
         while read.min_event_id < read.max_event_id {
-            let page = shard.services().execution_manager.read_history_branch(&read).await?;
+            let page = shard
+                .services()
+                .execution_manager
+                .read_history_branch(&read)
+                .await?;
             events.extend(page.history_events);
-            if page.next_page_token.is_empty() { break; }
+            if page.next_page_token.is_empty() {
+                break;
+            }
             read.next_page_token = page.next_page_token;
         }
         if let Some(transient) = &response.transient_workflow_task {
@@ -99,41 +154,73 @@ impl WorkflowApi {
         Ok(response)
     }
 
-    pub async fn respond_workflow_task_completed(&self, token: Task, req: api::RespondWorkflowTaskCompletedRequest) -> Result<api::RespondWorkflowTaskCompletedResponse> {
+    pub async fn respond_workflow_task_completed(
+        &self,
+        token: Task,
+        req: api::RespondWorkflowTaskCompletedRequest,
+    ) -> Result<api::RespondWorkflowTaskCompletedResponse> {
         use temporal_proto::temporal::api::command::v1::command::Attributes;
-        let request = req.complete_request.ok_or_else(|| Error::invalid_argument("Missing completion request."))?;
-        if token.namespace_id != req.namespace_id || token.workflow_id.is_empty() || token.run_id.is_empty() {
+        let request = req
+            .complete_request
+            .ok_or_else(|| Error::invalid_argument("Missing completion request."))?;
+        if token.namespace_id != req.namespace_id
+            || token.workflow_id.is_empty()
+            || token.run_id.is_empty()
+        {
             return Err(Error::invalid_argument("invalid task token"));
         }
-        if !request.messages.is_empty() || !request.query_results.is_empty() || request.force_create_new_workflow_task {
-            return Err(Error::NotPorted("workflow task protocol messages, queries or heartbeat"));
+        if !request.messages.is_empty()
+            || !request.query_results.is_empty()
+            || request.force_create_new_workflow_task
+        {
+            return Err(Error::NotPorted(
+                "workflow task protocol messages, queries or heartbeat",
+            ));
         }
         let shard = self.shard()?;
         let key = WorkflowKey::new(token.namespace_id, token.workflow_id, token.run_id);
         let mut lease = self.running(&shard, key, token.clock).await?;
         let state = lease.state().expect("loaded");
-        let mut task = state.started_workflow_task().filter(|t|
-            t.scheduled_event_id == token.scheduled_event_id && t.attempt == token.attempt &&
-            (token.started_event_id == 0 || t.started_event_id == token.started_event_id) &&
-            (token.version == 0 || t.version == token.version)
-        ).ok_or_else(|| Error::not_found("Workflow task not found."))?;
+        let mut task = state
+            .started_workflow_task()
+            .filter(|t| {
+                t.scheduled_event_id == token.scheduled_event_id
+                    && t.attempt == token.attempt
+                    && (token.started_event_id == 0 || t.started_event_id == token.started_event_id)
+                    && (token.version == 0 || t.version == token.version)
+            })
+            .ok_or_else(|| Error::not_found("Workflow task not found."))?;
         if state.has_buffered_events() || !state.execution_info().cron_schedule.is_empty() {
-            return Err(Error::NotPorted("completion with buffered events or cron continuation"));
+            return Err(Error::NotPorted(
+                "completion with buffered events or cron continuation",
+            ));
         }
         let [command] = request.commands.as_slice() else {
             return Err(Error::NotPorted("workflow task command batch"));
         };
-        let Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) = &command.attributes else {
+        let Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) =
+            &command.attributes
+        else {
             return Err(Error::NotPorted("workflow task command"));
         };
-        let event = state.add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
+        let event = state
+            .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
         state.add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
             workflow_task_completed_event_id: event.event_id,
             result: complete.result.clone(),
             ..Default::default()
         })?;
-        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()?;
         Ok(api::RespondWorkflowTaskCompletedResponse::default())
     }
 }

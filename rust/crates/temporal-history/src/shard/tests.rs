@@ -281,7 +281,9 @@ impl ExecutionStore for FakeStore {
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
             .await?;
-        self.rows().history.extend_from_slice(&request.new_workflow_new_events);
+        self.rows()
+            .history
+            .extend_from_slice(&request.new_workflow_new_events);
         self.rows().snapshot = Some(request.new_workflow_snapshot.clone());
         Ok(())
     }
@@ -296,7 +298,9 @@ impl ExecutionStore for FakeStore {
         let tasks = tasks.into_iter().chain(new);
         self.write("update", request.shard_id, request.range_id, tasks)
             .await?;
-        self.rows().history.extend_from_slice(&request.update_workflow_new_events);
+        self.rows()
+            .history
+            .extend_from_slice(&request.update_workflow_new_events);
         self.rows().mutation = Some(request.update_workflow_mutation.clone());
         Ok(())
     }
@@ -474,8 +478,20 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        let nodes = self.rows().history.iter().filter(|batch| batch.branch_token == request.branch_token && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)).map(|batch| batch.node.clone()).collect();
-        Ok(types::ReadHistoryBranchResponse { nodes, next_page_token: Vec::new() })
+        let nodes = self
+            .rows()
+            .history
+            .iter()
+            .filter(|batch| {
+                batch.branch_token == request.branch_token
+                    && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)
+            })
+            .map(|batch| batch.node.clone())
+            .collect();
+        Ok(types::ReadHistoryBranchResponse {
+            nodes,
+            next_page_token: Vec::new(),
+        })
     }
 
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {
