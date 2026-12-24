@@ -183,4 +183,47 @@ mod tests {
         assert!(!gate.try_submit(TestExecutable::new(namespace_task("missing", 3))));
         assert!(inner.submitted().is_empty());
     }
+
+    struct CheckCaller(&'static str);
+
+    #[async_trait]
+    impl Executor for CheckCaller {
+        async fn execute(&self, _: &dyn Executable) -> Result<(), TaskError> {
+            let caller = temporal_common::headers::current_caller();
+            assert_eq!(caller.kind, self.0);
+            assert_eq!(caller.name, "tenant");
+            if self.0 == caller_type::PREEMPTABLE {
+                return Err(TaskError::Retry);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_after_scheduling_changes_executor_and_preserves_caller() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let remote = Arc::new(AtomicBool::new(false));
+        let lookup = remote.clone();
+        let router = ActiveStandbyExecutor {
+            current_cluster: "local".into(),
+            active_cluster: Arc::new(move |key| {
+                assert_eq!(key.workflow_id, "workflow");
+                lookup.load(Ordering::SeqCst).then(|| "remote".into())
+            }),
+            active: Arc::new(CheckCaller(caller_type::BACKGROUND_HIGH)),
+            standby: Arc::new(CheckCaller(caller_type::PREEMPTABLE)),
+        };
+        let task = TestExecutable::new(namespace_task("ns", 1));
+        let caller = CallerInfo::background("tenant", caller_type::BACKGROUND_HIGH);
+        scope::with_caller(caller, async {
+            assert_eq!(router.priority(task.task()), Priority::High);
+            remote.store(true, Ordering::SeqCst);
+            assert_eq!(router.execute(task.as_ref()).await, Err(TaskError::Retry));
+            assert_eq!(router.priority(task.task()), Priority::Preemptable);
+            remote.store(false, Ordering::SeqCst);
+            router.execute(task.as_ref()).await.unwrap();
+        })
+        .await;
+    }
 }
