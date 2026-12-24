@@ -54,6 +54,11 @@ func InteropVectors(w io.Writer) error {
 	for _, n := range []int{511, 512, 513, 1000, 4096, 70001} {
 		inputs = append(inputs, text(n))
 	}
+	// Short keys take their own path in the hash, which reads bytes from 0x80 as signed or unsigned.
+	inputs = append(inputs,
+		"\u0080", "\u00e9", "\u07ff", "a\u00e9", "\u00e9a", "\u20ac", "\uffff",
+		"\u00e9\u00e9", "a\u20ac", "\u20aca", "ab\u00e9", "\U0001f980", "\U0010ffff",
+		"a\U0001f980", "\u20ac\u00e9", "\u20ac\u20ac", "\U0001f980\U0001f980", "\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9")
 	for _, s := range inputs {
 		if err := emit("hash", object{
 			"input": s,
