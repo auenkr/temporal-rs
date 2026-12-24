@@ -439,3 +439,53 @@ instead returns NotFound after removal.
 The comparison covers completion and Go rereads. It does not establish
 Rust standalone start, describe or poll support, visibility indexing,
 execution of standalone callback tasks, or eventual retention deletion.
+
+## Combined CHASM completion and standalone visibility
+
+The merge at 48353f37 preserves 5811b892 and incorporates 30f1133a.
+Actions 51675838700 verified workflow CHASM and 51675842696 verified
+standalone CHASM across eight configurations each. Both checked 24
+terminal outcomes, duplicate responses and fresh Go reads. M5's HTTP
+integration d9066e7c passed HSM 51676500344 and 51676500378 and CHASM
+51676500334 and 51676500428. Both Frontends returned 404 for a removed
+workflow child and 400 for a duplicate against a closed standalone root.
+
+The visibility follow-up 25349531 loads the operation archetype under
+its exact run lease and validates core.visTask against the persisted
+component and task transitions. Use the operation's registered fields,
+namespace custom search attribute aliases and the decimal archetype ID
+in TemporalNamespaceDivision. A closed operation reads close_time from
+execution info, since it has no workflow close event. Release the lease
+before writing the visibility store.
+
+Run nexus_visibility to query ListNexusOperationExecutions through Go
+Frontend while the selected History still owns the run. Switching back
+to Go first could hide a missing Rust queue write. Run 51676586076
+checked 24 terminal rows including status, identity, endpoint, service,
+operation, schedule time and close time, then checked the Go rereads.
+The test does not cover custom search attributes or arbitrary memo.
+The standalone operation creates visibility with an empty memo.
+
+## Standalone outbound completion callbacks
+
+At e9a7cefb, nexus_delivery run 51677018838 passed eight configurations.
+Go attached an external Nexus callback at start. The selected History
+completed the operation and delivered its result, failure or cancellation.
+The receiver returned 503 on the first success delivery and 200 on retry.
+It saw 32 requests across 24 operations. Go reread SUCCEEDED with two
+attempts on each success and one on each failure and cancellation.
+
+Use the standalone archetype for the outbound and pure timer leases.
+Read the operation outcome and scheduled time from the root, and take
+the close time from execution info. The link identifies the operation
+and run. Send the Nexus failure cause in the body with the failed or
+canceled state. Validate the logical task and attempt before HTTP and
+again before saving the result. Persist with IgnoreCurrent so a closed
+run cannot move the current pointer. Backoff is a detached callback
+task. Reject a physical key earlier than the first logical deadline,
+but allow queue rounding forward and check the clock before dispatch.
+
+The live case exercises a single external callback per operation.
+Handler callbacks, concurrent sibling delivery and recovery while a
+request is in flight still need separate comparisons. Running operation
+timeouts are outside the closed-root callback timer path.
