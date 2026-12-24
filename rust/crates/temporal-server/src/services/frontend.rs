@@ -14,6 +14,7 @@ use temporal_membership::ServiceName;
 use temporal_namespace::{Lookup, archival::ArchivalMetadata};
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
+use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic_health::{
     ServingStatus,
@@ -48,9 +49,9 @@ pub async fn workflow_service(
     let admin = Intercepted::new(chain.clone(), admin);
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter)
-        .add_service(WorkflowServiceServer::new(intercepted))
-        .add_service(admin::AdminServiceServer::new(admin));
+    let routes = Routes::new(reporter.accept_compressed(CompressionEncoding::Gzip))
+        .add_service(WorkflowServiceServer::new(intercepted).accept_compressed(CompressionEncoding::Gzip))
+        .add_service(admin::AdminServiceServer::new(admin).accept_compressed(CompressionEncoding::Gzip));
     let service = Frontend {
         shared: shared.clone(),
         chain,

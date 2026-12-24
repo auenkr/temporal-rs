@@ -425,3 +425,20 @@ RST_STREAM PROTOCOL_ERROR. Go's membership resolver URL has no path, so
 grpc-go uses an empty :authority. The h2 parser rejects this before tonic can
 dispatch GetSystemInfo. The production branch tests a scoped local h2 patch
 without changing peer configuration or Go code.
+
+### Cold startup evidence
+
+Run 51507861093 compared raw HPACK headers on Go and Rust. Both accepted
+ordinary and empty authorities. Rust rejected malformed, repeated, ambiguous
+Host and non-gRPC empty cases with PROTOCOL_ERROR. On a cold start with the
+Go worker, run 51507860660 logged an empty decoded gRPC authority and the
+upstream rejection reason "empty string". The request then reached tonic
+and exposed the need to accept gzip on the gRPC services. The Go peer
+configuration is unchanged. The h2 override is experimental.
+
+The production path exposes Health Check/Watch, WorkflowService handlers
+listed above, and AdminService DescribeCluster. Registered handlers forward
+workflow start, poll, completion and history reads to the shared history
+and matching clients. Run 51504179892 exercised these methods through the
+fixture, including a Go read of the same five events after the swap. This
+does not verify every endpoint or establish production cold-start parity.
