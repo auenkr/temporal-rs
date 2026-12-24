@@ -33,14 +33,15 @@ fn config(namespace: &str, queue: &str) -> anyhow::Result<WorkerConfig> {
         !queue.is_empty() && !queue.starts_with("temporal-sys-"),
         "use an isolated queue"
     );
-    Ok(WorkerConfig::builder()
+    WorkerConfig::builder()
         .namespace(namespace.to_owned())
         .task_queue(queue.to_owned())
         .task_types(WorkerTaskTypes::workflow_only())
         .versioning_strategy(WorkerVersioningStrategy::None {
             build_id: "schedule-reservation".into(),
         })
-        .build()?)
+        .build()
+        .map_err(anyhow::Error::msg)
 }
 
 #[derive(Default)]
