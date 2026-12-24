@@ -240,3 +240,18 @@ impl NamespaceHandler {
         }));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{peers, removed_peers};
+
+    #[test]
+    fn removed_members_receive_the_mutation_once() {
+        let old = ["a", "b", "c", "b"].map(String::from);
+        let new = ["c", "a", "d", "d"].map(String::from);
+        assert_eq!(peers("a", &new, &old), ["c", "d", "b"]);
+        assert_eq!(removed_peers("a", &new, &old).cells, ["b"]);
+        assert!(removed_peers("a", &new, &new).cells.is_empty());
+        assert_eq!(peers("a", &[], &old), ["b", "c"]);
+    }
+}

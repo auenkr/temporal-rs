@@ -898,3 +898,16 @@ async fn checks_commands_for_activities() {
     }));
     assert_invalid(result.await, "priority key can't be negative");
 }
+
+#[tokio::test]
+async fn registration_checks_namespace_byte_length_before_persistence() {
+    let (service, _) = handler(&[]);
+    let request = RegisterNamespaceRequest {
+        namespace: "é".repeat(501),
+        ..Default::default()
+    };
+    assert_invalid(
+        service.register_namespace(Request::new(request)).await,
+        "Namespace length exceeds limit.",
+    );
+}
