@@ -142,7 +142,10 @@ impl NexusFailure {
     ) -> Result<(String, Failure), String> {
         let original = Self::from_proto(failure)?;
         if original.r#type() == OPERATION_ERROR {
-            Ok((original.operation_state()?, original.unwrapped().to_temporal()?))
+            Ok((
+                original.operation_state()?,
+                original.unwrapped().to_temporal()?,
+            ))
         } else {
             Ok((state, original.to_temporal()?))
         }
@@ -157,14 +160,21 @@ impl NexusFailure {
             Some(serde_json::from_slice(&failure.details).map_err(|e| e.to_string())?)
         };
         let metadata = (!failure.metadata.is_empty()).then(|| {
-            failure.metadata.into_iter().map(|(k, v)| (k, Some(v))).collect()
+            failure
+                .metadata
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .collect()
         });
         Ok(Self {
             message: failure.message,
             stack_trace: failure.stack_trace,
             metadata,
             details,
-            cause: failure.cause.map(|cause| Self::from_proto(*cause).map(Box::new)).transpose()?,
+            cause: failure
+                .cause
+                .map(|cause| Self::from_proto(*cause).map(Box::new))
+                .transpose()?,
         })
     }
 

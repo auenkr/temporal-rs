@@ -10,12 +10,23 @@ impl HistoryHandler {
         &self,
         input: CompleteNexusOperationRequest,
     ) -> std::result::Result<Response<CompleteNexusOperationResponse>, Status> {
-        let token = input.completion.ok_or_else(|| Status::invalid_argument("missing completion"))?;
-        if token.r#ref.as_ref().is_none_or(|reference| reference.path.is_empty()) {
+        let token = input
+            .completion
+            .ok_or_else(|| Status::invalid_argument("missing completion"))?;
+        if token
+            .r#ref
+            .as_ref()
+            .is_none_or(|reference| reference.path.is_empty())
+        {
             return Err(Status::invalid_argument("missing state machine ref"));
         }
-        let engine = self.engine(&token.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        let engine = self
+            .engine(&token.namespace_id, &token.workflow_id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
         let result = if input.state == "succeeded" {
             Ok(match input.outcome {
                 Some(Outcome::Success(result)) => Some(result),
@@ -31,7 +42,11 @@ impl HistoryHandler {
             let is_canceled = match state.as_str() {
                 "canceled" => true,
                 "failed" => false,
-                _ => return Err(Status::unknown(format!("unexpected operation state: {state}"))),
+                _ => {
+                    return Err(Status::unknown(format!(
+                        "unexpected operation state: {state}"
+                    )));
+                }
             };
             Err(Unsuccessful { is_canceled, cause })
         };
