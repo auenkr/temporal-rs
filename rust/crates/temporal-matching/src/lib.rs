@@ -28,6 +28,7 @@ pub mod forwarder;
 pub mod handler;
 pub mod hlc;
 pub mod hooks;
+pub mod inbound;
 pub mod limiter;
 pub mod liveness;
 pub mod matcher;

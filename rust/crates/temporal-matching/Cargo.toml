@@ -23,6 +23,7 @@ temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
+temporal-rpc = { path = "../temporal-rpc" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 temporal-streambatcher = { path = "../temporal-streambatcher" }
 temporal-worker = { path = "../temporal-worker" }

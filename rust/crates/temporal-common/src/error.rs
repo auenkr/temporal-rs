@@ -583,6 +583,31 @@ impl ServiceError {
             if detail.scope() == ResourceExhaustedScope::System)
     }
 
+    /// Whether the error is not the fault of the server, for metrics and logs of requests.
+    pub fn is_expected(&self) -> bool {
+        match self.kind() {
+            ErrorKind::ResourceExhausted(detail) => {
+                detail.scope() == ResourceExhaustedScope::Namespace
+            }
+            ErrorKind::StickyWorkerUnavailable
+            | ErrorKind::RetryReplication(_)
+            | ErrorKind::StalePartitionCounts
+            | ErrorKind::SyncState(_) => true,
+            // The other types that Go lists have one of these codes.
+            _ => matches!(
+                self.code(),
+                Code::Cancelled
+                    | Code::InvalidArgument
+                    | Code::NotFound
+                    | Code::AlreadyExists
+                    | Code::PermissionDenied
+                    | Code::FailedPrecondition
+                    | Code::OutOfRange
+                    | Code::Unauthenticated
+            ),
+        }
+    }
+
     /// The name of the error's type in Go.
     pub fn type_name(&self) -> String {
         /// Takes the leading identifier, which is the name of the variant in derived `Debug` output.

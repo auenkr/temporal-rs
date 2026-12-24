@@ -8,28 +8,35 @@ use temporal_common::{backoff::policies, error::ServiceError, tqid::Partition};
 use temporal_dynamicconfig::keys;
 use temporal_matching::client::{DeploymentVisibility, Deployments};
 use temporal_matching::handler::Handler;
+use temporal_matching::inbound::Guarded;
 use temporal_matching::services::{NodeServices, ServiceParts};
 use temporal_membership::ServiceName;
 use temporal_persistence::manager::NamespaceReplicationQueue;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
+use temporal_rpc::trailers::{BaggageLayer, WithBaggage};
 
 use crate::startup::Shared;
 use crate::startup::{Listener, Service};
 use async_trait::async_trait;
 use temporal_matching::engine::Engine;
-use tonic::service::Routes;
+use tonic::service::{LayerExt, Layered, Routes};
 use tonic_health::{
     ServingStatus,
     server::{HealthReporter, health_reporter},
 };
+
+type GrpcServer = MatchingServiceServer<Guarded<Handler>>;
+
+/// The service as clients see it.
+pub type Server = Layered<WithBaggage<GrpcServer>, GrpcServer>;
 
 /// For tests: does not send user data to other clusters. The caller owns the shared clients and
 /// closes them after the service stops.
 pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
-) -> Result<MatchingServiceServer<Handler>, String> {
+) -> Result<Server, String> {
     Ok(parts(shared, visibility, None)?.0)
 }
 
@@ -37,7 +44,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
     shared: &Shared,
     visibility: Arc<V>,
     replication: Option<NamespaceReplicationQueue>,
-) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
+) -> Result<(Server, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
     let retrying = Arc::new(Retryable::new(
@@ -89,15 +96,20 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         cluster_id: shared.cluster.cluster_id(),
     });
     let engine = Engine::new(services, shared.dynamic_config.clone(), resolver.clone());
-    Ok((
-        MatchingServiceServer::new(Handler {
-            engine: engine.clone(),
-            resolver,
-            config: shared.dynamic_config.clone(),
-        })
-        .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
-        engine,
-    ))
+    let handler = Handler {
+        engine: engine.clone(),
+        resolver,
+        config: shared.dynamic_config.clone(),
+    };
+    let guarded = Guarded::new(
+        handler,
+        shared.namespaces.clone(),
+        &shared.dynamic_config,
+        shared.metrics.clone(),
+    );
+    let server = MatchingServiceServer::new(guarded)
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
+    Ok((BaggageLayer.named_layer(server), engine))
 }
 
 use temporal_common::clock::RealTimeSource;

@@ -369,10 +369,6 @@ send them in the trailer.
 
 Dynamic config that has no effect:
 
-- `matching.rps`, `matching.namespaceRPS`, `system.pollWaitForNamespaceRateLimitToken`: nothing limits
-  the inbound requests of the host or of a namespace.
-- `system.maxServiceErrorMessageLength`, `system.logAllReqErrors`: `temporal_rpc::errors` has the code,
-  but Matching does not use it. The same goes for the panic handler and the request metrics.
 - `matching.partitionScaler`, `matching.partitionScaleAllowedDrift`: no autoscaling of partitions.
 - `matching.fairnessKeyRateLimitCacheSize`, `matching.queryWorkflowTaskTimeoutLogRate`,
   `matching.throttledLogRPS`, `matching.workerControllerNoPollerHookWindow`, `system.enableDeployments`.
@@ -386,6 +382,20 @@ Dynamic config that has no effect:
 Background jobs not compared in detail yet: the drain of the session queue of an expired worker,
 `emitLogicalBacklogMetrics`, `updateEphemeralData`, the monitor of deployment versions, and the scale
 manager.
+
+## The way of requests to the handler
+
+`temporal_rpc::inbound` does what Go's unary interceptors do for History and Matching, in the same
+order: panics and long messages, request metrics and error logs, the rate limit of the namespace, the
+rate limit of the host, and one retry of the handler. A service only gives its rates, priorities, polls
+and retry policy (`Rules`). `temporal-matching/src/inbound.rs` wraps the handler with it, and a test
+compares its list of methods with the service definition. `BaggageLayer` adds the trailers around it.
+
+- Every attempt gets the time that is left in `grpc-timeout`, because handlers count from when they are
+  called.
+- Go also counts health checks as requests of the service. Rust answers them before this layer.
+- If the caller gives up, only the latency is recorded, because the handler is dropped. Go often also
+  counts an error.
 
 ## Child partitions load with their root
 

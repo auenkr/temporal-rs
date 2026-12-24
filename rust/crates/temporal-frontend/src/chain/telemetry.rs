@@ -1,9 +1,6 @@
 //! Metrics and logs of requests (`common/rpc/interceptor/{telemetry,request_error_handler}.go`).
 
-use std::{
-    any::Any,
-    fmt::{self, Write as _},
-};
+use std::any::Any;
 
 use temporal_common::{
     api,
@@ -21,7 +18,7 @@ use temporal_common::{
     primitives::is_internal_per_ns_task_queue,
 };
 use temporal_proto::temporal::api::{
-    enums::v1::{CommandType, ResourceExhaustedScope, TaskQueueKind, WorkflowIdConflictPolicy},
+    enums::v1::{CommandType, TaskQueueKind, WorkflowIdConflictPolicy},
     taskqueue::v1::TaskQueue,
     workflowservice::v1::{
         ExecuteMultiOperationRequest, ExecuteMultiOperationResponse,
@@ -105,7 +102,7 @@ pub(super) fn report(metrics: &Handler, failure: &Failure<'_>) {
     }
     SERVICE_ERROR_WITH_TYPE
         .with(metrics)
-        .record_with(1, &[tags::service_error_type(&type_name(error))]);
+        .record_with(1, &[tags::service_error_type(&error.type_name())]);
     if let ErrorKind::ResourceExhausted(detail) = error.kind() {
         let group = if *error != namespace_concurrency_exceeded() {
             ""
@@ -125,7 +122,7 @@ pub(super) fn report(metrics: &Handler, failure: &Failure<'_>) {
                 ],
             );
     }
-    let expected = is_expected(error);
+    let expected = error.is_expected();
     if !expected {
         SERVICE_FAILURES.with(metrics).record(1);
     }
@@ -150,59 +147,6 @@ pub(super) fn report(metrics: &Handler, failure: &Failure<'_>) {
 
 pub(super) fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
-}
-
-/// Errors that are not the fault of the server.
-fn is_expected(error: &ServiceError) -> bool {
-    match error.kind() {
-        ErrorKind::ResourceExhausted(detail) => detail.scope() == ResourceExhaustedScope::Namespace,
-        ErrorKind::StickyWorkerUnavailable
-        | ErrorKind::RetryReplication(_)
-        | ErrorKind::StalePartitionCounts
-        | ErrorKind::SyncState(_) => true,
-        // The other types that Go lists have one of these codes.
-        _ => matches!(
-            error.code(),
-            Code::Cancelled
-                | Code::InvalidArgument
-                | Code::NotFound
-                | Code::AlreadyExists
-                | Code::PermissionDenied
-                | Code::FailedPrecondition
-                | Code::OutOfRange
-                | Code::Unauthenticated
-        ),
-    }
-}
-
-/// The name of the error's type in Go.
-pub(super) fn type_name(error: &ServiceError) -> String {
-    /// Takes the leading identifier, which is the name of the variant in derived `Debug` output.
-    struct Variant(String);
-
-    impl fmt::Write for Variant {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            for c in s.chars() {
-                if !c.is_ascii_alphanumeric() {
-                    return Err(fmt::Error);
-                }
-                self.0.push(c);
-            }
-            Ok(())
-        }
-    }
-
-    match error.kind() {
-        ErrorKind::Unknown => "errors.errorString".into(),
-        ErrorKind::Grpc(_) => "status.Error".into(),
-        ErrorKind::Cancelled => "serviceerror.Canceled".into(),
-        kind => {
-            let mut name = Variant("serviceerror.".into());
-            // The error only means that the name is complete.
-            let _ = write!(name, "{kind:?}");
-            name.0
-        }
-    }
 }
 
 /// Whether this is a poll by a per-namespace worker of the server.
