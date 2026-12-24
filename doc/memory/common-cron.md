@@ -33,3 +33,12 @@ The adjacent December 29 case returned directly. The workflow summary
 lists each resumed input separately. A resumed comparison confirms Rust
 agrees with the next real Go occurrence after the skipped day. It cannot
 establish that the unmodified Go call would ever return.
+
+## StatsD reference race
+
+The other failure of Common compatibility on main (run 51534433467) was not a difference between Go and
+Rust. The cause and the fix are in [common.md](common.md): sockets of finished cases stay open, so that no
+later case gets their port. The comparison is as strict as before. Run 51538711014 compared 100 StatsD
+cases with an equivalent fix and found no difference. The race was rare (1 of 100 cases in one run), so
+that run shows that the fix works in general, not that the race can never come back. If a case has
+`tally.internal.*` gauges without its own prefix again, look at the ports first.

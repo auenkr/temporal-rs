@@ -89,6 +89,10 @@ sanitized tag set once. For the same reason the generator runs with `GOMAXPROCS(
 comparing, because Go writes them in random order if there is a `tagSeparator`. The order of Prometheus series
 such as `m{a="x"}` and `m{b="x"}` is not compared either: Go sorts by label values only, so it is random.
 
+The generator keeps the UDP socket of every StatsD case open. `Stop` of Go's Tally handler does nothing, so
+the scopes of finished cases send for as long as the program runs, and the kernel may give a later case the same
+port. In run 51534433467 one case received `tally.internal.*` gauges without its prefix that way.
+
 With OpenTelemetry two tags such as `a-b` and `a_b` become two labels with the same name in a scrape, which
 Prometheus rejects. That is Go's behaviour, and Rust does the same.
 
