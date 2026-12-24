@@ -78,3 +78,18 @@ Run 51505577905 exposed a nondeterministic wrapper fixture. Matching allows
 two attempts. Injecting a failure on each of two servers lets a randomly
 rerouted retry hit another failure. Use a single host and verify exactly
 four attempts for three successful logical requests.
+
+## Rust SDK boundary
+
+At c5fa2467 the temporal-client crate implements internal server RPCs.
+DirectClient and ClientBean also expose WorkflowService and OperatorService
+for server calls. The interop test uses the factory to register and describe
+a namespace and start a workflow because this transport is under test.
+Keep those calls and the routed History, Matching, CHASM and replication
+clients intact. Nexus HTTP completion uses the Nexus protocol and an
+internal History RPC. No endpoint changes are needed for SDK adoption.
+
+For Rust application clients use the official Temporal Rust SDK. The
+temporal-worker sdk feature already includes temporalio-client and
+temporalio-sdk. Separate application client use from worker protocol
+polling and History reads when reviewing remaining generated clients.

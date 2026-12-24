@@ -379,3 +379,8 @@ The NotFound text reaches the incoming HTTP error body. In M5 integration
 "operation not found" lost the machine type and ID. Keep the engine's
 stale-reference message for a removed machine. An empty or mismatched
 request ID still returns the generic operation-not-found error.
+
+The corrected response in 3184f1be passed direct History comparison
+51660537374 with 24 terminal histories. M5 integration 6e07277f passed
+51660546300 after replacing both Frontend and History, including exact
+HTTP duplicate responses, all three outcomes and persisted events.
