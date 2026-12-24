@@ -234,6 +234,19 @@ impl WorkflowApi {
     ) -> Result<Option<temporal_proto::temporal::server::api::matchingservice::v1::AddWorkflowTaskRequest>> {
         use crate::tasks::TaskKind;
         use temporal_proto::temporal::server::api::matchingservice::v1::AddWorkflowTaskRequest;
+        if let TaskKind::CloseExecution { version, delete_after_close: false, .. } = &task.kind {
+            let shard = self.shard()?;
+            let key = task.workflow_key.clone();
+            let mut lease = self.cache.acquire_run(shard.as_ref(), key.clone(), workflow_archetype_id(), Priority::High).await?
+                .load_ready(shard.clone(), (self.settings)(&key.namespace_id)).await?;
+            let state = lease.state().expect("loaded");
+            if !state.is_running() && state.close_version()? == *version
+                && (state.has_parent() || !state.pending().children().items().is_empty()) {
+                return Err(Error::NotPorted("parent notification or child close policy"));
+            }
+            lease.release()?;
+            return Ok(None);
+        }
         let TaskKind::Workflow { task_queue, scheduled_event_id, version, stamp } = &task.kind else {
             return Err(Error::NotPorted("transfer task kind"));
         };

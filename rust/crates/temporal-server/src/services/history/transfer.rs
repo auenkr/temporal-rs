@@ -26,7 +26,7 @@ struct Transfer {
 impl Transfer {
     async fn dispatch(&self, executable: &dyn Executable) -> Result<(), TaskError> {
         let task = executable.task();
-        if !matches!(task.kind, TaskKind::Workflow { .. }) {
+        if !matches!(task.kind, TaskKind::Workflow { .. } | TaskKind::CloseExecution { delete_after_close: false, .. }) {
             return Err(TaskError::DependencyNotCompleted);
         }
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
