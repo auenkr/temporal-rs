@@ -93,7 +93,7 @@ pub fn adjusted_stats(
         let (current, ramp) = if ramping {
             split_stats(input, info.ramp_percentage)
         } else {
-            (input.clone(), TaskQueueStats::default())
+            (*input, TaskQueueStats::default())
         };
         if version.is_none() {
             if let Some(stats) = physical.get_mut(&priority) {
