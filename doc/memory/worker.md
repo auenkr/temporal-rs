@@ -175,8 +175,16 @@ cancel, signal and delete with explicit targets or a visibility query.
 Visibility pagination records only complete pages in the heartbeat. Repeated
 signals and cancellations use Go's UUID v5 with the nil namespace and the
 same colon-delimited job and target fields. Query batches filter for running
-or paused workflows except for deletion. Reset, updates, standalone
-activities, Nexus and admin operations still need handlers.
+or paused workflows except for deletion and workflow reset. Workflow resets
+search forward or backward for a completed task, retaining the first scheduled
+task plus one as fallback. Build-ID resets can change the target run before
+constructing the deterministic request ID. Workflow options updates and
+workflow-bound activity reset, unpause and option updates use the original
+batch selector. Standalone activity and Nexus operations use their own
+visibility count/list APIs and use the operation's identity and reason,
+not the enclosing batch reason. A failed precondition is terminal for
+standalone cancellation or termination. The Go frontend is required
+until those APIs are routed by the Rust frontend. Admin batches remain.
 
 ### Server startup
 
@@ -225,3 +233,13 @@ as running, and only fetches the close event after history reports closure.
 The close result allowance leaves 1024 bytes for the record. Start overrides
 the input namespace with the registered namespace. This is activity support
 only. The stateful scheduler workflow and CHASM migration remain separate.
+
+### Standalone target RPC comparison
+
+The standalone eval keeps the SDK client, matching, history and workers live.
+Only the six final standalone operation RPCs are sent to a recording gRPC
+server. Compare the full request including deduplication ID, per-operation
+reason and identity. Delete returns NotFound, which counts as success.
+Terminate and cancel return FailedPrecondition, which counts as one failure
+without retries. The recorder does not verify actual persistence of standalone
+operations. End-to-end testing still needs a frontend with those APIs.
