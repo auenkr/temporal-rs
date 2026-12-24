@@ -128,6 +128,8 @@ pub struct Settings {
     pub enable_send_target_version_changed: bool,
     pub enable_workflow_execution_timeout_timer: bool,
     pub enable_transition_history: bool,
+    /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
+    pub chasm_workflow_root_on_start: bool,
     pub enable_activity_retry_stamp_increment: bool,
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
@@ -166,6 +168,7 @@ impl Default for Settings {
             enable_send_target_version_changed: true,
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
+            chasm_workflow_root_on_start: true,
             enable_activity_retry_stamp_increment: false,
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
@@ -196,6 +199,7 @@ pub struct MutableState {
     execution_state: Stored<WorkflowExecutionState>,
     pending: Pending,
     chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
+    new_chasm_root: Option<VersionedTransition>,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -283,6 +287,7 @@ impl MutableState {
             execution_state,
             pending: Pending::default(),
             chasm_nodes: BTreeMap::new(),
+            new_chasm_root: None,
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
