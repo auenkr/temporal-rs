@@ -5,6 +5,7 @@ use temporal_common::error::ServiceError;
 use temporal_common::metrics::Handler;
 use temporal_namespace::Namespace;
 use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmTaskInfo, VersionedTransition, WorkflowExecutionInfo, WorkflowExecutionState,
@@ -72,4 +73,22 @@ pub trait NodeBackend {
     fn add_task(&mut self, task: PhysicalTask);
     /// Deletes pure tasks up to a time, or all.
     fn delete_physical_pure_tasks(&mut self, up_to: Option<DateTime<Utc>>);
+
+    /// What only the components of workflows use. `None` for other archetypes.
+    fn workflow(&mut self) -> Option<&mut dyn WorkflowBackend> {
+        None
+    }
+}
+
+/// The history of a workflow, as far as its components need it (`MSPointer` in `ms_pointer.go`).
+pub trait WorkflowBackend {
+    /// Adds an event and returns it as it is in the history. `event` has the type, the attributes and
+    /// what else the component decides. The time is now unless it is set. An event that is buffered
+    /// has no ID of its own yet.
+    fn add_history_event(&mut self, event: HistoryEvent) -> Result<HistoryEvent, ServiceError>;
+
+    fn has_any_buffered_event(&self, filter: &dyn Fn(&HistoryEvent) -> bool) -> bool;
+
+    /// Identifies an event that is not buffered, so that it can be loaded later.
+    fn generate_event_load_token(&self, event: &HistoryEvent) -> Result<Vec<u8>, ServiceError>;
 }

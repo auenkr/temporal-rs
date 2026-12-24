@@ -58,6 +58,11 @@ type PrincipalsEnabled = Box<dyn Fn(&Namespace) -> bool + Send + Sync>;
 
 type Shared = Box<dyn Any + Send + Sync>;
 
+type Decode = fn(Option<&DataBlob>) -> Result<Box<dyn AnyValue>, ServiceError>;
+
+/// Reads something from the component of a node.
+type Get<T> = fn(&Context<'_>, NodeId) -> Result<T, ServiceError>;
+
 /// A type of components for [`Library::component`].
 pub struct ComponentType {
     pub(crate) name: &'static str,
@@ -76,11 +81,10 @@ pub struct ComponentType {
 /// The functions of a [`Component`], with nodes in place of handles.
 #[derive(Clone, Copy)]
 pub(crate) struct Functions {
-    pub decode: fn(Option<&DataBlob>) -> Result<Box<dyn AnyValue>, ServiceError>,
-    pub lifecycle_state: fn(&Context<'_>, NodeId) -> Result<LifecycleState, ServiceError>,
-    pub search_attributes:
-        fn(&Context<'_>, NodeId) -> Result<Option<Vec<SearchAttribute>>, ServiceError>,
-    pub memo: fn(&Context<'_>, NodeId) -> Result<Option<prost_types::Any>, ServiceError>,
+    pub decode: Decode,
+    pub lifecycle_state: Get<LifecycleState>,
+    pub search_attributes: Get<Option<Vec<SearchAttribute>>>,
+    pub memo: Get<Option<prost_types::Any>>,
     pub terminate:
         fn(&mut MutableContext<'_>, NodeId, &TerminateRequest) -> Result<(), ServiceError>,
 }

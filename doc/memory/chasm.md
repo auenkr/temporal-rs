@@ -214,3 +214,23 @@ terminated scenario, as Go's test store ignores termination.
 Not ported: sending start and cancel requests (`Execute` of `invocation` and
 `cancellation`), loading their arguments, the RPC service, the describe response, links of
 start requests (refused with UNIMPLEMENTED), completions for callbacks, and metrics.
+
+### Workflow library
+
+`workflow.rs` ports the components of `go/chasm/lib/workflow` on the live tree: the root of
+workflows with callbacks, Nexus operations, updates with callbacks, and request IDs of
+signals. The mutable state owns the status of a workflow; the root only reports it.
+`workflow/nexus.rs` has the nine events of Nexus operations: applying them, reapplying them
+from another branch, and adding them for the results of operations.
+
+A component reaches the history through `MutableContext::workflow`, which needs a backend
+that implements `WorkflowBackend` (Go's `MSPointer`). `NodeBackend::workflow` returns it.
+
+`evals/chasm/workflow_test.go.txt` records every transaction and the events that it adds.
+`workflow::tests::go_transactions` compares them. The fixtures of the component libraries
+share the recorder `evals/chasm/record.go.txt`, which the overlay of `chasm.yml` puts into the
+package `chasm/lib/rusttest`.
+
+Not ported: the commands that schedule and cancel operations, loading the arguments of an
+operation from its scheduled event, completions for callbacks, the Nexus service of the
+system endpoint, and time skipping settings. History does not use the library yet.

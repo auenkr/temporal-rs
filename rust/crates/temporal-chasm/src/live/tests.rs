@@ -4,19 +4,20 @@
 use chrono::TimeDelta;
 use prost_types::Any as ProtoAny;
 use temporal_common::metrics::Handler;
-use temporal_common::timestamp::from_proto_timestamp;
+use temporal_common::timestamp::{from_proto_timestamp, to_proto_timestamp};
 use temporal_namespace::Namespace;
 use temporal_proto::temporal::api::common::v1::{Payload, Principal};
 use temporal_proto::temporal::api::enums::v1::{
     IndexedValueType, WorkflowExecutionStatus as Status,
 };
+use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as ExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNode as ProtoNode, ChasmTaskInfo, WorkflowExecutionInfo, WorkflowExecutionState as Data,
 };
 
 use super::*;
-use crate::backend::{PhysicalTask, SideEffectCategory};
+use crate::backend::{PhysicalTask, SideEffectCategory, WorkflowBackend};
 use crate::component::{ComponentField, ComponentMap, DataField, LifecycleState};
 use crate::component_ref::ExecutionKey;
 use crate::registry::Library;
@@ -313,6 +314,7 @@ pub(crate) struct Backend {
     version: i64,
     transition: i64,
     committed: Option<VersionedTransition>,
+    next_event_id: i64,
     /// What the tree did since the last transaction.
     pub calls: Vec<Line>,
 }
@@ -329,6 +331,7 @@ impl Backend {
             version: 1,
             transition: 0,
             committed: None,
+            next_event_id: 5,
             calls: Vec::new(),
         }
     }
@@ -434,6 +437,32 @@ impl NodeBackend for Backend {
     fn delete_physical_pure_tasks(&mut self, up_to: Option<DateTime<Utc>>) {
         self.calls.push(Line::Prune(up_to.map(nanos)));
     }
+
+    fn workflow(&mut self) -> Option<&mut dyn WorkflowBackend> {
+        Some(self)
+    }
+}
+
+impl WorkflowBackend for Backend {
+    fn add_history_event(&mut self, event: HistoryEvent) -> Result<HistoryEvent> {
+        let event = HistoryEvent {
+            event_id: self.next_event_id,
+            version: self.version,
+            event_time: event.event_time.or(Some(to_proto_timestamp(self.now))),
+            ..event
+        };
+        self.next_event_id += 1;
+        self.calls.push(Line::Event(Box::new(event.clone())));
+        Ok(event)
+    }
+
+    fn has_any_buffered_event(&self, _filter: &dyn Fn(&HistoryEvent) -> bool) -> bool {
+        false
+    }
+
+    fn generate_event_load_token(&self, event: &HistoryEvent) -> Result<Vec<u8>> {
+        Ok(format!("token-{}", event.event_id).into_bytes())
+    }
 }
 
 fn nanos(time: DateTime<Utc>) -> i64 {
@@ -454,6 +483,7 @@ pub(crate) enum Line {
         info: ChasmTaskInfo,
     },
     Pure(Option<i64>, u32),
+    Event(Box<HistoryEvent>),
 }
 
 /// What a transaction did, and whether the tree was clean before it.
@@ -511,6 +541,9 @@ fn parse(recorded: &str) -> Vec<Step> {
                 info: ChasmTaskInfo::decode(&bytes(info)[..]).unwrap(),
             },
             ("pure", &[at, archetype]) => Line::Pure(time(at), archetype.parse().unwrap()),
+            ("event", &[event]) => {
+                Line::Event(Box::new(HistoryEvent::decode(&bytes(event)[..]).unwrap()))
+            }
             _ => panic!("unexpected line {line}"),
         };
         steps.last_mut().unwrap().lines.push(line);
@@ -605,7 +638,7 @@ impl Execution {
             path: path.iter().map(|&name| name.into()).collect(),
             ..Default::default()
         };
-        self.tree.update(&self.backend, &reference, intent, update)
+        self.tree.update(&mut self.backend, &reference, intent, update)
     }
 
     fn root(&mut self, update: impl FnOnce(&mut MutableContext<'_>, Handle<Root>) -> Result<()>) {
@@ -623,7 +656,7 @@ impl Execution {
     }
 
     fn run_due(&mut self, time: DateTime<Utc>) -> usize {
-        self.tree.run_due_pure_tasks(&self.backend, time).unwrap()
+        self.tree.run_due_pure_tasks(&mut self.backend, time).unwrap()
     }
 
     fn try_close(&mut self) -> Result<Mutation> {
@@ -938,7 +971,7 @@ fn scenario(skip: bool, clean: Clean) -> Vec<Step> {
             reason: "reason".into(),
             ..Default::default()
         };
-        t.tree.terminate(&t.backend, &request, "test").unwrap();
+        t.tree.terminate(&mut t.backend, &request, "test").unwrap();
     });
     s.steps
 }

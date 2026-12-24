@@ -97,7 +97,7 @@ impl Tree {
     /// Runs immediate pure tasks, including those that they add.
     pub(super) fn run_immediate_tasks(
         &mut self,
-        backend: &dyn NodeBackend,
+        backend: &mut dyn NodeBackend,
     ) -> Result<(), ServiceError> {
         let mut changed = true;
         while !self.transaction.immediate_tasks.is_empty() {
@@ -126,7 +126,7 @@ impl Tree {
     /// Runs a pure task if it is still valid, and returns whether it was.
     fn run_pure_task(
         &mut self,
-        backend: &dyn NodeBackend,
+        backend: &mut dyn NodeBackend,
         id: NodeId,
         type_id: u32,
         attributes: &TaskAttributes,
@@ -153,10 +153,12 @@ impl Tree {
         }
 
         self.touch_component(id)?;
-        let result =
-            task_type
-                .handler
-                .execute(&mut MutableContext::new(self, &env), id, attributes, task);
+        let result = task_type.handler.execute(
+            &mut MutableContext::new(self, &env, backend),
+            id,
+            attributes,
+            task,
+        );
         let archetype = registry.component_type(self.archetype_id());
         let archetype = archetype.map_or("", |archetype| &archetype.fqn);
         let tags = [
@@ -213,7 +215,7 @@ impl Tree {
     /// [`PhysicalTask::Pure`] describes. Close the transaction afterwards.
     pub fn run_due_pure_tasks(
         &mut self,
-        backend: &dyn NodeBackend,
+        backend: &mut dyn NodeBackend,
         time: DateTime<Utc>,
     ) -> Result<usize, ServiceError> {
         // Tasks can change the tree.

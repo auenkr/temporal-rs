@@ -8,10 +8,11 @@ use chrono::{DateTime, Utc};
 use prost::{Message, Name};
 use temporal_common::error::ServiceError;
 use temporal_namespace::Namespace;
+use temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus as Status;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::persistence::v1::VersionedTransition;
 
-use crate::backend::NodeBackend;
+use crate::backend::{NodeBackend, WorkflowBackend};
 use crate::component::{
     Component, ComponentField, ComponentMap, DataField, DataMap, Handle, MapKey, NodeId,
 };
@@ -39,6 +40,7 @@ pub(crate) struct Env {
     /// What the current transaction will be.
     pub next: VersionedTransition,
     pub completed: bool,
+    pub status: Status,
     pub intent: Intent,
 }
 
@@ -54,6 +56,7 @@ impl Env {
                 transition_count: backend.next_transition_count(),
             },
             completed: backend.execution_state().state == State::Completed as i32,
+            status: backend.execution_state().status(),
             intent,
         }
     }
@@ -70,6 +73,7 @@ pub struct Context<'a> {
 pub struct MutableContext<'a> {
     tree: &'a mut Tree,
     env: &'a Env,
+    backend: &'a mut dyn NodeBackend,
 }
 
 fn missing(what: &str) -> ServiceError {
@@ -91,6 +95,11 @@ impl<'a> Context<'a> {
 
     pub fn now(&self) -> DateTime<Utc> {
         self.env.now
+    }
+
+    /// The status in the mutable state. Only that of a workflow is not derived from its component.
+    pub(crate) fn execution_status(&self) -> Status {
+        self.env.status
     }
 
     /// The component with an ID, for example one from [`Self::parent_as`].
@@ -200,8 +209,18 @@ impl<'a> Context<'a> {
 }
 
 impl<'a> MutableContext<'a> {
-    pub(crate) fn new(tree: &'a mut Tree, env: &'a Env) -> Self {
-        Self { tree, env }
+    pub(crate) fn new(
+        tree: &'a mut Tree,
+        env: &'a Env,
+        backend: &'a mut dyn NodeBackend,
+    ) -> Self {
+        Self { tree, env, backend }
+    }
+
+    pub(crate) fn workflow(&mut self) -> Result<&mut dyn WorkflowBackend, ServiceError> {
+        self.backend
+            .workflow()
+            .ok_or_else(|| ServiceError::internal("the CHASM execution is not a workflow"))
     }
 
     /// Reads without marking anything as changed. Go's libraries do this with a separate context.

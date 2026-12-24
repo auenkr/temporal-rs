@@ -236,7 +236,7 @@ impl Test {
             let root = ComponentRef::default();
             test.tree
                 .update(
-                    &test.backend,
+                    &mut test.backend,
                     &root,
                     Intent::Observe,
                     |ctx, store: Handle<Store>| {
@@ -290,7 +290,7 @@ impl Test {
         let root = ComponentRef::default();
         if self.kind == Kind::Store {
             return self.tree.update(
-                &self.backend,
+                &mut self.backend,
                 &root,
                 Intent::Observe,
                 |ctx, store: Handle<Store>| {
@@ -300,7 +300,7 @@ impl Test {
             );
         }
         self.tree
-            .update(&self.backend, &root, Intent::Observe, update)
+            .update(&mut self.backend, &root, Intent::Observe, update)
     }
 
     fn read<R>(&self, read: impl FnOnce(&Context<'_>, Handle<Operation>) -> Result<R>) -> R {
@@ -384,7 +384,7 @@ impl Test {
     fn due(&mut self, time: i64) {
         self.backend.now = seconds(time);
         self.tree
-            .run_due_pure_tasks(&self.backend, seconds(time))
+            .run_due_pure_tasks(&mut self.backend, seconds(time))
             .unwrap();
         self.close("due");
     }
@@ -398,7 +398,7 @@ impl Test {
             ..Default::default()
         };
         self.tree
-            .terminate(&self.backend, &request, "test")
+            .terminate(&mut self.backend, &request, "test")
             .unwrap();
         self.close(name);
     }
@@ -621,7 +621,7 @@ fn standalone_operations() {
         }),
         ..Default::default()
     };
-    let backend = Backend::new(false);
+    let mut backend = Backend::new(false);
     let state = standalone(&request, backend.now);
     let mut tree = Tree::create::<Operation>(registry(), &backend, state).unwrap();
     let mut start = |links: Vec<Link>| {
@@ -630,7 +630,7 @@ fn standalone_operations() {
             ..request.frontend_request.clone().unwrap()
         };
         tree.update(
-            &backend,
+            &mut backend,
             &ComponentRef::default(),
             Intent::Observe,
             |ctx, root| initialize_standalone(ctx, root, request, |_| Ok(())),

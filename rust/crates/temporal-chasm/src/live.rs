@@ -823,7 +823,7 @@ impl Tree {
     /// error of `update`.
     pub fn update<C: Component, R>(
         &mut self,
-        backend: &dyn NodeBackend,
+        backend: &mut dyn NodeBackend,
         reference: &ComponentRef,
         intent: Intent,
         update: impl FnOnce(&mut MutableContext<'_>, Handle<C>) -> Result<R, ServiceError>,
@@ -831,13 +831,13 @@ impl Tree {
         let env = Env::new(backend, intent);
         let component = self.typed(self.locate(&env, reference)?)?;
         self.touch_component(component.id)?;
-        update(&mut MutableContext::new(self, &env), component)
+        update(&mut MutableContext::new(self, &env, backend), component)
     }
 
     /// Closes the execution by force.
     pub fn terminate(
         &mut self,
-        backend: &dyn NodeBackend,
+        backend: &mut dyn NodeBackend,
         request: &TerminateRequest,
         reason: &str,
     ) -> Result<(), ServiceError> {
@@ -846,7 +846,11 @@ impl Tree {
         let root = self.component_type(NodeId::ROOT)?;
         let archetype = root.fqn.clone();
         let terminate = root.functions.terminate;
-        terminate(&mut MutableContext::new(self, &env), NodeId::ROOT, request)?;
+        terminate(
+            &mut MutableContext::new(self, &env, backend),
+            NodeId::ROOT,
+            request,
+        )?;
         self.terminated = true;
         defs::EXECUTION_FORCE_TERMINATIONS
             .with(backend.metrics())

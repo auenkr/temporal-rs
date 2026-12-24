@@ -1,0 +1,315 @@
+package workflow
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/callback"
+	"go.temporal.io/server/chasm/lib/nexusoperation"
+	"go.temporal.io/server/chasm/lib/rusttest"
+	"go.temporal.io/server/common"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// The Rust test in rust/crates/temporal-chasm/src/workflow/tests.rs runs the same steps. The format is
+// that of live_tree_test.go.txt.
+//
+// Go visits siblings in random order, which decides the numbers of new tasks. So only one component
+// gets tasks in a transaction.
+
+type rustWorkflow struct {
+	*rusttest.Tree
+	registry *Registry
+}
+
+func newRustWorkflow(t *testing.T, out *rusttest.Recording, name string) *rustWorkflow {
+	registry := NewRegistry()
+	require.NoError(t, registry.Register(&nexusLibrary{}))
+	r := &rustWorkflow{
+		Tree:     rusttest.NewTree(t, out, name, callback.NewNilLibrary(), nexusoperation.NewRustLibrary(), NewLibrary(registry)),
+		registry: registry,
+	}
+	r.Backend.HandleIsWorkflow = func() bool { return true }
+	r.State.State = enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING
+	r.State.Status = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	r.Step("create", 0, func(ctx chasm.MutableContext) {
+		require.NoError(t, r.Root.SetRootComponent(NewWorkflow(ctx, chasm.NewMSPointer(r.Backend))))
+	})
+	return r
+}
+
+func (r *rustWorkflow) step(name string, seconds int, change func(chasm.MutableContext, *Workflow) error) {
+	r.Step(name, seconds, func(ctx chasm.MutableContext) {
+		root, err := r.Root.Component(ctx, chasm.ComponentRef{})
+		require.NoError(r.T, err)
+		require.NoError(r.T, change(ctx, root.(*Workflow)))
+	})
+}
+
+func (r *rustWorkflow) operation(name string, seconds int, id int64, change func(chasm.MutableContext, *nexusoperation.Operation) error) {
+	r.step(name, seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		return change(ctx, wf.Operations[id].Get(ctx))
+	})
+}
+
+func (r *rustWorkflow) schedule(seconds int, name string) {
+	r.step("schedule", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		_, err := addAndApplyHistoryEvent[ScheduledEventDefinition](wf, ctx, func(event *historypb.HistoryEvent) {
+			event.Attributes = &historypb.HistoryEvent_NexusOperationScheduledEventAttributes{
+				NexusOperationScheduledEventAttributes: &historypb.NexusOperationScheduledEventAttributes{
+					EndpointId:                   "endpoint-id",
+					Endpoint:                     "endpoint",
+					Service:                      "service",
+					Operation:                    name,
+					Input:                        rusttest.Payload("input"),
+					ScheduleToStartTimeout:       durationpb.New(100 * time.Second),
+					StartToCloseTimeout:          durationpb.New(200 * time.Second),
+					ScheduleToCloseTimeout:       durationpb.New(1000 * time.Second),
+					RequestId:                    "request",
+					WorkflowTaskCompletedEventId: 4,
+				},
+			}
+		})
+		return err
+	})
+}
+
+func (r *rustWorkflow) start(seconds int, id int64) {
+	r.operation("start", seconds, id, func(ctx chasm.MutableContext, op *nexusoperation.Operation) error {
+		return nexusoperation.RustStarted(ctx, op, "token")
+	})
+}
+
+func (r *rustWorkflow) requestCancel(seconds int, id int64) {
+	r.step("cancel", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		_, err := addAndApplyHistoryEvent[CancelRequestedEventDefinition](wf, ctx, func(event *historypb.HistoryEvent) {
+			event.Attributes = &historypb.HistoryEvent_NexusOperationCancelRequestedEventAttributes{
+				NexusOperationCancelRequestedEventAttributes: &historypb.NexusOperationCancelRequestedEventAttributes{
+					ScheduledEventId:             id,
+					WorkflowTaskCompletedEventId: 4,
+				},
+			}
+		})
+		return err
+	})
+}
+
+func (r *rustWorkflow) saveCancel(seconds int, id int64, failure *failurepb.Failure) {
+	r.operation("cancel result", seconds, id, func(ctx chasm.MutableContext, op *nexusoperation.Operation) error {
+		return nexusoperation.RustCancellation(ctx, op, failure)
+	})
+}
+
+// complete is a success if there is no failure.
+func (r *rustWorkflow) complete(seconds int, id int64, failure *failurepb.Failure) {
+	completion := &persistencespb.ChasmNexusCompletion{
+		RequestId:      "request",
+		OperationToken: "completion-token",
+		StartTime:      timestamppb.New(rusttest.Base.Add(2 * time.Second)),
+		Links:          rusttest.Links("completion"),
+		Outcome:        &persistencespb.ChasmNexusCompletion_Success{Success: rusttest.Payload("result")},
+	}
+	if failure != nil {
+		completion.Outcome = &persistencespb.ChasmNexusCompletion_Failure{Failure: failure}
+	}
+	r.operation("complete", seconds, id, func(ctx chasm.MutableContext, op *nexusoperation.Operation) error {
+		return op.HandleNexusCompletion(ctx, completion)
+	})
+}
+
+func (r *rustWorkflow) cherryPick(name string, seconds int, event *historypb.HistoryEvent) {
+	event.EventId = 50
+	event.EventTime = timestamppb.New(rusttest.Base.Add(3 * time.Second))
+	r.step(name, seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		definition, ok := r.registry.EventDefinitionByEventType(event.EventType)
+		require.True(r.T, ok)
+		return definition.CherryPick(ctx, wf, event, nil)
+	})
+}
+
+func (r *rustWorkflow) close(seconds int, status enumspb.WorkflowExecutionStatus) {
+	r.State.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+	r.State.Status = status
+	r.step("close", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		return wf.ProcessCloseCallbacks(ctx)
+	})
+}
+
+func rustCallbacks(names ...string) []*commonpb.Callback {
+	var callbacks []*commonpb.Callback
+	for _, name := range names {
+		callbacks = append(callbacks, &commonpb.Callback{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{
+			Url:    "http://address:666/" + name,
+			Header: map[string]string{"key": "value"},
+		}}})
+	}
+	return callbacks
+}
+
+func (r *rustWorkflow) attach(seconds int, requestID string, callbacks ...string) {
+	r.step("attach", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		return wf.AddCompletionCallbacks(ctx, timestamppb.New(rusttest.Base), requestID, rustCallbacks(callbacks...))
+	})
+}
+
+func (r *rustWorkflow) attachToUpdate(seconds int, updateID, requestID string, eventID int64, callbacks ...string) {
+	request := UpdateCallbackAttachmentRequest{UpdateID: updateID, RequestID: requestID, Callbacks: rustCallbacks(callbacks...)}
+	if eventID != 0 {
+		request.EventReference = &CallbackAttachmentEventReference{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+			EventID:   eventID,
+		}
+	}
+	r.step("attach to update", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		return wf.AddUpdateCompletionCallbacks(ctx, timestamppb.New(rusttest.Base), request)
+	})
+}
+
+func (r *rustWorkflow) setEventID(seconds int, eventType enumspb.EventType, eventID int64) {
+	r.step("set event", seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+		wf.SetCallbackAttachmentEventReferenceEventID(ctx, "update", "request", CallbackAttachmentEventReference{EventType: eventType, EventID: eventID})
+		return nil
+	})
+}
+
+func TestRustWorkflows(t *testing.T) {
+	out := &rusttest.Recording{}
+	create := func(name string) *rustWorkflow { return newRustWorkflow(t, out, name) }
+
+	r := create("operation canceled")
+	r.schedule(0, "operation")
+	r.start(1, 5)
+	r.requestCancel(2, 5)
+	r.saveCancel(3, 5, nil)
+	r.complete(4, 5, rusttest.Canceled())
+
+	r = create("operation canceled before start")
+	r.schedule(0, "operation")
+	r.requestCancel(1, 5)
+	r.requestCancel(2, 5)
+	r.start(3, 5)
+	r.saveCancel(4, 5, rusttest.Failure("refused"))
+	r.complete(5, 5, nil)
+
+	r = create("operation completed before start")
+	r.schedule(0, "operation")
+	r.complete(3, 5, nil)
+
+	r = create("operation failed")
+	r.schedule(0, "operation")
+	r.operation("fail", 1, 5, func(ctx chasm.MutableContext, op *nexusoperation.Operation) error {
+		return nexusoperation.RustFailed(ctx, op, rusttest.Failure("failed"))
+	})
+
+	r = create("operation timed out")
+	r.schedule(0, "operation")
+	r.Due(100)
+	r = create("started operation timed out")
+	r.schedule(0, "operation")
+	r.start(1, 5)
+	r.Due(201)
+
+	r = create("two operations")
+	r.schedule(0, "first")
+	r.schedule(1, "second")
+	r.start(2, 6)
+	r.start(3, 5)
+	r.complete(4, 6, nil)
+	r.complete(5, 5, rusttest.Failure("failed"))
+
+	r = create("closed with an operation")
+	r.schedule(0, "operation")
+	r.start(1, 5)
+	r.close(2, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
+	r = create("closed with a new operation")
+	r.schedule(0, "operation")
+	r.close(1, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED)
+
+	r = create("reapplied events")
+	r.schedule(0, "operation")
+	r.requestCancel(1, 5)
+	r.cherryPick("started", 10, &historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED,
+		Attributes: &historypb.HistoryEvent_NexusOperationStartedEventAttributes{
+			NexusOperationStartedEventAttributes: &historypb.NexusOperationStartedEventAttributes{
+				ScheduledEventId: 5, RequestId: "request", OperationToken: "token",
+			},
+		},
+	})
+	r.cherryPick("cancel request completed", 11, &historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED,
+		Attributes: &historypb.HistoryEvent_NexusOperationCancelRequestCompletedEventAttributes{
+			NexusOperationCancelRequestCompletedEventAttributes: &historypb.NexusOperationCancelRequestCompletedEventAttributes{ScheduledEventId: 5},
+		},
+	})
+	r.cherryPick("completed", 12, &historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED,
+		Attributes: &historypb.HistoryEvent_NexusOperationCompletedEventAttributes{
+			NexusOperationCompletedEventAttributes: &historypb.NexusOperationCompletedEventAttributes{
+				ScheduledEventId: 5, RequestId: "request", Result: rusttest.Payload("result"),
+			},
+		},
+	})
+
+	r = create("callbacks")
+	r.attach(1, "first", "a", "b")
+	r.attach(2, "first", "a", "b")
+	r.attach(3, "second", "c")
+	r = create("callback of a closed workflow")
+	r.attach(1, "first", "a")
+	r.close(2, enumspb.WORKFLOW_EXECUTION_STATUS_FAILED)
+
+	r = create("update completed")
+	r.attachToUpdate(1, "update", "request", common.BufferedEventID, "a")
+	r.setEventID(2, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, 8)
+	r.setEventID(3, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 9)
+	r.setEventID(4, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, 10)
+	r.attachToUpdate(5, "update", "request", 11, "a")
+	r.step("completed", 6, func(ctx chasm.MutableContext, wf *Workflow) error {
+		return wf.ProcessUpdateCallbacks(ctx, "update")
+	})
+	r = create("update with older callbacks")
+	r.attachToUpdate(1, "update", "request", 0, "a", "b")
+	r.attachToUpdate(2, "update", "request", 8, "a", "b")
+	r.attachToUpdate(3, "update", "other", 9, "c")
+	r.attachToUpdate(4, "other", "request", 10, "d")
+	r = create("update rejected")
+	r.attachToUpdate(1, "update", "request", 7, "a")
+	r.step("reject", 2, func(ctx chasm.MutableContext, wf *Workflow) error {
+		if err := wf.RejectUpdate(ctx, "unknown", rusttest.Failure("rejected")); err != nil {
+			return err
+		}
+		return wf.RejectUpdate(ctx, "update", rusttest.Failure("rejected"))
+	})
+	r = create("update of a closed workflow")
+	r.attachToUpdate(1, "update", "request", 7, "a")
+	r.close(2, enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW)
+
+	r = create("signals")
+	add := func(name string, seconds int, requestID string, eventID int64) {
+		r.step(name, seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+			return wf.AddIncomingSignalEvent(ctx, requestID, eventID)
+		})
+	}
+	update := func(name string, seconds int, requestID string, eventID int64) {
+		r.step(name, seconds, func(ctx chasm.MutableContext, wf *Workflow) error {
+			return wf.UpdateIncomingSignalEvent(ctx, requestID, eventID)
+		})
+	}
+	add("add", 1, "first", common.BufferedEventID)
+	add("add", 2, "second", 6)
+	add("add again", 3, "first", 7)
+	update("update", 4, "first", 8)
+	update("update unknown", 5, "unknown", 9)
+
+	out.Save(t, "workflows")
+}

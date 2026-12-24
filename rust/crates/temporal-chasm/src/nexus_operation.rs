@@ -58,7 +58,7 @@ use cancellation::Cancellation;
 pub const TASK_GROUP: &str = "nexus";
 
 const REQUEST_DATA: DataField<OperationRequestData> = DataField::new("RequestData");
-const CANCELLATION: ComponentField<Cancellation> = ComponentField::new("Cancellation");
+pub(crate) const CANCELLATION: ComponentField<Cancellation> = ComponentField::new("Cancellation");
 const OUTCOME: DataField<OperationOutcome> = DataField::new("Outcome");
 const VISIBILITY: ComponentField<Visibility> = ComponentField::new("Visibility");
 const CALLBACKS: ComponentMap<String, Callback> = ComponentMap::new("Callbacks");
@@ -264,7 +264,7 @@ fn already_completed() -> ServiceError {
 }
 
 /// Tasks for the system endpoint go to the transfer queue, others to the outbound queue.
-fn task_destination(endpoint: &str) -> &str {
+pub(crate) fn task_destination(endpoint: &str) -> &str {
     if endpoint == SYSTEM_ENDPOINT {
         ""
     } else {

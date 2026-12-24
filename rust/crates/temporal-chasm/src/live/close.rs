@@ -67,7 +67,7 @@ impl Tree {
         let lifecycle_changed = self.update_execution_state(backend)?;
         let env = Env::new(backend, Intent::Observe);
         if self.node(NodeId::ROOT)?.lineage_dirty {
-            self.update_visibility(&env, lifecycle_changed)?;
+            self.update_visibility(backend, &env, lifecycle_changed)?;
         }
         // Before the nodes are serialized.
         let root_created = self.node(NodeId::ROOT)?.last_update().is_none();
@@ -258,6 +258,7 @@ impl Tree {
     /// changed.
     fn update_visibility(
         &mut self,
+        backend: &mut dyn NodeBackend,
         env: &Env,
         lifecycle_changed: bool,
     ) -> Result<(), ServiceError> {
@@ -278,7 +279,7 @@ impl Tree {
         let Some(id) = visibility else {
             return Ok(());
         };
-        let mut ctx = MutableContext::new(self, env);
+        let mut ctx = MutableContext::new(self, env, backend);
         let visibility = ctx.handle(id)?;
         visibility::add_task(&mut ctx, visibility)?;
         // Its children did not change.

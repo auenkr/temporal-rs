@@ -30,12 +30,21 @@ jobs:
       - name: Record IDs and transactions with the Go tree
         working-directory: go
         run: |
-          printf '{"Replace":{"%s/chasm/rust_ids_test.go":"%s/evals/chasm/request_ids_test.go.txt","%s/chasm/rust_live_test.go":"%s/evals/chasm/live_tree_test.go.txt","%s/chasm/lib/nexusoperation/rust_live_test.go":"%s/evals/chasm/nexus_operation_test.go.txt"}}' \
-            "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
+          overlay() { jq -n --arg from "$PWD/$1" --arg to "$GITHUB_WORKSPACE/evals/chasm/$2" '{($from): $to}'; }
+          {
+            overlay chasm/rust_ids_test.go request_ids_test.go.txt
+            overlay chasm/rust_live_test.go live_tree_test.go.txt
+            overlay chasm/lib/rusttest/record.go record.go.txt
+            overlay chasm/lib/nexusoperation/rust_library.go nexus_operation_library.go.txt
+            overlay chasm/lib/nexusoperation/rust_live_test.go nexus_operation_test.go.txt
+            overlay chasm/lib/workflow/rust_live_test.go workflow_test.go.txt
+          } | jq -s '{Replace: add}' > "$RUNNER_TEMP/overlay.json"
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/nexusoperation -run '^TestRustNexusOperations$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustWorkflows$' -count=1
           test -s "$CHASM_IDS.live-tree"
           test -s "$CHASM_IDS.nexus-operations"
+          test -s "$CHASM_IDS.workflows"
           test -s "$CHASM_IDS"
       - name: Compare with the Rust tree
         working-directory: rust
