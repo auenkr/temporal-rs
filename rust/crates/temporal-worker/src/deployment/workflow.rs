@@ -18,6 +18,7 @@ use temporal_proto::temporal::{
     server::api::deployment::v1::{
         CreateRequestIdQueryResponse, CreateWorkerDeploymentArgs, CreateWorkerDeploymentResponse,
         ForceCanDeploymentSignalArgs, QueryDescribeWorkerDeploymentResponse,
+        PropagationCompletionInfo, WorkerDeploymentVersionSummary,
         SetManagerIdentityArgs, SetManagerIdentityResponse, WorkerDeploymentLocalState,
         WorkerDeploymentWorkflowArgs, WorkerDeploymentWorkflowMemo,
     },
@@ -235,16 +236,42 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
         "force-continue-as-new",
         decode::<ForceCanDeploymentSignalArgs>,
     );
-    ctx.wait_until(|| {
-        let finished = ctx.all_handlers_finished();
-        let suggested = ctx.info().continue_as_new_suggested;
-        let forced = !force.is_empty();
-        let state = read(&state);
-        state.deleted || (finished && (state.dirty || suggested || forced))
-    })
-    .await?;
-    if read(&state).deleted {
-        return Ok(None);
+    let summaries = ctx.signal_channel("sync-version-summary", decode::<WorkerDeploymentVersionSummary>);
+    let propagated = ctx.signal_channel("propagation-complete", decode::<PropagationCompletionInfo>);
+    loop {
+        ctx.wait_until(|| {
+            let finished = ctx.all_handlers_finished();
+            let suggested = ctx.info().continue_as_new_suggested;
+            let pending = !summaries.is_empty() || !propagated.is_empty();
+            let forced = !force.is_empty();
+            let state = read(&state);
+            state.deleted || pending || (finished && (state.dirty || suggested || forced))
+        }).await?;
+        if read(&state).deleted { return Ok(None); }
+        if let Some(mut summary) = summaries.try_receive() {
+            let mut state = read(&state);
+            state.dirty = true;
+            if let Some(existing) = state.data.versions.get_mut(&summary.version) {
+                summary.create_request_id = existing.create_request_id.clone();
+                summary.task_queue_family_summary = existing.task_queue_family_summary.clone();
+                *existing = summary;
+                if ctx.get_version("update-memo-with-summary", -1, 0) >= 0 {
+                    creation::memo(&ctx, &args.deployment_name, &state.data);
+                }
+            }
+            continue;
+        }
+        if let Some(done) = propagated.try_receive() {
+            let mut state = read(&state);
+            state.dirty = true;
+            let pending = &mut state.data.propagating_revisions;
+            if let Some(revs) = pending.get_mut(&done.build_id) {
+                revs.revision_numbers.retain(|rev| *rev != done.revision_number);
+                if revs.revision_numbers.is_empty() { pending.remove(&done.build_id); }
+            }
+            continue;
+        }
+        break;
     }
     args.state = Some(read(&state).data.clone());
     while let Some(signal) = force.try_receive() {

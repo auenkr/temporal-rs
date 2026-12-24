@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const goScheduler = "go-scheduler"
@@ -102,6 +103,7 @@ func TestScheduleTakeover(t *testing.T) {
 		w := worker.New(cli, queue, worker.Options{Identity: goScheduler})
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
+		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			if activity.GetInfo(ctx).Attempt == 1 {
 				return nil, errors.New("every first start fails")
@@ -514,6 +516,210 @@ func TestScheduleTakeover(t *testing.T) {
 			t.Fatalf("got %d deployment runs, want 5", count)
 		}
 	})
+
+	t.Run("deployment-version", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
+		defer cancel()
+		const name, build, key = "rollout", "build-1", "rollout.build-1"
+		parent := workerdeployment.GenerateDeploymentWorkflowID(name)
+		version := workerdeployment.GenerateVersionWorkflowID(name, build)
+		next(startGo)
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: parent, TaskQueue: queue},
+			workerdeployment.WorkerDeploymentWorkflowType, &deploymentspb.WorkerDeploymentWorkflowArgs{
+				NamespaceName: env.Namespace, NamespaceId: namespaceID, DeploymentName: name,
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := run.GetRunID()
+		query := func(id, name string, out any) {
+			t.Helper()
+			value, err := cli.QueryWorkflow(ctx, id, "", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := value.Get(out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deployment := func() *deploymentspb.WorkerDeploymentLocalState {
+			t.Helper()
+			var d deploymentspb.QueryDescribeWorkerDeploymentResponse
+			query(parent, workerdeployment.QueryDescribeDeployment, &d)
+			return d.State
+		}
+		describe := func() *deploymentspb.VersionLocalState {
+			t.Helper()
+			var v deploymentspb.QueryDescribeVersionResponse
+			query(version, workerdeployment.QueryDescribeVersion, &v)
+			return v.VersionState
+		}
+		current := func(id string) string {
+			t.Helper()
+			d, err := cli.DescribeWorkflowExecution(ctx, id, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return d.WorkflowExecutionInfo.Execution.RunId
+		}
+		update := func(id, name string, arg, out any) error {
+			t.Helper()
+			var args []any
+			if arg != nil {
+				args = []any{arg}
+			}
+			handle, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+				WorkflowID: id, UpdateName: name, Args: args, WaitForStage: client.WorkflowUpdateStageCompleted,
+			})
+			if err != nil {
+				return err
+			}
+			return handle.Get(ctx, out)
+		}
+		before := deployment()
+		next(rustKilled)
+		create := &deploymentspb.CreateWorkerDeploymentVersionArgs{
+			Version: key, Identity: "creator", RequestId: "fd2a823d-90c1-47ed-88ad-f697290a426c",
+		}
+		var created deploymentspb.CreateWorkerDeploymentVersionResponse
+		if err := update(parent, workerdeployment.CreateWorkerDeploymentVersion, create, &created); err != nil {
+			t.Fatal(err)
+		}
+		firstVersion := current(version)
+		if got := describe(); got.GetVersion().GetBuildId() != build || got.GetLastModifierIdentity() != "creator" ||
+			got.GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CREATED {
+			t.Fatalf("version start: %v", got)
+		}
+		next(startGo)
+		after := deployment()
+		if after.GetVersions()[key].GetCreateRequestId() != create.RequestId || !bytes.Equal(before.ConflictToken, after.ConflictToken) {
+			t.Fatalf("Go lost deployment state: %v", after)
+		}
+		if err := update(parent, workerdeployment.CreateWorkerDeploymentVersion, create, &created); err != nil {
+			t.Fatal(err)
+		}
+		payload := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte{0, 255, 42}}
+		var meta deploymentspb.UpdateVersionMetadataResponse
+		if err := update(version, workerdeployment.UpdateVersionMetadata, &deploymentspb.UpdateVersionMetadataArgs{
+			Identity: "go", UpsertEntries: map[string]*commonpb.Payload{"keep": payload, "drop": payload},
+		}, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if !proto.Equal(describe().Metadata, meta.Metadata) {
+			t.Fatal("Go metadata mismatch")
+		}
+		next(rust)
+		if got := describe(); !proto.Equal(got.Metadata, meta.Metadata) || got.LastModifierIdentity != "go" {
+			t.Fatalf("Rust lost Go metadata: %v", got)
+		}
+		if err := update(version, workerdeployment.UpdateVersionMetadata, &deploymentspb.UpdateVersionMetadataArgs{
+			Identity: "rust", RemoveEntries: []string{"drop", "missing"},
+		}, &meta); err != nil {
+			t.Fatal(err)
+		}
+		if len(meta.Metadata.GetEntries()) != 1 || !proto.Equal(meta.Metadata.GetEntries()["keep"], payload) {
+			t.Fatalf("metadata removal: %v", &meta)
+		}
+		if err := update(parent, workerdeployment.DeleteDeployment, nil, nil); err == nil || !strings.Contains(err.Error(), "deployment has versions") {
+			t.Fatalf("nonempty deletion: %v", err)
+		}
+		ramp := timestamppb.Now()
+		var routed deploymentspb.SyncVersionStateResponse
+		if err := update(version, workerdeployment.SyncVersionState, &deploymentspb.SyncVersionStateUpdateArgs{
+			RoutingUpdateTime: ramp, RampingSinceTime: ramp, RampPercentage: 25,
+		}, &routed); err != nil {
+			t.Fatal(err)
+		}
+		if routed.GetSummary().GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING {
+			t.Fatalf("missing ramp: %v", &routed)
+		}
+		next(startGo)
+		if got := describe(); got.RampPercentage != 25 || !proto.Equal(got.FirstActivationTime, ramp) || got.LastModifierIdentity != "rust" ||
+			!proto.Equal(got.Metadata, meta.Metadata) {
+			t.Fatalf("Go lost Rust ramp or metadata: %v", got)
+		}
+		promoted := timestamppb.Now()
+		if err := update(version, workerdeployment.SyncVersionState, &deploymentspb.SyncVersionStateUpdateArgs{
+			RoutingUpdateTime: promoted, CurrentSinceTime: promoted,
+		}, &routed); err != nil {
+			t.Fatal(err)
+		}
+		next(rust)
+		got := describe()
+		if got.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || got.RampingSinceTime != nil ||
+			!proto.Equal(got.LastCurrentTime, promoted) || !proto.Equal(got.FirstActivationTime, ramp) {
+			t.Fatalf("Rust lost Go promotion: %v", got)
+		}
+		if err := cli.SignalWorkflow(ctx, parent, "", workerdeployment.SyncVersionSummarySignal, routed.Summary); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; {
+			summary := deployment().GetVersions()[key]
+			if summary.GetStatus() == enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT && summary.GetCreateRequestId() == create.RequestId {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("missing summary: %v", summary)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		next(startGo)
+		if !proto.Equal(got, describe()) || deployment().GetVersions()[key].GetCreateRequestId() != create.RequestId {
+			t.Fatal("state changed across final Go takeover")
+		}
+		stop()
+		stop = func() {}
+		for id, start := range map[string]string{parent: first, version: firstVersion} {
+			last := current(id)
+			count := 0
+			for runID := start; runID != last; {
+				if runID == "" || count > 5 {
+					t.Fatalf("broken continuation chain for %s", id)
+				}
+				events := cli.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				history := &historypb.History{}
+				runID = ""
+				for events.HasNext() {
+					event, err := events.Next()
+					if err != nil {
+						t.Fatal(err)
+					}
+					history.Events = append(history.Events, event)
+					if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+						t.Fatalf("%s failed task: %v", id, failed)
+					}
+					if next := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); next != nil {
+						runID = next.NewExecutionRunId
+					}
+				}
+				replayer := worker.NewWorkflowReplayer()
+				replayer.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
+				replayer.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
+				if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
+					t.Fatalf("Go replay %s run %d: %v", id, count, err)
+				}
+				data, err := proto.Marshal(history)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := rustCommand("--replay")
+				cmd.Stdin = bytes.NewReader(data)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Rust replay %s run %d: %v: %s", id, count, err, out)
+				}
+				count++
+			}
+			if (id == parent && count != 3) || (id == version && count != 4) {
+				t.Fatalf("unexpected closed runs for %s: %d", id, count)
+			}
+		}
+	})
+}
+
+func evalDeploymentVersion(ctx workflow.Context, args *deploymentspb.WorkerDeploymentVersionWorkflowArgs) error {
+	return workerdeployment.VersionWorkflow(ctx, func() workerdeployment.DeploymentWorkflowVersion {
+		return workerdeployment.VersionDataRevisionNumber
+	}, func() time.Duration { return 5 * time.Minute }, func() time.Duration { return 3 * time.Minute }, args)
 }
 
 func evalDeployment(ctx workflow.Context, args *deploymentspb.WorkerDeploymentWorkflowArgs) error {

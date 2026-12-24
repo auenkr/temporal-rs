@@ -319,3 +319,32 @@ older histories, with both values of the demotion signal setting, a 100-version
 limit, five-minute refresh and three-minute grace. The version workflow receives
 no live version getter on replay. Read the recorded value. Keep the update
 context on commands inside handlers so they retain the update event group.
+
+### Nonempty deployments and production polling
+
+The deployment-version case in TestScheduleTakeover uses the Go deployment and
+version workflows with workflow version 2 and the Rust runtime on one isolated
+queue. The example redirects only the start activity's task queue. Production
+requests retain the internal per-namespace queue. The version is created by a
+History start, not a registered application poller. The test changes binary
+metadata, ramps and promotes an unregistered version in synchronous mode,
+updates the parent summary, rejects deletion and replays closed runs on both
+sides. A summary signal must preserve the original creation request ID and
+task queue family summary. Routing uses v31 names in the memo and v32 IDs
+for the version workflow.
+
+Keep the production guard in place. In particular:
+
+- Registration with pollers, routing changes from the parent, asynchronous
+  Matching user data propagation, drainage, deletion, revival, max-version
+  eviction and controller operations still need their full Go behavior.
+- The isolated workflow records workflowVersion and getMaxVersions. Production
+  needs namespace-scoped getters, older-history coverage and the signal paths
+  for legacy and current versions. Do not treat a partial workflow as a
+  fallback for unsupported tasks on the shared queue.
+- System namespace and dedicated workers still need scanner, replication,
+  parent-close policy, migration, namespace deletion and restoration, DLQ,
+  CHASM schedule migration, callback and controller registrations. Verify
+  rolling upgrades with default and dedicated activity queues.
+- General polling remains disabled. Full matrix runs use the Go worker.
+  The isolated evals cover opt-in Rust service swaps and task queue handoffs.
