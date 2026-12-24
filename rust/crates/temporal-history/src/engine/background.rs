@@ -16,10 +16,14 @@ pub(crate) fn apply_timeout(state: &mut MutableState, timer: &WorkflowTaskTimeou
     if timer.in_memory {
         return Err(Error::NotPorted("speculative workflow task timer"));
     }
-    let Some(mut pending) = state.pending_workflow_task() else { return Ok(false) };
-    if pending.scheduled_event_id != timer.event_id || pending.stamp != timer.stamp
+    let Some(mut pending) = state.pending_workflow_task() else {
+        return Ok(false);
+    };
+    if pending.scheduled_event_id != timer.event_id
+        || pending.stamp != timer.stamp
         || pending.attempt != timer.schedule_attempt
-        || (state.namespace().is_global() && pending.version != timer.version) {
+        || (state.namespace().is_global() && pending.version != timer.version)
+    {
         return Ok(false);
     }
     if pending.kind == WorkflowTaskType::Speculative {
@@ -45,30 +49,61 @@ impl WorkflowApi {
             return Err(Error::NotPorted("timer task kind"));
         };
         let shard = self.shard()?;
-        let mut lease = self.running(&shard, task.workflow_key.clone(), None).await?;
+        let mut lease = self
+            .running(&shard, task.workflow_key.clone(), None)
+            .await?;
         let state = lease.state().expect("loaded");
-        if !state.namespace().is_active_in(shard.services().clusters.current_cluster_name()) {
+        if !state
+            .namespace()
+            .is_active_in(shard.services().clusters.current_cluster_name())
+        {
             return Err(Error::unavailable("standby workflow task timer"));
         }
         if !apply_timeout(state, timer)? {
             return lease.release();
         }
-        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent),
-            TransactionPolicy::Active, None, WriteEffects::default()).await?.release()
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 
     /// Copy under the lease, then release it before writing to the visibility store.
-    pub async fn process_visibility(&self, task: &Task, manager: &dyn VisibilityManager) -> Result<()> {
+    pub async fn process_visibility(
+        &self,
+        task: &Task,
+        manager: &dyn VisibilityManager,
+    ) -> Result<()> {
         let shard = self.shard()?;
         let key = &task.workflow_key;
-        let lease = self.cache.acquire_run(shard.as_ref(), key.clone(), workflow_archetype_id(), Priority::Low).await?;
-        let mut lease = lease.load_ready(shard.clone(), (self.settings)(&key.namespace_id)).await?;
+        let lease = self
+            .cache
+            .acquire_run(
+                shard.as_ref(),
+                key.clone(),
+                workflow_archetype_id(),
+                Priority::Low,
+            )
+            .await?;
+        let mut lease = lease
+            .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+            .await?;
         let state = lease.state().expect("loaded");
         let global = state.namespace().is_global();
         let relevant = match task.kind {
-            TaskKind::StartVisibility { version } => state.is_running() && (!global || state.start_version()? == version),
+            TaskKind::StartVisibility { version } => {
+                state.is_running() && (!global || state.start_version()? == version)
+            }
             TaskKind::UpsertVisibility => state.is_running(),
-            TaskKind::CloseVisibility { version } => !state.is_running() && (!global || state.close_version()? == version),
+            TaskKind::CloseVisibility { version } => {
+                !state.is_running() && (!global || state.close_version()? == version)
+            }
             _ => return Err(Error::NotPorted("visibility task kind")),
         };
         if !relevant {
@@ -76,32 +111,73 @@ impl WorkflowApi {
         }
         let base = visibility_base(state, task, shard.shard_id());
         let closed = if matches!(task.kind, TaskKind::CloseVisibility { .. }) {
-            let loader = EventLoader { cache: shard.event_cache().clone(), shard_id: shard.shard_id(), shard_uuid: shard.owner().to_owned() };
+            let loader = EventLoader {
+                cache: shard.event_cache().clone(),
+                shard_id: shard.shard_id(),
+                shard_uuid: shard.owner().to_owned(),
+            };
             let close_time = loader.close_time(state).await?;
             let info = state.execution_info();
-            let duration = if info.execution_time.is_some() { sub(close_time, base.execution_time) } else { Duration::ZERO };
-            Some((close_time, duration, state.next_event_id()-1, info.execution_stats.as_ref().map_or(0, |s| s.history_size), info.state_transition_count))
-        } else { None };
-        lease.release()?;
-        if let Some((close_time, execution_duration, history_length, history_size_bytes, state_transition_count)) = closed {
-            manager.record_workflow_execution_closed(&RecordWorkflowExecutionClosedRequest {
-                base, close_time, execution_duration, history_length, history_size_bytes, state_transition_count
-            }).await?;
-        } else if matches!(task.kind, TaskKind::StartVisibility { .. }) {
-            manager.record_workflow_execution_started(&RecordWorkflowExecutionStartedRequest { base }).await?;
+            let duration = if info.execution_time.is_some() {
+                sub(close_time, base.execution_time)
+            } else {
+                Duration::ZERO
+            };
+            Some((
+                close_time,
+                duration,
+                state.next_event_id() - 1,
+                info.execution_stats.as_ref().map_or(0, |s| s.history_size),
+                info.state_transition_count,
+            ))
         } else {
-            manager.upsert_workflow_execution(&UpsertWorkflowExecutionRequest { base }).await?;
+            None
+        };
+        lease.release()?;
+        if let Some((
+            close_time,
+            execution_duration,
+            history_length,
+            history_size_bytes,
+            state_transition_count,
+        )) = closed
+        {
+            manager
+                .record_workflow_execution_closed(&RecordWorkflowExecutionClosedRequest {
+                    base,
+                    close_time,
+                    execution_duration,
+                    history_length,
+                    history_size_bytes,
+                    state_transition_count,
+                })
+                .await?;
+        } else if matches!(task.kind, TaskKind::StartVisibility { .. }) {
+            manager
+                .record_workflow_execution_started(&RecordWorkflowExecutionStartedRequest { base })
+                .await?;
+        } else {
+            manager
+                .upsert_workflow_execution(&UpsertWorkflowExecutionRequest { base })
+                .await?;
         }
         Ok(())
     }
 }
 
-pub(crate) fn visibility_base(state: &MutableState, task: &Task, shard_id: i32) -> VisibilityRequestBase {
+pub(crate) fn visibility_base(
+    state: &MutableState,
+    task: &Task,
+    shard_id: i32,
+) -> VisibilityRequestBase {
     let key = &task.workflow_key;
     let info = state.execution_info();
     let execution = state.execution_state();
     let start_time = time_value(execution.start_time.as_ref());
-    let pair = |workflow_id: &str, run_id: &str| WorkflowExecution { workflow_id: workflow_id.into(), run_id: run_id.into() };
+    let pair = |workflow_id: &str, run_id: &str| WorkflowExecution {
+        workflow_id: workflow_id.into(),
+        run_id: run_id.into(),
+    };
     VisibilityRequestBase {
         namespace_id: key.namespace_id.clone(),
         namespace: state.namespace().name().into(),
@@ -113,10 +189,15 @@ pub(crate) fn visibility_base(state: &MutableState, task: &Task, shard_id: i32) 
         execution_time: time_value(info.execution_time.as_ref()),
         task_id: task.task_id,
         shard_id,
-        memo: (!info.memo.is_empty()).then(|| Memo { fields: info.memo.clone() }),
+        memo: (!info.memo.is_empty()).then(|| Memo {
+            fields: info.memo.clone(),
+        }),
         task_queue: info.task_queue.clone(),
-        search_attributes: (!info.search_attributes.is_empty()).then(|| SearchAttributes { indexed_fields: info.search_attributes.clone() }),
-        parent_execution: (!info.parent_workflow_id.is_empty() && !info.parent_run_id.is_empty()).then(|| pair(&info.parent_workflow_id, &info.parent_run_id)),
+        search_attributes: (!info.search_attributes.is_empty()).then(|| SearchAttributes {
+            indexed_fields: info.search_attributes.clone(),
+        }),
+        parent_execution: (!info.parent_workflow_id.is_empty() && !info.parent_run_id.is_empty())
+            .then(|| pair(&info.parent_workflow_id, &info.parent_run_id)),
         root_execution: Some(pair(&info.root_workflow_id, &info.root_run_id)),
     }
 }

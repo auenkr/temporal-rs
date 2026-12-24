@@ -580,7 +580,9 @@ fn persisted_workflow_timeout_redelivers_once() {
     for sticky in [false, true] {
         let mut state = if sticky {
             let (mut state, _) = run_after_first_task();
-            state.set_sticky_task_queue("sticky", Some(to_proto_duration(Duration::SECOND))).unwrap();
+            state
+                .set_sticky_task_queue("sticky", Some(to_proto_duration(Duration::SECOND)))
+                .unwrap();
             schedule(&mut state, WorkflowTaskType::Normal);
             state
         } else {
@@ -588,10 +590,14 @@ fn persisted_workflow_timeout_redelivers_once() {
             start(&mut state);
             state
         };
-        let timer = state.insert_tasks()[&Category::TIMER].iter().rev().find_map(|t| match &t.kind {
-            TaskKind::WorkflowTaskTimeout(timer) => Some(timer.clone()),
-            _ => None,
-        }).unwrap();
+        let timer = state.insert_tasks()[&Category::TIMER]
+            .iter()
+            .rev()
+            .find_map(|t| match &t.kind {
+                TaskKind::WorkflowTaskTimeout(timer) => Some(timer.clone()),
+                _ => None,
+            })
+            .unwrap();
         let before = state.insert_tasks()[&Category::TRANSFER].len();
         let mut stale = timer.clone();
         stale.schedule_attempt += 1;
@@ -606,7 +612,9 @@ fn persisted_workflow_timeout_redelivers_once() {
         assert!(!state.is_sticky_task_queue_set());
         let transfers = &state.insert_tasks()[&Category::TRANSFER];
         assert_eq!(transfers.len(), before + 1);
-        assert!(matches!(&transfers.last().unwrap().kind, TaskKind::Workflow { scheduled_event_id, .. } if *scheduled_event_id == pending.scheduled_event_id));
+        assert!(
+            matches!(&transfers.last().unwrap().kind, TaskKind::Workflow { scheduled_event_id, .. } if *scheduled_event_id == pending.scheduled_event_id)
+        );
     }
 }
 
@@ -614,14 +622,20 @@ fn persisted_workflow_timeout_redelivers_once() {
 fn visibility_snapshots_follow_workflow_status() {
     use crate::engine::background::visibility_base;
     let (mut state, _) = run_after_first_task();
-    let mut task = Task::new(state.workflow_key(), NOW, TaskKind::StartVisibility { version: 0 });
+    let mut task = Task::new(
+        state.workflow_key(),
+        NOW,
+        TaskKind::StartVisibility { version: 0 },
+    );
     task.task_id = 41;
     let open = visibility_base(&state, &task, 7);
     assert_eq!(open.task_id, 41);
     assert_eq!(open.shard_id, 7);
     assert_eq!(open.task_queue, "queue");
     assert_eq!(open.status, Status::Running as i32);
-    state.add_workflow_execution_completed(Default::default()).unwrap();
+    state
+        .add_workflow_execution_completed(Default::default())
+        .unwrap();
     task.task_id = 42;
     task.kind = TaskKind::CloseVisibility { version: 0 };
     let closed = visibility_base(&state, &task, 7);
