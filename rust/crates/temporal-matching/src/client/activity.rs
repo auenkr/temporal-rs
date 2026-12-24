@@ -38,7 +38,9 @@ impl HistoryRpc {
         limiters: Vec<LimiterRef>,
         poll_deadline: Option<Instant>,
     ) -> Result<RecordActivityTaskStartedResponse> {
-        let data = task.event_data().ok_or_else(|| Error::internal("activity task missing event"))?;
+        let data = task
+            .event_data()
+            .ok_or_else(|| Error::internal("activity task missing event"))?;
         let request = RecordActivityTaskStartedRequest {
             namespace_id: data.namespace_id.clone(),
             workflow_execution: Some(execution(data)),
@@ -57,7 +59,11 @@ impl HistoryRpc {
         let timeout = Duration::from_secs(if task.is_sync_match() { 1 } else { 10 });
         let end = Instant::now() + timeout;
         let deadline = Some(poll_deadline.map_or(end, |d| d.min(end)));
-        Ok(call(request, deadline, |r| self.0.record_activity_task_started(r)).await?.into_inner())
+        Ok(call(request, deadline, |r| {
+            self.0.record_activity_task_started(r)
+        })
+        .await?
+        .into_inner())
     }
 }
 
@@ -79,14 +85,22 @@ pub fn poll_response(
         workflow_id: data.workflow_id.clone(),
         run_id: data.run_id.clone(),
         scheduled_event_id: data.scheduled_event_id,
-        activity_type: attrs.activity_type.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+        activity_type: attrs
+            .activity_type
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_default(),
         activity_id: attrs.activity_id.clone(),
         attempt: started.attempt,
         clock: started.clock,
         version: started.version,
         start_version: started.start_version,
         component_ref: data.component_ref.clone(),
-        activity_attempt_stamp: if data.component_ref.is_empty() { 0 } else { data.stamp },
+        activity_attempt_stamp: if data.component_ref.is_empty() {
+            0
+        } else {
+            data.stamp
+        },
         ..Default::default()
     };
     Ok(PollActivityTaskQueueResponse {
@@ -152,10 +166,15 @@ mod tests {
         };
         let (mut task, _reply) = Task::for_sync_match(info, None);
         task.dispatch_revision = 9;
-        let poll = PollActivityTaskQueueRequest { identity: "poller".into(), ..Default::default() };
+        let poll = PollActivityTaskQueueRequest {
+            identity: "poller".into(),
+            ..Default::default()
+        };
         let history = HistoryRpc(std::sync::Arc::new(Peer));
         let before = Instant::now();
-        let result = history.record_activity_task_started(&task, poll, vec![LimiterRef::default()], None).await;
+        let result = history
+            .record_activity_task_started(&task, poll, vec![LimiterRef::default()], None)
+            .await;
         assert_eq!(result.unwrap_err().code(), tonic::Code::DeadlineExceeded);
         assert_eq!(before.elapsed(), Duration::from_secs(1));
     }
