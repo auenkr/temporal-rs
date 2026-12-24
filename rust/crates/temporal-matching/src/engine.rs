@@ -693,7 +693,8 @@ impl QueueHost for Manager {
         let info = task
             .event_data()
             .ok_or_else(|| Error::internal("missing task event"))?;
-        let route = self.route(&info_in_backlog(info, backlog), None)?;
+        let info_in_backlog = info_in_backlog(info, backlog);
+        let route = self.route(&info_in_backlog, None).await?;
         if let Some(spool) = &route.queues.spool
             && spool.to_deployment() != backlog.to_deployment()
         {

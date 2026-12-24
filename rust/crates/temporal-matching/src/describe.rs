@@ -274,7 +274,7 @@ impl Engine {
             ));
         }
         let (manager, _) = self.load(&root).await?;
-        let data = manager.user_data.user_data()?;
+        let data = manager.user_data.latest_user_data().await?;
         let no_rules = VersioningData::default();
         let rules = data
             .as_ref()

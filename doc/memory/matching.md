@@ -270,14 +270,19 @@ readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such t
 next lease. Use the final owner's draining signal, then check the count and reopen with both
 implementations to verify that neither receives tasks.
 
+The draining signal does not hide lost tasks: the test first waits until every task that was written
+has been delivered, and only then for the signal. Repeats are expected only when an owner is replaced
+before its acks are persisted. So the test fails if one owner delivers a task twice, or if a task is
+repeated while draining.
+
 ## Shared clients and registration
 
 Use Shared.matching() for the raw matching client and Shared.clients.history() with the history
 retry policy. Shared owns shutdown. The server factory accepts the visibility manager used for
 new deployment counts. Incomplete updates must reuse the original ExecuteMultiOperation request
 so a retry on another partition cannot start a second logical update. The Go worker runs the
-deployment workflow. A real deployment registration against that worker remains an integration
-test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
+deployment workflow. Go's functional tests (deployment and versioning) register against it with
+Matching in Rust and History in Go; registration against a Rust History is not tested yet. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
 
 ## Matching transport
 
@@ -467,6 +472,22 @@ children once it is loaded (`force_load.rs`, `ForceLoadAllChildPartitions` in Go
 version of Rust Matching (99bba969) did not. After a restart of Matching with 45 tasks on 30 queues, not
 all workflows were complete after about five minutes (run 51539907736); with Go Matching all were. With
 the fix, Rust passed the same test three times (run 51543347636).
+The eval `restart_matching_with_backlog` covers this: one task on each of 24 queues, a restart of
+Matching, and all workflows must complete within 45 s, less than a poll waits at a wrong partition.
+
+The eval `lose_frontend_while_polling` covers polls whose client is gone: it kills the Frontend while
+12 workflow and 12 activity polls wait, some of them forwarded to the root partition. Afterwards a single
+live poller has to get each task within 5 s, for both task types. A lost poller would keep a task until
+its timeout of 20 s.
+
+## Requests wait for a user data write
+
+Go holds the lock of the user data during a write, which takes about 100 ms. So a task, a query or a fetch
+by another partition that comes meanwhile waits and sees the new data. Rust answered with the old data at
+first, so a task that was added right after `SetWorkerDeploymentCurrentVersion` had returned did not know
+the new current version. Go's functional tests `TestPinnedCaN_*` failed by that ("expected
+targetWorkerDeploymentVersionChanged=true"). Requests now read with `UserDataManager::latest_user_data`,
+which waits for the write; use `user_data` only in background jobs and callbacks.
 
 ## Rows of completed tasks that stay
 
