@@ -1,0 +1,130 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/operatorservice/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+)
+
+// A real poller receives the HTTP request through Matching. Echo the payload
+// it received rather than constructing a fresh copy of the expected result.
+func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string) ([]nexusHTTPResult, error) {
+	queue := "echo/" + uuid.NewString()
+	name := "echo-" + uuid.NewString()
+	created, err := op.CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+		Spec: &nexuspb.EndpointSpec{Name: name, Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{
+			Worker: &nexuspb.EndpointTarget_Worker{Namespace: ns, TaskQueue: queue},
+		}}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	ep := created.GetEndpoint()
+	direct := "/namespaces/" + ns + "/task-queues/" + url.PathEscape(queue) + "/nexus-services/"
+	byID := "/nexus/endpoints/" + ep.Id + "/services/"
+	var results []nexusHTTPResult
+	for _, trial := range []struct{ prefix, suffix, kind, content, body, encoding string }{
+		{direct, "", "echo", "application/json", `{"hello":"world"}`, "json/plain"},
+		{byID, "", "echo", "application/octet-stream", "\x00\xffecho", "binary/plain"},
+		{direct, "", "async", "application/json", "null", "json/plain"},
+		{byID, "/cancel", "cancel", "", "", ""},
+		{direct, "", "error", "application/json", "42", "json/plain"},
+	} {
+		call, cancel := context.WithTimeout(ctx, 25*time.Second)
+		req, err := http.NewRequestWithContext(call, http.MethodPost, "http://127.0.0.1:7243"+trial.prefix+"svc/echo"+trial.suffix, strings.NewReader(trial.body))
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		req.Header.Set("X-Echo", "present")
+		req.Header.Set("Nexus-Request-Id", "request-id")
+		if trial.kind == "cancel" {
+			req.Header.Set("Nexus-Operation-Token", "async-token")
+		} else {
+			req.Header.Set("Content-Type", trial.content)
+			req.Header.Set("Nexus-Callback-Test", "callback-value")
+		}
+		done := make(chan error, 1)
+		go func() {
+			task, err := wf.PollNexusTaskQueue(call, &workflowservice.PollNexusTaskQueueRequest{
+				Namespace: ns, Identity: "http-echo", TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
+			})
+			if err != nil {
+				done <- err
+				return
+			}
+			input := task.GetRequest()
+			expectedEndpoint := ""
+			if trial.prefix == byID {
+				expectedEndpoint = name
+			}
+			if input.GetEndpoint() != expectedEndpoint || input.GetHeader()["x-echo"] != "present" {
+				done <- fmt.Errorf("unexpected endpoint or headers: %v", input)
+				return
+			}
+			reply := &nexuspb.Response{}
+			if trial.kind == "cancel" {
+				if input.GetCancelOperation().GetOperationToken() != "async-token" {
+					done <- fmt.Errorf("unexpected cancel: %v", input)
+					return
+				}
+				reply.Variant = &nexuspb.Response_CancelOperation{CancelOperation: &nexuspb.CancelOperationResponse{}}
+			} else {
+				start := input.GetStartOperation()
+				if start.GetService() != "svc" || start.GetOperation() != "echo" || start.GetRequestId() != "request-id" ||
+					start.GetCallbackHeader()["test"] != "callback-value" || string(start.GetPayload().GetMetadata()["encoding"]) != trial.encoding || string(start.GetPayload().GetData()) != trial.body {
+					done <- fmt.Errorf("unexpected start: %v", input)
+					return
+				}
+				if trial.kind == "error" {
+					_, err = wf.RespondNexusTaskFailed(call, &workflowservice.RespondNexusTaskFailedRequest{
+						Namespace: ns, Identity: "http-echo", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId,
+						Error: &nexuspb.HandlerError{ErrorType: "BAD_REQUEST", Failure: &nexuspb.Failure{Message: "rejected input"}},
+					})
+					done <- err
+					return
+				}
+				out := &nexuspb.StartOperationResponse{Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+					SyncSuccess: &nexuspb.StartOperationResponse_Sync{Payload: start.Payload},
+				}}
+				if trial.kind == "async" {
+					out.Variant = &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "async-token"}}
+				}
+				reply.Variant = &nexuspb.Response_StartOperation{StartOperation: out}
+			}
+			_, err = wf.RespondNexusTaskCompleted(call, &workflowservice.RespondNexusTaskCompletedRequest{
+				Namespace: ns, Identity: "http-echo", TaskToken: task.TaskToken, PollerGroupId: task.PollerGroupId, Response: reply,
+			})
+			done <- err
+		}()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("dispatch %s: %v, poll %v", trial.kind, err, <-done)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		fmt.Printf("Nexus dispatch %s %d %v %q\n", trial.kind, resp.StatusCode, resp.Header, body)
+		pollErr := <-done
+		cancel()
+		if err != nil || pollErr != nil {
+			return nil, fmt.Errorf("dispatch %s: %v, poll %v", trial.kind, err, pollErr)
+		}
+		if trial.kind == "echo" && (resp.StatusCode != 200 || string(body) != trial.body) {
+			return nil, fmt.Errorf("echo response %d %q", resp.StatusCode, body)
+		}
+		results = append(results, nexusHTTPResult{resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Nexus-Request-Retryable"), resp.Header.Get("Nexus-Operation-State"), string(body)})
+	}
+	_, err = op.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{Id: ep.Id, Version: ep.Version})
+	return results, err
+}

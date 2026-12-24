@@ -58,6 +58,7 @@ func namespaceSmoke() (err error) {
 	var goNexus []nexusHTTPResult
 	var pending []httpCompletion
 	var goCompletion []nexusHTTPResult
+	var goDispatch []nexusHTTPResult
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
@@ -133,6 +134,10 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return err
 				}
+				goDispatch, err = dispatchHTTP(ctx, client, operatorservice.NewOperatorServiceClient(conn), goName)
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
@@ -155,6 +160,15 @@ func namespaceSmoke() (err error) {
 				for index, result := range completion {
 					if result != goCompletion[index] {
 						return fmt.Errorf("callback %d Go %+v Rust %+v", index, goCompletion[index], result)
+					}
+				}
+				dispatch, err := dispatchHTTP(ctx, client, operatorservice.NewOperatorServiceClient(conn), goName)
+				if err != nil {
+					return err
+				}
+				for index, result := range dispatch {
+					if result != goDispatch[index] {
+						return fmt.Errorf("dispatch %d Go %+v Rust %+v", index, goDispatch[index], result)
 					}
 				}
 				deployment, err = deploymentSmoke(ctx, client, deploymentName)
