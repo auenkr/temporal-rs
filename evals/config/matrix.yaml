@@ -1,0 +1,4 @@
+# A delete waits for the transfer checkpoint covering CloseExecution. Leave room
+# for the next exponential retry within the same 45s deadline on Go and Rust.
+history.transferProcessorUpdateAckInterval:
+  - value: 10s
