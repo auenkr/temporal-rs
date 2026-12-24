@@ -432,6 +432,7 @@ async fn go_cluster() {
     })
     .await;
     // All hosts of the cluster have to notice it.
+    sleep(Duration::from_secs(10)).await;
 
     let names = {
         let namespace_id = namespace_id.clone();
