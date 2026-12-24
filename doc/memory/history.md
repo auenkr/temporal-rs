@@ -971,3 +971,16 @@ to another task queue, update completion callbacks.
   Rust took over got connection refused on port 7234 (51581163973). Probe the same
   run through Frontend after each swap before sending a mutation. The poll checks
   and state assertions still execute once.
+
+### Verified after merging History main 322ae5ed
+
+Both M6 branches tested the same commit, 764687e0. GitHub Actions passed:
+
+- 51583747911, CI including Clippy, 435 History tests (five ignored in the
+  ordinary run), Go harness checks and the production service matrix.
+- 51583752879, 3,005 mutable-state cases against Go, and 51583757762, Go to
+  Rust to Go workflow and callback CHASM snapshots.
+- 51585794579, pause_handoff, and 51585799302, reset_handoff, including public
+  descriptions across changes of History host.
+
+The matrix does not imply coverage of the unimplemented RPCs and commands above.
