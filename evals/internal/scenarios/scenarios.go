@@ -305,12 +305,29 @@ func namespaceRateLimit(ctx context.Context, e *Env) error {
 	if admitted < namespaceBurst || admitted > limit {
 		return fmt.Errorf("%d requests admitted, want %d to %d", admitted, namespaceBurst, limit)
 	}
-	// A token comes back every 50 ms, so a single attempt may get one.
+	// The server repeats a failed change after about 200 ms, when four tokens are back. So other requests
+	// must take the tokens all the time.
+	floodCtx, stop := context.WithCancel(ctx)
+	flood := make(chan error, 1)
+	go func() {
+		for floodCtx.Err() == nil {
+			if _, err := exhaustNamespaceLimit(floodCtx, e); err != nil && floodCtx.Err() == nil {
+				flood <- err
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		flood <- nil
+	}()
+	err = limitedSearchAttribute(ctx, e)
+	stop()
+	return errors.Join(err, <-flood)
+}
+
+func limitedSearchAttribute(ctx context.Context, e *Env) error {
+	// A change can still be the first to get a new token.
 	const attempts = 5
 	for i := range attempts {
-		if _, err := exhaustNamespaceLimit(ctx, e); err != nil {
-			return err
-		}
 		_, err := e.Client.OperatorService().AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
 			Namespace:        e.Namespace,
 			SearchAttributes: map[string]enumspb.IndexedValueType{fmt.Sprintf("EvalsLimit%d", i): enumspb.INDEXED_VALUE_TYPE_KEYWORD},

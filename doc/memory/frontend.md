@@ -513,7 +513,9 @@ The all-Go baseline in run 51520024863 hit that limit: with the update and alias
 `namespace_registration`, an iteration of 16 ms took six tokens, so the eighth one failed. The checks
 now are scenarios of their own that pause between iterations. The limit itself is checked by
 `namespace_rate_limit`: the size of the burst, cause, scope and message, and that adding a search
-attribute counts.
+attribute counts. Run 51533643304 showed that Go hides a single rejection there: the innermost
+interceptor repeats the handler after 200 ms if it returns Unavailable, and by then there are new
+tokens. So the scenario keeps taking the tokens while it adds the attribute.
 
 ### Production frontend integration on fde652f
 
