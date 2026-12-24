@@ -17,17 +17,15 @@ use temporal_persistence::{
     manager::{metadata, task},
     time,
     types::{
-        GetClusterMembersRequest, GetClusterMembersResponse,
-        GetNamespaceRequest as NamespaceKey, GetTasksRequest, ServiceType,
+        GetClusterMembersRequest, GetClusterMembersResponse, GetNamespaceRequest as NamespaceKey,
+        GetTasksRequest, ServiceType,
     },
 };
 use temporal_proto::temporal::{
     api::{
         namespace::v1::{NamespaceConfig, NamespaceInfo},
         operatorservice::v1::{self as operator, operator_service_server::OperatorService},
-        replication::v1::{
-            ClusterReplicationConfig, FailoverStatus, NamespaceReplicationConfig,
-        },
+        replication::v1::{ClusterReplicationConfig, FailoverStatus, NamespaceReplicationConfig},
     },
     server::api::{
         adminservice::v1::{get_namespace_request::Attributes, *},
@@ -103,9 +101,8 @@ pub struct AdminHandler {
 /// `validateAndResolveArchetypeID`.
 fn resolve_archetype(name: &str, id: u32) -> Result<u32, ServiceError> {
     if id != 0 {
-        let registered = type_id::component_name(id).ok_or_else(|| {
-            ServiceError::invalid_argument(format!("unknown archetype ID: {id}"))
-        })?;
+        let registered = type_id::component_name(id)
+            .ok_or_else(|| ServiceError::invalid_argument(format!("unknown archetype ID: {id}")))?;
         if !name.is_empty() && name != registered {
             return Err(ServiceError::invalid_argument(format!(
                 "archetype mismatch: archetypeID ({id}) does not match archetype name ({name}), registered name {registered}"
@@ -195,8 +192,9 @@ impl AdminHandler {
             request.page_size
         };
         let database = &self.parts.database;
-        let (clusters, next_page_token) =
-            database.clusters(page_size, request.next_page_token).await?;
+        let (clusters, next_page_token) = database
+            .clusters(page_size, request.next_page_token)
+            .await?;
         Ok(ListClustersResponse {
             clusters,
             next_page_token,
@@ -331,7 +329,9 @@ impl AdminHandler {
             namespace: request.namespace,
         };
         let operator = &self.parts.operator;
-        operator.add_search_attributes(context.call(request)).await?;
+        operator
+            .add_search_attributes(context.call(request))
+            .await?;
         Ok(AddSearchAttributesResponse::default())
     }
 

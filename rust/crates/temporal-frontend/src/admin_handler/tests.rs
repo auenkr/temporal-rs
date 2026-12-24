@@ -286,10 +286,21 @@ fn resolves_archetypes() {
     let workflow = type_id::workflow_archetype_id();
     let scheduler = type_id::component_id("scheduler.scheduler").unwrap();
     assert_eq!(resolve_archetype("", 0).unwrap(), workflow);
-    assert_eq!(resolve_archetype("scheduler.scheduler", 0).unwrap(), scheduler);
+    assert_eq!(
+        resolve_archetype("scheduler.scheduler", 0).unwrap(),
+        scheduler
+    );
     assert_eq!(resolve_archetype("", scheduler).unwrap(), scheduler);
-    assert_eq!(resolve_archetype("workflow.workflow", workflow).unwrap(), workflow);
-    let message = |name, id| resolve_archetype(name, id).unwrap_err().message().to_owned();
+    assert_eq!(
+        resolve_archetype("workflow.workflow", workflow).unwrap(),
+        workflow
+    );
+    let message = |name, id| {
+        resolve_archetype(name, id)
+            .unwrap_err()
+            .message()
+            .to_owned()
+    };
     assert_eq!(message("other", 0), "unknown archetype: other");
     assert_eq!(message("", 1), "unknown archetype ID: 1");
     assert_eq!(
@@ -313,7 +324,10 @@ async fn describes_clusters() {
         assert_eq!(response.persistence_store, "executions");
         assert_eq!(response.visibility_store, "first,second");
         assert_eq!(response.server_version, headers::SERVER_VERSION);
-        assert_eq!(response.membership_info.unwrap().reachable_members, ["host"]);
+        assert_eq!(
+            response.membership_info.unwrap().reachable_members,
+            ["host"]
+        );
     }
     for (page_size, used) in [(0, 100), (-1, 100), (7, 7)] {
         let request = ListClustersRequest {
@@ -379,9 +393,15 @@ async fn reads_namespaces_from_the_database() {
     assert_eq!(response.replication_config.unwrap().clusters.len(), 2);
     assert_eq!(response.config_version, 5);
     assert!(response.is_global_namespace);
-    assert_eq!(peers.sent::<(String, String)>(), ("name".into(), String::new()));
+    assert_eq!(
+        peers.sent::<(String, String)>(),
+        ("name".into(), String::new())
+    );
     get(Some(Attributes::Id("id".into()))).await.unwrap();
-    assert_eq!(peers.sent::<(String, String)>(), (String::new(), "id".into()));
+    assert_eq!(
+        peers.sent::<(String, String)>(),
+        (String::new(), "id".into())
+    );
     assert_invalid(get(None).await, "Request is nil.");
     let empty = get(Some(Attributes::Id(String::new()))).await;
     assert_invalid(empty, "Request is nil.");
@@ -461,7 +481,10 @@ async fn refreshes_tasks_and_reapplies_events() {
     result.await.unwrap();
     let sent = peers.sent::<history::RefreshWorkflowTasksRequest>();
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
-    assert_eq!(Some(sent.archetype_id), type_id::component_id("scheduler.scheduler"));
+    assert_eq!(
+        Some(sent.archetype_id),
+        type_id::component_id("scheduler.scheduler")
+    );
     assert_eq!(sent.request, Some(refresh));
 
     let reapply = ReapplyEventsRequest {
@@ -508,11 +531,20 @@ async fn checks_requests_for_raw_history() {
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
     assert_eq!(sent.request.as_ref(), Some(&valid));
 
-    assert_invalid(get(|r| r.execution = None).await, "WorkflowId is not set on request.");
+    assert_invalid(
+        get(|r| r.execution = None).await,
+        "WorkflowId is not set on request.",
+    );
     assert_invalid(get(|r| r.execution = execution("")).await, "Invalid RunId.");
-    assert_invalid(get(|r| r.execution = execution("x")).await, "Invalid RunId.");
+    assert_invalid(
+        get(|r| r.execution = execution("x")).await,
+        "Invalid RunId.",
+    );
     assert_invalid(get(|r| r.maximum_page_size = 0).await, "Invalid PageSize.");
-    assert_invalid(get(|r| r.start_event_id = 0).await, "Invalid event query range.");
+    assert_invalid(
+        get(|r| r.start_event_id = 0).await,
+        "Invalid event query range.",
+    );
     assert!(peers.is_unused());
 }
 
@@ -525,13 +557,21 @@ async fn lists_history_tasks_if_allowed() {
     };
     let (allowed, peers) = handler();
     let response = allowed.list_history_tasks(Request::new(request.clone()));
-    assert_eq!(response.await.unwrap().into_inner().next_page_token, b"next");
+    assert_eq!(
+        response.await.unwrap().into_inner().next_page_token,
+        b"next"
+    );
     let sent = peers.sent::<history::ListTasksRequest>();
     assert_eq!(sent.request.as_ref(), Some(&request));
-    let result = allowed.list_history_tasks(Request::new(Default::default())).await;
+    let result = allowed
+        .list_history_tasks(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "Task range is not set");
 
-    let setting = (keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.key(), Value::from(false));
+    let setting = (
+        keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.key(),
+        Value::from(false),
+    );
     let (disabled, peers) = handler_with(&[setting]);
     let error = disabled.list_history_tasks(Request::new(request)).await;
     let error = error.unwrap_err();
@@ -553,7 +593,10 @@ async fn describes_history_hosts_by_one_selector() {
     };
     let response = describe(1, "", None, "").await.unwrap().into_inner();
     assert_eq!(response.address, "host");
-    assert_eq!(peers.sent::<history::DescribeHistoryHostRequest>().shard_id, 1);
+    assert_eq!(
+        peers.sent::<history::DescribeHistoryHostRequest>().shard_id,
+        1
+    );
     describe(0, NAMESPACE, execution(""), "").await.unwrap();
     let sent = peers.sent::<history::DescribeHistoryHostRequest>();
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
@@ -577,7 +620,10 @@ async fn forwards_tasks_and_queues() {
     };
     handler.add_tasks(Request::new(request)).await.unwrap();
     let sent = peers.sent::<history::AddTasksRequest>();
-    assert_eq!((sent.shard_id, sent.tasks.len(), sent.tasks[0].category_id), (3, 1, 2));
+    assert_eq!(
+        (sent.shard_id, sent.tasks.len(), sent.tasks[0].category_id),
+        (3, 1, 2)
+    );
     let request = ListQueuesRequest {
         queue_type: 2,
         page_size: 10,
@@ -585,10 +631,19 @@ async fn forwards_tasks_and_queues() {
     };
     let response = handler.list_queues(Request::new(request)).await.unwrap();
     let queue = response.into_inner().queues.remove(0);
-    assert_eq!((&*queue.queue_name, queue.message_count, queue.last_message_id), ("queue", 2, 1));
+    assert_eq!(
+        (
+            &*queue.queue_name,
+            queue.message_count,
+            queue.last_message_id
+        ),
+        ("queue", 2, 1)
+    );
     let sent = peers.sent::<history::ListQueuesRequest>();
     assert_eq!((sent.queue_type, sent.page_size), (2, 10));
-    let result = handler.get_dlq_replication_messages(Request::new(Default::default())).await;
+    let result = handler
+        .get_dlq_replication_messages(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "Replication task info is not set.");
 }
 
@@ -620,19 +675,28 @@ async fn inspects_partitions() {
         namespace: NAMESPACE.into(),
         ..Default::default()
     };
-    let response = handler.describe_task_queue_partition(Request::new(request)).await;
-    assert_eq!(response.unwrap().into_inner().versions_info_internal.len(), 1);
+    let response = handler
+        .describe_task_queue_partition(Request::new(request))
+        .await;
+    assert_eq!(
+        response.unwrap().into_inner().versions_info_internal.len(),
+        1
+    );
     let sent = peers.sent::<matching::DescribeTaskQueuePartitionRequest>();
     assert_eq!(sent.namespace_id, NAMESPACE_ID);
     assert!(sent.report_stats && sent.report_pollers && sent.report_internal_task_queue_status);
-    let result = handler.describe_task_queue_partition(Request::new(Default::default())).await;
+    let result = handler
+        .describe_task_queue_partition(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "Namespace is not set on request.");
 
     let request = ForceUnloadTaskQueuePartitionRequest {
         namespace: NAMESPACE.into(),
         ..Default::default()
     };
-    let response = handler.force_unload_task_queue_partition(Request::new(request)).await;
+    let response = handler
+        .force_unload_task_queue_partition(Request::new(request))
+        .await;
     assert!(response.unwrap().into_inner().was_loaded);
     peers.sent::<matching::ForceUnloadTaskQueuePartitionRequest>();
 
@@ -642,9 +706,14 @@ async fn inspects_partitions() {
         task_queue_type: TaskQueueType::Activity.into(),
         partition_id: 2,
     };
-    let response = handler.get_task_queue_user_data(Request::new(request)).await;
+    let response = handler
+        .get_task_queue_user_data(Request::new(request))
+        .await;
     let response = response.unwrap().into_inner();
-    assert_eq!((response.version, response.user_data), (3, Some(user_data())));
+    assert_eq!(
+        (response.version, response.user_data),
+        (3, Some(user_data()))
+    );
     let sent = peers.sent::<matching::GetTaskQueueUserDataRequest>();
     assert_eq!(sent.task_queue, "/_sys/queue/2");
     assert_eq!(sent.last_known_ephemeral_data_version, -1);
