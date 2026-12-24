@@ -17,6 +17,7 @@ use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
 use temporal_frontend::operator::Operator;
 use temporal_proto::temporal::api::operatorservice::v1::operator_service_server::OperatorServiceServer;
+use tokio_util::task::TaskTracker;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic_health::{
@@ -26,6 +27,8 @@ use tonic_health::{
 
 use crate::startup::{Listener, Service, Shared};
 
+/// How long the frontend waits for matching to cancel polls when it stops.
+const CANCEL_POLLS: Duration = Duration::from_secs(1);
 const WORKFLOW: &str = "temporal.api.workflowservice.v1.WorkflowService";
 
 struct Frontend {
@@ -35,6 +38,7 @@ struct Frontend {
     health: HealthReporter,
     stores: temporal_frontend::workflow_handler::Stores,
     endpoints: Option<Arc<EndpointRegistry>>,
+    polls: TaskTracker,
 }
 
 /// Wrap all RPCs, including namespace calls, in the same interceptor chain.
@@ -47,6 +51,7 @@ pub async fn workflow_service(
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
     let endpoints = workflow.endpoint_registry().cloned();
+    let polls = workflow.poll_tasks().clone();
     let admin = Arc::new(admin::handler(shared, stores.clone())?);
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(
@@ -77,6 +82,7 @@ pub async fn workflow_service(
         health,
         stores,
         endpoints,
+        polls,
     };
     service.set_status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
@@ -129,6 +135,15 @@ impl Service for Frontend {
     }
 
     async fn stop(&self) {
+        // The server ended the open polls. Matching has to hear of it before the clients close,
+        // or it could hand tasks to them.
+        self.polls.close();
+        if tokio::time::timeout(CANCEL_POLLS, self.polls.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Stopped before all outstanding polls were canceled.");
+        }
         if let Some(endpoints) = &self.endpoints {
             endpoints.stop();
         }

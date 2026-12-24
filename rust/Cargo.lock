@@ -3493,6 +3493,7 @@ dependencies = [
  "temporal-validation",
  "temporal-worker-versioning",
  "tokio",
+ "tokio-util",
  "tonic",
  "tonic-prost",
  "tracing",

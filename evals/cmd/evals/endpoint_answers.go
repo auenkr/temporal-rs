@@ -14,8 +14,9 @@ import (
 
 // endpointAnswers creates, changes and deletes Nexus endpoints, and sends invalid requests. It leaves no
 // endpoint behind, so that both frontends can be asked in turn. Only the IDs and times of the new endpoints are
-// replaced.
-func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceClient, ns string) []standaloneAnswer {
+// replaced, and the suffix is taken from their names. Every call needs its own suffix: matching keeps the first name of
+// a renamed endpoint (nexusEndpointClient.UpdateNexusEndpoint), even after the endpoint is deleted.
+func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceClient, ns, suffix string) []standaloneAnswer {
 	const missing = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"
 	var answers []standaloneAnswer
 	created := map[string]string{}
@@ -26,6 +27,7 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 		}
 		endpoint.UrlPrefix = strings.ReplaceAll(endpoint.UrlPrefix, endpoint.Id, name)
 		endpoint.Id = name
+		endpoint.Spec.Name = strings.TrimSuffix(endpoint.Spec.Name, suffix)
 		// Whether they are set is compared.
 		for _, field := range []**timestamppb.Timestamp{&endpoint.CreatedTime, &endpoint.LastModifiedTime} {
 			if *field != nil {
@@ -39,6 +41,7 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 			for id, name := range created {
 				failure.Message = strings.ReplaceAll(failure.Message, id, name)
 			}
+			failure.Message = strings.ReplaceAll(failure.Message, suffix, "")
 			err = status.ErrorProto(failure)
 		}
 		answers = append(answers, standaloneAnswer{name, resp, err})
@@ -58,9 +61,9 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 		name string
 		spec *nexuspb.EndpointSpec
 	}{
-		{"worker", &nexuspb.EndpointSpec{Name: "eval-worker", Description: describe(10), Target: worker(ns, "queue")}},
-		{"external", &nexuspb.EndpointSpec{Name: "eval-external", Target: external("https://user@host:1/a%20b?c#d")}},
-		{"duplicate", &nexuspb.EndpointSpec{Name: "eval-worker", Target: worker(ns, "queue")}},
+		{"worker", &nexuspb.EndpointSpec{Name: "eval-worker" + suffix, Description: describe(10), Target: worker(ns, "queue")}},
+		{"external", &nexuspb.EndpointSpec{Name: "eval-external" + suffix, Target: external("https://user@host:1/a%20b?c#d")}},
+		{"duplicate", &nexuspb.EndpointSpec{Name: "eval-worker" + suffix, Target: worker(ns, "queue")}},
 		{"nothing", nil},
 		{"no target", &nexuspb.EndpointSpec{Name: "eval"}},
 		{"empty variant", &nexuspb.EndpointSpec{Name: "a", Target: &nexuspb.EndpointTarget{}}},
@@ -103,7 +106,7 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 	for _, attempt := range []string{"first", "second"} {
 		for name, id := range ids {
 			resp, err := svc.UpdateNexusEndpoint(ctx, &operatorservice.UpdateNexusEndpointRequest{
-				Id: id, Version: 1, Spec: &nexuspb.EndpointSpec{Name: "eval-updated-" + strings.ReplaceAll(name, " ", ""), Target: worker(ns, "other")},
+				Id: id, Version: 1, Spec: &nexuspb.EndpointSpec{Name: "eval-updated-" + strings.ReplaceAll(name, " ", "") + suffix, Target: worker(ns, "other")},
 			})
 			normalize(resp.GetEndpoint())
 			add(attempt+" update of endpoint "+name, resp, err)
@@ -120,8 +123,8 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 		}
 		add("list endpoints "+name, resp, err)
 	}
-	list("by name", &operatorservice.ListNexusEndpointsRequest{Name: "eval-updated-worker", PageSize: -1})
-	list("by old name", &operatorservice.ListNexusEndpointsRequest{Name: "eval-worker"})
+	list("by name", &operatorservice.ListNexusEndpointsRequest{Name: "eval-updated-worker" + suffix, PageSize: -1})
+	list("by old name", &operatorservice.ListNexusEndpointsRequest{Name: "eval-worker" + suffix})
 	list("with negative size", &operatorservice.ListNexusEndpointsRequest{PageSize: -1})
 	list("with large size", &operatorservice.ListNexusEndpointsRequest{PageSize: 1001})
 

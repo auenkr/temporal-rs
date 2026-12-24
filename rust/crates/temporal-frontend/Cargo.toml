@@ -28,6 +28,7 @@ temporal-sqlparser = { path = "../temporal-sqlparser" }
 temporal-validation = { path = "../temporal-validation" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }

@@ -22,6 +22,7 @@ use temporal_proto::temporal::{
     server::api::matchingservice::v1 as matching,
 };
 use tokio::sync::oneshot;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tonic::{Request, Response, Status};
 
 use super::{Context, MatchingService, WorkflowHandler, log_tags, versioning::Poller};
@@ -86,6 +87,8 @@ pub(super) struct Polls {
     registry: Arc<Registry>,
     callback: CallbackId,
     outstanding: Outstanding,
+    /// Open polls, and requests that cancel polls.
+    pub(super) tasks: TaskTracker,
     pub(super) block_old_versioning: Property<bool, Namespace>,
     pub(super) multi_session_workers: Property<bool, Namespace>,
     pub(super) single_session_workers: Property<bool, Namespace>,
@@ -107,6 +110,7 @@ impl Polls {
             registry,
             callback,
             outstanding,
+            tasks: TaskTracker::new(),
             block_old_versioning: keys::FRONTEND_BLOCK_OLD_VERSIONING_POLLERS.get(config),
             multi_session_workers: keys::ENABLE_MULTI_SESSION_WORKERS.get(config),
             single_session_workers: keys::ENABLE_SINGLE_SESSION_WORKERS.get(config),
@@ -127,6 +131,8 @@ impl Drop for Polls {
 struct Guard {
     outstanding: Outstanding,
     matching: Arc<dyn MatchingService>,
+    tasks: TaskTracker,
+    _open: TaskTrackerToken,
     deadline: DateTime<Utc>,
     cancel: Option<Request<matching::CancelOutstandingPollRequest>>,
     namespace_id: String,
@@ -147,7 +153,7 @@ impl Drop for Guard {
             return;
         }
         let matching = self.matching.clone();
-        runtime.spawn(async move {
+        let cancel = async move {
             let queue = cancel.get_ref().task_queue.as_ref();
             let name = queue.map_or_else(String::new, |queue| queue.name.clone());
             if let Err(error) = matching.cancel_outstanding_poll(cancel).await {
@@ -157,7 +163,8 @@ impl Drop for Guard {
                     "Failed to cancel outstanding poller."
                 );
             }
-        });
+        };
+        self.tasks.spawn_on(cancel, &runtime);
     }
 }
 
@@ -252,6 +259,8 @@ impl WorkflowHandler {
         let mut guard = Guard {
             outstanding: self.polls.outstanding.clone(),
             matching: self.matching.clone(),
+            tasks: self.polls.tasks.clone(),
+            _open: self.polls.tasks.token(),
             deadline: poll.deadline,
             cancel: Some(context.call_without_deadline(cancel)),
             namespace_id: poll.namespace_id,

@@ -59,6 +59,7 @@ use temporal_proto::temporal::{
 use temporal_validation::{
     callbacks, links, search_attributes::Translator, time_skipping, workflow::RequestValidator,
 };
+use tokio_util::task::TaskTracker;
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
 
 pub use self::visibility::Stores;
@@ -209,6 +210,12 @@ impl WorkflowHandler {
     /// Whoever runs the service must start and stop it.
     pub fn endpoint_registry(&self) -> Option<&Arc<EndpointRegistry>> {
         self.endpoint_registry.as_ref()
+    }
+
+    /// Tracks open polls and the requests that cancel them. When the service stops, these need the
+    /// connections to matching.
+    pub fn poll_tasks(&self) -> &TaskTracker {
+        &self.polls.tasks
     }
 
     pub fn stores(&self) -> &Stores {
