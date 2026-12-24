@@ -50,8 +50,12 @@ pub async fn workflow_service(
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter.accept_compressed(CompressionEncoding::Gzip))
-        .add_service(WorkflowServiceServer::new(intercepted).accept_compressed(CompressionEncoding::Gzip))
-        .add_service(admin::AdminServiceServer::new(admin).accept_compressed(CompressionEncoding::Gzip));
+        .add_service(
+            WorkflowServiceServer::new(intercepted).accept_compressed(CompressionEncoding::Gzip),
+        )
+        .add_service(
+            admin::AdminServiceServer::new(admin).accept_compressed(CompressionEncoding::Gzip),
+        );
     let service = Frontend {
         shared: shared.clone(),
         chain,
