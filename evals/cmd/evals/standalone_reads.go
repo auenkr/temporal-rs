@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	computepb "go.temporal.io/api/compute/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -154,6 +155,15 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	for _, version := range []string{"", "invalid", "missing.v1"} {
 		removed, err := svc.DeleteWorkerDeploymentVersion(ctx, &workflowservice.DeleteWorkerDeploymentVersionRequest{Namespace: ns, Version: version})
 		add("delete worker deployment version "+version, removed, err)
+	}
+	for _, validate := range []*workflowservice.ValidateWorkerDeploymentVersionComputeConfigRequest{
+		{Namespace: ns},
+		{Namespace: ns, RemoveComputeConfigScalingGroups: []string{"missing"}},
+		{Namespace: ns, ComputeConfigScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{"dry-run": {}}},
+		{Namespace: ns, DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "missing", BuildId: "v1"}},
+	} {
+		response, err := svc.ValidateWorkerDeploymentVersionComputeConfig(ctx, validate)
+		add("validate compute "+validate.String(), response, err)
 	}
 	metadata, err := svc.UpdateWorkerDeploymentVersionMetadata(ctx, &workflowservice.UpdateWorkerDeploymentVersionMetadataRequest{Namespace: ns})
 	add("empty deployment metadata update", metadata, err)

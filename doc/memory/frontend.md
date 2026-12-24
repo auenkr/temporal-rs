@@ -657,3 +657,11 @@ describe-version and then describe-wci. The controller module is
 temporalio/temporal-auto-scaled-workers at 782664acf475. Controller query
 responses use Go JSON structs under spec.scaling_group_specs. Stats requests
 route by the first sorted (queue, type) and must have a reply for every pair.
+
+Worker controller validation first updates the existing instance with
+validate-spec. On NotFound (or no version), removals and empty changes are
+invalid. New groups require workercontroller.enabled. The pinned controller
+starts a 30-second validation workflow on temporal-sys-per-ns-tq and polls
+close events for up to 35 seconds. Its scaling group updates are JSON with
+snake_case keys. Compare empty, removal, missing version and disabled cases.
+The success path on an enabled controller still needs integration coverage.

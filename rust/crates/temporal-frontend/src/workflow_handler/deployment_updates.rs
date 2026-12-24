@@ -1,4 +1,5 @@
 //! Worker deployment mutations are updates on the system workflows in the user namespace.
+mod compute;
 mod create;
 mod delete;
 mod routing;
