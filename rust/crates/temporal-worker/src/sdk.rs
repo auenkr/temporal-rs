@@ -40,7 +40,7 @@ fn decode_version(input: RawValue) -> anyhow::Result<Version> {
     Ok(Version::decode(payload.data.as_slice())?)
 }
 
-fn drainage_result(count: i64) -> RawValue {
+fn drainage_result(count: usize) -> RawValue {
     let info = VersionDrainageInfo {
         status: if count == 0 {
             VersionDrainageStatus::Drained
@@ -82,7 +82,7 @@ impl VersionActivities {
             .count_workflows(query, Default::default())
             .await
             .context("count pinned workflow executions")?;
-        Ok(drainage_result(response.count))
+        Ok(drainage_result(response.count()))
     }
 }
 

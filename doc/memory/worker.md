@@ -42,7 +42,44 @@ returns an error and should retry. `WorkerPlan` applies the per-namespace SDK de
 multiplies concurrent poller and execution limits by the local allocation. Activity rates are
 not multiplied. The Go overlay compares 5,850 placements on rings of 1 to 12 hosts.
 
-## What still needs an SDK runtime
+## SDK and polling
+
+The optional `sdk` feature uses the official Temporal Rust SDK 1.4.0 and SDK Core 0.13.
+Cargo feature unification enables vendored protox for SDK definitions. The SDK has its own
+generated API messages. Keep them on the SDK side of the boundary. Use RawValue for the
+Go SDK's binary/protobuf payload and decode the internal message with temporal-proto.
+The Rust worker uses its namespace-bound frontend client for visibility counts. The Go
+worker uses the visibility manager directly. The SDK eval routes the original Go activity's
+manager through the frontend too, so both count in the same PostgreSQL database.
+
+The eval overlays an adapter and test into the pinned server and eval command. One Go
+workflow schedules GetVersionDrainageStatus on two isolated queues. The Go SDK decodes
+both results. The test expects drained, a fresh check timestamp and no changed timestamp.
+The nonzero branch has separate Rust coverage. This does not create pinned workflows or
+test lag after a visibility update. Rust accepts binary protobuf input, not legacy JSON.
+
+The manager registers membership and namespace listeners, refreshes every ten minutes,
+subscribes to namespace worker count and options, rate limits starts and drains the old
+worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment
+is deliberately separate from the production manager until the shared queue is safe.
+
+### Per-namespace registration inventory
+
+Go registers the following on `temporal-sys-per-ns-tq`. Matching does not dispatch by
+registered type. Before polling a task kind on this queue, implement every enabled type
+of that kind and compare against Go histories. In particular, a worker that implements
+one activity cannot join the shared activity queue. External workflows are also prevented
+from targeting internal per-namespace queues by CheckInternalPerNsTaskQueueAllowed.
+
+| Component | Workflow names | Activity names |
+| --- | --- | --- |
+| Deployment | temporal-sys-worker-deployment-workflow | SyncWorkerDeploymentVersion, SyncUnversionedRamp, CheckUnversionedRampUserDataPropagation, IsVersionMissingTaskQueues, DeleteWorkerDeploymentVersion, RegisterWorkerInVersion, DescribeVersionFromWorkerDeployment, SyncDeploymentVersionUserDataFromWorkerDeployment, StartWorkerDeploymentVersionWorkflow, UpdateWorkerControllerInstanceFromDeployment, DeleteWorkerControllerInstanceFromDeployment |
+| Version | temporal-sys-worker-deployment-version-workflow | StartWorkerDeploymentWorkflow, SyncDeploymentVersionUserData, CheckWorkerDeploymentUserDataPropagation, CheckIfTaskQueuesHavePollers, GetVersionDrainageStatus, DescribeWorkerControllerInstanceStatus, UpdateWorkerControllerInstance, DeleteWorkerControllerInstance |
+| Scheduler when enabled | temporal-sys-scheduler-workflow | StartWorkflow, WatchWorkflow, CancelWorkflow, TerminateWorkflow, MigrateScheduleToChasm |
+| Batcher when enabled | temporal-sys-batch-workflow, temporal-sys-batch-workflow-protobuf | BatchActivityWithProtobuf |
+| CHASM schedule ID reservation | temporal-sys-dummy-workflow | None |
+
+## Remaining service work
 
 - `service/worker/worker.go` starts the default system worker and dedicated workflow and activity
   workers. Dedicated activities remain registered on the default worker during rolling upgrades.
