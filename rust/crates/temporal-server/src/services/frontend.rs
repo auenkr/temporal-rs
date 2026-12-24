@@ -41,11 +41,15 @@ pub async fn workflow_service(
 ) -> Box<dyn Service> {
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
-    let admin = Arc::new(admin::Admin { shared: shared.clone(), stores: stores.clone() });
+    let admin = Arc::new(admin::Admin {
+        shared: shared.clone(),
+        stores: stores.clone(),
+    });
     let admin = Intercepted::new(chain.clone(), admin);
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted))
+    let routes = Routes::new(reporter)
+        .add_service(WorkflowServiceServer::new(intercepted))
         .add_service(admin::AdminServiceServer::new(admin));
     let service = Frontend {
         shared: shared.clone(),

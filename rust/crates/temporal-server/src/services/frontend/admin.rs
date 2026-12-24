@@ -3,7 +3,9 @@ use temporal_common::{error::ServiceError, headers};
 use temporal_frontend::workflow_handler::Stores;
 use temporal_membership::ServiceName;
 use temporal_proto::temporal::server::api::{
-    adminservice::v1::{DescribeClusterRequest, DescribeClusterResponse, admin_service_server::AdminService},
+    adminservice::v1::{
+        DescribeClusterRequest, DescribeClusterResponse, admin_service_server::AdminService,
+    },
     cluster::v1::{HostInfo, MembershipInfo, RingInfo},
 };
 use tonic::{Request, Response, Status};
@@ -19,21 +21,44 @@ pub(super) struct Admin {
 
 #[tonic::async_trait]
 impl AdminService for Admin {
-    async fn describe_cluster(&self, request: Request<DescribeClusterRequest>) -> Result<Response<DescribeClusterResponse>, Status> {
+    async fn describe_cluster(
+        &self,
+        request: Request<DescribeClusterRequest>,
+    ) -> Result<Response<DescribeClusterResponse>, Status> {
         let monitor = &self.shared.monitor;
-        let reachable_members = monitor.reachable_members().map_err(|e| Status::unavailable(e.to_string()))?;
+        let reachable_members = monitor
+            .reachable_members()
+            .map_err(|e| Status::unavailable(e.to_string()))?;
         let mut rings = Vec::new();
-        for role in [ServiceName::Frontend, ServiceName::InternalFrontend, ServiceName::History, ServiceName::Matching, ServiceName::Worker] {
+        for role in [
+            ServiceName::Frontend,
+            ServiceName::InternalFrontend,
+            ServiceName::History,
+            ServiceName::Matching,
+            ServiceName::Worker,
+        ] {
             let resolver = match monitor.resolver(role) {
                 Ok(resolver) => resolver,
                 Err(_) if role == ServiceName::InternalFrontend => continue,
                 Err(e) => return Err(Status::unavailable(e.to_string())),
             };
-            let members = resolver.members().into_iter().map(|host| HostInfo { identity: host.address().to_owned() }).collect();
-            rings.push(RingInfo { role: role.as_str().into(), member_count: resolver.member_count() as i32, members });
+            let members = resolver
+                .members()
+                .into_iter()
+                .map(|host| HostInfo {
+                    identity: host.address().to_owned(),
+                })
+                .collect();
+            rings.push(RingInfo {
+                role: role.as_str().into(),
+                member_count: resolver.member_count() as i32,
+                members,
+            });
         }
         let membership_info = MembershipInfo {
-            current_host: Some(HostInfo { identity: self.shared.host.address().to_owned() }),
+            current_host: Some(HostInfo {
+                identity: self.shared.host.address().to_owned(),
+            }),
             reachable_members,
             rings,
         };
@@ -43,10 +68,22 @@ impl AdminService for Admin {
         } else {
             &request.cluster_name
         };
-        let manager = self.shared.persistence.cluster_metadata_manager().map_err(ServiceError::from)?;
-        let cluster = manager.get_cluster_metadata(name).await.map_err(ServiceError::from)?.metadata.into_message();
+        let manager = self
+            .shared
+            .persistence
+            .cluster_metadata_manager()
+            .map_err(ServiceError::from)?;
+        let cluster = manager
+            .get_cluster_metadata(name)
+            .await
+            .map_err(ServiceError::from)?
+            .metadata
+            .into_message();
         Ok(Response::new(DescribeClusterResponse {
-            supported_clients: headers::SUPPORTED_CLIENTS.iter().map(|(name, versions)| ((*name).into(), (*versions).into())).collect(),
+            supported_clients: headers::SUPPORTED_CLIENTS
+                .iter()
+                .map(|(name, versions)| ((*name).into(), (*versions).into()))
+                .collect(),
             server_version: headers::SERVER_VERSION.into(),
             membership_info: Some(membership_info),
             cluster_id: cluster.cluster_id,
