@@ -15,23 +15,34 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
-fn versioned(state: &MutableState) -> bool {
-    let info = state.execution_info();
-    !info.assigned_build_id.is_empty() || info.most_recent_worker_version_stamp.as_ref().is_some_and(|stamp| stamp.use_versioning) || state.effective_versioning_behavior() as i32 != 0
+use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
+use temporal_proto::temporal::server::api::taskqueue::v1::TaskVersionDirective;
+use temporal_worker_versioning::{capabilities, version};
+
+fn compatible_queue(use_workflow: bool, assigned: &str, workflow_queue: &str, activity_queue: &str) -> bool {
+    !use_workflow || !assigned.is_empty() || activity_queue.is_empty() || workflow_queue == activity_queue
+}
+
+fn build_directive(compatible: bool, assigned: &str, legacy: &str) -> Option<TaskVersionDirective> {
+    if !compatible {
+        return Some(capabilities::use_assignment_rules_directive());
+    }
+    let id = if assigned.is_empty() { legacy } else { assigned };
+    (!id.is_empty()).then(|| capabilities::build_id_directive(id))
 }
 
 pub(super) fn schedule(state: &mut MutableState, completed: i64, mut command: ScheduleActivityTaskCommandAttributes) -> Result<()> {
     if command.activity_id.is_empty() || command.activity_type.as_ref().is_none_or(|t| t.name.is_empty()) {
         return Err(Error::invalid_argument("Activity ID and type are required"));
     }
-    if command.session_options.as_ref().is_some_and(|options| options.placement.is_some()) || versioned(state) {
-        return Err(Error::NotPorted("versioned or session activity"));
+    if command.session_options.as_ref().is_some_and(|options| options.placement.is_some()) {
+        return Err(Error::NotPorted("session activity"));
     }
     let queue = command.task_queue.get_or_insert_default();
     if queue.name.is_empty() {
         queue.name.clone_from(&state.execution_info().task_queue);
     }
-    if command.use_workflow_build_id && queue.name != state.execution_info().task_queue {
+    if !compatible_queue(command.use_workflow_build_id, &state.execution_info().assigned_build_id, &state.execution_info().task_queue, &queue.name) {
         return Err(Error::invalid_argument("Activity with UseCompatibleVersion cannot run on different task queue."));
     }
     queue.kind = TaskQueueKind::Normal as i32;
@@ -81,10 +92,27 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(None);
         };
-        if ai.session_state.is_some() || ai.build_id_info.is_some() || versioned(state) {
-            return Err(Error::NotPorted("versioned or session activity"));
+        if ai.session_state.is_some() {
+            return Err(Error::NotPorted("session activity"));
         }
+        let info = state.execution_info();
+        let behavior = state.effective_versioning_behavior();
+        let version_directive = if behavior as i32 != 0 {
+            Some(TaskVersionDirective {
+                behavior: behavior as i32,
+                deployment_version: state.effective_deployment().as_ref().map(version::from_deployment),
+                revision_number: state.versioning_revision_number(),
+                ..Default::default()
+            })
+        } else {
+            build_directive(
+                ai.use_compatible_version || matches!(ai.build_id_info, Some(BuildIdInfo::UseWorkflowBuildIdInfo(_))),
+                &info.assigned_build_id,
+                capabilities::build_id_if_using_versioning(info.most_recent_worker_version_stamp.as_ref()),
+            )
+        };
         let request = AddActivityTaskRequest {
+            version_directive,
             namespace_id: key.namespace_id.clone(),
             execution: Some(WorkflowExecution { workflow_id: key.workflow_id.clone(), run_id: key.run_id.clone() }),
             task_queue: Some(TaskQueue { name: task_queue.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default() }),
@@ -174,5 +202,29 @@ impl WorkflowApi {
         }
         lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active,None,WriteEffects::default()).await?.release()?;
         Ok(api::RespondActivityTaskCompletedResponse::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_queue_and_directive_match_go() {
+        for (assigned,legacy) in [("",""), ("","old"), ("assigned","old")] {
+            for queue in ["", "workflow", "other"] {
+                for compatible in [true,false] {
+                    let valid = compatible_queue(compatible, assigned, "workflow", queue);
+                    assert_eq!(valid, !(compatible && assigned.is_empty() && queue == "other"));
+                    let expected = match (compatible,assigned,legacy) {
+                        (false,_,_) => Some(capabilities::use_assignment_rules_directive()),
+                        (true,"","") => None,
+                        (true,"","old") => Some(capabilities::build_id_directive("old")),
+                        _ => Some(capabilities::build_id_directive("assigned")),
+                    };
+                    assert_eq!(build_directive(compatible,assigned,legacy), expected);
+                }
+            }
+        }
     }
 }
