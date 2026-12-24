@@ -11,6 +11,7 @@ mod chasm;
 mod children;
 mod close;
 mod external;
+mod machines;
 mod options;
 mod pause;
 mod rebuild;
@@ -32,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use temporal_chasm::transition_history;
+use temporal_chasm::{hsm, transition_history};
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_persistence::version_history;
 use temporal_proto::temporal::api::common::v1::Payload;
@@ -237,6 +238,11 @@ pub struct MutableState {
     reset_state_updated: bool,
     /// IDs of the changed `update_infos`.
     updated_updates: BTreeSet<String>,
+    machine_changes: hsm::Changes,
+    /// A machine was deleted for another cluster.
+    machine_deleted: bool,
+    /// An event of a machine needs a workflow task.
+    machine_workflow_task: bool,
     insert_tasks: BTreeMap<Category, Vec<Task>>,
     /// Timers that are no longer needed. They would do nothing if they fired.
     best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
@@ -316,6 +322,9 @@ impl MutableState {
             workflow_task_updated: false,
             reset_state_updated: false,
             updated_updates: BTreeSet::new(),
+            machine_changes: hsm::Changes::default(),
+            machine_deleted: false,
+            machine_workflow_task: false,
             insert_tasks: BTreeMap::new(),
             best_effort_delete_tasks: BTreeMap::new(),
             workflow_close_attempted: false,
@@ -736,6 +745,7 @@ impl MutableState {
             || self.workflow_task_updated
             || self.reset_state_updated
             || !self.updated_updates.is_empty()
+            || self.machine_changes.is_dirty()
     }
 
     fn check_mutability(&self, action: &str) -> Result<()> {
@@ -818,10 +828,6 @@ fn history_builder(
 /// Parts of a record that would be ignored, and therefore lost or never executed.
 fn check_ported(record: &WorkflowMutableState) -> Result<()> {
     let info = &record.execution_info;
-    let mut machines = info.sub_state_machines_by_type.values();
-    if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
-        return Err(Error::NotPorted("a run with state machines (HSM)"));
-    }
     if info.time_skipping_info.is_some() {
         return Err(Error::NotPorted("a run with time skipping"));
     }

@@ -194,6 +194,24 @@ fn child_mut<'a>(machines: &'a mut Machines, key: &Key) -> Result<&'a mut StateM
         .ok_or_else(|| Error::NotFound(key.clone()))
 }
 
+/// The machine at a path, which is added without data if only its parent exists. Also returns
+/// whether it is new. This is for changes that another cluster made.
+pub fn node_or_insert<'a>(
+    machines: &'a mut Machines,
+    path: &[Key],
+) -> Result<(&'a mut StateMachineNode, bool), Error> {
+    let (key, parents) = path.split_last().ok_or(Error::IncompatibleType)?;
+    check_registered(&key.machine_type)?;
+    let siblings = match parents {
+        [] => machines,
+        _ => &mut node_mut(machines, parents)?.children,
+    };
+    let siblings = siblings.entry(key.machine_type.clone()).or_default();
+    let siblings = &mut siblings.machines_by_id;
+    let is_new = !siblings.contains_key(&key.id);
+    Ok((siblings.entry(key.id.clone()).or_default(), is_new))
+}
+
 /// `MachineData`: the data of the machine at a path.
 pub fn data<M: Machine>(machines: &Machines, path: &[Key]) -> Result<M, Error> {
     let node = node(machines, path)?;

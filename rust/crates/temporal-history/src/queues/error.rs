@@ -1,5 +1,6 @@
 //! Errors of task executors.
 
+use temporal_chasm::hsm;
 use temporal_chasm::transition_history::StalenessError;
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
@@ -111,6 +112,7 @@ impl TaskError {
             | Self::History(
                 Error::Stale(StalenessError::StaleState(_))
                 | Error::Deserialization(_)
+                | Error::Machine(hsm::Error::NotRegistered(_))
                 | Error::NotPorted(_),
             ) => true,
             Self::DestinationDown { source, .. } => {
@@ -208,6 +210,10 @@ impl TaskError {
             Self::History(Error::ObsoleteDispatchBuildId(_)) => {
                 "serviceerror.ObsoleteDispatchBuildId"
             }
+            Self::History(Error::Machine(hsm::Error::NotRegistered(_))) => {
+                "hsm.notRegisteredError"
+            }
+            Self::History(Error::Machine(_)) => "errors.errorString",
             // Go has no such errors.
             Self::History(Error::NamespaceNotLoaded(_)) => "NamespaceNotLoaded",
             Self::History(Error::NotPorted(_)) => "NotPorted",

@@ -88,6 +88,8 @@ impl HistoryHandler {
             Error::Persistence(P::Timeout(msg)) => Status::deadline_exceeded(msg),
             Error::Persistence(e) => ServiceError::from(e).into(),
             Error::NotPorted(msg) => Status::unimplemented(msg),
+            // Go returns plain errors here.
+            Error::Machine(e) => Status::unknown(e.to_string()),
             other => Status::internal(other.to_string()),
         }
     }
