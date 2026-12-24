@@ -316,3 +316,17 @@ possible timeout, not an observed sequence for that run.
 Dispatch Evals with scenario=queue_executors for a focused comparison using the
 original 30 s interval. The full matrix checkpoints the transfer queue about three
 times as often, which also increases checkpoint writes and can advance cleanup.
+
+### Default interval reproduction, 51569669117
+
+At 521a0e6f the Go baseline and each of the three single swaps passed 20/20
+queue_executors iterations. The first Rust Frontend + Rust History iteration failed.
+In rust_frontend_history-logs/02-history-rust.log all four shards were acquired at
+11:32:50.774–.777 UTC. Close transfer task 1048641 for run
+5e4e02fb-48c1-43f3-a0fc-77858b4dae95 had no queue checkpoint (state=None)
+at 11:32:51.407, 11:32:55.849, 11:33:01.572, 11:33:10.911 and 11:33:24.081.
+That last observation is 32.674 s after the first and 33.3 s after startup,
+within the 34.5 s jitter bound. The next delay is at least 0.8 × 3 × 1.5^5 =
+18.225 s, so the earliest possible retry was 11:33:42.306. Job 159384976005
+reported the 45 s timeout at 11:33:36.424. This confirms the missed retry window
+for this reproduction. The log does not report the exact checkpoint completion time.
