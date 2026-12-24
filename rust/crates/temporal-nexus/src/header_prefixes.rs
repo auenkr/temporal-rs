@@ -24,7 +24,10 @@ pub fn matches<'a>(header: &'a BTreeMap<String, String>, prefixes: &'a [String])
 
 /// The keys of all matches in order, each once.
 pub fn keys<'a>(matches: &[Match<'a>]) -> Vec<&'a str> {
-    let keys: BTreeSet<_> = matches.iter().flat_map(|m| m.keys.iter().copied()).collect();
+    let keys: BTreeSet<_> = matches
+        .iter()
+        .flat_map(|m| m.keys.iter().copied())
+        .collect();
     keys.into_iter().collect()
 }
 
@@ -38,7 +41,11 @@ mod tests {
         let header = BTreeMap::from(header);
         let prefixes = ["b", "x", "a-", "a-1"].map(str::to_owned);
         let found = matches(&header, &prefixes);
-        let expected = [("b", vec!["b-1"]), ("a-", vec!["a-1", "a-2"]), ("a-1", vec!["a-1"])];
+        let expected = [
+            ("b", vec!["b-1"]),
+            ("a-", vec!["a-1", "a-2"]),
+            ("a-1", vec!["a-1"]),
+        ];
         assert_eq!(found, expected.map(|(prefix, keys)| Match { prefix, keys }));
         assert_eq!(keys(&found), ["a-1", "a-2", "b-1"]);
         assert!(matches(&header, &[]).is_empty());
