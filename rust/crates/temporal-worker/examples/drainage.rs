@@ -24,13 +24,13 @@ async fn main() -> anyhow::Result<()> {
     let shutdown = async {
         tokio::signal::ctrl_c().await?;
         stop.cancel();
-        Ok::<_,anyhow::Error>(())
+        Ok::<_, anyhow::Error>(())
     };
-    let workflow = temporal_worker::reservation::run(connection,&namespace,&queue,stop.clone());
+    let workflow = temporal_worker::reservation::run(connection, &namespace, &queue, stop.clone());
     let activity = async {
         activities.run_until(stop.cancelled()).await?;
-        Ok::<_,anyhow::Error>(())
+        Ok::<_, anyhow::Error>(())
     };
-    tokio::try_join!(workflow,activity,shutdown)?;
+    tokio::try_join!(workflow, activity, shutdown)?;
     Ok(())
 }
