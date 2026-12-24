@@ -500,4 +500,5 @@ queue and unknown protobuf fields on both execution columns, execution stats
 and the version history item. This complements the older manager-only
 TestRustUnknownFields. It runs in the persistence matrix on SQLite, PostgreSQL
 and MySQL. The test shard only supplies a local clock and cluster identity.
-It rejects transactions that would need event or task allocation.
+The signal request advances LastRunningClock even without a history batch.
+The fixture reserves one clock ID in the shard range and rejects emitted tasks or events.

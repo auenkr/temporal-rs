@@ -1,5 +1,5 @@
 //! Go writes and reads the database. Rust performs a metadata-only mutable
-//! state transaction, so no task IDs or history branch allocation are needed.
+//! state transaction, which allocates one ID for the last running clock.
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -16,7 +16,7 @@ use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
 use temporal_proto::temporal::server::api::persistence::v1::{NamespaceDetail, NamespaceInfo};
 
-struct LocalShard(i32);
+struct LocalShard(i32, i64);
 
 impl Shard for LocalShard {
     fn now(&self) -> Time {
@@ -24,10 +24,10 @@ impl Shard for LocalShard {
     }
 
     fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>> {
-        if count == 0 {
-            Ok(Vec::new())
-        } else {
-            Err(Error::internal("unexpected history batch"))
+        match count {
+            0 => Ok(Vec::new()),
+            1 => Ok(vec![self.1]),
+            _ => Err(Error::internal("unexpected history batch")),
         }
     }
 
@@ -38,7 +38,7 @@ impl Shard for LocalShard {
     fn current_vector_clock(&self) -> VectorClock {
         VectorClock {
             shard_id: self.0,
-            clock: 1,
+            clock: self.1,
             cluster_id: 1,
         }
     }
@@ -96,9 +96,10 @@ pub async fn modify(
         false,
         0,
     ));
+    let clock = range_id << temporal_history::shard::RANGE_SIZE_BITS;
     let change = || -> Result<_> {
         let mut state = MutableState::from_record(
-            Arc::new(LocalShard(key.shard_id)),
+            Arc::new(LocalShard(key.shard_id, clock)),
             Settings::default(),
             namespace.clone(),
             response.state,

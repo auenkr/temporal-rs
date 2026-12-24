@@ -69,6 +69,7 @@ func TestRustHistoryMutableStateRoundTrip(t *testing.T) {
 	require.Equal(t, before.DBRecordVersion+1, after.DBRecordVersion)
 	require.Equal(t, before.State.NextEventId, after.State.NextEventId)
 	require.Equal(t, "rust-sticky", after.State.ExecutionInfo.StickyTaskQueue)
+	require.Greater(t, after.State.ExecutionInfo.LastRunningClock, before.State.ExecutionInfo.LastRunningClock)
 	require.Equal(t, "original", after.State.ExecutionInfo.TaskQueue)
 	require.ElementsMatch(t, []string{"go-request", "rust-request"}, after.State.SignalRequestedIds)
 	requireSameMessage(t, before.State.ExecutionInfo.VersionHistories, after.State.ExecutionInfo.VersionHistories)
