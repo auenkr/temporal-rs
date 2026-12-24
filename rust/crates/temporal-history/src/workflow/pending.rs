@@ -4,13 +4,15 @@
 //! The approximate size decides when an execution is terminated for being too large and is reported
 //! to clients, so it is counted exactly like Go does, including where Go's count drifts.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message;
+use temporal_chasm::transition_history::compare;
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::persistence::v1::{
-    ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo,
+    ActivityInfo, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo, VersionedTransition,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
@@ -113,10 +115,30 @@ impl<K: Ord, V> Tracked<K, V> {
         }
     }
 
+    /// Changes all items to write, without counting them as another change.
+    fn change_updated(&mut self, mut change: impl FnMut(&mut V)) {
+        for key in &self.updated {
+            if let Some(item) = self.items.get_mut(key) {
+                change(item);
+            }
+        }
+    }
+
     fn clear_changes(&mut self) {
         self.updated.clear();
         self.user_data_updated.clear();
         self.deleted.clear();
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> Tracked<K, V> {
+    /// The items to write and those to delete.
+    pub fn changes(&self) -> (BTreeMap<K, Stored<V>>, BTreeSet<K>) {
+        let updated = self
+            .updated()
+            .map(|(key, item)| (key.clone(), item.clone()))
+            .collect();
+        (updated, self.deleted.clone())
     }
 }
 
@@ -149,6 +171,24 @@ impl<K: PendingKey, V: Message> Tracked<K, V> {
         Some((growth, result))
     }
 
+    /// Puts an item of another cluster in the place of ours, and returns the growth.
+    fn replace(&mut self, key: K, value: V) -> i64 {
+        let item_size = |size| key.size() + size;
+        let before = self.items.get(&key).map(stored_size);
+        let growth = item_size(size_of(&value)) - before.map_or(0, item_size);
+        self.items.insert(key.clone(), Stored::new(value));
+        self.updated.insert(key);
+        growth
+    }
+
+    /// The items that the other cluster does not have.
+    fn missing_in(&self, others: &BTreeMap<K, V>) -> Vec<K> {
+        let keys = self.items.keys();
+        keys.filter(|key| !others.contains_key(key))
+            .cloned()
+            .collect()
+    }
+
     /// Marks the item as deleted even if it does not exist. Go then only logs the inconsistency,
     /// so that the execution can go on.
     fn remove(&mut self, key: &K) -> Option<(i64, Stored<V>)> {
@@ -172,6 +212,34 @@ pub struct SignalRequests {
     pub ids: BTreeSet<String>,
     pub updated: BTreeSet<String>,
     pub deleted: BTreeSet<String>,
+}
+
+/// Pending items of the same run in another cluster.
+#[derive(Clone, Debug, Default)]
+pub struct SyncedItems {
+    pub activities: BTreeMap<i64, ActivityInfo>,
+    pub timers: BTreeMap<String, TimerInfo>,
+    pub children: BTreeMap<i64, ChildExecutionInfo>,
+    pub request_cancels: BTreeMap<i64, RequestCancelInfo>,
+    pub signals: BTreeMap<i64, SignalInfo>,
+}
+
+impl SyncedItems {
+    /// Removes the items that are already up to date.
+    fn retain_changed(&mut self, pending: &Pending) {
+        macro_rules! retain_changed {
+            ($($field:ident),*) => {
+                $(self.$field.retain(|key, item| {
+                    pending.$field.items.get(key).is_none_or(|current| {
+                        let current = &current.last_update_versioned_transition;
+                        let incoming = &item.last_update_versioned_transition;
+                        compare(current.as_ref(), incoming.as_ref()) != Ordering::Equal
+                    })
+                });)*
+            };
+        }
+        retain_changed!(activities, timers, children, request_cancels, signals);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -265,6 +333,11 @@ impl Pending {
         self.activity_failure_size
     }
 
+    /// Counts a change of an activity twice, where Go does so.
+    pub fn repeat_growth(&mut self, growth: i64) {
+        self.size += growth;
+    }
+
     /// Forgets what changed, after a transaction.
     pub fn clear_changes(&mut self) {
         self.activities.clear_changes();
@@ -278,6 +351,36 @@ impl Pending {
         self.released_limiters.clear();
     }
 
+    /// Records the state transition that changed items for other clusters. Like Go, does not count
+    /// it in the size.
+    pub fn stamp_transition(&mut self, transition: VersionedTransition) {
+        let transition = Some(transition);
+        self.activities
+            .stamp_user_data_updates(|ai| ai.last_update_versioned_transition = transition);
+        self.timers
+            .stamp_user_data_updates(|timer| timer.last_update_versioned_transition = transition);
+        self.children
+            .stamp_user_data_updates(|child| child.last_update_versioned_transition = transition);
+        self.request_cancels
+            .stamp_user_data_updates(|info| info.last_update_versioned_transition = transition);
+        self.signals
+            .stamp_user_data_updates(|info| info.last_update_versioned_transition = transition);
+    }
+
+    /// Marks the last transition of the items to write as unknown.
+    pub fn clear_transitions(&mut self) {
+        self.activities
+            .change_updated(|ai| ai.last_update_versioned_transition = None);
+        self.timers
+            .change_updated(|timer| timer.last_update_versioned_transition = None);
+        self.children
+            .change_updated(|child| child.last_update_versioned_transition = None);
+        self.request_cancels
+            .change_updated(|info| info.last_update_versioned_transition = None);
+        self.signals
+            .change_updated(|info| info.last_update_versioned_transition = None);
+    }
+
     /// Whether anything changed that other clusters must see.
     pub fn is_user_data_dirty(&self) -> bool {
         self.activities.is_user_data_dirty()
@@ -285,8 +388,69 @@ impl Pending {
             || self.children.is_user_data_dirty()
             || self.request_cancels.is_user_data_dirty()
             || self.signals.is_user_data_dirty()
-            || !self.signal_requests.updated.is_empty()
-            || !self.signal_requests.deleted.is_empty()
+            || self.are_signal_requests_dirty()
+    }
+
+    pub fn are_signal_requests_dirty(&self) -> bool {
+        !self.signal_requests.updated.is_empty() || !self.signal_requests.deleted.is_empty()
+    }
+
+    /// Takes over the items of another cluster, and with a snapshot also deletes all others.
+    /// `timer_status` tells which timer tasks of an activity are still valid.
+    pub fn sync(
+        &mut self,
+        mut items: SyncedItems,
+        is_snapshot: bool,
+        timer_status: impl Fn(Option<&ActivityInfo>, &ActivityInfo) -> i32,
+    ) {
+        if is_snapshot {
+            for id in self.activities.missing_in(&items.activities) {
+                self.delete_activity(id);
+            }
+            for id in self.timers.missing_in(&items.timers) {
+                self.delete_timer(&id);
+            }
+            for id in self.children.missing_in(&items.children) {
+                self.delete_child(id);
+            }
+            for id in self.request_cancels.missing_in(&items.request_cancels) {
+                self.delete_request_cancel(id);
+            }
+            for id in self.signals.missing_in(&items.signals) {
+                self.delete_signal(id);
+            }
+        }
+        items.retain_changed(self);
+        for (id, mut ai) in items.activities {
+            let current = self.activity(id);
+            ai.timer_task_status = timer_status(current, &ai);
+            let failure = |ai: &ActivityInfo| failure_size(ai.retry_last_failure.as_ref());
+            self.activity_failure_size += failure(&ai) - current.map_or(0, failure);
+            self.activity_ids
+                .insert(ai.activity_id.clone(), ai.scheduled_event_id);
+            self.size += self.activities.replace(id, ai);
+            self.activities.user_data_updated.insert(id);
+        }
+        for (id, mut timer) in items.timers {
+            timer.task_status = i64::from(timer_task_status::NONE);
+            self.timer_ids
+                .insert(timer.started_event_id, timer.timer_id.clone());
+            self.size += self.timers.replace(id.clone(), timer);
+            self.timers.user_data_updated.insert(id);
+        }
+        for (id, mut child) in items.children {
+            // The clock of a shard in this cluster.
+            if let Some(current) = self.children.items.get(&id) {
+                child.clock = current.clock;
+            }
+            self.size += self.children.replace(id, child);
+        }
+        for (id, info) in items.request_cancels {
+            self.size += self.request_cancels.replace(id, info);
+        }
+        for (id, info) in items.signals {
+            self.size += self.signals.replace(id, info);
+        }
     }
 
     // Activities

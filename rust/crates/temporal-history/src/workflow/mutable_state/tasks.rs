@@ -41,7 +41,7 @@ impl MutableState {
         self.insert_tasks.entry(category).or_default().push(task);
     }
 
-    fn new_task(&self, visibility_time: Time, kind: TaskKind) -> Task {
+    pub(super) fn new_task(&self, visibility_time: Time, kind: TaskKind) -> Task {
         Task::new(self.workflow_key(), visibility_time, kind)
     }
 

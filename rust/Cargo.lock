@@ -1513,6 +1513,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1757,10 +1766,13 @@ version = "0.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
 dependencies = [
+ "base64 0.22.1",
  "logos",
  "miette",
  "prost",
  "prost-types",
+ "serde",
+ "serde-value",
 ]
 
 [[package]]
@@ -2291,6 +2303,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float",
+ "serde",
+]
+
+[[package]]
 name = "serde_core"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2771,6 +2793,7 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "temporal-common",
  "temporal-proto",
  "thiserror",
 ]
@@ -2864,10 +2887,13 @@ dependencies = [
  "serde",
  "temporal-chasm",
  "temporal-common",
+ "temporal-namespace",
  "temporal-proto",
+ "temporal-worker-versioning",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2934,19 +2960,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-nexus"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "prost",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-proto",
+]
+
+[[package]]
 name = "temporal-persistence"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "prost",
+ "prost-reflect",
  "prost-types",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-proto",
  "thiserror",
  "tokio",
  "tracing",
@@ -2965,7 +3008,18 @@ dependencies = [
  "temporal-common",
  "temporal-config",
  "temporal-persistence",
+ "temporal-proto",
  "tokio",
+]
+
+[[package]]
+name = "temporal-persistence-visibility-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "temporal-persistence",
+ "temporal-proto",
 ]
 
 [[package]]
@@ -3024,6 +3078,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-sqlparser"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "temporal-streambatcher"
 version = "0.1.0"
 dependencies = [
@@ -3049,6 +3110,26 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-validation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-nexus",
+ "temporal-proto",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,51 @@
+# Compares temporal-validation and temporal-nexus with the pinned Go server on generated requests.
+name: Validation
+
+on:
+  push:
+    branches: [main, "worker/m5-*"]
+    paths:
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-dynamicconfig/**
+      - rust/crates/temporal-namespace/**
+      - rust/crates/temporal-nexus/**
+      - rust/crates/temporal-validation/**
+      - .github/workflows/validation.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Build the reference program
+        run: rust/crates/temporal-validation/reference/build.sh "$RUNNER_TEMP/validationref"
+      - name: Generate requests
+        run: |
+          # The seed changes with each run. It is in the log, to repeat a failure.
+          echo "seed $GITHUB_RUN_ID"
+          "$RUNNER_TEMP/validationref" "$GITHUB_RUN_ID" 40000 > "$RUNNER_TEMP/cases.jsonl"
+          wc -l "$RUNNER_TEMP/cases.jsonl"
+      - name: Compare
+        working-directory: rust
+        env:
+          VALIDATION_REFERENCE: ${{ runner.temp }}/cases.jsonl
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --package temporal-validation --test go_compat -- --ignored --nocapture
