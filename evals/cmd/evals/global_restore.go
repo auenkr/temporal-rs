@@ -726,7 +726,12 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
-	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
+	starter := previous.workflow
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		// Isolate History convergence from the independent Frontend start cache.
+		starter = target.workflow
+	}
+	_, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
 	}
@@ -735,7 +740,7 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 			return fmt.Errorf("event %d has version %d, want %d", event.EventId, event.Version, version)
 		}
 	}
-	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
+	fmt.Printf("started on %s and completed five events at version %d\n", target.name, version)
 	return nil
 }
 
