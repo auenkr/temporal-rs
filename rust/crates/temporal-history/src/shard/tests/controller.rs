@@ -25,7 +25,9 @@ impl Ring {
 
 impl ServiceResolver for Ring {
     fn lookup(&self, _: &str) -> Result<HostInfo, ResolverError> {
-        lock(&self.owner).clone().ok_or(ResolverError::InsufficientHosts)
+        lock(&self.owner)
+            .clone()
+            .ok_or(ResolverError::InsufficientHosts)
     }
 
     fn lookup_n(&self, _: &str, n: usize) -> Vec<HostInfo> {
@@ -90,7 +92,12 @@ async fn membership_events_acquire_then_release_shards() {
     .unwrap()
     .unwrap();
     assert_eq!(*count.borrow(), Some(4));
-    let mut ids: Vec<_> = host.engines.all().iter().map(|engine| engine.shard_id).collect();
+    let mut ids: Vec<_> = host
+        .engines
+        .all()
+        .iter()
+        .map(|engine| engine.shard_id)
+        .collect();
     ids.sort_unstable();
     assert_eq!(ids, [1, 2, 3, 4]);
     let shard = controller.shard(SHARD).unwrap();
@@ -116,12 +123,14 @@ async fn empty_ring_does_not_signal_readiness_and_shutdown_wakes_waiters() {
     let controller = controller(&host, ring.clone());
     controller.acquire_shards().await;
     assert_eq!(*controller.shard_count().borrow(), Some(0));
-    assert!(tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        controller.initial_shards_acquired(),
-    )
-    .await
-    .is_err());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            controller.initial_shards_acquired(),
+        )
+        .await
+        .is_err()
+    );
     controller.stop().await;
     assert!(controller.initial_shards_acquired().await.is_err());
     ring.assign("local");

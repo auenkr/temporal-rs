@@ -22,7 +22,9 @@ fn read(shard: &ShardImpl, store: &FakeStore, seen: &mut Seen) {
         let watermark = shard.queue_exclusive_high_read_watermark(category);
         let keys = store.keys(category).into_iter();
         let range = shard.range_id();
-        let keys = keys.filter(|key| *key < watermark && (key.task_id >> 5) <= range).collect();
+        let keys = keys
+            .filter(|key| *key < watermark && (key.task_id >> 5) <= range)
+            .collect();
         seen.reads.push((category, watermark, range, keys));
     }
 }
@@ -97,7 +99,9 @@ async fn queues_miss_no_tasks() {
         assert!(total >= seen.written, "seed {seed}: a written task is gone");
         for (category, watermark, range, keys) in &seen.reads {
             let stored = store.keys(*category).into_iter();
-            let below: BTreeSet<_> = stored.filter(|key| key < watermark && (key.task_id >> 5) <= *range).collect();
+            let below: BTreeSet<_> = stored
+                .filter(|key| key < watermark && (key.task_id >> 5) <= *range)
+                .collect();
             assert_eq!(
                 &below, keys,
                 "seed {seed}: {category} tasks below {watermark:?}"

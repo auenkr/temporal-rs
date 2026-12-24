@@ -145,9 +145,20 @@ async fn unknown_result_renews_the_range() {
             .await
             .unwrap();
         let keys = host.store.keys(Category::TRANSFER);
-        assert_eq!(keys.len(), 1 + usize::from(applied) + usize::from(second.is_ok()));
-        assert_eq!(keys.iter().filter(|key| range_of(**key) == RANGE + 1).count(), usize::from(applied));
-        assert!(keys.iter().all(|key| matches!(range_of(*key) - RANGE, 1 | 2)));
+        assert_eq!(
+            keys.len(),
+            1 + usize::from(applied) + usize::from(second.is_ok())
+        );
+        assert_eq!(
+            keys.iter()
+                .filter(|key| range_of(**key) == RANGE + 1)
+                .count(),
+            usize::from(applied)
+        );
+        assert!(
+            keys.iter()
+                .all(|key| matches!(range_of(*key) - RANGE, 1 | 2))
+        );
         assert_eq!(range_of(*keys.last().unwrap()), RANGE + 2);
     }
 }
@@ -570,9 +581,11 @@ fn append_raw(previous: i64, transaction_id: i64) -> AppendRawHistoryNodesReques
         is_new_branch: false,
         info: String::new(),
         branch_token: new_history_branch(key(LOCAL_NS).run_id, None, Vec::new()),
-        history: temporal_persistence::serialization::encode(&temporal_proto::temporal::api::history::v1::History {
-            events: events().into_iter().map(Stored::into_message).collect(),
-        }),
+        history: temporal_persistence::serialization::encode(
+            &temporal_proto::temporal::api::history::v1::History {
+                events: events().into_iter().map(Stored::into_message).collect(),
+            },
+        ),
         prev_transaction_id: previous,
         transaction_id,
         node_id: 5,

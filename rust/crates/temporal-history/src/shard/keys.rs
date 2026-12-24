@@ -472,15 +472,27 @@ mod tests {
             let [at, requested, timer, id, assigned, pending, committed]: [i64; 7] =
                 serde_json::from_str(line).unwrap();
             let now = Time::from_timestamp_nanos(at);
-            let category = if timer == 1 { Category::TIMER } else { Category::TRANSFER };
+            let category = if timer == 1 {
+                Category::TIMER
+            } else {
+                Category::TRANSFER
+            };
             let mut tasks = map([task(category, Time::from_timestamp_nanos(requested))]);
             let write = keys.assign_and_track(now, &mut [&mut tasks]).unwrap();
             let task = &tasks[&category][0];
             assert_eq!(task.task_id, id, "case {index}");
-            assert_eq!(task.visibility_time.timestamp_nanos_opt(), Some(assigned), "case {index}");
+            assert_eq!(
+                task.visibility_time.timestamp_nanos_opt(),
+                Some(assigned),
+                "case {index}"
+            );
             let watermark = |keys: &mut TaskKeys| {
                 let key = keys.exclusive_reader_high_watermark(category, now, SHIFT);
-                if timer == 1 { key.fire_time.timestamp_nanos_opt().unwrap() } else { key.task_id }
+                if timer == 1 {
+                    key.fire_time.timestamp_nanos_opt().unwrap()
+                } else {
+                    key.task_id
+                }
             };
             assert_eq!(watermark(&mut keys), pending, "pending case {index}");
             keys.complete(write, true);
