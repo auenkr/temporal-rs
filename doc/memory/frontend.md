@@ -486,3 +486,15 @@ unrelated CHASM changes inherited by the prototype. The follow-up Operator
 and local UpdateNamespace changes are separate. Evals 51515880627 passed
 all 14 scenarios for that follow-up on e94569a, including the additional
 metadata and alias checks. Neither result establishes a pass for a new SHA.
+
+### Worker payload contract
+
+CheckBatchWire reads history from the service, requires json/protobuf on
+WorkflowExecutionStarted and binary/protobuf on ActivityTaskScheduled,
+decodes both with the pinned Go SDK and compares namespace ID, operation
+type and request. The worker supplies retry and heartbeat defaults on the
+outer input. The upserted batch_operation_stats memo must be json/plain
+and contain both NumSuccess and NumFailure even when failure count is zero.
+Use scenarios.CheckBatchWire(ctx, cli, job, count) after completion in
+the worker CLI eval. The frontend fallback reads the first start payload
+when the complete explicit execution list could not fit in memo.

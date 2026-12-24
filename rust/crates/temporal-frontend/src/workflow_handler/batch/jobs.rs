@@ -154,25 +154,23 @@ fn input_targets(
             "batch operation history does not start with workflow execution started",
         ));
     };
-    let input = start
-        .input
-        .and_then(|p| p.payloads.into_iter().next())
-        .ok_or_else(|| internal("missing batch workflow input"))?;
-    let decoded: BatchOperationInput =
-        match input.metadata.get(payload::ENCODING).map(|v| v.as_ref()) {
-            Some(enc) if enc == payload::encoding::PROTO.as_bytes() => {
-                BatchOperationInput::decode(input.data.as_ref()).map_err(internal)?
-            }
-            Some(enc) if enc == payload::encoding::PROTO_JSON.as_bytes() => {
-                json::decode(&input.data, false)?
-            }
-            _ => return Err(internal("unsupported batch workflow input encoding")),
-        };
-    Ok(targets(
-        &decoded
-            .request
-            .ok_or_else(|| internal("missing batch request"))?,
-    ))
+    let Some(input) = start.input.and_then(|p| p.payloads.into_iter().next()) else { return Ok(Vec::new()); };
+    let decoded = decode_input(&input)?;
+    Ok(decoded.request.as_ref().map(targets).unwrap_or_default())
+}
+
+fn decode_input(input: &Payload) -> Result<BatchOperationInput, ServiceError> {
+    let error = |message: String| internal(format!("payload item 0: {message}"));
+    if input.metadata.is_empty() { return Err(error(payload::PayloadError::NoMetadata.to_string())); }
+    let encoding = input.metadata.get(payload::ENCODING).ok_or_else(|| error(payload::PayloadError::NoEncoding.to_string()))?;
+    match String::from_utf8_lossy(encoding).as_ref() {
+        payload::encoding::NIL => Ok(Default::default()),
+        payload::encoding::PROTO => BatchOperationInput::decode(input.data.as_ref()).map_err(|e| error(format!("unable to decode: {e}"))),
+        payload::encoding::PROTO_JSON if input.data.as_ref() == b"null" => Ok(Default::default()),
+        payload::encoding::PROTO_JSON => json::decode(&input.data, false).map_err(|e| error(format!("unable to decode: {e}"))),
+        payload::encoding::BINARY => Err(error("type *batch.BatchOperationInput: type is not *[]byte".into())),
+        other => Err(error(payload::PayloadError::UnsupportedEncoding(other.into()).to_string())),
+    }
 }
 
 impl WorkflowHandler {
@@ -333,5 +331,26 @@ impl WorkflowHandler {
             complete_operation_count: progress.success_count,
             failure_operation_count: progress.error_count,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_metadata_never_falls_back_to_protobuf() {
+        let mut p = Payload::default();
+        assert_eq!(decode_input(&p).unwrap_err().message(), "payload item 0: metadata is not set");
+        p.metadata.insert(payload::MESSAGE_TYPE.into(), "batch".into());
+        assert_eq!(decode_input(&p).unwrap_err().message(), "payload item 0: payload encoding metadata is not set");
+        p.metadata.insert(payload::ENCODING.into(), "other".into());
+        assert_eq!(decode_input(&p).unwrap_err().message(), "payload item 0: encoding other: payload encoding is not supported");
+        for encoding in [payload::encoding::PROTO, payload::encoding::PROTO_JSON] {
+            p.metadata.insert(payload::ENCODING.into(),encoding.into());
+            p.data = vec![0xff].into();
+            assert!(decode_input(&p).unwrap_err().message().starts_with("payload item 0: unable to decode:"));
+        }
+        assert_eq!(decode_input(&payload::nil()).unwrap(),BatchOperationInput::default());
     }
 }
