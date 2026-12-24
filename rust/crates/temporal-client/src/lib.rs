@@ -27,9 +27,9 @@ mod streams;
 #[cfg(test)]
 mod testing;
 
-pub use bean::{Bean, ClientBean, RemoteFrontend};
+pub use bean::{Bean, ClientBean};
 pub use direct::DirectClient;
-pub use factory::{ClientFactory, Factory};
+pub use factory::{ClientFactory, Factory, FrontendClient};
 pub use metered::{Metered, Role};
 pub use pool::Connect;
 pub use retryable::Retryable;

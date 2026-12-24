@@ -117,6 +117,29 @@ async fn fails_fast_and_recovers() {
 }
 
 #[tokio::test]
+async fn retries_at_once_when_asked() {
+    let server = Server::start(None).await;
+    let address = server.address;
+    server.stop().await;
+    let connection = connect(Target::Host(address.to_string()));
+    // Until the delay is at least two seconds.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        check(&connection).await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let server = Server::start_at(address, None).await;
+    let mut attempts = 0;
+    while server.count() == 0 {
+        connection.reset_connect_backoff();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = check(&connection).await;
+        attempts += 1;
+        assert!(attempts < 30);
+    }
+}
+
+#[tokio::test]
 async fn closes() {
     let server = Server::start(None).await;
     let connection = connect(Target::Host(server.address.to_string()));
