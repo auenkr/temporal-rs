@@ -472,7 +472,7 @@ fn nanos(time: DateTime<Utc>) -> i64 {
 /// One effect of a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Line {
-    Node(String, ProtoNode),
+    Node(String, Box<ProtoNode>),
     Deleted(String),
     State(i32, i32),
     Prune(Option<i64>),
@@ -527,7 +527,8 @@ fn parse(recorded: &str) -> Vec<Step> {
         let parts: Vec<_> = rest.split(' ').collect();
         let line = match (kind, &parts[..]) {
             ("node", &[path, node]) => {
-                Line::Node(string(path), ProtoNode::decode(&bytes(node)[..]).unwrap())
+                let node = ProtoNode::decode(&bytes(node)[..]).unwrap();
+                Line::Node(string(path), Box::new(node))
             }
             ("deleted", &[path]) => Line::Deleted(string(path)),
             ("state", &[state, status]) => {
@@ -554,16 +555,14 @@ fn parse(recorded: &str) -> Vec<Step> {
     steps
 }
 
-pub(crate) fn node_lines(
-    nodes: &BTreeMap<String, ChasmNode>,
-) -> impl Iterator<Item = Line> + '_ {
+pub(crate) fn node_lines(nodes: &BTreeMap<String, ChasmNode>) -> impl Iterator<Item = Line> + '_ {
     nodes.iter().map(|(path, node)| {
         Line::Node(
             path.clone(),
-            ProtoNode {
+            Box::new(ProtoNode {
                 metadata: Some(node.metadata.clone().into_message()),
                 data: node.data.clone().map(Into::into),
-            },
+            }),
         )
     })
 }
@@ -638,7 +637,8 @@ impl Execution {
             path: path.iter().map(|&name| name.into()).collect(),
             ..Default::default()
         };
-        self.tree.update(&mut self.backend, &reference, intent, update)
+        self.tree
+            .update(&mut self.backend, &reference, intent, update)
     }
 
     fn root(&mut self, update: impl FnOnce(&mut MutableContext<'_>, Handle<Root>) -> Result<()>) {
@@ -656,7 +656,9 @@ impl Execution {
     }
 
     fn run_due(&mut self, time: DateTime<Utc>) -> usize {
-        self.tree.run_due_pure_tasks(&mut self.backend, time).unwrap()
+        self.tree
+            .run_due_pure_tasks(&mut self.backend, time)
+            .unwrap()
     }
 
     fn try_close(&mut self) -> Result<Mutation> {

@@ -168,9 +168,9 @@ pub fn process_update_callbacks(
     this: Handle<Workflow>,
     update_id: &String,
 ) -> Result<(), ServiceError> {
-    let update = ctx.item(this, UPDATES, update_id)?.ok_or_else(|| {
-        ServiceError::not_found(format!("update with ID {update_id} not found"))
-    })?;
+    let update = ctx
+        .item(this, UPDATES, update_id)?
+        .ok_or_else(|| ServiceError::not_found(format!("update with ID {update_id} not found")))?;
     callback::schedule_completion_callbacks(ctx, update)
 }
 
@@ -373,9 +373,7 @@ pub fn has_incoming_signal(
     this: Handle<Workflow>,
     request_id: &String,
 ) -> Result<bool, ServiceError> {
-    Ok(ctx
-        .data_item(this, INCOMING_SIGNALS, request_id)?
-        .is_some())
+    Ok(ctx.data_item(this, INCOMING_SIGNALS, request_id)?.is_some())
 }
 
 /// `AddIncomingSignalEvent`: records the event of a signal, which can be a buffered one. Does nothing if

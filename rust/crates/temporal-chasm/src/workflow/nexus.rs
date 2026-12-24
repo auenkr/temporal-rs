@@ -247,8 +247,7 @@ fn new_event(event_type: EventType, attributes: Attributes) -> HistoryEvent {
 }
 
 fn pack<T: Name>(data: &T) -> Result<Any, ServiceError> {
-    Any::from_msg(data)
-        .map_err(|error| internal(format!("failed to marshal parent data: {error}")))
+    Any::from_msg(data).map_err(|error| internal(format!("failed to marshal parent data: {error}")))
 }
 
 fn unpack<T: Name + Default>(data: Option<&Any>, what: &str) -> Result<T, ServiceError> {
@@ -265,10 +264,7 @@ pub fn parent_data(
     ctx: &Context<'_>,
     operation: Handle<Operation>,
 ) -> Result<NexusOperationParentData, ServiceError> {
-    unpack(
-        ctx.data(operation)?.parent_data.as_ref(),
-        "nexus operation",
-    )
+    unpack(ctx.data(operation)?.parent_data.as_ref(), "nexus operation")
 }
 
 /// The IDs of the events that scheduled the operation and requested its cancellation.

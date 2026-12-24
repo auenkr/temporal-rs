@@ -232,8 +232,16 @@ fn callbacks_are_retried_until_they_are_delivered() {
     assert!((800..=1000).contains(&delay), "{delay}");
 
     // The callback still waits.
-    assert_eq!(test.tree.run_due_pure_tasks(&mut test.backend, now).unwrap(), 0);
-    let run = test.tree.run_due_pure_tasks(&mut test.backend, next).unwrap();
+    assert_eq!(
+        test.tree
+            .run_due_pure_tasks(&mut test.backend, now)
+            .unwrap(),
+        0
+    );
+    let run = test
+        .tree
+        .run_due_pure_tasks(&mut test.backend, next)
+        .unwrap();
     assert_eq!(run, 1);
     assert_eq!(test.close(), (vec!["http://address:666".into()], 0));
     let state = test.state("request-0");
