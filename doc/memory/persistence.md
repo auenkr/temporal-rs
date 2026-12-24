@@ -19,7 +19,7 @@ modes described under [Tests](#tests).
 | Queue v1 (namespace replication) | tested | tested | tested | not ported |
 | Queue v2 (history task DLQ) | tested | tested | tested | not ported |
 | Nexus endpoints | tested | tested | tested | not ported |
-| Visibility | not ported | not ported | not ported | not applicable |
+| Visibility | tested | tested | tested | not applicable |
 
 The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported and tested on
 the three SQL databases, see `TestRustManagers`. Not run: the tests of Go's history task queue manager that
@@ -27,7 +27,8 @@ use a failing store or call blob deserialization directly.
 
 `TestRustTaskQueueKeys` shows that Go and Rust put a task queue into the same row (farm hash).
 
-Not ported: all visibility stores including Elasticsearch, Cassandra.
+Not ported: Cassandra. Visibility in Elasticsearch and OpenSearch is on the branch `wip/m3-elasticsearch`;
+until it lands, a server with such a store fails at start.
 
 ## Design
 
@@ -158,6 +159,25 @@ Configuration (`sql/config.rs`):
 - PostgreSQL `require` with a CA file verifies the CA, like libpq.
 - SQLite in memory, or with `setup=true`, installs the schema from `go/schema`.
 
+## Visibility
+
+Crate `temporal-persistence-visibility`; the SQL parser of Go's query language is `temporal-sqlparser`.
+Services call `new_manager`, which also makes the pair of managers for dual writes. The caller passes the
+search attribute types and mappers, the namespaces and the CHASM registry (`store::ChasmRegistry`; the
+adapter to the real registry is missing). `chasm_visibility_manager.go` is not ported, it belongs to CHASM.
+
+Differences from Go:
+
+- A query with `UNION` fails with `InvalidArgument`. Go has a nil pointer panic, reported as `Internal`.
+- Integers in search attributes are read exactly. Go reads JSON numbers as floating point and loses
+  precision above 2^53.
+- One `Manager` has the rate limits, metrics and logs of Go's three wrappers.
+- With dual writes the first error is returned and the other one is logged.
+- Shadow reads run for at most 30 seconds.
+
+Page tokens contain the time of the first page (`QueryTime`), which is what `NOW()` means on later pages.
+Both implementations read tokens of the other.
+
 ## Tests
 
 Workflow `.github/workflows/persistence.yml`, one job per database. The lock workflow does not start it:
@@ -175,6 +195,9 @@ Go's test helpers from `go/schema`.
   one winner, and both sides must win some rounds.
 - When two writers create the same workflow and neither saw a current execution, the loser gets
   `Unavailable` with the database's duplicate key error. This is Go's behaviour; Rust copies it.
+
+- `TestRustVisibility` runs Go's visibility suite with each routing. `TestRustVisibilityQueries` sends about
+  170 queries, valid and invalid, to both managers and compares all pages, counts and errors.
 
 Skipped, with reasons:
 
