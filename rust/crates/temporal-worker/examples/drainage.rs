@@ -5,12 +5,31 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_sdk::Runtime;
 use tonic::{Request, Response, Status, transport::Channel};
+use temporal_proto::temporal::server::api::historyservice::v1::{self as history, history_service_server::HistoryService, history_service_client::HistoryServiceClient};
+
+struct EvalHistory(HistoryServiceClient<Channel>);
+
+#[tonic::async_trait]
+impl HistoryService for EvalHistory {
+    async fn request_cancel_workflow_execution(&self,req:Request<history::RequestCancelWorkflowExecutionRequest>)->Result<Response<history::RequestCancelWorkflowExecutionResponse>,Status>{
+        self.0.clone().request_cancel_workflow_execution(req).await
+    }
+    async fn terminate_workflow_execution(&self,req:Request<history::TerminateWorkflowExecutionRequest>)->Result<Response<history::TerminateWorkflowExecutionResponse>,Status>{
+        self.0.clone().terminate_workflow_execution(req).await
+    }
+    async fn poll_mutable_state(&self,req:Request<history::PollMutableStateRequest>)->Result<Response<history::PollMutableStateResponse>,Status>{
+        self.0.clone().poll_mutable_state(req).await
+    }
+}
 
 // The eval cluster runs a single Go matching process.
 struct EvalMatching(MatchingServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl MatchingService for EvalMatching {
+    async fn sync_deployment_user_data(&self,request:Request<matching::SyncDeploymentUserDataRequest>)->Result<Response<matching::SyncDeploymentUserDataResponse>,Status>{
+        self.0.clone().sync_deployment_user_data(request).await
+    }
     async fn describe_task_queue(
         &self,
         request: Request<matching::DescribeTaskQueueRequest>,
@@ -48,6 +67,10 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::new(connection.clone(), options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
     let matching = temporal_worker::sdk::NamespaceMatching {
+        history:std::sync::Arc::new(EvalHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)),
+        max_blob_size:2*1024*1024,
+        start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
+        local_sleep:std::time::Duration::from_secs(5),
         frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?,
         batch_rps: 50.0,
         batch_concurrency: 5,

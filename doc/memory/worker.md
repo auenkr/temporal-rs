@@ -209,3 +209,19 @@ SDK Core can evict a workflow with WorkflowExecutionEnding after a successful
 terminal command, or CacheMiss when a restarted process receives partial
 history. Acknowledge those evictions and discard local state. Nondeterminism
 and workflow activation failures still fail the replay check.
+
+### Scheduler and deployment activities
+
+Go's two deployment user-data writers have distinct request shapes. The
+version activity uses the version's deployment name, sends both forms of
+forget, and propagates routing and version upserts. The deployment activity
+uses the outer deployment name and only the original operation. Both
+wait for every RPC and retain the maximum version per queue.
+
+Scheduler cancellation and termination send only the workflow ID in the
+target and use the original run ID as FirstExecutionRunId. Watch polls
+history directly. It follows retry and continue-as-new runs, treats paused
+as running, and only fetches the close event after history reports closure.
+The close result allowance leaves 1024 bytes for the record. Start overrides
+the input namespace with the registered namespace. This is activity support
+only. The stateful scheduler workflow and CHASM migration remain separate.
