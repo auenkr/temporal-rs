@@ -13,7 +13,7 @@ import (
 // Send an empty HealthCheckRequest. Standard gRPC clients normalize the
 // authority, so use a framer to distinguish absent and explicitly empty values.
 func authorityProbe(address string, authorities []string, contentType string, host bool) (bool, error) {
-	conn, err := net.DialTimeout("tcp", cluster.address, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
 		return false, err
 	}
