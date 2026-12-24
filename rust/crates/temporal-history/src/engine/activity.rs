@@ -11,7 +11,6 @@ use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttri
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
 use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
 use temporal_proto::temporal::api::history::v1::ActivityTaskCompletedEventAttributes;
-use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
