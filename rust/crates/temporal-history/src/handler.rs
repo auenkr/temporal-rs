@@ -1,0 +1,106 @@
+//! History RPC dispatch. The shard owns one workflow cache and one queue
+//! engine. Dropping the engine on shard shutdown also drops its cached runs.
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use temporal_common::error::ServiceError;
+use temporal_persistence::PersistenceError;
+use temporal_proto::temporal::server::api::historyservice::v1::*;
+use tonic::{Request, Response, Status};
+
+use crate::engine::WorkflowApi;
+use crate::error::{Error, Result};
+use crate::shard::{Controller, Engine, EngineFactory, ShardContext, ShardImplFactory, TaskMap};
+
+/// Wrap the configured queue factory at service startup. Its notifications
+/// and shutdown semantics remain unchanged.
+pub struct WorkflowEngineFactory<F> {
+    pub queues: Arc<dyn EngineFactory>,
+    pub workflows: F,
+}
+
+struct WorkflowEngine {
+    queues: Arc<dyn Engine>,
+    api: WorkflowApi,
+}
+
+#[async_trait]
+impl<F> EngineFactory for WorkflowEngineFactory<F>
+where
+    F: Fn(&Arc<dyn ShardContext>) -> WorkflowApi + Send + Sync,
+{
+    async fn create_engine(&self, shard: Arc<dyn ShardContext>) -> Arc<dyn Engine> {
+        let api = (self.workflows)(&shard);
+        let queues = self.queues.create_engine(shard).await;
+        Arc::new(WorkflowEngine { queues, api })
+    }
+}
+
+#[async_trait]
+impl Engine for WorkflowEngine {
+    fn workflows(&self) -> Option<&WorkflowApi> {
+        Some(&self.api)
+    }
+
+    fn notify_new_tasks(&self, tasks: &TaskMap) {
+        self.queues.notify_new_tasks(tasks);
+    }
+
+    async fn stop(&self) {
+        self.queues.stop().await;
+    }
+}
+
+pub struct HistoryHandler {
+    pub controller: Arc<Controller<ShardImplFactory>>,
+    pub current_host: String,
+    pub owner: Box<dyn Fn(i32) -> Option<String> + Send + Sync>,
+}
+
+impl HistoryHandler {
+    async fn engine(&self, namespace: &str, workflow: &str) -> Result<Arc<dyn Engine>> {
+        self.controller.shard_of_workflow(namespace, workflow)?.engine().await
+    }
+
+    fn status(&self, error: Error) -> Status {
+        use PersistenceError as P;
+        match error {
+            Error::Service(e) => e.into(),
+            Error::Persistence(P::ShardOwnershipLost { shard_id, .. }) => {
+                let owner = if shard_id > 0 { (self.owner)(shard_id) } else { None };
+                ServiceError::shard_ownership_lost(&owner.unwrap_or_default(), &self.current_host).into()
+            }
+            Error::Persistence(P::AppendHistoryTimeout(msg) | P::WorkflowConditionFailed { msg, .. }) => Status::unavailable(msg),
+            Error::Persistence(P::CurrentWorkflowConditionFailed(e)) => Status::unavailable(e.msg),
+            Error::Persistence(P::TransactionSizeLimit(msg)) => Status::invalid_argument(msg),
+            Error::Persistence(P::Timeout(msg)) => Status::deadline_exceeded(msg),
+            Error::Persistence(e) => ServiceError::from(e).into(),
+            Error::NotPorted(msg) => Status::unimplemented(msg),
+            other => Status::internal(other.to_string()),
+        }
+    }
+}
+
+// Expand before async_trait so that the generated methods share the same
+// lifetime transformation as the generated HistoryService trait.
+macro_rules! workflow_methods {
+    ($($method:ident $request:ident $response:ident $execution:ident),+ $(,)?) => {
+        #[async_trait]
+        impl history_service_server::HistoryService for HistoryHandler {
+            $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
+                let input = request.into_inner();
+                let execution = input.$execution.as_ref().ok_or_else(|| Status::invalid_argument("Missing workflow execution."))?;
+                let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
+            })+
+        }
+    };
+}
+
+workflow_methods! {
+    is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,
+    is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution,
+    reset_sticky_task_queue ResetStickyTaskQueueRequest ResetStickyTaskQueueResponse execution,
+    remove_signal_mutable_state RemoveSignalMutableStateRequest RemoveSignalMutableStateResponse workflow_execution,
+}

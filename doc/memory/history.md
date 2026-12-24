@@ -511,8 +511,9 @@ triggers an ownership check if cluster and shard IDs both match. For an
 implicit current run which has closed, reread the pointer under its own lock.
 Go returns a retryable error when that pointer moved. ResetStickyTaskQueue
 changes the cache only. RemoveSignalMutableState commits an active mutation.
-Standalone activity component validation, queue engine wiring and gRPC
-registration remain open.
+Standalone activity component validation and server startup
+registration remain open. HistoryHandler implements four tonic HistoryService methods.
+WorkflowEngineFactory wraps the existing queue factory and forwards notifications and shutdown.
 
 In the shard fake, a failed conditional update goes through the execution
 manager's trim_history_node path. Its read_history_branch needs an empty

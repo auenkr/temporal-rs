@@ -1454,3 +1454,45 @@ async fn cache_round_trip_preserves_future_fields() {
     assert!(fresh.state().is_none());
     fresh.release().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
+    use crate::engine::WorkflowApi;
+    use crate::handler::WorkflowEngineFactory;
+    use crate::workflow::cache::Cache;
+    use temporal_proto::temporal::api::common::v1::WorkflowExecution;
+    use temporal_proto::temporal::server::api::historyservice::v1::IsWorkflowTaskValidRequest;
+
+    let host = Host::with(FakeStore::new(), |services| {
+        services.engine_factory = Arc::new(WorkflowEngineFactory {
+            queues: services.engine_factory.clone(),
+            workflows: |shard: &Arc<dyn ShardContext>| {
+                WorkflowApi::new(shard, Cache::new(shard.shard_id(), 8, Duration::HOUR), |_| Default::default())
+            },
+        });
+    }).await;
+    let shard = host.shard().await;
+    let engine = shard.engine().await.unwrap();
+    let api = engine.workflows().unwrap();
+    let run = key(LOCAL_NS);
+    let mut clock = shard.current_vector_clock();
+    clock.clock += 1;
+    let mut request = IsWorkflowTaskValidRequest {
+        namespace_id: run.namespace_id,
+        execution: Some(WorkflowExecution { workflow_id: run.workflow_id, run_id: run.run_id }),
+        clock: Some(clock),
+        scheduled_event_id: 5,
+        stamp: 0,
+    };
+    let result = api.is_workflow_task_valid(request.clone()).await;
+    assert_eq!(result, Err(Error::invalid_argument("invalid task token")));
+    assert_eq!(host.store.count("assert_shard_ownership"), 1);
+
+    clock.cluster_id += 1;
+    request.clock = Some(clock);
+    let result = api.is_workflow_task_valid(request).await;
+    assert!(matches!(result, Err(Error::Persistence(PersistenceError::NotFound(_)))));
+    assert_eq!(host.store.count("assert_shard_ownership"), 1);
+    shard.add_tasks(add_request([transfer_task()])).await.unwrap();
+    assert_eq!(host.engines.last().take().len(), 1);
+}
