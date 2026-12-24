@@ -8,3 +8,5 @@ frontend.namespaceRestoreConvergenceWait:
   - value: 45s
 system.enableNamespaceNotActiveAutoForwarding:
   - value: true
+history.ReplicationStreamSendEmptyTaskDuration:
+  - value: 5s

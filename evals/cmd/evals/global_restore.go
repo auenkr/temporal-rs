@@ -19,6 +19,7 @@ import (
 	replicationpb "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -225,25 +226,6 @@ func globalRestore() (err error) {
 		})
 		if err != nil {
 			return fmt.Errorf("connect %s: %w", pair[0].name, err)
-		}
-	}
-	// A new remote reader starts at the current high watermark. Wait until
-	// every active Go History shard has opened its sender before writing.
-	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "go" || mode == "matching" {
-		if err := awaitRestore(ctx, "all four Go History senders started", func(context.Context) error {
-			logs, err := os.ReadFile(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", "active-peers.log"))
-			if err != nil {
-				return err
-			}
-			for shard := 1; shard <= 4; shard++ {
-				if !strings.Contains(string(logs), fmt.Sprintf(`"msg":"StreamSender started.","shard-id":%d,`, shard)) {
-					return fmt.Errorf("waiting for sender on shard %d", shard)
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
 		}
 	}
 	// First prove the failover expectations with both Go frontends.
@@ -491,6 +473,12 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 // also read the replicated events locally on the standby. Rust History has
 // no replication stream consumer yet, independently of frontend forwarding.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string) error {
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "go" || mode == "matching" {
+		if err := waitForReplicationAcks(ctx, standby.name); err != nil {
+			return err
+		}
+	}
 	// Explicit opt-out must preserve the standby rejection and routing details.
 	probe := smokeStartRequest(name)
 	if err := awaitRestore(ctx, "standby rejected start with redirection disabled", func(ctx context.Context) error {
@@ -511,7 +499,6 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	if err != nil {
 		return err
 	}
-	mode := os.Getenv("RESTORE_RUST_PEERS")
 	if mode == "history" || mode == "both" {
 		return nil
 	}
@@ -525,6 +512,35 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 		}
 		if !proto.Equal(response.History, history) {
 			return fmt.Errorf("standby history differs: %v", response.History)
+		}
+		return nil
+	})
+}
+
+// Without a persisted reader, Go starts catch-up at the current end of the
+// queue. Require a fresh acknowledgement from every shard before writing.
+// After the swap this also proves the reverse direction of the Rust bridge.
+func waitForReplicationAcks(ctx context.Context, remote string) error {
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := historyservice.NewHistoryServiceClient(conn)
+	since := time.Now()
+	return awaitRestore(ctx, "all active shards received fresh standby acknowledgements", func(ctx context.Context) error {
+		resp, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
+		if err != nil {
+			return err
+		}
+		if len(resp.Shards) != 4 {
+			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
+		}
+		for _, shard := range resp.Shards {
+			ack := shard.RemoteClusters[remote].GetAckedTaskVisibilityTime()
+			if ack == nil || ack.AsTime().Before(since) {
+				return fmt.Errorf("waiting for %s ack on shard %d, last %v", remote, shard.ShardId, ack)
+			}
 		}
 		return nil
 	})
