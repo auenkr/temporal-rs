@@ -193,3 +193,10 @@ comparison and SDK job 159217785682. Both replayers accepted all four
 12-event batch histories from the two workflows on both implementations.
 CI 51513461595 verified the manager's startup retry and shutdown behavior.
 This integration excludes the experimental server CLI.
+
+Run 51519736217 passed the mixed frontend test in job 159220474157.
+The test submitted the job through the Rust frontend while the Go worker
+was stopped. After restart, termination and completion counts matched.
+Both replayers accepted the 12 original system-queue events. The same job
+passed the isolated live worker suite in 10.14 seconds. This evidence is
+for edf99e3, before transplanting the worker files onto 55053f0.
