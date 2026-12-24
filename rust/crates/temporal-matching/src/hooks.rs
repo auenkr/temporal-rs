@@ -44,8 +44,11 @@ pub struct AddedTaskDetails {
 
 pub trait TaskHookFactory: Send + Sync {
     /// `None` if the tasks of the partition do not matter.
-    fn create(&self, namespace: &Arc<Namespace>, partition: &Partition)
-    -> Option<Box<dyn TaskHook>>;
+    fn create(
+        &self,
+        namespace: &Arc<Namespace>,
+        partition: &Partition,
+    ) -> Option<Box<dyn TaskHook>>;
 }
 
 /// The hook of one partition. Its methods must not block.

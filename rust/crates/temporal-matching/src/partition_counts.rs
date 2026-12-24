@@ -97,8 +97,8 @@ pub fn check(
     let delta = i64::from(assumed) - i64::from(actual);
     let ratio = assumed as f32 / actual as f32;
     let max_ratio = allowed.ratio.max(1.001);
-    let is_close = delta.abs() <= i64::from(allowed.delta)
-        || (1.0 / max_ratio..=max_ratio).contains(&ratio);
+    let is_close =
+        delta.abs() <= i64::from(allowed.delta) || (1.0 / max_ratio..=max_ratio).contains(&ratio);
     if is_close {
         Ok(())
     } else {

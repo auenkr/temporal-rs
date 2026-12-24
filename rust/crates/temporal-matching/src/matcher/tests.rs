@@ -22,9 +22,9 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
     DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest,
     ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
-    PollActivityTaskQueueRequest,
-    PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
-    PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, QueryWorkflowRequest,
+    PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
+    PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+    QueryWorkflowRequest,
 };
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskForwardInfo;
