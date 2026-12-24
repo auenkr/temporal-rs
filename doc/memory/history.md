@@ -961,3 +961,8 @@ to another task queue, update completion callbacks.
   at 8f295337. This check does not exercise the live pause or reset RPCs.
 - Manual dispatch of evals.yml cancels another manual eval on the same ref. Use
   wip/m6-commands-reset for the concurrent reset_handoff run.
+- Actions 51575705723 passed 3,005 Go/Rust state cases at 378b884e. Live reset
+  handoff 51576212209 passed at 77f89987. In the all-Go pause baseline 51576147335,
+  the poll returned the original one-minute timeout after a change to 30 seconds.
+  Matching uses ActivityTaskScheduled attributes for poll responses. Check the new
+  timeout in DescribeWorkflowExecution and DescribeMutableState instead.

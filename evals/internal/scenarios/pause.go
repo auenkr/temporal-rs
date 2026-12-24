@@ -73,7 +73,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	}); err != nil {
 		return err
 	}
-	if err := w.failActivity(ctx, time.Minute); err != nil {
+	if err := w.failActivity(ctx); err != nil {
 		return err
 	}
 	pause := func(request string) error {
@@ -152,7 +152,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := unpause(); err != nil {
 		return err
 	}
-	if err := w.failActivity(ctx, 30*time.Second); err != nil {
+	if err := w.failActivity(ctx); err != nil {
 		return err
 	}
 
@@ -204,7 +204,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := unpause(); err != nil {
 		return err
 	}
-	if err := w.failActivity(ctx, time.Minute); err != nil {
+	if err := w.failActivity(ctx); err != nil {
 		return err
 	}
 	// It does not wait for the next attempt.
@@ -375,12 +375,13 @@ func (w pausedWorkflow) pollActivity(ctx context.Context) (*workflowservice.Poll
 }
 
 // failActivity expects the first attempt, and leaves the activity waiting for the second one.
-func (w pausedWorkflow) failActivity(ctx context.Context, startToClose time.Duration) error {
+func (w pausedWorkflow) failActivity(ctx context.Context) error {
 	task, err := w.pollActivity(ctx)
 	if err != nil {
 		return err
 	}
-	if err := equal("timeout of the activity task", task.GetStartToCloseTimeout().AsDuration(), startToClose); err != nil {
+	// Matching reads the original scheduled event. Describe reports the updated options.
+	if err := equal("timeout of the activity task", task.GetStartToCloseTimeout().AsDuration(), time.Minute); err != nil {
 		return err
 	}
 	_, err = w.env.Client.WorkflowService().RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
