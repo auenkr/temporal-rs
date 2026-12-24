@@ -51,7 +51,9 @@ impl RateBurstFn {
         let burst = {
             let rate = rate.clone();
             Box::new(move || {
-                let (rate, ratio) = (rate().max(0.0), ratio().max(0.0));
+                // Unlike `max`, this keeps NaN, as Go does.
+                let positive = |f: f64| if f < 0.0 { 0.0 } else { f };
+                let (rate, ratio) = (positive(rate()), positive(ratio()));
                 let burst = f64_to_i64(rate * ratio);
                 if burst == 0 && rate > 0.0 && ratio > 0.0 {
                     1

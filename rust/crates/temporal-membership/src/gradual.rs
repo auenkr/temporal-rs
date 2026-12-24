@@ -1,6 +1,8 @@
 //! Gradual membership changes: during a window, a joining or leaving host is present for some keys only.
 
-use crate::{HostInfo, farm::fingerprint64};
+use temporal_common::farm::fingerprint64;
+
+use crate::HostInfo;
 
 /// Nanoseconds since the Unix epoch.
 pub type Nanos = i128;
