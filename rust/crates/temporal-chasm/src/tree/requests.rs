@@ -49,7 +49,7 @@ impl NodesSnapshot {
         let data = ids.to_blob().map_err(internal)?;
         let node = self.nodes.entry(NODE_NAME.into()).or_default();
         let metadata = node.metadata.get_or_insert_with(|| ChasmNodeMetadata {
-            initial_versioned_transition: Some(transition.clone()),
+            initial_versioned_transition: Some(transition),
             attributes: Some(Attributes::DataAttributes(Default::default())),
             ..Default::default()
         });
@@ -73,19 +73,19 @@ mod tests {
         let path = std::env::var("CHASM_IDS").unwrap() + ".request-node";
         let node = ChasmNode::decode(std::fs::read(path).unwrap().as_slice()).unwrap();
         let metadata = node.metadata.as_ref().unwrap();
-        let mut transition = metadata.initial_versioned_transition.clone().unwrap();
+        let mut transition = metadata.initial_versioned_transition.unwrap();
         let now = Timestamp { seconds: 10, nanos: 123 };
         let mut tree = NodesSnapshot::default();
         assert!(!tree.has_request_id("one", now, 0).unwrap());
         assert!(tree.nodes.is_empty());
-        let delta = tree.attach_request_id("one".into(), now, 0, 0, transition.clone()).unwrap();
+        let delta = tree.attach_request_id("one".into(), now, 0, 0, transition).unwrap();
         assert_eq!(delta.updated[NODE_NAME], node);
         let mut loaded = NodesSnapshot { nodes: delta.updated };
         assert!(loaded.has_request_id("one", now, 0).unwrap());
         transition.transition_count += 1;
-        assert!(loaded.attach_request_id("one".into(), now, 0, 0, transition.clone()).is_err());
+        assert!(loaded.attach_request_id("one".into(), now, 0, 0, transition).is_err());
         assert_eq!(tree, loaded);
-        loaded.attach_request_id("two".into(), now, 0, 0, transition.clone()).unwrap();
+        loaded.attach_request_id("two".into(), now, 0, 0, transition).unwrap();
         let changed = loaded.nodes[NODE_NAME].metadata.as_ref().unwrap();
         assert_eq!(changed.initial_versioned_transition, metadata.initial_versioned_transition);
         assert_eq!(changed.last_update_versioned_transition, Some(transition));
