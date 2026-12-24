@@ -157,6 +157,7 @@ impl Setup {
             setup,
             MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO = 1.2
         );
+        set!(setup, MATCHING_USE_SIGNALS_V2_FOR_POLLER_SCALING = false);
         setup
     }
 
@@ -536,6 +537,10 @@ async fn interrupts_polls(is_fair: bool) {
 /// The other tables are not even read after they were empty once.
 async fn drains_only_once(is_fair: bool) {
     let setup = Setup::new(is_fair);
+    set!(
+        setup,
+        MATCHING_UPDATE_ACK_INTERVAL = Duration::from_millis(100)
+    );
     let f = setup.start().await;
     let other = &setup.stores[usize::from(!is_fair)];
     sleep(StdDuration::from_secs(5)).await;
