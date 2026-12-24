@@ -6,8 +6,9 @@ use temporal_chasm::type_id::{
 use temporal_common::enums::GoEnum;
 use temporal_common::metrics::{Tag, tags};
 use temporal_namespace::{Lookup, Registry};
+use temporal_persistence::tasks as stored;
 
-use crate::tasks::{Category, Task, TaskKind};
+use crate::tasks::{Task, TaskKind};
 
 /// The names in the registry of CHASM components, as `library.name`.
 pub trait TaskNames: Send + Sync {
@@ -29,12 +30,12 @@ impl TaskNames for () {
 /// `active` is whether the task is processed as in the active cluster of its namespace.
 pub fn task_type_name(task: &Task, active: bool, names: &dyn TaskNames) -> String {
     let prefix = |queue: &str| format!("{queue}{}", if active { "Active" } else { "Standby" });
-    match task.category() {
-        Category::TRANSFER => transfer_name(&prefix("Transfer"), task, names),
-        Category::TIMER => timer_name(&prefix("Timer"), task, names),
-        Category::OUTBOUND => outbound_name(&prefix("Outbound"), task, names),
-        Category::VISIBILITY => visibility_name(task),
-        Category::ARCHIVAL if matches!(task.kind, TaskKind::ArchiveExecution { .. }) => {
+    match task.category().id {
+        stored::CATEGORY_ID_TRANSFER => transfer_name(&prefix("Transfer"), task, names),
+        stored::CATEGORY_ID_TIMER => timer_name(&prefix("Timer"), task, names),
+        stored::CATEGORY_ID_OUTBOUND => outbound_name(&prefix("Outbound"), task, names),
+        stored::CATEGORY_ID_VISIBILITY => visibility_name(task),
+        stored::CATEGORY_ID_ARCHIVAL if matches!(task.kind, TaskKind::ArchiveExecution { .. }) => {
             "ArchivalTaskArchiveExecution".into()
         }
         _ => task.task_type().go_name(),
@@ -145,7 +146,7 @@ mod tests {
 
     use super::*;
     use crate::queues::testing::{namespace_task, outbound_task};
-    use crate::tasks::{CancelHandle, Chasm, WorkflowTaskTimeout};
+    use crate::tasks::{CancelHandle, Category, Chasm, WorkflowTaskTimeout};
 
     struct Names;
 
