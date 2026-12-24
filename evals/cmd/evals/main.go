@@ -152,6 +152,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
+		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
 	}
@@ -239,7 +242,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
 		dynamicConfig, err = filepath.Abs("config/callback-timer.yaml")
 	}
-	if os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+	if os.Getenv("EVALS_SCENARIO") == "callback_start" || os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		dynamicConfig, err = filepath.Abs("config/callback-retry.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {

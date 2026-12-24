@@ -28,8 +28,6 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-// Go owns callback delivery. Rust may read this execution but must refuse
-// mutations that require running the callback state machine.
 func CallbackHandoff(original string) Scenario {
 	return callbackScenario("callback_handoff", original, false)
 }
@@ -42,13 +40,17 @@ func CallbackRetry(original string) Scenario {
 	return callbackScenario("callback_retry", original, true)
 }
 
+func CallbackStart(original string) Scenario {
+	return callbackScenario("callback_start", original, true)
+}
+
 func CallbackMulti(original string) Scenario {
 	return callbackScenario("callback_multi", original, true)
 }
 
 func callbackScenario(name, original string, retry bool) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
-		if original != cluster.Go {
+		if original != cluster.Go && name != "callback_start" {
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
 			}
@@ -62,7 +64,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		workflowID := uuid.NewString()
 		want := "completed:" + input
 		path := "/" + uuid.NewString()
-		multi := name == "callback_multi"
+		multi := name == "callback_multi" || name == "callback_start"
 		successPath := "/" + uuid.NewString()
 		delivered := make(chan error, 4)
 		ready := make(chan struct{})
