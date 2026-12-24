@@ -1513,6 +1513,15 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
 
 #[tokio::test(start_paused = true)]
 async fn start_poll_complete_with_a_real_shard() {
+    run_workflow(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_round_trip_with_a_real_shard() {
+    run_workflow(true).await;
+}
+
+async fn run_workflow(with_activity: bool) {
     use crate::engine::WorkflowApi;
     use crate::workflow::cache::Cache;
     use temporal_proto::temporal::api::command::v1::{
@@ -1594,11 +1603,11 @@ async fn start_poll_complete_with_a_real_shard() {
     );
     assert_eq!(task.history.as_ref().unwrap().events.len(), 3);
     assert_eq!(
-        api.record_workflow_task_started(request).await.unwrap(),
+        api.record_workflow_task_started(request.clone()).await.unwrap(),
         task
     );
     assert_eq!(host.store.count("update"), 1);
-    let token = Token {
+    let mut token = Token {
         namespace_id: LOCAL_NS.into(),
         workflow_id: "wf".into(),
         run_id: start.run_id,
@@ -1609,6 +1618,88 @@ async fn start_poll_complete_with_a_real_shard() {
         clock: task.clock,
         ..Default::default()
     };
+    if with_activity {
+        use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
+        use temporal_proto::temporal::api::common::v1::ActivityType;
+        let schedule = ScheduleActivityTaskCommandAttributes {
+            activity_id: "echo-1".into(),
+            activity_type: Some(ActivityType { name: "echo".into() }),
+            start_to_close_timeout: Some(crate::time::to_proto_duration(Duration::from_secs(10))),
+            ..Default::default()
+        };
+        let command = Command {
+            command_type: CommandType::ScheduleActivityTask as i32,
+            attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(schedule)),
+            ..Default::default()
+        };
+        api.respond_workflow_task_completed(token.clone(), api::RespondWorkflowTaskCompletedRequest {
+            namespace_id: LOCAL_NS.into(),
+            complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
+                commands: vec![command],
+                ..Default::default()
+            }),
+        }).await.unwrap();
+        let activity = host.store.tasks(Category::TRANSFER).pop().unwrap();
+        let dispatch = api.prepare_activity_transfer(&activity).await.unwrap().unwrap();
+        assert_eq!(dispatch.scheduled_event_id, 5);
+        assert_eq!(dispatch.clock.unwrap().clock, activity.task_id);
+        let poll = api::RecordActivityTaskStartedRequest {
+            namespace_id: LOCAL_NS.into(),
+            workflow_execution: Some(execution.clone()),
+            scheduled_event_id: dispatch.scheduled_event_id,
+            request_id: "activity-poll".into(),
+            stamp: dispatch.stamp,
+            clock: dispatch.clock,
+            poll_request: Some(frontend::PollActivityTaskQueueRequest {
+                task_queue: dispatch.task_queue,
+                identity: "echo-worker".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let started = api.record_activity_task_started(poll.clone()).await.unwrap();
+        assert_eq!(started.scheduled_event.as_ref().unwrap().event_id, 5);
+        assert_eq!(api.record_activity_task_started(poll).await.unwrap(), started);
+        assert!(api.prepare_activity_transfer(&activity).await.unwrap().is_none());
+        let complete = api::RespondActivityTaskCompletedRequest {
+            namespace_id: LOCAL_NS.into(),
+            complete_request: Some(frontend::RespondActivityTaskCompletedRequest {
+                identity: "echo-worker".into(),
+                ..Default::default()
+            }),
+        };
+        let activity_token = Token {
+            namespace_id: LOCAL_NS.into(),
+            workflow_id: execution.workflow_id.clone(),
+            run_id: execution.run_id.clone(),
+            scheduled_event_id: 5,
+            activity_id: "echo-1".into(),
+            attempt: started.attempt,
+            clock: started.clock,
+            version: started.version,
+            start_version: started.start_version,
+            ..Default::default()
+        };
+        api.respond_activity_task_completed(activity_token.clone(), complete.clone()).await.unwrap();
+        assert!(api.respond_activity_task_completed(activity_token, complete).await.is_err());
+        let next = host.store.tasks(Category::TRANSFER).pop().unwrap();
+        let dispatch = api.prepare_workflow_transfer(&next).await.unwrap().unwrap();
+        assert_eq!(dispatch.scheduled_event_id, 8);
+        let next = api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
+            scheduled_event_id: dispatch.scheduled_event_id,
+            stamp: dispatch.stamp,
+            clock: dispatch.clock,
+            request_id: "poll-2".into(),
+            ..request
+        }).await.unwrap();
+        assert_eq!(next.previous_started_event_id, 3);
+        assert_eq!(next.started_event_id, 9);
+        token.scheduled_event_id = next.scheduled_event_id;
+        token.started_event_id = next.started_event_id;
+        token.attempt = next.attempt;
+        token.clock = next.clock;
+        token.version = next.version;
+    }
     let command = Command {
         command_type: CommandType::CompleteWorkflowExecution as i32,
         attributes: Some(Attributes::CompleteWorkflowExecutionCommandAttributes(
@@ -1640,10 +1731,11 @@ async fn start_poll_complete_with_a_real_shard() {
         })
         .await
         .unwrap();
-    assert_eq!(response.history.unwrap().events.len(), 5);
+    let count = if with_activity { 11 } else { 5 };
+    assert_eq!(response.history.unwrap().events.len(), count);
     let rows = host.store.rows();
     let mutation = rows.mutation.as_ref().unwrap();
     let state = Stored::<pb::WorkflowExecutionState>::from_blob(&mutation.execution_state).unwrap();
     assert_eq!(state.status(), WorkflowExecutionStatus::Completed);
-    assert_eq!(mutation.next_event_id, 6);
+    assert_eq!(mutation.next_event_id, count as i64 + 1);
 }
