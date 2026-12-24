@@ -174,6 +174,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 			return report.NewScenario(scenario.Name, latencies, err)
 		}
 		latencies = append(latencies, time.Since(started))
+		time.Sleep(scenario.Pause)
 	}
 	return report.NewScenario(scenario.Name, latencies, nil)
 }

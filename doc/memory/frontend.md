@@ -490,6 +490,17 @@ reserved names and idempotent alias add/list/remove with Go. Global
 promotion, cross-cluster writes and Elasticsearch mapping are out of scope
 for the registered single-cluster SQL server.
 
+Search attribute RPCs read and change the namespace with requests to the cluster's own frontend, as
+`updateNamespaceAliases` in `operator_handler.go` does. So each change takes a token from the
+limit for RPCs that can cause namespace replication (20 per second and host, burst 40) and passes the
+authorizer again. Rust first called the namespace handler directly, which skipped both.
+
+The all-Go baseline in run 51520024863 hit that limit: with the update and alias checks inside
+`namespace_registration`, an iteration of 16 ms took six tokens, so the eighth one failed. The checks
+now are scenarios of their own that pause between iterations. The limit itself is checked by
+`namespace_rate_limit`: the size of the burst, cause, scope and message, and that adding a search
+attribute counts.
+
 ### Production frontend integration on fde652f
 
 Evals 51515064957 verified f7c400d against Go peers, including the offline

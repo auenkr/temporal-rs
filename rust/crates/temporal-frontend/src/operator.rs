@@ -1,7 +1,7 @@
 //! Namespace-scoped aliases backed by preallocated SQL visibility fields.
 use crate::{
-    namespace_handler::{ALLOCATED, NamespaceHandler},
-    workflow_handler::WorkflowHandler,
+    namespace_handler::ALLOCATED,
+    workflow_handler::{Context, WorkflowHandler},
 };
 use std::{collections::BTreeMap, sync::Arc};
 use temporal_common::{enums::GoEnum, error::ServiceError};
@@ -9,7 +9,9 @@ use temporal_proto::temporal::api::{
     enums::v1::IndexedValueType,
     namespace::v1::NamespaceConfig,
     operatorservice::v1::{operator_service_server::OperatorService, *},
-    workflowservice::v1::{DescribeNamespaceRequest, UpdateNamespaceRequest},
+    workflowservice::v1::{
+        DescribeNamespaceRequest, UpdateNamespaceRequest, workflow_service_server::WorkflowService,
+    },
 };
 use temporal_searchattribute::{NameTypeMap, sadefs};
 use tonic::{Request, Response, Status};
@@ -18,12 +20,19 @@ type Aliases = BTreeMap<String, String>;
 
 pub struct Operator {
     pub workflow: Arc<WorkflowHandler>,
-    pub namespaces: Arc<NamespaceHandler>,
+    /// The client of this cluster's frontend. Like in Go, namespaces are read and changed with requests
+    /// that count against the rate limits and are authorized, not by calling the handler.
+    pub frontend: Arc<dyn WorkflowService>,
     pub current_cluster: String,
 }
 
 impl Operator {
-    async fn load(&self, ns: &str, write: bool) -> Result<(NameTypeMap, Aliases), ServiceError> {
+    async fn load(
+        &self,
+        context: &Context,
+        ns: &str,
+        write: bool,
+    ) -> Result<(NameTypeMap, Aliases), ServiceError> {
         let sources = self.workflow.attribute_sources();
         let types = sources
             .provider
@@ -38,17 +47,19 @@ impl Operator {
             ));
         }
         let response = self
-            .namespaces
-            .describe(DescribeNamespaceRequest {
+            .frontend
+            .describe_namespace(context.call(DescribeNamespaceRequest {
                 namespace: ns.into(),
                 ..Default::default()
-            })
+            }))
             .await
             .map_err(|e| {
                 ServiceError::unavailable(format!(
-                    "Unable to get namespace {ns} info with error: {e}"
+                    "Unable to get namespace {ns} info with error: {}",
+                    e.message()
                 ))
-            })?;
+            })?
+            .into_inner();
         if write && response.is_global_namespace {
             let active = response
                 .replication_config
@@ -71,25 +82,33 @@ impl Operator {
         ))
     }
 
-    async fn save(&self, namespace: String, changes: Aliases) -> Result<(), ServiceError> {
+    async fn save(
+        &self,
+        context: &Context,
+        namespace: String,
+        changes: Aliases,
+    ) -> Result<(), ServiceError> {
         if changes.is_empty() {
             return Ok(());
         }
-        self.namespaces
-            .update(UpdateNamespaceRequest {
+        self.frontend
+            .update_namespace(context.call(UpdateNamespaceRequest {
                 namespace,
                 config: Some(NamespaceConfig {
                     custom_search_attribute_aliases: changes,
                     ..Default::default()
                 }),
                 ..Default::default()
-            })
+            }))
             .await
             .map_err(|e| {
                 if e.message() == ALLOCATED {
                     ServiceError::unavailable("Generated search attributes mapping unavailable.")
                 } else {
-                    ServiceError::unavailable(format!("Unable to save search attributes: {e}."))
+                    ServiceError::unavailable(format!(
+                        "Unable to save search attributes: {}.",
+                        e.message()
+                    ))
                 }
             })?;
         Ok(())
@@ -138,7 +157,7 @@ impl OperatorService for Operator {
         &self,
         request: Request<AddSearchAttributesRequest>,
     ) -> Result<Response<AddSearchAttributesResponse>, Status> {
-        let request = request.into_inner();
+        let (context, request) = Context::split(request);
         if request.search_attributes.is_empty() {
             return Err(
                 ServiceError::invalid_argument("SearchAttributes are not set on request.").into(),
@@ -158,9 +177,9 @@ impl OperatorService for Operator {
                 .into());
             }
         }
-        let (types, existing) = self.load(&request.namespace, true).await?;
+        let (types, existing) = self.load(&context, &request.namespace, true).await?;
         let changes = allocate(&types, &existing, request.search_attributes)?;
-        self.save(request.namespace, changes).await?;
+        self.save(&context, request.namespace, changes).await?;
         Ok(Response::new(AddSearchAttributesResponse::default()))
     }
 
@@ -168,13 +187,13 @@ impl OperatorService for Operator {
         &self,
         request: Request<RemoveSearchAttributesRequest>,
     ) -> Result<Response<RemoveSearchAttributesResponse>, Status> {
-        let request = request.into_inner();
+        let (context, request) = Context::split(request);
         if request.search_attributes.is_empty() {
             return Err(
                 ServiceError::invalid_argument("SearchAttributes are not set on request.").into(),
             );
         }
-        let (types, existing) = self.load(&request.namespace, true).await?;
+        let (types, existing) = self.load(&context, &request.namespace, true).await?;
         let mut changes = Aliases::new();
         for name in request.search_attributes {
             if let Some((field, _)) = existing.iter().find(|(_, value)| **value == name) {
@@ -186,7 +205,7 @@ impl OperatorService for Operator {
                 .into());
             }
         }
-        self.save(request.namespace, changes).await?;
+        self.save(&context, request.namespace, changes).await?;
         Ok(Response::new(RemoveSearchAttributesResponse::default()))
     }
 
@@ -194,7 +213,8 @@ impl OperatorService for Operator {
         &self,
         request: Request<ListSearchAttributesRequest>,
     ) -> Result<Response<ListSearchAttributesResponse>, Status> {
-        let (types, existing) = self.load(&request.into_inner().namespace, false).await?;
+        let (context, request) = Context::split(request);
+        let (types, existing) = self.load(&context, &request.namespace, false).await?;
         let custom_attributes = types
             .custom()
             .iter()

@@ -129,13 +129,13 @@ pub struct WorkflowHandler {
 
 /// What a handler knows about a request beside the message.
 #[derive(Clone)]
-struct Context {
+pub(crate) struct Context {
     metadata: MetadataMap,
     extensions: Extensions,
 }
 
 impl Context {
-    fn split<T>(request: Request<T>) -> (Self, T) {
+    pub(crate) fn split<T>(request: Request<T>) -> (Self, T) {
         let (metadata, extensions, message) = request.into_parts();
         let context = Self {
             metadata,
@@ -160,7 +160,7 @@ impl Context {
     }
 
     /// A request to another service on behalf of this one, with its caller and deadline.
-    fn call<T>(&self, message: T) -> Request<T> {
+    pub(crate) fn call<T>(&self, message: T) -> Request<T> {
         self.call_within(Duration::MAX, message)
     }
 

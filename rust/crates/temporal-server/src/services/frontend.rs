@@ -42,7 +42,7 @@ pub async fn workflow_service(
     workflow: WorkflowHandler,
     namespaces: Arc<NamespaceHandler>,
 ) -> Box<dyn Service> {
-    let workflow = Arc::new(workflow.with_namespaces(namespaces.clone()));
+    let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
     let admin = Arc::new(admin::Admin {
         shared: shared.clone(),
@@ -53,7 +53,7 @@ pub async fn workflow_service(
         chain.clone(),
         Arc::new(Operator {
             workflow: workflow.clone(),
-            namespaces,
+            frontend: shared.clients.frontend(),
             current_cluster: shared.cluster.current_cluster_name().to_owned(),
         }),
     );

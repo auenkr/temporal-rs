@@ -38,11 +38,17 @@ type Scenario struct {
 	Name string
 	// Once marks scenarios that are too disruptive or slow to repeat.
 	Once bool
-	Run  func(context.Context, *Env) error
+	// Pause follows each iteration and is not part of its latency.
+	Pause time.Duration
+	Run   func(context.Context, *Env) error
 }
 
 var All = []Scenario{
 	{Name: "namespace_registration", Run: namespaceRegistration},
+	// Each iteration takes three tokens from the limit that namespaceRateLimit checks.
+	{Name: "namespace_update", Pause: 3 * time.Second / namespaceRPS, Run: namespaceUpdate},
+	{Name: "search_attributes", Pause: 3 * time.Second / namespaceRPS, Run: searchAttributes},
+	{Name: "namespace_rate_limit", Once: true, Run: namespaceRateLimit},
 	{Name: "workflow_activity", Run: workflowActivity},
 	{Name: "signal", Run: signal},
 	{Name: "query", Run: query},
@@ -179,8 +185,16 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	if err := e.registerNamespace(ctx, name); !errors.As(err, &exists) {
 		return fmt.Errorf("second registration returned %v, want NamespaceAlreadyExists", err)
 	}
+	return nil
+}
+
+func namespaceUpdate(ctx context.Context, e *Env) error {
+	name := "evals-update-" + uuid.NewString()
+	if err := e.registerNamespace(ctx, name); err != nil {
+		return err
+	}
 	svc := e.Client.WorkflowService()
-	_, err = svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
+	_, err := svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
 		Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "updated", OwnerEmail: "evals@example.org", Data: map[string]string{"source": "evals"}},
 		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(48 * time.Hour)},
 	})
@@ -195,7 +209,7 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	if !errors.As(err, &invalid) {
 		return fmt.Errorf("invalid retention returned %v", err)
 	}
-	response, err = svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
+	response, err := svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
 	if err != nil {
 		return err
 	}
@@ -203,6 +217,15 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	if info.GetDescription() != "updated" || info.GetOwnerEmail() != "evals@example.org" || info.GetData()["source"] != "evals" || response.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 48*time.Hour {
 		return fmt.Errorf("unexpected persisted namespace: %v", response)
 	}
+	return nil
+}
+
+func searchAttributes(ctx context.Context, e *Env) error {
+	name := "evals-attributes-" + uuid.NewString()
+	if err := e.registerNamespace(ctx, name); err != nil {
+		return err
+	}
+	var invalid *serviceerror.InvalidArgument
 	operator := e.Client.OperatorService()
 	const alias = "EvalsKeyword"
 	kind := enumspb.INDEXED_VALUE_TYPE_KEYWORD
@@ -240,6 +263,68 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 		return fmt.Errorf("removed search attribute still present: %v", after)
 	}
 	return nil
+}
+
+// The server's defaults for RPCs that can cause namespace replication, for each frontend host.
+const (
+	namespaceRPS   = 20
+	namespaceBurst = 2 * namespaceRPS
+)
+
+// exhaustNamespaceLimit registers an existing namespace until the host's limit rejects it, and returns
+// how many attempts were admitted.
+func exhaustNamespaceLimit(ctx context.Context, e *Env) (int, error) {
+	for admitted := 0; ; admitted++ {
+		err := e.registerNamespace(ctx, e.Namespace)
+		var exists *serviceerror.NamespaceAlreadyExists
+		if errors.As(err, &exists) {
+			continue
+		}
+		var exhausted *serviceerror.ResourceExhausted
+		if !errors.As(err, &exhausted) {
+			return admitted, fmt.Errorf("attempt %d returned %v, want ResourceExhausted", admitted, err)
+		}
+		if exhausted.Cause != enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT || exhausted.Scope != enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM || exhausted.Message != "service rate limit exceeded" {
+			return admitted, fmt.Errorf("unexpected limit: %v, cause %v, scope %v", exhausted, exhausted.Cause, exhausted.Scope)
+		}
+		return admitted, nil
+	}
+}
+
+// namespaceRateLimit checks the size of the burst, and that a change of search attributes counts as the
+// change of the namespace that it is.
+func namespaceRateLimit(ctx context.Context, e *Env) error {
+	// Until the burst is available again.
+	time.Sleep(namespaceBurst/namespaceRPS*time.Second + 500*time.Millisecond)
+	started := time.Now()
+	admitted, err := exhaustNamespaceLimit(ctx, e)
+	if err != nil {
+		return err
+	}
+	limit := namespaceBurst + int(time.Since(started).Seconds()*namespaceRPS) + 1
+	if admitted < namespaceBurst || admitted > limit {
+		return fmt.Errorf("%d requests admitted, want %d to %d", admitted, namespaceBurst, limit)
+	}
+	// A token comes back every 50 ms, so a single attempt may get one.
+	const attempts = 5
+	for i := range attempts {
+		if _, err := exhaustNamespaceLimit(ctx, e); err != nil {
+			return err
+		}
+		_, err := e.Client.OperatorService().AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{
+			Namespace:        e.Namespace,
+			SearchAttributes: map[string]enumspb.IndexedValueType{fmt.Sprintf("EvalsLimit%d", i): enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+		})
+		if err == nil {
+			continue
+		}
+		var unavailable *serviceerror.Unavailable
+		if !errors.As(err, &unavailable) {
+			return fmt.Errorf("limited search attribute returned %v, want Unavailable", err)
+		}
+		return equal("error", unavailable.Message, "Unable to save search attributes: service rate limit exceeded.")
+	}
+	return fmt.Errorf("search attributes were changed %d times in spite of the limit", attempts)
 }
 
 func workflowActivity(ctx context.Context, e *Env) error {
