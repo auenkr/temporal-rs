@@ -518,3 +518,11 @@ state can close a transaction. Child nodes, unknown metadata, other types,
 tasks or nonempty state require the runtime and block both close paths
 before Lease::persist calls the shard. State sync with local nodes is
 also blocked. Never clear the node map to bypass this guard.
+
+Actions 51511226521 used Go NewWorkflow and CloseTransaction, Rust History
+from_record, a workflow-task start and mutation, a full snapshot, then Go
+proto.Equal and loadWorkflow. Run 51511062654 separately exercised live
+History swaps. The Go-created run kept one CHASM node over shard 4 range
+IDs 3 → 4 → 5. The Rust-created run kept zero over shard 2 range IDs
+1 → 2 → 3. These tests cover ordinary workflows only. A row count alone
+does not prove the stored metadata and data survived unchanged.
