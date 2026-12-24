@@ -220,6 +220,36 @@ impl NexusFailure {
         }
     }
 
+    /// Encode the cause carried by a Nexus completion, preserving nested Temporal details.
+    pub fn from_temporal(failure: Failure) -> Result<Self,String> {
+        fn convert(mut failure:Failure,depth:u8)->Result<NexusFailure,String>{
+            if depth>32{return Err("Nexus failure chain too deep".into())}
+            let cause=failure.cause.as_deref().map(|c|convert(c.clone(),depth+1)).transpose()?;
+            let message=std::mem::take(&mut failure.message);
+            let stack_trace=std::mem::take(&mut failure.stack_trace);
+            if let Some(FailureInfo::NexusHandlerFailureInfo(info))=&failure.failure_info {
+                let details=HandlerErrorDetails{
+                    r#type:info.r#type.clone(),
+                    retryable_override:match info.retry_behavior(){
+                        RetryBehavior::Retryable=>Some(true),
+                        RetryBehavior::NonRetryable=>Some(false),
+                        _=>None,
+                    },
+                    encoded_attributes:failure.encoded_attributes.as_ref().map(protojson::encode).transpose().map_err(|e|e.to_string())?.map(|v|BASE64.encode(v)).unwrap_or_default(),
+                };
+                let mut body=NexusFailure::known(HANDLER_ERROR,&message,&details,cause);
+                body.stack_trace=stack_trace;
+                return Ok(body);
+            }
+            let details=protojson::encode(&failure).map_err(|e|e.to_string())?;
+            Ok(NexusFailure{message,stack_trace,cause:cause.map(Box::new),
+                metadata:Some([("type".into(),Some(Failure::full_name()))].into()),
+                details:Some(serde_json::from_slice(&details).map_err(|e|e.to_string())?),
+            })
+        }
+        convert(failure,0)
+    }
+
     pub fn handler_error(
         r#type: &str,
         retryable_override: Option<bool>,

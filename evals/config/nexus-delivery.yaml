@@ -1,0 +1,11 @@
+# Keep the same History owner through the first retry.
+callback.allowedAddresses:
+  - value:
+      - Pattern: "127.0.0.1:18988"
+        AllowInsecure: true
+callback.retryPolicy.initialInterval:
+  - value: 3s
+callback.retryPolicy.maxInterval:
+  - value: 3s
+nexusoperation.enabledCallbackKinds:
+  - value: ["nexus"]

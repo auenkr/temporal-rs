@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -23,6 +24,10 @@ import (
 )
 
 func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+	return standaloneWithCallbacks(ctx,env,state,nil)
+}
+
+func standaloneWithCallbacks(ctx context.Context,env *Env,state enumspb.NexusOperationExecutionStatus,callbacks []*commonpb.Callback)(*historyservice.CompleteNexusOperationChasmRequest,error){
 	id := uuid.NewString()
 	queue := "standalone-" + id
 	w, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
@@ -37,7 +42,7 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 	}
 	start, err := wf.StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
 		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
-		Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+		CompletionCallbacks:callbacks, Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
 	})
 	if err != nil {
 		return nil, err
@@ -89,6 +94,10 @@ func NexusStandalone(frontend, history string) Scenario {
 	return standaloneScenario("nexus_standalone", frontend, history)
 }
 
+func NexusDelivery(frontend,history string) Scenario {
+    return standaloneScenario("nexus_delivery",frontend,history)
+}
+
 func NexusVisibility(frontend, history string) Scenario {
 	return standaloneScenario("nexus_visibility", frontend, history)
 }
@@ -103,13 +112,22 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				return err
 			}
 		}
+        var receiver *deliveryReceiver
+        if name=="nexus_delivery"{
+            var err error
+            receiver,err=newDeliveryReceiver()
+            if err!=nil{return err}
+            defer receiver.server.Close()
+        }
 		cases := map[enumspb.NexusOperationExecutionStatus]*historyservice.CompleteNexusOperationChasmRequest{}
 		for _, state := range []enumspb.NexusOperationExecutionStatus{
 			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED,
 			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED,
 			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED,
 		} {
-			req, err := standaloneRequest(ctx, env, state)
+			var callbacks []*commonpb.Callback
+            if receiver!=nil{callbacks=receiver.callbacks(state)}
+            req,err:=standaloneWithCallbacks(ctx,env,state,callbacks)
 			if err != nil {
 				return fmt.Errorf("standalone setup: %w", err)
 			}
@@ -139,6 +157,9 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				fmt.Printf("%s standalone duplicate: %v\n", state, err)
 			}
 		}
+        if receiver!=nil{
+            if err:=receiver.verify(ctx,cases);err!=nil{return err}
+        }
 		if name == "nexus_visibility" {
 			for state, req := range cases {
 				_, id, run, err := commonnexus.CompletionTarget(req.Completion)
@@ -183,6 +204,12 @@ func standaloneScenario(name, frontend, history string) Scenario {
 				if err != nil {
 					return err
 				}
+                if receiver!=nil{
+                    cbs:=desc.GetCompletionCallbacks()
+                    if len(cbs)!=1 || cbs[0].GetInfo().GetState()!=enumspb.CALLBACK_STATE_SUCCEEDED || cbs[0].GetInfo().GetAttempt()!=deliveryAttempts(state){
+                        return fmt.Errorf("callback state after handoff for %v: %v",state,cbs)
+                    }
+                }
 				if desc.RunId != run || desc.GetInfo().GetStatus() != state || !proto.Equal(desc.GetResult(), req.GetSuccess()) || !proto.Equal(desc.GetFailure(), req.GetFailure()) {
 					return fmt.Errorf("%s standalone mismatch: %v", state, desc)
 				}
