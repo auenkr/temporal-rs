@@ -129,6 +129,29 @@ impl MutableState {
         if self.chasm_nodes.is_empty() {
             return Err(Error::not_found("component not found"));
         }
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        tree.update(
+            &mut backend,
+            reference,
+            Intent::Progress,
+            |ctx, operation| {
+                *invoked = true;
+                nexus_operation::handle_completion(ctx, operation, completion)
+            },
+        )?;
+        Self::commit_tree(tree, &mut backend)?;
+        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id()
+            && self.execution_state.state() == State::Completed
+            && self.execution_state_updated
+        {
+            let now = self.now();
+            self.execution_info.close_time = Some(to_proto_timestamp(now));
+            self.add_task(self.delete_history_event_task(now, self.retention()?)?);
+        }
+        Ok(())
+    }
+
+    fn operation_tree<'a>(&'a mut self, metrics: &'a Handler) -> Result<(Tree, Backend<'a>)> {
         let mut registry = Registry::default();
         for library in [
             workflow::library(),
@@ -139,24 +162,21 @@ impl MutableState {
             registry.register(library).map_err(Error::internal)?;
         }
         let nodes = self.chasm_nodes.clone();
-        let mut backend = Backend {
+        let backend = Backend {
             state: self,
             metrics,
             tasks: Vec::new(),
         };
         let registry = Arc::new(registry);
-        let mut tree = Tree::load(registry.clone(), &backend, nodes)?;
-        tree.update(
-            &mut backend,
-            reference,
-            Intent::Progress,
-            |ctx, operation| {
-                *invoked = true;
-                nexus_operation::handle_completion(ctx, operation, completion)
-            },
-        )?;
-        let mutation = tree.close(&mut backend, None)?;
-        let tasks = backend.tasks;
+        let tree = Tree::load(registry, &backend, nodes)?;
+        Ok((tree,backend))
+    }
+
+    fn commit_tree(mut tree: Tree, backend: &mut Backend<'_>) -> Result<()> {
+        let registry = tree.registry().clone();
+        let mutation = tree.close(backend, None)?;
+        let tasks = std::mem::take(&mut backend.tasks);
+        let state = &mut backend.state;
         for task in tasks {
             let (time, kind) = match task {
                 PhysicalTask::Pure {
@@ -187,24 +207,46 @@ impl MutableState {
                     (scheduled_time, TaskKind::Chasm(Box::new(task)))
                 }
             };
-            self.add_task(self.new_task(time.unwrap_or(crate::time::ZERO), kind));
-        }
-        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id()
-            && self.execution_state.state() == State::Completed
-            && self.execution_state_updated
-        {
-            let now = self.now();
-            self.execution_info.close_time = Some(to_proto_timestamp(now));
-            self.add_task(self.delete_history_event_task(now, self.retention()?)?);
+            state.add_task(state.new_task(time.unwrap_or(crate::time::ZERO), kind));
         }
         for path in mutation.deleted {
-            self.chasm_nodes.remove(&path);
-            self.chasm_deletes.insert(path);
+            state.chasm_nodes.remove(&path);
+            state.chasm_deletes.insert(path);
         }
         for (path, node) in mutation.updated {
-            self.chasm_updates.insert(path.clone());
-            self.chasm_nodes.insert(path, node);
+            state.chasm_updates.insert(path.clone());
+            state.chasm_nodes.insert(path, node);
         }
         Ok(())
+    }
+
+    pub(crate) fn operation_visibility(&mut self, task: &Chasm, metrics: &Handler) -> Result<Option<temporal_proto::temporal::api::common::v1::SearchAttributes>> {
+        use temporal_chasm::component::Component;
+        use temporal_chasm::live::SideEffectTaskState;
+        use temporal_searchattribute::{encode_keyword,encode_value};
+        let info = &task.info;
+        if info.type_id != visibility::task_id() || self.root_archetype()!=info.archetype_id {
+            return Err(Error::NotPorted("unsupported CHASM visibility task"));
+        }
+        let (tree,backend) = self.operation_tree(metrics)?;
+        if tree.check_side_effect_task(&backend, info, &Default::default())? != SideEffectTaskState::Valid {
+            return Ok(None);
+        }
+        let reference = ComponentRef { path: info.path.clone(), ..Default::default() };
+        let custom = tree.read(&backend,&reference,visibility::search_attributes)?;
+        let ns = backend.state.namespace();
+        let mapper = ns.custom_search_attributes_mapper();
+        let mut fields = visibility::Fields::new();
+        for (alias, value) in custom {
+            if let Ok(name) = mapper.field(&alias,ns.name()) {
+                fields.insert(name.to_owned(),value);
+            }
+        }
+        let attrs = tree.read(&backend,&ComponentRef::default(),nexus_operation::Operation::search_attributes)?;
+        for attr in attrs.unwrap_or_default() {
+            fields.insert(attr.key.field.into(),encode_value(Some(&attr.value),attr.key.value_type).map_err(|e| Error::internal(e.to_string()))?);
+        }
+        fields.insert("TemporalNamespaceDivision".into(),encode_keyword(&info.archetype_id.to_string()));
+        Ok(Some(temporal_proto::temporal::api::common::v1::SearchAttributes{indexed_fields:fields}))
     }
 }

@@ -197,6 +197,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_visibility" {
+		selected = []scenarios.Scenario{scenarios.NexusVisibility(impl["frontend"], impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_standalone" {
 		selected = []scenarios.Scenario{scenarios.NexusStandalone(impl["frontend"], impl["history"])}
 	}

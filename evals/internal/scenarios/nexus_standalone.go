@@ -86,7 +86,15 @@ func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperati
 }
 
 func NexusStandalone(frontend, history string) Scenario {
-	return Scenario{Name: "nexus_standalone", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return standaloneScenario("nexus_standalone", frontend, history)
+}
+
+func NexusVisibility(frontend, history string) Scenario {
+	return standaloneScenario("nexus_visibility", frontend, history)
+}
+
+func standaloneScenario(name, frontend, history string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
 		}
@@ -129,6 +137,35 @@ func NexusStandalone(frontend, history string) Scenario {
 				return fmt.Errorf("%s duplicate: %v", state, err)
 			} else {
 				fmt.Printf("%s standalone duplicate: %v\n", state, err)
+			}
+		}
+		if name == "nexus_visibility" {
+			for state, req := range cases {
+				_, id, run, err := commonnexus.CompletionTarget(req.Completion)
+				if err != nil {
+					return err
+				}
+				deadline := time.Now().Add(30 * time.Second)
+				for {
+					list, err := env.Client.WorkflowService().ListNexusOperationExecutions(ctx, &workflowservice.ListNexusOperationExecutionsRequest{
+						Namespace: env.Namespace, Query: "OperationId = '" + id + "'",
+					})
+					if err != nil {
+						return err
+					}
+					if len(list.Operations) == 1 && list.Operations[0].GetStatus() == state {
+						op := list.Operations[0]
+						if op.RunId != run || op.OperationId != id || op.Endpoint != "standalone-"+id || op.Service != "completion" || op.Operation != "capture" || op.ScheduleTime == nil || op.CloseTime == nil {
+							return fmt.Errorf("wrong standalone visibility: %v", op)
+						}
+						fmt.Printf("standalone indexed %s %s\n", id, state)
+						break
+					}
+					if time.Now().After(deadline) {
+						return fmt.Errorf("visibility did not reach %s for %s: %v", state, id, list)
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
 			}
 		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
