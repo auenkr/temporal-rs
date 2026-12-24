@@ -142,6 +142,7 @@ impl WorkflowApi {
         }
         let shard = self.shard()?;
         let key = key(req.namespace_id, signal.workflow_execution)?;
+        Self::active_namespace(&shard, &key.namespace_id).await?;
         let mut lease = self.request_lease(&shard, key).await?;
         let state = lease.state().expect("loaded");
         let run = state.workflow_key();
@@ -199,6 +200,7 @@ impl WorkflowApi {
             key.run_id.clear();
         }
         let shard = self.shard()?;
+        Self::active_namespace(&shard, &key.namespace_id).await?;
         let mut lease = self.request_lease(&shard, key).await?;
         let state = lease.state().expect("loaded");
         if state.is_running() {
