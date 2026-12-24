@@ -7,7 +7,7 @@ Nothing runs on development machines. All commands below use `gh`.
 | `ci.yml`, job `check` | pushes to `main` and `worker/**`, pull requests, dispatch | API pin, fmt, clippy with warnings denied, tests, protobuf comparison with Go |
 | `ci.yml`, job `evals` | after a green `check` | Calls `evals.yml`: Go baseline, candidate, comparison, negative check |
 | `evals.yml` | dispatch | The same by hand, with a choice of Go or Rust per service |
-| `persistence.yml`, `membership-interop.yml`, `common-compat.yml`, `matching.yml`, `validation.yml` | pushes to `main` and to `worker/**` (the last three only to the branches of their owner: `m2-*`, `m4-*`, `m5-*`), dispatch | Each compares one component with Go or tests it with real databases. See below for when |
+| `persistence.yml`, `membership-interop.yml`, `common-compat.yml`, `matching.yml`, `validation.yml` | pushes to `main` and to `worker/**` (Common only on `m2-*`), dispatch | Each compares one component with Go or tests it with real databases. See below for when |
 | `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts CI |
 
 A push that changes a manifest starts `lock.yml` by itself. If it commits something, it starts CI for
@@ -39,13 +39,27 @@ Runs on `main` check everything. Runs on other branches compare the branch with 
 - the evals if `temporal-server`, `evals/` or `evals.yml` is affected;
 - everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
 
-The workflows that test one component start with a short job, `affected.yml`, that asks the same script.
-On a branch their other jobs run only if one of the crates they name is affected, directly or through a
-dependency, or if the workflow's own file differs. On main they always run. To force a run on a branch,
-use `gh workflow run <file> --ref <branch>`. Do not use a `paths` filter for this: a push that merges
-main contains all of main's files, so the filter matches on branches that do not touch the component. A
-new workflow of this kind calls `affected.yml` with its crates, and each of its other jobs has
-`needs: affected` and `if: needs.affected.outputs.run == 'true'`.
+Worker pushes use `worker-components.yml` to select Matching, Membership,
+Validation, Persistence and (on m2 branches only) Common. The selector reads
+the crate lists from those workflows and runs affected.py's merge-base
+analysis once. It calls the selected workflows at the event SHA. Only an
+explicit false from a successful selector skips a component. Unknown crate
+paths, missing manifests and changes to selector infrastructure run all
+eligible components. Selector failure also runs all eligible components and
+leaves a failed selector check. A synthetic Git history in Actions compares
+the decisions against each old component CLI whenever selector logic changes.
+
+Before this, each push to a worker branch started five workflows that each needed a runner to
+decide, and the three backlog jobs of `matching.yml` ran on every push, affected or not.
+
+Main pushes and manual focused dispatches retain the original workflows,
+job names and independent affected.yml entry points. Worker reusable jobs
+are grouped under Worker components with the original component names.
+CI/check, PRs, CI/evals, path-specific smoke workflows and exact integration
+requirements are unchanged. Use `gh workflow run <file> --ref <branch>`
+to force an individual component. A push path filter alone cannot replace
+merge-base selection, since merging main can change paths unrelated to the
+branch.
 
 A green run whose jobs were skipped tested nothing. The summary then says `This workflow: NOT run`.
 
@@ -135,7 +149,6 @@ New scenarios go into `evals/internal/scenarios`.
 
 ### Production service selection
 
-Matching and validation run affected-crate discovery on every worker branch.
 Main and manual dispatch always run the full component checks. Core evals read
 temporal_server::services::IMPLEMENTED from a Rust example built in Actions.
 Auto selects Rust for registered services and Go otherwise. Explicit Go and
