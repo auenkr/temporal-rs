@@ -58,3 +58,35 @@ in-process observations. For example, TestTaskValidatorBacklog requires both
 the right loaded count and a Go capture of Matching's DroppedTasksCounter.
 The five cases with invalid tasks time out on this combined condition, so this
 assertion alone cannot tell us whether Matching removed those tasks.
+
+### Triage of all 72 Rust-only leaves in 51577635507
+
+These counts describe the first blocking assertion. A blocked observation cannot prove
+the underlying behavior or telemetry is correct. Do not subtract it from the CI failure count.
+
+| Go suite or standalone test | Leaves | Evidence and classification |
+|---|---:|---|
+| TestDeploymentVersionSuite | 3 | Capture of worker deployment latency tags in all three variants. |
+| TestEagerActivityDispatchSuite | 1 | Capture at eager_activity_dispatch_test.go:98 after both granted activities and their order passed. |
+| TestFairnessSuite | 1 | Capture of the obsolete-task client failure at priority_fairness_test.go:777. |
+| TestNexusApiTestSuiteWithLegacyErrorPaths | 1 | Missing nexus_task_requests client tag in capture at nexus_api_test.go:705. |
+| TestNexusApiTestSuiteWithTemporalFailures | 1 | Same capture with the other error encoding. |
+| TestNexusMatchingTestSuite | 9 | Dispatch metric capture at nexus_matching_test.go:179 across eight forwarding cases and non-root dispatch. |
+| TestNexusOTELSuite | 2 | Process-local span exporter at nexus_otel_test.go:528. Trace propagation across processes still needs independent verification. |
+| TestPartitionScalingSuite | 5 | Empty poll counts derived from PollLatencyPerTaskQueue in scalerCountPolls. |
+| TestPollerScalingFunctionalSuite | 5 | PollerScaleDecisionCounter capture at poller_scaling_test.go:434,486,563,654 (two Nexus cases). |
+| TestTaskQueueSuite | 29 | 24 dispatch latency captures plus the five combined validator checks above. |
+| TestSingleSessionLostAssignmentSuite | 3 | Missing MatchingSingleSessionAssignmentError injection in single_session_test.go. The simulated failed assignment succeeds. |
+| TestSingleSessionTaskAddHooks | 1 | MatchingTaskHookFactory runs in Go only. No hook invocation observed. |
+| TestVersioning3FunctionalSuite | 9 | All nine hit versioning_test_env.go:671 inside rollbackTaskQueueToVersion. MatchingIgnoreRoutingConfigRevisionCheck was absent. |
+| TestSingleSessionAcquisitionUsesNormalPolling | 2 | Unresolved poller placement at single_session_test.go:682 for non-root and pinned parent forwarding. |
+
+Totals are 57 process-local metric or span observations, 13 missing hook injections,
+and 2 unresolved cases. No production divergence is established by these failures alone.
+The first priority is the two session cases. The sticky poll initiates another read inside
+Matching (forwarder.rs), so the Go client's forced read partition does not control that
+second client. Branch wip/m4-session-parity mirrors that choice in the functional build.
+Keep the production balancer unchanged until the forced-partition comparison is available.
+
+The three Go-only failures were TestQueryWorkflowResult_ContainsWorkflowLink,
+TestQueryWorkflow_QueryWhileBackoff and TestWorkflowTaskRedirectInRetryNonFirstTask.
