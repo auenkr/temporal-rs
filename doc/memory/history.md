@@ -944,8 +944,27 @@ request IDs, missing machines and invalid transitions produce no event. Other
 errors abort reset. The reset_nexus comparison forks a Go history between the
 operation start and timeout and checks the timeout attributes after Go takeover.
 
-Remaining gaps include Matching checks for pinned or targeted overrides, time
-skipping, very old name-only child namespaces and CHASM update callbacks.
+Legacy name-only references are loaded from the namespace registry before
+applying each reset batch. Only resolve a nonempty name with an absent ID.
+Go's mutable state rebuilder fills in the parent ID at workflow start. Its task
+generator resolves child, external signal and cancellation targets by name.
+Keep those bindings across passive close, which otherwise clears the cache
+before task regeneration. Propagate lookup errors before applying the batch.
+
+The reset_legacy comparison uses Go to create a completed parent and a failed
+child. In the disposable PostgreSQL database it removes the namespace IDs
+from the child's start and the parent's initiation in their original batches.
+It restarts History, resets both workflows and verifies the parent ID,
+namespace ID and workflow result after Go takeover. Control 51642263652
+on 1a4f4202 plus the fixture failed at 18:25:59.814 UTC on 2026-12-24.
+Go Frontend masked Rust History's missing namespace lookup as Internal
+(hash 567fc8f0). Run 51642254060 passed all eight combinations with the fix.
+Run 51644181591 adds a missing parent namespace and checks NamespaceNotFound
+and the unchanged current run after Go takeover in all eight combinations.
+The separate reset_refreshes_name_only_transfers_with_the_resolved_namespace
+test checks the target IDs of pending transfers after passive close.
+
+Remaining gaps include time skipping and CHASM update callbacks.
 The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
@@ -1098,3 +1117,28 @@ runs passed on that exact merge: callback_handoff 51595137451, callback_retry
 reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
 suite timing note in chasm.md. The additional RPCs and search upsert command
 stay on wip/m6-live-followup for separate integration.
+
+### Reset version override membership
+
+Go resetworkflow/api.go checks each operation against the base execution's normal
+workflow queue before acquiring the current run or forking. History owns the decision.
+Matching owns the queue's deployment data. ResetVersions uses the existing worker
+versioning checker, including the GetTaskQueueUserData fallback for older Matching
+hosts. The host cache stores positive and negative answers for at least one second
+(history/fx.go). A v0.30 deployment bypasses membership, while a v0.31 pinned string,
+a pinned override or a one-time target must be present. A missing version returns
+FailedPrecondition. After persistence, potentially inactive versions receive the
+best-effort reactivate-version signal with the same revision-based UUID as Go.
+
+The reset_overrides scenario registers an activity-only build and a draining workflow
+build through Matching. For both pinned and one-time overrides it checks the exact
+rejection and unchanged current run, then the accepted update event and persisted
+override after Go History takes over. It does not exercise delivery to a versioned
+worker, the independent running-workflow options RPC, or inactive-version reactivation.
+
+The reset_reactivation comparison adds a passive recipient at the deployment
+workflow ID. After Go takeover it checks the signal name, identity, empty
+payload and deterministic request IDs for pinned revision 17 and one-time
+revision 18. Draining, duplicate and older revisions must add no signals.
+M4 verified this fixture in 51649560571. A passive recipient cannot show
+whether a deployment worker moves the version from INACTIVE to DRAINING.
