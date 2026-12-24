@@ -110,8 +110,14 @@ fn config(database: &str) -> Config {
         sql: Some(sql),
         ..Default::default()
     };
-    let [frontend, frontend_membership, matching, matching_membership, history, history_membership] =
-        free_ports();
+    let [
+        frontend,
+        frontend_membership,
+        matching,
+        matching_membership,
+        history,
+        history_membership,
+    ] = free_ports();
     let section = |grpc_port, membership_port| Section {
         rpc: Rpc {
             grpc_port,
