@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -185,8 +186,103 @@ func HistoryHandoff(original string) Scenario {
 				return err
 			}
 		}
-		return nil
+		return searchAttributeHandoff(ctx, env, id, original)
 	}}
+}
+
+// Each host writes an upsert. The next host must return it to a worker and
+// through both the public description and reverse history.
+func searchAttributeHandoff(ctx context.Context, env *Env, ns, original string) error {
+	w := resetWorkflow{env: env, namespaceID: ns, id: uuid.NewString(), queue: "upsert-" + uuid.NewString()}
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: w.id, TaskQueue: w.queue}, "upsert")
+	if err != nil {
+		return err
+	}
+	const key = "TemporalChangeVersion"
+	service := env.Client.WorkflowService()
+	runID := run.GetRunID()
+	task, err := w.poll(ctx, runID)
+	if err != nil {
+		return err
+	}
+	for i, next := range []string{cluster.Go, original} {
+		want := fmt.Sprintf("handoff-%d", i+1)
+		payload, err := converter.GetDefaultDataConverter().ToPayload([]string{want})
+		if err != nil {
+			return err
+		}
+		attrs := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{key: payload}}
+		command := &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+			Attributes: &commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes{
+				UpsertWorkflowSearchAttributesCommandAttributes: &commandpb.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: attrs},
+			},
+		}
+		if _, err := service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace, TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{command},
+		}); err != nil {
+			return fmt.Errorf("upsert %s: %w", want, err)
+		}
+		if err := env.Cluster.SwapHistory(ctx, next); err != nil {
+			return err
+		}
+		var description *workflowservice.DescribeWorkflowExecutionResponse
+		if err := eventually(ctx, 15*time.Second, func() error {
+			description, err = env.Client.DescribeWorkflowExecution(ctx, w.id, runID)
+			return err
+		}); err != nil {
+			return err
+		}
+		check := func(source string, attrs *commonpb.SearchAttributes) error {
+			value := attrs.GetIndexedFields()[key]
+			var got []string
+			if value == nil || string(value.Metadata["type"]) != "KeywordList" || converter.GetDefaultDataConverter().FromPayload(value, &got) != nil || !slices.Equal(got, []string{want}) {
+				return fmt.Errorf("%s %s: want typed %s, got %v", next, source, want, value)
+			}
+			return nil
+		}
+		if err := check("describe", description.GetWorkflowExecutionInfo().GetSearchAttributes()); err != nil {
+			return err
+		}
+		reverse, err := service.GetWorkflowExecutionHistoryReverse(ctx, &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
+			Namespace: env.Namespace, Execution: w.execution(runID), MaximumPageSize: 100,
+		})
+		if err != nil {
+			return err
+		}
+		events := reverse.GetHistory().GetEvents()
+		if len(events) == 0 {
+			return fmt.Errorf("%s empty reverse history", next)
+		}
+		if err := check("reverse", events[0].GetUpsertWorkflowSearchAttributesEventAttributes().GetSearchAttributes()); err != nil {
+			return err
+		}
+		if err := w.signal(ctx, runID, want); err != nil {
+			return err
+		}
+		task, err = w.poll(ctx, runID)
+		if err != nil {
+			return err
+		}
+		var latest *commonpb.SearchAttributes
+		for _, event := range task.GetHistory().GetEvents() {
+			if upsert := event.GetUpsertWorkflowSearchAttributesEventAttributes(); upsert != nil {
+				latest = upsert.GetSearchAttributes()
+			}
+		}
+		if err := check("worker replay", latest); err != nil {
+			return err
+		}
+	}
+	_, err = service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace, TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			},
+		}},
+	})
+	return err
 }
 
 func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedRun) (*historyservice.PollMutableStateResponse, error) {
