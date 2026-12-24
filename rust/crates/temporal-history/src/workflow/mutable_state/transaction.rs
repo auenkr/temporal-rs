@@ -165,7 +165,7 @@ impl MutableState {
                     .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
                     .collect()
             },
-            delete_chasm_nodes: Default::default(),
+            delete_chasm_nodes: self.chasm_deletes.clone(),
             upsert_signal_requested_ids: pending.signal_requests().updated.clone(),
             delete_signal_requested_ids: pending.signal_requests().deleted.clone(),
             new_buffered_events: closed.buffered_events,
@@ -220,7 +220,7 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        if self.chasm_updates.is_empty() && !self.callback_workflow_task {
+        if self.chasm_updates.is_empty() && self.chasm_deletes.is_empty() && !self.callback_workflow_task {
             self.check_chasm_write()?;
         }
         self.persist_new_chasm_root();
@@ -488,6 +488,7 @@ impl MutableState {
         let signals = pending.signals().deleted().iter();
         let tombstones: Vec<_> = self
             .deleted_machines()
+            .chain(self.chasm_deletes.iter().cloned().map(K::ChasmNodePath))
             .chain(activities.map(|id| K::ActivityScheduledEventId(*id)))
             .chain(timers.map(|id| K::TimerId(id.clone())))
             .chain(children.map(|id| K::ChildExecutionInitiatedEventId(*id)))
@@ -586,6 +587,7 @@ impl MutableState {
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
         self.chasm_updates.clear();
+        self.chasm_deletes.clear();
         self.callback_workflow_task = false;
         self.callback_regeneration = false;
         self.pending.clear_changes();
