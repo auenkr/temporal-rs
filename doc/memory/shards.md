@@ -54,3 +54,9 @@ membership. Even a test starting only frontend and matching therefore needs a co
 history resolver. The matching client is lazy. Keep its resolver when testing history so
 the engine can obtain the same cached client through Shared::matching. Joining a ring
 or making a network call is not required to construct either client.
+
+The startup fixture releases TCP listeners before the server binds their ports. Allocate
+all ports in one batch and serialize the fixtures so they cannot reuse each other's ports.
+This still leaves a window for other processes. Wait for the server task alongside startup
+so an early exit reports the actual error. A previous CI failure only said the server
+stopped, which is insufficient to establish whether port reuse caused that failure.
