@@ -87,3 +87,10 @@ Actions job 159273430716 at 3a9db0de passed the focused comparison,
 including all 39,214 buffers, 17,340 version transitions, 24 action histories
 and both library tests. This result covers the decisions only. The live
 SDK comparison runs as a separate job.
+
+Actions job 159273431102 passed CLI crash recovery, Rust frontend cross-replay,
+standalone request comparisons, reset, matching, scheduler activities and
+both single-language restart and continuation checks. The live handoff
+failed before receiving its first task. Go's ValidateLongPollContextTimeout
+requires an explicit grpc-timeout on PollWorkflowTaskQueue. Use tonic's
+Request::set_timeout, since a local timeout alone does not send the header.
