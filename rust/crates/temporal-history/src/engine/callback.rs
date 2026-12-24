@@ -24,7 +24,7 @@ pub struct CallbackInvocation {
     pub headers: BTreeMap<String, String>,
     pub result: Option<Payload>,
     pub link: temporal_proto::temporal::api::common::v1::Link,
-    pub failure: Option<(bool,temporal_proto::temporal::api::failure::v1::Failure)>,
+    pub failure: Option<(bool, temporal_proto::temporal::api::failure::v1::Failure)>,
     pub start_time: String,
     pub close_time: String,
     pub request_id: String,
@@ -50,7 +50,9 @@ fn invocation(task: &Task) -> Result<(&Chasm, &str)> {
     Ok((callback, key))
 }
 
-fn standalone()->u32{temporal_chasm::type_id::generate_type_id("nexusoperation.operation")}
+fn standalone() -> u32 {
+    temporal_chasm::type_id::generate_type_id("nexusoperation.operation")
+}
 
 impl WorkflowApi {
     async fn callback_lease(&self, shard: &Arc<dyn ShardContext>, task: &Task) -> Result<Lease> {
@@ -59,19 +61,16 @@ impl WorkflowApi {
             return Err(Error::invalid_argument("callback requires an exact run ID"));
         }
         let archetype = match &task.kind {
-            TaskKind::Chasm(c)=>c.info.archetype_id,
-            TaskKind::ChasmPure{archetype_id}=>*archetype_id,
-            _=>return Err(Error::NotPorted("non-CHASM callback task")),
+            TaskKind::Chasm(c) => c.info.archetype_id,
+            TaskKind::ChasmPure { archetype_id } => *archetype_id,
+            _ => return Err(Error::NotPorted("non-CHASM callback task")),
         };
-        if archetype!=workflow_archetype_id() && archetype!=standalone(){return Err(Error::NotPorted("callback archetype"));}
+        if archetype != workflow_archetype_id() && archetype != standalone() {
+            return Err(Error::NotPorted("callback archetype"));
+        }
         let mut lease = self
             .cache
-            .acquire_run(
-                shard.as_ref(),
-                key.clone(),
-                archetype,
-                Priority::Low,
-            )
+            .acquire_run(shard.as_ref(), key.clone(), archetype, Priority::Low)
             .await?
             .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
             .await?;
@@ -93,10 +92,10 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        if outbound.info.archetype_id==standalone(){
-            let invocation=state.operation_callback(outbound,&shard.services().metrics)?;
+        if outbound.info.archetype_id == standalone() {
+            let invocation = state.operation_callback(outbound, &shard.services().metrics)?;
             lease.release()?;
-            return Ok(invocation)
+            return Ok(invocation);
         }
         if state.validate_callback_invocation(&outbound.info)? != Validation::Current {
             lease.release()?;
@@ -150,8 +149,12 @@ impl WorkflowApi {
         let start = time::from_proto_timestamp(execution.start_time.as_ref());
         let close = time::from_proto_timestamp(event.event_time.as_ref());
         let invocation = CallbackInvocation {
-            link: temporal_proto::temporal::api::common::v1::Link{variant:Some(temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link))},
-            failure:None,
+            link: temporal_proto::temporal::api::common::v1::Link {
+                variant: Some(
+                    temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link),
+                ),
+            },
+            failure: None,
             start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
             close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
             url: nexus.url.clone(),
@@ -174,17 +177,26 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        if outbound.info.archetype_id==standalone(){
+        if outbound.info.archetype_id == standalone() {
             use temporal_chasm::callback::Outcome;
-            let settings=(self.settings)(state.namespace().id());
-            let policy=Exponential::new(settings.callback_retry_initial).maximum(settings.callback_retry_max).expiration(Duration::ZERO);
-            let outcome=match outcome{
-                CallbackOutcome::Succeeded=>Outcome::Succeeded,
-                CallbackOutcome::Failed(m)=>Outcome::Failed(m),
-                CallbackOutcome::Retryable(m)=>Outcome::AttemptFailed(m),
+            let settings = (self.settings)(state.namespace().id());
+            let policy = Exponential::new(settings.callback_retry_initial)
+                .maximum(settings.callback_retry_max)
+                .expiration(Duration::ZERO);
+            let outcome = match outcome {
+                CallbackOutcome::Succeeded => Outcome::Succeeded,
+                CallbackOutcome::Failed(m) => Outcome::Failed(m),
+                CallbackOutcome::Retryable(m) => Outcome::AttemptFailed(m),
             };
-            if !state.save_operation_callback(outbound,&shard.services().metrics,outcome,&policy)?{return lease.release()}
-            return persist(lease,shard.as_ref()).await
+            if !state.save_operation_callback(
+                outbound,
+                &shard.services().metrics,
+                outcome,
+                &policy,
+            )? {
+                return lease.release();
+            }
+            return persist(lease, shard.as_ref()).await;
         }
         let task = &outbound.info;
         if state.validate_callback_invocation(task)? != Validation::Current {
@@ -233,8 +245,9 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        let resumed=if matches!(task.kind,TaskKind::ChasmPure{archetype_id} if archetype_id==standalone()){
-            state.resume_operation_callbacks(task.visibility_time,&shard.services().metrics)?
+        let resumed = if matches!(task.kind,TaskKind::ChasmPure{archetype_id} if archetype_id==standalone())
+        {
+            state.resume_operation_callbacks(task.visibility_time, &shard.services().metrics)?
         } else {
             state.resume_callback_timers(task.visibility_time, state.now())?
         };

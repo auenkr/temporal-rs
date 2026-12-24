@@ -274,76 +274,141 @@ impl MutableState {
         ))
     }
 
-    pub(crate) fn operation_callback(&mut self,task:&Chasm,metrics:&Handler)->Result<Option<crate::engine::callback::CallbackInvocation>>{
+    pub(crate) fn operation_callback(
+        &mut self,
+        task: &Chasm,
+        metrics: &Handler,
+    ) -> Result<Option<crate::engine::callback::CallbackInvocation>> {
         use temporal_proto::temporal::api::common::v1::{Link,link};
         use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::callback::Variant;
         use temporal_proto::temporal::server::chasm::lib::nexusoperation::proto::v1::OperationStatus;
         use temporal_proto::temporal::api::workflowservice::v1::poll_nexus_operation_execution_response::Outcome;
-        let (tree,backend)=self.operation_tree(metrics)?;
-        let Some(reference)=Self::valid_invocation(&tree,&backend,task)? else {return Ok(None)};
-        let cb=tree.read::<callback::Callback,_>(&backend,&reference,|ctx,h|Ok(ctx.data(h)?.clone()))?;
-        let Some(Variant::Nexus(nexus))=cb.callback.and_then(|c|c.variant) else {return Err(Error::NotPorted("standalone callback variant"));};
-        let (scheduled,status,outcome)=tree.read::<nexus_operation::Operation,_>(&backend,&ComponentRef::default(),|ctx,h|{
-            let op=ctx.data(h)?;
-            Ok((op.scheduled_time,op.status(),nexus_operation::outcome(ctx,h)?))
-        })?;
-        let (result,failure)=match outcome {
-            Some(Outcome::Result(payload))=>(Some(payload),None),
-            Some(Outcome::Failure(failure))=>(None,Some((status==OperationStatus::Canceled,failure))),
-            None if status==OperationStatus::Succeeded=>(None,None),
-            None=>return Err(Error::internal("missing standalone outcome")),
+        let (tree, backend) = self.operation_tree(metrics)?;
+        let Some(reference) = Self::valid_invocation(&tree, &backend, task)? else {
+            return Ok(None);
         };
-        let key=backend.state.workflow_key();
-        let start=crate::time::time_value(scheduled.as_ref());
-        let close=crate::time::time_value(backend.state.execution_info().close_time.as_ref());
-        Ok(Some(crate::engine::callback::CallbackInvocation{
-            link:Link{variant:Some(link::Variant::NexusOperation(link::NexusOperation{namespace:backend.state.namespace().name().into(),operation_id:key.workflow_id.clone(),run_id:key.run_id.clone()}))},
-            start_time:start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
-            close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi,true),
-            url:nexus.url,headers:nexus.header,result,failure,request_id:cb.request_id,attempt:cb.attempt,workflow_key:key,
+        let cb = tree.read::<callback::Callback, _>(&backend, &reference, |ctx, h| {
+            Ok(ctx.data(h)?.clone())
+        })?;
+        let Some(Variant::Nexus(nexus)) = cb.callback.and_then(|c| c.variant) else {
+            return Err(Error::NotPorted("standalone callback variant"));
+        };
+        let (scheduled, status, outcome) = tree.read::<nexus_operation::Operation, _>(
+            &backend,
+            &ComponentRef::default(),
+            |ctx, h| {
+                let op = ctx.data(h)?;
+                Ok((
+                    op.scheduled_time,
+                    op.status(),
+                    nexus_operation::outcome(ctx, h)?,
+                ))
+            },
+        )?;
+        let (result, failure) = match outcome {
+            Some(Outcome::Result(payload)) => (Some(payload), None),
+            Some(Outcome::Failure(failure)) => {
+                (None, Some((status == OperationStatus::Canceled, failure)))
+            }
+            None if status == OperationStatus::Succeeded => (None, None),
+            None => return Err(Error::internal("missing standalone outcome")),
+        };
+        let key = backend.state.workflow_key();
+        let start = crate::time::time_value(scheduled.as_ref());
+        let close = crate::time::time_value(backend.state.execution_info().close_time.as_ref());
+        Ok(Some(crate::engine::callback::CallbackInvocation {
+            link: Link {
+                variant: Some(link::Variant::NexusOperation(link::NexusOperation {
+                    namespace: backend.state.namespace().name().into(),
+                    operation_id: key.workflow_id.clone(),
+                    run_id: key.run_id.clone(),
+                })),
+            },
+            start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            url: nexus.url,
+            headers: nexus.header,
+            result,
+            failure,
+            request_id: cb.request_id,
+            attempt: cb.attempt,
+            workflow_key: key,
         }))
     }
 
-    fn valid_invocation(tree:&Tree,backend:&Backend<'_>,task:&Chasm)->Result<Option<ComponentRef>>{
-        if task.info.type_id!=temporal_chasm::type_id::generate_type_id("callback.invoke") || task.info.archetype_id!=backend.state.root_archetype(){
+    fn valid_invocation(
+        tree: &Tree,
+        backend: &Backend<'_>,
+        task: &Chasm,
+    ) -> Result<Option<ComponentRef>> {
+        if task.info.type_id != temporal_chasm::type_id::generate_type_id("callback.invoke")
+            || task.info.archetype_id != backend.state.root_archetype()
+        {
             return Err(Error::NotPorted("unsupported standalone outbound task"));
         }
-        if tree.check_side_effect_task(backend,&task.info,&Default::default())? != temporal_chasm::live::SideEffectTaskState::Valid {
-            return Ok(None)
+        if tree.check_side_effect_task(backend, &task.info, &Default::default())?
+            != temporal_chasm::live::SideEffectTaskState::Valid
+        {
+            return Ok(None);
         }
-        Ok(Some(ComponentRef{path:task.info.path.clone(),..Default::default()}))
+        Ok(Some(ComponentRef {
+            path: task.info.path.clone(),
+            ..Default::default()
+        }))
     }
 
-    pub(crate) fn save_operation_callback(&mut self,task:&Chasm,metrics:&Handler,outcome:callback::Outcome,policy:&dyn temporal_common::backoff::RetryPolicy<String>)->Result<bool>{
-        let (mut tree,mut backend)=self.operation_tree(metrics)?;
-        let Some(reference)=Self::valid_invocation(&tree,&backend,task)? else {return Ok(false)};
-        tree.update(&mut backend,&reference,Intent::Progress,|ctx,h|callback::save_result(ctx,h,outcome,policy))?;
-        Self::commit_tree(tree,&mut backend)?;
+    pub(crate) fn save_operation_callback(
+        &mut self,
+        task: &Chasm,
+        metrics: &Handler,
+        outcome: callback::Outcome,
+        policy: &dyn temporal_common::backoff::RetryPolicy<String>,
+    ) -> Result<bool> {
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        let Some(reference) = Self::valid_invocation(&tree, &backend, task)? else {
+            return Ok(false);
+        };
+        tree.update(&mut backend, &reference, Intent::Progress, |ctx, h| {
+            callback::save_result(ctx, h, outcome, policy)
+        })?;
+        Self::commit_tree(tree, &mut backend)?;
         Ok(true)
     }
 
-    pub(crate) fn resume_operation_callbacks(&mut self,visibility:Time,metrics:&Handler)->Result<bool>{
+    pub(crate) fn resume_operation_callbacks(
+        &mut self,
+        visibility: Time,
+        metrics: &Handler,
+    ) -> Result<bool> {
         use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
-        if self.execution_state.state()!=State::Completed {
+        if self.execution_state.state() != State::Completed {
             return Err(Error::NotPorted("running standalone operation timer"));
         }
-        let mut first=None;
-        for node in self.chasm_nodes.values(){
-            let Some(Attributes::ComponentAttributes(attrs))=&node.metadata.attributes else {continue};
+        let mut first = None;
+        for node in self.chasm_nodes.values() {
+            let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
+                continue;
+            };
             for task in &attrs.pure_tasks {
-                if task.type_id!=temporal_chasm::type_id::generate_type_id("callback.backoff"){
-                    return Err(Error::NotPorted("standalone non-callback timer"))
+                if task.type_id != temporal_chasm::type_id::generate_type_id("callback.backoff") {
+                    return Err(Error::NotPorted("standalone non-callback timer"));
                 }
-                let at=crate::time::time_value(task.scheduled_time.as_ref());
-                first=Some(first.map_or(at,|t:Time| t.min(at)));
+                let at = crate::time::time_value(task.scheduled_time.as_ref());
+                first = Some(first.map_or(at, |t: Time| t.min(at)));
             }
         }
-        let Some(at)=first.filter(|t|*t<=visibility) else {return Ok(false)};
-        let now=self.now();
-        if at>now{return Err(Error::unavailable("callback timer not due"))}
-        let (mut tree,mut backend)=self.operation_tree(metrics)?;
-        if tree.run_due_pure_tasks(&mut backend,now)?==0{return Ok(false)}
-        Self::commit_tree(tree,&mut backend)?;
+        let Some(at) = first.filter(|t| *t <= visibility) else {
+            return Ok(false);
+        };
+        let now = self.now();
+        if at > now {
+            return Err(Error::unavailable("callback timer not due"));
+        }
+        let (mut tree, mut backend) = self.operation_tree(metrics)?;
+        if tree.run_due_pure_tasks(&mut backend, now)? == 0 {
+            return Ok(false);
+        }
+        Self::commit_tree(tree, &mut backend)?;
         Ok(true)
     }
 }

@@ -67,14 +67,22 @@ impl Delivery {
             .value((namespace, destination))
             .to_std();
         let mut headers = HeaderMap::new();
-        let (state,content_headers,body)=if let Some((canceled,failure))=invocation.failure{
-            let body=temporal_nexus::failure::NexusFailure::from_temporal(failure)
-                .and_then(|f|temporal_common::go::json::to_vec(&f).map_err(|e|e.to_string()));
-            let Ok(body)=body else{return Ok(CallbackOutcome::Failed("cannot encode Nexus failure".into()))};
-            (if canceled{"canceled"}else{"failed"},content::ContentHeader::from([("type".into(),"application/json".into())]),body.into())
-        }else{
-            let (headers,body)=content::serialize(invocation.result.as_ref());
-            ("succeeded",headers,body)
+        let (state, content_headers, body) = if let Some((canceled, failure)) = invocation.failure {
+            let body = temporal_nexus::failure::NexusFailure::from_temporal(failure)
+                .and_then(|f| temporal_common::go::json::to_vec(&f).map_err(|e| e.to_string()));
+            let Ok(body) = body else {
+                return Ok(CallbackOutcome::Failed(
+                    "cannot encode Nexus failure".into(),
+                ));
+            };
+            (
+                if canceled { "canceled" } else { "failed" },
+                content::ContentHeader::from([("type".into(), "application/json".into())]),
+                body.into(),
+            )
+        } else {
+            let (headers, body) = content::serialize(invocation.result.as_ref());
+            ("succeeded", headers, body)
         };
         for (key, value) in content_headers {
             if key.eq_ignore_ascii_case("length") {
@@ -116,10 +124,7 @@ impl Delivery {
             };
             headers.insert(name, value);
         }
-        headers.insert(
-            "nexus-operation-state",
-            HeaderValue::from_static(state),
-        );
+        headers.insert("nexus-operation-state", HeaderValue::from_static(state));
         let link = temporal_nexus::link::NexusLink::from_link(&invocation.link)
             .and_then(|link| link.encode().ok())
             .ok_or(TaskError::DependencyNotCompleted)?;
