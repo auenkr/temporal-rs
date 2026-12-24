@@ -358,14 +358,17 @@ Missing parts of `workflow`, and what they block:
 |---|---|---|
 | Workflow context: load, create, update, conflict resolution, size limits | `context.go`, `transaction_impl.go` | the engine and every API handler |
 | Workflow cache and lock | `cache/cache.go` | the engine and every API handler |
-| Update registry | `update/` | completing workflow tasks, the update APIs |
-| Query registry | `query.go`, `query_registry.go` | `QueryWorkflow` and completing workflow tasks |
 | CHASM tree and HSM nodes in mutable state | `go/chasm`, `hsm` | every run written by Go, callbacks, Nexus operations |
 | Time skipping, migration to CHASM, workflow rules | `mutable_state_impl.go` | only runs that use them |
 
 The shard context and controller need only the task types and M3's stores. The engine can be written
 against the context and cache interfaces, but runs nothing before they exist.
 
+- Updates: the workflow context owns an `update::Registry` next to mutable state. It must create a new
+  one when `failover_version()` differs from the current version, clear it when it unloads mutable
+  state, and run the `effect::Buffer` after the write. Waiting needs no workflow lock.
+- Queries: mutable state owns its `QueryRegistry`. Unloading is dropping it, which answers the waiting
+  requests with "buffered query cleared". A request that stops waiting drops its `BufferedQuery`.
 - The async caller has to ask matching for the version to check for continue-as-new before it starts
   a workflow task (`version_to_check_for_continue_as_new`).
 - `HistoryReader` in `events/cache.rs` stands in for M3's execution manager.
