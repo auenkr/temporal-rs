@@ -431,8 +431,9 @@ impl MutableState {
         let Some(first) = earliest else {
             return Ok(false);
         };
-        // The shard rounds scheduled keys up and can move them past the queue cursor.
-        if first.timestamp_millis() > visibility.timestamp_millis() {
+        // Shard assignment rounds up to the next millisecond and can advance
+        // beyond the queue cursor. Only an earlier key belongs to a stale timer.
+        if first > visibility {
             return Ok(false);
         }
         if first > now {
