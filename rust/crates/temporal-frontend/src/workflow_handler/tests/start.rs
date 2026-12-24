@@ -230,11 +230,14 @@ async fn limits_the_nexus_serialization_context() {
 #[tokio::test]
 async fn needs_a_namespace() {
     let (handler, _) = handler(&[]);
-    let result = handler.start_workflow_execution(Request::new(StartWorkflowExecutionRequest {
-        namespace: String::new(),
-        ..request()
-    }));
-    let error = ServiceError::from(result.await.unwrap_err());
+    let start = |namespace: &str| {
+        handler.start_workflow_execution(Request::new(StartWorkflowExecutionRequest {
+            namespace: namespace.into(),
+            ..request()
+        }))
+    };
+    assert_invalid(start("").await, "Namespace is empty.");
+    let error = ServiceError::from(start("unknown").await.unwrap_err());
     assert!(matches!(error.kind(), ErrorKind::NamespaceNotFound(_)));
 }
 

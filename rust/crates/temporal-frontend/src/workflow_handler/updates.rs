@@ -44,7 +44,7 @@ use crate::errors;
 const OPERATION: &str = "UpdateWorkflowExecution";
 
 /// How long a poll for an update may take, whatever the caller asks for.
-const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+pub(super) const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 const NOT_EXECUTED: &str = "Update-with-Start could not be executed.";
 

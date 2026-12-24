@@ -3,14 +3,18 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod activities;
+mod build_ids;
 mod executions;
 mod polls;
+mod queries;
 mod start;
+mod task_queues;
 mod tasks;
 #[cfg(test)]
 mod tests;
 mod updates;
 mod versioning;
+mod workers;
 
 use std::{sync::Arc, time::Duration};
 
@@ -23,6 +27,7 @@ use temporal_common::{
         Handler, Tag,
         defs::{BLOB_SIZE_ERROR, EVENT_BLOB_SIZE},
     },
+    tqid,
 };
 use temporal_dynamicconfig::{
     Collection, Global, Namespace, Property, converters::CallbackKind, keys,
@@ -30,9 +35,12 @@ use temporal_dynamicconfig::{
 use temporal_namespace::Registry;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, workflowservice::v1::*},
-    server::api::{
-        historyservice::v1::history_service_server::HistoryService,
-        matchingservice::v1::matching_service_server::MatchingService,
+    server::{
+        api::{
+            historyservice::v1::history_service_server::HistoryService,
+            matchingservice::v1::matching_service_server::MatchingService,
+        },
+        chasm::lib::worker::proto::v1::worker_service_server::WorkerService,
     },
 };
 use temporal_validation::{
@@ -57,6 +65,24 @@ struct Limits {
     old_worker_versioning: Property<bool, Namespace>,
     /// Activities without a workflow.
     standalone_activities: Property<bool, Namespace>,
+    workflow_pause: Property<bool, Namespace>,
+    disallow_query: Property<bool, Namespace>,
+}
+
+/// Tells which host of the matching service has a partition (`matching.RoutingClient`).
+pub trait MatchingRoutes: Send + Sync {
+    fn host(&self, partition: &tqid::Partition) -> Result<String, ServiceError>;
+}
+
+/// The services that have the data.
+#[derive(Clone)]
+pub struct Services {
+    pub history: Arc<dyn HistoryService>,
+    pub matching: Arc<dyn MatchingService>,
+    /// Without this, a request may go to the same host several times.
+    pub matching_routes: Option<Arc<dyn MatchingRoutes>>,
+    /// The state machines of workers in the history service.
+    pub worker_states: Arc<dyn WorkerService>,
 }
 
 pub struct WorkflowHandler {
@@ -64,7 +90,14 @@ pub struct WorkflowHandler {
     current_cluster: String,
     history: Arc<dyn HistoryService>,
     matching: Arc<dyn MatchingService>,
+    matching_routes: Option<Arc<dyn MatchingRoutes>>,
+    worker_states: Arc<dyn WorkerService>,
+    /// The HTTP API, which Nexus needs, is served.
+    http_enabled: bool,
     limits: Limits,
+    build_ids: build_ids::Settings,
+    task_queues: task_queues::Settings,
+    workers: workers::Settings,
     polls: polls::Polls,
     callbacks: callbacks::Validator,
     links: links::Validator,
@@ -127,8 +160,8 @@ impl WorkflowHandler {
         config: &Arc<Collection>,
         registry: Arc<Registry>,
         current_cluster: impl Into<String>,
-        history: Arc<dyn HistoryService>,
-        matching: Arc<dyn MatchingService>,
+        services: Services,
+        http_enabled: bool,
         search_attributes: Arc<dyn SearchAttributeRules>,
         metrics: Handler,
     ) -> Self {
@@ -140,8 +173,14 @@ impl WorkflowHandler {
             polls: polls::Polls::new(config, registry.clone(), current_cluster.clone()),
             registry,
             current_cluster,
-            history,
-            matching,
+            history: services.history,
+            matching: services.matching,
+            matching_routes: services.matching_routes,
+            worker_states: services.worker_states,
+            http_enabled,
+            build_ids: build_ids::Settings::new(config),
+            task_queues: task_queues::Settings::new(config),
+            workers: workers::Settings::new(config),
             limits: Limits {
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
@@ -156,6 +195,8 @@ impl WorkflowHandler {
                 old_worker_versioning: keys::FRONTEND_ENABLE_WORKER_VERSIONING_WORKFLOW_AP_IS
                     .get(config),
                 standalone_activities: keys::activity::ENABLED.get(config),
+                workflow_pause: keys::WORKFLOW_PAUSE_ENABLED.get(config),
+                disallow_query: keys::DISALLOW_QUERY.get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),
@@ -252,15 +293,28 @@ macro_rules! handlers {
 }
 
 handlers! {
+    count_workers: CountWorkersRequest => CountWorkersResponse,
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
+    describe_task_queue: DescribeTaskQueueRequest => DescribeTaskQueueResponse,
+    describe_worker: DescribeWorkerRequest => DescribeWorkerResponse,
     execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
+    fetch_worker_config: FetchWorkerConfigRequest => FetchWorkerConfigResponse,
+    get_system_info: GetSystemInfoRequest => GetSystemInfoResponse,
+    get_worker_build_id_compatibility: GetWorkerBuildIdCompatibilityRequest => GetWorkerBuildIdCompatibilityResponse,
+    get_worker_versioning_rules: GetWorkerVersioningRulesRequest => GetWorkerVersioningRulesResponse,
+    list_task_queue_partitions: ListTaskQueuePartitionsRequest => ListTaskQueuePartitionsResponse,
+    list_workers: ListWorkersRequest => ListWorkersResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,
+    pause_workflow_execution: PauseWorkflowExecutionRequest => PauseWorkflowExecutionResponse,
     poll_activity_task_queue: PollActivityTaskQueueRequest => PollActivityTaskQueueResponse,
     poll_nexus_task_queue: PollNexusTaskQueueRequest => PollNexusTaskQueueResponse,
+    poll_workflow_execution_time_skipping: PollWorkflowExecutionTimeSkippingRequest => PollWorkflowExecutionTimeSkippingResponse,
     poll_workflow_execution_update: PollWorkflowExecutionUpdateRequest => PollWorkflowExecutionUpdateResponse,
     poll_workflow_task_queue: PollWorkflowTaskQueueRequest => PollWorkflowTaskQueueResponse,
+    query_workflow: QueryWorkflowRequest => QueryWorkflowResponse,
     record_activity_task_heartbeat: RecordActivityTaskHeartbeatRequest => RecordActivityTaskHeartbeatResponse,
     record_activity_task_heartbeat_by_id: RecordActivityTaskHeartbeatByIdRequest => RecordActivityTaskHeartbeatByIdResponse,
+    record_worker_heartbeat: RecordWorkerHeartbeatRequest => RecordWorkerHeartbeatResponse,
     request_cancel_workflow_execution: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse,
     reset_activity: ResetActivityRequest => ResetActivityResponse,
     reset_sticky_task_queue: ResetStickyTaskQueueRequest => ResetStickyTaskQueueResponse,
@@ -276,12 +330,18 @@ handlers! {
     respond_query_task_completed: RespondQueryTaskCompletedRequest => RespondQueryTaskCompletedResponse,
     respond_workflow_task_completed: RespondWorkflowTaskCompletedRequest => RespondWorkflowTaskCompletedResponse,
     respond_workflow_task_failed: RespondWorkflowTaskFailedRequest => RespondWorkflowTaskFailedResponse,
+    shutdown_worker: ShutdownWorkerRequest => ShutdownWorkerResponse,
     signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
     signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,
     start_workflow_execution: StartWorkflowExecutionRequest => StartWorkflowExecutionResponse,
     terminate_workflow_execution: TerminateWorkflowExecutionRequest => TerminateWorkflowExecutionResponse,
     unpause_activity: UnpauseActivityRequest => UnpauseActivityResponse,
+    unpause_workflow_execution: UnpauseWorkflowExecutionRequest => UnpauseWorkflowExecutionResponse,
     update_activity_options: UpdateActivityOptionsRequest => UpdateActivityOptionsResponse,
+    update_task_queue_config: UpdateTaskQueueConfigRequest => UpdateTaskQueueConfigResponse,
+    update_worker_build_id_compatibility: UpdateWorkerBuildIdCompatibilityRequest => UpdateWorkerBuildIdCompatibilityResponse,
+    update_worker_config: UpdateWorkerConfigRequest => UpdateWorkerConfigResponse,
+    update_worker_versioning_rules: UpdateWorkerVersioningRulesRequest => UpdateWorkerVersioningRulesResponse,
     update_workflow_execution: UpdateWorkflowExecutionRequest => UpdateWorkflowExecutionResponse,
     update_workflow_execution_options: UpdateWorkflowExecutionOptionsRequest => UpdateWorkflowExecutionOptionsResponse,
 }

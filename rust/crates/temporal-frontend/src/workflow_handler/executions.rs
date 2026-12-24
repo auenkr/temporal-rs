@@ -208,6 +208,54 @@ impl WorkflowHandler {
         Ok(DeleteWorkflowExecutionResponse::default())
     }
 
+    pub(super) async fn pause_workflow_execution(
+        &self,
+        context: Context,
+        request: PauseWorkflowExecutionRequest,
+    ) -> Result<PauseWorkflowExecutionResponse, Status> {
+        let namespace = &request.namespace;
+        if !self.limits.workflow_pause.value(namespace) {
+            return Err(ServiceError::unimplemented(format!(
+                "workflow pause is not enabled for namespace: {namespace}"
+            ))
+            .into());
+        }
+        let request = history::PauseWorkflowExecutionRequest {
+            namespace_id: self.namespace_id(namespace).await?,
+            pause_request: Some(request),
+        };
+        self.history
+            .pause_workflow_execution(context.call(request))
+            .await?;
+        Ok(PauseWorkflowExecutionResponse::default())
+    }
+
+    /// Works even if pausing is disabled, so that paused workflows can go on.
+    pub(super) async fn unpause_workflow_execution(
+        &self,
+        context: Context,
+        request: UnpauseWorkflowExecutionRequest,
+    ) -> Result<UnpauseWorkflowExecutionResponse, Status> {
+        for (value, name) in [
+            (&request.reason, "reason"),
+            (&request.request_id, "request id"),
+            (&request.identity, "identity"),
+        ] {
+            if self.is_too_long(value) {
+                let message = format!("{name} is too long.");
+                return Err(ServiceError::invalid_argument(message).into());
+            }
+        }
+        let request = history::UnpauseWorkflowExecutionRequest {
+            namespace_id: self.namespace_id(&request.namespace).await?,
+            unpause_request: Some(request),
+        };
+        self.history
+            .unpause_workflow_execution(context.call(request))
+            .await?;
+        Ok(UnpauseWorkflowExecutionResponse::default())
+    }
+
     pub(super) async fn update_activity_options(
         &self,
         context: Context,

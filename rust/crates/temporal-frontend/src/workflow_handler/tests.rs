@@ -16,15 +16,22 @@ use temporal_proto::temporal::{
         taskqueue::v1::TaskQueue,
         workflow::v1::{PostResetOperation, WorkflowExecutionOptions, post_reset_operation},
     },
-    server::api::{historyservice::v1 as history, matchingservice::v1 as matching},
+    server::{
+        api::{historyservice::v1 as history, matchingservice::v1 as matching},
+        chasm::lib::worker::proto::v1 as worker,
+    },
 };
 use temporal_validation::workflow::NoSearchAttributes;
+use tokio::sync::Barrier;
 
 mod activities;
 mod polls;
+mod queries;
 mod start;
+mod task_queues;
 mod tasks;
 mod updates;
+mod workers;
 
 use super::{
     executions::{DEFAULT_TERMINATE_IDENTITY, DEFAULT_TERMINATE_REASON},
@@ -63,6 +70,10 @@ struct Requests {
     workflow_completed: Vec<history::RespondWorkflowTaskCompletedRequest>,
     workflow_failed: Vec<history::RespondWorkflowTaskFailedRequest>,
     reset_sticky: Vec<history::ResetStickyTaskQueueRequest>,
+    query: Vec<history::QueryWorkflowRequest>,
+    poll_time_skipping: Vec<history::PollWorkflowExecutionTimeSkippingRequest>,
+    pause_workflow: Vec<history::PauseWorkflowExecutionRequest>,
+    unpause_workflow: Vec<history::UnpauseWorkflowExecutionRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -79,6 +90,10 @@ impl History {
 #[derive(Default)]
 struct Matching {
     no_tasks: bool,
+    /// The next answers of methods, instead of the usual ones.
+    errors: Mutex<Vec<(&'static str, Status)>>,
+    /// Heartbeats are answered when others wait here too.
+    heartbeats: Option<Arc<Barrier>>,
     requests: Mutex<MatchingRequests>,
 }
 
@@ -92,6 +107,19 @@ struct MatchingRequests {
     query_completed: Vec<matching::RespondQueryTaskCompletedRequest>,
     nexus_completed: Vec<matching::RespondNexusTaskCompletedRequest>,
     nexus_failed: Vec<matching::RespondNexusTaskFailedRequest>,
+    cancel_worker: Vec<matching::CancelOutstandingWorkerPollsRequest>,
+    unload: Vec<matching::ForceUnloadTaskQueuePartitionRequest>,
+    drain: Vec<matching::DrainSessionWorkerQueueRequest>,
+    list_workers: Vec<matching::ListWorkersRequest>,
+    count_workers: Vec<matching::CountWorkersRequest>,
+    describe_worker: Vec<matching::DescribeWorkerRequest>,
+    describe_queue: Vec<matching::DescribeTaskQueueRequest>,
+    list_partitions: Vec<matching::ListTaskQueuePartitionsRequest>,
+    config: Vec<matching::UpdateTaskQueueConfigRequest>,
+    update_sets: Vec<matching::UpdateWorkerBuildIdCompatibilityRequest>,
+    get_sets: Vec<matching::GetWorkerBuildIdCompatibilityRequest>,
+    update_rules: Vec<matching::UpdateWorkerVersioningRulesRequest>,
+    get_rules: Vec<matching::GetWorkerVersioningRulesRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -100,7 +128,42 @@ impl Matching {
         if self.no_tasks && method.starts_with("poll_") {
             std::future::pending::<()>().await;
         }
-        Ok(Response::new(response))
+        if method == "record_worker_heartbeat"
+            && let Some(barrier) = &self.heartbeats
+        {
+            barrier.wait().await;
+        }
+        let mut errors = lock(&self.errors);
+        match errors.iter().position(|(name, _)| *name == method) {
+            Some(i) => Err(errors.remove(i).1),
+            None => Ok(Response::new(response)),
+        }
+    }
+}
+
+/// The state machines of workers.
+#[derive(Default)]
+struct WorkerStates {
+    error: Option<Status>,
+    barrier: Option<Arc<Barrier>>,
+    requests: Mutex<WorkerStateRequests>,
+}
+
+#[derive(Default)]
+struct WorkerStateRequests {
+    heartbeat: Vec<worker::RecordHeartbeatRequest>,
+    metadata: Vec<MetadataMap>,
+}
+
+impl WorkerStates {
+    async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
+        if let Some(barrier) = &self.barrier {
+            barrier.wait().await;
+        }
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(Response::new(response)),
+        }
     }
 }
 
@@ -207,6 +270,30 @@ mock! {
     respond_workflow_task_failed, workflow_failed: RespondWorkflowTaskFailedRequest
         => RespondWorkflowTaskFailedResponse {};
     reset_sticky_task_queue, reset_sticky: ResetStickyTaskQueueRequest => ResetStickyTaskQueueResponse {};
+    query_workflow, query: QueryWorkflowRequest
+        => QueryWorkflowResponse {
+            response: Some(QueryWorkflowResponse {
+                query_result: Some(Payloads::default()),
+                ..Default::default()
+            }),
+        };
+    poll_workflow_execution_time_skipping, poll_time_skipping: PollWorkflowExecutionTimeSkippingRequest
+        => PollWorkflowExecutionTimeSkippingResponse {
+            response: Some(PollWorkflowExecutionTimeSkippingResponse {
+                failed_reason: "reason".into(),
+                ..Default::default()
+            }),
+        };
+    pause_workflow_execution, pause_workflow: PauseWorkflowExecutionRequest
+        => PauseWorkflowExecutionResponse {};
+    unpause_workflow_execution, unpause_workflow: UnpauseWorkflowExecutionRequest
+        => UnpauseWorkflowExecutionResponse {};
+}
+
+mock! {
+    WorkerStates: WorkerService, worker;
+    record_heartbeat, heartbeat: RecordHeartbeatRequest
+        => RecordHeartbeatResponse { ..Default::default() };
 }
 
 mock! {
@@ -228,6 +315,53 @@ mock! {
         => RespondNexusTaskCompletedResponse {};
     respond_nexus_task_failed, nexus_failed: RespondNexusTaskFailedRequest
         => RespondNexusTaskFailedResponse {};
+    cancel_outstanding_worker_polls, cancel_worker: CancelOutstandingWorkerPollsRequest
+        => CancelOutstandingWorkerPollsResponse { cancelled_count: 1 };
+    force_unload_task_queue_partition, unload: ForceUnloadTaskQueuePartitionRequest
+        => ForceUnloadTaskQueuePartitionResponse { was_loaded: true };
+    drain_session_worker_queue, drain: DrainSessionWorkerQueueRequest
+        => DrainSessionWorkerQueueResponse {};
+    list_workers, list_workers: ListWorkersRequest
+        => ListWorkersResponse { next_page_token: "next".into(), ..Default::default() };
+    count_workers, count_workers: CountWorkersRequest => CountWorkersResponse { count: 7 };
+    describe_worker, describe_worker: DescribeWorkerRequest
+        => DescribeWorkerResponse { worker_info: Some(Default::default()) };
+    describe_task_queue, describe_queue: DescribeTaskQueueRequest
+        => DescribeTaskQueueResponse {
+            desc_response: Some(DescribeTaskQueueResponse {
+                fairness_enabled: true,
+                ..Default::default()
+            }),
+        };
+    list_task_queue_partitions, list_partitions: ListTaskQueuePartitionsRequest
+        => ListTaskQueuePartitionsResponse {
+            activity_task_queue_partitions: vec![Default::default()],
+            workflow_task_queue_partitions: vec![Default::default(); 2],
+        };
+    update_task_queue_config, config: UpdateTaskQueueConfigRequest
+        => UpdateTaskQueueConfigResponse { updated_taskqueue_config: Some(Default::default()) };
+    update_worker_build_id_compatibility, update_sets: UpdateWorkerBuildIdCompatibilityRequest
+        => UpdateWorkerBuildIdCompatibilityResponse {};
+    get_worker_build_id_compatibility, get_sets: GetWorkerBuildIdCompatibilityRequest
+        => GetWorkerBuildIdCompatibilityResponse {
+            response: Some(GetWorkerBuildIdCompatibilityResponse {
+                major_version_sets: vec![Default::default()],
+            }),
+        };
+    update_worker_versioning_rules, update_rules: UpdateWorkerVersioningRulesRequest
+        => UpdateWorkerVersioningRulesResponse {
+            response: Some(UpdateWorkerVersioningRulesResponse {
+                conflict_token: "token".into(),
+                ..Default::default()
+            }),
+        };
+    get_worker_versioning_rules, get_rules: GetWorkerVersioningRulesRequest
+        => GetWorkerVersioningRulesResponse {
+            response: Some(GetWorkerVersioningRulesResponse {
+                conflict_token: "token".into(),
+                ..Default::default()
+            }),
+        };
 }
 
 fn new_handler(
@@ -236,12 +370,26 @@ fn new_handler(
     history: Arc<History>,
     matching: Arc<Matching>,
 ) -> Arc<WorkflowHandler> {
+    let services = Services {
+        history,
+        matching,
+        matching_routes: None,
+        worker_states: Arc::new(WorkerStates::default()),
+    };
+    handler_with(config, registry, services)
+}
+
+fn handler_with(
+    config: &Arc<Collection>,
+    registry: Arc<Registry>,
+    services: Services,
+) -> Arc<WorkflowHandler> {
     Arc::new(WorkflowHandler::new(
         config,
         registry,
         CURRENT,
-        history,
-        matching,
+        services,
+        true,
         Arc::new(NoSearchAttributes),
         Handler::noop(),
     ))
@@ -267,6 +415,14 @@ fn handler(settings: &[(&str, Value)]) -> (Arc<dyn WorkflowService>, Arc<History
     handler_for(testing::namespace(NAMESPACE, CURRENT), settings, None)
 }
 
+fn handler_and_matching(settings: &[(&str, Value)]) -> (Arc<dyn WorkflowService>, Arc<Matching>) {
+    let matching = Arc::new(Matching::default());
+    let registry = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]).registry();
+    let config = testing::config(settings);
+    let handler = new_handler(&config, registry, Arc::default(), matching.clone());
+    (handler, matching)
+}
+
 fn execution(run_id: &str) -> Option<WorkflowExecution> {
     Some(WorkflowExecution {
         workflow_id: "workflow-id".into(),
@@ -289,6 +445,17 @@ fn large_link(size: usize) -> Link {
 fn assert_invalid<T: std::fmt::Debug>(result: Result<Response<T>, Status>, message: &str) {
     let error = ServiceError::from(result.unwrap_err());
     assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
+    assert_eq!(error.message(), message);
+}
+
+#[track_caller]
+fn assert_error<T: std::fmt::Debug>(
+    result: Result<Response<T>, Status>,
+    kind: &ErrorKind,
+    message: &str,
+) {
+    let error = ServiceError::from(result.unwrap_err());
+    assert_eq!(error.kind(), kind);
     assert_eq!(error.message(), message);
 }
 
