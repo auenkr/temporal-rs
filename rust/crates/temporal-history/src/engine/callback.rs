@@ -179,7 +179,7 @@ impl WorkflowApi {
     }
 }
 
-async fn persist(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
+pub(super) async fn persist(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
     lease
         .persist(
             shard,

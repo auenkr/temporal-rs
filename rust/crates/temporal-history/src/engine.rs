@@ -8,6 +8,7 @@ mod continuation;
 mod delete;
 pub mod external;
 mod history;
+pub mod machines;
 mod query;
 pub(crate) mod query_deadline;
 mod session;

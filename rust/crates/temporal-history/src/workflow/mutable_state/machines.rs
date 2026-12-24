@@ -184,6 +184,11 @@ impl MutableState {
         });
     }
 
+    /// Forgets the timers of the first deadlines, which were processed.
+    pub fn remove_machine_timers(&mut self, deadlines: usize) {
+        self.execution_info.state_machine_timers.drain(..deadlines);
+    }
+
     /// `AddNextStateMachineTimerTask`.
     pub fn add_next_machine_timer_task(&mut self) {
         let groups = &mut self.execution_info.state_machine_timers;

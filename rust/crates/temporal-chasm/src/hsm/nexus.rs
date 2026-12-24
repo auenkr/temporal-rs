@@ -393,23 +393,53 @@ fn finish_cancellation(
 ) -> Result<(), Error> {
     // The operation has a transition too.
     tree.transition(operation, |tree, _: &mut OperationInfo| {
-        let path = cancellation_path(operation);
-        tree.transition(&path, |_, cancellation: &mut CancellationInfo| {
-            let sources: &[_] = if state == CancellationState::Failed {
-                // The endpoint may be unknown before the operation starts.
-                &[CancellationState::Unspecified, CancellationState::Scheduled]
-            } else {
-                &[CancellationState::Scheduled]
-            };
-            check(cancellation.state(), sources)?;
-            cancellation.set_state(state);
-            cancellation.attempt += 1;
-            cancellation.last_attempt_complete_time = Some(to_proto_timestamp(time));
-            cancellation.last_attempt_failure = failure;
-            Ok(Vec::new())
-        })?;
+        close_cancellation(tree, &cancellation_path(operation), time, state, failure)?;
         Ok(Vec::new())
     })
+}
+
+fn close_cancellation(
+    tree: &mut Tree<'_>,
+    path: &[Key],
+    time: DateTime<Utc>,
+    state: CancellationState,
+    failure: Option<Failure>,
+) -> Result<(), Error> {
+    tree.transition(path, |_, cancellation: &mut CancellationInfo| {
+        let sources: &[_] = if state == CancellationState::Failed {
+            // The endpoint may be unknown before the operation starts.
+            &[CancellationState::Unspecified, CancellationState::Scheduled]
+        } else {
+            &[CancellationState::Scheduled]
+        };
+        check(cancellation.state(), sources)?;
+        cancellation.set_state(state);
+        cancellation.attempt += 1;
+        cancellation.last_attempt_complete_time = Some(to_proto_timestamp(time));
+        cancellation.last_attempt_failure = failure;
+        Ok(Vec::new())
+    })
+}
+
+/// `TransitionCancelationSucceeded`: the handler accepted the request. `path` is that of the
+/// cancellation.
+pub fn cancellation_succeeded(
+    tree: &mut Tree<'_>,
+    path: &[Key],
+    time: DateTime<Utc>,
+) -> Result<(), Error> {
+    close_cancellation(tree, path, time, CancellationState::Succeeded, None)
+}
+
+/// `TransitionCancelationFailed`: the handler refused the request for good. `path` is that of the
+/// cancellation.
+pub fn cancellation_failed(
+    tree: &mut Tree<'_>,
+    path: &[Key],
+    time: DateTime<Utc>,
+    failure: Failure,
+) -> Result<(), Error> {
+    close_cancellation(tree, path, time, CancellationState::Failed, Some(failure))
 }
 
 /// `TransitionAttemptFailed`: the operation could not be started and is tried again.
