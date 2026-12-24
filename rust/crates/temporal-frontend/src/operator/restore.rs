@@ -209,36 +209,89 @@ use temporal_proto::temporal::{
         taskqueue::v1::TaskQueue,
         workflowservice::v1::StartWorkflowExecutionRequest,
     },
-    server::api::adminservice::v1::{get_namespace_request::Attributes, GetNamespaceRequest},
+    server::api::adminservice::v1::{GetNamespaceRequest, get_namespace_request::Attributes},
 };
 
 impl Operator {
-    async fn cluster_state(&self, context: &Context, cluster: &str, id: &str) -> Result<(NamespaceState,i64),Status> {
+    async fn cluster_state(
+        &self,
+        context: &Context,
+        cluster: &str,
+        id: &str,
+    ) -> Result<(NamespaceState, i64), Status> {
         if cluster == self.current_cluster {
-            let record = self.database.namespace(&temporal_persistence::types::GetNamespaceRequest {
-                id:id.into(), name:String::new(),
-            }).await?;
-            return Ok((record.detail.info.as_ref().map_or(NamespaceState::Unspecified, |i| i.state()), record.detail.config_version));
+            let record = self
+                .database
+                .namespace(&temporal_persistence::types::GetNamespaceRequest {
+                    id: id.into(),
+                    name: String::new(),
+                })
+                .await?;
+            return Ok((
+                record
+                    .detail
+                    .info
+                    .as_ref()
+                    .map_or(NamespaceState::Unspecified, |i| i.state()),
+                record.detail.config_version,
+            ));
         }
         let client = (self.remote_admin)(cluster)?;
-        let response = client.get_namespace(context.call(GetNamespaceRequest {
-            attributes: Some(Attributes::Id(id.into())),
-        })).await?.into_inner();
-        Ok((response.info.unwrap_or_default().state(), response.config_version))
+        let response = client
+            .get_namespace(context.call(GetNamespaceRequest {
+                attributes: Some(Attributes::Id(id.into())),
+            }))
+            .await?
+            .into_inner();
+        Ok((
+            response.info.unwrap_or_default().state(),
+            response.config_version,
+        ))
     }
 
-    pub(super) async fn start_restore(&self, context: &Context, request: RestoreNamespaceRequest) -> Result<(),Status> {
+    pub(super) async fn start_restore(
+        &self,
+        context: &Context,
+        request: RestoreNamespaceRequest,
+    ) -> Result<(), Status> {
         let handler = self.workflow.namespaces()?;
-        let mut record = handler.prepare_restore(&request.namespace,&request.namespace_id).await?;
-        let info = record.detail.info.as_ref().ok_or_else(|| Status::internal("Missing namespace info"))?;
-        let (id, name) = (info.id.clone(),info.name.clone());
-        let clusters = record.detail.replication_config.as_ref().map(|r| r.clusters.clone()).unwrap_or_default();
+        let mut record = handler
+            .prepare_restore(&request.namespace, &request.namespace_id)
+            .await?;
+        let info = record
+            .detail
+            .info
+            .as_ref()
+            .ok_or_else(|| Status::internal("Missing namespace info"))?;
+        let (id, name) = (info.id.clone(), info.name.clone());
+        let clusters = record
+            .detail
+            .replication_config
+            .as_ref()
+            .map(|r| r.clusters.clone())
+            .unwrap_or_default();
         for cluster in clusters.iter().filter(|c| **c != self.current_cluster) {
-            match self.cluster_state(context,cluster,&id).await {
-                Ok((NamespaceState::Deleted,_)) => return Err(ServiceError::failed_precondition(format!("Namespace {name} is Deleted on cluster {cluster}.")).into()),
+            match self.cluster_state(context, cluster, &id).await {
+                Ok((NamespaceState::Deleted, _)) => {
+                    return Err(ServiceError::failed_precondition(format!(
+                        "Namespace {name} is Deleted on cluster {cluster}."
+                    ))
+                    .into());
+                }
                 Ok(_) => {}
-                Err(e) if e.code() == tonic::Code::NotFound => return Err(ServiceError::failed_precondition(format!("Namespace {name} doesn't exist on cluster {cluster}.")).into()),
-                Err(e) => return Err(ServiceError::unavailable(format!("Unable to read namespace {name} on cluster {cluster}: {}",e.message())).into()),
+                Err(e) if e.code() == tonic::Code::NotFound => {
+                    return Err(ServiceError::failed_precondition(format!(
+                        "Namespace {name} doesn't exist on cluster {cluster}."
+                    ))
+                    .into());
+                }
+                Err(e) => {
+                    return Err(ServiceError::unavailable(format!(
+                        "Unable to read namespace {name} on cluster {cluster}: {}",
+                        e.message()
+                    ))
+                    .into());
+                }
             }
         }
         let restore = handler.record_restore(&mut record).await?;
@@ -247,31 +300,45 @@ impl Operator {
         loop {
             let mut lagging = Vec::new();
             for cluster in &clusters {
-                match self.cluster_state(context,cluster,&id).await {
-                    Ok((NamespaceState::Registered,v)) if v >= version => {}
-                    Ok((state,v)) => lagging.push(format!("{cluster}: {}, config_version {v} < {version}",state.go_name())),
-                    Err(e) => lagging.push(format!("{cluster}: {}",e.message())),
+                match self.cluster_state(context, cluster, &id).await {
+                    Ok((NamespaceState::Registered, v)) if v >= version => {}
+                    Ok((state, v)) => lagging.push(format!(
+                        "{cluster}: {}, config_version {v} < {version}",
+                        state.go_name()
+                    )),
+                    Err(e) => lagging.push(format!("{cluster}: {}", e.message())),
                 }
             }
-            if lagging.is_empty() { break; }
+            if lagging.is_empty() {
+                break;
+            }
             if started.elapsed() >= handler.convergence_wait() {
                 return Err(ServiceError::unavailable(format!("Namespace {name} has not been restored on every cluster yet; retry. Lagging: {}",lagging.join("; "))).into());
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        let input = payload::encode(&serde_json::json!({"NamespaceID":id, "RestoreID":restore, "RestoreVersion":version}))
-            .map_err(|e| Status::internal(e.to_string()))?;
-        self.frontend.start_workflow_execution(context.call(StartWorkflowExecutionRequest {
-            namespace:SYSTEM_LOCAL_NAMESPACE.into(),
-            workflow_id:format!("temporal-sys-restore-namespace/{id}/{restore}"),
-            workflow_type:Some(WorkflowType { name:"temporal-sys-restore-namespace".into() }),
-            task_queue:Some(TaskQueue { name:temporal_common::primitives::DEFAULT_WORKER_TASK_QUEUE.into(), ..Default::default() }),
-            input:Some(payload::payloads([input])),
-            workflow_id_conflict_policy:WorkflowIdConflictPolicy::UseExisting.into(),
-            request_id:uuid::Uuid::new_v4().to_string(),
-            identity:"temporal-system".into(),
-            ..Default::default()
-        })).await?;
+        let input = payload::encode(
+            &serde_json::json!({"NamespaceID":id, "RestoreID":restore, "RestoreVersion":version}),
+        )
+        .map_err(|e| Status::internal(e.to_string()))?;
+        self.frontend
+            .start_workflow_execution(context.call(StartWorkflowExecutionRequest {
+                namespace: SYSTEM_LOCAL_NAMESPACE.into(),
+                workflow_id: format!("temporal-sys-restore-namespace/{id}/{restore}"),
+                workflow_type: Some(WorkflowType {
+                    name: "temporal-sys-restore-namespace".into(),
+                }),
+                task_queue: Some(TaskQueue {
+                    name: temporal_common::primitives::DEFAULT_WORKER_TASK_QUEUE.into(),
+                    ..Default::default()
+                }),
+                input: Some(payload::payloads([input])),
+                workflow_id_conflict_policy: WorkflowIdConflictPolicy::UseExisting.into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                identity: "temporal-system".into(),
+                ..Default::default()
+            }))
+            .await?;
         Ok(())
     }
 }

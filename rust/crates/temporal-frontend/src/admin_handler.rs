@@ -271,17 +271,32 @@ impl AdminHandler {
         })
     }
 
-    pub fn with_namespaces(mut self, namespaces: Arc<crate::namespace_handler::NamespaceHandler>) -> Self {
+    pub fn with_namespaces(
+        mut self,
+        namespaces: Arc<crate::namespace_handler::NamespaceHandler>,
+    ) -> Self {
         self.namespaces = Some(namespaces);
         self
     }
 
-    async fn close_namespace_restore(&self, _: Context, request: CloseNamespaceRestoreRequest) -> Result<CloseNamespaceRestoreResponse, Status> {
+    async fn close_namespace_restore(
+        &self,
+        _: Context,
+        request: CloseNamespaceRestoreRequest,
+    ) -> Result<CloseNamespaceRestoreResponse, Status> {
         if request.namespace_id.is_empty() || request.restore_id.is_empty() {
-            return Err(ServiceError::invalid_argument("namespace_id and restore_id are required.").into());
+            return Err(ServiceError::invalid_argument(
+                "namespace_id and restore_id are required.",
+            )
+            .into());
         }
-        let handler = self.namespaces.as_ref().ok_or_else(|| Status::unimplemented("namespace handler unavailable"))?;
-        handler.close_restore(&request.namespace_id, &request.restore_id, request.state()).await?;
+        let handler = self
+            .namespaces
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("namespace handler unavailable"))?;
+        handler
+            .close_restore(&request.namespace_id, &request.restore_id, request.state())
+            .await?;
         Ok(CloseNamespaceRestoreResponse {})
     }
 

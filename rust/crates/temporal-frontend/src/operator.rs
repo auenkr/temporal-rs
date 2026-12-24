@@ -190,21 +190,37 @@ impl OperatorService for Operator {
         Ok(Response::new(RemoveRemoteClusterResponse {}))
     }
 
-    async fn soft_delete_namespace(&self, request: Request<SoftDeleteNamespaceRequest>) -> Result<Response<SoftDeleteNamespaceResponse>, Status> {
+    async fn soft_delete_namespace(
+        &self,
+        request: Request<SoftDeleteNamespaceRequest>,
+    ) -> Result<Response<SoftDeleteNamespaceResponse>, Status> {
         let forwarded = request.metadata().contains_key(restore::FORWARDED);
         let (context, request) = Context::split(request);
-        if let Some(host) = self.workflow.namespaces()?.soft_delete(&request.namespace, &request.namespace_id).await? {
+        if let Some(host) = self
+            .workflow
+            .namespaces()?
+            .soft_delete(&request.namespace, &request.namespace_id)
+            .await?
+        {
             if forwarded {
                 return Err(ServiceError::unavailable(format!("The namespace is active on cluster {host} according to this cluster, which received the call forwarded from another; retry.")).into());
             }
             let mut call = context.call(request);
-            call.metadata_mut().insert(restore::FORWARDED, tonic::metadata::MetadataValue::from_static("true"));
-            return (self.remote_operator)(&host)?.soft_delete_namespace(call).await;
+            call.metadata_mut().insert(
+                restore::FORWARDED,
+                tonic::metadata::MetadataValue::from_static("true"),
+            );
+            return (self.remote_operator)(&host)?
+                .soft_delete_namespace(call)
+                .await;
         }
         Ok(Response::new(SoftDeleteNamespaceResponse {}))
     }
 
-    async fn restore_namespace(&self, request: Request<RestoreNamespaceRequest>) -> Result<Response<RestoreNamespaceResponse>, Status> {
+    async fn restore_namespace(
+        &self,
+        request: Request<RestoreNamespaceRequest>,
+    ) -> Result<Response<RestoreNamespaceResponse>, Status> {
         let (context, request) = Context::split(request);
         self.start_restore(&context, request).await?;
         Ok(Response::new(RestoreNamespaceResponse {}))

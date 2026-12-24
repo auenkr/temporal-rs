@@ -27,35 +27,47 @@ import (
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
 	name, address, config string
-	env []string
-	frontend, peers *exec.Cmd
-	conn *grpc.ClientConn
-	workflow wf.WorkflowServiceClient
-	operator op.OperatorServiceClient
+	env                   []string
+	frontend, peers       *exec.Cmd
+	conn                  *grpc.ClientConn
+	workflow              wf.WorkflowServiceClient
+	operator              op.OperatorServiceClient
 }
 
 func (c *restoreCluster) launch(ctx context.Context, binary, label string, services ...string) (*exec.Cmd, error) {
 	log, err := os.Create(filepath.Join(os.Getenv("RESULTS"), "namespace-logs", c.name+"-"+label+".log"))
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer log.Close()
 	args := []string{"--config-file", c.config, "--allow-no-auth", "start"}
-	for _, service := range services { args = append(args, "--service", service) }
+	for _, service := range services {
+		args = append(args, "--service", service)
+	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env, cmd.Stdout, cmd.Stderr = c.env, log, log
-	if err := cmd.Start(); err != nil { return nil, err }
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
 	return cmd, nil
 }
 
 func stopRestoreServer(cmd *exec.Cmd) error {
-	if cmd == nil { return nil }
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil { return err }
+	if cmd == nil {
+		return nil
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		return err
+	}
 	timer := time.AfterFunc(45*time.Second, func() { _ = cmd.Process.Kill() })
 	defer timer.Stop()
 	return cmd.Wait()
 }
 
 func (c *restoreCluster) close() error {
-	if c.conn != nil { c.conn.Close() }
+	if c.conn != nil {
+		c.conn.Close()
+	}
 	return errors.Join(stopRestoreServer(c.frontend), stopRestoreServer(c.peers))
 }
 
@@ -66,9 +78,13 @@ func awaitRestore(ctx context.Context, label string, check func(context.Context)
 		attempt, done := context.WithTimeout(wait, 5*time.Second)
 		err := check(attempt)
 		done()
-		if err == nil { fmt.Println(label); return nil }
+		if err == nil {
+			fmt.Println(label)
+			return nil
+		}
 		select {
-		case <-wait.Done(): return fmt.Errorf("%s: %w", label, err)
+		case <-wait.Done():
+			return fmt.Errorf("%s: %w", label, err)
 		case <-time.After(time.Second):
 		}
 	}
@@ -76,7 +92,9 @@ func awaitRestore(ctx context.Context, label string, check func(context.Context)
 
 func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	template, err := os.ReadFile("../rust/crates/temporal-config/src/config_template_embedded.yaml")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	config := strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)
@@ -88,21 +106,31 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
             rpcAddress: "127.0.0.1:7233"`, 1)
 	}
 	c.config = filepath.Join(os.Getenv("RESULTS"), c.name+".yaml")
-	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil { return err }
-	c.env, err = serverEnvironment()
-	if err != nil { return err }
-	c.env = append(c.env, "DBNAME=global_"+c.name, "VISIBILITY_DBNAME=visibility_"+c.name, "GOMAXPROCS=2")
-	for name, port := range map[string]int{"FRONTEND":7233, "HISTORY":7234, "MATCHING":7235, "WORKER":7239} {
-		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d",name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d",name, port+offset-300))
+	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil {
+		return err
 	}
-	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d",7243+offset))
-	c.address = fmt.Sprintf("127.0.0.1:%d",7233+offset)
+	c.env, err = serverEnvironment()
+	if err != nil {
+		return err
+	}
+	c.env = append(c.env, "DBNAME=global_"+c.name, "VISIBILITY_DBNAME=visibility_"+c.name, "GOMAXPROCS=2")
+	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {
+		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
+	}
+	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", 7243+offset))
+	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	c.workflow, c.operator = wf.NewWorkflowServiceClient(c.conn), op.NewOperatorServiceClient(c.conn)
 	c.frontend, err = c.launch(ctx, os.Getenv("GO_SERVER"), "go", "frontend")
-	if err != nil { return err }
-	if err := c.ready(ctx); err != nil { return err }
+	if err != nil {
+		return err
+	}
+	if err := c.ready(ctx); err != nil {
+		return err
+	}
 	c.peers, err = c.launch(ctx, os.Getenv("GO_SERVER"), "peers", "matching", "history", "worker")
 	return err
 }
@@ -110,24 +138,34 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 func (c *restoreCluster) ready(ctx context.Context) error {
 	return awaitRestore(ctx, c.name+" frontend ready", func(ctx context.Context) error {
 		resp, err := c.workflow.GetClusterInfo(ctx, &wf.GetClusterInfoRequest{})
-		if err != nil { return err }
-		if resp.GetClusterName() != c.name { return fmt.Errorf("unexpected cluster %s", resp.GetClusterName()) }
+		if err != nil {
+			return err
+		}
+		if resp.GetClusterName() != c.name {
+			return fmt.Errorf("unexpected cluster %s", resp.GetClusterName())
+		}
 		return nil
 	})
 }
 
 func (c *restoreCluster) swap(ctx context.Context) error {
-	if err := stopRestoreServer(c.frontend); err != nil { return err }
+	if err := stopRestoreServer(c.frontend); err != nil {
+		return err
+	}
 	var err error
 	c.frontend, err = c.launch(ctx, os.Getenv("RUST_SERVER"), "rust", "frontend")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return c.ready(ctx)
 }
 
 func (c *restoreCluster) waitState(ctx context.Context, name string, state enumspb.NamespaceState, description string) error {
 	return awaitRestore(ctx, fmt.Sprintf("%s saw %s %s", c.name, state, description), func(ctx context.Context) error {
-		ns, err := c.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace:name})
-		if err != nil { return err }
+		ns, err := c.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+		if err != nil {
+			return err
+		}
 		if !ns.IsGlobalNamespace || ns.NamespaceInfo.GetState() != state || ns.NamespaceInfo.GetDescription() != description {
 			return fmt.Errorf("unexpected namespace: %v", ns)
 		}
@@ -138,51 +176,92 @@ func (c *restoreCluster) waitState(ctx context.Context, name string, state enums
 func globalRestore() (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if err := os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"),0755); err != nil { return err }
-	active, standby := &restoreCluster{name:"active"}, &restoreCluster{name:"standby"}
-	defer func(){ err = errors.Join(err, standby.close(), active.close()) }()
-	if err := active.start(ctx,0); err != nil { return err }
-	if err := standby.start(ctx,1000); err != nil { return err }
-	for _, pair := range [][2]*restoreCluster{{active,standby},{standby,active}} {
-		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx,&op.AddOrUpdateRemoteClusterRequest{
-			FrontendAddress:pair[1].address, EnableRemoteClusterConnection:true, EnableReplication:true,
-		})
-		if err != nil { return fmt.Errorf("connect %s: %w",pair[0].name,err) }
+	if err := os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0755); err != nil {
+		return err
 	}
-	name := "restore-"+uuid.NewString()
-	if err := awaitRestore(ctx,"Go registered replicated namespace",func(ctx context.Context) error {
-		_, err := active.workflow.RegisterNamespace(ctx,&wf.RegisterNamespaceRequest{
-			Namespace:name, IsGlobalNamespace:true, ActiveClusterName:active.name,
-			Clusters:[]*replicationpb.ClusterReplicationConfig{{ClusterName:active.name},{ClusterName:standby.name}},
-			WorkflowExecutionRetentionPeriod:durationpb.New(72*time.Hour),
+	active, standby := &restoreCluster{name: "active"}, &restoreCluster{name: "standby"}
+	defer func() { err = errors.Join(err, standby.close(), active.close()) }()
+	if err := active.start(ctx, 0); err != nil {
+		return err
+	}
+	if err := standby.start(ctx, 1000); err != nil {
+		return err
+	}
+	for _, pair := range [][2]*restoreCluster{{active, standby}, {standby, active}} {
+		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{
+			FrontendAddress: pair[1].address, EnableRemoteClusterConnection: true, EnableReplication: true,
+		})
+		if err != nil {
+			return fmt.Errorf("connect %s: %w", pair[0].name, err)
+		}
+	}
+	name := "restore-" + uuid.NewString()
+	if err := awaitRestore(ctx, "Go registered replicated namespace", func(ctx context.Context) error {
+		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: name, IsGlobalNamespace: true, ActiveClusterName: active.name,
+			Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+			WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
 		})
 		return err
-	}); err != nil { return err }
-	if err := standby.waitState(ctx,name,enumspb.NAMESPACE_STATE_REGISTERED,""); err != nil { return err }
-	if _, err := active.operator.SoftDeleteNamespace(ctx,&op.SoftDeleteNamespaceRequest{Namespace:name}); err != nil {return fmt.Errorf("soft delete: %w",err)}
-	if err := standby.waitState(ctx,name,enumspb.NAMESPACE_STATE_SOFT_DELETED,""); err != nil {return err}
-	if _, err := active.operator.RestoreNamespace(ctx,&op.RestoreNamespaceRequest{Namespace:name}); err != nil {return fmt.Errorf("restore: %w",err)}
+	}); err != nil {
+		return err
+	}
+	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+		return err
+	}
+	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("soft delete: %w", err)
+	}
+	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_SOFT_DELETED, ""); err != nil {
+		return err
+	}
+	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
 	var want *op.DescribeNamespaceRestoreResponse
 	check := func(c *restoreCluster) error {
-		return awaitRestore(ctx,c.name+" returned the completed restore job",func(ctx context.Context) error {
-			progress,err := c.operator.DescribeNamespaceRestore(ctx,&op.DescribeNamespaceRestoreRequest{Namespace:name})
-			if err != nil {return err}
-			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.HostCluster != active.name {
-				return fmt.Errorf("missing host progress: %v",progress)
+		return awaitRestore(ctx, c.name+" returned the completed restore job", func(ctx context.Context) error {
+			progress, err := c.operator.DescribeNamespaceRestore(ctx, &op.DescribeNamespaceRestoreRequest{Namespace: name})
+			if err != nil {
+				return err
 			}
-			if want == nil { want = progress; fmt.Println("restore",want) }
-			if !proto.Equal(want,progress) {return fmt.Errorf("want %v, got %v",want,progress)}
+			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.HostCluster != active.name {
+				return fmt.Errorf("missing host progress: %v", progress)
+			}
+			if want == nil {
+				want = progress
+				fmt.Println("restore", want)
+			}
+			if !proto.Equal(want, progress) {
+				return fmt.Errorf("want %v, got %v", want, progress)
+			}
 			return nil
 		})
 	}
-	if err := check(active); err != nil {return err}
-	if err := check(standby); err != nil {return err}
-	if err := standby.swap(ctx); err != nil {return err}
-	if err := check(standby); err != nil {return err}
-	if err := active.swap(ctx); err != nil {return err}
-	if err := check(active); err != nil {return err}
-	if err := check(standby); err != nil {return err}
-	_,err = active.workflow.UpdateNamespace(ctx,&wf.UpdateNamespaceRequest{Namespace:name,UpdateInfo:&namespacepb.UpdateNamespaceInfo{Description:"via-rust"}})
-	if err != nil {return fmt.Errorf("global update: %w",err)}
-	return standby.waitState(ctx,name,enumspb.NAMESPACE_STATE_REGISTERED,"via-rust")
+	if err := check(active); err != nil {
+		return err
+	}
+	if err := check(standby); err != nil {
+		return err
+	}
+	if err := standby.swap(ctx); err != nil {
+		return err
+	}
+	if err := check(standby); err != nil {
+		return err
+	}
+	if err := active.swap(ctx); err != nil {
+		return err
+	}
+	if err := check(active); err != nil {
+		return err
+	}
+	if err := check(standby); err != nil {
+		return err
+	}
+	_, err = active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "via-rust"}})
+	if err != nil {
+		return fmt.Errorf("global update: %w", err)
+	}
+	return standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, "via-rust")
 }

@@ -54,7 +54,11 @@ pub async fn workflow_service(
     let stores = workflow.stores().clone();
     let endpoints = workflow.endpoint_registry().cloned();
     let polls = workflow.poll_tasks().clone();
-    let admin = Arc::new(admin::handler(shared, stores.clone())?.with_namespace_queue(queue).with_namespaces(namespaces));
+    let admin = Arc::new(
+        admin::handler(shared, stores.clone())?
+            .with_namespace_queue(queue)
+            .with_namespaces(namespaces),
+    );
     let database = admin.database();
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(

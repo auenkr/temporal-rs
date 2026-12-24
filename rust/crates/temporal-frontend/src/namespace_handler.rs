@@ -3,8 +3,8 @@
 //!
 //! Go reports the changes as wide events too, which are not ported.
 
-pub(crate) mod rules;
 mod lifecycle;
+pub(crate) mod rules;
 mod transport;
 mod update;
 pub(crate) use update::ALLOCATED;
