@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matching: ${{ steps.choose.outputs.matching }}
+      worker: ${{ steps.choose.outputs.worker }}
       validation: ${{ steps.choose.outputs.validation }}
       membership: ${{ steps.choose.outputs.membership }}
       persistence: ${{ steps.choose.outputs.persistence }}
@@ -76,5 +77,13 @@ jobs:
     permissions:
       contents: write
       actions: write
+    with:
+      selected: true
+
+  worker:
+    name: Worker compatibility
+    needs: select
+    if: ${{ !cancelled() && (needs.select.result != 'success' || needs.select.outputs.worker != 'false') }}
+    uses: ./.github/workflows/worker-compat.yml
     with:
       selected: true

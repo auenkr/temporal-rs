@@ -138,6 +138,8 @@ def component_changed(base, head, reasons):
     ):
         return True
     paths = git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines()
+    if workflow.endswith("/worker-compat.yml") and any(path.startswith("evals/") for path in paths):
+        return True
     return AFFECTED in paths or any(workflow.endswith(f"/{path}") for path in paths)
 
 
