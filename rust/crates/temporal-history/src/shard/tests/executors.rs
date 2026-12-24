@@ -281,6 +281,7 @@ async fn activity_timeout_wakes_the_workflow() {
             activity_type: Some(ActivityType {
                 name: "echo".into(),
             }),
+            task_queue: Some(TaskQueue::default()),
             schedule_to_start_timeout: seconds(5),
             schedule_to_close_timeout: seconds(20),
             start_to_close_timeout: seconds(10),
@@ -476,6 +477,7 @@ fn session_activity() -> Attributes {
             name: "echo".into(),
         }),
         start_to_close_timeout: seconds(10),
+        task_queue: Some(TaskQueue::default()),
         session_options: Some(ActivitySessionOptions {
             placement: Some(Placement::WorkflowSession(())),
         }),
@@ -623,6 +625,7 @@ async fn a_rejected_update_leaves_no_trace() {
                 name: "sticky".into(),
                 ..Default::default()
             }),
+            task_queue: Some(TaskQueue::default()),
             schedule_to_start_timeout: seconds(5),
         }),
         ..Default::default()

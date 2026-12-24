@@ -275,7 +275,7 @@ impl Run {
     }
 
     pub(super) async fn history(&self) -> Vec<HistoryEvent> {
-        let request = api::GetWorkflowExecutionHistoryRequest {
+        let mut request = api::GetWorkflowExecutionHistoryRequest {
             namespace_id: LOCAL_NS.into(),
             request: Some(frontend::GetWorkflowExecutionHistoryRequest {
                 execution: Some(self.execution.clone()),
@@ -283,8 +283,20 @@ impl Run {
                 ..Default::default()
             }),
         };
-        let response = Box::pin(self.api.get_workflow_execution_history(request)).await;
-        response.unwrap().history.unwrap().events
+        let mut events = Vec::new();
+        loop {
+            let page = Box::pin(self.api.get_workflow_execution_history(request.clone()))
+                .await
+                .unwrap();
+            events.extend(page.history.unwrap().events);
+            let token = page.response.unwrap().next_page_token;
+            if token.is_empty() {
+                return events;
+            }
+            let input = request.request.as_mut().unwrap();
+            assert_ne!(input.next_page_token, token);
+            input.next_page_token = token;
+        }
     }
 }
 
