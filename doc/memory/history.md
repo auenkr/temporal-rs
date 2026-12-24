@@ -724,3 +724,21 @@ workflow, destination, decoded CHASM path, component initial transition,
 logical task transition and offset. The logical task holds the attempt.
 After success only a stale physical task may remain. This compares the live
 Go invocation after handoff. Forced regeneration is a separate fixture.
+
+Signal and cancellation passed 51515829653 job 159207815063 on dd2a634:
+three iterations per scenario per selection, Go baseline and both Rust
+History selections. Full 51513648642 on pre-activity 31b9419 passed the
+baseline and first two Rust scenarios. Remaining failures in order were
+activity, signal, query, update, timer, child, continue-as-new, cancellation,
+visibility and all four restart preconditions. Each restart calls the state
+query before stopping a service.
+
+Update admission uses the lease's existing registry and releases the lock
+before waiting. If a workflow task is already started, admission is visible
+to its completion handler, which schedules another task. New tasks carry
+messages sequenced after the scheduled event. Apply protocol commands in
+worker order, process unreferenced messages and reject unanswered requests
+through write effects. Completion removes the live registry entry. Poll
+and duplicate calls must load the stored outcome from history. The focused
+update scenario checks duplicate IDs, validator rejection, accepted and
+completed event counts and polling the original update after closure.

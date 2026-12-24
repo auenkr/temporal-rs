@@ -40,7 +40,8 @@ impl WorkflowApi {
             )
             .into());
         }
-        let task = if task.started_event_id != EMPTY_EVENT_ID {
+        let replay = task.started_event_id != EMPTY_EVENT_ID;
+        let task = if replay {
             if task.request_id != req.request_id {
                 return Err(ServiceError::task_already_started("Workflow").into());
             }
@@ -125,6 +126,9 @@ impl WorkflowApi {
             response.transient_workflow_task =
                 Some(state.transient_workflow_task_info(&task, &poll.identity));
         }
+        let events = super::updates::loader(shard.as_ref());
+        let (_, updates) = super::updates::registry(&mut lease, shard.as_ref(), &events);
+        response.messages = updates.send(replay || task.attempt > 1, task.started_event_id);
         lease.release()?;
         let mut read = ReadHistoryBranchRequest {
             shard_id: shard.shard_id(),
@@ -169,12 +173,11 @@ impl WorkflowApi {
         {
             return Err(Error::invalid_argument("invalid task token"));
         }
-        if !request.messages.is_empty()
-            || !request.query_results.is_empty()
+        if !request.query_results.is_empty()
             || request.force_create_new_workflow_task
         {
             return Err(Error::NotPorted(
-                "workflow task protocol messages, queries or heartbeat",
+                "workflow task queries or heartbeat",
             ));
         }
         let shard = self.shard()?;
@@ -202,8 +205,18 @@ impl WorkflowApi {
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
+        let events = super::updates::loader(shard.as_ref());
+        let (state, updates) = super::updates::registry(&mut lease, shard.as_ref(), &events);
+        let mut effects = WriteEffects::default();
+        let mut messages = request.messages;
         for command in &request.commands {
         match &command.attributes {
+        Some(Attributes::ProtocolMessageCommandAttributes(protocol)) => {
+            let index = messages.iter().position(|m| m.id == protocol.message_id)
+                .ok_or_else(|| Error::invalid_argument("missing protocol message"))?;
+            let message = messages.remove(index);
+            super::updates::process(state, updates, &events, &mut effects, &message).await?;
+        }
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
         }
@@ -229,7 +242,11 @@ impl WorkflowApi {
         _ => return Err(Error::NotPorted("workflow task command")),
         }
         }
-        if buffered && !state.has_pending_workflow_task() {
+        for message in &messages {
+            super::updates::process(state, updates, &events, &mut effects, message).await?;
+        }
+        updates.reject_unprocessed(&mut effects.0);
+        if state.is_running() && (buffered || updates.has_outgoing_messages(false)) && !state.has_pending_workflow_task() {
             state.add_workflow_task_scheduled(false, temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal)?;
         }
         lease
@@ -238,7 +255,7 @@ impl WorkflowApi {
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
                 TransactionPolicy::Active,
                 None,
-                WriteEffects::default(),
+                effects,
             )
             .await?
             .release()?;

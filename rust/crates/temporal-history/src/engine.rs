@@ -6,6 +6,7 @@ mod history;
 mod signal;
 mod start;
 mod tasks;
+mod updates;
 
 use std::sync::{Arc, Weak};
 

@@ -16,7 +16,7 @@ fn verify_parent(state: &MutableState, child_only: bool, parent: Option<&Workflo
 }
 
 impl WorkflowApi {
-    async fn request_lease(&self, shard: &Arc<dyn ShardContext>, key: WorkflowKey) -> Result<Lease> {
+    pub(super) async fn request_lease(&self, shard: &Arc<dyn ShardContext>, key: WorkflowKey) -> Result<Lease> {
         let mut lease = self.cache.acquire_run(shard.as_ref(),key.clone(),workflow_archetype_id(),Priority::High).await?
             .load_ready(shard.clone(),(self.settings)(&key.namespace_id)).await?;
         let namespace = lease.state().expect("loaded").namespace();
