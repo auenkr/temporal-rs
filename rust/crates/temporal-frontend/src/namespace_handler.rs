@@ -3,12 +3,7 @@
 //!
 //! Go reports the changes as wide events too, which are not ported.
 
-mod restore;
-mod rules;
-#[cfg(test)]
-mod tests;
 mod transport;
-mod update;
 
 use std::sync::Arc;
 
@@ -50,9 +45,7 @@ use temporal_proto::temporal::{
 };
 use temporal_searchattribute::Provider;
 
-pub use self::{restore::PeerCheck, update::UpdateError};
 use self::transport::Change;
-use crate::errors;
 
 const DEFAULT_PAGE_SIZE: i32 = 100;
 
@@ -84,8 +77,6 @@ pub struct NamespaceHandler {
 }
 
 struct Settings {
-    max_bad_binaries: Property<i64, Namespace>,
-    max_workflow_rules: Property<i64, Namespace>,
     min_retention_global: Property<Duration, Global>,
     min_retention_local: Property<Duration, Global>,
     transport_mode: Property<String, Global>,
@@ -122,8 +113,6 @@ impl Settings {
         use keys::{activity, nexus_operation};
 
         Self {
-            max_bad_binaries: keys::FRONTEND_MAX_BAD_BINARIES.get(config),
-            max_workflow_rules: keys::MAX_WORKFLOW_RULES_PER_NAMESPACE.get(config),
             min_retention_global: keys::NAMESPACE_MIN_RETENTION_GLOBAL.get(config),
             min_retention_local: keys::NAMESPACE_MIN_RETENTION_LOCAL.get(config),
             transport_mode: keys::NAMESPACE_REPLICATION_TRANSPORT_MODE.get(config),
@@ -384,7 +373,7 @@ impl NamespaceHandler {
         request: &DescribeNamespaceRequest,
     ) -> Result<DescribeNamespaceResponse, ServiceError> {
         let (lookup, key) = match (&*request.id, &*request.namespace) {
-            ("", "") => return Err(errors::namespace_not_set()),
+            ("", "") => return Err(ServiceError::invalid_argument("Namespace is not set on request.")),
             (id, "") => (Lookup::Id(id), id),
             ("", name) => (Lookup::Name(name), name),
             _ => {

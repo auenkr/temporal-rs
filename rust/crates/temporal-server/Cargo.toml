@@ -13,6 +13,7 @@ temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
+temporal-namespace-store = { path = "../temporal-namespace-store" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }

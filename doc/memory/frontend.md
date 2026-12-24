@@ -159,11 +159,11 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 
 | RPC | Status | HTTP |
 |---|---|---|
-| RegisterNamespace | no | POST `/cluster/namespaces` |
-| DescribeNamespace | no | GET `/cluster/namespaces/{namespace}` |
-| ListNamespaces | no | GET `/cluster/namespaces` |
+| RegisterNamespace | partial | POST `/cluster/namespaces` |
+| DescribeNamespace | partial | GET `/cluster/namespaces/{namespace}` |
+| ListNamespaces | partial | GET `/cluster/namespaces` |
 | UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
-| DeprecateNamespace | no |  |
+| DeprecateNamespace | partial |  |
 | StartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
 | ExecuteMultiOperation | yes |  |
 | GetWorkflowExecutionHistory | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history` |
