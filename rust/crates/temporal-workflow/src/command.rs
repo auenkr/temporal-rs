@@ -160,6 +160,7 @@ impl<D> Machine<D> {
     }
 
     /// The command to send in the current state.
+    #[allow(deprecated)]
     fn command(&self) -> Option<Command> {
         match (&self.request, self.state) {
             (
@@ -745,6 +746,7 @@ impl<D: Clone> Commands<D> {
 
     // Requests to other workflows
 
+    #[allow(deprecated)]
     pub fn cancel_external(
         &mut self,
         attributes: RequestCancelExternalWorkflowExecutionCommandAttributes,
@@ -824,6 +826,7 @@ impl<D: Clone> Commands<D> {
         Ok(None)
     }
 
+    #[allow(deprecated)]
     pub fn signal_external(
         &mut self,
         attributes: SignalExternalWorkflowExecutionCommandAttributes,

@@ -43,9 +43,9 @@ use crate::{
     registry::WorkflowResult,
 };
 
-const SDK_NAME: &str = "temporal-go";
+pub(crate) const SDK_NAME: &str = "temporal-go";
 /// The version of the Go SDK that this crate follows.
-const SDK_VERSION: &str = "1.51.0";
+pub(crate) const SDK_VERSION: &str = "1.51.0";
 
 /// The part of the workflow task timeout after which the worker asks for more time.
 const HEARTBEAT_RATIO: f64 = 0.8;
@@ -109,7 +109,7 @@ pub struct WorkerOptions {
 }
 
 impl WorkerOptions {
-    fn checksum(&self) -> String {
+    pub(crate) fn checksum(&self) -> String {
         if self.supports_build_id_versioning {
             String::new()
         } else {
@@ -118,7 +118,7 @@ impl WorkerOptions {
     }
 
     #[allow(deprecated)]
-    fn deployment(&self) -> (Option<Deployment>, Option<WorkerDeploymentOptions>) {
+    pub(crate) fn deployment(&self) -> (Option<Deployment>, Option<WorkerDeploymentOptions>) {
         let deployment = Deployment {
             series_name: self.deployment_name.clone(),
             build_id: self.build_id.clone(),
@@ -136,7 +136,7 @@ impl WorkerOptions {
         (Some(deployment), options)
     }
 
-    fn version_stamp(&self) -> Option<WorkerVersionStamp> {
+    pub(crate) fn version_stamp(&self) -> Option<WorkerVersionStamp> {
         Some(WorkerVersionStamp {
             build_id: self.build_id.clone(),
             use_versioning: self.use_versioning,
@@ -164,6 +164,33 @@ impl WorkerOptions {
             deployment_options,
             ..Default::default()
         }
+    }
+
+    /// The answer to a query task.
+    fn answer(
+        &self,
+        task: &PollWorkflowTaskQueueResponse,
+        env: &Env,
+        query: &WorkflowQuery,
+    ) -> RespondQueryTaskCompletedRequest {
+        let mut request = RespondQueryTaskCompletedRequest {
+            task_token: task.task_token.clone(),
+            namespace: self.namespace.clone(),
+            poller_group_id: task.poller_group_id.clone(),
+            ..Default::default()
+        };
+        match run_query(env, query) {
+            Ok(answer) => {
+                request.completed_type = QueryResultType::Answered as i32;
+                request.query_result = Some(answer);
+            }
+            Err(message) => {
+                request.completed_type = QueryResultType::Failed as i32;
+                request.failure = Some(Error::application(message.as_str(), "", false).into());
+                request.error_message = message;
+            }
+        }
+        request
     }
 
     /// The answer to a query task that could not be processed.
@@ -242,7 +269,7 @@ fn first_event_type(task: &PollWorkflowTaskQueueResponse) -> Option<(i64, EventT
     Some((event.event_id, event.event_type()))
 }
 
-fn has_full_history(task: &PollWorkflowTaskQueueResponse) -> bool {
+pub(crate) fn has_full_history(task: &PollWorkflowTaskQueueResponse) -> bool {
     matches!(
         first_event_type(task),
         Some((_, EventType::WorkflowExecutionStarted))
@@ -586,7 +613,7 @@ impl Run {
         self.new_commands.extend(env.commands.take(true));
         let mut commands = std::mem::take(&mut self.new_commands);
         if let Some(query) = &task.query {
-            return Some(Completion::Query(Box::new(self.answer(task, &env, query))));
+            return Some(Completion::Query(Box::new(self.options.answer(task, &env, query))));
         }
         let mut heartbeat = !wait;
         if let Some(End::Finished(result)) = &execution.ended {
@@ -667,32 +694,6 @@ impl Run {
             ..Default::default()
         };
         Some(Completion::Task(Box::new(request)))
-    }
-
-    fn answer(
-        &self,
-        task: &PollWorkflowTaskQueueResponse,
-        env: &Env,
-        query: &WorkflowQuery,
-    ) -> RespondQueryTaskCompletedRequest {
-        let mut request = RespondQueryTaskCompletedRequest {
-            task_token: task.task_token.clone(),
-            namespace: self.options.namespace.clone(),
-            poller_group_id: task.poller_group_id.clone(),
-            ..Default::default()
-        };
-        match run_query(env, query) {
-            Ok(answer) => {
-                request.completed_type = QueryResultType::Answered as i32;
-                request.query_result = Some(answer);
-            }
-            Err(message) => {
-                request.completed_type = QueryResultType::Failed as i32;
-                request.failure = Some(Error::application(message.as_str(), "", false).into());
-                request.error_message = message;
-            }
-        }
-        request
     }
 }
 

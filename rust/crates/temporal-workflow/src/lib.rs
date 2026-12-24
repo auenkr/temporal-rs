@@ -20,6 +20,7 @@ mod registry;
 mod replay;
 mod task;
 pub mod value;
+pub mod worker;
 
 pub use context::{
     ActivityOptions, CancelHandle, ChildFuture, ChildOptions, Context, Future,

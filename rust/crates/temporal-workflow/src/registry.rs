@@ -77,6 +77,14 @@ impl Registry {
         self.activities.insert(name.to_owned(), Arc::new(run));
     }
 
+    pub(crate) fn has_workflows(&self) -> bool {
+        !self.workflows.is_empty()
+    }
+
+    pub(crate) fn has_activities(&self) -> bool {
+        !self.activities.is_empty()
+    }
+
     pub(crate) fn find_workflow(&self, name: &str) -> Result<Workflow, String> {
         self.workflows
             .get(name)

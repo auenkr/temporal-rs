@@ -11,7 +11,7 @@ use temporal_proto::temporal::api::{
     common::v1::{Payloads, RetryPolicy, WorkflowExecution},
     enums::v1::TimeoutType,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{mpsc::UnboundedSender, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -33,6 +33,8 @@ pub struct ActivityInfo {
     pub started_time: DateTime<Utc>,
     pub deadline: DateTime<Utc>,
     pub is_local: bool,
+    /// What the attempt before reported last.
+    pub heartbeat_details: Option<Payloads>,
 }
 
 /// What a running activity gets.
@@ -41,6 +43,17 @@ pub struct ActivityContext {
     pub info: ActivityInfo,
     /// Cancelled when nobody waits for the result any more, also after the deadline.
     pub cancel: CancellationToken,
+    /// Nothing for a local activity.
+    pub(crate) heartbeat: Option<watch::Sender<Option<Payloads>>>,
+}
+
+impl ActivityContext {
+    /// Tells the server that the activity still runs. Does nothing for a local activity.
+    pub fn heartbeat(&self, details: Option<Payloads>) {
+        if let Some(heartbeat) = &self.heartbeat {
+            heartbeat.send_replace(details);
+        }
+    }
 }
 
 /// A local activity that the workflow waits for.
@@ -210,14 +223,12 @@ impl LocalTask {
             started_time,
             deadline,
             is_local: true,
+            heartbeat_details: None,
         };
         let cancel = self.cancel.child_token();
         let left = (deadline - started_time).to_std().unwrap_or_default();
         let deadline = tokio::time::Instant::now() + left;
-        let context = ActivityContext {
-            info,
-            cancel: cancel.clone(),
-        };
+        let context = ActivityContext { info, cancel: cancel.clone(), heartbeat: None };
         // A task of its own, so that a panic does not reach the workflow, and so that an activity
         // that ignores its cancellation does not hold up the workflow.
         let run = tokio::spawn(activity(context, self.input.clone()));
@@ -243,7 +254,7 @@ impl LocalTask {
 
 type Events = UnboundedSender<LocalEvent>;
 
-fn panicked(error: tokio::task::JoinError) -> Error {
+pub(crate) fn panicked(error: tokio::task::JoinError) -> Error {
     let message = match error.try_into_panic() {
         Ok(panic) => panic_message(&*panic),
         Err(error) => error.to_string(),
