@@ -9,11 +9,13 @@ use temporal_common::clock::{RealTimeSource, TimeSource};
 
 use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
 use temporal_common::metrics::Handler;
-use temporal_persistence::manager::execution::ExecutionManager;
+use crate::shard::ShardContext;
+use temporal_persistence::manager::execution::{CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest};
+use temporal_persistence::types::{CreateWorkflowMode, UpdateWorkflowMode};
 use temporal_persistence::types::{ArchetypeId, WorkflowKeyRequest};
 
 use super::event_loader::EventLoader;
-use super::mutable_state::{MutableState, Namespace, Settings, Shard};
+use super::mutable_state::{MutableState, Settings, TransactionPolicy};
 use super::update::{LimitsFn, Registry, StoredUpdates};
 use crate::error::{Error, Result};
 use crate::tasks::WorkflowKey;
@@ -106,15 +108,15 @@ impl Cache {
     /// taking the run lock, as in GetCurrentRunID.
     pub async fn acquire_run(
         &self,
-        manager: &ExecutionManager,
+        shard: &dyn ShardContext,
         mut key: WorkflowKey,
         archetype: ArchetypeId,
         priority: Priority,
     ) -> Result<Lease> {
         if key.run_id.is_empty() {
             let pointer = self.acquire(key.clone(), archetype, priority).await?;
-            key.run_id = manager
-                .get_current_execution(&pointer.request)
+            key.run_id = shard
+                .get_current_execution(pointer.request.clone())
                 .await?
                 .run_id;
             pointer.release()?;
@@ -216,7 +218,58 @@ pub enum Start {
     FlushBeforeUse,
 }
 
+/// Effects are rolled back if closing, writing or waiting for a write fails.
+#[derive(Default)]
+pub struct WriteEffects(pub crate::effect::Buffer);
+
+impl Drop for WriteEffects {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub enum Write {
+    Create {
+        mode: CreateWorkflowMode,
+        previous_run_id: String,
+        previous_last_write_version: i64,
+        check_run_already_exists: bool,
+    },
+    Update(UpdateWorkflowMode),
+}
+
 impl Lease {
+    /// Consume the lease so even a cancelled write cannot cache the closed,
+    /// potentially uncommitted transaction. The shard fences and assigns keys.
+    pub async fn persist(mut self, shard: &dyn ShardContext, write: Write, policy: TransactionPolicy, principal: Option<&temporal_proto::temporal::api::common::v1::Principal>, mut effects: WriteEffects) -> Result<Self> {
+        let shard_id = self.request.shard_id;
+        let archetype_id = self.request.archetype_id;
+        if shard_id != shard.shard_id() {
+            return Err(Error::internal("wrong shard for workflow write"));
+        }
+        let state = self.context.state.as_mut().ok_or_else(|| Error::internal("no mutable state to persist"))?;
+        let written = match write {
+            Write::Create { mode, previous_run_id, previous_last_write_version, check_run_already_exists } => {
+                let (snapshot, events) = state.close_transaction_as_snapshot(policy, principal)?;
+                shard.create_workflow_execution(CreateWorkflowExecutionRequest {
+                    shard_id, range_id: 0, archetype_id, mode, previous_run_id, previous_last_write_version, check_run_already_exists,
+                    new_workflow_snapshot: snapshot, new_workflow_events: events,
+                }).await?
+            }
+            Write::Update(mode) => {
+                let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
+                shard.update_workflow_execution(UpdateWorkflowExecutionRequest {
+                    shard_id, range_id: 0, archetype_id, mode, check_run_already_exists: false,
+                    update_workflow_mutation: mutation, update_workflow_events: events,
+                    new_workflow_snapshot: None, new_workflow_events: Vec::new(),
+                }).await?.updated
+            }
+        };
+        state.record_write(&written);
+        effects.0.apply();
+        Ok(self)
+    }
+
     /// Install a newly persisted run or a record loaded under this lock.
     pub fn install(&mut self, state: MutableState) -> Result<()> {
         let key = state.workflow_key();
@@ -240,18 +293,17 @@ impl Lease {
 
     pub async fn load(
         &mut self,
-        manager: &ExecutionManager,
-        shard: Arc<dyn Shard>,
-        namespace: Arc<Namespace>,
+        shard: Arc<dyn ShardContext>,
         settings: Settings,
     ) -> Result<Start> {
-        if self.request.run_id.is_empty() || namespace.id() != self.request.namespace_id {
+        if self.request.run_id.is_empty() || self.request.shard_id != shard.shard_id() {
             return Err(Error::invalid_argument(
                 "expected a concrete run in the locked namespace",
             ));
         }
+        let namespace = shard.services().namespaces.by_id(&self.request.namespace_id).await?;
         if self.context.state.is_none() {
-            let response = manager.get_workflow_execution(&self.request).await?;
+            let response = shard.get_workflow_execution(self.request.clone()).await?;
             self.install(MutableState::from_record(
                 shard,
                 settings.clone(),

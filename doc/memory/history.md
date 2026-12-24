@@ -472,3 +472,20 @@ load uses ExecutionManager and preserves the DB record version. FlushBeforeUse
 requires writing the failover mutation and starting another transaction. The
 caller still needs the shard write path to assign keys, fence writes and notify
 queues. Capacity counts entries or bytes via the shared pinned LRU. Pagination buffers remain open.
+
+### M6 shard follow-up
+
+The independent comparison in Actions run 51500110605 replayed 3,000 Go
+traces (169,503 steps, 67 operation names, 18,791 mutation closes, 4,305
+snapshot closes, 27,552 reloads, 16,584 matching error outcomes). Run
+51500840172 passed 3,005 including the five fixed regression seeds. These
+compare server mutable state in memory, not RPCs or database implementations.
+
+The shard follow-up uses M3 c5d16f5. Lease::persist consumes the lease,
+submits a single-run create or update to ShardContext, applies assigned timeout
+keys, close task IDs and history bytes to the cached state, then commits
+effects. Dropping the future or an error discards the lease. The Go replay
+also passes records through Stored and buffered event codecs at close and
+reload. The shard test uses an in-memory store with the real ExecutionManager,
+injects a future protobuf field after create and inspects the encoded update.
+Atomic multi-run writes, conflict resolution and pagination are still open.

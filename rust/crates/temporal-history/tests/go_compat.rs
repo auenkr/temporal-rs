@@ -649,7 +649,7 @@ impl Replay {
         );
         compare_records(
             &from_proto(go.record.decode()),
-            &self.state.to_record(),
+            &round_trip(self.state.to_record())?,
             out,
         );
         Ok(())
@@ -682,7 +682,7 @@ impl Replay {
                     Arc::clone(&self.shard) as Arc<dyn Shard>,
                     self.settings.clone(),
                     load(&[step.required(0)], self.is_global).remove(0),
-                    from_proto(step.required(1)),
+                    round_trip(from_proto(step.required(1)))?,
                     step.i[0],
                 )?;
                 self.provide_namespaces();
@@ -1186,6 +1186,29 @@ fn compare_batches(go: &[Batch], rust: &[WorkflowEvents], out: &mut Differences)
         );
         out.blobs("batch events", &go.events, &rust.events);
     }
+}
+
+/// Exercise the persistence codecs on both sides of a reload. The Go record
+/// supplies the input and the expected state after subsequent operations.
+fn round_trip(mut record: WorkflowMutableState) -> Result<WorkflowMutableState> {
+    use temporal_persistence::serialization::{deserialize_stored_events, serialize_events};
+    fn column<M: Message + Default + prost::Name>(value: &mut Stored<M>) -> Result<()> {
+        let loaded = Stored::from_blob(&value.to_blob()?)?;
+        *value = loaded;
+        Ok(())
+    }
+    column(&mut record.execution_info)?;
+    column(&mut record.execution_state)?;
+    record.activity_infos.values_mut().try_for_each(column)?;
+    record.timer_infos.values_mut().try_for_each(column)?;
+    record.child_execution_infos.values_mut().try_for_each(column)?;
+    record.request_cancel_infos.values_mut().try_for_each(column)?;
+    record.signal_infos.values_mut().try_for_each(column)?;
+    record.buffered_events = deserialize_stored_events(&serialize_events(&record.buffered_events)?)?;
+    if let Some(checksum) = &mut record.checksum {
+        *checksum = temporal_persistence::serialization::decode(&temporal_persistence::serialization::encode(checksum))?;
+    }
+    Ok(record)
 }
 
 fn from_proto(record: pb::WorkflowMutableState) -> WorkflowMutableState {
