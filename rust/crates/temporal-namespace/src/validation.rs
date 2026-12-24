@@ -105,7 +105,10 @@ mod tests {
                 Err(error) => error.message().to_owned(),
             }
         };
-        let (active, all) = ("Invalid local namespace active cluster", "Invalid local namespace clusters");
+        let (active, all) = (
+            "Invalid local namespace active cluster",
+            "Invalid local namespace clusters",
+        );
         assert_eq!(check(false, "standby", &["standby"]), active);
         assert_eq!(check(false, "standby", &["active", "standby"]), active);
         assert_eq!(check(false, "active", &["active", "standby"]), all);
@@ -122,7 +125,10 @@ mod tests {
             "Active cluster is not contained in all clusters."
         );
         for is_global in [false, true] {
-            assert_eq!(check(is_global, "foo", &["foo"]), "Invalid cluster name: foo");
+            assert_eq!(
+                check(is_global, "foo", &["foo"]),
+                "Invalid cluster name: foo"
+            );
             assert_eq!(
                 check(is_global, "active", &["active", "off"]),
                 "Invalid cluster name: off"

@@ -125,8 +125,7 @@ impl Settings {
             async_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED
                 .get(config),
             problems_before_search_attribute:
-                keys::NUM_CONSECUTIVE_WORKFLOW_TASK_PROBLEMS_TO_TRIGGER_SEARCH_ATTRIBUTE
-                    .get(config),
+                keys::NUM_CONSECUTIVE_WORKFLOW_TASK_PROBLEMS_TO_TRIGGER_SEARCH_ATTRIBUTE.get(config),
             worker_heartbeats: keys::WORKER_HEARTBEATS_ENABLED.get(config),
             workflow_pause: keys::WORKFLOW_PAUSE_ENABLED.get(config),
             activities: activity::ENABLED.get(config),
@@ -373,7 +372,11 @@ impl NamespaceHandler {
         request: &DescribeNamespaceRequest,
     ) -> Result<DescribeNamespaceResponse, ServiceError> {
         let (lookup, key) = match (&*request.id, &*request.namespace) {
-            ("", "") => return Err(ServiceError::invalid_argument("Namespace is not set on request.")),
+            ("", "") => {
+                return Err(ServiceError::invalid_argument(
+                    "Namespace is not set on request.",
+                ));
+            }
             (id, "") => (Lookup::Id(id), id),
             ("", name) => (Lookup::Name(name), name),
             _ => {
