@@ -917,7 +917,7 @@ workflow between Go and the candidate while an activity or the workflow is pause
 
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands after the merge of 521a0e6f)
 
-Compared service.proto with handler.rs: 35 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 40 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. (Done: activity retry and timeout timers.)
@@ -926,17 +926,21 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
    more updates is normal instead of speculative there.
 4. Start: execute_multi_operation (40), eager start, completion callbacks (see
    "Starts on a workflow ID in use").
-5. force_delete, get_workflow_execution_history_reverse, raw history.
-6. Versioned workflow and activity polls, versioned transfers,
-   update_workflow_execution_options (74).
+5. force_delete, raw history. (Done: get_workflow_execution_history_reverse.)
+6. Versioned workflow and activity polls, versioned transfers.
+   update_workflow_execution_options refuses pinned and one-time overrides, which Matching
+   has to check, and time skipping.
 7. (Done: pauses, resets and options of activities, pauses of workflows.)
-8. verify_first_workflow_task_scheduled, verify_child_execution_completion_recorded,
-   refresh_workflow_tasks, rebuild_mutable_state, poll_mutable_state.
+8. rebuild_mutable_state, poll_mutable_state. (Done: refresh_workflow_tasks, and the two
+   verify_* checks without the resend from another cluster.)
 9. Nexus operations and invoke_state_machine_method (HSM and CHASM runtime), time skipping.
 10. Admin: describe_history_host, close_shard, get_shard, add_tasks, list_tasks,
     remove_task, list_queues, DLQ methods, deep_health_check.
 11. Replication: replicate_events_v2, replicate_workflow_state, sync_*, reapply_events,
     import_workflow_execution, stream_workflow_replication_messages, get_*replication*.
+
+History responses (both directions) do not translate search attribute aliases, which Go
+does in History (`ProcessOutgoingSearchAttributes`). Port it with UpsertWorkflowSearchAttributes.
 
 Existing methods still refuse: standalone activities, limited polls,
 cross-namespace, versioned or cron children, continue-as-new of a versioned run

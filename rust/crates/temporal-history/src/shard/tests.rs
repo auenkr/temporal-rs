@@ -7,6 +7,7 @@ mod controller;
 mod executors;
 mod queues;
 mod race;
+mod repair;
 mod reset;
 mod starts;
 mod workflow_tasks;

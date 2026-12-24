@@ -49,7 +49,11 @@ impl Fields {
         self.0.is_empty()
     }
 
-    fn has(&self, path: &str) -> bool {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    pub(super) fn has(&self, path: &str) -> bool {
         self.0.contains(path)
     }
 }

@@ -13,6 +13,7 @@ mod delete;
 mod describe;
 pub mod external;
 mod history;
+mod history_reverse;
 mod pause;
 mod query;
 pub(crate) mod query_deadline;
@@ -25,6 +26,8 @@ mod start;
 mod tasks;
 mod timers;
 mod updates;
+mod verify;
+mod workflow_options;
 mod workflow_task_completion;
 
 use std::sync::{Arc, Weak};
