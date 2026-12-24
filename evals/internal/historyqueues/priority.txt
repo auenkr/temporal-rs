@@ -1,0 +1,12 @@
+0 preemptable
+4 high
+12 low
+13 low
+15 low
+16 preemptable
+22 preemptable
+24 preemptable
+26 preemptable
+29 low
+35 low
+99999 preemptable
