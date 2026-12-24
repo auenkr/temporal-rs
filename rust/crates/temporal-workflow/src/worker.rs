@@ -2,6 +2,7 @@
 
 mod activity;
 mod cache;
+mod eager;
 mod rpc;
 
 use std::sync::{Arc, Mutex};
@@ -22,7 +23,11 @@ use temporal_proto::temporal::api::{
         ShutdownWorkerRequest, workflow_service_client::WorkflowServiceClient,
     },
 };
-use tokio::{sync::Semaphore, task::JoinSet, time::Instant};
+use tokio::{
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 
@@ -31,6 +36,7 @@ use crate::{
     WorkflowTask, env::lock, task::has_full_history,
 };
 use cache::Cache;
+use eager::EagerActivity;
 use rpc::{Client, Pages, is_too_large};
 
 /// How long the errors that a repetition does not help with are tolerated.
@@ -113,6 +119,9 @@ struct Shared {
     client: Client,
     cache: Cache,
     balance: Mutex<Balance>,
+    activity_slots: Arc<Semaphore>,
+    /// To the task that runs what the server hands out along with other answers.
+    eager_activities: mpsc::UnboundedSender<EagerActivity>,
     /// Tells the server which polls end when the worker stops.
     instance_key: String,
     /// Cancelled when running activities have to end.
@@ -167,7 +176,10 @@ pub async fn run(
         supports_build_id_versioning: capabilities.build_id_based_versioning,
         replay_only: false,
     };
+    let (eager_activities, eager) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
+        activity_slots: Arc::new(Semaphore::new(config.concurrent_activities)),
+        eager_activities,
         cache: Cache::new(config.cached_workflows),
         config,
         options: Arc::new(options),
@@ -178,7 +190,7 @@ pub async fn run(
         end_activities: CancellationToken::new(),
     });
     // Of its own, because an error stops all pollers.
-    shared.run(stop.child_token(), polls_end).await
+    shared.run(stop.child_token(), polls_end, eager).await
 }
 
 impl Shared {
@@ -186,6 +198,7 @@ impl Shared {
         self: Arc<Self>,
         stop: CancellationToken,
         polls_end: bool,
+        mut eager: mpsc::UnboundedReceiver<EagerActivity>,
     ) -> Result<(), ServiceError> {
         // Dropping this future ends the activities as well.
         let _end_activities = self.end_activities.clone().drop_guard();
@@ -206,11 +219,10 @@ impl Shared {
             }
         }
         if activities {
-            let slots = Arc::new(Semaphore::new(self.config.concurrent_activities));
             for _ in 0..self.config.activity_pollers {
-                let poller =
-                    self.clone()
-                        .poll_activities(slots.clone(), stop.clone(), give_up.clone());
+                let poller = self
+                    .clone()
+                    .poll_activities(stop.clone(), give_up.clone());
                 pollers.spawn(poller);
             }
         }
@@ -220,6 +232,10 @@ impl Shared {
         loop {
             tokio::select! {
                 () = stop.cancelled() => break,
+                Some(activity) = eager.recv() => {
+                    reap(&mut tasks);
+                    tasks.spawn(self.clone().run_eager(activity));
+                }
                 ended = pollers.join_next() => match ended {
                     Some(Ok(Ok(left))) => {
                         tasks.spawn(finish(left));
@@ -251,15 +267,34 @@ impl Shared {
             }
         }
         let timeout = self.config.stop_timeout.to_std();
-        let finished = async { while tasks.join_next().await.is_some() {} };
+        let finished = self.finish_all(&mut tasks, &mut eager);
         if tokio::time::timeout(timeout, finished).await.is_err() {
             // The activities get a moment to report that they were interrupted, so that the server
             // does not have to wait for them to time out.
             self.end_activities.cancel();
-            let finished = async { while tasks.join_next().await.is_some() {} };
+            let finished = self.finish_all(&mut tasks, &mut eager);
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), finished).await;
         }
         result
+    }
+
+    /// Waits for all tasks, also for the activities that the last workflow tasks bring.
+    async fn finish_all(
+        self: &Arc<Self>,
+        tasks: &mut JoinSet<()>,
+        eager: &mut mpsc::UnboundedReceiver<EagerActivity>,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                Some(activity) = eager.recv() => {
+                    tasks.spawn(self.clone().run_eager(activity));
+                }
+                ended = tasks.join_next() => if ended.is_none() {
+                    return;
+                },
+            }
+        }
     }
 
     /// Lets the server answer the polls under way, and move the workflows off the sticky queue.
@@ -382,13 +417,12 @@ impl Shared {
 
     async fn poll_activities(
         self: Arc<Self>,
-        slots: Arc<Semaphore>,
         stop: CancellationToken,
         give_up: CancellationToken,
     ) -> Result<JoinSet<()>, ServiceError> {
         let mut tasks = JoinSet::new();
         let mut retry = PollRetry::default();
-        while let Some(slot) = next_slot(&slots, &stop, &mut tasks).await {
+        while let Some(slot) = next_slot(&self.activity_slots, &stop, &mut tasks).await {
             #[allow(deprecated)]
             let request = PollActivityTaskQueueRequest {
                 namespace: self.config.namespace.clone(),
@@ -505,12 +539,16 @@ impl Shared {
         completion: Completion,
     ) -> Result<RespondWorkflowTaskCompletedResponse, ServiceError> {
         match completion {
-            Completion::Task(request) => {
-                self.client
+            Completion::Task(mut request) => {
+                let slots = self.reserve_eager(&mut request.commands);
+                let mut response = self
+                    .client
                     .call(*request, |mut c, r| async move {
                         c.respond_workflow_task_completed(r).await
                     })
-                    .await
+                    .await?;
+                self.start_eager(std::mem::take(&mut response.activity_tasks), slots);
+                Ok(response)
             }
             Completion::Query(request) => {
                 self.client
@@ -579,17 +617,22 @@ async fn finish(mut tasks: JoinSet<()>) {
     while tasks.join_next().await.is_some() {}
 }
 
+/// Forgets the tasks that have ended.
+fn reap(tasks: &mut JoinSet<()>) {
+    while let Some(ended) = tasks.try_join_next() {
+        if let Err(error) = ended {
+            tracing::error!(%error, "a task of the worker panicked");
+        }
+    }
+}
+
 /// Nothing once the worker stops.
 async fn next_slot(
     slots: &Arc<Semaphore>,
     stop: &CancellationToken,
     tasks: &mut JoinSet<()>,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    while let Some(ended) = tasks.try_join_next() {
-        if let Err(error) = ended {
-            tracing::error!(%error, "a task of the worker panicked");
-        }
-    }
+    reap(tasks);
     tokio::select! {
         biased;
         () = stop.cancelled() => None,

@@ -45,7 +45,7 @@ func takeoverTarget(ctx workflow.Context) (string, error) {
 // A schedule that never rests goes back and forth between Go and Rust workers, also in the middle
 // of runs and across continue-as-new. Then both sides replay every run.
 func TestScheduleTakeover(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
 	if err != nil {
@@ -174,19 +174,24 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		return &state
 	}
-	await := func(what string, done func(*schedulespb.DescribeResponse) bool) *schedulespb.DescribeResponse {
+	awaitFor := func(limit time.Duration, what string, done func(*schedulespb.DescribeResponse) bool) *schedulespb.DescribeResponse {
 		t.Helper()
-		deadline := time.Now().Add(50 * time.Second)
+		deadline := time.Now().Add(limit)
 		for {
 			state := describe()
 			if done(state) {
 				return state
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("no %s: %v", what, state)
+				execution, err := cli.DescribeWorkflowExecution(ctx, id, "")
+				t.Fatalf("no %s: %v\npending activities: %v %v", what, state, execution.GetPendingActivities(), err)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
+	}
+	await := func(what string, done func(*schedulespb.DescribeResponse) bool) *schedulespb.DescribeResponse {
+		t.Helper()
+		return awaitFor(50*time.Second, what, done)
 	}
 	signal := func(name string, arg any) {
 		t.Helper()
@@ -237,7 +242,8 @@ func TestScheduleTakeover(t *testing.T) {
 	signal(scheduler.SignalNamePatch, &schedulepb.SchedulePatch{Pause: "enough"})
 	await("pause", func(s *schedulespb.DescribeResponse) bool { return s.Schedule.State.Paused })
 	next(rust)
-	last := await("end of all actions", func(s *schedulespb.DescribeResponse) bool {
+	// The starts that waited until now go one after the other.
+	last := awaitFor(2*time.Minute, "end of all actions", func(s *schedulespb.DescribeResponse) bool {
 		return s.Info.BufferSize == 0 && len(s.Info.RunningWorkflows) == 0
 	})
 	if last.Info.BufferDropped != 0 || last.Info.OverlapSkipped != 0 || last.Info.MissedCatchupWindow != 0 || last.Info.InvalidScheduleError != "" {
@@ -252,7 +258,7 @@ func TestScheduleTakeover(t *testing.T) {
 	stop = func() {}
 
 	started := map[string]bool{}
-	mixed, runs := 0, 0
+	mixed, runs, timeouts := 0, 0, 0
 	retries := map[string]int{}
 	for run := first.GetRunID(); run != ""; runs++ {
 		history := &historypb.History{}
@@ -268,6 +274,10 @@ func TestScheduleTakeover(t *testing.T) {
 			history.Events = append(history.Events, event)
 			if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
 				t.Errorf("run %d: a workflow task failed: %v", runs, failed)
+			}
+			if event.GetActivityTaskStartedEventAttributes().GetLastFailure().GetTimeoutFailureInfo() != nil ||
+				event.GetActivityTaskTimedOutEventAttributes() != nil {
+				timeouts++
 			}
 			if completed := event.GetWorkflowTaskCompletedEventAttributes(); completed != nil {
 				completedBy = completed.Identity
@@ -317,6 +327,10 @@ func TestScheduleTakeover(t *testing.T) {
 	}
 	if runs != 3 || mixed != 3 {
 		t.Errorf("%d of %d runs went from one side to the other, instead of all 3", mixed, runs)
+	}
+	// Only the killed worker may leave a watch behind.
+	if timeouts > 1 {
+		t.Errorf("%d activities timed out, because no worker ran them", timeouts)
 	}
 	if retries[goScheduler] == 0 || retries[rustScheduler] == 0 {
 		t.Errorf("local activities with several attempts: %v", retries)

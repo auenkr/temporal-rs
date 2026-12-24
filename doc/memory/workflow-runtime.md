@@ -23,7 +23,7 @@ choose behaviour by that name and version.
 ## Not there
 
 - Workflow updates and Nexus operations. A history with their events is refused, not ignored.
-- Completions over 4 MB in pages, eager activities, poller groups, worker heartbeats and the worker
+- Completions over 4 MB in pages, poller groups, worker heartbeats and the worker
   control queue, activity rate metadata, deadlock detection.
 - The queries `__stack_trace`, `__open_sessions` and `__temporal_workflow_metadata` say that this worker
   does not support them.
