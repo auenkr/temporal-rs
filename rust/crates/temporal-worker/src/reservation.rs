@@ -172,3 +172,36 @@ pub async fn run(
     worker.finalize_shutdown().await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporalio_common::protos::coresdk::{
+        workflow_activation::{InitializeWorkflow, WorkflowActivationJob},
+        workflow_completion::workflow_activation_completion::Status,
+    };
+
+    fn commands(state: &mut Reservations, length: u32, job: Job) -> Vec<Command> {
+        let result = state.activate(WorkflowActivation {
+            run_id: "run".into(),
+            history_length: length,
+            jobs: vec![WorkflowActivationJob { variant: Some(job) }],
+            ..Default::default()
+        }).unwrap();
+        let Some(Status::Successful(success)) = result.status else { panic!("failed activation") };
+        success.commands.into_iter().map(|command| command.variant.unwrap()).collect()
+    }
+
+    #[test]
+    fn timer_uses_event_number_and_cancels_before_execution() {
+        for length in [3, 6, 17] {
+            let mut state = Reservations::default();
+            let start = Job::InitializeWorkflow(InitializeWorkflow { workflow_type: WORKFLOW.into(), ..Default::default() });
+            let started = commands(&mut state, length, start);
+            assert!(matches!(started.as_slice(), [Command::StartTimer(timer)] if timer.seq==length+2));
+            let canceled = commands(&mut state,length+5,Job::CancelWorkflow(Default::default()));
+            assert!(matches!(canceled.as_slice(), [Command::CancelTimer(timer), Command::CancelWorkflowExecution(_)] if timer.seq==length+2));
+            assert!(state.timers.is_empty());
+        }
+    }
+}

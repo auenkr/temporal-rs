@@ -94,6 +94,13 @@ both StartTimer and CancelTimer. The live poller and replayer share the same act
 handler. This applies only to the single-timer reservation workflow. Other workflow types,
 queries and updates are unsupported on this isolated queue.
 
+The retry regression stops the SDK worker, polls the first workflow task with the Go
+frontend client and reports an explicit task failure. Its replacement must issue the
+timer at the new command event ID. After stopping that worker, the driver sends the same
+cancel request twice before restarting. It requires consecutive event IDs, one timer
+start, one cancellation request, one cancellation of that same timer and a final canceled
+workflow. The two original cross-replay cases stay in the suite alongside these runs.
+
 The manager registers membership and namespace listeners, refreshes every ten minutes,
 subscribes to namespace worker count and options, rate limits starts and drains the old
 worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment
