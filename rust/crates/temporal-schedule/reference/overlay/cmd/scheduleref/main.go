@@ -1,5 +1,6 @@
 // Program scheduleref links the pinned Go server and writes what it does with schedule specs as JSON
-// lines. tests/go_compat.rs expects the same of the Rust crate. Usage: scheduleref <seed>
+// lines. tests/go_compat.rs expects the same of the Rust crate. Usage: scheduleref <seed> <part>
+// Each of the parts, 0 to 3, writes other cases, so that they can run at the same time.
 package main
 
 import (
@@ -21,6 +22,8 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+const parts = 4
 
 type search struct {
 	Seed string `json:"seed"`
@@ -68,6 +71,11 @@ func chance(percent int) bool { return rnd.IntN(100) < percent }
 // run searches a few times in a row from each start.
 func run(spec *schedulepb.ScheduleSpec, warn, limit, steps int, starts ...time.Time) {
 	r := result{Spec: marshal(spec), Warn: warn, Max: limit}
+	// A search that does not end would otherwise only show as a job without output.
+	watchdog := time.AfterFunc(2*time.Minute, func() {
+		panic(fmt.Sprintf("no end after two minutes: limit %d, starts %v, spec %v", limit, starts, spec))
+	})
+	defer watchdog.Stop()
 	builder := scheduler.NewSpecBuilder(func() int { return warn }, func() int { return limit })
 	compiled, err := builder.NewCompiledSpec(spec)
 	if err != nil {
@@ -424,7 +432,7 @@ func randomSpec() {
 		spec.Jitter = durationpb.New(pick(time.Millisecond, 999*time.Microsecond, time.Second, time.Hour, 30*24*time.Hour,
 			60*24*time.Hour, -time.Second, time.Duration(rnd.Int64N(int64(time.Hour)))))
 	}
-	limit := 1 + rnd.IntN(pick(5, 100, 2000))
+	limit := 1 + rnd.IntN(pick(5, 5, 5, 100, 100, 100, 100, 100, 100, 2000))
 	if len(spec.ExcludeCalendar)+len(spec.ExcludeStructuredCalendar) == 0 && chance(50) {
 		limit = pick(0, -1)
 	}
@@ -471,9 +479,17 @@ func zoneNames() []string {
 func main() {
 	seed, err := strconv.ParseUint(os.Args[1], 10, 64)
 	check(err)
-	rnd = rand.New(rand.NewPCG(seed, 0))
-	for range 60_000 {
+	part, err := strconv.Atoi(os.Args[2])
+	check(err)
+	rnd = rand.New(rand.NewPCG(seed, uint64(part)))
+	began, slowest := time.Now(), time.Duration(0)
+	for i := range 60_000 / parts {
+		start := time.Now()
 		randomSpec()
+		slowest = max(slowest, time.Since(start))
+		if i%1_000 == 999 {
+			fmt.Fprintf(os.Stderr, "part %d: %d specs after %v, slowest %v\n", part, i+1, time.Since(began), slowest)
+		}
 	}
 	around := func(name string, data []byte, location *time.Location) {
 		transitions(&schedulepb.ScheduleSpec{
@@ -482,19 +498,22 @@ func main() {
 			CronString:   []string{pick("*/20 * * * *", "15,45 0-3,23 * * *", "30 0 * * *", "0 2 * * *", "59 1,2 * * sun,sat")},
 		}, location)
 	}
-	for _, name := range zoneNames() {
+	for i, name := range zoneNames() {
+		if i%parts != part {
+			continue
+		}
 		location, err := time.LoadLocation(name)
 		check(err)
 		around(name, nil, location)
 	}
-	for range 300 {
+	for range 300 / parts {
 		data := zoneFile()
 		if location, err := time.LoadLocationFromTZData("x", data); err == nil {
 			around("x", data, location)
 		}
 	}
 	// Damaged files. The times are not compared: for contradictory data Go's depend on the current time.
-	for range 5_000 {
+	for range 5_000 / parts {
 		data := pick(zoneFile(), systemZone(pick(zones[3:25]...)))
 		if chance(40) {
 			data = data[:rnd.IntN(len(data))]
