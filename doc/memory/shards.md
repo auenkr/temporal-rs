@@ -5,6 +5,10 @@ factory. A concrete history engine must implement `EngineFactory` and `Engine` b
 can run. The tests use an in-memory store that can lose responses, delay writes and transfer the
 lease to another host. They do not establish that a Rust history server can replace Go yet.
 
+As in Go, starting a controller twice registers just one listener. Stopping before startup is a
+no-op, and a controller that was started and then stopped cannot be restarted. The controller
+holds the task-list lock across listener registration to avoid racing shutdown.
+
 ## What the range ID guarantees
 
 A shard can reserve task IDs only after it updates the range ID in storage. The range ID fences

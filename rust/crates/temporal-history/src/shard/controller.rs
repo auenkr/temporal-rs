@@ -174,6 +174,12 @@ impl<F: ShardFactory> Controller<F> {
 
     /// Follows the membership ring from now on.
     pub fn start(&self) -> Result<()> {
+        // Keep registration and publication of the listener tasks together. Otherwise a
+        // concurrent stop could remove the listener before start finished registering it.
+        let mut tasks = lock(&self.tasks);
+        if !tasks.is_empty() || self.read().stopped {
+            return Ok(());
+        }
         let me = self.me.clone();
         let acquire = move || {
             let controller = me.upgrade();
@@ -185,14 +191,21 @@ impl<F: ShardFactory> Controller<F> {
         };
         let interval = self.config.acquire_shard_interval.get();
         let started = self.ownership.start(interval, &self.stop, acquire)?;
-        lock(&self.tasks).extend(started);
+        tasks.extend(started);
         tracing::info!("Shard controller started");
         Ok(())
     }
 
     /// Closes all shards.
     pub async fn stop(&self) {
-        self.write().stopped = true;
+        let tasks = {
+            let mut tasks = lock(&self.tasks);
+            if tasks.is_empty() {
+                return;
+            }
+            self.write().stopped = true;
+            std::mem::take(&mut *tasks)
+        };
         self.ready.send_if_modified(|ready| {
             let waiting = ready.is_none();
             if waiting {
@@ -202,7 +215,6 @@ impl<F: ShardFactory> Controller<F> {
         });
         self.ownership.remove_listener();
         self.stop.cancel();
-        let tasks = std::mem::take(&mut *lock(&self.tasks));
         join_all(tasks).await;
 
         let shards = std::mem::take(&mut self.write().by_id);

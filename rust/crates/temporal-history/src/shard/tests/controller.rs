@@ -82,6 +82,8 @@ async fn membership_events_acquire_then_release_shards() {
     let controller = controller(&host, ring.clone());
     let count = controller.shard_count();
     assert_eq!(*count.borrow(), None);
+    controller.stop().await;
+    controller.start().unwrap();
     controller.start().unwrap();
     ring.assign("local");
     tokio::time::timeout(
@@ -113,6 +115,8 @@ async fn membership_events_acquire_then_release_shards() {
     };
     assert!(is_shard_ownership_lost(&error));
     controller.stop().await;
+    controller.stop().await;
+    controller.start().unwrap();
     assert!(lock(&ring.listener).is_none());
 }
 
@@ -121,6 +125,7 @@ async fn empty_ring_does_not_signal_readiness_and_shutdown_wakes_waiters() {
     let host = Host::new().await;
     let ring = Arc::new(Ring::default());
     let controller = controller(&host, ring.clone());
+    controller.start().unwrap();
     controller.acquire_shards().await;
     assert_eq!(*controller.shard_count().borrow(), Some(0));
     assert!(
