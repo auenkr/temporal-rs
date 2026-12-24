@@ -32,7 +32,10 @@ impl Executor for Attempts {
 
 mod restart;
 
-async fn queue_host(store: Arc<FakeStore>, executor: Arc<dyn Executor>) -> (Host, Arc<FifoScheduler<dyn Executable>>) {
+async fn queue_host(
+    store: Arc<FakeStore>,
+    executor: Arc<dyn Executor>,
+) -> (Host, Arc<FifoScheduler<dyn Executable>>) {
     let (writer, throttle) = queue_dependencies().await;
     let workers = Arc::new(FifoScheduler::<dyn Executable>::new(8, Property::fixed(1)));
     workers.start();

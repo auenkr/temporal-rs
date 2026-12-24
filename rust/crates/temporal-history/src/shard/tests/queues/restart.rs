@@ -20,7 +20,11 @@ impl Executor for Delivery {
         } else {
             Ok(())
         };
-        ExecuteResponse { metric_tags: vec![], executed_as_active: true, result }
+        ExecuteResponse {
+            metric_tags: vec![],
+            executed_as_active: true,
+            result,
+        }
     }
 }
 
@@ -36,7 +40,9 @@ fn restore(store: &FakeStore, directory: &Path) -> i64 {
     let tasks = rows.tasks.entry((SHARD, CATEGORY)).or_default();
     for name in ["first.pb", "second.pb"] {
         let blob = read(name);
-        let key = crate::tasks::serialization::deserialize(CATEGORY, &blob).unwrap().key();
+        let key = crate::tasks::serialization::deserialize(CATEGORY, &blob)
+            .unwrap()
+            .key();
         tasks.insert(key, HistoryTask { key, blob });
     }
     assert_eq!(tasks.len(), 2);
@@ -59,14 +65,24 @@ async fn checkpoint_owner() {
     let dir = std::path::PathBuf::from(std::env::var_os("QUEUE_ROWS").unwrap());
     let phase = std::env::var("QUEUE_OWNER").unwrap();
     let store = FakeStore::new();
-    let previous = if phase == "initial" { RANGE } else { restore(&store, &dir) };
-    let delivery = Arc::new(Delivery { defer_second: phase == "initial", ..Default::default() });
+    let previous = if phase == "initial" {
+        RANGE
+    } else {
+        restore(&store, &dir)
+    };
+    let delivery = Arc::new(Delivery {
+        defer_second: phase == "initial",
+        ..Default::default()
+    });
     let (host, workers) = queue_host(store.clone(), delivery.clone()).await;
     let shard = host.start_shard(&phase);
     acquired(&shard).await;
     assert!(shard.range_id() > previous);
     if phase == "initial" {
-        shard.add_tasks(add_request([transfer_task(), transfer_task()])).await.unwrap();
+        shard
+            .add_tasks(add_request([transfer_task(), transfer_task()]))
+            .await
+            .unwrap();
     }
     let tasks = store.tasks(CATEGORY);
     assert_eq!(tasks.len(), 2);
@@ -79,12 +95,18 @@ async fn checkpoint_owner() {
     let target = shard.queue_exclusive_high_read_watermark(CATEGORY);
     eventually("checkpoint for current owner", || {
         let saved = store.info(SHARD);
-        let Some(state) = saved.queue_states.get(&CATEGORY.id) else { return false };
+        let Some(state) = saved.queue_states.get(&CATEGORY.id) else {
+            return false;
+        };
         let acked = |task| history_queues::convert::is_task_acked(task, state).unwrap();
-        let high = history_queues::convert::key_from_proto(state.exclusive_reader_high_watermark.as_ref());
-        high >= target && acked(&tasks[0]) && acked(&tasks[1]) == (phase != "initial")
+        let high =
+            history_queues::convert::key_from_proto(state.exclusive_reader_high_watermark.as_ref());
+        high >= target
+            && acked(&tasks[0])
+            && acked(&tasks[1]) == (phase != "initial")
             && lock(&delivery.keys).len() >= expected.len()
-    }).await;
+    })
+    .await;
     // Capture only the durable rows before any graceful stop can flush additional progress.
     snapshot(&store, &dir);
     shard.finish_stop().await;
