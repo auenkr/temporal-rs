@@ -141,3 +141,18 @@ from targeting internal per-namespace queues by CheckInternalPerNsTaskQueueAllow
 The builder does not perform history calls. The matching adapter holds the deadline, routed
 history client, visibility manager and dynamic settings. The Go system worker can execute these
 workflows during a matching swap before a Rust workflow runtime is available.
+
+### Matching activities on isolated SDK queues
+
+The enhanced DescribeTaskQueue request uses a v32 deployment ID in the deprecated
+build_ids field. The top-level matching version stays unset. Only workflow,
+activity and Nexus pollers for that ID count. Both propagation checks wait for
+all task queues even after the first error. Go's versioned check measures the
+10-second slow-propagation threshold from the first scheduled activity time,
+including previous attempts. The unversioned check does not report this metric.
+
+Only the eval adapter connects directly to the single matching process on
+7235. Pass the routed matching service, namespace ID and metrics handler to
+the activity registration in a server. The live comparison waits for the
+pinned worker to register before checking version 1 and querying present
+and absent pollers. Keep this queue isolated until every activity is ported.

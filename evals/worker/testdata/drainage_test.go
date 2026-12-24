@@ -24,17 +24,49 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
 const goQueue = "eval-go-drainage"
 const rustQueue = "eval-rust-drainage"
 const identity = "temporal-system@eval@worker"
+
+func compareMatching(ctx workflow.Context, name string) ([]bool, error) {
+	var results []bool
+	for _, queue := range []string{goQueue, rustQueue} {
+		act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 45 * time.Second,
+		})
+		for _, activity := range []string{"CheckWorkerDeploymentUserDataPropagation", "CheckUnversionedRampUserDataPropagation"} {
+			input := &deploymentspb.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions: map[string]int64{name: 1}}
+			if err := workflow.ExecuteActivity(act, activity, input).Get(ctx, nil); err != nil {
+				return nil, err
+			}
+		}
+		for _, taskQueue := range []string{name, "absent-queue"} {
+			input := &deploymentspb.CheckTaskQueuesHavePollersActivityArgs{
+				WorkerDeploymentVersion: &deploymentspb.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "1.2.3"},
+				TaskQueuesAndTypes: map[string]*deploymentspb.CheckTaskQueuesHavePollersActivityArgs_TaskQueueTypes{
+					taskQueue: {Types: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}},
+				},
+			}
+			var found bool
+			if err := workflow.ExecuteActivity(act, "CheckIfTaskQueuesHavePollers", input).Get(ctx, &found); err != nil {
+				return nil, err
+			}
+			results = append(results, found)
+		}
+	}
+	return results, nil
+}
 
 func compareDrainage(ctx workflow.Context, version *deploymentspb.WorkerDeploymentVersion) ([]*deploymentpb.VersionDrainageInfo, error) {
 	var results []*deploymentpb.VersionDrainageInfo
@@ -107,11 +139,25 @@ func TestDeploymentDrainage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cli.Close()
+	ns, err := cli.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	versions, deployments := workerdeployment.DrainageForEval(env.Namespace, ns.NamespaceInfo.Id, cli, matchingservice.NewMatchingServiceClient(conn))
 	startGo := func(t *testing.T) func() {
 		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
 		w.RegisterWorkflow(compareDrainage)
 		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
-		w.RegisterActivity(workerdeployment.DrainageForEval(env.Namespace, cli).GetVersionDrainageStatus)
+		w.RegisterWorkflow(compareMatching)
+		w.RegisterActivity(versions.GetVersionDrainageStatus)
+		w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
+		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
+		w.RegisterActivity(deployments.CheckUnversionedRampUserDataPropagation)
 		if err := w.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -120,6 +166,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	startRust := func(t *testing.T) func() {
 		rust := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
 		rust.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+env.Namespace, "DRAINAGE_QUEUE="+rustQueue, "TEMPORAL_IDENTITY="+identity)
+		rust.Env = append(rust.Env, "TEMPORAL_NAMESPACE_ID="+ns.NamespaceInfo.Id)
 		rust.Stdout, rust.Stderr = os.Stdout, os.Stderr
 		if err := rust.Start(); err != nil {
 			t.Fatal(err)
@@ -177,6 +224,17 @@ func TestDeploymentDrainage(t *testing.T) {
 			}
 		}
 		awaitVisibleCount(t, ctx, cli, env.Namespace, 1)
+		check, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "matching-activities", TaskQueue: goQueue}, compareMatching, queue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pollers []bool
+		if err := check.Get(ctx, &pollers); err != nil {
+			t.Fatal(err)
+		}
+		if len(pollers) != 4 || !pollers[0] || pollers[1] || !pollers[2] || pollers[3] {
+			t.Fatalf("Go and Rust versioned and absent pollers: %v", pollers)
+		}
 		verifyDrainage(t, ctx, cli, "active", "demo", enumspb.VERSION_DRAINAGE_STATUS_DRAINING)
 		verifyDrainage(t, ctx, cli, "absent", "missing", enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
 		if err := cli.CancelWorkflow(ctx, target.GetID(), target.GetRunID()); err != nil {

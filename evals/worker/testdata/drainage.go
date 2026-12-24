@@ -6,6 +6,7 @@ import (
 
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -28,12 +29,11 @@ func (v drainageVisibility) CountWorkflowExecutions(ctx context.Context, request
 	return &manager.CountWorkflowExecutionsResponse{Count: result.Count}, nil
 }
 
-func DrainageForEval(name string, sdk client.Client) *VersionActivities {
-	return &VersionActivities{
-		namespace: namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: name}, nil, "active"),
-		activityDeps: activityDeps{WorkerDeploymentClient: &ClientImpl{
+func DrainageForEval(name, id string, sdk client.Client, matching matchingservice.MatchingServiceClient) (*VersionActivities, *Activities) {
+	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: name, Id: id}, nil, "active")
+	deps := activityDeps{MatchingClient: matching, MetricsHandler: metrics.NoopMetricsHandler, WorkerDeploymentClient: &ClientImpl{
 			visibilityManager: drainageVisibility{sdk: sdk},
 			metricsHandler:    metrics.NoopMetricsHandler,
-		}},
-	}
+		}}
+	return &VersionActivities{namespace: ns, activityDeps: deps}, &Activities{namespace: ns, activityDeps: deps}
 }

@@ -28,12 +28,13 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
+tonic = { workspace = true, optional = true }
 
 [lints]
 workspace = true
 
 [features]
-sdk = ["dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
+sdk = ["dep:tonic", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
 [[example]]
 name = "drainage"
