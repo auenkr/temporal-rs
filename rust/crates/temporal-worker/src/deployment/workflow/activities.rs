@@ -29,7 +29,6 @@ fn invalid(e: impl ToString) -> Error {
     Error::application(e.to_string(), "InvalidArgument", true)
 }
 
-#[allow(deprecated)]
 pub(super) fn register(
     registry: &mut Registry,
     history: Arc<dyn HistoryService>,
@@ -39,10 +38,11 @@ pub(super) fn register(
     for action in [REGISTER, SYNC] {
         let history = history.clone();
         let namespace_id = namespace_id.clone();
-        registry.activity(action,move |ctx,args|{
- let history=history.clone();
- let namespace_id=namespace_id.clone();
- async move{
+        registry.activity(action,move |ctx,args| execute(ctx,args,action,history.clone(),namespace_id.clone(),max));
+    }
+}
+#[allow(deprecated)]
+async fn execute(ctx:temporal_workflow::ActivityContext,args:Option<Payloads>, action:&str,history:Arc<dyn HistoryService>,namespace_id:String,max:i64)->Result<Option<Payloads>,Error>{
  let namespace=ctx.info.namespace.clone();
  let identity=format!("worker-deployment workflow {}",ctx.info.workflow_execution.workflow_id);
  let (key,id,method,arguments)=if action==REGISTER{
@@ -85,6 +85,3 @@ pub(super) fn register(
  return Ok(Some(encode(&SyncVersionStateActivityResult{summary:res.summary,version_state:res.version_state})));
  }
  }
- });
-    }
-}

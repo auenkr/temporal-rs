@@ -103,6 +103,7 @@ jobs:
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-version' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/deployment-parent' "$RUNNER_TEMP/takeover.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerServiceSchedule$' ./cmd/evals | tee "$RUNNER_TEMP/worker-schedule.log"

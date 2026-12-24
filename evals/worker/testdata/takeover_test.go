@@ -51,7 +51,7 @@ func takeoverTarget(ctx workflow.Context) (string, error) {
 // A schedule that never rests goes back and forth between Go and Rust workers, also in the middle
 // of runs and across continue-as-new. Then both sides replay every run.
 func TestScheduleTakeover(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
 	if err != nil {
@@ -113,7 +113,8 @@ func TestScheduleTakeover(t *testing.T) {
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
-		w.RegisterActivity(versions.SyncDeploymentVersionUserData)
+		w.RegisterActivity(workerdeployment.ParentForEval(env.Namespace, namespaceID, historyservice.NewHistoryServiceClient(conn)).SyncWorkerDeploymentVersion)
+        w.RegisterActivity(versions.SyncDeploymentVersionUserData)
 		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			if activity.GetInfo(ctx).Attempt == 1 {
@@ -534,10 +535,12 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 	})
 
-	t.Run("deployment-version", func(t *testing.T) {
+	deploymentCase := func(t *testing.T, automatic bool) {
 		ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 		defer cancel()
-		const name, build, key = "rollout", "build-1", "rollout.build-1"
+		name, build := "rollout", "build-1"
+        if automatic {name="poller"}
+        key:=name+"."+build
 		parent := workerdeployment.GenerateDeploymentWorkflowID(name)
 		version := workerdeployment.GenerateVersionWorkflowID(name, build)
 		next(startGo)
@@ -593,6 +596,68 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return handle.Get(ctx, out)
 		}
+        var firstVersion string
+        if automatic {
+            const family="automatic-registration"
+            before:=deployment()
+            next(rust)
+            reject:=func(method string, args any,reason string){
+                t.Helper()
+                snapshot:=deployment()
+                if err:=update(parent,method,args,nil);err==nil||!strings.Contains(err.Error(),reason){t.Fatalf("expected %s: %v",reason,err)}
+                if !proto.Equal(snapshot,deployment()){t.Fatalf("rejected %s mutated deployment",method)}
+            }
+            reject(workerdeployment.SetCurrentVersion,&deploymentspb.SetCurrentVersionArgs{Version:key,Identity:"operator"},"not found in deployment")
+            pinned:=worker.New(cli,family,worker.Options{DeploymentOptions:worker.DeploymentOptions{
+                UseVersioning:true,Version:worker.WorkerDeploymentVersion{DeploymentName:name,BuildID:build},DefaultVersioningBehavior:workflow.VersioningBehaviorPinned,
+            }})
+            pinned.RegisterWorkflow(pinnedExecution)
+            if err:=pinned.Start();err!=nil{t.Fatal(err)}
+            defer pinned.Stop()
+            wait:=func(revision int64,status enumspb.WorkerDeploymentVersionStatus){
+                t.Helper()
+                for deadline:=time.Now().Add(35*time.Second);;{
+                    d:=deployment()
+                    response,err:=matching.GetTaskQueueUserData(ctx,&matchingservice.GetTaskQueueUserDataRequest{NamespaceId:namespaceID,TaskQueue:family,TaskQueueType:enumspb.TASK_QUEUE_TYPE_WORKFLOW})
+                    if err!=nil{t.Fatal(err)}
+                    stored:=response.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+                    if d.GetVersions()[key].GetStatus()==status&&len(d.PropagatingRevisions)==0&&d.GetRoutingConfig().GetRevisionNumber()==revision&&stored.GetVersions()[build].GetStatus()==status&&stored.GetRoutingConfig().GetRevisionNumber()==revision{return}
+                    if time.Now().After(deadline){t.Fatalf("revision %d deployment %v matching %v",revision,d,stored)}
+                    time.Sleep(200*time.Millisecond)
+                }
+            }
+            wait(0,enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE)
+            if describe().TaskQueueFamilies[family]==nil{t.Fatal("missing poller family")}
+            info,err:=cli.DescribeWorkflowExecution(ctx,version,"")
+            if err!=nil{t.Fatal(err)}
+            firstVersion=info.WorkflowExecutionInfo.FirstRunId
+            if firstVersion==""{t.Fatal("missing first version run")}
+            var manager deploymentspb.SetManagerIdentityResponse
+            if err:=update(parent,workerdeployment.SetManagerIdentity,&deploymentspb.SetManagerIdentityArgs{Identity:"operator",ManagerIdentity:"operator",ConflictToken:before.ConflictToken},&manager);err!=nil{t.Fatal(err)}
+            reject(workerdeployment.SetRampingVersion,&deploymentspb.SetRampingVersionArgs{Version:key,Percentage:25,Identity:"other"},"ManagerIdentity")
+            reject(workerdeployment.SetRampingVersion,&deploymentspb.SetRampingVersionArgs{Version:key,Percentage:25,Identity:"operator",ConflictToken:before.ConflictToken},"conflict token mismatch")
+            token:=manager.ConflictToken
+            for i,percent:=range []float32{25,50}{
+                if i==1{next(startGo)}
+                var response deploymentspb.SetRampingVersionResponse
+                args:=&deploymentspb.SetRampingVersionArgs{Identity:"operator",Version:key,Percentage:percent,ConflictToken:token}
+                if err:=update(parent,workerdeployment.SetRampingVersion,args,&response);err!=nil{t.Fatal(err)}
+                if len(response.ConflictToken)==0||bytes.Equal(response.ConflictToken,token)||response.PreviousPercentage!=float32(i*25)||(i==1&&response.PreviousVersion!=key){t.Fatalf("ramp response %v",&response)}
+                token=response.ConflictToken
+                wait(int64(i+1),enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING)
+                if got:=deployment().RoutingConfig;got.RampingVersion!=key||got.RampingVersionPercentage!=percent{t.Fatalf("ramp %v",got)}
+                reject(workerdeployment.SetRampingVersion,args,"no change")
+            }
+            next(rust)
+            var promoted deploymentspb.SetCurrentVersionResponse
+            if err:=update(parent,workerdeployment.SetCurrentVersion,&deploymentspb.SetCurrentVersionArgs{Identity:"operator",Version:key,ConflictToken:token},&promoted);err!=nil{t.Fatal(err)}
+            if promoted.PreviousVersion!="__unversioned__"||len(promoted.ConflictToken)==0||bytes.Equal(promoted.ConflictToken,token){t.Fatalf("promotion %v",&promoted)}
+            wait(3,enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT)
+            reject(workerdeployment.SetRampingVersion,&deploymentspb.SetRampingVersionArgs{Version:key,Percentage:10,Identity:"operator"},"already current")
+            next(startGo)
+            final:=deployment()
+            if !bytes.Equal(final.ConflictToken,promoted.ConflictToken)||final.RoutingConfig.CurrentVersion!=key||final.RoutingConfig.RampingVersion!=""||describe().Status!=enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT{t.Fatalf("Go takeover %v",final)}
+        }else{
 		before := deployment()
 		next(rustKilled)
 		create := &deploymentspb.CreateWorkerDeploymentVersionArgs{
@@ -602,7 +667,7 @@ func TestScheduleTakeover(t *testing.T) {
 		if err := update(parent, workerdeployment.CreateWorkerDeploymentVersion, create, &created); err != nil {
 			t.Fatal(err)
 		}
-		firstVersion := current(version)
+		firstVersion = current(version)
 		if got := describe(); got.GetVersion().GetBuildId() != build || got.GetLastModifierIdentity() != "creator" ||
 			got.GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CREATED {
 			t.Fatalf("version start: %v", got)
@@ -780,13 +845,14 @@ func TestScheduleTakeover(t *testing.T) {
 		if v := describe(); v.RevisionNumber != 2 || v.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || len(v.TaskQueueFamilies) != 2 {
 			t.Fatalf("wrong final revision: %v", v)
 		}
+        }
 		stop()
 		stop = func() {}
 		for id, start := range map[string]string{parent: first, version: firstVersion} {
 			last := current(id)
 			count := 0
 			for runID := start; runID != last; {
-				if runID == "" || count > 8 {
+				if runID == "" || count > 20 {
 					t.Fatalf("broken continuation chain for %s", id)
 				}
 				events := cli.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -822,11 +888,13 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
-			if (id == parent && count != 5) || (id == version && count != 8) {
+			if automatic && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 8)) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
-	})
+    }
+    t.Run("deployment-version",func(t *testing.T){deploymentCase(t,false)})
+    t.Run("deployment-parent",func(t *testing.T){deploymentCase(t,true)})
 }
 
 func evalDeploymentVersion(ctx workflow.Context, args *deploymentspb.WorkerDeploymentVersionWorkflowArgs) error {

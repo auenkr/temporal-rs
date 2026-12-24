@@ -373,3 +373,9 @@ Job 159591712158 saw a schedule description RPC reset ten seconds after the
 sticky worker stopped. The unchanged rerun passed. Retry this read once on
 that transport reset while the test context is live. No command, workflow
 task failure, replay or state assertion is retried.
+
+### Parent routing follow-up after e289d547
+
+The isolated takeover worker uses M5's History request builders from fbb28955. A canonical deployment workflow ID can run on the takeover queue before a pinned SDK poller starts. Matching then targets the existing parent via update-with-start. Only the example History adapter redirects the child start to that queue. Registration and version sync reuse request IDs across incomplete History responses. Capture the routing timestamp and token before scheduling sync, track pending propagation before the activity can signal back, and remove the revision on failure.
+
+The deployment-parent eval requires a real poller, Matching user data, Rust ramp, Go percentage change, Rust promotion, Go final read, rejection without state mutation, and replay by both runtimes. Verification pending. Keep shared polling disabled. This subset excludes legacy routing, competing versions and missing-queue checks, demotion, unversioned ramp, allow-no-pollers creation, eviction, Bloom-filter limit handling and compute controllers.
