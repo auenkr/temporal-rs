@@ -3,8 +3,7 @@ name: Validation
 
 on:
   push:
-    branches: [main, "worker/m5-*"]
-    paths-ignore: ["doc/**", "**.md"]
+    branches: [main, "worker/**"]
   workflow_dispatch:
 
 permissions:

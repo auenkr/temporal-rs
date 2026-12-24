@@ -132,3 +132,14 @@ New scenarios go into `evals/internal/scenarios`.
 - The evals step "Compare rendered configurations" requires byte-identical `render-config` output.
   `temporal_common::go::yaml::to_string` therefore follows the style selection of `yaml.v3`
   (`emitterc.go`), including its uneven indentation inside list items.
+
+### Production service selection
+
+Matching and validation run affected-crate discovery on every worker branch.
+Main and manual dispatch always run the full component checks. Core evals read
+temporal_server::services::IMPLEMENTED from a Rust example built in Actions.
+Auto selects Rust for registered services and Go otherwise. Explicit Go and
+Rust overrides are available on manual dispatch. The negative run always
+checks exactly the unregistered services. With an empty registry the positive
+candidate is all Go. A separate fixture running a subset of frontend RPCs
+does not count as a production implementation or change this selection.

@@ -8,19 +8,19 @@ on:
       frontend:
         description: Frontend implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       history:
         description: History implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       matching:
         description: Matching implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       worker:
         description: Worker implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -106,16 +106,40 @@ jobs:
         run: >-
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
-      # Pushes run Go again, which shows how much the numbers vary between identical runs.
+      - name: Select registered Rust services and identify unported services
+        id: selection
+        working-directory: rust
+        env:
+          frontend: ${{ inputs.frontend || 'auto' }}
+          history: ${{ inputs.history || 'auto' }}
+          matching: ${{ inputs.matching || 'auto' }}
+          worker: ${{ inputs.worker || 'auto' }}
+        run: |
+          registered=$(cargo run --quiet --release --locked -p temporal-server --example implemented_services)
+          unported=()
+          for service in frontend history matching worker; do
+            selected=${!service}
+            if grep -Fxq "$service" <<<"$registered"; then
+              default=rust
+            else
+              default=go
+              unported+=("$service")
+            fi
+            if [[ "$selected" == auto ]]; then selected=$default; fi
+            echo "$service=$selected" >> "$GITHUB_OUTPUT"
+            echo "- $service uses $selected" >> "$GITHUB_STEP_SUMMARY"
+          done
+          IFS=,
+          echo "unported=${unported[*]}" >> "$GITHUB_OUTPUT"
       - name: Candidate
         working-directory: evals
         env:
           DBNAME: temporal_candidate
           VISIBILITY_DBNAME: temporal_visibility_candidate
-          FRONTEND_IMPL: ${{ inputs.frontend || 'go' }}
-          HISTORY_IMPL: ${{ inputs.history || 'go' }}
-          MATCHING_IMPL: ${{ inputs.matching || 'go' }}
-          WORKER_IMPL: ${{ inputs.worker || 'go' }}
+          FRONTEND_IMPL: ${{ steps.selection.outputs.frontend }}
+          HISTORY_IMPL: ${{ steps.selection.outputs.history }}
+          MATCHING_IMPL: ${{ steps.selection.outputs.matching }}
+          WORKER_IMPL: ${{ steps.selection.outputs.worker }}
         run: >-
           ../bin/evals run -label candidate -iterations "$ITERATIONS"
           -out "$RESULTS/candidate.json" -logs "$RESULTS/candidate-logs"
@@ -125,11 +149,13 @@ jobs:
           set -o pipefail
           bin/evals compare "$RESULTS/baseline.json" "$RESULTS/candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Unported Rust services must fail the run
+        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
         working-directory: evals
         env:
           DBNAME: temporal_negative
           VISIBILITY_DBNAME: temporal_visibility_negative
-        run: ../bin/evals negative -out-dir "$RESULTS/negative"
+          UNPORTED: ${{ steps.selection.outputs.unported }}
+        run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
