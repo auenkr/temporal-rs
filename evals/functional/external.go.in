@@ -286,6 +286,10 @@ func plainValue(v reflect.Value) (any, error) {
 		}
 		return list, nil
 	case reflect.Chan, reflect.Func, reflect.UnsafePointer:
+		if v.IsNil() {
+			// An option that is not set, like the callbacks in the options of an SDK worker.
+			return nil, nil
+		}
 		return nil, fmt.Errorf("cannot send a %s to another process", v.Type())
 	default:
 		return v.Interface(), nil
