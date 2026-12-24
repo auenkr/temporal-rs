@@ -52,9 +52,9 @@ fn input(
     }
 }
 
-/// The start event of a new run, which this writes.
+/// The start event of a new run, which this writes. The run must have got the entry of its namespace
+/// from the previous one, because nothing else provides it in the engine.
 fn written_start(state: &mut MutableState) -> HistoryEvent {
-    with_namespace(state);
     let closed = state.close_transaction_as_snapshot(TransactionPolicy::Active, None);
     let (_, batches) = closed.unwrap();
     batches[0].events[0].clone().into_message()

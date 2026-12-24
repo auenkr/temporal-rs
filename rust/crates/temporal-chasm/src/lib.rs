@@ -1,5 +1,5 @@
-//! CHASM, the component framework of the history service (`go/chasm`). Only the transition history
-//! and the type IDs are ported so far, see `doc/memory/history.md`.
+//! CHASM persisted paths, transition history and type IDs used by History.
 
+pub mod path;
 pub mod transition_history;
 pub mod type_id;

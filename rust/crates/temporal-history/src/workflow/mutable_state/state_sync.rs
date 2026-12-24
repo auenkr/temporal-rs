@@ -26,6 +26,7 @@ impl MutableState {
         if !mutation.updated_sub_state_machines.is_empty() {
             return Err(Error::NotPorted("a run with state machines (HSM)"));
         }
+        self.check_chasm_write()?;
         if !mutation.updated_chasm_nodes.is_empty() {
             return Err(Error::NotPorted("a run with CHASM nodes"));
         }
@@ -52,6 +53,7 @@ impl MutableState {
 
     /// Replaces this state by that of the other cluster, except what is local to a cluster.
     pub fn apply_snapshot(&mut self, snapshot: StateSnapshot) -> Result<()> {
+        self.check_chasm_write()?;
         if !snapshot.chasm_nodes.is_empty() {
             return Err(Error::NotPorted("a run with CHASM nodes"));
         }
