@@ -137,3 +137,8 @@ From `temporal-client`, details in [client.md](client.md):
 - Tested with one cluster only. Clients of remote clusters wait for the multi-cluster evals.
 
 Nexus differential exception: a literal JSON null 201 response panics in the Go oracle (see chasm.md). The comparison covers a null token instead.
+
+Callback handoff covers successful workflow completion for Go-created Nexus
+callbacks and persisted retry timers. Rust callback attachment at workflow
+start, later attachment, and non-successful completion delivery remain
+unimplemented. See chasm.md for mixed-service verification.

@@ -257,3 +257,21 @@ the workflow supplied several. The start header uses HTTP date and the
 close header uses protobuf JSON timestamp precision. Link to event 1
 unless the request ID belongs to WorkflowExecutionOptionsUpdated, in
 which case use a request reference so buffered events work.
+
+### Callback handoff verification
+
+- Actions 51576134276 passed 46 CHASM and 22 Nexus tests including the
+  recorded Go completion retry decisions. Client interop 51575777752 passed.
+- Actions 51576346431 passed callback_multi ten times per configuration
+  (90 iterations). Go created the workflow. The current History owner
+  delivered two callbacks, one receiver requested a retry, and Go resumed
+  the persisted timer without redelivering the successful sibling.
+  The receiver checks both times and the workflow link. A manual selection
+  runs after the standard matrix. Use iterations=1 for a shorter smoke run.
+- Full CI 51583711595 passed at 5d81bf25 with History 322ae5ed. The prior
+  all-Go queue_executors baseline exceeded the 45-second deletion deadline.
+  Focused callback runs select callback-retry.yaml independently of matrix.yaml.
+
+When merging M6 workflow task completion, keep prepare_callback_workflow_task
+before persistence at both start and completion. Preserve the CHASM callback
+and HSM cleanup in transaction.rs, including buffered-event handling.
