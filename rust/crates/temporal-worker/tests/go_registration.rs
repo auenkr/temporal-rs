@@ -6,6 +6,25 @@ use temporal_proto::temporal::{
 use temporal_worker::deployment::Registration;
 
 #[test]
+fn registration_rejects_invalid_identifiers_before_starting_a_workflow() {
+    let mut request = Registration {
+        namespace_id: "namespace-id",
+        namespace: "customer",
+        deployment: "bad.name",
+        build_id: "",
+        task_queue: "queue",
+        task_type: TaskQueueType::Activity,
+        max_task_queues: 123,
+    };
+    let error = request.update_with_start(1000).unwrap_err();
+    assert_eq!(error.message(), "BuildID cannot be empty");
+    request.build_id = "valid";
+    assert!(request.update_with_start(1000).is_err());
+    request.deployment = "deployment";
+    assert!(request.update_with_start(1000).is_ok());
+}
+
+#[test]
 #[ignore = "worker-compat.yml captures the pinned Go client's outbound history requests"]
 fn compare_go_registration() {
     let data = std::fs::read(std::env::var("WORKER_REGISTRATION").unwrap()).unwrap();
