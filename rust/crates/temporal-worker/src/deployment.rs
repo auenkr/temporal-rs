@@ -4,18 +4,31 @@
 use std::collections::BTreeMap;
 
 use prost::Name;
-use temporal_common::{error::ServiceError, farm::fingerprint64, payload, primitives::PER_NS_WORKER_TASK_QUEUE};
+use temporal_common::{
+    error::ServiceError, farm::fingerprint64, payload, primitives::PER_NS_WORKER_TASK_QUEUE,
+};
 use temporal_proto::temporal::{
     api::{
-        common::v1::{Payload, Payloads, Priority, SearchAttributes, WorkflowExecution, WorkflowType},
-        enums::v1::{TaskQueueType, UpdateWorkflowExecutionLifecycleStage, WorkflowIdConflictPolicy, WorkflowIdReusePolicy},
+        common::v1::{
+            Payload, Payloads, Priority, SearchAttributes, WorkflowExecution, WorkflowType,
+        },
+        enums::v1::{
+            TaskQueueType, UpdateWorkflowExecutionLifecycleStage, WorkflowIdConflictPolicy,
+            WorkflowIdReusePolicy,
+        },
         taskqueue::v1::TaskQueue,
         update::v1::{Input, Meta, Request, WaitPolicy},
         workflowservice::v1 as api,
     },
     server::api::{
-        deployment::v1::{RegisterWorkerInWorkerDeploymentArgs, WorkerDeploymentLocalState, WorkerDeploymentWorkflowArgs},
-        historyservice::v1::{self as history, execute_multi_operation_request::{Operation, operation::Operation as Op}},
+        deployment::v1::{
+            RegisterWorkerInWorkerDeploymentArgs, WorkerDeploymentLocalState,
+            WorkerDeploymentWorkflowArgs,
+        },
+        historyservice::v1::{
+            self as history,
+            execute_multi_operation_request::{Operation, operation::Operation as Op},
+        },
     },
 };
 use temporal_searchattribute::{encode_keyword, sadefs::TEMPORAL_NAMESPACE_DIVISION};
@@ -40,7 +53,10 @@ pub fn request_id(build_id: &str, queue: &str, task_type: TaskQueueType) -> Stri
 fn input<T: Name>(message: &T) -> Payloads {
     payload::payloads([Payload {
         metadata: BTreeMap::from([
-            (payload::ENCODING.into(), payload::encoding::PROTO.to_owned().into()),
+            (
+                payload::ENCODING.into(),
+                payload::encoding::PROTO.to_owned().into(),
+            ),
             (payload::MESSAGE_TYPE.into(), T::full_name().into()),
         ]),
         data: message.encode_to_vec().into(),
@@ -61,7 +77,12 @@ pub struct Registration<'a> {
 
 impl Registration<'_> {
     pub fn workflow_id(&self) -> String {
-        format!("{}{}{}", WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::DELIMITER, self.deployment)
+        format!(
+            "{}{}{}",
+            WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX,
+            version::DELIMITER,
+            self.deployment
+        )
     }
 
     pub fn describe(&self) -> history::DescribeWorkflowExecutionRequest {
@@ -79,9 +100,16 @@ impl Registration<'_> {
     }
 
     /// Build once and reuse the exact request when a successful update is not yet complete.
-    pub fn update_with_start(&self, max_id_length: i64) -> Result<history::ExecuteMultiOperationRequest, ServiceError> {
+    pub fn update_with_start(
+        &self,
+        max_id_length: i64,
+    ) -> Result<history::ExecuteMultiOperationRequest, ServiceError> {
         version::validate_field(version::BUILD_ID_FIELD, self.build_id, max_id_length)?;
-        version::validate_field(version::DEPLOYMENT_NAME_FIELD, self.deployment, max_id_length)?;
+        version::validate_field(
+            version::DEPLOYMENT_NAME_FIELD,
+            self.deployment,
+            max_id_length,
+        )?;
         let id = request_id(self.build_id, self.task_queue, self.task_type);
         let identity = "matching service";
         let workflow_id = self.workflow_id();
@@ -98,37 +126,59 @@ impl Registration<'_> {
         let start = api::StartWorkflowExecutionRequest {
             namespace: self.namespace.into(),
             workflow_id: workflow_id.clone(),
-            workflow_type: Some(WorkflowType { name: WORKFLOW_TYPE.into() }),
-            task_queue: Some(TaskQueue { name: PER_NS_WORKER_TASK_QUEUE.into(), ..Default::default() }),
+            workflow_type: Some(WorkflowType {
+                name: WORKFLOW_TYPE.into(),
+            }),
+            task_queue: Some(TaskQueue {
+                name: PER_NS_WORKER_TASK_QUEUE.into(),
+                ..Default::default()
+            }),
             input: Some(input(&args)),
             workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
             workflow_id_conflict_policy: WorkflowIdConflictPolicy::UseExisting as i32,
             search_attributes: Some(SearchAttributes {
-                indexed_fields: BTreeMap::from([(TEMPORAL_NAMESPACE_DIVISION.into(), encode_keyword("TemporalWorkerDeployment"))]),
+                indexed_fields: BTreeMap::from([(
+                    TEMPORAL_NAMESPACE_DIVISION.into(),
+                    encode_keyword("TemporalWorkerDeployment"),
+                )]),
             }),
             identity: identity.into(),
             request_id: id.clone(),
-            priority: Some(Priority { priority_key: 1, ..Default::default() }),
+            priority: Some(Priority {
+                priority_key: 1,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let args = RegisterWorkerInWorkerDeploymentArgs {
             task_queue_name: self.task_queue.into(),
             task_queue_type: self.task_type as i32,
             max_task_queues: self.max_task_queues,
-            version: Some(Version { deployment_name: self.deployment.into(), build_id: self.build_id.into() }),
+            version: Some(Version {
+                deployment_name: self.deployment.into(),
+                build_id: self.build_id.into(),
+            }),
         };
         let update = api::UpdateWorkflowExecutionRequest {
             namespace: self.namespace.into(),
-            workflow_execution: Some(WorkflowExecution { workflow_id: workflow_id.clone(), run_id: String::new() }),
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: workflow_id.clone(),
+                run_id: String::new(),
+            }),
             request: Some(Request {
-                meta: Some(Meta { update_id: id, identity: identity.into() }),
+                meta: Some(Meta {
+                    update_id: id,
+                    identity: identity.into(),
+                }),
                 input: Some(Input {
                     name: REGISTER_WORKER.into(),
                     args: Some(input(&args)),
                     ..Default::default()
                 }),
             }),
-            wait_policy: Some(WaitPolicy { lifecycle_stage: UpdateWorkflowExecutionLifecycleStage::Completed as i32 }),
+            wait_policy: Some(WaitPolicy {
+                lifecycle_stage: UpdateWorkflowExecutionLifecycleStage::Completed as i32,
+            }),
             ..Default::default()
         };
         let ops = [
@@ -145,7 +195,11 @@ impl Registration<'_> {
         Ok(history::ExecuteMultiOperationRequest {
             namespace_id: self.namespace_id.into(),
             workflow_id,
-            operations: ops.map(|operation| Operation { operation: Some(operation) }).into(),
+            operations: ops
+                .map(|operation| Operation {
+                    operation: Some(operation),
+                })
+                .into(),
         })
     }
 }
