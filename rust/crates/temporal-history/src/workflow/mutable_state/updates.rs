@@ -21,6 +21,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 use super::MutableState;
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
+use crate::workflow::update::event_id;
 
 const ADMITTED: &str = "add-workflow-update-admitted-event";
 const ACCEPTED: &str = "add-workflow-update-accepted-event";
@@ -145,6 +146,13 @@ impl MutableState {
         self.set_update(update_id, value, None);
         self.cache_event(event);
         Ok(())
+    }
+
+    pub(in crate::workflow) fn updates_by_event(&self) -> Vec<(&str, &UpdateInfo)> {
+        let updates = self.execution_info.update_infos.iter();
+        let mut updates: Vec<_> = updates.map(|(id, info)| (id.as_str(), info)).collect();
+        updates.sort_by_key(|(_, info)| event_id(info));
+        updates
     }
 
     /// Creates or changes the update. Without a request, an existing update keeps the context for

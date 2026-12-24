@@ -11,6 +11,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [common.md](common.md): configuration and common libraries, what is compared with Go, request headers
 - [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
+- [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
 - [validation.md](validation.md): request checks shared by services, URL parsing, comparison with Go
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
