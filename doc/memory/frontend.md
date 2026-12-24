@@ -474,3 +474,15 @@ unregistered (15 methods). Missing groups include namespace updates,
 archived listing, schedules, deployments, workflow rules, standalone
 activities and standalone Nexus operations. Only DescribeCluster is
 explicit on Admin. See the per-method tables above for details.
+
+### Production frontend integration on fde652f
+
+Evals 51515064957 verified f7c400d against Go peers, including the offline
+explicit job and the completed signal job after restart. All 14 scenarios
+passed for Go, Rust frontend and the combined registry (frontend only).
+The integration retains the h2 override as an isolated commit, the authority
+probes, the workflow swap fixture and the RPC inventory. It excludes the
+unrelated CHASM changes inherited by the prototype. The follow-up Operator
+and local UpdateNamespace changes are separate. Evals 51515880627 passed
+all 14 scenarios for that follow-up on e94569a, including the additional
+metadata and alias checks. Neither result establishes a pass for a new SHA.

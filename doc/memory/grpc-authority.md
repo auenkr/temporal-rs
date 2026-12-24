@@ -21,3 +21,8 @@ pinned sources and manifest against upstream, reapplying only the narrow
 server-side exception, updating license and provenance, and running both
 the negative HPACK probes and the unmodified Go worker cold start. Track
 hyperium/h2#487. Drop the override when both checks pass upstream.
+
+The integration includes rust/vendor/h2/upstream.patch for both the manifest
+and server parser. A Git comparison against d1a9b403a6fc180c47e720274ad8f819d5187716
+found no other changes under src. LICENSE and README.md have identical Git
+blob IDs to upstream. The reverse patch applies to the vendored files.
