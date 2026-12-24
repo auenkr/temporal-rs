@@ -18,9 +18,9 @@ import (
 )
 
 type standaloneCallback struct {
-	token string
-	state enumspb.NexusOperationExecutionStatus
-	want *historyservice.CompleteNexusOperationChasmRequest
+	token     string
+	state     enumspb.NexusOperationExecutionStatus
+	want      *historyservice.CompleteNexusOperationChasmRequest
 	responses [2]nexusHTTPResult
 }
 
@@ -57,7 +57,7 @@ func (cases standaloneHTTP) complete(ctx context.Context, ns string, side int) e
 		op := &cases[i][side]
 		path := "/nexus/callback"
 		if (i+side)%2 == 0 {
-			path = "/namespaces/"+ns+path
+			path = "/namespaces/" + ns + path
 		}
 		state, body := "succeeded", string(op.want.GetSuccess().GetData())
 		if failure := op.want.GetFailure(); failure != nil {
