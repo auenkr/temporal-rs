@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -94,9 +95,12 @@ func prepareHTTPCompletions(ctx context.Context, ns string) ([]httpCompletion, e
 	defer c.Close()
 	var pending []httpCompletion
 	for _, state := range []string{"succeeded", "succeeded", "failed", "failed", "canceled", "canceled"} {
-		run, token, _, err := scenarios.StartNexusCompletion(ctx, c, ns, false)
+		run, token, completion, err := scenarios.StartNexusCompletion(ctx, c, ns, false)
 		if err != nil {
 			return nil, err
+		}
+		if strings.HasSuffix(os.Getenv("DYNAMIC_CONFIG"), "nexus-chasm.yaml") && len(completion.GetComponentRef()) == 0 {
+			return nil, fmt.Errorf("expected CHASM callback for %s", state)
 		}
 		pending = append(pending, httpCompletion{state, run, token})
 		// The endpoint table is also used by the exact Operator list comparison.
