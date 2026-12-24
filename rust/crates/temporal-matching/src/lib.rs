@@ -27,6 +27,8 @@ pub mod liveness;
 pub mod matcher;
 pub mod matcher_data;
 pub mod partition_counts;
+pub mod partition_engine;
+pub mod partition_routing;
 pub mod partition_scaler;
 pub mod persistence;
 pub mod physical_queue;

@@ -305,3 +305,16 @@ client::activity::poll_response returns the Go token format, including the attem
 component tasks and a non-nil schedule-to-close timeout for older scheduled events. The reference
 job compares 2,000 encoded responses with Go's real matching builder. The inbound add and poll
 RPCs still need a partition manager and completion handling before a Rust matching swap.
+## Partition ownership
+
+PartitionEngine keeps one manager per PartitionKey. Resolve a miss before locking and reread the
+cached namespace under the lock. A delayed callback must compare manager identity before removal.
+Count a single-session sticky partition once per namespace, using integer division of the global
+cap by at least one member. Failed builds and failed initialization must free admission. The
+manager's start method only signals background tasks and must not reenter the map. Recheck the
+route after propagation delay and retain ownership on lookup failure. A concrete partition manager,
+membership scheduling and RPC dispatch still need to use this registry.
+
+After deployment routing, apply build_id_route for legacy task directives. Compatibility sets
+spool on the default queue. A build ID redirect changes only the dispatch queue. Forwarded
+requests take the source partition's destination and cannot spool again.
