@@ -36,15 +36,15 @@ jobs:
         run: |
           printf '{"Replace":{"%s/chasm/lib/workflow/rust_handoff_test.go":"%s/evals/history/handoff/workflow_test.go.txt"}}' \
             "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
-          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustHistoryHandoff$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRust(History|Callback)Handoff$' -count=1
           test -s "$HANDOFF_ROOT"
       - name: Update history and return a Rust snapshot
         working-directory: rust
-        run: cargo test --locked -p temporal-history --lib go_root_handoff -- --ignored
+        run: cargo test --locked -p temporal-history --lib transaction::handoff -- --ignored
       - name: Reload the returned node in Go
         working-directory: go
         env:
           READ_RUST: "1"
         run: |
           test -s "$HANDOFF_ROOT.rust"
-          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustHistoryHandoff$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRust(History|Callback)Handoff$' -count=1

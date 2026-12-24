@@ -530,3 +530,14 @@ Subsequent ordinary mutations leave the root untouched. The random Go
 historyref world explicitly disables CHASM, so its Rust settings do too.
 The dedicated handoff suite compares initial mutations and snapshots, then
 Go attaches a request ID to the Rust-created tree and reloads the change.
+
+### Callback handoff
+
+Use workflow_callback for a stored workflow-level callback. Decode its
+Callbacks#key path with CHASM escaping. For callback.invoke, component
+creation transition, logical transition and offset establish identity.
+Older physical tasks lack a logical transition and carry their own payload.
+After matching identity, validate Scheduled and attempt. callback.backoff
+requires BackingOff and the same attempt. A validated task is not permission
+to dispatch. Keep all callback writes blocked until transaction close and
+outbound queue handling support them. Unknown children stay opaque.
