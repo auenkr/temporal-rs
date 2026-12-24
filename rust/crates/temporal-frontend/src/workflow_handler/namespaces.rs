@@ -9,10 +9,16 @@ impl WorkflowHandler {
     }
 
     fn namespaces(&self) -> Result<&NamespaceHandler, Status> {
-        self.namespaces.as_deref().ok_or_else(|| Status::unimplemented("namespace handler unavailable"))
+        self.namespaces
+            .as_deref()
+            .ok_or_else(|| Status::unimplemented("namespace handler unavailable"))
     }
 
-    async fn register_namespace(&self, _: Context, request: RegisterNamespaceRequest) -> Result<RegisterNamespaceResponse, Status> {
+    async fn register_namespace(
+        &self,
+        _: Context,
+        request: RegisterNamespaceRequest,
+    ) -> Result<RegisterNamespaceResponse, Status> {
         if self.is_too_long(&request.namespace) {
             return Err(ServiceError::invalid_argument("Namespace length exceeds limit.").into());
         }
@@ -20,15 +26,27 @@ impl WorkflowHandler {
         Ok(RegisterNamespaceResponse::default())
     }
 
-    async fn list_namespaces(&self, _: Context, request: ListNamespacesRequest) -> Result<ListNamespacesResponse, Status> {
+    async fn list_namespaces(
+        &self,
+        _: Context,
+        request: ListNamespacesRequest,
+    ) -> Result<ListNamespacesResponse, Status> {
         Ok(self.namespaces()?.list(request).await?)
     }
 
-    async fn describe_namespace(&self, _: Context, request: DescribeNamespaceRequest) -> Result<DescribeNamespaceResponse, Status> {
+    async fn describe_namespace(
+        &self,
+        _: Context,
+        request: DescribeNamespaceRequest,
+    ) -> Result<DescribeNamespaceResponse, Status> {
         Ok(self.namespaces()?.describe(request).await?)
     }
 
-    async fn deprecate_namespace(&self, _: Context, request: DeprecateNamespaceRequest) -> Result<DeprecateNamespaceResponse, Status> {
+    async fn deprecate_namespace(
+        &self,
+        _: Context,
+        request: DeprecateNamespaceRequest,
+    ) -> Result<DeprecateNamespaceResponse, Status> {
         self.namespaces()?.deprecate(&request.namespace).await?;
         Ok(DeprecateNamespaceResponse::default())
     }

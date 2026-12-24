@@ -323,7 +323,10 @@ mod tests {
         ];
         assert_eq!(names, expected);
 
-        let before = task_attributes(NamespaceOperation::Update, &detail(ReplicationState::Normal));
+        let before = task_attributes(
+            NamespaceOperation::Update,
+            &detail(ReplicationState::Normal),
+        );
         assert!(differing_fields(&before, &before).is_empty());
         let mut after = before.clone();
         after.info.as_mut().unwrap().name = "after".into();

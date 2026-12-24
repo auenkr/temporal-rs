@@ -2961,6 +2961,8 @@ name = "temporal-namespace"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "prost",
+ "prost-types",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
@@ -3158,6 +3160,7 @@ dependencies = [
  "temporal-dynamicconfig",
  "temporal-membership",
  "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
  "temporal-proto",
  "temporal-rpc",

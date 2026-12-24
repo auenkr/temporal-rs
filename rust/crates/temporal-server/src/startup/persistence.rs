@@ -12,8 +12,8 @@ use temporal_dynamicconfig::{Collection, Global, Namespace, Property, Setting};
 use temporal_membership::{ServiceName, ServiceResolver};
 use temporal_persistence::manager::xdc_cache::EventsBlobCache;
 use temporal_persistence::manager::{
-    Calls, ClientInterceptor, ExecutionOptions, HealthSignals,
-    LimitOptions, ManagerFactory, PersistenceLimits, RetryPolicy,
+    Calls, ClientInterceptor, ExecutionOptions, HealthSignals, LimitOptions, ManagerFactory,
+    PersistenceLimits, RetryPolicy,
 };
 use temporal_persistence::sql::db::{Db, Dialect};
 use temporal_persistence::sql::{DbKind, SqlFactory, connect};
@@ -222,4 +222,3 @@ fn limits(name: ServiceName, dynamic_config: &Arc<Collection>, members: &Members
         dynamic: keys.dynamic.get(dynamic_config),
     }
 }
-
