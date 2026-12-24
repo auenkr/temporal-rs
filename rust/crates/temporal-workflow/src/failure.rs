@@ -160,25 +160,37 @@ impl Error {
 
     /// Whether the SDK retries a local activity that failed with this error (`IsRetryable`).
     pub fn is_retryable(&self, non_retryable_types: &[String]) -> bool {
-        match &self.0.failure_info {
-            Some(
-                FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_),
-            ) => false,
-            Some(FailureInfo::TimeoutFailureInfo(info)) => {
-                matches!(info.timeout_type(), TimeoutType::StartToClose | TimeoutType::Heartbeat)
+        let mut timeout = None;
+        let mut application = None;
+        for failure in self.chain() {
+            match &failure.failure_info {
+                Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => {
+                    return false;
+                }
+                Some(FailureInfo::TimeoutFailureInfo(info)) => {
+                    timeout.get_or_insert(info.timeout_type());
+                }
+                Some(FailureInfo::ApplicationFailureInfo(info)) => {
+                    application.get_or_insert(info);
+                }
+                _ => {}
             }
-            Some(FailureInfo::ApplicationFailureInfo(info)) => {
-                !info.non_retryable && !non_retryable_types.contains(&info.r#type)
-            }
-            Some(FailureInfo::ServerFailureInfo(info)) => !info.non_retryable,
-            _ => true,
         }
+        if let Some(timeout) = timeout {
+            return matches!(timeout, TimeoutType::StartToClose | TimeoutType::Heartbeat);
+        }
+        application.is_none_or(|info| {
+            !info.non_retryable && !non_retryable_types.contains(&info.r#type)
+        })
     }
 
+    /// The delay that an application error asks for. Go does not look at the causes for this.
     pub fn next_retry_delay(&self) -> Option<Duration> {
-        let delay = self.application_info()?.next_retry_delay.as_ref();
-        Some(temporal_common::timestamp::from_proto_duration(delay))
-            .filter(|delay| *delay != Duration::ZERO)
+        let Some(FailureInfo::ApplicationFailureInfo(info)) = &self.0.failure_info else {
+            return None;
+        };
+        let delay = temporal_common::timestamp::from_proto_duration(info.next_retry_delay.as_ref());
+        (delay != Duration::ZERO).then_some(delay)
     }
 }
 
@@ -278,5 +290,7 @@ mod tests {
         let error = Error::application("", "A", false);
         assert!(error.is_retryable(&["B".to_owned()]));
         assert!(!error.is_retryable(&["A".to_owned()]));
+        let canceled = Error::activity(FailedActivity::default(), Some(Error::canceled(None)));
+        assert!(!canceled.is_retryable(&[]));
     }
 }
