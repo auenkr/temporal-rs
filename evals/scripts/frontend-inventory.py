@@ -29,10 +29,12 @@ def inventory():
             # Count explicit trait methods only. Generated interceptors implement
             # every method, including methods that delegate to tonic defaults.
             handlers = re.findall(r"async\s+fn\s+\w+\s*\(\s*&self,\s*\w+:\s*Request<(\w+)Request>", code)
-        if registered and not handlers or set(handlers) - set(methods):
+        # Rust names have no abbreviations in capitals, such as GetDlqTasks for GetDLQTasks.
+        handlers = {handler.lower() for handler in handlers}
+        if registered and not handlers or handlers - {method.lower() for method in methods}:
             raise ValueError(f"unexpected {service} dispatch declarations: {handlers}")
         for method in methods:
-            status = "handler" if method in handlers else "tonic-default"
+            status = "handler" if method.lower() in handlers else "tonic-default"
             yield service + "Service", method, status if registered else "unregistered"
 
 
