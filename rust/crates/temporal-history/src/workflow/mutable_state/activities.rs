@@ -38,8 +38,8 @@ use crate::time::{
 };
 use crate::workflow::activity::{clear_started_state, state, timer_task_status, update_for_retry};
 use crate::workflow::pending::missing;
-use crate::workflow::rules;
 use crate::workflow::retry::{is_retryable, next_backoff, requested_delay};
+use crate::workflow::rules;
 
 const SCHEDULED: &str = "add-activitytask-scheduled-event";
 const STARTED: &str = "add-activitytask-started-event";
@@ -640,7 +640,9 @@ impl MutableState {
             return Ok(false);
         }
         let namespace = Arc::clone(&self.namespace);
-        let mut specs = namespace.workflow_rules().filter_map(|rule| rule.spec.as_ref());
+        let mut specs = namespace
+            .workflow_rules()
+            .filter_map(|rule| rule.spec.as_ref());
         let rule = specs.find(|rule| {
             let expiration = rule.expiration_time.as_ref();
             if expiration.is_some_and(|time| from_proto_timestamp(Some(time)) < now) {

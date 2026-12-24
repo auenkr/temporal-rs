@@ -1,8 +1,8 @@
 //! Runs that are bound to one worker (sessions).
 use super::*;
 use temporal_common::error::ErrorKind;
-use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
+use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::workflowservice::v1::PollWorkflowTaskQueueRequest;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_worker_versioning::overrides::is_pinned;
@@ -22,13 +22,15 @@ pub(super) fn worker_queue(poll: &PollWorkflowTaskQueueRequest) -> Option<(&str,
 
 /// Whether a worker may start a workflow task of the run, as far as sessions are concerned. Also
 /// checked for a repeated request.
-pub(super) fn check_worker(state: &MutableState, poll: &PollWorkflowTaskQueueRequest) -> Result<()> {
+pub(super) fn check_worker(
+    state: &MutableState,
+    poll: &PollWorkflowTaskQueueRequest,
+) -> Result<()> {
     let worker = worker_queue(poll);
     let exclusive = worker.filter(|(_, is_exclusive)| *is_exclusive);
     if state.has_exclusive_binding()
-        && exclusive.is_none_or(|(queue, _)| {
-            queue.is_empty() || queue != state.session_worker_queue()
-        })
+        && exclusive
+            .is_none_or(|(queue, _)| queue.is_empty() || queue != state.session_worker_queue())
     {
         return Err(obsolete(
             "workflow is bound to another single-session destination",

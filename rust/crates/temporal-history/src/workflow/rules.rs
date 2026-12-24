@@ -168,9 +168,7 @@ impl Fields for ActivityInfo {
                 };
                 compare_text(text(value)?, &state, operator, field)
             }
-            "Attempts" => {
-                compare_order(i64::from(self.attempt).cmp(&int(value)?), operator, field)
-            }
+            "Attempts" => compare_order(i64::from(self.attempt).cmp(&int(value)?), operator, field),
             "BackoffInterval" => {
                 let value = int(value)?;
                 if self.attempt < 2 {
@@ -393,8 +391,14 @@ mod tests {
             ("TaskQueue != 'task_queue'", Some(false)),
             ("ActivityState = 'Started'", Some(true)),
             ("ActivityState = 'Terminated'", Some(false)),
-            ("ActivityId = 'activity_id' AND ActivityType = 'x'", Some(false)),
-            ("ActivityId = 'x' OR ActivityType = 'activity_type'", Some(true)),
+            (
+                "ActivityId = 'activity_id' AND ActivityType = 'x'",
+                Some(false),
+            ),
+            (
+                "ActivityId = 'x' OR ActivityType = 'activity_type'",
+                Some(true),
+            ),
             ("ActivityId = 'x' OR ActivityType = 'x'", Some(false)),
             (
                 "(ActivityId = 'x' OR Attempts = 2) AND TaskQueue = 'task_queue'",
@@ -478,8 +482,14 @@ mod tests {
             ("ExecutionStatus = 'Terminated'", Some(false)),
             ("ExecutionStatus != 'Terminated'", Some(true)),
             ("ExecutionStatus starts_with 'Run'", None),
-            ("WorkflowId = 'workflow_id' AND WorkflowType = 'x'", Some(false)),
-            ("WorkflowId = 'x' OR WorkflowType = 'workflow_type'", Some(true)),
+            (
+                "WorkflowId = 'workflow_id' AND WorkflowType = 'x'",
+                Some(false),
+            ),
+            (
+                "WorkflowId = 'x' OR WorkflowType = 'workflow_type'",
+                Some(true),
+            ),
             ("RunId = 'x'", None),
         ] {
             check(&fields, query, expected);

@@ -475,9 +475,7 @@ impl WorkflowApi {
             return Ok(None);
         }
         let info = state.execution_info();
-        if !info.assigned_build_id.is_empty()
-            || state.effective_versioning_behavior() as i32 != 0
-        {
+        if !info.assigned_build_id.is_empty() || state.effective_versioning_behavior() as i32 != 0 {
             return Err(Error::NotPorted("versioned transfer"));
         }
         let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);

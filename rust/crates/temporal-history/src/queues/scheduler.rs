@@ -148,12 +148,7 @@ impl TaskLabels {
 
     fn tags(&self, executable: &dyn Executable) -> Vec<Tag> {
         let task = executable.task();
-        let mut result = base_tags(
-            task,
-            &self.namespaces,
-            &self.current_cluster,
-            &*self.names,
-        );
+        let mut result = base_tags(task, &self.namespaces, &self.current_cluster, &*self.names);
         result.push(archetype_tag(task, &*self.names));
         result.push(tags::task_priority(executable.priority().name()));
         result

@@ -96,7 +96,9 @@ impl Run {
         let mut transfers = self.host.store.tasks(Category::TRANSFER);
         transfers.retain(|task| matches!(task.kind, TaskKind::Workflow { .. }));
         let api = &self.api;
-        let dispatch = api.prepare_workflow_transfer(transfers.last().unwrap()).await?;
+        let dispatch = api
+            .prepare_workflow_transfer(transfers.last().unwrap())
+            .await?;
         self.poll(dispatch.unwrap(), worker).await
     }
 
@@ -452,19 +454,17 @@ fn session_worker(key: &str) -> frontend::PollWorkflowTaskQueueRequest {
 }
 
 fn session_activity() -> Attributes {
-    Attributes::ScheduleActivityTaskCommandAttributes(
-        ScheduleActivityTaskCommandAttributes {
-            activity_id: "a".into(),
-            activity_type: Some(ActivityType {
-                name: "echo".into(),
-            }),
-            start_to_close_timeout: seconds(10),
-            session_options: Some(ActivitySessionOptions {
-                placement: Some(Placement::WorkflowSession(())),
-            }),
-            ..Default::default()
-        },
-    )
+    Attributes::ScheduleActivityTaskCommandAttributes(ScheduleActivityTaskCommandAttributes {
+        activity_id: "a".into(),
+        activity_type: Some(ActivityType {
+            name: "echo".into(),
+        }),
+        start_to_close_timeout: seconds(10),
+        session_options: Some(ActivitySessionOptions {
+            placement: Some(Placement::WorkflowSession(())),
+        }),
+        ..Default::default()
+    })
 }
 
 #[tokio::test(start_paused = true)]
@@ -509,7 +509,11 @@ async fn session_activities_follow_the_worker() {
     let waiting = run.api.prepare_activity_transfer(&first).await.unwrap();
     assert!(waiting.is_none());
     let refused = run.start_task(Default::default()).await.unwrap_err();
-    assert!(refused.to_string().contains("session activities are waiting"));
+    assert!(
+        refused
+            .to_string()
+            .contains("session activities are waiting")
+    );
     assert_eq!(run.events().await, events);
 
     run.start_task(session_worker("w2")).await.unwrap();
@@ -669,7 +673,10 @@ async fn an_update_leaves_a_dead_session_worker() {
 
     let (sender, mut tasks) = tokio::sync::mpsc::unbounded_channel();
     let matching = Matching(sender);
-    let update = Box::pin(run.api.update_workflow_execution(update_request(&run), &matching));
+    let update = Box::pin(
+        run.api
+            .update_workflow_execution(update_request(&run), &matching),
+    );
     let worker = async {
         let refused = tasks.recv().await.unwrap();
         assert_eq!(refused.task_queue.as_ref().unwrap().name, "w1");
