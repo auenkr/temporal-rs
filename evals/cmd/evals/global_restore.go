@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -253,7 +254,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	// Require actual execution refresh and nonzero final stats, not only the record.
-	if _, _, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name); err != nil {
+	if err := restoreWorkflow(ctx, active, standby, name); err != nil {
 		return fmt.Errorf("populate restore namespace: %w", err)
 	}
 	if err := awaitRestore(ctx, "workflow visible before restore", func(ctx context.Context) error {
@@ -347,7 +348,7 @@ func globalRestore() (err error) {
 	// A second restore runs through Rust on both clusters. Go still executes
 	// the job and must be able to close it through the Rust Admin service.
 	previousRun, want = want.RunId, nil
-	if _, _, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name); err != nil {
+	if err := restoreWorkflow(ctx, active, standby, name); err != nil {
 		return fmt.Errorf("Rust standby start: %w", err)
 	}
 	expectedExecutions++
@@ -464,4 +465,31 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 		{name: "stale completion", err: stale},
 		{name: "invalid completion state", err: invalid},
 	}, nil
+}
+
+// The active host must receive a start sent to the standby. With Go History
+// also read the replicated events locally on the standby. Rust History has
+// no replication stream consumer yet, independently of frontend forwarding.
+func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string) error {
+	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name)
+	if err != nil {
+		return err
+	}
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "history" || mode == "both" {
+		return nil
+	}
+	return awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		response, err := standby.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{
+			Namespace: name, Execution: execution,
+		})
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(response.History, history) {
+			return fmt.Errorf("standby history differs: %v", response.History)
+		}
+		return nil
+	})
 }

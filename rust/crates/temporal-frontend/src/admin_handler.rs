@@ -4,6 +4,7 @@
 mod batch;
 mod migration;
 mod replication;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -100,6 +101,7 @@ pub struct Parts {
 }
 
 pub struct AdminHandler {
+    streams: Option<Arc<dyn temporal_client::HistoryClient>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
     parts: Parts,
@@ -145,6 +147,7 @@ impl AdminHandler {
         Self {
             parts,
             namespace_queue: None,
+            streams: None,
             namespaces: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
             max_batches: keys::FRONTEND_MAX_CONCURRENT_ADMIN_BATCH_OPERATION.get(config),
@@ -942,6 +945,13 @@ macro_rules! handlers {
     ($($name:ident: $request:ident => $response:ident,)*) => {
         #[tonic::async_trait]
         impl admin_service_server::AdminService for AdminHandler {
+            async fn stream_workflow_replication_messages(
+                &self,
+                request: Request<tonic::Streaming<StreamWorkflowReplicationMessagesRequest>>,
+            ) -> Result<Response<tonic::codegen::BoxStream<StreamWorkflowReplicationMessagesResponse>>, Status> {
+                self.replication_stream(request).await
+            }
+
             $(async fn $name(
                 &self,
                 request: Request<$request>,

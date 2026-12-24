@@ -57,6 +57,7 @@ pub async fn workflow_service(
     let admin = Arc::new(
         admin::handler(shared, stores.clone())?
             .with_namespace_queue(queue)
+            .with_replication_streams(shared.clients.history())
             .with_namespaces(namespaces),
     );
     let database = admin.database();
