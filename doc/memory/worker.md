@@ -81,6 +81,12 @@ insufficient evidence of replay compatibility. SDK Core exposes StartTimer.seq a
 Any alternative sequence allocation must be verified in both directions with the original
 histories before the system queue can be used.
 
+The SDK Core experiment uses activation.history_length plus two for the reservation's
+first command. The intervening event is WorkflowTaskCompleted. It uses this sequence for
+both StartTimer and CancelTimer. The live poller and replayer share the same activation
+handler. This applies only to the single-timer reservation workflow. Other workflow types,
+queries and updates are unsupported on this isolated queue.
+
 The manager registers membership and namespace listeners, refreshes every ten minutes,
 subscribes to namespace worker count and options, rate limits starts and drains the old
 worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment

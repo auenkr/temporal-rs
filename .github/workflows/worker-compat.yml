@@ -57,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build the SDK workflow and activity worker
+      - name: Build the SDK Core workflow worker and SDK activity worker
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
