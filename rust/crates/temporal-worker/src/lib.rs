@@ -2,7 +2,10 @@
 
 #[cfg(feature = "sdk")]
 mod batch;
+pub mod batcher;
+pub mod components;
 pub mod deployment;
+pub mod dummy;
 pub mod per_namespace;
 #[cfg(feature = "sdk")]
 pub mod reservation;
@@ -10,3 +13,12 @@ pub mod runtime;
 pub mod scheduler;
 #[cfg(feature = "sdk")]
 pub mod sdk;
+
+/// An error of the server as the Go SDK records it: with the name of its type, but without a name
+/// for those that only have a text.
+fn service_error(error: &temporal_common::error::ServiceError) -> temporal_workflow::Error {
+    let name = error.type_name();
+    let name = name.rsplit('.').next().unwrap_or_default();
+    let name = if name == "errorString" { "" } else { name };
+    temporal_workflow::Error::application(error.to_string(), name, false)
+}

@@ -16,34 +16,46 @@ temporalio-common = { version = "=1.4.0", default-features = false, optional = t
 temporalio-macros = { version = "=1.4.0", optional = true }
 temporalio-protos = { version = "=0.13.0", features = ["vendored-protox"], optional = true }
 async-trait.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+prost-types.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json = "1"
 base64 = "0.22"
-uuid = { version = "1", features = ["v5"] }
+bytes.workspace = true
+uuid = { version = "1", features = ["v4", "v5"] }
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence", optional = true }
 temporal-proto.workspace = true
+temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
+temporal-workflow = { path = "../temporal-workflow" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true
-tonic = { workspace = true, optional = true }
+tonic.workspace = true
 
 [dev-dependencies]
+flate2 = "1"
+temporal-persistence = { path = "../temporal-persistence" }
+temporal-rpc = { path = "../temporal-rpc" }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
 
 [features]
-sdk = ["dep:temporal-persistence", "dep:tonic", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
+sdk = ["dep:temporal-persistence", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
 [[example]]
 name = "drainage"
+required-features = ["sdk"]
+
+[[example]]
+name = "scheduler"
 required-features = ["sdk"]

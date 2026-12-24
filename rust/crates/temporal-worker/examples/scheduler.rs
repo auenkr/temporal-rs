@@ -1,0 +1,125 @@
+//! The scheduler workflow for `evals/worker/testdata/takeover_test.go`: either a worker of one task
+//! queue, or with `--replay` the replay of a history on the standard input.
+
+use std::{
+    env,
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use prost::Message;
+use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
+use temporal_proto::temporal::{
+    api::{common::v1::WorkflowExecution, history::v1::History},
+    server::api::historyservice::v1::{
+        PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
+        RequestCancelWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
+        TerminateWorkflowExecutionResponse, history_service_client::HistoryServiceClient,
+        history_service_server::HistoryService,
+    },
+};
+use temporal_rpc::client::{Connection, Options, Target};
+use temporal_schedule::{DEFAULT_WARN_ITERATIONS, SpecBuilder};
+use temporal_worker::scheduler::{Activities, Settings, register_activities, register_workflow};
+use temporal_workflow::{Registry, replay, worker};
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status, transport::Channel};
+
+/// The history service of the cluster, except that every second poll fails. So half of the watches
+/// need another attempt, which their markers record.
+struct FlakyHistory {
+    client: HistoryServiceClient<Channel>,
+    fail: AtomicBool,
+}
+
+#[tonic::async_trait]
+impl HistoryService for FlakyHistory {
+    async fn poll_mutable_state(
+        &self,
+        request: Request<PollMutableStateRequest>,
+    ) -> Result<Response<PollMutableStateResponse>, Status> {
+        if self.fail.fetch_xor(true, Ordering::Relaxed) {
+            return Err(Status::internal("every second poll fails"));
+        }
+        self.client.clone().poll_mutable_state(request).await
+    }
+
+    async fn request_cancel_workflow_execution(
+        &self,
+        request: Request<RequestCancelWorkflowExecutionRequest>,
+    ) -> Result<Response<RequestCancelWorkflowExecutionResponse>, Status> {
+        self.client
+            .clone()
+            .request_cancel_workflow_execution(request)
+            .await
+    }
+
+    async fn terminate_workflow_execution(
+        &self,
+        request: Request<TerminateWorkflowExecutionRequest>,
+    ) -> Result<Response<TerminateWorkflowExecutionResponse>, Status> {
+        self.client
+            .clone()
+            .terminate_workflow_execution(request)
+            .await
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let namespace = env::var("TEMPORAL_NAMESPACE")?;
+    let settings = Settings::new(
+        temporal_dynamicconfig::Collection::noop(),
+        namespace.clone(),
+    );
+    let specs = Arc::new(SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 0));
+    let mut registry = Registry::new();
+    register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
+
+    if env::args().nth(1).as_deref() == Some("--replay") {
+        let mut history = Vec::new();
+        std::io::stdin().read_to_end(&mut history)?;
+        let history = History::decode(&history[..])?;
+        let execution = WorkflowExecution {
+            workflow_id: "replay".to_owned(),
+            run_id: "replay".to_owned(),
+        };
+        replay(Arc::new(registry), &namespace, execution, history).await?;
+        return Ok(());
+    }
+
+    let address = env::var("TEMPORAL_ADDRESS")?;
+    let address = address.trim_start_matches("http://").to_owned();
+    let connection = Connection::new(Target::Host(address), Options::default());
+    let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
+    let history = HistoryServiceClient::connect(env::var("HISTORY_ADDRESS")?).await?;
+    let activities = Activities {
+        namespace_id: env::var("TEMPORAL_NAMESPACE_ID")?,
+        settings,
+        start_limiter: Arc::new(SimpleRateLimiter::new(30.0, 30)),
+        frontend: frontend.clone(),
+        history: Arc::new(FlakyHistory {
+            client: history,
+            fail: AtomicBool::new(true),
+        }),
+        migration: None,
+    };
+    register_activities(&mut registry, Arc::new(activities));
+    let config = worker::WorkerConfig::new(
+        &namespace,
+        &env::var("TASK_QUEUE")?,
+        &env::var("TEMPORAL_IDENTITY")?,
+    );
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stopped.cancel();
+        }
+    });
+    worker::run(frontend, config, Arc::new(registry), stop).await?;
+    Ok(())
+}

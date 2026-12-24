@@ -10,7 +10,9 @@ on:
       - rust/crates/temporal-worker-versioning/**
       - rust/crates/temporal-common/src/farm.rs
       - rust/crates/temporal-common/src/payload.rs
+      - rust/crates/temporal-schedule/**
       - rust/crates/temporal-searchattribute/**
+      - rust/crates/temporal-workflow/**
       - rust/crates/temporal-proto/**
       - .github/workflows/worker-compat.yml
   workflow_dispatch:
@@ -49,6 +51,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
+      SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -62,7 +65,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -85,13 +88,16 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
             "$PWD/cmd/evals/standalone_test.go" "$PWD/worker/testdata/standalone_test.go" \
             "$PWD/cmd/evals/worker_cli_test.go" "$PWD/worker/testdata/worker_cli_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestRustFrontendBatchReplay$' ./cmd/evals | tee "$RUNNER_TEMP/frontend-batch.log"

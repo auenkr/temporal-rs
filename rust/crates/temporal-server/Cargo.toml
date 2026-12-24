@@ -28,6 +28,7 @@ temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }
 temporal-worker = { path = "../temporal-worker" }
+temporal-workflow = { path = "../temporal-workflow" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
@@ -38,7 +39,8 @@ uuid = { version = "1", features = ["v4"] }
 
 
 [features]
-worker-batch = ["temporal-worker/sdk"]
+# The worker service, as long as components are missing. See `doc/memory/worker.md`.
+worker-batch = []
 
 [lints]
 workspace = true
