@@ -1513,12 +1513,12 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
 
 #[tokio::test(start_paused = true)]
 async fn start_poll_complete_with_a_real_shard() {
-    run_workflow(false).await;
+    Box::pin(run_workflow(false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn activity_round_trip_with_a_real_shard() {
-    run_workflow(true).await;
+    Box::pin(run_workflow(true)).await;
 }
 
 async fn run_workflow(with_activity: bool) {
@@ -1657,9 +1657,9 @@ async fn run_workflow(with_activity: bool) {
             }),
             ..Default::default()
         };
-        let started = api.record_activity_task_started(poll.clone()).await.unwrap();
+        let started = Box::pin(api.record_activity_task_started(poll.clone())).await.unwrap();
         assert_eq!(started.scheduled_event.as_ref().unwrap().event_id, 5);
-        assert_eq!(api.record_activity_task_started(poll).await.unwrap(), started);
+        assert_eq!(Box::pin(api.record_activity_task_started(poll)).await.unwrap(), started);
         assert!(api.prepare_activity_transfer(&activity).await.unwrap().is_none());
         let complete = api::RespondActivityTaskCompletedRequest {
             namespace_id: LOCAL_NS.into(),
@@ -1680,8 +1680,8 @@ async fn run_workflow(with_activity: bool) {
             start_version: started.start_version,
             ..Default::default()
         };
-        api.respond_activity_task_completed(activity_token.clone(), complete.clone()).await.unwrap();
-        assert!(api.respond_activity_task_completed(activity_token, complete).await.is_err());
+        Box::pin(api.respond_activity_task_completed(activity_token.clone(), complete.clone())).await.unwrap();
+        assert!(Box::pin(api.respond_activity_task_completed(activity_token, complete)).await.is_err());
         let next = host.store.tasks(Category::TRANSFER).pop().unwrap();
         let dispatch = api.prepare_workflow_transfer(&next).await.unwrap().unwrap();
         assert_eq!(dispatch.scheduled_event_id, 8);
@@ -1707,13 +1707,13 @@ async fn run_workflow(with_activity: bool) {
         )),
         ..Default::default()
     };
-    let wait = api.get_mutable_state(api::GetMutableStateRequest {
+    let wait = Box::pin(api.get_mutable_state(api::GetMutableStateRequest {
         namespace_id: LOCAL_NS.into(),
         execution: Some(execution.clone()),
         expected_next_event_id: token.started_event_id + 1,
         ..Default::default()
-    });
-    let finish = api.respond_workflow_task_completed(
+    }));
+    let finish = Box::pin(api.respond_workflow_task_completed(
         token,
         api::RespondWorkflowTaskCompletedRequest {
             namespace_id: LOCAL_NS.into(),
@@ -1723,7 +1723,7 @@ async fn run_workflow(with_activity: bool) {
                 ..Default::default()
             }),
         },
-    );
+    ));
     let (snapshot, _) = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         async { tokio::try_join!(biased; wait, finish) },
