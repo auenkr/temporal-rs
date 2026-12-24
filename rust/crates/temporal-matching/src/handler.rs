@@ -188,10 +188,7 @@ impl MatchingService for Handler {
                 ..Default::default()
             };
             for v in versions {
-                let key = v
-                    .to_deployment_version()
-                    .map(|d| version::to_string_v32(Some(&d)))
-                    .unwrap_or_else(|| v.v2_build_id().into());
+                let key = v.describe_key();
                 let q = m.physical(v).await?;
                 if !r.only_if_loaded {
                     q.mark_alive();
@@ -365,7 +362,7 @@ impl MatchingService for Handler {
 
                 ..Default::default()
             };
-            let (hints, assigned_build_id) = self
+            let assigned_build_id = self
                 .engine
                 .add(
                     p,
@@ -375,9 +372,7 @@ impl MatchingService for Handler {
                     context(),
                 )
                 .await?;
-            let mut response = Response::new(AddWorkflowTaskResponse { assigned_build_id });
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
-            Ok(response)
+            Ok(Response::new(AddWorkflowTaskResponse { assigned_build_id }))
         })
         .await
     }
@@ -451,7 +446,7 @@ impl MatchingService for Handler {
                 component_ref: r.component_ref,
                 ..Default::default()
             };
-            let (hints, assigned_build_id) = self
+            let assigned_build_id = self
                 .engine
                 .add(
                     p,
@@ -461,9 +456,7 @@ impl MatchingService for Handler {
                     context(),
                 )
                 .await?;
-            let mut response = Response::new(AddActivityTaskResponse { assigned_build_id });
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
-            Ok(response)
+            Ok(Response::new(AddActivityTaskResponse { assigned_build_id }))
         })
         .await
     }

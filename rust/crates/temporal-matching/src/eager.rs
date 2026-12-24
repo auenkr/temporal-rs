@@ -63,6 +63,10 @@ impl Engine {
         defs::EAGER_DISPATCH_REQUESTS
             .with(metrics)
             .record(requested);
+        let _counts = manager.report_counts();
+        manager
+            .check_counts(true)
+            .inspect_err(|_| record(metrics, "error", requested))?;
         // All targets first, so that an invalid item does not use up tokens for others.
         let targets = manager
             .eager_targets(items, max_id_length)

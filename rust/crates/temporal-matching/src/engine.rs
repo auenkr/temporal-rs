@@ -27,10 +27,12 @@ use crate::force_load::load_children;
 use crate::lock;
 use crate::nexus_endpoints::{self, NexusEndpoints};
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
-use crate::physical_queue::{PhysicalQueue, PhysicalQueueParts, QueueHost};
+use crate::physical_queue::{PartitionStats, PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
 use crate::reachability::WorkflowsExist;
+use crate::scale_manager::ScaleManager;
+use crate::scaling::scale_manager;
 use crate::services::NodeServices;
 use crate::task::Task;
 use crate::unload::UnloadCause;
@@ -43,7 +45,7 @@ pub struct Engine {
     pub partitions: PartitionEngine<Manager>,
     pub(crate) config: Arc<Collection>,
     readiness: Arc<Readiness>,
-    stopping: TaskTracker,
+    pub(crate) stopping: TaskTracker,
     pub polls: Mutex<HashMap<String, CancellationToken>>,
     pub(crate) queries: crate::pending::Pending<
         temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse,
@@ -230,7 +232,7 @@ impl Engine {
                 closed: CancellationToken::new(),
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
-                scale: Mutex::default(),
+                scale: scale_manager(partition, &config, &metrics, services.time.clone()),
                 concurrency_limits: OnceLock::new(),
                 described: described.take(),
             }
@@ -280,7 +282,7 @@ pub(crate) fn partition_tags(partition: &Partition, config: &QueueConfig) -> Vec
 }
 
 pub struct Manager {
-    engine: Weak<Engine>,
+    pub(crate) engine: Weak<Engine>,
     this: Weak<Self>,
     pub(crate) partition: Partition,
     queue: OnceLock<Arc<PhysicalQueue>>,
@@ -289,10 +291,11 @@ pub struct Manager {
     /// With the tags of the partition.
     pub(crate) metrics: Handler,
     pub(crate) fair: bool,
-    closed: CancellationToken,
+    pub(crate) closed: CancellationToken,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
-    scale: Mutex<Option<PartitionScaleState>>,
+    /// Only the root partition has it.
+    pub(crate) scale: Option<ScaleManager>,
     concurrency_limits: OnceLock<Subscription>,
     /// Answers that needed other partitions. Only the root partition has it.
     pub(crate) described: Option<DescribeCache>,
@@ -527,6 +530,9 @@ impl ManagedPartition for Manager {
             }
         });
         self.load_children_when_ready();
+        if let (Some(engine), Some(this)) = (self.engine.upgrade(), self.this.upgrade()) {
+            this.start_jobs(&engine);
+        }
     }
     async fn initialized(&self) -> Result<()> {
         self.user_data.wait_until_initialized().await?;
@@ -534,11 +540,17 @@ impl ManagedPartition for Manager {
     }
     fn stop(&self, cause: UnloadCause) {
         self.closed.cancel();
+        if let Some(scale) = &self.scale {
+            scale.stop();
+        }
         let versions = std::mem::take(&mut *lock(&self.versions));
         let queue = self.queue().clone();
         let user_data = self.user_data.clone();
-        if let Some(engine) = self.engine.upgrade() {
+        if let (Some(engine), Some(this)) = (self.engine.upgrade(), self.this.upgrade()) {
             engine.stopping.spawn(async move {
+                if let Some(scale) = &this.scale {
+                    scale.stopped().await;
+                }
                 for q in versions.into_values() {
                     q.stop(cause).await;
                     q.stopped().await;
@@ -573,7 +585,9 @@ impl QueueHost for Manager {
         }
     }
     fn start_scale_manager(&self, state: Option<PartitionScaleState>) {
-        *lock(&self.scale) = state;
+        if let (Some(scale), Some(this)) = (&self.scale, self.this.upgrade()) {
+            scale.start(state, this);
+        }
     }
     async fn add_spooled_task(&self, task: Task, queue: &PhysicalQueue) -> Result<()> {
         let mut task = task;
@@ -592,6 +606,11 @@ impl QueueHost for Manager {
         }
     }
     async fn adjusted_stats(&self, queue: &PhysicalQueue) -> TaskQueueStats {
-        crate::stats::aggregate_stats(&queue.stats_by_priority(true))
+        // Fails only if the partition is closed.
+        let Ok(shares) = PartitionStats::capture(self.queue()) else {
+            return TaskQueueStats::default();
+        };
+        let info = queue.describe(Some(&shares), false, false);
+        info.task_queue_stats.unwrap_or_default()
     }
 }

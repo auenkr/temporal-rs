@@ -2,6 +2,7 @@
 use crate::call::CallContext;
 use crate::engine::{Engine, Manager, partition_tags};
 use crate::error::{Error, ErrorKind, Result};
+use crate::fc_manager::send_hints;
 use crate::lock;
 use crate::matcher_data::{PollMatch, SyncMatchOutcome};
 use crate::poll::{PollMetadata, StartedTask};
@@ -14,9 +15,7 @@ use temporal_proto::temporal::api::common::v1::WorkerVersionCapabilities;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, TaskQueueType};
 use temporal_proto::temporal::api::workflowservice::v1 as workflow;
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
-use temporal_proto::temporal::server::api::taskqueue::v1::{
-    LimiterHint, LimiterRef, TaskForwardInfo,
-};
+use temporal_proto::temporal::server::api::taskqueue::v1::{LimiterRef, TaskForwardInfo};
 use temporal_worker_versioning::capabilities;
 use temporal_worker_versioning::version::to_string_v32;
 use tokio::time::Instant;
@@ -50,7 +49,7 @@ impl Engine {
         timeout: Option<prost_types::Duration>,
         forward: Option<TaskForwardInfo>,
         call: CallContext,
-    ) -> Result<(Vec<LimiterHint>, String)> {
+    ) -> Result<String> {
         let now = crate::clock::unix_nanos(self.services.queues.time.as_ref());
         let timestamp = |n: i64| prost_types::Timestamp {
             seconds: n.div_euclid(1_000_000_000),
@@ -71,6 +70,11 @@ impl Engine {
             return Err(Error::sticky_worker_unavailable());
         }
         let (m, _) = self.load(&p).await?;
+        let _counts = m.report_counts();
+        m.check_counts(true)?;
+        if forward.is_none() {
+            m.count_added_task();
+        }
         m.refresh_config()?;
         if info.session_directive.is_some() {
             return Err(Error::unimplemented("session queues"));
@@ -81,6 +85,7 @@ impl Engine {
         route.apply(&mut task, None);
         m.default_priority(&mut task);
         let offered = dispatch.try_sync_match(Arc::new(task), reply, call).await;
+        send_hints(offered.hints);
         let mut assigned = String::new();
         if offered.outcome != SyncMatchOutcome::Success || offered.error.is_some() {
             let Some(version) = route.queues.spool else {
@@ -91,7 +96,7 @@ impl Engine {
             }
             m.physical(version).await?.spool_task(info).await?;
         }
-        Ok((offered.hints, assigned))
+        Ok(assigned)
     }
 
     pub(crate) async fn poll(
@@ -133,6 +138,8 @@ impl Engine {
                 return Err(error);
             }
             let (m, _) = self.load(&p).await?;
+            let _counts = m.report_counts();
+            m.check_counts(false)?;
             let start = crate::clock::unix_nanos(self.services.queues.time.as_ref());
             let wait = CallContext {
                 deadline: Some(poll_deadline(

@@ -220,12 +220,6 @@ Two shared packages were ported with matching because it needs them first:
 and `DisableReadthrough` is `cached`, which must stay synchronous because the engine calls it under
 its partition lock. The registry must update its cache before it runs callbacks.
 
-Still to be replaced when the owner's version is on `main`:
-
-| Module | Replaces | Owner |
-|---|---|---|
-| `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
-
 Requests carry the caller name and type in the task-local of `temporal_common::headers::scope`.
 Background work in matching sets its own caller, as Go does. A task-local does not cross
 `tokio::spawn`; use `scope::spawn` for work on behalf of the same request.
@@ -364,12 +358,8 @@ RPCs. Every RPC has a Rust handler; these return UNIMPLEMENTED for a part of the
 - Polls with session options, and tasks and queries with a session directive.
 - DrainSessionWorkerQueue: only the checks of the request.
 
-GrantEagerDispatch, AddTask and the polls do not check the partition counts of the caller, and do not
-send them in the trailer.
-
 Dynamic config that has no effect:
 
-- `matching.partitionScaler`, `matching.partitionScaleAllowedDrift`: no autoscaling of partitions.
 - `matching.fairnessKeyRateLimitCacheSize`, `matching.queryWorkflowTaskTimeoutLogRate`,
   `matching.throttledLogRPS`, `matching.workerControllerNoPollerHookWindow`, `system.enableDeployments`.
 - `system.visibilityDisableOrderByClause`, `system.visibilityEnableManualPagination`.
@@ -379,9 +369,9 @@ Dynamic config that has no effect:
 
 `matching.maxTaskQueuesInDeployment` is loaded in Go too, but not used there.
 
-Background jobs not compared in detail yet: the drain of the session queue of an expired worker,
-`emitLogicalBacklogMetrics`, `updateEphemeralData`, the monitor of deployment versions, and the scale
-manager.
+Background jobs: the drain of the session queue of an expired worker is missing. The others are ported:
+the scale manager (`scaling.rs`), and `emitLogicalBacklogMetrics`, `updateEphemeralData` and
+`ephemeralDataChanged` (`partition_jobs.rs`).
 
 ## The way of requests to the handler
 
@@ -396,6 +386,19 @@ compares its list of methods with the service definition. `BaggageLayer` adds th
 - Go also counts health checks as requests of the service. Rust answers them before this layer.
 - If the caller gives up, only the latency is recorded, because the handler is dropped. Go often also
   counts an error.
+
+## Partition counts and trailers
+
+`scaling.rs` connects a partition with `scale_manager.rs` and `partition_counts.rs`. Normal partitions
+reject requests of clients that are too far off about the number of partitions (adds, queries, Nexus
+requests and eager grants as writes, polls as reads). All partitions send the numbers in the trailer
+`pcnt-bin` when the request ends, also after an error and without scaling, where zeros tell clients to
+use their dynamic config.
+
+Tonic sends the metadata of a successful response as headers. Go reads trailers only, so
+`Response::metadata_mut` does not work for them. Use `temporal_common::baggage::set_trailer`, which
+`BaggageLayer` sends in the real trailers. Until this was fixed, Go partitions never saw the limiter
+hints (`fchints-bin`) of a Rust parent.
 
 ## Child partitions load with their root
 

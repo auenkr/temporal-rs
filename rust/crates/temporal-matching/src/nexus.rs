@@ -51,6 +51,11 @@ impl Engine {
         if end <= now {
             return Ok(timeout());
         }
+        let _counts = m.report_counts();
+        m.check_counts(true)?;
+        if request.forward_info.is_none() {
+            m.count_added_task();
+        }
         let req = request
             .request
             .as_ref()
