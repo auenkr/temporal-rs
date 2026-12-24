@@ -27,10 +27,10 @@ use temporal_proto::temporal::server::api::enums::v1::{
     WorkflowExecutionState as State, WorkflowTaskType,
 };
 use temporal_proto::temporal::server::api::history::v1::TransientWorkflowTaskInfo;
+use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::persistence::v1::{
     LastNotifiedTargetVersion, WorkflowExecutionInfo,
 };
-use temporal_proto::temporal::server::api::persistence::v1::workflow_execution_info::LastWorkflowTaskFailure;
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
 use temporal_worker_versioning::{capabilities, version};
 

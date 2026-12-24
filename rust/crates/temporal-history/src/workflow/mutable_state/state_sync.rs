@@ -83,7 +83,9 @@ impl MutableState {
     }
 
     fn sync_signal_requests(&mut self, ids: Vec<String>, incoming: &WorkflowExecutionInfo) {
-        let ours = &self.execution_info.signal_request_ids_last_update_versioned_transition;
+        let ours = &self
+            .execution_info
+            .signal_request_ids_last_update_versioned_transition;
         let theirs = &incoming.signal_request_ids_last_update_versioned_transition;
         if is_same(ours, theirs) {
             return;
@@ -162,7 +164,9 @@ impl MutableState {
         if incoming.time_skipping_info.is_some() {
             return Err(Error::NotPorted("a run with time skipping"));
         }
-        let ours = &self.execution_info.workflow_task_last_update_versioned_transition;
+        let ours = &self
+            .execution_info
+            .workflow_task_last_update_versioned_transition;
         let theirs = &incoming.workflow_task_last_update_versioned_transition;
         let is_task_changed = !is_same(ours, theirs);
         if is_task_changed {
@@ -184,9 +188,8 @@ impl MutableState {
     /// Like Go, counts the updates here although they are part of the execution info, whose growth
     /// is counted as a whole.
     fn sync_updates(&mut self, updates: BTreeMap<String, UpdateInfo>, is_snapshot: bool) {
-        let size = |id: &str, update: &UpdateInfo| {
-            (prost::Message::encoded_len(update) + id.len()) as i64
-        };
+        let size =
+            |id: &str, update: &UpdateInfo| (prost::Message::encoded_len(update) + id.len()) as i64;
         let mut growth = 0;
         let current = &mut self.execution_info.update_infos;
         if is_snapshot {
@@ -248,9 +251,7 @@ impl MutableState {
         let is_same_cluster = self
             .shard
             .is_version_from_same_cluster(current.version, incoming.version);
-        !is_same_cluster
-            || current.attempt != incoming.attempt
-            || current.stamp != incoming.stamp
+        !is_same_cluster || current.attempt != incoming.attempt || current.stamp != incoming.stamp
     }
 
     /// Applies a change of an activity in another cluster (`UpdateActivityInfo`).
