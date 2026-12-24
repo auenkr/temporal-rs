@@ -56,16 +56,24 @@ impl Engine {
             return Err(Error::sticky_worker_unavailable());
         }
         let (manager, _) = self.load(&p).await?;
+        let _counts = manager.report_counts();
+        manager.check_counts(true)?;
+        if r.forward_info.is_none() {
+            manager.count_added_task();
+        }
         let info = TaskInfo {
             workflow_id: execution.workflow_id.clone(),
             run_id: execution.run_id.clone(),
             version_directive: r.version_directive.clone(),
             ..Default::default()
         };
-        let route = manager.route(&info, r.forward_info.as_ref())?;
+        // A forwarded query waits longer than other tasks, so a version chosen from old user data
+        // would hold it up. Each partition chooses again.
+        let route = manager.route(&info, None)?;
         let queue = manager.physical(route.queues.dispatch).await?;
         let wait = self.queries.register(&r.namespace_id);
-        let (task, reply) = Task::query(wait.id(), r, self.timestamp());
+        let (mut task, reply) = Task::query(wait.id(), r, self.timestamp());
+        manager.default_priority(&mut task);
         if let Some(response) = queue
             .dispatch_query(Arc::new(task), reply, ctx.clone())
             .await?

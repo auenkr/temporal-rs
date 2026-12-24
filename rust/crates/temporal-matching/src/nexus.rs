@@ -51,6 +51,11 @@ impl Engine {
         if end <= now {
             return Ok(timeout());
         }
+        let _counts = m.report_counts();
+        m.check_counts(true)?;
+        if request.forward_info.is_none() {
+            m.count_added_task();
+        }
         let req = request
             .request
             .as_ref()
@@ -61,7 +66,8 @@ impl Engine {
             .and_then(|v| Duration::parse(v).ok())
             .and_then(|d| now.checked_add(d.to_std()));
         let wait = self.nexus.register(&request.namespace_id);
-        let (task, reply) = Task::nexus(wait.id(), request, end, operation, self.timestamp());
+        let (mut task, reply) = Task::nexus(wait.id(), request, end, operation, self.timestamp());
+        m.default_priority(&mut task);
         let route = m.route(&Default::default(), None)?;
         let q = m.physical(route.queues.dispatch).await?;
         let result = match q
