@@ -58,6 +58,18 @@ type pausedWorkflow struct {
 	runID string
 }
 
+func (w pausedWorkflow) swapHistory(ctx context.Context, impl string) error {
+	if err := w.env.Cluster.SwapHistory(ctx, impl); err != nil {
+		return err
+	}
+	// Frontend can still be reconnecting to the new History process after it
+	// joins the ring. Probe the same run before issuing a single mutation.
+	return eventually(ctx, 15*time.Second, func() error {
+		_, err := w.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
+		return err
+	})
+}
+
 func (w pausedWorkflow) activityRequests(ctx context.Context, original string) error {
 	service := w.env.Client.WorkflowService()
 	execution := w.execution(w.runID)
@@ -88,7 +100,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	}
 
 	// Go goes on with the paused activity.
-	if err := w.env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if err := w.wantActivity(ctx, 2, true, time.Minute, 5); err != nil {
@@ -119,7 +131,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 		return err
 	}
 
-	if err := w.env.Cluster.SwapHistory(ctx, original); err != nil {
+	if err := w.swapHistory(ctx, original); err != nil {
 		return err
 	}
 	if err := w.wantActivity(ctx, 2, true, 30*time.Second, 7); err != nil {
@@ -146,7 +158,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 		})
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if err := unpause(); err != nil {
@@ -160,7 +172,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := pause("pause-3"); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, original); err != nil {
+	if err := w.swapHistory(ctx, original); err != nil {
 		return err
 	}
 	if err := w.wantActivity(ctx, 2, true, 30*time.Second, 7); err != nil {
@@ -186,7 +198,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := wantOptions(options, 20*time.Second, 9); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if err := w.wantActivity(ctx, 2, true, 20*time.Second, 9); err != nil {
@@ -195,7 +207,7 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 	if err := reset(true, true); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, original); err != nil {
+	if err := w.swapHistory(ctx, original); err != nil {
 		return err
 	}
 	if err := w.wantActivity(ctx, 1, true, time.Minute, 5); err != nil {
@@ -252,7 +264,7 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	}); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if err := pause("pause-1"); err != nil {
@@ -275,7 +287,7 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	if err := pause("pause-3"); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, original); err != nil {
+	if err := w.swapHistory(ctx, original); err != nil {
 		return err
 	}
 	if err := pause("pause-3"); err != nil {
@@ -299,13 +311,13 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	if err := pause("pause-4"); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+	if err := w.swapHistory(ctx, cluster.Go); err != nil {
 		return err
 	}
 	if err := unpause(); err != nil {
 		return err
 	}
-	if err := w.env.Cluster.SwapHistory(ctx, original); err != nil {
+	if err := w.swapHistory(ctx, original); err != nil {
 		return err
 	}
 	if err := w.completeTask(ctx, w.runID, true); err != nil {

@@ -966,3 +966,8 @@ to another task queue, update completion callbacks.
   the poll returned the original one-minute timeout after a change to 30 seconds.
   Matching uses ActivityTaskScheduled attributes for poll responses. Check the new
   timeout in DescribeWorkflowExecution and DescribeMutableState instead.
+- CI check job 159419275131 passed at 705896ab (435 History tests, five ignored).
+  At 0f450cf1 the all-Go pause baseline passed, but a frontend call 259 ms after
+  Rust took over got connection refused on port 7234 (51581163973). Probe the same
+  run through Frontend after each swap before sending a mutation. The poll checks
+  and state assertions still execute once.
