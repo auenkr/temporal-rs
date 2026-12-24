@@ -82,6 +82,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
+          set -o pipefail
           printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
