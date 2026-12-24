@@ -297,8 +297,13 @@ impl ExecutionStore for FakeStore {
         request: &types::ConflictResolveWorkflowExecutionRequest,
     ) -> StoreResult<()> {
         let tasks = request.reset_workflow_snapshot.tasks.clone();
-        self.write("conflict_resolve", request.shard_id, request.range_id, tasks)
-            .await
+        self.write(
+            "conflict_resolve",
+            request.shard_id,
+            request.range_id,
+            tasks,
+        )
+        .await
     }
 
     async fn set_workflow_execution(
@@ -360,7 +365,9 @@ impl ExecutionStore for FakeStore {
         let rows = self.rows();
         let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
         let range = request.inclusive_min_task_key..request.exclusive_max_task_key;
-        let tasks = tasks.into_iter().flat_map(|tasks| tasks.range(range.clone()));
+        let tasks = tasks
+            .into_iter()
+            .flat_map(|tasks| tasks.range(range.clone()));
         Ok(types::GetHistoryTasksResponse {
             tasks: tasks
                 .take(request.batch_size as usize)
