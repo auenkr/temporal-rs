@@ -116,6 +116,7 @@ impl Registries {
                 ClusterInformation {
                     enabled: true,
                     initial_failover_version: 1,
+                    rpc_address: "127.0.0.1:1".into(),
                     ..ClusterInformation::default()
                 },
             )]),

@@ -325,6 +325,12 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(callers.take().iter().all(|(_, caller)| *caller == operator));
+        // The caller has no origin, so that of the request stays, as in Go.
+        let calls = callers.take();
+        assert!(
+            calls
+                .iter()
+                .all(|(_, c)| (&c.name, &c.kind) == (&operator.name, &operator.kind))
+        );
     }
 }
