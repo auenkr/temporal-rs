@@ -21,17 +21,31 @@ fn groups(request: &ValidateWorkerDeploymentVersionComputeConfigRequest) -> Resu
     for (name, update) in &request.compute_config_scaling_groups {
         let mut spec = json!({"task_types": null, "compute": {}});
         if let Some(group) = &update.scaling_group {
-            if !group.task_queue_types.is_empty() { spec["task_types"] = json!(group.task_queue_types); }
-            if !group.region_ids.is_empty() { spec["region_ids"] = json!(group.region_ids); }
+            if !group.task_queue_types.is_empty() {
+                spec["task_types"] = json!(group.task_queue_types);
+            }
+            if !group.region_ids.is_empty() {
+                spec["region_ids"] = json!(group.region_ids);
+            }
             if let Some(provider) = &group.provider {
-                if !provider.r#type.is_empty() { spec["compute"]["provider_type"] = json!(provider.r#type); }
-                if !provider.nexus_endpoint.is_empty() { spec["compute"]["nexus_endpoint"] = json!(provider.nexus_endpoint); }
-                if let Some(payload) = &provider.details { spec["compute"]["config"] = config(payload)?; }
+                if !provider.r#type.is_empty() {
+                    spec["compute"]["provider_type"] = json!(provider.r#type);
+                }
+                if !provider.nexus_endpoint.is_empty() {
+                    spec["compute"]["nexus_endpoint"] = json!(provider.nexus_endpoint);
+                }
+                if let Some(payload) = &provider.details {
+                    spec["compute"]["config"] = config(payload)?;
+                }
             }
             if let Some(scaler) = &group.scaler {
                 spec["scaling"] = json!({});
-                if !scaler.r#type.is_empty() { spec["scaling"]["scaling_algorithm"] = json!(scaler.r#type); }
-                if let Some(payload) = &scaler.details { spec["scaling"]["config"] = config(payload)?; }
+                if !scaler.r#type.is_empty() {
+                    spec["scaling"]["scaling_algorithm"] = json!(scaler.r#type);
+                }
+                if let Some(payload) = &scaler.details {
+                    spec["scaling"]["config"] = config(payload)?;
+                }
             }
         }
         groups[name] = json!({"spec": spec, "update_mask": update.update_mask.as_ref().map(|mask| &mask.paths)});
@@ -40,61 +54,124 @@ fn groups(request: &ValidateWorkerDeploymentVersionComputeConfigRequest) -> Resu
 }
 
 impl WorkflowHandler {
-    pub(crate) async fn validate_worker_deployment_version_compute_config(&self, context: Context,
-        request: ValidateWorkerDeploymentVersionComputeConfigRequest) -> Result<ValidateWorkerDeploymentVersionComputeConfigResponse, Status> {
+    pub(crate) async fn validate_worker_deployment_version_compute_config(
+        &self,
+        context: Context,
+        request: ValidateWorkerDeploymentVersionComputeConfigRequest,
+    ) -> Result<ValidateWorkerDeploymentVersionComputeConfigResponse, Status> {
         self.check_deployments(&request.namespace)?;
         let id = self.namespace_id(&request.namespace).await?;
         let upserts = groups(&request)?;
         let namespace = request.namespace;
         if let Some(version) = request.deployment_version {
-            let workflow = format!("temporal-sys-worker-controller-instance:{}:{}", version.deployment_name, version.build_id);
+            let workflow = format!(
+                "temporal-sys-worker-controller-instance:{}:{}",
+                version.deployment_name, version.build_id
+            );
             let mut args = json!({"upsert_scaling_groups": upserts, "remove_scaling_groups": null});
-            if !request.identity.is_empty() { args["identity"] = json!(request.identity); }
-            if !request.remove_compute_config_scaling_groups.is_empty() { args["remove_scaling_groups"] = json!(request.remove_compute_config_scaling_groups); }
+            if !request.identity.is_empty() {
+                args["identity"] = json!(request.identity);
+            }
+            if !request.remove_compute_config_scaling_groups.is_empty() {
+                args["remove_scaling_groups"] = json!(request.remove_compute_config_scaling_groups);
+            }
             let update = update::Request {
-                input: Some(update::Input { name: "validate-spec".into(), args: Some(value::single(value::json(&args))), ..Default::default() }),
-                meta: Some(update::Meta { update_id: uuid::Uuid::new_v4().to_string(), identity: request.identity.clone() }),
+                input: Some(update::Input {
+                    name: "validate-spec".into(),
+                    args: Some(value::single(value::json(&args))),
+                    ..Default::default()
+                }),
+                meta: Some(update::Meta {
+                    update_id: uuid::Uuid::new_v4().to_string(),
+                    identity: request.identity.clone(),
+                }),
                 ..Default::default()
             };
-            match self.deployment_update(context.clone(), namespace.clone(), id.clone(), workflow, update, None).await {
+            match self
+                .deployment_update(
+                    context.clone(),
+                    namespace.clone(),
+                    id.clone(),
+                    workflow,
+                    update,
+                    None,
+                )
+                .await
+            {
                 Ok(_) => return Ok(ValidateWorkerDeploymentVersionComputeConfigResponse {}),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound(_)) => {}
                 Err(e) => return Err(ServiceError::invalid_argument(e.message().to_owned()).into()),
             }
         }
-        if request.compute_config_scaling_groups.is_empty() || !request.remove_compute_config_scaling_groups.is_empty() {
+        if request.compute_config_scaling_groups.is_empty()
+            || !request.remove_compute_config_scaling_groups.is_empty()
+        {
             return Err(ServiceError::invalid_argument("No prior compute config found, which means nothing can be removed and something needs to be added to be valid").into());
         }
         if !self.limits.controller_enabled.value(&namespace) {
-            return Err(ServiceError::invalid_argument(format!("worker controller is disabled in namespace {namespace}")).into());
+            return Err(ServiceError::invalid_argument(format!(
+                "worker controller is disabled in namespace {namespace}"
+            ))
+            .into());
         }
         let input = value::single(value::json(&json!({"upsert_scaling_groups": upserts})));
-        self.validate_spec_workflow(context, namespace, id, request.identity, input).await.map_err(|e| ServiceError::invalid_argument(e.message().to_owned()))?;
+        self.validate_spec_workflow(context, namespace, id, request.identity, input)
+            .await
+            .map_err(|e| ServiceError::invalid_argument(e.message().to_owned()))?;
         Ok(ValidateWorkerDeploymentVersionComputeConfigResponse {})
     }
 
-    async fn validate_spec_workflow(&self, context: Context, namespace: String, id: String, identity: String, input: Payloads) -> Result<(), Status> {
+    async fn validate_spec_workflow(
+        &self,
+        context: Context,
+        namespace: String,
+        id: String,
+        identity: String,
+        input: Payloads,
+    ) -> Result<(), Status> {
         let workflow_id = uuid::Uuid::new_v4().to_string();
         let request_id = uuid::Uuid::new_v4().to_string();
         let request = StartWorkflowExecutionRequest {
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
-            workflow_type: Some(WorkflowType { name: "temporal-sys-worker-controller-instance-validate-workflow".into() }),
-            task_queue: Some(TaskQueue { name: PER_NS_WORKER_TASK_QUEUE.into(), ..Default::default() }),
+            workflow_type: Some(WorkflowType {
+                name: "temporal-sys-worker-controller-instance-validate-workflow".into(),
+            }),
+            task_queue: Some(TaskQueue {
+                name: PER_NS_WORKER_TASK_QUEUE.into(),
+                ..Default::default()
+            }),
             input: Some(input),
-            workflow_execution_timeout: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+            workflow_execution_timeout: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
             workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate.into(),
             workflow_id_conflict_policy: WorkflowIdConflictPolicy::UseExisting.into(),
-            search_attributes: Some(SearchAttributes { indexed_fields: [(TEMPORAL_NAMESPACE_DIVISION.into(), encode_keyword("TemporalWorkerControllerInstance"))].into() }),
-            identity, request_id: request_id.clone(),
+            search_attributes: Some(SearchAttributes {
+                indexed_fields: [(
+                    TEMPORAL_NAMESPACE_DIVISION.into(),
+                    encode_keyword("TemporalWorkerControllerInstance"),
+                )]
+                .into(),
+            }),
+            identity,
+            request_id: request_id.clone(),
             ..Default::default()
         };
-        self.history.start_workflow_execution(context.call(history::StartWorkflowExecutionRequest {
-            namespace_id: id.clone(), start_request: Some(request), ..Default::default()
-        })).await?;
+        self.history
+            .start_workflow_execution(context.call(history::StartWorkflowExecutionRequest {
+                namespace_id: id.clone(),
+                start_request: Some(request),
+                ..Default::default()
+            }))
+            .await?;
         let mut poll = GetWorkflowExecutionHistoryRequest {
             namespace,
-            execution: Some(WorkflowExecution { workflow_id, ..Default::default() }),
+            execution: Some(WorkflowExecution {
+                workflow_id,
+                ..Default::default()
+            }),
             maximum_page_size: 1,
             wait_new_event: true,
             history_event_filter_type: HistoryEventFilterType::CloseEvent.into(),
