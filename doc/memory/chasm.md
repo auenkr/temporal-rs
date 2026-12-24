@@ -41,13 +41,37 @@ with the tree when a transaction closes. Rust changes the tree directly.
 | `NodeBackend` kept in the tree | `&mut dyn NodeBackend` passed to each call | Mutable state owns the tree and is the backend |
 | Panics in `Get` | `Result` | A damaged tree must not stop the process |
 
-`Context` reads; `MutableContext` also has `data_mut`, which marks a node as
-changed.
+### Which nodes count as changed
 
-**Difference from Go:** Go marks every component read through a mutable context as
-changed; Rust marks only what `data_mut` touches. Entry points that load a
-component with a mutable context mark it as Go does. Where a library relies on the
-broader rule, the comparison with Go must show it.
+The same nodes as in Go, because the set of written nodes is visible to other
+clusters: each written node gets a new `LastUpdateVersionedTransition`, which
+replication and task references compare. A Go cluster may also keep a stale
+hydrated parent if a write is missing (see `history.enableCHASMSkipPersistence`).
+
+- Getting a component or data node through a `MutableContext` marks it, even if
+  the caller only reads it: by reference, as a field, as an item of a collection,
+  as the target of a pointer, or as the parent (`prepareComponentValue`,
+  `prepareDataValue` in `tree.go`).
+- `data_mut` marks as well. Checking whether a field or key exists does not.
+- Getting a node through a `Context` never marks it.
+- Creating or removing items changes the collection node as `syncSubComponents`
+  does.
+
+A marked node is written even if its data is the same. Two settings, both off by
+default, change that:
+
+- `history.enableCHASMSkipPersistence`: a marked node keeps its old transition and
+  is not written if its bytes are the same, it was persisted before, and it has no
+  new side effects in this transaction.
+- `history.enableCHASMSkipCleanUpdates`: the engine calls `close_if_clean`, which
+  ends a transaction without a write if no node changed.
+
+Both compare encoded bytes. Go and prost can encode the same data differently, for
+example the order of map entries, so Rust may write a node that Go would skip.
+That is the safe side. Never replace this with a looser comparison.
+
+The comparison with Go checks, for each transaction and with each setting on and
+off, the exact updated and deleted paths and their versioned transitions.
 
 Node types that are not registered are written back unchanged. Using one is an
 error, as in Go, so runs with callbacks or Nexus operations are refused until
