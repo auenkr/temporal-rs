@@ -23,7 +23,7 @@ pub(super) struct Family {
     pub name: String,
     pub help: String,
     pub kind: &'static str,
-    /// Labels must be sorted by name.
+    /// Labels must be sorted by their names before escaping.
     pub samples: Vec<(Labels, Sample)>,
 }
 

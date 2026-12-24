@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     DynamicRateLimiter, OperatorRateBurst, RateBurst, RateLimiter, Reservation, WaitError,
-    allow_all, lock, reserve_all, wait_for,
+    allow_all, check_deadline, lock, reserve_all, wait_for,
 };
 use crate::{
     clock::{self, RealTimeSource, TimeSource, Timer},
@@ -51,6 +51,7 @@ pub trait RequestRateLimiter: Send + Sync {
         deadline: Option<DateTime<Utc>>,
     ) -> Result<(), WaitError> {
         let now = Utc::now();
+        check_deadline(now, request.tokens, deadline)?;
         let reservation = self.reserve(now, request);
         wait_for(
             reservation,
