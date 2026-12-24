@@ -417,6 +417,11 @@ Differences from Go that no unit test, reference case or eval had shown:
   activities. Once one has, the task moves to the backlog of the version (`Manager::add_spooled_task`).
 - Queries of workflows pinned to a drained version without pollers fail at once on the root partition
   (`check_query_answerable`).
+- A partition that is loaded again right after it was unloaded (`ForceUnloadTaskQueuePartition`, a changed
+  setting) must see the last state of its predecessor. Rust saves it in the background, after the partition
+  has left the map, so the new one could take the lease first. Then the last write failed, finished tasks
+  came back, and the count of the backlog was too high or 0. Each backlog now holds a `LeaseTurn` of its
+  node from before it takes the lease until its last write (`lease_turns.rs`).
 
 ## Requests end with their client
 

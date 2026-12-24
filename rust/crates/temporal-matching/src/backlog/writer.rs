@@ -148,6 +148,7 @@ impl Writer {
 
     pub async fn run(mut self) {
         let core = self.manager.core.clone();
+        self.manager.wait_for_turn().await;
         let lease = renew_lease(&core, INITIAL_LEASE_RETRY).await;
         let is_initialized = lease.is_ok();
         if let Ok(lease) = &lease {

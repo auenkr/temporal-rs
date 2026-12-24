@@ -14,6 +14,7 @@ use crate::client::{DeploymentClient, HistoryClient, MatchingClient};
 use crate::clock::TimeSource;
 use crate::error::Result;
 use crate::fc::client::ConcurrencyClient;
+use crate::lease_turns::LeaseTurns;
 
 pub struct Services {
     pub namespaces: Arc<Registry>,
@@ -26,6 +27,7 @@ pub struct Services {
     /// Without tags of a task queue.
     pub metrics: Handler,
     pub time: Arc<dyn TimeSource>,
+    pub lease_turns: Arc<LeaseTurns>,
 }
 
 /// Process dependencies supplied by server startup, including the routed service clients.
@@ -97,6 +99,7 @@ impl NodeServices {
                 deployments: parts.deployments,
                 metrics: parts.metrics,
                 time: Arc::new(crate::clock::RealTimeSource),
+                lease_turns: Arc::default(),
             }),
         }
     }
