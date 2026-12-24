@@ -56,6 +56,7 @@ pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
 pub use self::sticky::StickyClearReason;
+pub(crate) use self::sticky::is_session_activity;
 pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
     ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,

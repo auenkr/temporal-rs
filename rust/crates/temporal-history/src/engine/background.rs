@@ -1,6 +1,6 @@
 //! Persisted workflow-task timers and visibility writes.
 use super::*;
-use crate::tasks::{Task, TaskKind, WorkflowTaskTimeout};
+use crate::tasks::{Task, TaskKind};
 use crate::time::{Duration, sub, time_value};
 use crate::workflow::event_loader::EventLoader;
 use temporal_persistence_visibility_manager::{
@@ -12,22 +12,25 @@ use temporal_proto::temporal::api::enums::v1::TimeoutType;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 
 /// False means the workflow has already moved past this timer.
-pub(crate) fn apply_timeout(state: &mut MutableState, timer: &WorkflowTaskTimeout) -> Result<bool> {
-    if timer.in_memory {
-        return Err(Error::NotPorted("speculative workflow task timer"));
-    }
+pub(crate) fn apply_timeout(state: &mut MutableState, task: &Task) -> Result<bool> {
+    let TaskKind::WorkflowTaskTimeout(timer) = &task.kind else {
+        return Err(Error::NotPorted("not a workflow task timeout"));
+    };
     let Some(mut pending) = state.pending_workflow_task() else {
         return Ok(false);
     };
-    if pending.scheduled_event_id != timer.event_id
-        || pending.stamp != timer.stamp
-        || pending.attempt != timer.schedule_attempt
-        || (state.namespace().is_global() && pending.version != timer.version)
-    {
+    if pending.scheduled_event_id != timer.event_id || pending.stamp != timer.stamp {
         return Ok(false);
     }
-    if pending.kind == WorkflowTaskType::Speculative {
-        return Err(Error::NotPorted("speculative workflow task timeout"));
+    // The cache can lose a speculative workflow task. Its timer must not hit the next one.
+    let current = if pending.kind == WorkflowTaskType::Speculative {
+        state.is_speculative_timeout_task(task)
+    } else {
+        pending.attempt == timer.schedule_attempt
+            && (!state.namespace().is_global() || pending.version == timer.version)
+    };
+    if !current {
+        return Ok(false);
     }
     match timer.timeout_type {
         TimeoutType::StartToClose if pending.started_event_id != EMPTY_EVENT_ID => {
@@ -39,7 +42,7 @@ pub(crate) fn apply_timeout(state: &mut MutableState, timer: &WorkflowTaskTimeou
         TimeoutType::ScheduleToStart | TimeoutType::StartToClose => return Ok(false),
         _ => return Err(Error::NotPorted("workflow task timeout type")),
     }
-    state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+    state.schedule_workflow_task()?;
     Ok(true)
 }
 
@@ -66,7 +69,12 @@ impl WorkflowApi {
                 state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
                 true
             }
-            TaskKind::WorkflowTaskTimeout(timer) => apply_timeout(state, timer)?,
+            TaskKind::WorkflowTaskTimeout(_) => apply_timeout(state, task)?,
+            TaskKind::ActivityTimeout {
+                timeout_type,
+                event_id,
+                ..
+            } => state.time_out_due_activities(*timeout_type, *event_id, task.visibility_time)?,
             TaskKind::UserTimer { .. } => {
                 let fired = state.fire_due_user_timers(task.visibility_time)?;
                 if fired && !state.has_pending_workflow_task() {

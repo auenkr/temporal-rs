@@ -42,10 +42,9 @@ checkpoint encodings. This is not a cross-language persisted-store round trip. T
 retry test uses an in-memory store and an executor that fails once. The history-compat
 workflow compares mutable-state traces. The default service eval compares two Go servers.
 
-Remaining work includes concrete category executors, host construction in the service
-binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
-mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
-after each batch. Replication and in-memory timers need their own paths.
+Scheduled lookahead, reader rate limits, lower pending limits for later readers and slice
+mitigation are not ported. Replication needs its own path. See "Checkpoints" for deletion
+and cadence.
 
 ## Timer and visibility execution
 
@@ -59,10 +58,7 @@ Shared.matching(). An obsolete timeout completes without another dispatch.
 History opens the configured SQL visibility manager with the cluster metadata and
 namespace search attribute mappers. Start, upsert and close copy the workflow fields
 under the lease and release it before the visibility RPC. The task ID orders writes.
-Unsupported timer and visibility kinds remain pending via DependencyNotCompleted.
-This includes retention deletes and activity, user and run timers. Missing category
-support can eventually consume pending capacity. Speculative timers, CHASM, time
-skipping, external payload indexing and standby redelivery remain out of scope here.
+See "Queue executors" for the kinds that are ported.
 
 Run the workflow_timeout_visibility Evals scenario with history=rust and the other
 three Go services. An isolated queue ensures the first poll goes unanswered. The
@@ -86,5 +82,188 @@ The focused Actions comparison observes transaction IDs on executions and
 current_executions in fresh PostgreSQL databases. Each of two pointer changes
 must share a transaction with the corresponding update and insert. The
 original SDK assertions still check result, latest run and first-run status.
-DescribeWorkflowExecution covers core run fields. Pending work, callbacks,
-search attribute aliases and versioned queue transitions need separate coverage.
+
+Runs 51524767544 and 51525068146 failed on Rust with "namespace ... has to be
+loaded before this operation". The successor closes its snapshot in the
+transaction of the previous run, but start_transaction only loads namespaces
+for the previous run. next_run_in_chain now copies them, as rebuild.rs did.
+The unit test missed this because its helper provided the namespace by hand.
+Do not provide state in a test helper that the engine never provides.
+
+DescribeWorkflowExecution covers core run fields and pending activities,
+children and workflow tasks. It leaves these fields empty without an error:
+callbacks, Nexus operations, request ID infos, versioning and build ID fields,
+workflow and activity pause info, reset run ID and last reset time, external
+payload sizes, time skipping info and the propagated Nexus context. Memo and
+search attributes come from mutable state only. Go falls back to visibility.
+
+## Queue executors
+
+Every category that a shard persists has a queue: transfer, timer, visibility,
+outbound, and archival if the static configuration enables it. Before, outbound
+and archival tasks had no reader and stayed in the table without a word.
+services/history/queues.rs builds them, and services/history/schedulers.rs the schedulers
+of the host. As in Go, namespaces and priorities share the workers of a category by weight,
+a contended workflow can get its own queue, and each shard has a rate limit (both off by
+default) in front. Tasks of deleted namespaces are dropped there for transfer, timer and
+outbound. Outbound has workers, a rate limit and a circuit breaker per task group, namespace
+and destination. An executor reports TaskError::DestinationDown to count against the breaker;
+the rest of the queue only sees its source.
+
+A kind without code fails with Error::NotPorted. That is a terminal error: the
+first attempt goes to the dead letter queue, so it neither holds a pending slot
+nor stops the checkpoint. A Go server or tdbg can merge it back. Go does the
+same for unknown timer and outbound kinds. For unknown transfer and visibility
+kinds Go returns an internal error, which reaches the DLQ after 70 attempts.
+Go drops terminal tasks if history.TaskDLQEnabled is off. Rust still writes
+unported ones then, because dropping them would lose work a Go server can do.
+Never return DependencyNotCompleted or Retry for a kind without code: those are
+retried for ever and fill the pending limit.
+
+Ported: workflow, activity, start child, close (with deletion), cancel, signal
+and delete transfers; workflow task, activity, run and execution timeouts, workflow
+backoff, activity retry, user timers and retention; all visibility kinds; the
+retention step of archival; speculative workflow task timeouts.
+
+Not ported, so they go to the DLQ:
+- ResetWorkflow transfers wait for the port of the reset. ReleaseLimiter transfers call the
+  CHASM ConcurrencyService (`Batch` with `ReleaseSlots`). Both are no-ops in a standby
+  cluster.
+- TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
+- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer and CHASM
+  tasks. M1 adds callbacks.
+- ArchiveExecution, if the namespace really archives: Rust has no archivers. The
+  run then stays, instead of being deleted without an archive.
+
+Sessions: engine/session.rs binds a run to the worker that starts a workflow task.
+Matching answers StickyWorkerUnavailable when the worker of a sticky queue is gone.
+services/history/dispatch.rs then sends the task to the normal queue, or ends the binding
+of a multi-session worker; its activities wait until a workflow task binds the run again.
+Without sticky attributes in a completed workflow task, the run now leaves its sticky queue.
+
+Worker commands: services/history/worker_commands.rs sends them to the control queue of the
+worker as a Nexus task. Rust creates them when a run closes, but not yet when a workflow
+cancels a single activity. Only errors of the transport are tried again.
+
+Workflow rules: workflow/rules.rs evaluates the rules of the namespace before the first
+start and before each retry of an activity. `LastFailure contains` is a syntax error in Go
+too, because its parser does not know the operator.
+
+Other differences from Go:
+- An empty map of round robin weights means the defaults. In Go it gives every priority the
+  weight one.
+- The readers have no rate limits (`*MaxPollRPS`, `*MaxPollHostRPS`), the thresholds of the
+  monitor are off, predicates have no maximum size and the poll interval is fixed.
+- The limits of History for persistence do not follow the number of shards of the host, only
+  the number of hosts. Those of the task scheduler do.
+- A bad command fails the request with InvalidArgument. Go fails the workflow task with a
+  cause such as BAD_SCHEDULE_ACTIVITY_ATTRIBUTES.
+- Build IDs that Matching assigns to a run or an activity (deprecated versioning) are not
+  written back to the mutable state.
+- Speculative workflow tasks of updates and GetWorkflowExecutionHistory: Go appends the
+  events of an unsaved workflow task to the history it returns. Rust does not.
+- Memory timers sleep in a task of the shard, then run once in their own scheduler.
+  They are not written to the DLQ or retried, as in Go.
+- A failed activity retry dispatch is retried. Go ignores that error.
+- Standby clusters check only whether the state still lacks the result, wait for
+  history.standbyTaskMissingEventsDiscardDelay, then discard. Go also asks the
+  source cluster or the parent, and hands activities and workflow tasks to
+  Matching at the end.
+- Deletion begins again from the first stage after an error. Every stage can run
+  twice.
+- Commands for external signals and cancels do not check the limits on pending
+  requests or on the size of the signal.
+- Close visibility does not clear memo and search attributes from the mutable
+  state (visibilityProcessorEnableCloseWorkflowCleanup, off by default).
+- Metric tags of executors are empty, and the failure metrics of external
+  signals are missing.
+- Deletion uses the start time as create time, which is wrong with time skipping.
+- An update gets a speculative workflow task, which UpdateWorkflowExecution sends to
+  Matching itself. An update that arrives while a workflow task is running gets a
+  normal one after it. Go uses a speculative one there too if the worker asks for the
+  next task in the answer (ReturnNewWorkflowTask).
+- If the answer to a speculative task fails, Go also clears the sticky queue in the
+  database. Rust only drops the run from the cache.
+- Updates return no link.
+- GetWorkflowExecutionHistory does not append the events of a transient or
+  speculative workflow task, as Go does.
+
+DeleteWorkflowExecution is ported with the executors. A running workflow is
+terminated and its close task deletes it. A closed one gets a DeleteExecution
+task. The metric for forced terminations is missing.
+
+Evals: transfer_dispatch follows one workflow task and one activity task from a transfer
+row to Matching's task table in PostgreSQL, before anybody polls. Run it with
+`gh workflow run evals.yml -f scenario=transfer_dispatch`. Production uses the routed gRPC
+clients of temporal-client (Shared::matching, clients.history), never a local handler.
+queue_executors is part of every full run. It covers run and execution
+timeouts, start delay, the four activity timeouts, activity retry, external
+signals and cancels, deletion and the timeout of a speculative workflow task.
+retention only runs by itself (-f scenario=retention), because it needs
+config/retention.yaml: the default minimum is an hour. Neither covers standby
+clusters, archival or tasks in the DLQ.
+
+The eval `dlq_handoff` (dispatch evals.yml with that scenario and history=rust) proves the DLQ
+across languages: the timer of a Nexus operation (StateMachineTimer) fires while Rust owns the
+shard, Rust writes it to the DLQ, and Go reads, merges and runs it. It needs a Go frontend, for
+AdminService. Give it another unported kind once Rust runs StateMachineTimer.
+
+Rust refuses to load a run with state machines (a Nexus operation). So every task of such a run
+goes to the DLQ, ordinary ones too, for example workflow tasks and timeouts, until HSM is ported.
+Also those that Go had finished before the swap, because Go saves its queue state only now and
+then. Merging them with Go is safe: it drops the finished ones. Do not swap a cluster with
+running Nexus operations to Rust before that, unless you merge the DLQ afterwards.
+Green in run 51559795067 on 883f6729: Go read and merged all nine tasks of the run (transfer 2,
+timer 4, visibility 2, outbound 1), and the operation then timed out exactly once.
+
+Two traps for scenarios: the server sends an SDK worker a made-up close event of type
+continued-as-new for some history filters, so read all events to see the real one. Go also appends
+the unsaved events of a transient or speculative workflow task to the history it returns, so
+compare with the history length in the database, not with the number of returned events.
+
+## Checkpoints
+
+The queue-checkpoints workflow runs three Rust processes with an in-memory shard store.
+Only the serialized shard and transfer rows cross process boundaries. Go decodes them,
+checks IsTaskAcked, converts the queue state and reserializes the tasks between owners.
+The first owner leaves the second delivery pending. Its replacement must run only that
+task. The last owner must execute neither. This exercises codecs and process restart,
+without a database driver, a live lease race or a real Matching dispatch.
+
+A test clock held fixed must also set shard_first_update_interval to zero. In run
+51509113839 the first two owners completed tasks and forced updates by task count.
+The final owner had no work, so the initial time gate prevented its checkpoint.
+
+### Go's order of a checkpoint
+
+queues/queue.rs follows Go's queueBase: shrink the slices, drop empty readers, delete the
+finished rows, then store the state. If the deletion fails, the state is not stored, so the
+next owner delivers those tasks again. The first checkpoint of a new range ID deletes again.
+Checkpoints run on their own timer (interval and jitter from dynamic config, retry after
+100 ms to 5 s), not after every batch. New ranges join the last slice, except after five
+minutes. shrink can narrow a scope to the namespaces that still have pending tasks.
+QueueOptions therefore has new fields, and compact is now a dynamic property.
+
+Before queues/queue.rs, Rust never deleted finished tasks. The full CI stayed green, because no
+scenario looked at the task tables. The eval dlq_handoff now waits until the row of a finished
+timer is gone.
+
+### Generated sequences
+
+The sequences job has Go generate 200 random sequences of new tasks, ranges, reads, task
+results, checkpoints and changes of owner. evals/internal/historyqueues/testdata holds the
+generator, which an overlay builds into Go's queues package. It calls queueBase itself, with
+real readers, slices and executables. Rust repeats the steps (shard/tests/queues/sequences.rs)
+and must give the same scopes, deliveries, rows and results. Each new Rust owner starts from
+the state that Go stored. Go then repeats them from the states that Rust stored.
+
+Reads cover holes in the IDs, short and empty pages, and pages that fail. Checkpoints can fail
+to delete or to store. Go's job fails if the sequences miss one of these cases. Both sides use
+an in-memory store with the same paging rule. The timers, the scheduler, a database and
+concurrent steps are not part of this comparison.
+
+Go's reader forgets its position if shrink removes the slice that it reads. Only a new range
+or a merge sets it again, so the generator always follows a checkpoint with a range.
+
+Go's first reader keeps a slice without tasks until the next checkpoint, and reading that slice
+uses up one read. Rust does the same, or the two would read different tasks after a restart.

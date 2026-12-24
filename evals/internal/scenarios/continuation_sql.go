@@ -18,7 +18,7 @@ func chainSQL(ctx context.Context, id, sql string) (string, error) {
 	cmd.Stdin = strings.NewReader(sql)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("continuation SQL: %w (%s)", err, out)
+		return "", fmt.Errorf("psql: %w (%s)", err, out)
 	}
 	return strings.TrimSpace(string(out)), nil
 }

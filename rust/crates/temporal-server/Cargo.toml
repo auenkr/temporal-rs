@@ -18,6 +18,7 @@ temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-namespace-store = { path = "../temporal-namespace-store" }
+temporal-nexus = { path = "../temporal-nexus" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
@@ -35,6 +36,8 @@ tonic-health = "0.14"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+prost = { workspace = true }
 
 [features]
 worker-batch = ["temporal-worker/sdk"]

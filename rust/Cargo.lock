@@ -3521,6 +3521,8 @@ dependencies = [
  "temporal-persistence-visibility-manager",
  "temporal-proto",
  "temporal-searchattribute",
+ "temporal-sqlparser",
+ "temporal-validation",
  "temporal-worker-versioning",
  "thiserror",
  "tokio",
@@ -3805,6 +3807,7 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "prost",
  "temporal-client",
  "temporal-common",
  "temporal-config",
@@ -3815,6 +3818,7 @@ dependencies = [
  "temporal-membership",
  "temporal-namespace",
  "temporal-namespace-store",
+ "temporal-nexus",
  "temporal-persistence",
  "temporal-persistence-visibility",
  "temporal-persistence-visibility-manager",

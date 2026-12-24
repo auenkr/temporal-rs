@@ -3,6 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use temporal_common::enums::GoEnum;
+use temporal_common::metrics::{Handler, defs, tags};
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
 use temporal_proto::temporal::server::api::enums::v1::TaskType;
 
@@ -42,21 +44,25 @@ pub enum ActiveCluster {
     Registry(Arc<temporal_namespace::Registry>),
     Workflow(ClusterLookup),
 }
-pub type StateLookup = Arc<dyn Fn(&str) -> Option<NamespaceState> + Send + Sync>;
+/// The name and state of the namespace with an ID.
+pub type StateLookup = Arc<dyn Fn(&str) -> Option<(String, NamespaceState)> + Send + Sync>;
 
 /// Keep retention and hard deletion running while draining deleted namespaces.
 pub struct NamespaceStateGate {
     pub inner: Arc<dyn QueueScheduler>,
     pub state: StateLookup,
+    pub metrics: Handler,
 }
 
 impl NamespaceStateGate {
     fn discard(&self, executable: &dyn Executable) -> bool {
         let task = executable.task();
-        if !matches!(
-            (self.state)(&task.workflow_key.namespace_id),
-            Some(NamespaceState::SoftDeleted | NamespaceState::Deleted)
-        ) || matches!(
+        let Some((name, state @ (NamespaceState::SoftDeleted | NamespaceState::Deleted))) =
+            (self.state)(&task.workflow_key.namespace_id)
+        else {
+            return false;
+        };
+        if matches!(
             &task.kind,
             TaskKind::DeleteHistoryEvent { .. }
                 | TaskKind::DeleteExecution { .. }
@@ -67,6 +73,16 @@ impl NamespaceStateGate {
         ) {
             return false;
         }
+        defs::TASK_DISCARDED_BY_NAMESPACE_STATE
+            .with(&self.metrics)
+            .record_with(
+                1,
+                &[
+                    tags::namespace(&name),
+                    tags::namespace_state(&state.go_name()),
+                    tags::task_type(&task.task_type().go_name()),
+                ],
+            );
         executable.ack();
         true
     }
@@ -122,13 +138,16 @@ mod tests {
     async fn deleted_namespaces_drain_before_backpressure() {
         let inner = TestQueueScheduler::new();
         inner.accept(0);
+        let capture = Arc::new(temporal_common::metrics::Capture::default());
         let gate = NamespaceStateGate {
             inner: inner.clone(),
             state: Arc::new(|id| match id {
-                "soft" => Some(NamespaceState::SoftDeleted),
-                "deleted" => Some(NamespaceState::Deleted),
+                "soft" => Some((id.into(), NamespaceState::SoftDeleted)),
+                "deleted" => Some((id.into(), NamespaceState::Deleted)),
+                "registered" => Some((id.into(), NamespaceState::Registered)),
                 _ => None,
             }),
+            metrics: capture.handler(),
         };
         for id in ["soft", "deleted"] {
             let task = || TestExecutable::new(namespace_task(id, 1));
@@ -148,7 +167,10 @@ mod tests {
             };
             assert!(!gate.try_submit(TestExecutable::new(deletion)));
         }
-        assert!(!gate.try_submit(TestExecutable::new(namespace_task("missing", 3))));
+        for id in ["registered", "missing"] {
+            assert!(!gate.try_submit(TestExecutable::new(namespace_task(id, 3))));
+        }
+        assert_eq!(capture.named("task_discarded_namespace_state").len(), 6);
         assert!(inner.submitted().is_empty());
     }
 

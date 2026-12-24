@@ -56,9 +56,11 @@ if (( ${#registered[@]} == 0 )); then
 else
   [[ ! "$GO_SERVER" -ef "$RUST_SERVER" ]] || { echo "Go and Rust binaries are identical"; exit 1; }
   for service in "${registered[@]}"; do run_candidate "rust_$service" "$service"; done
-  # The other two against Go History, which rust_together does not cover once all three are registered.
+  # The pairs, so that baseline, single swaps, pairs and rust_together are all eight combinations.
   if [[ "${registered[*]}" == "frontend history matching" ]]; then
+    run_candidate rust_frontend_history frontend history
     run_candidate rust_frontend_matching frontend matching
+    run_candidate rust_history_matching history matching
   fi
   run_candidate rust_together "${registered[@]}"
 fi

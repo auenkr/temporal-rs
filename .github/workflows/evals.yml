@@ -24,10 +24,14 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, workflow_timeout_visibility]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
+      log_level:
+        description: Log level of the servers
+        type: choice
+        options: [info, debug]
 
 permissions:
   contents: read
@@ -64,6 +68,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
       ITERATIONS: ${{ inputs.iterations || '10' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
       RESULTS: ${{ github.workspace }}/results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

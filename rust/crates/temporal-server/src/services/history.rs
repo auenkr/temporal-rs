@@ -1,5 +1,6 @@
 //! History service and shared shard controller wiring.
 mod background;
+mod dispatch;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;
@@ -11,6 +12,7 @@ use temporal_history::shard::{
 };
 use temporal_history::tasks::{Category, CategoryRegistry};
 use temporal_membership::{Monitor, ServiceName};
+use temporal_namespace::archival::ArchivalMetadata;
 
 pub type ShardController = Controller<ShardImplFactory>;
 
@@ -82,11 +84,13 @@ pub fn shard_controller(
         &shared.metrics,
     ))
 }
+mod queues;
+mod schedulers;
 mod transfer;
+mod worker_commands;
 use async_trait::async_trait;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
-use temporal_history::scheduler::Scheduler;
 use temporal_history::workflow::cache::Cache;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryServiceServer;
 use tonic::service::Routes;
@@ -99,7 +103,7 @@ const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
 
 struct History {
     readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    workers: Arc<transfer::Workers>,
+    schedulers: Arc<schedulers::Schedulers>,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
@@ -129,12 +133,20 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
     let visibility = background::visibility(shared).await?;
-    let (workers, queues) = transfer::build(shared, visibility.clone())?;
+    let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
+    let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
+    let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
+    let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
     let update_config = shared.dynamic_config.clone();
+    let archival = ArchivalMetadata::new(
+        dynamic,
+        &shared.config.archival,
+        &shared.config.namespace_defaults.archival,
+    )?;
     let factory = WorkflowEngineFactory {
-        queues,
+        queues: engines,
         workflows: move |shard: &Arc<dyn ShardContext>| {
             let services = shard.services();
             let cache = Cache::with_options(
@@ -148,17 +160,27 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
             let on_start = on_start.clone();
+            let archival = archival.clone();
+            let archive_delay = archive_delay.clone();
+            let retention_jitter = retention_jitter.clone();
+            let execution_timer = execution_timer.clone();
             WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
                 temporal_history::workflow::mutable_state::Settings {
                     chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
+                    history_archival_configured: archival.history.is_enabled(),
+                    visibility_archival_configured: archival.visibility.is_enabled(),
+                    archival_processor_archive_delay: archive_delay.get(),
+                    retention_timer_jitter_duration: retention_jitter.get(),
+                    enable_workflow_execution_timeout_timer: execution_timer.get(),
                     ..Default::default()
                 }
             })
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
+    schedulers.follow_shards(controller.shard_count(), count)?;
     let handler = HistoryHandler {
         matching: shared.matching().map_err(|e| e.to_string())?,
         dynamic_config: shared.dynamic_config.clone(),
@@ -176,7 +198,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
         readiness: Default::default(),
-        workers,
+        schedulers,
         visibility,
         monitor: shared.monitor.clone(),
         controller,
@@ -196,9 +218,9 @@ impl Service for History {
     }
 
     async fn start(&self) -> Result<(), String> {
-        self.workers.start();
+        self.schedulers.start();
         if let Err(error) = self.controller.start() {
-            self.workers.stop().await;
+            self.schedulers.stop().await;
             self.visibility.close().await;
             return Err(error.to_string());
         }
@@ -237,7 +259,7 @@ impl Service for History {
 
     async fn stop(&self) {
         self.controller.stop().await;
-        self.workers.stop().await;
+        self.schedulers.stop().await;
         self.visibility.close().await;
     }
 }

@@ -1,24 +1,21 @@
-//! Active transfer processing. Leave unimplemented tasks pending for recovery.
+//! Active transfer processing. A kind without code here ends in the dead letter queue.
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use crate::startup::Shared;
 use async_trait::async_trait;
 use temporal_client::{HistoryClient, MatchingClient};
-use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
-use temporal_dynamicconfig::keys;
 use temporal_history::engine::child::{ChildTransfer, CloseTransfer};
+use temporal_history::error::Error;
 use temporal_history::queues::{
-    DlqOptions, DlqWriter, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions,
-    PriorityAssigner, QueueContext, QueueEngineFactory, QueueOptions, Rescheduler, TaskError,
-    ThrottleState,
+    Executable, ExecuteResponse, Executor, QueueEngineFactory, TaskError,
 };
-use temporal_history::scheduler::{FifoScheduler, Priority};
 use temporal_history::shard::{EngineFactory, ShardContext};
-use temporal_history::tasks::{CategoryType, TaskKind};
+use temporal_history::tasks::TaskKind;
 
-pub type Workers = FifoScheduler<dyn Executable>;
+use super::dispatch;
+use super::queues::Host;
+use super::schedulers::Schedulers;
 
 struct Transfer {
     shard: Weak<dyn ShardContext>,
@@ -34,12 +31,12 @@ impl Transfer {
             TaskKind::Workflow { .. }
                 | TaskKind::StartChildExecution { .. }
                 | TaskKind::Activity { .. }
-                | TaskKind::CloseExecution {
-                    delete_after_close: false,
-                    ..
-                }
+                | TaskKind::CloseExecution { .. }
+                | TaskKind::CancelExecution { .. }
+                | TaskKind::SignalExecution { .. }
+                | TaskKind::DeleteExecution { .. }
         ) {
-            return Err(TaskError::DependencyNotCompleted);
+            return Err(Error::NotPorted("transfer task kind").into());
         }
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
         let engine = shard.engine().await?;
@@ -72,7 +69,39 @@ impl Transfer {
             }
             return Ok(());
         }
-        if matches!(task.kind, TaskKind::CloseExecution { .. }) {
+        if matches!(task.kind, TaskKind::CancelExecution { .. }) {
+            if let Some(transfer) = api.prepare_cancel_transfer(task).await? {
+                let request = tonic::Request::new(transfer.request.clone());
+                let answer = self
+                    .history
+                    .request_cancel_workflow_execution(request)
+                    .await;
+                let answer = answer.map(drop).map_err(ServiceError::from);
+                api.finish_cancel(task, transfer, answer).await?;
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::SignalExecution { .. }) {
+            if let Some(transfer) = api.prepare_signal_transfer(task).await? {
+                let request = tonic::Request::new(transfer.request.clone());
+                let answer = self.history.signal_workflow_execution(request).await;
+                let answer = answer.map(drop).map_err(ServiceError::from);
+                if api.finish_signal(task, &transfer, answer).await? {
+                    self.history
+                        .remove_signal_mutable_state(tonic::Request::new(transfer.forget_request()))
+                        .await
+                        .map_err(ServiceError::from)?;
+                }
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::DeleteExecution { .. }) {
+            return api.delete_execution(task, true).await;
+        }
+        if let TaskKind::CloseExecution {
+            delete_after_close, ..
+        } = task.kind
+        {
             for action in api.prepare_parent_notification(task).await? {
                 let result = match action {
                     CloseTransfer::Notify(req) => self
@@ -97,22 +126,19 @@ impl Transfer {
                     Err(status) => return Err(ServiceError::from(status).into()),
                 }
             }
+            if delete_after_close {
+                return api.delete_execution(task, false).await;
+            }
             return Ok(());
         }
         if matches!(task.kind, TaskKind::Activity { .. }) {
             if let Some(request) = api.prepare_activity_transfer(task).await? {
-                self.matching
-                    .add_activity_task(tonic::Request::new(request))
-                    .await
-                    .map_err(ServiceError::from)?;
+                dispatch::activity_task(api, self.matching.as_ref(), request).await?;
             }
             return Ok(());
         }
         if let Some(request) = api.prepare_workflow_transfer(task).await? {
-            self.matching
-                .add_workflow_task(tonic::Request::new(request))
-                .await
-                .map_err(ServiceError::from)?;
+            dispatch::workflow_task(api, self.matching.as_ref(), request).await?;
         }
         Ok(())
     }
@@ -129,84 +155,22 @@ impl Executor for Transfer {
     }
 }
 
+/// Creates the queues of each shard. The caller starts and stops the schedulers.
 pub fn build(
     shared: &Shared,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
-) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
+) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let history = shared.clients.history();
-    let workers = Arc::new(Workers::new(
-        1024,
-        keys::TRANSFER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(&shared.dynamic_config),
-    ));
-    let scheduler = workers.clone();
-    let settings = keys::TASK_THROTTLE_CONTROLLER.get(&shared.dynamic_config);
-    let throttle = Arc::new(ThrottleState::new(
-        Arc::new(move || settings.get()),
-        Arc::new(RealTimeSource),
-        shared.metrics.clone(),
-    ));
-    let writer = Arc::new(DlqWriter::new(
-        shared
-            .persistence
-            .history_task_queue_manager()
-            .map_err(|e| e.to_string())?,
-        shared.namespaces.clone(),
-        Arc::new(()),
-        shared.metrics.clone(),
-    ));
+    let host = Host::new(shared)?;
+    let schedulers = host.schedulers.clone();
     let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
-        let services = shard.services();
-        let time = services.time_source.clone();
-        let metrics = services.metrics.clone();
-        let (monitor, _) = Monitor::new(
-            CategoryType::Immediate,
-            time.clone(),
-            metrics.clone(),
-            MonitorOptions {
-                pending_tasks_critical_count: Arc::new(|| 0),
-                reader_stuck_critical_attempts: Arc::new(|| 0),
-                reader_stuck_shadow_mode: Arc::new(|| false),
-                slice_count_critical_threshold: Arc::new(|| 0),
-            },
-        );
-        let context = Arc::new(QueueContext {
-            executor: Arc::new(Transfer {
-                shard: Arc::downgrade(shard),
-                matching: matching.clone(),
-                history: history.clone(),
-            }),
-            scheduler: scheduler.clone(),
-            rescheduler: Arc::new(Rescheduler::new(
-                scheduler.clone(),
-                time.clone(),
-                metrics.clone(),
-                throttle.clone(),
-            )),
-            priorities: PriorityAssigner::Fixed(Priority::High),
-            time,
-            metrics,
-            namespaces: services.namespaces.clone(),
-            clusters: services.clusters.clone(),
-            names: Arc::new(()),
-            throttle: throttle.clone(),
-            dlq: DlqOptions {
-                writer: writer.clone(),
-                enabled: Arc::new(|| false),
-                max_unexpected_attempts: Arc::new(|| 10),
-                internal_errors: Arc::new(|| false),
-                rules: Default::default(),
-            },
+        let transfer = Arc::new(Transfer {
+            shard: Arc::downgrade(shard),
+            matching: matching.clone(),
+            history: history.clone(),
         });
-        let transfer = QueueOptions {
-            context,
-            monitor: Arc::new(monitor),
-            batch_size: 100.try_into().unwrap(),
-            max_pending: 2048.try_into().unwrap(),
-            poll_interval: Duration::from_secs(1),
-            compact: true,
-        };
-        super::background::queues(shard, transfer, visibility.clone())
+        super::background::queues(&host, shard, transfer, matching.clone(), visibility.clone())
     });
-    Ok((workers, Arc::new(factory)))
+    Ok((schedulers, Arc::new(factory)))
 }
