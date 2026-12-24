@@ -1,0 +1,31 @@
+# History shard ownership
+
+The controller in `rust/crates/temporal-history/src/shard` takes a membership resolver and a
+factory. A concrete history engine must implement `EngineFactory` and `Engine` before the service
+can run. The tests use an in-memory store that can lose responses, delay writes and transfer the
+lease to another host. They do not establish that a Rust history server can replace Go yet.
+
+## What the range ID guarantees
+
+A shard can reserve task IDs only after it updates the range ID in storage. The range ID fences
+old writers even while the previous owner still thinks it owns the shard. A write whose result
+is unknown keeps its lower bound on reads until the range changes. A second request may fail
+while the shard is acquiring, or wait behind the renewal and then use the new range.
+
+Timer reads have a second boundary. The next owner resumes at the highest **persisted** scheduled
+queue cursor. An unpersisted watermark seen by the previous host is local to it. In particular,
+that host can still compute a new watermark after losing its lease. The race test checks for
+late tasks from ranges up to the reader's range. A separate handoff test saves a timer cursor
+and moves the shard to a host with an earlier clock, then checks where its first timer lands.
+
+## Comparing Go and Rust
+
+Go's `taskKeyManager.getExclusiveReaderHighWatermark` advances the shared minimum scheduled
+time for every queue, including immediate queues. Polling the transfer queue can therefore
+change when a timer fires. The shift is applied before truncating to milliseconds.
+
+`shard-compat.yml` overlays `evals/shard/testdata/task_keys_test.go` into Go's shard package.
+It feeds the Rust test `compare_go_task_keys` 10,000 operations with a changing clock. The test
+checks IDs, visibility timestamps and reader watermarks before and after completion. It is
+ignored in a plain Rust run because the Go vectors are generated on the Actions runner.
+The comparison uses one category per write since Go map iteration can reorder categories.

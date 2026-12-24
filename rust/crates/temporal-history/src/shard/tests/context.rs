@@ -961,6 +961,32 @@ fn set_acks(shard: &ShardImpl, acks: impl IntoIterator<Item = (Category, Key)>) 
     shard.state().info.queue_states = states.collect();
 }
 
+/// A replacement host with a slower clock must not insert a timer behind the cursor
+/// persisted by the previous owner.
+#[tokio::test(start_paused = true)]
+async fn new_owner_respects_persisted_timer_cursor() {
+    let host = Host::new().await;
+    let first = host.shard().await;
+    host.time.advance(Duration::HOUR);
+    let cursor = first.queue_exclusive_high_read_watermark(Category::TIMER);
+    first
+        .set_queue_state(Category::TIMER, 1, ack_state(cursor))
+        .await
+        .unwrap();
+    let next = Host::with(host.store.clone(), |_| {}).await;
+    let second = next.start_shard("replacement");
+    second.engine().await.unwrap();
+    assert!(second.range_id() > first.range_id());
+    assert_eq!(second.queue_state(Category::TIMER), Some(ack_state(cursor)));
+    second
+        .add_tasks(add_request([timer_task(start_time())]))
+        .await
+        .unwrap();
+    let timers = host.store.keys(Category::TIMER);
+    assert_eq!(timers.len(), 1);
+    assert!(timers[0].fire_time > cursor.fire_time);
+}
+
 struct InfoTest {
     host: Host,
     shard: Arc<ShardImpl>,
