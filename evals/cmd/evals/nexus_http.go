@@ -215,7 +215,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	want, err := pending[0].complete(ctx, wf, ns, true)
+	want, err := completeHTTPBatch(ctx, wf, ns, pending, 0)
 	if err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	}); err != nil {
 		return err
 	}
-	got, err := pending[1].complete(ctx, reconnected.WorkflowService(), ns, false)
+	got, err := completeHTTPBatch(ctx, reconnected.WorkflowService(), ns, pending, 1)
 	if err != nil {
 		return err
 	}
