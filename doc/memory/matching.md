@@ -341,3 +341,11 @@ Use the worker deployment registration adapter for counts. Physical queues
 keep V2 redirects on the source build's backlog and unpinned deployment work
 on the default backlog. Re-read routing data when dispatching persisted work.
 The registration workflow still needs the relevant History and worker RPCs.
+
+### Query and Nexus dispatch
+
+worker/m4-query keeps pending responses under namespace plus task UUID and
+removes them when either RPC finishes or is cancelled. Query polls fetch
+mutable state and omit replay history only for a matching sticky queue.
+Nexus task dispatch reserves the Go return buffer and sends both timeout
+header spellings to workers. This does not implement Nexus endpoint CRUD.

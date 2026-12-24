@@ -51,6 +51,7 @@ pub struct Engine {
     stopping: TaskTracker,
     pub polls: Mutex<HashMap<String, CancellationToken>>,
     pub(crate) queries:crate::pending::Pending<temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse>,
+    pub(crate) nexus:crate::pending::Pending<temporal_proto::temporal::server::api::matchingservice::v1::DispatchNexusTaskResponse>,
     loaded: AtomicI64,
 }
 
@@ -61,7 +62,7 @@ impl Engine {
         let readiness = Readiness::new(services.queues.time.clone(), Arc::new(RemoteSlots), fc::Config::new(&config));
         Arc::new(Self {
             services, partitions, config, readiness, stopping: TaskTracker::new(),
-            queries: Default::default(), polls: Mutex::default(), loaded: AtomicI64::new(0),
+            nexus:Default::default(), queries: Default::default(), polls: Mutex::default(), loaded: AtomicI64::new(0),
         })
     }
 

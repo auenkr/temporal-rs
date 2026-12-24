@@ -38,6 +38,7 @@ pub mod poll;
 pub mod poller_history;
 pub mod queue_key;
 mod pending;
+mod nexus;
 mod query;
 pub mod rate_limits;
 pub mod scale_manager;

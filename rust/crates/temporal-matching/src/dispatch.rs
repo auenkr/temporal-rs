@@ -13,6 +13,7 @@ use crate::task::{Task, DropReason};
 use crate::lock;
 
 pub enum Poll {
+    Nexus,
     Workflow(workflow::PollWorkflowTaskQueueRequest),
     Activity(workflow::PollActivityTaskQueueRequest),
 }
@@ -79,6 +80,14 @@ impl Engine {
                 Some(PollMatch::Task(matched)) => matched,
             };
             let task = matched.task().clone();
+            if let crate::task::Payload::Nexus(nexus)=&task.payload {
+                matched.finish(Ok(()));
+                let mut response=crate::nexus::poll_response(nexus,&p);
+                if let Some(r)=response.response.as_mut(){
+                    r.poller_scaling_decision=q.poller_scaling_decision(start,task.as_ref().into()).await;
+                }
+                return Ok(Some(StartedTask::Nexus(Box::new(response))));
+            }
             if let crate::task::Payload::Query(query)=&task.payload {
                 matched.finish(Ok(()));
                 match self.query_poll(query,&p,&call).await {
@@ -102,6 +111,7 @@ impl Engine {
             } else { vec![] };
             let history = &self.services.history;
             let result = match &poll {
+                Poll::Nexus=>Err(Error::internal("unexpected event on Nexus queue")),
                 Poll::Workflow(request) => history.start_workflow(&task,request.clone(),refs,call.deadline).await.map(|mut r| {
                     r.backlog_count_hint = q.backlog_count_hint();
                     StartedTask::Workflow(Box::new(r))

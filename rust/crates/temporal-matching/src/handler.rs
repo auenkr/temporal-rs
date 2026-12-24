@@ -52,6 +52,44 @@ fn partitions(
 
 #[tonic::async_trait]
 impl MatchingService for Handler {
+    async fn dispatch_nexus_task(&self,request:Request<DispatchNexusTaskRequest>)->Result<Response<DispatchNexusTaskResponse>,Status>{
+        let (headers,_,r)=request.into_parts();
+        scope::scope(headers,async {Ok(Response::new(self.engine.dispatch_nexus(r,context()).await?))}).await
+    }
+
+    async fn poll_nexus_task_queue(&self,request:Request<PollNexusTaskQueueRequest>)->Result<Response<PollNexusTaskQueueResponse>,Status>{
+        let (headers,_,r)=request.into_parts();
+        scope::scope(headers,async {
+            let poll=r.request.ok_or_else(||Status::invalid_argument("missing Nexus poll"))?;
+            let p=Partition::from_proto(poll.task_queue.as_ref().ok_or_else(||Status::invalid_argument("missing Nexus task queue"))?,&r.namespace_id,TaskQueueType::Nexus as i32)?;
+            let meta=PollMetadata{
+                poller_id:r.poller_id,identity:poll.identity,conditions:r.conditions,forwarded_from:r.forwarded_source,
+                worker_instance_key:poll.worker_instance_key,worker_version_capabilities:poll.worker_version_capabilities,
+                deployment_options:poll.deployment_options,..Default::default()
+            };
+            match self.engine.poll(p,meta,Poll::Nexus,context()).await?{
+                Some(StartedTask::Nexus(response))=>Ok(Response::new(*response)),
+                None=>Ok(Response::new(Default::default())),
+                _=>Err(Status::internal("wrong forwarded task type")),
+            }
+        }).await
+    }
+
+    async fn respond_nexus_task_completed(&self,request:Request<RespondNexusTaskCompletedRequest>)->Result<Response<RespondNexusTaskCompletedResponse>,Status>{
+        let r=request.into_inner();
+        let response=r.request.and_then(|r|r.response).ok_or_else(||Status::invalid_argument("missing Nexus response"))?;
+        self.engine.nexus.deliver(&r.namespace_id,&r.task_id,Ok(DispatchNexusTaskResponse{outcome:Some(dispatch_nexus_task_response::Outcome::Response(response))}))?;
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn respond_nexus_task_failed(&self,request:Request<RespondNexusTaskFailedRequest>)->Result<Response<RespondNexusTaskFailedResponse>,Status>{
+        use dispatch_nexus_task_response::Outcome;
+        let r=request.into_inner();
+        let failure=r.request.ok_or_else(||Status::invalid_argument("missing Nexus failure"))?;
+        let outcome=failure.error.map(Outcome::HandlerError).or_else(||failure.failure.map(Outcome::Failure)).ok_or_else(||Status::invalid_argument("missing Nexus error or failure"))?;
+        self.engine.nexus.deliver(&r.namespace_id,&r.task_id,Ok(DispatchNexusTaskResponse{outcome:Some(outcome)}))?;
+        Ok(Response::new(Default::default()))
+    }
     async fn query_workflow(&self,request:Request<QueryWorkflowRequest>)->Result<Response<QueryWorkflowResponse>,Status>{
         let (headers,_,r)=request.into_parts();
         scope::scope(headers,async { Ok(Response::new(self.engine.query(r,context()).await?)) }).await
