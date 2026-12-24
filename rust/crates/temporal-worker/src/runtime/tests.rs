@@ -97,6 +97,80 @@ impl ServiceResolver for Ring {
 
 struct Runtime(mpsc::UnboundedSender<&'static str>);
 
+struct FailingRuntime {
+    attempts: mpsc::UnboundedSender<usize>,
+    count: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl NamespaceRuntime for FailingRuntime {
+    fn components(&self, _: &Namespace) -> Vec<&'static str> {
+        vec!["deployment"]
+    }
+
+    async fn run(
+        &self,
+        _: Arc<Namespace>,
+        _: Vec<&'static str>,
+        _: WorkerPlan,
+        _: CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        let attempt = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.attempts.send(attempt).unwrap();
+        Err(match attempt {
+            0 => RuntimeError::Start("cannot describe namespace".into()),
+            1 => RuntimeError::NamespaceNotFound("not propagated".into()),
+            _ => RuntimeError::Fatal("client version unsupported".into()),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_start_and_namespace_errors_but_stops_after_fatal_error() {
+    let registry = Registry::new(
+        Arc::new(Namespaces),
+        "active",
+        Property::fixed(go::Duration::HOUR),
+        Property::fixed(false),
+        &Handler::noop(),
+    );
+    registry.start().await.unwrap();
+    let config = Collection::noop();
+    config.start();
+    let ring = Arc::new(Ring::default());
+    let local = HostInfo::new("local", Default::default());
+    *ring.owner.lock().unwrap() = Some(local.clone());
+    let (tx, mut attempts) = mpsc::unbounded_channel();
+    let manager = NamespaceManager {
+        registry: registry.clone(),
+        resolver: ring,
+        host: local,
+        hostname: "node".into(),
+        cluster: "active".into(),
+        config: config.clone(),
+        runtime: Arc::new(FailingRuntime {
+            attempts: tx,
+            count: Default::default(),
+        }),
+    };
+    // A second reservation would take much longer than the test timeout.
+    let limiter = DynamicRateLimiter::outgoing(|| 0.01);
+    let signal = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let check = async {
+        for n in 0..3 {
+            assert_eq!(attempts.recv().await, Some(n));
+        }
+        assert!(tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await.is_err());
+        stop.cancel();
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(manager.manage("id", &signal, &stop, &limiter), check);
+    }).await.unwrap();
+    registry.stop();
+    config.stop();
+}
+
 #[async_trait]
 impl NamespaceRuntime for Runtime {
     fn components(&self, _: &Namespace) -> Vec<&'static str> {
