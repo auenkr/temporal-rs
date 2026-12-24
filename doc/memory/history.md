@@ -793,3 +793,15 @@ as in Go transfer_queue_active_task_executor.applyParentClosePolicy. Retry of
 the first task after parent closure must still schedule a started abandoned child.
 History releases its lease before dispatching close RPCs. Failure with a retry
 policy, reset redirection and legacy name-only child namespaces remain unsupported.
+
+Focused restart run 51525364650 at 4342a439 passed all four actual service
+restarts once per selection, including the Go worker batcher with Rust History.
+51521398131 job 159225835809 at be6c276 passed signal, timer, cancellation
+and timeout/visibility twice per selection. A direct replay reused event 3
+and rejected competing request IDs. A stale completion returned NotFound
+and only the second attempt closed the run. Callback guard 51520847487 on
+e1ab31c saw 3 CHASM rows unchanged on Rust refusal, invocation transition 3
+offset 1 verified at delivery, and five ordered events reread after Go close.
+The fake shard store must apply row mutations on writes. Otherwise a duplicate
+activity completion evicts the lease and the next transfer reads the initial
+snapshot, as seen in job 159225559310.
