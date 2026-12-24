@@ -735,3 +735,99 @@ async fn auto_reset_without_a_bad_binary_leaves_the_current_run_alone() {
     run.api.auto_reset(&task).await.unwrap();
     assert_eq!(run.events().await, closed);
 }
+
+#[tokio::test(start_paused = true)]
+async fn activity_slots_survive_duplicate_start_and_release_retry() {
+    use temporal_proto::temporal::server::api::enums::v1::LimiterType;
+    use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
+
+    let run = Run::start(|_| {}).await;
+    run.complete_task(Attributes::ScheduleActivityTaskCommandAttributes(
+        ScheduleActivityTaskCommandAttributes {
+            activity_id: "a".into(),
+            activity_type: Some(ActivityType {
+                name: "echo".into(),
+            }),
+            schedule_to_close_timeout: seconds(20),
+            start_to_close_timeout: seconds(10),
+            ..Default::default()
+        },
+    ))
+    .await;
+    let task = run.task(Category::TRANSFER, |kind| {
+        matches!(kind, TaskKind::Activity { .. })
+    });
+    let dispatch = run
+        .api
+        .prepare_activity_transfer(&task)
+        .await
+        .unwrap()
+        .unwrap();
+    let limiter = LimiterRef {
+        limiter_type: LimiterType::Concurrency as i32,
+        key: "capacity".into(),
+        slot_id: "original".into(),
+    };
+    let mut start = api::RecordActivityTaskStartedRequest {
+        namespace_id: LOCAL_NS.into(),
+        workflow_execution: Some(run.execution.clone()),
+        scheduled_event_id: dispatch.scheduled_event_id,
+        stamp: dispatch.stamp,
+        request_id: "poll".into(),
+        poll_request: Some(frontend::PollActivityTaskQueueRequest {
+            task_queue: dispatch.task_queue,
+            identity: "worker".into(),
+            ..Default::default()
+        }),
+        limiters: vec![limiter.clone()],
+        ..Default::default()
+    };
+    run.api
+        .record_activity_task_started(start.clone())
+        .await
+        .unwrap();
+    start.limiters[0].slot_id = "duplicate".into();
+    run.api.record_activity_task_started(start).await.unwrap();
+    run.api
+        .delete_workflow_execution(api::DeleteWorkflowExecutionRequest {
+            namespace_id: LOCAL_NS.into(),
+            workflow_execution: Some(run.execution.clone()),
+            closed_workflow_only: false,
+        })
+        .await
+        .unwrap();
+
+    let releases: Vec<_> = run
+        .host
+        .store
+        .tasks(Category::TRANSFER)
+        .into_iter()
+        .filter_map(|task| {
+            if let TaskKind::ReleaseLimiter { limiters } = task.kind {
+                Some(limiters)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(releases, [vec![limiter]]);
+    let requests = Mutex::new(Vec::new());
+    let attempt = || {
+        crate::queues::release_limiters(LOCAL_NS, &releases[0], |request| {
+            let mut calls = lock(&requests);
+            calls.push(request);
+            std::future::ready(if calls.len() == 1 {
+                Err(ServiceError::unavailable("lost reply"))
+            } else {
+                Ok(())
+            })
+        })
+    };
+    let error = attempt().await.unwrap_err();
+    assert!(!error.ends_task() && !error.is_terminal());
+    attempt().await.unwrap();
+    let calls = lock(&requests);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[1].release_slots, ["original"]);
+}

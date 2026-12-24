@@ -327,10 +327,10 @@ report errors in input order. An unknown limiter type is terminal. With multiple
 ordinary RPC failures Rust retains the first service error code and joins the
 messages. Go errors.Join can expose every underlying error type.
 
-The Rust host does not serve the CHASM concurrency component yet. A Go owner
-can serve these requests. An Unimplemented response on any release preserves
-the transfer for DLQ redrive, even when dropping other terminal errors is enabled.
-Do not assume that a successful outbound comparison covers a Rust limiter owner.
+Rust hosts with M1 concurrency support serve Batch and Wait. The release
+transfer still handles older owners without that service. An Unimplemented
+response preserves the task for redrive even if ordinary terminal errors
+would otherwise be dropped. See [limiter dispatch](history-limiter-dispatch.md).
 
 ResetWorkflow reads the current pointer for closed runs, ignores superseded
 runs and pending children, checks the global namespace start version, and

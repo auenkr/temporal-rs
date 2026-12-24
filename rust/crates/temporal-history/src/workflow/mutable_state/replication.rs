@@ -1,6 +1,5 @@
 //! The tasks that the end of a transaction adds, most of them for other clusters.
 
-use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_proto::temporal::server::api::enums::v1::{
     TaskPriority, TaskType, WorkflowExecutionState as State,
 };
@@ -207,7 +206,7 @@ impl MutableState {
         let first = all.next();
         let last = all.next_back().or(first);
         let task = SyncVersionedTransition {
-            archetype_id: workflow_archetype_id(),
+            archetype_id: self.root_archetype(),
             priority: TaskPriority::High,
             target_clusters: Vec::new(),
             versioned_transition: Some(transition),

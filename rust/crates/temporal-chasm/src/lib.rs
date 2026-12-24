@@ -6,6 +6,7 @@ pub mod backend;
 pub mod callback;
 pub mod component;
 pub mod component_ref;
+pub mod concurrency;
 pub mod context;
 pub mod hsm;
 pub mod live;

@@ -3532,6 +3532,7 @@ dependencies = [
  "temporal-proto",
  "temporal-searchattribute",
  "temporal-sqlparser",
+ "temporal-streambatcher",
  "temporal-validation",
  "temporal-worker-versioning",
  "thiserror",
