@@ -24,11 +24,13 @@ pub(super) struct Histogram {
     sum: AtomicU64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Kind {
     Counter,
     Gauge,
     Histogram,
+    /// A histogram that Tally does not count as one.
+    Timer,
 }
 
 impl Kind {
@@ -36,7 +38,7 @@ impl Kind {
         match self {
             Self::Counter => "counter",
             Self::Gauge => "gauge",
-            Self::Histogram => "histogram",
+            Self::Histogram | Self::Timer => "histogram",
         }
     }
 }
@@ -92,7 +94,7 @@ impl Series {
                 bits: AtomicU64::new(0f64.to_bits()),
                 updated: AtomicBool::new(false),
             },
-            Kind::Histogram => Self::Histogram(Histogram::new(bounds.clone())),
+            Kind::Histogram | Kind::Timer => Self::Histogram(Histogram::new(bounds.clone())),
         }
     }
 
@@ -127,7 +129,10 @@ pub(super) struct Family {
 
 /// Why a recording was dropped.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Conflict;
+pub(super) struct Conflict {
+    /// Whether this metric had no conflict with these tags before.
+    pub first: bool,
+}
 
 /// Time series grouped by metric name.
 #[derive(Default)]
@@ -136,6 +141,8 @@ pub(super) struct Registry {
     /// registry demands. OpenTelemetry allows varying labels.
     fixed_labels: bool,
     families: RwLock<BTreeMap<String, Family>>,
+    /// What was dropped, to report it once. Go keeps a metric that does nothing instead.
+    conflicts: RwLock<HashSet<(Kind, String, TagSet)>>,
 }
 
 impl Registry {
@@ -143,6 +150,7 @@ impl Registry {
         Self {
             fixed_labels,
             families: RwLock::default(),
+            conflicts: RwLock::default(),
         }
     }
 
@@ -157,7 +165,7 @@ impl Registry {
         {
             let families = self.families.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(family) = families.get(name) {
-                self.check(family, kind, tags)?;
+                self.check(name, family, kind, tags)?;
                 if let Some(series) = family.series.get(tags) {
                     return Ok(series.clone());
                 }
@@ -167,17 +175,13 @@ impl Registry {
             .families
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if !families.contains_key(name) {
-            let family = Family {
-                kind,
-                help: help(),
-                label_names: tags.keys().map(|k| k.to_string()).collect(),
-                series: HashMap::new(),
-            };
-            families.insert(name.to_owned(), family);
-        }
-        let family = families.get_mut(name).ok_or(Conflict)?;
-        self.check(family, kind, tags)?;
+        let family = families.entry(name.to_owned()).or_insert_with(|| Family {
+            kind,
+            help: help(),
+            label_names: tags.keys().map(|k| k.to_string()).collect(),
+            series: HashMap::new(),
+        });
+        self.check(name, family, kind, tags)?;
         Ok(family
             .series
             .entry(tags.clone())
@@ -185,7 +189,13 @@ impl Registry {
             .clone())
     }
 
-    fn check(&self, family: &Family, kind: Kind, tags: &TagSet) -> Result<(), Conflict> {
+    fn check(
+        &self,
+        name: &str,
+        family: &Family,
+        kind: Kind,
+        tags: &TagSet,
+    ) -> Result<(), Conflict> {
         let same_labels = || {
             family
                 .label_names
@@ -193,10 +203,22 @@ impl Registry {
                 .map(String::as_str)
                 .eq(tags.keys().map(|k| &**k))
         };
-        if family.kind != kind || (self.fixed_labels && !same_labels()) {
-            return Err(Conflict);
+        if family.kind.name() == kind.name() && (!self.fixed_labels || same_labels()) {
+            return Ok(());
         }
-        Ok(())
+        let key = (kind, name.to_owned(), tags.clone());
+        let known = self
+            .conflicts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key);
+        let first = !known
+            && self
+                .conflicts
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key);
+        Err(Conflict { first })
     }
 
     pub fn for_each(&self, mut f: impl FnMut(&str, &Family)) {
@@ -206,15 +228,26 @@ impl Registry {
         }
     }
 
-    /// Numbers of counters, gauges, histograms and distinct tag sets, as Tally reports them.
+    /// Numbers of counters, gauges, histograms and distinct tag sets. Tally's numbers can be
+    /// higher: it counts tag sets that need sanitizing up to once per shard and spelling, and those
+    /// that are not used for a metric.
     pub fn cardinality(&self) -> [usize; 4] {
         let mut result = [0; 4];
         let mut scopes = HashSet::new();
+        let conflicts = self
+            .conflicts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (kind, _, tags) in conflicts.iter() {
+            result[*kind as usize] += 1;
+            scopes.insert(tags.clone());
+        }
+        drop(conflicts);
         self.for_each(|_, family| {
             result[family.kind as usize] += family.series.len();
             scopes.extend(family.series.keys().cloned());
         });
-        // The root scope always exists.
+        // Replaces the number of timers, which Tally does not report. The root always exists.
         result[3] = scopes.len() + 1;
         result
     }

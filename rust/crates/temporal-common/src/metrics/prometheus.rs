@@ -160,15 +160,15 @@ impl Prometheus {
             .series(&name, kind, help, bounds.unwrap_or(&none), &labels)
         {
             Ok(series) => f(&series),
-            Err(Conflict) => {
+            Err(Conflict { first: false }) => {}
+            Err(Conflict { first: true }) => {
                 tracing::error!(
                     error =
                         format!("metric {name} was first recorded with different labels or type"),
                     "error in prometheus reporter"
                 );
-                if metric.name != CONFLICTS {
-                    self.count_conflicts(1);
-                }
+                // Does not recurse further: `new` has registered the counter with these labels.
+                self.count_conflicts(1);
             }
         }
     }
@@ -180,10 +180,7 @@ impl Prometheus {
                 .series
                 .iter()
                 .map(|(tags, series)| {
-                    let labels = tags
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.clone()))
-                        .collect();
+                    let labels = tags.iter().map(|(k, v)| (escape(k), v.clone())).collect();
                     let sample = match &**series {
                         Series::Counter(total) => Sample::Value(
                             total.load(std::sync::atomic::Ordering::Relaxed) as i64 as f64,
@@ -275,18 +272,9 @@ pub(super) fn tally_cardinality(registry: &Registry) -> [(&'static str, f64); 4]
     ]
 }
 
+/// Names are escaped only when they are written, so that two labels can get the same name, as in Go.
 fn otel_labels(tags: &TagSet) -> TagSet {
-    let mut labels: BTreeMap<Cow<'static, str>, Vec<&str>> = BTreeMap::new();
-    for (k, v) in tags {
-        labels.entry(Cow::Owned(escape(k))).or_default().push(v);
-    }
-    let mut labels: TagSet = labels
-        .into_iter()
-        .map(|(k, mut v)| {
-            v.sort_unstable();
-            (k, v.join(";"))
-        })
-        .collect();
+    let mut labels = tags.clone();
     labels.insert(Cow::Borrowed("otel_scope_name"), "temporal".into());
     labels.insert(Cow::Borrowed("otel_scope_version"), String::new());
     labels
@@ -363,7 +351,7 @@ impl Recorder for Prometheus {
             _ if matches!(self.flavor, Flavor::Tally { .. }) => unit,
             defined => defined,
         };
-        self.record(metric, Kind::Histogram, unit, tags, |s| {
+        self.record(metric, Kind::Timer, unit, tags, |s| {
             if let Some(h) = s.histogram() {
                 h.observe(value, |_| value);
             }
