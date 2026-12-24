@@ -591,3 +591,20 @@ matching=go worker=go and workflow_complete passed once on each side.
 The case verified SDK input/result and the five history events. This run
 used upstream h2. Keep M5's experimental authority changes and probe in the
 separate integration experiment until independently required.
+### Go workflow CHASM handoff
+
+History keeps persistence-manager CHASM nodes (Stored metadata and opaque
+data) in MutableState. Ordinary updates leave their upsert/delete sets empty.
+Snapshots and to_record carry the map, and checksums include sorted paths.
+An empty map or a single default workflow root with absent or zero-length
+state can close a transaction. Child nodes, unknown metadata, other types,
+tasks or nonempty state require the runtime and block both close paths
+before Lease::persist calls the shard. State sync with local nodes is
+also blocked. Never clear the node map to bypass this guard.
+
+The history_handoff dispatch option runs repeated workflow_complete cases,
+then restarts the selected History binary and swaps to Go on the same DB.
+It checks process identity, membership removal, the persisted shard range,
+node counts and direct paginated reads. A second workflow starts in Go on a
+fresh queue with no worker until takeover. Its persisted CHASM node count
+is measured, never normalized. The default production matrix remains full.
