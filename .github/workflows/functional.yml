@@ -13,6 +13,11 @@ on:
       go_run:
         description: ID of a run whose results of the Go services are used again
         default: ''
+      tests:
+        description: Run only the tests that match, as in go test -run
+        default: ''
+      log_level:
+        default: warn
 
 permissions:
   contents: read
@@ -74,22 +79,7 @@ jobs:
       max-parallel: 6
       matrix:
         matching: ${{ fromJSON(inputs.go_run && '["rust"]' || '["go", "rust"]') }}
-        group: [task-queue, priority, versioning, versioning-old, deployment, nexus, session]
-        include:
-          - group: task-queue
-            run: ^Test(TaskQueueSuite|TaskQueueStats_Pri_Suite|StickyTqTestSuite|PollerScalingFunctionalSuite|PartitionScalingSuite|FlowControlTestSuite|DescribeTestSuite|QueryWorkflowSuite|EagerActivityDispatchSuite|WorkerRegistryTestSuite|WorkerHeartbeatDescribeWorker)$
-          - group: priority
-            run: ^Test(PrioritySuite|FairnessSuite)$
-          - group: versioning
-            run: ^TestVersioning3
-          - group: versioning-old
-            run: ^TestVersioningFunctionalSuite$
-          - group: deployment
-            run: ^Test(WorkerDeploymentSuite|DeploymentVersionSuite)$
-          - group: nexus
-            run: ^TestNexus
-          - group: session
-            run: ^Test.*Session
+        group: ${{ fromJSON(inputs.tests && '["custom"]' || '["task-queue", "priority", "versioning", "versioning-old", "deployment", "nexus", "session"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,17 +98,28 @@ jobs:
       - name: Test
         working-directory: go/tests
         env:
-          TESTS: ${{ matrix.run }}
+          GROUP: ${{ matrix.group }}
+          CUSTOM_TESTS: ${{ inputs.tests }}
           TEMPORAL_TEST_EXTERNAL_SERVICES: ${{ matrix.matching == 'rust' && env.SERVICES || '' }}
-          TEMPORAL_TEST_LOG_LEVEL: warn
+          TEMPORAL_TEST_LOG_LEVEL: ${{ inputs.log_level || 'warn' }}
         run: |
+          case "$GROUP" in
+            task-queue) tests='^Test(TaskQueueSuite|TaskQueueStats_Pri_Suite|StickyTqTestSuite|PollerScalingFunctionalSuite|PartitionScalingSuite|FlowControlTestSuite|DescribeTestSuite|QueryWorkflowSuite|EagerActivityDispatchSuite|WorkerRegistryTestSuite|WorkerHeartbeatDescribeWorker)$' ;;
+            priority) tests='^Test(PrioritySuite|FairnessSuite)$' ;;
+            versioning) tests='^TestVersioning3' ;;
+            versioning-old) tests='^TestVersioningFunctionalSuite$' ;;
+            deployment) tests='^Test(WorkerDeploymentSuite|DeploymentVersionSuite)$' ;;
+            nexus) tests='^TestNexus' ;;
+            session) tests='^Test.*Session' ;;
+            custom) tests="$CUSTOM_TESTS" ;;
+          esac
           logs="$RUNNER_TEMP/logs"
           mkdir -p "$logs/external"
           chmod +x "$RUNNER_TEMP"/bin/*
           export TEMPORAL_TEST_EXTERNAL_SERVER="$RUNNER_TEMP/bin/functional_host"
           export TEMPORAL_TEST_EXTERNAL_LOGS="$logs/external"
           status=0
-          "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m -test.run "$TESTS" \
+          "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m -test.run "$tests" \
             -persistenceType=sql -persistenceDriver=postgres12 > "$logs/output.txt" 2>&1 || status=$?
           go tool test2json -t < "$logs/output.txt" > "$logs/results.jsonl"
           grep -aE '^\S?\s*--- (FAIL|SKIP)|^panic:|^FAIL|^ok|^PASS' "$logs/output.txt" | head -300 || true
