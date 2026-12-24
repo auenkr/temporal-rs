@@ -11,7 +11,9 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
@@ -87,6 +89,10 @@ func ConcurrencySlots(original string) Scenario {
 			return err
 		}
 		id, key, slot := ns.GetNamespaceInfo().GetId(), uuid.NewString(), uuid.NewString()
+		_, missing := applySlots(ctx, &slotBatch{NamespaceId: id, Key: key, ReleaseSlots: []string{slot}})
+		if status.Code(missing) != codes.NotFound || status.Convert(missing).Message() != "concurrency_limiter not found for ID: "+key {
+			return fmt.Errorf("expected a missing limiter on release, got %v", missing)
+		}
 		if err := ReserveAndCommitSlot(ctx, id, key, slot, nil); err != nil {
 			return err
 		}

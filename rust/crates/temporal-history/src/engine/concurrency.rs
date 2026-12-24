@@ -77,6 +77,9 @@ impl WorkflowApi {
                     },
                 ))
             }
+            Err(Error::Persistence(PersistenceError::NotFound(_))) => Err(Error::not_found(
+                format!("concurrency_limiter not found for ID: {key}"),
+            )),
             Err(error) => Err(error),
         }
     }

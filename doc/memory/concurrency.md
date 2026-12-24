@@ -1,0 +1,27 @@
+# CHASM concurrency limiters
+
+History routes Batch and Wait by namespace ID and business key, with
+the same shard hash as workflows. The persisted archetype is the FarmHash
+fingerprint of flowcontrol.concurrency_limiter. It has its own current
+execution pointer. The root is at the empty path and contains a
+ConcurrencyState. There are no workflow events. An empty version history
+requires a transition history for persistence to find the last write version.
+
+Only a reservation can create the execution. A batch processes config
+updates in version order (highest version wins), then releases, commits,
+cancellations and reservations. Keep owner padding aligned when merging
+multiple calls. A duplicate reservation does not extend expiry. Expiry
+compares whole seconds with strict less-than. Committed slots do not expire.
+
+When the last free slot is taken, generation increases and wake state
+resets. Wait retries older generations internally and holds future
+generations. A poll deadline returns the current generation and zero
+tokens. Higher priorities have smaller numeric values. Each wake stage
+doubles the token budget. Timer tasks use the limiter archetype and the
+singleton logical task flowcontrol.concurrency_staged_wake.
+
+Use the concurrency_slots scenario of evals.yml with iterations=1. It
+connects directly to the History listener on port 7234. The first run
+51602523036 on the fixture alone passed with Go History and reached
+UNIMPLEMENTED with Rust History. ReserveAndCommitSlot and CheckSlotAvailable
+are also available for the ReleaseLimiter transfer task comparison.
