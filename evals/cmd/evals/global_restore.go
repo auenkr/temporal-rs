@@ -801,9 +801,9 @@ func observeFailback(ctx context.Context, active, standby *restoreCluster, name,
 				converged = false
 			}
 			for j, run := range []*commonpb.WorkflowExecution{original, canary, competing} {
-				h, err := c.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: run})
-				observed[i][j] = h.GetHistory()
-				events := h.GetHistory().GetEvents()
+				h, err := fullLocalHistory(local, c.workflow, name, run)
+				observed[i][j] = h
+				events := h.GetEvents()
 				fmt.Printf("cell=%s run=%s error=%v history=", c.name, run.RunId, err)
 				for _, e := range events {
 					fmt.Printf("%d@%d:%s ", e.EventId, e.Version, e.EventType)
@@ -975,4 +975,21 @@ func completeDuringPartition(ctx context.Context, previous, target *restoreClust
 	*competing = execution
 	fmt.Printf("completed competing run %s under partition\n", execution.RunId)
 	return nil
+}
+
+// A fork can have a separate page for each ancestor even below the page size.
+func fullLocalHistory(ctx context.Context, client wf.WorkflowServiceClient, ns string, run *commonpb.WorkflowExecution) (*historypb.History, error) {
+	req := &wf.GetWorkflowExecutionHistoryRequest{Namespace: ns, Execution: run}
+	history := &historypb.History{}
+	for {
+		resp, err := client.GetWorkflowExecutionHistory(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		history.Events = append(history.Events, resp.GetHistory().GetEvents()...)
+		if len(resp.NextPageToken) == 0 {
+			return history, nil
+		}
+		req.NextPageToken = resp.NextPageToken
+	}
 }
