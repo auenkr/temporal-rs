@@ -861,18 +861,22 @@ async fn real_server() {
     assert_eq!(matching.into_keys().collect::<Vec<_>>(), ["127.0.0.1:7235"]);
 
     // The frontend may learn about the join before the Go history host does.
-    wait("Go and Rust agree on all four members and checksum", async || {
-        let ours = cluster.stats(&rust).await;
-        let server = "127.0.0.1:6934";
-        let request = json!({});
-        let limit = Duration::from_secs(5);
-        let stats = cluster
-            .channel
-            .call_json(server, "ringpop", "/admin/stats", &request, limit);
-        let theirs: Value = stats.await.unwrap();
-        ours["membership"] == theirs["membership"]
-            && ours["membership"]["members"].as_array().unwrap().len() == 4
-    })
+    wait(
+        "Go and Rust agree on all four members and checksum",
+        async || {
+            let ours = cluster.stats(&rust).await;
+            let server = "127.0.0.1:6934";
+            let request = json!({});
+            let limit = Duration::from_secs(5);
+            let stats =
+                cluster
+                    .channel
+                    .call_json(server, "ringpop", "/admin/stats", &request, limit);
+            let theirs: Value = stats.await.unwrap();
+            ours["membership"] == theirs["membership"]
+                && ours["membership"]["members"].as_array().unwrap().len() == 4
+        },
+    )
     .await;
 
     let shards: Vec<_> = all.iter().map(u64::to_string).collect();
