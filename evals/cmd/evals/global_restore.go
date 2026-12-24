@@ -575,6 +575,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if err != nil {
 				return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
 			}
+			if target.gateway != nil {
+				rejection, err := target.gateway.rejectWrongName(ctx, previous.httpPort, name)
+				if err != nil {
+					return err
+				}
+				answers = append(answers, rejection)
+			}
 			if baseline {
 				goHTTP[version] = answers
 			} else if !slices.Equal(goHTTP[version], answers) {

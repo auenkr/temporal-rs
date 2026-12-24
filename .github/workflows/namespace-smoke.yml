@@ -159,9 +159,11 @@ jobs:
           mkdir "$RUNNER_TEMP/nexus-tls"
           cd "$RUNNER_TEMP/nexus-tls"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=TestCA -keyout ca.key -out ca.pem
-          for role in server client; do
+          for role in server client wrong; do
+            usage=serverAuth
+            if [[ "$role" == client ]]; then usage=clientAuth; fi
             openssl req -newkey rsa:2048 -nodes -subj "/CN=$role.nexus.test" -keyout "$role.key" -out "$role.csr"
-            printf 'subjectAltName=DNS:%s.nexus.test\nextendedKeyUsage=%sAuth\n' "$role" "$role" > extensions
+            printf 'subjectAltName=DNS:%s.nexus.test\nextendedKeyUsage=%s\n' "$role" "$usage" > extensions
             openssl x509 -req -days 1 -in "$role.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -extfile extensions -out "$role.pem"
           done
           echo "NEXUS_TLS_DIR=$PWD" >> "$GITHUB_ENV"

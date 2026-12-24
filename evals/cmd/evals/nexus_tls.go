@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,10 +23,16 @@ type nexusTLSGateway struct {
 	*httptest.Server
 	settings, address string
 	calls             atomic.Int64
+	wrongName         atomic.Bool
+	rejections        atomic.Int64
 }
 
 func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "server.pem"), filepath.Join(dir, "server.key"))
+	if err != nil {
+		return nil, err
+	}
+	wrong, err := tls.LoadX509KeyPair(filepath.Join(dir, "wrong.pem"), filepath.Join(dir, "wrong.key"))
 	if err != nil {
 		return nil, err
 	}
@@ -53,6 +61,13 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 		proxy.ServeHTTP(w, r)
 	}))
 	g.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
+	g.TLS.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if g.wrongName.Load() {
+			g.rejections.Add(1)
+			return &wrong, nil
+		}
+		return &pair, nil
+	}
 	// Exercise both protocols in each failover cycle.
 	g.EnableHTTP2 = port == 7243
 	g.StartTLS()
@@ -69,6 +84,32 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
                     clientCaFiles: ["%[1]s/ca.pem"]
 `, dir)
 	return g, nil
+}
+
+// Present a trusted server certificate for another name. A secure Frontend
+// must fail the handshake before sending the callback data to this peer.
+func (g *nexusTLSGateway) rejectWrongName(ctx context.Context, port int, ns string) (nexusHTTPResult, error) {
+	g.CloseClientConnections()
+	g.wrongName.Store(true)
+	defer g.wrongName.Store(false)
+	before, handshakes := g.calls.Load(), g.rejections.Load()
+	path := fmt.Sprintf("http://127.0.0.1:%d/namespaces/%s/task-queues/probe/nexus-services/svc/echo", port, url.PathEscape(ns))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader("null"))
+	if err != nil {
+		return nexusHTTPResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nexusHTTPResult{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode < 500 || g.calls.Load() != before || g.rejections.Load() == handshakes {
+		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v", resp.StatusCode, body, err)
+	}
+	fmt.Printf("rejected wrong Nexus server name: HTTP %d %q\n", resp.StatusCode, body)
+	return recordNexusHTTP(resp, body), nil
 }
 
 func checkNexusTLS(impl string, clusters ...*restoreCluster) error {
