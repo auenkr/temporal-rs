@@ -28,7 +28,10 @@ const OPEN: &[State] = &[State::Scheduled, State::BackingOff, State::Started];
 
 /// Operations have the ID of the event that scheduled them.
 pub fn operation_path(scheduled_event_id: i64) -> Path {
-    vec![Key::new(OperationInfo::TYPE, scheduled_event_id.to_string())]
+    vec![Key::new(
+        OperationInfo::TYPE,
+        scheduled_event_id.to_string(),
+    )]
 }
 
 /// Every operation has at most one cancellation.

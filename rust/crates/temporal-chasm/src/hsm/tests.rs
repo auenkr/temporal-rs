@@ -74,7 +74,11 @@ fn format_tasks(tasks: &[Task]) -> String {
             );
             assert_eq!(stored.as_ref(), Ok(task));
             let destination = hex(task.destination().as_bytes());
-            format!("{}|{deadline}|{destination}|{}", task.type_name(), hex(&data))
+            format!(
+                "{}|{deadline}|{destination}|{}",
+                task.type_name(),
+                hex(&data)
+            )
         })
         .collect();
     tasks.join(";")
@@ -194,7 +198,10 @@ impl State {
                     tasks,
                     transition_count,
                     ..
-                } => format!("transition {path} {transition_count} {}", format_tasks(tasks)),
+                } => format!(
+                    "transition {path} {transition_count} {}",
+                    format_tasks(tasks)
+                ),
             });
         }
         let machines = &self.machines;
@@ -246,7 +253,8 @@ fn every_task() -> Vec<Task> {
 
 /// Go visits machines in random order; only the changes are in order.
 fn ordered(lines: &[String]) -> (Vec<&String>, Vec<&String>) {
-    let is_change = |line: &&String| !line.starts_with("regenerate") && !line.starts_with("validate");
+    let is_change =
+        |line: &&String| !line.starts_with("regenerate") && !line.starts_with("validate");
     let (changes, mut machines): (Vec<_>, Vec<_>) = lines.iter().partition(is_change);
     machines.sort();
     (changes, machines)
