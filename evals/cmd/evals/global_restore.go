@@ -31,7 +31,8 @@ import (
 type restoreCluster struct {
 	name, address, config string
 	env                   []string
-	frontend, peers       *exec.Cmd
+	frontend              *exec.Cmd
+	peers                 []*exec.Cmd
 	conn                  *grpc.ClientConn
 	workflow              wf.WorkflowServiceClient
 	operator              op.OperatorServiceClient
@@ -71,7 +72,11 @@ func (c *restoreCluster) close() error {
 	if c.conn != nil {
 		c.conn.Close()
 	}
-	return errors.Join(stopRestoreServer(c.frontend), stopRestoreServer(c.peers))
+	errs := []error{stopRestoreServer(c.frontend)}
+	for i := len(c.peers) - 1; i >= 0; i-- {
+		errs = append(errs, stopRestoreServer(c.peers[i]))
+	}
+	return errors.Join(errs...)
 }
 
 func awaitRestore(ctx context.Context, label string, check func(context.Context) error) error {
@@ -134,8 +139,29 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err := c.ready(ctx); err != nil {
 		return err
 	}
-	c.peers, err = c.launch(ctx, os.Getenv("GO_SERVER"), "peers", "matching", "history", "worker")
-	return err
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
+		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
+	}
+	goServices := []string{"worker"}
+	for _, service := range []string{"matching", "history"} {
+		if mode != "both" && mode != service {
+			goServices = append(goServices, service)
+			continue
+		}
+		peer, err := c.launch(ctx, os.Getenv("RUST_SERVER"), service+"-rust", service)
+		if err != nil {
+			return err
+		}
+		c.peers = append(c.peers, peer)
+		fmt.Printf("%s Rust %s pid=%d\n", c.name, service, peer.Process.Pid)
+	}
+	peers, err := c.launch(ctx, os.Getenv("GO_SERVER"), "peers", goServices...)
+	if err != nil {
+		return err
+	}
+	c.peers = append(c.peers, peers)
+	return nil
 }
 
 func (c *restoreCluster) ready(ctx context.Context) error {

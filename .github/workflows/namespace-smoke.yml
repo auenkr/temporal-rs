@@ -32,6 +32,10 @@ concurrency:
 
 jobs:
   namespace-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -84,11 +88,14 @@ jobs:
         with:
           workspaces: rust
       - name: Build the single-cluster Rust frontend
+        if: matrix.peers == 'go'
         working-directory: rust
         run: cargo build --locked -p temporal-server --example namespace_frontend
       - name: Install the schema
+        if: matrix.peers == 'go'
         run: evals/scripts/setup-postgres.sh temporal_namespace temporal_visibility_namespace
       - name: Swap the frontend from Go to Rust and back
+        if: matrix.peers == 'go'
         working-directory: evals
         env:
           DBNAME: temporal_namespace
@@ -110,9 +117,10 @@ jobs:
         env:
           RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
           DYNAMIC_CONFIG: config/global-restore.yaml
+          RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: ../bin/evals global-restore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: namespace-frontend-logs
+          name: namespace-frontend-logs${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}
           path: results/namespace-logs
