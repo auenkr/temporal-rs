@@ -393,7 +393,8 @@ A task in the backlog of a child partition is only delivered while that partitio
 loads only the partition it goes to. So a root partition sends ForceLoadTaskQueuePartition to all its
 children once it is loaded (`force_load.rs`, `ForceLoadAllChildPartitions` in Go). The first production
 version of Rust Matching (99bba969) did not. After a restart of Matching with 45 tasks on 30 queues, not
-all workflows were complete after five minutes (run 51539907736); with Go Matching all were.
+all workflows were complete after about five minutes (run 51539907736); with Go Matching all were. With
+the fix, Rust passed the same test three times (run 51543347636).
 
 ## Rows of completed tasks that stay
 
@@ -405,7 +406,9 @@ rows later on. The row of a task that completes soon after a deletion stays unti
 or the queue is loaded again. The ack level itself is written about once a minute, so after that time
 the row is below it and the task is not dispatched again.
 
-In run 51539907736 Go Matching left rows on 10 of 90 queues 75 s after the workers had started.
+Measured on `wip/m4-drain` in run 51543347636, 75 s after the workers had started: Go Matching left rows
+on 10 of 90 queues and Rust Matching on 19 of 90. All of them were at or below the stored ack level. Why
+Rust leaves more is not explained; one run is too little to rule out chance.
 
 ## Describe, reachability and replicated user data
 
