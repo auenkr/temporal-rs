@@ -3195,6 +3195,7 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "temporal-client",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
