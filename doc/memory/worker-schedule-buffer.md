@@ -94,3 +94,13 @@ both single-language restart and continuation checks. The live handoff
 failed before receiving its first task. Go's ValidateLongPollContextTimeout
 requires an explicit grpc-timeout on PollWorkflowTaskQueue. Use tonic's
 Request::set_timeout, since a local timeout alone does not send the header.
+
+Run 51539086615 at a2486b8b passed both Actions jobs. SDK job 159283370061
+passed the live Go → Rust → fresh Go handoff in 1.10 seconds. The original
+Go scheduler initialized the paused run. Rust polled the trigger with a
+60-second gRPC deadline, executed the start, and completed the workflow
+task with native markers and a memo upsert. A fresh Go worker recovered
+the execution ID without invoking StartWorkflow again and successfully
+continued as new. The same job also passed the separate retry-marker,
+restart, CLI process-loss and batch cross-replay checks. This is evidence
+for the bounded manual-trigger case, not general scheduler replay.
