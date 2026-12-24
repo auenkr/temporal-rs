@@ -313,3 +313,27 @@ func tail(s string, n int) string {
 	}
 	return s
 }
+
+// SwapNamespaceFrontend replaces only the frontend. The Rust namespace fixture
+// exposes WorkflowService health but has no AdminService. On the way back to Go
+// require the normal membership check again.
+func (c *Cluster) SwapNamespaceFrontend(ctx context.Context, impl string) error {
+	if err := c.StopService("frontend"); err != nil {
+		return err
+	}
+	c.cfg.Impl["frontend"] = impl
+	if impl == Go {
+		return c.StartService(ctx, "frontend")
+	}
+	if err := c.launch("frontend"); err != nil {
+		return err
+	}
+	return c.waitFor(ctx, func(ctx context.Context) error {
+		for _, service := range Services {
+			if err := probeHealth(ctx, service); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

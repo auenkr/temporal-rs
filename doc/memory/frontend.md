@@ -379,3 +379,12 @@ with Intercepted, publishes health and selects the public or internode listener.
 It still needs production history, matching, replication, archival and visibility
 dependencies before adding frontend to IMPLEMENTED. Operator, admin and HTTP
 endpoints are not registered by this constructor.
+
+### Namespace interoperability fixture
+
+The namespace-smoke workflow starts Go matching, history, frontend and worker,
+registers a namespace, swaps the frontend to the Rust namespace_frontend example,
+then returns to Go. The example uses the server startup, auth chain and SQL
+namespace handler. Only local namespace operations are exposed. The fixture
+checks all four health services during the Rust phase and Go AdminService
+membership before and after it. It does not establish full frontend support.

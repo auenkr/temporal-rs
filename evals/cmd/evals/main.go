@@ -29,6 +29,8 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "namespace-smoke":
+		err = namespaceSmoke()
 	case "run":
 		err = runCommand(args)
 	case "compare":

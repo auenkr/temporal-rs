@@ -39,6 +39,15 @@ pub async fn workflow_service(
     namespaces: Arc<NamespaceHandler>,
 ) -> Box<dyn Service> {
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
+    serve_workflow(shared, chain, workflow).await
+}
+
+/// Attach a WorkflowService implementation to the shared frontend lifecycle.
+pub async fn serve_workflow<T: temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>(
+    shared: &Shared,
+    chain: Arc<Chain>,
+    workflow: Arc<T>,
+) -> Box<dyn Service> {
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted));
