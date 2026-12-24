@@ -144,7 +144,14 @@ impl TaskError {
     }
 
     pub fn is_shard_ownership_lost(&self) -> bool {
-        if matches!(self, Self::History(Error::Persistence(temporal_persistence::PersistenceError::ShardOwnershipLost { .. }))) { return true; }
+        if matches!(
+            self,
+            Self::History(Error::Persistence(
+                temporal_persistence::PersistenceError::ShardOwnershipLost { .. }
+            ))
+        ) {
+            return true;
+        }
         matches!(
             self.service().map(ServiceError::kind),
             Some(ErrorKind::ShardOwnershipLost(_))

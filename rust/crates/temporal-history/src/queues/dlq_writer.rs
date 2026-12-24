@@ -8,15 +8,15 @@ use temporal_common::metrics::defs::names::{
 };
 use temporal_common::metrics::{Handler, defs, tags};
 use temporal_namespace::{Lookup, Registry};
+use temporal_persistence::PersistenceError;
 use temporal_persistence::manager::HistoryTaskQueueManager;
 use temporal_persistence::manager::history_task_queue::QueueKey;
 use temporal_persistence::types::QUEUE_V2_TYPE_HISTORY_DLQ;
-use temporal_persistence::PersistenceError;
 
 use super::TaskError;
 use super::task_type::{TaskNames, archetype_tag, task_type_name};
-use crate::tasks::serialization::serialize;
 use crate::tasks::Task;
+use crate::tasks::serialization::serialize;
 
 pub struct DlqWriter {
     queues: HistoryTaskQueueManager,
@@ -27,7 +27,6 @@ pub struct DlqWriter {
     /// writes to a queue conflict in the database.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
-
 
 impl DlqWriter {
     pub fn new(
@@ -126,9 +125,9 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use temporal_common::metrics::Capture;
-    use temporal_persistence::{DataBlob, Result};
     use temporal_persistence::store::QueueV2;
     use temporal_persistence::types::{ListQueuesResponse, PageRequest, ReadMessagesResponse};
+    use temporal_persistence::{DataBlob, Result};
 
     use super::*;
     use crate::queues::testing::{namespace_task, namespaces, outbound_task};

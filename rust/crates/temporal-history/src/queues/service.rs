@@ -10,7 +10,10 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::convert::{self, QueueState};
-use super::{DEFAULT_READER_ID, Executable, Grouper, Monitor, QueueContext, Range, Reader, Scope, ShardTaskSource, SliceContext};
+use super::{
+    DEFAULT_READER_ID, Executable, Grouper, Monitor, QueueContext, Range, Reader, Scope,
+    ShardTaskSource, SliceContext,
+};
 use crate::error::Result;
 use crate::shard::{Engine, EngineFactory, ShardContext, TaskMap};
 use crate::tasks::{Category, Key, predicates::Predicate};
@@ -38,9 +41,15 @@ struct QueueEngine {
 
 #[async_trait]
 impl<F> EngineFactory for QueueEngineFactory<F>
-where F: Fn(&Arc<dyn ShardContext>) -> BTreeMap<Category, QueueOptions> + Send + Sync {
+where
+    F: Fn(&Arc<dyn ShardContext>) -> BTreeMap<Category, QueueOptions> + Send + Sync,
+{
     async fn create_engine(&self, shard: Arc<dyn ShardContext>) -> Arc<dyn Engine> {
-        let mut engine = QueueEngine { wakes: BTreeMap::new(), stopped: CancellationToken::new(), workers: TaskTracker::new() };
+        let mut engine = QueueEngine {
+            wakes: BTreeMap::new(),
+            stopped: CancellationToken::new(),
+            workers: TaskTracker::new(),
+        };
         for (category, options) in (self.0)(&shard) {
             let wake = Arc::new(Notify::new());
             engine.wakes.insert(category, wake.clone());
@@ -105,14 +114,27 @@ fn submit(ctx: &QueueContext, task: Arc<dyn Executable>) {
     }
 }
 
-async fn process(shard: Arc<dyn ShardContext>, category: Category, options: &QueueOptions, wake: &Notify) -> Result<()> {
+async fn process(
+    shard: Arc<dyn ShardContext>,
+    category: Category,
+    options: &QueueOptions,
+    wake: &Notify,
+) -> Result<()> {
     let ctx = &options.context;
     let batch = options.batch_size.get();
     let slices = Arc::new(SliceContext {
-        source: Arc::new(ShardTaskSource { shard: shard.clone(), category, batch_size: i32::from(batch) }),
+        source: Arc::new(ShardTaskSource {
+            shard: shard.clone(),
+            category,
+            batch_size: i32::from(batch),
+        }),
         factory: Arc::new(ctx.clone()),
         monitor: options.monitor.clone(),
-        grouper: if category == Category::OUTBOUND { Grouper::Outbound } else { Grouper::Namespace },
+        grouper: if category == Category::OUTBOUND {
+            Grouper::Outbound
+        } else {
+            Grouper::Namespace
+        },
         max_predicate_size: Arc::new(|| 0),
         max_pending_keys: Arc::new(|| 0),
         metrics: ctx.metrics.clone(),
@@ -132,22 +154,43 @@ async fn process(shard: Arc<dyn ShardContext>, category: Category, options: &Que
         let next = shard.queue_exclusive_high_read_watermark(category);
         if next > high {
             let scope = Scope::new(Range::new(high, next), Predicate::Universal);
-            readers.entry(DEFAULT_READER_ID).or_insert_with(|| Reader::new(DEFAULT_READER_ID, slices.clone(), Vec::new())).append(scope);
+            readers
+                .entry(DEFAULT_READER_ID)
+                .or_insert_with(|| Reader::new(DEFAULT_READER_ID, slices.clone(), Vec::new()))
+                .append(scope);
             high = next;
         }
         let mut more = false;
         for reader in readers.values_mut() {
-            match reader.read(usize::from(batch), i64::from(options.max_pending.get()), |task| submit(ctx, task)).await {
+            match reader
+                .read(
+                    usize::from(batch),
+                    i64::from(options.max_pending.get()),
+                    |task| submit(ctx, task),
+                )
+                .await
+            {
                 Ok(again) => more |= again,
                 Err(error) => tracing::warn!(?category, %error, "History queue read failed"),
             }
             completed += reader.shrink();
         }
         let state = QueueState {
-            reader_scopes: readers.iter().map(|(&id, reader)| (id, reader.scopes())).filter(|(_, scopes)| !scopes.is_empty()).collect(),
+            reader_scopes: readers
+                .iter()
+                .map(|(&id, reader)| (id, reader.scopes()))
+                .filter(|(_, scopes)| !scopes.is_empty())
+                .collect(),
             exclusive_reader_high_watermark: high,
         };
-        match shard.set_queue_state(category, completed, convert::to_proto(&state, options.compact)).await {
+        match shard
+            .set_queue_state(
+                category,
+                completed,
+                convert::to_proto(&state, options.compact),
+            )
+            .await
+        {
             Ok(()) => completed = 0,
             Err(error) => tracing::warn!(?category, %error, "History queue checkpoint failed"),
         }

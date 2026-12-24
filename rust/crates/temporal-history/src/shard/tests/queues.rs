@@ -1,7 +1,10 @@
 //! A real shard, reader, executable and FIFO worker over the in-memory M3 store.
 use super::*;
-use crate::queues::{self as history_queues, DlqOptions, Executable, ExecuteResponse, Executor, PriorityAssigner, QueueContext, QueueEngineFactory, QueueOptions, Rescheduler};
-use crate::queues::testing::{constant, context, queue_dependencies, Pages};
+use crate::queues::testing::{Pages, constant, context, queue_dependencies};
+use crate::queues::{
+    self as history_queues, DlqOptions, Executable, ExecuteResponse, Executor, PriorityAssigner,
+    QueueContext, QueueEngineFactory, QueueOptions, Rescheduler,
+};
 use crate::scheduler::{FifoScheduler, Priority, Scheduler};
 
 #[derive(Default)]
@@ -13,11 +16,17 @@ impl Executor for Attempts {
         let attempt = task.attempt();
         lock(&self.0).push((task.task().key(), attempt));
         let result = if attempt == 1 {
-            Err(history_queues::TaskError::from(ServiceError::unavailable("retry once")))
+            Err(history_queues::TaskError::from(ServiceError::unavailable(
+                "retry once",
+            )))
         } else {
             Ok(())
         };
-        ExecuteResponse { metric_tags: Vec::new(), executed_as_active: true, result }
+        ExecuteResponse {
+            metric_tags: Vec::new(),
+            executed_as_active: true,
+            result,
+        }
     }
 }
 
@@ -31,7 +40,12 @@ async fn transfer_retries_then_checkpoints_and_releases_shard() {
         let ctx = Arc::new(QueueContext {
             executor: executor.clone(),
             scheduler: workers.clone(),
-            rescheduler: Arc::new(Rescheduler::new(workers.clone(), services.time_source.clone(), services.metrics.clone(), throttle.clone())),
+            rescheduler: Arc::new(Rescheduler::new(
+                workers.clone(),
+                services.time_source.clone(),
+                services.metrics.clone(),
+                throttle.clone(),
+            )),
             priorities: PriorityAssigner::Fixed(Priority::High),
             time: services.time_source.clone(),
             namespaces: services.namespaces.clone(),
@@ -48,25 +62,36 @@ async fn transfer_retries_then_checkpoints_and_releases_shard() {
             },
         });
         services.engine_factory = Arc::new(QueueEngineFactory(move |_: &Arc<dyn ShardContext>| {
-            [(Category::TRANSFER, QueueOptions {
-                context: ctx.clone(),
-                monitor: context(Pages::new([])).monitor,
-                batch_size: 16.try_into().unwrap(),
-                max_pending: 32.try_into().unwrap(),
-                poll_interval: std::time::Duration::from_millis(10),
-                compact: true,
-            })].into()
+            [(
+                Category::TRANSFER,
+                QueueOptions {
+                    context: ctx.clone(),
+                    monitor: context(Pages::new([])).monitor,
+                    batch_size: 16.try_into().unwrap(),
+                    max_pending: 32.try_into().unwrap(),
+                    poll_interval: std::time::Duration::from_millis(10),
+                    compact: true,
+                },
+            )]
+            .into()
         }));
-    }).await;
+    })
+    .await;
     let shard = host.start_shard("queue-owner");
     acquired(&shard).await;
-    shard.add_tasks(add_request([transfer_task()])).await.unwrap();
+    shard
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap();
     let key = host.store.keys(Category::TRANSFER)[0];
     let mut task = transfer_task();
     task.task_id = key.task_id;
     eventually("transfer checkpoint", || {
-        shard.queue_state(Category::TRANSFER).is_some_and(|state| history_queues::convert::is_task_acked(&task, &state).unwrap())
-    }).await;
+        shard
+            .queue_state(Category::TRANSFER)
+            .is_some_and(|state| history_queues::convert::is_task_acked(&task, &state).unwrap())
+    })
+    .await;
     assert_eq!(*lock(&executor.0), [(key, 1), (key, 2)]);
     let engine = shard.engine().await.unwrap();
     shard.finish_stop().await;

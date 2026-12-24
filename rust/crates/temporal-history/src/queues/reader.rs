@@ -1,7 +1,7 @@
 //! Persisted queue paging and submission (reader.go, queue_scheduled.go).
 
-use std::sync::Arc;
 use async_trait::async_trait;
+use std::sync::Arc;
 use temporal_persistence::types::GetHistoryTasksRequest;
 
 use super::{Page, Range, Scope, Slice, SliceContext, TaskSource};
@@ -30,15 +30,21 @@ fn bounds(category: Category, range: Range) -> Range {
 impl TaskSource for ShardTaskSource {
     async fn page(&self, range: Range, token: Vec<u8>) -> Result<Page> {
         let query = bounds(self.category, range);
-        let response = self.shard.get_history_tasks(GetHistoryTasksRequest {
-            shard_id: self.shard.shard_id(),
-            task_category: self.category,
-            inclusive_min_task_key: query.min,
-            exclusive_max_task_key: query.max,
-            batch_size: self.batch_size,
-            next_page_token: token,
-        }).await?;
-        let mut page = Page { tasks: Vec::new(), next_token: response.next_page_token };
+        let response = self
+            .shard
+            .get_history_tasks(GetHistoryTasksRequest {
+                shard_id: self.shard.shard_id(),
+                task_category: self.category,
+                inclusive_min_task_key: query.min,
+                exclusive_max_task_key: query.max,
+                batch_size: self.batch_size,
+                next_page_token: token,
+            })
+            .await?;
+        let mut page = Page {
+            tasks: Vec::new(),
+            next_token: response.next_page_token,
+        };
         for row in response.tasks {
             let task = serialization::deserialize(self.category, &row.blob)?;
             if task.key() >= range.max {
@@ -62,14 +68,23 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(id: i64, context: Arc<SliceContext>, scopes: Vec<Scope>) -> Self {
-        let slices = scopes.into_iter().map(|s| Slice::new(context.clone(), s)).collect();
-        let reader = Self { id, context, slices };
+        let slices = scopes
+            .into_iter()
+            .map(|s| Slice::new(context.clone(), s))
+            .collect();
+        let reader = Self {
+            id,
+            context,
+            slices,
+        };
         reader.report();
         reader
     }
 
     fn report(&self) {
-        self.context.monitor.set_reader_slices(self.id, self.slices.len());
+        self.context
+            .monitor
+            .set_reader_slices(self.id, self.slices.len());
     }
 
     pub fn append(&mut self, scope: Scope) {
@@ -97,7 +112,12 @@ impl Reader {
     }
 
     /// Returns whether another batch can be loaded without waiting for a notification.
-    pub async fn read(&mut self, batch_size: usize, max_pending: i64, mut submit: impl FnMut(Arc<dyn super::Executable>)) -> Result<bool> {
+    pub async fn read(
+        &mut self,
+        batch_size: usize,
+        max_pending: i64,
+        mut submit: impl FnMut(Arc<dyn super::Executable>),
+    ) -> Result<bool> {
         if self.context.monitor.total_pending_tasks() >= max_pending {
             return Ok(false);
         }
@@ -110,7 +130,9 @@ impl Reader {
             submit(task);
         }
         if let Some(key) = last {
-            self.context.monitor.set_reader_watermark(self.id, key, slice.more_tasks());
+            self.context
+                .monitor
+                .set_reader_watermark(self.id, key, slice.more_tasks());
         }
         Ok(self.slices.iter().any(Slice::more_tasks))
     }
@@ -140,7 +162,11 @@ mod tests {
             next_token: vec![],
         })]);
         let ctx = Arc::new(context(source));
-        let mut reader = Reader::new(7, ctx.clone(), vec![Scope::new(range(1, 5), Predicate::Universal)]);
+        let mut reader = Reader::new(
+            7,
+            ctx.clone(),
+            vec![Scope::new(range(1, 5), Predicate::Universal)],
+        );
         let mut tasks = Vec::new();
         assert!(reader.read(1, 1, |t| tasks.push(t)).await.unwrap());
         assert!(!reader.read(1, 1, |_| panic!()).await.unwrap());
@@ -159,7 +185,10 @@ mod tests {
     fn scheduled_query_includes_both_boundary_milliseconds() {
         let range = Range::new(Key::new(EPOCH, 5), Key::new(EPOCH, 9));
         assert_eq!(bounds(Category::TRANSFER, range), range);
-        assert_eq!(bounds(Category::TIMER, range), Range::new(Key::MIN, Key::new(add(EPOCH, Duration::MILLISECOND), 0)));
+        assert_eq!(
+            bounds(Category::TIMER, range),
+            Range::new(Key::MIN, Key::new(add(EPOCH, Duration::MILLISECOND), 0))
+        );
     }
 
     #[test]
@@ -172,10 +201,14 @@ mod tests {
         };
         for compact in [false, true] {
             let saved = to_proto(&state, compact);
-            for line in include_str!("../../../../../evals/internal/historyqueues/ack.txt").lines() {
+            for line in include_str!("../../../../../evals/internal/historyqueues/ack.txt").lines()
+            {
                 let (id, expected) = line.split_once(' ').unwrap();
                 let task = namespace_task("a", id.parse().unwrap());
-                assert_eq!(is_task_acked(&task, &saved).unwrap(), expected.parse::<bool>().unwrap());
+                assert_eq!(
+                    is_task_acked(&task, &saved).unwrap(),
+                    expected.parse::<bool>().unwrap()
+                );
             }
         }
     }
