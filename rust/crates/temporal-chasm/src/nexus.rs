@@ -47,7 +47,6 @@ pub fn generate_callback(
         variant: Some(callback::Variant::Nexus(callback::Nexus {
             url: NEXUS_COMPLETION_HANDLER_URL.to_owned(),
             header: [(CALLBACK_TOKEN_HEADER.to_owned(), token)].into(),
-            ..Default::default()
         })),
         ..Default::default()
     }
