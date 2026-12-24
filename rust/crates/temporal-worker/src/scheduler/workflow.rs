@@ -429,6 +429,8 @@ impl Core {
             paused: self.schedule_state.paused,
             recent_actions: recent[recent.len().saturating_sub(shown)..].to_vec(),
             future_action_times,
+            // Only the CHASM scheduler has a size to show.
+            state_size_bytes: 0,
         }
     }
 }
