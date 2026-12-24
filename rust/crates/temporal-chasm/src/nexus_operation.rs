@@ -9,9 +9,7 @@ use chrono::{DateTime, Utc};
 use temporal_common::backoff::RetryPolicy;
 use temporal_common::error::ServiceError;
 use temporal_common::go::Duration;
-use temporal_common::timestamp::{
-    from_proto_duration, from_proto_timestamp, to_proto_timestamp,
-};
+use temporal_common::timestamp::{from_proto_duration, from_proto_timestamp, to_proto_timestamp};
 use temporal_namespace::Namespace;
 use temporal_nexus::SYSTEM_ENDPOINT;
 use temporal_proto::temporal::api::common::v1::{Link, Payload};
@@ -626,7 +624,10 @@ fn on_timed_out(
 #[derive(Clone, Debug, PartialEq)]
 pub enum InvocationResult {
     /// The operation is asynchronous.
-    Started { token: String, links: Vec<Link> },
+    Started {
+        token: String,
+        links: Vec<Link>,
+    },
     Succeeded {
         result: Option<Payload>,
         links: Vec<Link>,

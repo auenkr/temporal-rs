@@ -147,7 +147,9 @@ fn payload(data: &'static str) -> Payload {
 
 fn links(id: &str) -> Vec<Link> {
     vec![Link {
-        variant: Some(link::Variant::BatchJob(link::BatchJob { job_id: id.into() })),
+        variant: Some(link::Variant::BatchJob(link::BatchJob {
+            job_id: id.into(),
+        })),
     }]
 }
 
@@ -305,9 +307,7 @@ impl Test {
 
     fn read<R>(&self, read: impl FnOnce(&Context<'_>, Handle<Operation>) -> Result<R>) -> R {
         let root = ComponentRef::default();
-        self.tree
-            .read(&self.backend, &root, read)
-            .unwrap()
+        self.tree.read(&self.backend, &root, read).unwrap()
     }
 
     fn status(&self) -> Status {
@@ -414,7 +414,11 @@ fn scenarios(kind: Kind) -> Vec<Step> {
         tests.push(test);
     };
     run("canceled while waiting", TIMEOUTS, &|t| {
-        t.save("retry", 1, InvocationResult::AttemptFailed(failure("retry")));
+        t.save(
+            "retry",
+            1,
+            InvocationResult::AttemptFailed(failure("retry")),
+        );
         t.due(11);
         t.request_cancel("cancel", 12);
         t.request_cancel("cancel again", 13);
@@ -437,7 +441,11 @@ fn scenarios(kind: Kind) -> Vec<Step> {
         t.complete(3, success());
     });
     run("failed while backing off", TIMEOUTS, &|t| {
-        t.save("retry", 1, InvocationResult::AttemptFailed(failure("retry")));
+        t.save(
+            "retry",
+            1,
+            InvocationResult::AttemptFailed(failure("retry")),
+        );
         t.complete(3, Failed(failure("failed")));
     });
     run("synchronous", TIMEOUTS, &|t| {
@@ -491,8 +499,7 @@ fn events_of_other_requests_are_refused() {
         request_id: "other".into(),
         time: None,
     };
-    let refused =
-        "invalid transition: event request ID \"other\" does not match operation request ID \"request\"";
+    let refused = "invalid transition: event request ID \"other\" does not match operation request ID \"request\"";
     let result = test.update(|ctx, this| start(ctx, this, event.clone(), "token".into()));
     assert_eq!(message(result), refused);
     let result = test.update(|ctx, this| fail(ctx, this, &event, failure("failed")));
@@ -601,7 +608,11 @@ fn wait_stages() {
 fn time_can_be_skipped_while_backing_off() {
     let mut test = Test::new(Kind::System, "", TIMEOUTS);
     assert!(!test.read(allows_time_skipping));
-    test.save("retry", 1, InvocationResult::AttemptFailed(failure("retry")));
+    test.save(
+        "retry",
+        1,
+        InvocationResult::AttemptFailed(failure("retry")),
+    );
     assert!(test.read(allows_time_skipping));
     test.request_cancel("cancel", 2);
     assert!(!test.read(allows_time_skipping));

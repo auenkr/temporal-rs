@@ -209,11 +209,7 @@ impl<'a> Context<'a> {
 }
 
 impl<'a> MutableContext<'a> {
-    pub(crate) fn new(
-        tree: &'a mut Tree,
-        env: &'a Env,
-        backend: &'a mut dyn NodeBackend,
-    ) -> Self {
+    pub(crate) fn new(tree: &'a mut Tree, env: &'a Env, backend: &'a mut dyn NodeBackend) -> Self {
         Self { tree, env, backend }
     }
 

@@ -57,7 +57,9 @@ fn payload(data: &'static str) -> Payload {
 
 fn links(id: &str) -> Vec<Link> {
     vec![Link {
-        variant: Some(link::Variant::BatchJob(link::BatchJob { job_id: id.into() })),
+        variant: Some(link::Variant::BatchJob(link::BatchJob {
+            job_id: id.into(),
+        })),
     }]
 }
 
@@ -187,8 +189,7 @@ impl Test {
 
     fn read<R>(&self, read: impl FnOnce(&Context<'_>, Handle<Workflow>) -> Result<R>) -> Result<R> {
         let root = ComponentRef::default();
-        self.tree
-            .read(&self.backend, &root, read)
+        self.tree.read(&self.backend, &root, read)
     }
 
     fn close_transaction(&mut self, name: &str) {
@@ -626,9 +627,8 @@ fn callbacks_in_flight_count_once() {
 #[test]
 fn update_callbacks_need_the_update() {
     let mut test = Test::new("");
-    let result = test.update(|ctx, workflow| {
-        process_update_callbacks(ctx, workflow, &"unknown".into())
-    });
+    let result =
+        test.update(|ctx, workflow| process_update_callbacks(ctx, workflow, &"unknown".into()));
     assert_eq!(
         result.unwrap_err().message(),
         "update with ID unknown not found"
