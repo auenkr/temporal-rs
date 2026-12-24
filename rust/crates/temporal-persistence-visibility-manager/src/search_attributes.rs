@@ -132,8 +132,7 @@ mod tests {
             cluster_metadata: DataBlob::proto3(data),
             version: 3,
         })));
-        let manager =
-            ClusterMetadataManager::new(store.clone(), Calls::default(), "active".into());
+        let manager = ClusterMetadataManager::new(store.clone(), Calls::default(), "active".into());
         let adapter = ClusterMetadataAdapter(manager);
         let caller = CallerInfo::default();
 

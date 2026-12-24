@@ -84,13 +84,14 @@ impl ToHistoryTask for HistoryTask {
     }
 }
 
-pub fn history_tasks<T: ToHistoryTask>(
-    tasks: &BTreeMap<Category, Vec<T>>,
-) -> Result<HistoryTasks> {
+pub fn history_tasks<T: ToHistoryTask>(tasks: &BTreeMap<Category, Vec<T>>) -> Result<HistoryTasks> {
     tasks
         .iter()
         .map(|(category, tasks)| {
-            let tasks = tasks.iter().map(T::to_history_task).collect::<Result<_>>()?;
+            let tasks = tasks
+                .iter()
+                .map(T::to_history_task)
+                .collect::<Result<_>>()?;
             Ok((*category, tasks))
         })
         .collect()
@@ -1123,11 +1124,7 @@ impl ExecutionManager {
         })
     }
 
-    async fn delete_history_tasks<T: Sync>(
-        &self,
-        shard_id: i32,
-        mutation: &WorkflowMutation<T>,
-    ) {
+    async fn delete_history_tasks<T: Sync>(&self, shard_id: i32, mutation: &WorkflowMutation<T>) {
         if mutation.best_effort_delete_tasks.is_empty()
             || !(self.options.best_effort_delete_tasks)()
         {
