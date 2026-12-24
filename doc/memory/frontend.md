@@ -592,3 +592,8 @@ limit. During continue-as-new, retain the newest raw start time per deployment
 within each page, preserving first occurrence order and the store token. A
 missing memo is a startup race. A malformed memo skips that row. The other
 worker deployment RPCs still need the worker deployment client.
+
+Keep a separate namespace for the deprecation check. The second Go frontend
+reloads namespace state on startup. If the standalone namespace is deprecated
+between passes, its start RPCs fail before request validation on Go.
+The poll shutdown test needs the concrete Setup handler for its task tracker.
