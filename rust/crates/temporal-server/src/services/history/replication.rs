@@ -196,8 +196,8 @@ impl Progress {
         Ok(Some(SyncReplicationState {
             inclusive_low_watermark: minimum.inclusive_low_watermark,
             inclusive_low_watermark_time: minimum.inclusive_low_watermark_time,
-            high_priority_state: if tiered { self.high.clone() } else { None },
-            low_priority_state: self.low.clone(),
+            high_priority_state: if tiered { self.high } else { None },
+            low_priority_state: self.low,
             ..Default::default()
         }))
     }
