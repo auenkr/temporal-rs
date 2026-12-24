@@ -32,11 +32,14 @@ fn estimate(stats: &Stats, now: chrono::DateTime<Utc>) -> Option<prost_types::Ti
         .map(timestamp::to_proto_timestamp)
 }
 
+pub(super) const FORWARDED: &str = "temporal-namespace-restore-forwarded";
+
 impl Operator {
     pub(super) async fn restore_status(
         &self,
         context: Context,
         request: DescribeNamespaceRestoreRequest,
+        forwarded: bool,
     ) -> Result<DescribeNamespaceRestoreResponse, Status> {
         let registry = self.workflow.namespace_registry();
         let ns = if request.namespace_id.is_empty() {
@@ -54,9 +57,14 @@ impl Operator {
             close_time: restore.close_time,
             ..Default::default()
         };
-        if restore.host_cluster != self.current_cluster {
-            // Remote job progress needs the remote OperatorService client.
-            return Ok(result);
+        if restore.host_cluster != self.current_cluster && !forwarded {
+            match forward_restore(&*self.remote_operator, &context, &restore.host_cluster, ns.id()).await {
+                Ok(progress) => return Ok(progress),
+                Err(error) => {
+                    tracing::warn!(namespace = ns.name(), cluster = %restore.host_cluster, %error, "Unable to read namespace restore progress from its host.");
+                    return Ok(result);
+                }
+            }
         }
         let request = DescribeWorkflowExecutionRequest {
             namespace: SYSTEM_LOCAL_NAMESPACE.into(),
@@ -131,4 +139,45 @@ fn estimates_only_after_progress() {
     assert_eq!(estimate(&stats, now).unwrap().seconds, 35);
     stats.processed_count = 11;
     assert_eq!(estimate(&stats, now).unwrap().seconds, 20);
+}
+
+async fn forward_restore(
+    remote: &RemoteOperator,
+    context: &Context,
+    host: &str,
+    namespace_id: &str,
+) -> Result<DescribeNamespaceRestoreResponse, Status> {
+    let client = remote(host)?;
+    let mut request = context.call(DescribeNamespaceRestoreRequest {
+        namespace_id: namespace_id.into(),
+        ..Default::default()
+    });
+    request.metadata_mut().insert(FORWARDED, tonic::metadata::MetadataValue::from_static("true"));
+    client.describe_namespace_restore(request).await.map(Response::into_inner)
+}
+
+#[tokio::test]
+async fn forwards_restore_once_by_id() {
+    struct Peer;
+    #[tonic::async_trait]
+    impl OperatorService for Peer {
+        async fn describe_namespace_restore(
+            &self,
+            request: Request<DescribeNamespaceRestoreRequest>,
+        ) -> Result<Response<DescribeNamespaceRestoreResponse>, Status> {
+            assert_eq!(request.metadata().get(FORWARDED).unwrap(), "true");
+            assert_eq!(request.get_ref().namespace_id, "id");
+            assert!(request.get_ref().namespace.is_empty());
+            Ok(Response::new(DescribeNamespaceRestoreResponse {
+                run_id: "remote-run".into(),
+                ..Default::default()
+            }))
+        }
+    }
+    let (context, _) = Context::split(Request::new(()));
+    let response = forward_restore(&|host| {
+        assert_eq!(host, "peer");
+        Ok(Arc::new(Peer))
+    }, &context, "peer", "id").await.unwrap();
+    assert_eq!(response.run_id, "remote-run");
 }

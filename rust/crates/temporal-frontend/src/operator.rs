@@ -21,7 +21,10 @@ use tonic::{Request, Response, Status};
 
 type Aliases = BTreeMap<String, String>;
 
+pub type RemoteOperator = dyn Fn(&str) -> Result<Arc<dyn OperatorService>, ServiceError> + Send + Sync;
+
 pub struct Operator {
+    pub remote_operator: Box<RemoteOperator>,
     pub clusters: Arc<temporal_namespace::cluster::Metadata>,
     pub database: Arc<dyn crate::admin_handler::Database>,
     pub workflow: Arc<WorkflowHandler>,
@@ -188,8 +191,9 @@ impl OperatorService for Operator {
         &self,
         request: Request<DescribeNamespaceRestoreRequest>,
     ) -> Result<Response<DescribeNamespaceRestoreResponse>, Status> {
+        let forwarded = request.metadata().contains_key(restore::FORWARDED);
         let (context, request) = Context::split(request);
-        self.restore_status(context, request)
+        self.restore_status(context, request, forwarded)
             .await
             .map(Response::new)
     }

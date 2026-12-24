@@ -60,6 +60,13 @@ pub async fn workflow_service(
     let operator = Intercepted::new(
         chain.clone(),
         Arc::new(Operator {
+            remote_operator: {
+                let clients = shared.clients.clone();
+                Box::new(move |host| {
+                    let frontend = clients.remote_frontend(host)?;
+                    Ok(Arc::new(temporal_client::DirectClient::new(frontend.connection, temporal_client::Timeouts::OPERATOR)))
+                })
+            },
             clusters: shared.cluster.clone(),
             database,
             workflow: workflow.clone(),

@@ -769,3 +769,17 @@ the conflict token and typed HTTP error. In 51598608624 both the version
 and parent state matched, but replay caused the deployment to continue as
 new, changing Admin visibility from four executions to five. Use a separate
 deployment namespace so exact Admin list and count comparisons remain valid.
+
+Run 51599330980 passed the populated deployment and version replay with the
+isolated namespace. Run 51601482619 also started workflows with shorthand
+HTTP inputs on both frontends, read the input via gRPC, and compared JSON
+and protobuf JSON completion results with matching Content-Type. The
+gateway converts JSON Payloads in ordinary and repeated message fields.
+Map entries, individual Payloads, non-JSON codecs and mixed codec lists
+still need dedicated parity checks.
+
+DescribeNamespaceRestore forwards by namespace ID using the remote frontend
+connection. Presence of temporal-namespace-restore-forwarded suppresses
+another hop. Failure falls back to the persisted record. Production startup
+still rejects global namespace replication, so remote progress needs a live
+multi-cluster comparison once that gate can safely open.
