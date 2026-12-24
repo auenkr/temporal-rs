@@ -152,6 +152,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	for _, scenario := range scenarios.All {
+		if os.Getenv("EVALS_SCENARIO") == "workflow_complete" && scenario.Name != "workflow_complete" {
+			continue
+		}
 		n := iterations
 		if scenario.Once {
 			n = 1
@@ -227,7 +230,7 @@ func compareCommand(args []string) error {
 func negativeCommand(args []string) error {
 	flags := flag.NewFlagSet("negative", flag.ExitOnError)
 	outDir := flags.String("out-dir", "negative", "directory for results and server logs")
-	services := flags.String("services", strings.Join(cluster.Services, ","), "services without a Rust implementation")
+	services := flags.String("services", "frontend,matching,worker", "services without a Rust implementation")
 	_ = flags.Parse(args)
 
 	for _, service := range strings.Split(*services, ",") {

@@ -1,0 +1,100 @@
+//! Active transfer processing. Leave unimplemented tasks pending for recovery.
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use temporal_client::MatchingClient;
+use temporal_common::clock::RealTimeSource;
+use temporal_common::error::ServiceError;
+use temporal_dynamicconfig::keys;
+use temporal_history::queues::{
+    DlqOptions, DlqWriter, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions,
+    PriorityAssigner, QueueContext, QueueEngineFactory, QueueOptions, Rescheduler, TaskError, ThrottleState,
+};
+use temporal_history::scheduler::{FifoScheduler, Priority};
+use temporal_history::shard::{EngineFactory, ShardContext};
+use temporal_history::tasks::{Category, CategoryType, TaskKind};
+use crate::startup::Shared;
+
+pub type Workers = FifoScheduler<dyn Executable>;
+
+struct Transfer {
+    shard: Weak<dyn ShardContext>,
+    matching: Arc<dyn MatchingClient>,
+}
+
+impl Transfer {
+    async fn dispatch(&self, executable: &dyn Executable) -> Result<(), TaskError> {
+        let task = executable.task();
+        if !matches!(task.kind, TaskKind::Workflow { .. } | TaskKind::CloseExecution { delete_after_close: false, .. }) {
+            return Err(TaskError::DependencyNotCompleted);
+        }
+        let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+        let engine = shard.engine().await?;
+        let api = engine.workflows().ok_or(TaskError::Retry)?;
+        if let Some(request) = api.prepare_workflow_transfer(task).await? {
+            self.matching.add_workflow_task(tonic::Request::new(request)).await.map_err(ServiceError::from)?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Executor for Transfer {
+    async fn execute(&self, executable: &dyn Executable) -> ExecuteResponse {
+        ExecuteResponse {
+            metric_tags: Vec::new(),
+            executed_as_active: true,
+            result: self.dispatch(executable).await,
+        }
+    }
+}
+
+pub fn build(shared: &Shared) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
+    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let workers = Arc::new(Workers::new(1024, keys::TRANSFER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(&shared.dynamic_config)));
+    let scheduler = workers.clone();
+    let settings = keys::TASK_THROTTLE_CONTROLLER.get(&shared.dynamic_config);
+    let throttle = Arc::new(ThrottleState::new(Arc::new(move || settings.get()), Arc::new(RealTimeSource), shared.metrics.clone()));
+    let writer = Arc::new(DlqWriter::new(
+        shared.persistence.history_task_queue_manager().map_err(|e| e.to_string())?,
+        shared.namespaces.clone(), Arc::new(()), shared.metrics.clone(),
+    ));
+    let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
+        let services = shard.services();
+        let time = services.time_source.clone();
+        let metrics = services.metrics.clone();
+        let (monitor, _) = Monitor::new(CategoryType::Immediate, time.clone(), metrics.clone(), MonitorOptions {
+            pending_tasks_critical_count: Arc::new(|| 0),
+            reader_stuck_critical_attempts: Arc::new(|| 0),
+            reader_stuck_shadow_mode: Arc::new(|| false),
+            slice_count_critical_threshold: Arc::new(|| 0),
+        });
+        let context = Arc::new(QueueContext {
+            executor: Arc::new(Transfer { shard: Arc::downgrade(shard), matching: matching.clone() }),
+            scheduler: scheduler.clone(),
+            rescheduler: Arc::new(Rescheduler::new(scheduler.clone(), time.clone(), metrics.clone(), throttle.clone())),
+            priorities: PriorityAssigner::Fixed(Priority::High),
+            time, metrics,
+            namespaces: services.namespaces.clone(),
+            clusters: services.clusters.clone(),
+            names: Arc::new(()),
+            throttle: throttle.clone(),
+            dlq: DlqOptions {
+                writer: writer.clone(),
+                enabled: Arc::new(|| false),
+                max_unexpected_attempts: Arc::new(|| 10),
+                internal_errors: Arc::new(|| false),
+                rules: Default::default(),
+            },
+        });
+        [(Category::TRANSFER, QueueOptions {
+            context, monitor: Arc::new(monitor),
+            batch_size: 100.try_into().unwrap(),
+            max_pending: 2048.try_into().unwrap(),
+            poll_interval: Duration::from_secs(1),
+            compact: true,
+        })].into()
+    });
+    Ok((workers, Arc::new(factory)))
+}

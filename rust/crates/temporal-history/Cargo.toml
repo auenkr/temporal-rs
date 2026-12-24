@@ -27,6 +27,7 @@ temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 

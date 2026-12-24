@@ -550,3 +550,26 @@ fn unported_records_are_refused() {
     let loaded = MutableState::from_record(shard, Settings::default(), namespace, record, 1);
     assert!(matches!(loaded.err(), Some(Error::NotPorted(_))));
 }
+
+#[test]
+fn matching_validates_task_stamp_and_started_event() {
+    use crate::engine::{activity_valid, workflow_valid};
+
+    let (mut state, _) = scheduled_run();
+    let task = state.pending_workflow_task().unwrap();
+    let id = task.scheduled_event_id;
+    assert!(workflow_valid(&state, id, task.stamp));
+    assert!(!workflow_valid(&state, id, task.stamp + 1));
+    assert!(!workflow_valid(&state, id + 1, task.stamp));
+    start(&mut state);
+    assert!(!workflow_valid(&state, id, task.stamp));
+
+    let mut state = pending::run_with_activity(None);
+    let id = pending::SCHEDULED;
+    let stamp = state.pending().activity(id).unwrap().stamp;
+    assert!(activity_valid(&state, id, stamp));
+    assert!(!activity_valid(&state, id + 1, stamp));
+    assert!(!activity_valid(&state, id, stamp + 1));
+    pending::start_activity(&mut state);
+    assert!(!activity_valid(&state, id, stamp));
+}

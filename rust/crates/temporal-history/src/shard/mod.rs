@@ -93,6 +93,9 @@ impl ToHistoryTask for Task {
 /// acquired until the shard stops.
 #[async_trait]
 pub trait Engine: Send + Sync {
+    fn workflows(&self) -> Option<&crate::engine::WorkflowApi> {
+        None
+    }
     /// Tells the queues that there may be new tasks. Must not block.
     fn notify_new_tasks(&self, tasks: &TaskMap);
     async fn stop(&self);

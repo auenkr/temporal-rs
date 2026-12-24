@@ -503,7 +503,91 @@ and MySQL. The test shard only supplies a local clock and cluster identity.
 The signal request advances LastRunningClock even without a history batch.
 The fixture reserves one clock ID in the shard range and rejects emitted tasks or events.
 
+### Engine API follow-up
+
+WorkflowApi is a per-shard API surface for matching validity checks, reset
+sticky queue and remove signal mutable state. A future vector clock only
+triggers an ownership check if cluster and shard IDs both match. For an
+implicit current run which has closed, reread the pointer under its own lock.
+Go returns a retryable error when that pointer moved. ResetStickyTaskQueue
+changes the cache only. RemoveSignalMutableState commits an active mutation.
+Standalone activity component validation and server startup
+registration remain open. HistoryHandler implements four tonic HistoryService methods.
+WorkflowEngineFactory wraps the existing queue factory and forwards notifications and shutdown.
+
 In the shard fake, a failed conditional update goes through the execution
 manager's trim_history_node path. Its read_history_branch needs an empty
 page when no history nodes were stored. An unimplemented read panics in
 the detached write and hides the original condition failure.
+
+### Worker deployment registration dependencies
+
+M4 routes generated HistoryService requests using the outer namespace ID
+and the annotated workflow ID. For DescribeWorkflowExecution it is
+request.execution.workflow_id. For ExecuteMultiOperation it is the outer
+workflow_id. The handler resolves that shard once for the whole request.
+
+1. Port service/history/api/describeworkflow/api.go. Split the consistency
+   check from WorkflowApi::running so a closed run can be described. Resolve
+   an omitted run under the current-pointer lock and recheck if closed.
+   The deployment client checks workflow_execution_info.status for Running
+   and treats NotFound as absent. Return the full config, pending items,
+   callbacks and extended info, including memo and search attributes from
+   visibility when relocated. Clone response fields before releasing the lease.
+2. Port the start and update handlers, then api/multioperation/api.go. Check
+   active namespace first. Require exactly two operations in start/update
+   order. Use one lease and a single atomic write with update effects, handling
+   retries against an existing run. The deployment client requests Completed
+   and retries successful incomplete responses. Preserve operation-specific
+   failures, attach a missing start vector clock as in handler.go and return
+   both response variants. Never dispatch two independent RPCs.
+3. Exercise Go deployment registration against the Rust handler, including
+   missing, running and closed deployments, duplicate request IDs, update
+   rejection, and rollback after a conditional write failure. Keep these
+   two methods unimplemented until their dependencies are available.
+
+### Start and first workflow task
+
+worker/m6-start builds the History routes from Shared and an injected queue
+factory. Start persists a normal first task, RecordWorkflowTaskStarted reads
+the persisted history, and RespondWorkflowTaskCompleted supports a single
+complete-workflow command. The shard test uses the real manager with in-memory
+rows and retries the same poll. This is not yet an end-to-end worker test.
+The CLI still needs the concrete queue factory and dispatch to Matching.
+Unsupported work includes versioned/limited dispatch, eager execution,
+termination on conflict, multi-command workflows, long polling and paging
+for large task histories. A Go frontend needs the current-state/history
+read path to wait for a result.
+
+### First mixed-service workflow
+
+The server uses a shared client bean and FIFO worker pool. Each shard owns a
+transfer reader, monitor and rescheduler. Release the workflow lease before
+AddWorkflowTask because Matching can call RecordWorkflowTaskStarted on the
+same run synchronously. The dispatch clock uses the transfer task ID. Other
+transfer kinds still wait for their executors. A root close without children or deletion needs no further RPC. No
+timer or visibility processor is registered yet. The health probe also uses
+Go's temporal.api.workflowservice.v1.HistoryService alias.
+
+Run evals.yml with history=rust, scenario=workflow_complete and iterations=1.
+Both sides start an SDK workflow, return an input-dependent payload and read
+back five ordered event IDs and types. A default CI eval uses Go on both
+sides and is insufficient evidence of Rust dispatch. History reads use the
+current branch and check the continuation against it. Long polls temporarily
+recheck the cache every 200ms for up to 10s without holding the lease.
+Versioned transfers, sessions, active/standby failover, archival reads and
+full workflow commands are outside this first eval.
+
+History readiness must run asynchronously because Running starts membership
+only after Service.start returns. Both the tonic service name and Go alias
+wait for Controller.initial_shards_acquired. Join the readiness task before
+marking the service unavailable to avoid racing drain. ClientBean creates
+its History client eagerly, so even startup tests serving other roles need
+a History resolver in the configuration.
+
+Run 51508931073, job 159185377779, commit fe59d5d passed the first focused
+mixed-service eval on PostgreSQL. Logs show frontend=go history=rust
+matching=go worker=go and workflow_complete passed once on each side.
+The case verified SDK input/result and the five history events. This run
+used upstream h2. Keep M5's experimental authority changes and probe in the
+separate integration experiment until independently required.
