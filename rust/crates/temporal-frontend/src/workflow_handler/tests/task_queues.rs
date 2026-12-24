@@ -257,7 +257,7 @@ async fn updates_sets_of_build_ids() {
     let message =
         "Worker versioning v0.1 (Version Set-based, deprecated) is disabled on this namespace.";
     assert_eq!(error.message(), message);
-    let result = service.get_worker_build_id_compatibility(Request::default());
+    let result = service.get_worker_build_id_compatibility(Request::new(Default::default()));
     assert_eq!(result.await.unwrap_err().message(), message);
 
     let settings = [
@@ -354,9 +354,9 @@ async fn updates_versioning_rules() {
     };
     let (service, _) = handler_and_matching(&[]);
     let message = "Worker versioning v0.2 (Rules-based, deprecated) is disabled on this namespace.";
-    let result = service.update_worker_versioning_rules(Request::default());
+    let result = service.update_worker_versioning_rules(Request::new(Default::default()));
     assert_eq!(result.await.unwrap_err().message(), message);
-    let result = service.get_worker_versioning_rules(Request::default());
+    let result = service.get_worker_versioning_rules(Request::new(Default::default()));
     assert_eq!(result.await.unwrap_err().message(), message);
 
     let enabled = keys::FRONTEND_ENABLE_WORKER_VERSIONING_RULE_AP_IS.key();

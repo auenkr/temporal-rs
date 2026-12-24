@@ -33,12 +33,14 @@ const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Matching is not asked if less than this is left (`longPollTailRoom`).
 const TAIL_ROOM: Duration = Duration::from_secs(1);
 
-/// The senders are dropped to end polls, by the IDs of namespaces and polls.
+/// By the IDs of namespaces and polls. A poll ends when its sender is dropped.
+type Cancels = HashMap<String, HashMap<String, oneshot::Sender<()>>>;
+
 #[derive(Clone, Default)]
-struct Outstanding(Arc<Mutex<HashMap<String, HashMap<String, oneshot::Sender<()>>>>>);
+struct Outstanding(Arc<Mutex<Cancels>>);
 
 impl Outstanding {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, oneshot::Sender<()>>>> {
+    fn lock(&self) -> MutexGuard<'_, Cancels> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -268,7 +270,7 @@ impl WorkflowHandler {
                 // These are normal for workers with versions.
                 if !matches!(
                     error.kind(),
-                    ErrorKind::NewerBuildExists { .. } | ErrorKind::FailedPrecondition { .. }
+                    ErrorKind::NewerBuildExists { .. } | ErrorKind::FailedPrecondition
                 ) {
                     let timeout = (poll.deadline - start).to_std().unwrap_or_default();
                     tracing::error!(
