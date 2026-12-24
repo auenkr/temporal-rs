@@ -10,8 +10,6 @@
 pub mod callback;
 pub mod nexus;
 mod task;
-#[cfg(test)]
-mod tests;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +147,10 @@ macro_rules! for_type {
         }
     };
 }
+
+// After the macro, which the tests use.
+#[cfg(test)]
+mod tests;
 
 fn check_registered(machine_type: &str) -> Result<(), Error> {
     for_type!(machine_type, M => {
