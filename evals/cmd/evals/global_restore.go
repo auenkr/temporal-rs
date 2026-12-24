@@ -125,7 +125,8 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err != nil {
 		return err
 	}
-	c.env = append(c.env, "DBNAME=global_"+c.name, "VISIBILITY_DBNAME=visibility_"+c.name, "GOMAXPROCS=2")
+	c.env = append(c.env, "DBNAME=global_"+c.name, "VISIBILITY_DBNAME=visibility_"+c.name, "GOMAXPROCS=2",
+		"SQL_MAX_CONNS=6", "SQL_MAX_IDLE_CONNS=2", "SQL_VIS_MAX_CONNS=3", "SQL_VIS_MAX_IDLE_CONNS=1")
 	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {
 		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
 	}
@@ -214,6 +215,7 @@ func globalRestore() (err error) {
 	}
 	active, standby := &restoreCluster{name: "active"}, &restoreCluster{name: "standby"}
 	defer func() { err = errors.Join(err, standby.close(), active.close()) }()
+	streamEpoch := time.Now()
 	if err := active.start(ctx, 0); err != nil {
 		return err
 	}
@@ -256,7 +258,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	// Require actual execution refresh and nonzero final stats, not only the record.
-	if err := restoreWorkflow(ctx, active, standby, name); err != nil {
+	if err := restoreWorkflow(ctx, active, standby, name, streamEpoch); err != nil {
 		return fmt.Errorf("populate restore namespace: %w", err)
 	}
 	if err := awaitRestore(ctx, "workflow visible before restore", func(ctx context.Context) error {
@@ -324,6 +326,8 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
+	// Idle shards may retain the first acknowledgement for the same task ID.
+	streamEpoch = time.Now()
 	if err := active.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
@@ -350,7 +354,7 @@ func globalRestore() (err error) {
 	// A second restore runs through Rust on both clusters. Go still executes
 	// the job and must be able to close it through the Rust Admin service.
 	previousRun, want = want.RunId, nil
-	if err := restoreWorkflow(ctx, active, standby, name); err != nil {
+	if err := restoreWorkflow(ctx, active, standby, name, streamEpoch); err != nil {
 		return fmt.Errorf("Rust standby start: %w", err)
 	}
 	expectedExecutions++
@@ -472,10 +476,10 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 // The active host must receive a start sent to the standby. With Go History
 // also read the replicated events locally on the standby. Rust History has
 // no replication stream consumer yet, independently of frontend forwarding.
-func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string) error {
+func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	if mode == "go" || mode == "matching" {
-		if err := waitForReplicationAcks(ctx, standby.name); err != nil {
+		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch); err != nil {
 			return err
 		}
 	}
@@ -520,14 +524,13 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 // Without a persisted reader, Go starts catch-up at the current end of the
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
-func waitForReplicationAcks(ctx context.Context, remote string) error {
+func waitForReplicationAcks(ctx context.Context, remote string, since time.Time) error {
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	client := historyservice.NewHistoryServiceClient(conn)
-	since := time.Now()
 	return awaitRestore(ctx, "all active shards received fresh standby acknowledgements", func(ctx context.Context) error {
 		resp, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
 		if err != nil {
