@@ -87,6 +87,7 @@ struct Limits {
     blob_size_warn: Property<i64, Namespace>,
     /// The kinds of callbacks that workflows may have.
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
+    max_deployments: Property<i64, Namespace>,
     deployment_versions: Property<bool, Namespace>,
     enable_updates: Property<bool, Namespace>,
     enable_async_updates: Property<bool, Namespace>,
@@ -295,6 +296,7 @@ impl WorkflowHandler {
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
                 callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
+                max_deployments: keys::MATCHING_MAX_DEPLOYMENTS.get(config),
                 deployment_versions: keys::ENABLE_DEPLOYMENT_VERSIONS.get(config),
                 enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
                 enable_async_updates:
@@ -409,6 +411,7 @@ handlers! {
     create_schedule: CreateScheduleRequest => CreateScheduleResponse,
     delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
     describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
+    create_worker_deployment: CreateWorkerDeploymentRequest => CreateWorkerDeploymentResponse,
     describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
     delete_worker_deployment: DeleteWorkerDeploymentRequest => DeleteWorkerDeploymentResponse,
     delete_worker_deployment_version: DeleteWorkerDeploymentVersionRequest => DeleteWorkerDeploymentVersionResponse,

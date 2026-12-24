@@ -631,3 +631,9 @@ absorbs History NotFound. DeleteWorkerDeploymentVersion absorbs only the
 workflow's "Version not found in deployment" application failure. An absent
 parent stays an error on that RPC. The version delete uses the same UUID for
 identity and update ID when the caller omitted identity.
+
+Evals 51576169225 passed at 57c019f6 including namespace_rate_limit against
+the Go baseline. Creation first queries create-request-id to avoid adding
+history on duplicate calls, then checks visibility before starting with an
+atomic update. The creation comparison covers invalid names only. A positive
+create needs a running per-namespace worker.

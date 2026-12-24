@@ -1,4 +1,5 @@
 //! Worker deployment mutations are updates on the system workflows in the user namespace.
+mod create;
 mod delete;
 use temporal_common::{
     backoff::{self, Exponential},
@@ -26,6 +27,7 @@ use super::{Context, WorkflowHandler};
 fn retryable(error: &ServiceError) -> bool {
     match error.kind() {
         ErrorKind::WorkflowNotReady => true,
+        ErrorKind::MultiOperationExecution(errors) => errors.iter().flatten().any(retryable),
         ErrorKind::ResourceExhausted(detail) => matches!(
             detail.cause(),
             ResourceExhaustedCause::ConcurrentLimit | ResourceExhaustedCause::BusyWorkflow

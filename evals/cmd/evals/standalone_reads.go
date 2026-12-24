@@ -133,6 +133,10 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		compute, err := svc.UpdateWorkerDeploymentVersionComputeConfig(ctx, &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, RequestId: "missing-config"})
 		add("update compute config "+version.GetDeploymentName()+":"+version.GetBuildId(), compute, err)
 	}
+	for _, name := range []string{"", strings.Repeat("d", 1001)} {
+		created, err := svc.CreateWorkerDeployment(ctx, &workflowservice.CreateWorkerDeploymentRequest{Namespace: ns, DeploymentName: name})
+		add("invalid create deployment "+name, created, err)
+	}
 	deleted, err := svc.DeleteWorkerDeployment(ctx, &workflowservice.DeleteWorkerDeploymentRequest{Namespace: ns, DeploymentName: "missing"})
 	add("delete missing worker deployment", deleted, err)
 	for _, version := range []string{"", "invalid", "missing.v1"} {
