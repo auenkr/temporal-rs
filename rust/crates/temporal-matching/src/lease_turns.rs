@@ -77,7 +77,7 @@ mod tests {
 
     use super::*;
 
-    fn queue(partition: i32) -> QueueKey {
+    fn queue(partition: i64) -> QueueKey {
         let family = TaskQueueFamily::unchecked("nsid", "tq");
         let task_queue = family.task_queue(TaskQueueType::Workflow);
         QueueKey::unversioned(task_queue.normal_partition(partition))
