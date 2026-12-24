@@ -72,10 +72,17 @@ jobs:
           SQL_USER: temporal
           SQL_PASSWORD: temporal
         run: evals/scripts/setup-postgres.sh temporal_client temporal_client_visibility
+      # Go sends replication messages only with global namespaces.
+      - name: Write the configuration of the servers
+        run: |
+          sed 's/enableGlobalNamespace: false/enableGlobalNamespace: true/' \
+            go/common/config/config_template_embedded.yaml > "$RUNNER_TEMP/server.yaml"
+          grep -q 'enableGlobalNamespace: true' "$RUNNER_TEMP/server.yaml"
       - name: Test the clients with a cluster of Go services
         working-directory: rust
         env:
           INTEROP_DIR: ${{ runner.temp }}/interop
+          TEMPORAL_SERVER_CONFIG_FILE_PATH: ${{ runner.temp }}/server.yaml
           TEMPORAL_SERVER: ${{ github.workspace }}/bin/server
           DB: postgres12
           DB_PORT: "5432"

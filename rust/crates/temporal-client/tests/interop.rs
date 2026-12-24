@@ -37,11 +37,14 @@ use temporal_proto::temporal::api::workflowservice::v1 as workflowservice;
 use temporal_proto::temporal::server::api::adminservice::v1::DescribeTaskQueuePartitionRequest;
 use temporal_proto::temporal::server::api::historyservice::v1::{
     DescribeHistoryHostRequest, DescribeHistoryHostResponse, GetMutableStateRequest,
-    StreamWorkflowReplicationMessagesRequest, stream_workflow_replication_messages_response,
+    StreamWorkflowReplicationMessagesRequest,
+    stream_workflow_replication_messages_request::Attributes as StreamRequest,
+    stream_workflow_replication_messages_response,
 };
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     PollActivityTaskQueueRequest, PollWorkflowTaskQueueRequest,
 };
+use temporal_proto::temporal::server::api::replication::v1::SyncReplicationState;
 use temporal_proto::temporal::server::api::taskqueue::v1::{
     TaskQueuePartition, task_queue_partition::PartitionId,
 };
@@ -603,8 +606,15 @@ async fn go_cluster() {
             panic!("no messages from shard {id}");
         };
         assert!(messages.exclusive_high_watermark > 0);
-        // The server ends the stream because it does not understand this.
-        let request = StreamWorkflowReplicationMessagesRequest::default();
+        // The server ends the stream because these states do not belong to its configuration.
+        let state = SyncReplicationState {
+            high_priority_state: Some(Default::default()),
+            low_priority_state: Some(Default::default()),
+            ..Default::default()
+        };
+        let request = StreamWorkflowReplicationMessagesRequest {
+            attributes: Some(StreamRequest::SyncReplicationState(state)),
+        };
         call.requests.send(request).await.unwrap();
         while call.responses.next().await.is_some() {}
     }
