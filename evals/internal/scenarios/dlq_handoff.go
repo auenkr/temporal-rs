@@ -162,11 +162,23 @@ func newDLQTask(category int) (dlqTask, error) {
 // finished but not yet deleted. Go has to read all of them, and has to drop the finished ones.
 func mergeWithGo(ctx context.Context, env *Env, run client.WorkflowRun) error {
 	err := eventually(ctx, dlqOperationTimeout+30*time.Second, func() error {
-		timers, err := countOperationTimers(ctx, run)
+		timers, err := countOperationTimers(ctx, run, timersInDLQ)
 		if err != nil {
 			return err
 		}
 		return equal("timers of the operation in the DLQ", timers, 1)
+	})
+	if err != nil {
+		return err
+	}
+	// Before that, Go would read the timer from the queue again. The queue deletes it with its next
+	// checkpoint, which history.timerProcessorUpdateAckInterval puts at 30 seconds.
+	err = eventually(ctx, 90*time.Second, func() error {
+		timers, err := countOperationTimers(ctx, run, timersInQueue)
+		if err != nil {
+			return err
+		}
+		return equal("timers of the operation left in the queue", timers, 0)
 	})
 	if err != nil {
 		return err
@@ -205,7 +217,7 @@ func mergeWithGo(ctx context.Context, env *Env, run client.WorkflowRun) error {
 	if err := equal("timers of the operation that Go reads", timers, 1); err != nil {
 		return err
 	}
-	// Go has loaded the shard by now, and the timer is overdue. Only the DLQ knows about it.
+	// Go has loaded the shard by now, and the timer is overdue. Only the DLQ still has it.
 	if err := env.wantEvents(ctx, run, enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT, 0); err != nil {
 		return err
 	}
@@ -248,27 +260,37 @@ func dlqKey(category int) *commonspb.HistoryDLQKey {
 	return &commonspb.HistoryDLQKey{TaskCategory: int32(category), SourceCluster: localCluster, TargetCluster: localCluster}
 }
 
-// countOperationTimers reads the database, because Rust does not serve the DLQ yet.
-func countOperationTimers(ctx context.Context, run client.WorkflowRun) (int, error) {
-	rows, err := chainSQL(ctx, run.GetRunID(), `
+const (
+	timersInDLQ = `
 SELECT encode(message_payload, 'hex') FROM queue_messages
 WHERE queue_type = 2 AND split_part(queue_name, '_', 1) = '2'
-  AND position(convert_to(:'wid', 'UTF8') IN message_payload) > 0;`)
+  AND position(convert_to(:'wid', 'UTF8') IN message_payload) > 0;`
+	timersInQueue = `
+SELECT encode(data, 'hex') FROM timer_tasks
+WHERE position(convert_to(:'wid', 'UTF8') IN data) > 0;`
+)
+
+// countOperationTimers reads the database, because Rust does not serve the DLQ yet.
+func countOperationTimers(ctx context.Context, run client.WorkflowRun, query string) (int, error) {
+	rows, err := chainSQL(ctx, run.GetRunID(), query)
 	if err != nil {
 		return 0, err
 	}
 	count := 0
 	for _, row := range strings.Fields(rows) {
-		payload, err := hex.DecodeString(row)
+		data, err := hex.DecodeString(row)
 		if err != nil {
 			return 0, err
 		}
-		var stored persistencespb.HistoryTask
-		if err := proto.Unmarshal(payload, &stored); err != nil {
-			return 0, err
+		if query == timersInDLQ {
+			var stored persistencespb.HistoryTask
+			if err := proto.Unmarshal(data, &stored); err != nil {
+				return 0, err
+			}
+			data = stored.GetBlob().GetData()
 		}
 		var timer persistencespb.TimerTaskInfo
-		if err := proto.Unmarshal(stored.GetBlob().GetData(), &timer); err != nil {
+		if err := proto.Unmarshal(data, &timer); err != nil {
 			return 0, err
 		}
 		if timer.GetTaskType() == enumsspb.TASK_TYPE_STATE_MACHINE_TIMER {
