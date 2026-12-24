@@ -215,7 +215,9 @@ fn activity_poll(input: &Json) -> Json {
 
     let [task, started]: [String; 2] = parse(input);
     let task = TaskInfo::decode(STANDARD.decode(task).unwrap().as_slice()).unwrap();
-    let started = RecordActivityTaskStartedResponse::decode(STANDARD.decode(started).unwrap().as_slice()).unwrap();
+    let started =
+        RecordActivityTaskStartedResponse::decode(STANDARD.decode(started).unwrap().as_slice())
+            .unwrap();
     let response = poll_response(&task, started, None).unwrap();
     json!(STANDARD.encode(response.encode_to_vec()))
 }

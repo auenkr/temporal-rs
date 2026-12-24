@@ -1,56 +1,112 @@
-use std::sync::Arc;
+use crate::{
+    call::CallContext,
+    engine::Engine,
+    error::{Error, Result},
+    task::{NexusTask, Task},
+};
 use prost::Message;
-use temporal_common::{go::Duration,tqid::Partition};
+use std::sync::Arc;
+use temporal_common::{go::Duration, tqid::Partition};
 use temporal_dynamicconfig::keys;
-use temporal_proto::temporal::api::{enums::v1::{TaskQueueKind,TaskQueueType},workflowservice::v1 as workflow};
-use temporal_proto::temporal::server::api::{matchingservice::v1::{*,dispatch_nexus_task_response::Outcome},token::v1::NexusTask as Token};
+use temporal_proto::temporal::api::{
+    enums::v1::{TaskQueueKind, TaskQueueType},
+    workflowservice::v1 as workflow,
+};
+use temporal_proto::temporal::server::api::{
+    matchingservice::v1::{dispatch_nexus_task_response::Outcome, *},
+    token::v1::NexusTask as Token,
+};
 use tokio::time::Instant;
-use crate::{call::CallContext,engine::Engine,error::{Error,Result},task::{NexusTask,Task}};
 
 impl Engine {
-    pub(crate) async fn dispatch_nexus(self:&Arc<Self>,request:DispatchNexusTaskRequest,mut call:CallContext)->Result<DispatchNexusTaskResponse>{
-        let queue=request.task_queue.as_ref().ok_or_else(||Error::invalid_argument("missing Nexus queue"))?;
-        let p=Partition::from_proto(queue,&request.namespace_id,TaskQueueType::Nexus as i32)?;
-        let (m,_)=self.load(&p).await?;
-        let buffer=if p.kind()==TaskQueueKind::WorkerCommands{
-            keys::MATCHING_LATENCY_SENSITIVE_MIN_DISPATCH_TIMEOUT.get(&self.config).value(m.config.namespace())
+    pub(crate) async fn dispatch_nexus(
+        self: &Arc<Self>,
+        request: DispatchNexusTaskRequest,
+        mut call: CallContext,
+    ) -> Result<DispatchNexusTaskResponse> {
+        let queue = request
+            .task_queue
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("missing Nexus queue"))?;
+        let p = Partition::from_proto(queue, &request.namespace_id, TaskQueueType::Nexus as i32)?;
+        let (m, _) = self.load(&p).await?;
+        let buffer = if p.kind() == TaskQueueKind::WorkerCommands {
+            keys::MATCHING_LATENCY_SENSITIVE_MIN_DISPATCH_TIMEOUT
+                .get(&self.config)
+                .value(m.config.namespace())
         } else {
-            keys::hsm_nexus_operation::MIN_DISPATCH_TASK_TIMEOUT.get(&self.config).value(m.config.namespace())
+            keys::hsm_nexus_operation::MIN_DISPATCH_TASK_TIMEOUT
+                .get(&self.config)
+                .value(m.config.namespace())
         };
-        let now=Instant::now();
-        let max=now+std::time::Duration::from_secs(60);
-        let end=call.deadline.map_or(max,|d|d.checked_sub(buffer.to_std()).unwrap_or(now).min(max));
-        call.deadline=Some(end);
-        let timeout=||DispatchNexusTaskResponse{outcome:Some(Outcome::RequestTimeout(Default::default()))};
-        if end<=now {return Ok(timeout());}
-        let req=request.request.as_ref().ok_or_else(||Error::invalid_argument("missing Nexus request"))?;
-        let operation=req.header.get("operation-timeout").and_then(|v|Duration::parse(v).ok()).and_then(|d|now.checked_add(d.to_std()));
-        let wait=self.nexus.register(&request.namespace_id);
-        let (task,reply)=Task::nexus(wait.id(),request,end,operation,self.timestamp());
-        let route=m.route(&Default::default(),None)?;
-        let q=m.physical(route.queues.dispatch).await?;
-        let result=match q.dispatch_nexus_task(Arc::new(task),reply,call.clone()).await {
-            Ok(Some(response))=>Ok(*response),
-            Ok(None)=>wait.receive(&call).await,
-            Err(e)=>Err(e),
+        let now = Instant::now();
+        let max = now + std::time::Duration::from_secs(60);
+        let end = call.deadline.map_or(max, |d| {
+            d.checked_sub(buffer.to_std()).unwrap_or(now).min(max)
+        });
+        call.deadline = Some(end);
+        let timeout = || DispatchNexusTaskResponse {
+            outcome: Some(Outcome::RequestTimeout(Default::default())),
+        };
+        if end <= now {
+            return Ok(timeout());
+        }
+        let req = request
+            .request
+            .as_ref()
+            .ok_or_else(|| Error::invalid_argument("missing Nexus request"))?;
+        let operation = req
+            .header
+            .get("operation-timeout")
+            .and_then(|v| Duration::parse(v).ok())
+            .and_then(|d| now.checked_add(d.to_std()));
+        let wait = self.nexus.register(&request.namespace_id);
+        let (task, reply) = Task::nexus(wait.id(), request, end, operation, self.timestamp());
+        let route = m.route(&Default::default(), None)?;
+        let q = m.physical(route.queues.dispatch).await?;
+        let result = match q
+            .dispatch_nexus_task(Arc::new(task), reply, call.clone())
+            .await
+        {
+            Ok(Some(response)) => Ok(*response),
+            Ok(None) => wait.receive(&call).await,
+            Err(e) => Err(e),
         };
         match result {
-            Err(e) if e.code()==tonic::Code::DeadlineExceeded=>Ok(timeout()),
-            other=>other,
+            Err(e) if e.code() == tonic::Code::DeadlineExceeded => Ok(timeout()),
+            other => other,
         }
     }
 }
 
-pub fn poll_response(task:&NexusTask,p:&Partition)->PollNexusTaskQueueResponse{
-    let token=Token{namespace_id:p.namespace_id().into(),task_queue:p.rpc_name(),task_queue_kind:p.kind() as i32,task_id:task.id.clone()};
-    let mut request=task.request.request.clone().unwrap_or_default();
-    let remaining=Duration::from(task.deadline.saturating_duration_since(Instant::now())).to_string();
-    request.header.insert("request-timeout".into(),remaining.clone());
-    request.header.insert("Request-Timeout".into(),remaining);
-    if let Some(end)=task.operation_deadline {
-        request.header.insert("operation-timeout".into(),format!("{}ms",end.saturating_duration_since(Instant::now()).as_millis()));
+pub fn poll_response(task: &NexusTask, p: &Partition) -> PollNexusTaskQueueResponse {
+    let token = Token {
+        namespace_id: p.namespace_id().into(),
+        task_queue: p.rpc_name(),
+        task_queue_kind: p.kind() as i32,
+        task_id: task.id.clone(),
+    };
+    let mut request = task.request.request.clone().unwrap_or_default();
+    let remaining =
+        Duration::from(task.deadline.saturating_duration_since(Instant::now())).to_string();
+    request
+        .header
+        .insert("request-timeout".into(), remaining.clone());
+    request.header.insert("Request-Timeout".into(), remaining);
+    if let Some(end) = task.operation_deadline {
+        request.header.insert(
+            "operation-timeout".into(),
+            format!(
+                "{}ms",
+                end.saturating_duration_since(Instant::now()).as_millis()
+            ),
+        );
     }
-    PollNexusTaskQueueResponse{response:Some(workflow::PollNexusTaskQueueResponse{
-        task_token:token.encode_to_vec().into(),request:Some(request),..Default::default()
-    })}
+    PollNexusTaskQueueResponse {
+        response: Some(workflow::PollNexusTaskQueueResponse {
+            task_token: token.encode_to_vec().into(),
+            request: Some(request),
+            ..Default::default()
+        }),
+    }
 }
