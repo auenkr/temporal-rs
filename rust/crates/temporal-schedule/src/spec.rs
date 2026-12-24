@@ -46,11 +46,12 @@ pub struct NextTime {
     pub compute_limit_warning: bool,
 }
 
+type Zones = HashMap<String, (Instant, Result<Arc<Location>, SpecError>)>;
 type Limit = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Compiles specs, and remembers time zones for a day.
 pub struct SpecBuilder {
-    zones: Mutex<HashMap<String, (Instant, Result<Arc<Location>, SpecError>)>>,
+    zones: Mutex<Zones>,
     warn_iterations: Limit,
     max_iterations: Limit,
 }
@@ -248,6 +249,8 @@ pub fn clean_spec(spec: &mut ScheduleSpec) {
         .for_each(clean_calendar);
 }
 
+// `exclude_calendar` is deprecated, but schedules can have it.
+#[allow(deprecated)]
 fn canonicalize(mut spec: ScheduleSpec) -> Result<(ScheduleSpec, usize), SpecError> {
     let conflict = || Err("conflicting timezone names".into());
     for calendar in std::mem::take(&mut spec.calendar) {

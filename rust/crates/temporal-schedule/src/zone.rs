@@ -210,7 +210,9 @@ impl Location {
         };
 
         let zones = zones
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|zone| {
                 let offset = i32::from_be_bytes(zone[..4].try_into().ok()?);
                 (usize::from(zone[5]) < counts.chars).then_some(Zone {
