@@ -23,6 +23,11 @@ pub fn workflow_archetype_id() -> u32 {
     ))
 }
 
+/// Callbacks are detached although older versions did not persist that.
+pub fn callback_component_id() -> u32 {
+    generate_type_id("callback.callback")
+}
+
 /// The components that the frontend knows, which are those of all libraries it registers in Go.
 const COMPONENTS: &[&str] = &[
     "activity.activity",

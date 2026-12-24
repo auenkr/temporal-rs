@@ -3,6 +3,10 @@
 pub mod callback_token;
 pub mod endpoint_registry;
 pub mod header_prefixes;
+pub mod client;
+pub mod content;
+pub mod failure;
+pub mod link;
 pub mod url;
 
 use prost::{Message, Name};

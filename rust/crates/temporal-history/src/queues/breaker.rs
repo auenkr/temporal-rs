@@ -39,7 +39,7 @@ impl<T: Task<Error = TaskError> + ?Sized> Task for BreakerTask<T> {
         match self.task.execute().await {
             Err(TaskError::DestinationDown { source, .. }) => {
                 permit.done(false);
-                Err(*source)
+                source.map_or(Ok(()), |source| Err(*source))
             }
             result => {
                 permit.done(true);
@@ -127,7 +127,7 @@ mod tests {
     #[tokio::test]
     async fn blocks_tasks_of_a_destination_that_is_down() {
         let cause = || TaskError::from(ServiceError::unavailable("no answer"));
-        let (task, capture) = fixture(TaskError::destination_down("down", cause()));
+        let (task, capture) = fixture(TaskError::destination_down("down", Some(cause())));
         for _ in 0..6 {
             // The rest of the queue does not know about destinations.
             assert_eq!(task.execute().await, Err(cause()));
@@ -144,6 +144,15 @@ mod tests {
         assert_eq!(detail.cause(), ResourceExhaustedCause::CircuitBreakerOpen);
         assert_eq!(detail.scope(), ResourceExhaustedScope::Namespace);
         assert_eq!(capture.named("circuit_breaker_executable_blocked").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_task_may_end_although_its_destination_is_down() {
+        let (task, _) = fixture(TaskError::destination_down("down", None));
+        for _ in 0..6 {
+            assert_eq!(task.execute().await, Ok(()));
+        }
+        assert_eq!(task.breaker.state(), State::Open);
     }
 
     #[tokio::test]

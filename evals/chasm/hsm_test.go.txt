@@ -1,0 +1,531 @@
+package nexusoperations_test
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/service/history/consts"
+	"go.temporal.io/server/service/history/hsm"
+	"go.temporal.io/server/service/history/hsm/callbacks"
+	"go.temporal.io/server/service/history/hsm/hsmtest"
+	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	"go.temporal.io/server/service/history/workflow"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Records steps of state machine trees and their results. Lines after "step" have the result, and
+// several trees can take turns. The Rust test in
+// rust/crates/temporal-chasm/src/hsm/tests.rs repeats the steps from the recording, so that new
+// scenarios are only needed here.
+
+var rustBase = time.Unix(1_700_000_000, 5).UTC()
+
+type rustBackend struct {
+	hsmtest.NodeBackend
+	transition int64
+}
+
+func (b *rustBackend) GetCurrentVersion() int64   { return 7 }
+func (b *rustBackend) NextTransitionCount() int64 { return b.transition + 1 }
+
+type rustRoot struct{ running bool }
+
+func (r *rustRoot) IsWorkflowExecutionRunning() bool { return r.running }
+
+type rustRetryPolicy struct{}
+
+func (rustRetryPolicy) ComputeNextDelay(_ time.Duration, attempt int, _ error) time.Duration {
+	return time.Duration(attempt) * 10 * time.Second
+}
+
+type rustHSM struct {
+	t        *testing.T
+	name     string
+	out      *strings.Builder
+	registry *hsm.Registry
+	backend  *rustBackend
+	running  *rustRoot
+	root     *hsm.Node
+}
+
+func newRustHSM(t *testing.T, out *strings.Builder, name string) *rustHSM {
+	name = strings.ReplaceAll(name, " ", "-")
+	fmt.Fprintf(out, "scenario %s\n", name)
+	registry := newRegistry(t)
+	require.NoError(t, nexusoperations.RegisterTaskSerializers(registry))
+	require.NoError(t, callbacks.RegisterStateMachine(registry))
+	require.NoError(t, callbacks.RegisterTaskSerializers(registry))
+	r := &rustHSM{t: t, name: name, out: out, registry: registry, backend: &rustBackend{}, running: &rustRoot{running: true}}
+	var err error
+	r.root, err = hsm.NewRoot(registry, workflow.StateMachineType, r.running, make(map[string]*persistencespb.StateMachineMap), r.backend)
+	require.NoError(t, err)
+	return r
+}
+
+func rustHex(t *testing.T, message proto.Message) string {
+	data, err := proto.Marshal(message)
+	require.NoError(t, err)
+	return fmt.Sprintf("x%x", data)
+}
+
+func rustPath(path []hsm.Key) string {
+	var keys []string
+	for _, key := range path {
+		keys = append(keys, key.String())
+	}
+	return strings.Join(keys, "/")
+}
+
+func rustError(t *testing.T, err error) string {
+	if err == nil {
+		return "ok"
+	}
+	for _, known := range []struct {
+		err  error
+		name string
+	}{
+		{consts.ErrWorkflowCompleted, "completed"},
+		{consts.ErrStaleReference, "stale"},
+		{hsm.ErrStateMachineNotFound, "not-found"},
+		{hsm.ErrStateMachineAlreadyExists, "exists"},
+		{hsm.ErrIncompatibleType, "incompatible"},
+		{hsm.ErrInitialTransitionMismatch, "mismatch"},
+		{hsm.ErrNotRegistered, "not-registered"},
+		{hsm.ErrInvalidTransition, "transition"},
+		{hsm.ErrNotCherryPickable, "cherry-pick"},
+	} {
+		if errors.Is(err, known.err) {
+			return known.name
+		}
+	}
+	return "other"
+}
+
+func (r *rustHSM) tasks(tasks []hsm.Task) string {
+	var all []string
+	for _, task := range tasks {
+		serializer, ok := r.registry.TaskSerializer(task.Type())
+		require.True(r.t, ok)
+		data, err := serializer.Serialize(task)
+		require.NoError(r.t, err)
+		deadline := "immediate"
+		if task.Deadline() != hsm.Immediate {
+			deadline = fmt.Sprint(task.Deadline().UnixNano())
+		}
+		all = append(all, fmt.Sprintf("%s|%s|x%x|x%x", task.Type(), deadline, task.Destination(), data))
+	}
+	if all == nil {
+		return "none"
+	}
+	return strings.Join(all, ";")
+}
+
+func (r *rustHSM) step(change func() error, format string, args ...any) error {
+	fmt.Fprintf(r.out, "step %s %s\n", r.name, fmt.Sprintf(format, args...))
+	err := change()
+	out := r.out
+	fmt.Fprintf(out, "error %s\n", rustError(r.t, err))
+	fmt.Fprintf(out, "tree %s\n", rustHex(r.t, &persistencespb.StateMachineNode{Children: r.root.InternalRepr().Children}))
+	fmt.Fprintf(out, "dirty %t\n", r.root.Dirty())
+	changes, logErr := r.root.OpLog()
+	require.NoError(r.t, logErr)
+	for _, change := range changes {
+		switch change := change.(type) {
+		case hsm.DeleteOperation:
+			fmt.Fprintf(out, "delete %s\n", rustPath(change.Path()))
+		case hsm.TransitionOperation:
+			fmt.Fprintf(out, "transition %s %d %s\n", rustPath(change.Path()), change.Output.TransitionCount, r.tasks(change.Output.Tasks))
+		default:
+			require.Failf(r.t, "unexpected change", "%T", change)
+		}
+	}
+	require.NoError(r.t, r.root.Walk(func(node *hsm.Node) error {
+		if node.Parent == nil {
+			return nil
+		}
+		machine, err := hsm.MachineData[hsm.TaskRegenerator](node)
+		require.NoError(r.t, err)
+		tasks, err := machine.RegenerateTasks(node)
+		require.NoError(r.t, err)
+		fmt.Fprintf(out, "regenerate %s %s\n", rustPath(node.Path()), r.tasks(tasks))
+		for _, running := range []bool{true, false} {
+			r.running.running = running
+			for _, task := range []hsm.Task{
+				nexusoperations.InvocationTask{}, nexusoperations.BackoffTask{},
+				nexusoperations.CancelationTask{}, nexusoperations.CancelationBackoffTask{},
+				nexusoperations.ScheduleToCloseTimeoutTask{}, nexusoperations.ScheduleToStartTimeoutTask{},
+				nexusoperations.StartToCloseTimeoutTask{},
+				callbacks.InvocationTask{}, callbacks.BackoffTask{},
+			} {
+				fmt.Fprintf(out, "validate %s %s %t %s\n", rustPath(node.Path()), task.Type(), running, rustError(r.t, task.Validate(nil, node)))
+			}
+		}
+		r.running.running = true
+		return nil
+	}))
+	return err
+}
+
+// commit ends the transaction. Steps without it in between share one.
+func (r *rustHSM) commit() {
+	fmt.Fprintf(r.out, "commit %s\n", r.name)
+	r.root.ClearTransactionState()
+	r.backend.transition++
+}
+
+func (r *rustHSM) apply(event *historypb.HistoryEvent) error {
+	return r.step(func() error {
+		definition, ok := r.registry.EventDefinition(event.EventType)
+		require.True(r.t, ok)
+		return definition.Apply(r.root, event)
+	}, "apply %s", rustHex(r.t, event))
+}
+
+func (r *rustHSM) cherryPick(event *historypb.HistoryEvent, exclude bool) {
+	excluded := map[enumspb.ResetReapplyExcludeType]struct{}{}
+	if exclude {
+		excluded[enumspb.RESET_REAPPLY_EXCLUDE_TYPE_NEXUS] = struct{}{}
+	}
+	_ = r.step(func() error {
+		definition, ok := r.registry.EventDefinition(event.EventType)
+		require.True(r.t, ok)
+		return definition.CherryPick(r.root, event, excluded)
+	}, "cherry-pick %s %t", rustHex(r.t, event), exclude)
+}
+
+func rustTime(seconds int) time.Time {
+	return rustBase.Add(time.Duration(seconds) * time.Second)
+}
+
+func rustTransition[T any](r *rustHSM, name string, path []hsm.Key, seconds int, apply func(*hsm.Node, T) (hsm.TransitionOutput, error)) {
+	_ = r.step(func() error {
+		node, err := r.root.Child(path)
+		if err != nil {
+			return err
+		}
+		return hsm.MachineTransition(node, func(machine T) (hsm.TransitionOutput, error) { return apply(node, machine) })
+	}, "%s %s %d", name, rustPath(path), rustTime(seconds).UnixNano())
+}
+
+var rustFailure = &failurepb.Failure{Message: "failure"}
+
+func rustOperation(id int64) []hsm.Key {
+	return []hsm.Key{{Type: nexusoperations.OperationMachineType, ID: fmt.Sprint(id)}}
+}
+
+func rustCancelation(id int64) []hsm.Key {
+	return append(rustOperation(id), nexusoperations.CancelationMachineKey)
+}
+
+func (r *rustHSM) attemptFailed(id int64, seconds int) {
+	rustTransition(r, "attempt-failed", rustOperation(id), seconds, func(node *hsm.Node, op nexusoperations.Operation) (hsm.TransitionOutput, error) {
+		return nexusoperations.TransitionAttemptFailed.Apply(op, nexusoperations.EventAttemptFailed{Time: rustTime(seconds), Failure: rustFailure, Node: node, RetryPolicy: rustRetryPolicy{}})
+	})
+}
+
+func (r *rustHSM) reschedule(id int64) {
+	rustTransition(r, "reschedule", rustOperation(id), 0, func(node *hsm.Node, op nexusoperations.Operation) (hsm.TransitionOutput, error) {
+		return nexusoperations.TransitionRescheduled.Apply(op, nexusoperations.EventRescheduled{Node: node})
+	})
+}
+
+func (r *rustHSM) cancelationFailed(id int64, seconds int) {
+	rustTransition(r, "attempt-failed", rustCancelation(id), seconds, func(node *hsm.Node, c nexusoperations.Cancelation) (hsm.TransitionOutput, error) {
+		return nexusoperations.TransitionCancelationAttemptFailed.Apply(c, nexusoperations.EventCancelationAttemptFailed{Time: rustTime(seconds), Failure: rustFailure, Node: node, RetryPolicy: rustRetryPolicy{}})
+	})
+}
+
+func (r *rustHSM) rescheduleCancelation(id int64) {
+	rustTransition(r, "reschedule", rustCancelation(id), 0, func(node *hsm.Node, c nexusoperations.Cancelation) (hsm.TransitionOutput, error) {
+		return nexusoperations.TransitionCancelationRescheduled.Apply(c, nexusoperations.EventCancelationRescheduled{Node: node})
+	})
+}
+
+func (r *rustHSM) callback(name, id string, seconds int, apply func(callbacks.Callback) (hsm.TransitionOutput, error)) {
+	path := []hsm.Key{{Type: callbacks.StateMachineType, ID: id}}
+	rustTransition(r, name, path, seconds, func(_ *hsm.Node, cb callbacks.Callback) (hsm.TransitionOutput, error) { return apply(cb) })
+}
+
+func (r *rustHSM) delete(path []hsm.Key) {
+	_ = r.step(func() error {
+		parent, err := r.root.Child(path[:len(path)-1])
+		if err != nil {
+			return err
+		}
+		return parent.DeleteChild(path[len(path)-1])
+	}, "delete %s", rustPath(path))
+}
+
+// sync takes over the machine at the path from another tree.
+func (r *rustHSM) sync(path []hsm.Key, from *rustHSM) {
+	incoming, err := from.root.Child(path)
+	require.NoError(r.t, err)
+	_ = r.step(func() error {
+		node, err := r.root.Child(path)
+		if err != nil {
+			return err
+		}
+		return node.Sync(incoming)
+	}, "sync %s %s", rustPath(path), rustHex(r.t, incoming.InternalRepr()))
+}
+
+// copy continues in a new tree with the same machines.
+func (r *rustHSM) copy(name string) *rustHSM {
+	other := newRustHSM(r.t, r.out, name)
+	machines := common.CloneProto(&persistencespb.StateMachineNode{Children: r.root.InternalRepr().Children})
+	var err error
+	other.root, err = hsm.NewRoot(other.registry, workflow.StateMachineType, other.running, machines.Children, other.backend)
+	require.NoError(r.t, err)
+	other.backend.transition = r.backend.transition
+	fmt.Fprintf(r.out, "load %s %s %d\n", other.name, rustHex(r.t, machines), other.backend.transition)
+	return other
+}
+
+func rustEvent(id int64, seconds int, eventType enumspb.EventType) *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{EventId: id, EventTime: timestamppb.New(rustTime(seconds)), EventType: eventType}
+}
+
+func rustScheduled(id int64, timeouts ...int) *historypb.HistoryEvent {
+	event := rustEvent(id, 0, enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED)
+	attributes := &historypb.NexusOperationScheduledEventAttributes{
+		EndpointId: "endpoint-id", Endpoint: "endpoint", Service: "service", Operation: "operation",
+		Input: &commonpb.Payload{Data: []byte("input")}, RequestId: fmt.Sprintf("request-%d", id),
+	}
+	if timeouts != nil {
+		attributes.ScheduleToStartTimeout = durationpb.New(time.Duration(timeouts[0]) * time.Second)
+		attributes.StartToCloseTimeout = durationpb.New(time.Duration(timeouts[1]) * time.Second)
+		attributes.ScheduleToCloseTimeout = durationpb.New(time.Duration(timeouts[2]) * time.Second)
+	}
+	event.Attributes = &historypb.HistoryEvent_NexusOperationScheduledEventAttributes{NexusOperationScheduledEventAttributes: attributes}
+	return event
+}
+
+func rustStarted(id int64, seconds int, request, token, oldToken string) *historypb.HistoryEvent {
+	event := rustEvent(100+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
+	event.Attributes = &historypb.HistoryEvent_NexusOperationStartedEventAttributes{NexusOperationStartedEventAttributes: &historypb.NexusOperationStartedEventAttributes{
+		ScheduledEventId: id, RequestId: request, OperationToken: token, OperationId: oldToken,
+	}}
+	return event
+}
+
+func rustCancelRequested(id int64, seconds int) *historypb.HistoryEvent {
+	event := rustEvent(200+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED)
+	event.Attributes = &historypb.HistoryEvent_NexusOperationCancelRequestedEventAttributes{NexusOperationCancelRequestedEventAttributes: &historypb.NexusOperationCancelRequestedEventAttributes{ScheduledEventId: id}}
+	return event
+}
+
+func rustCancelCompleted(id int64, seconds int) *historypb.HistoryEvent {
+	event := rustEvent(300+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED)
+	event.Attributes = &historypb.HistoryEvent_NexusOperationCancelRequestCompletedEventAttributes{NexusOperationCancelRequestCompletedEventAttributes: &historypb.NexusOperationCancelRequestCompletedEventAttributes{ScheduledEventId: id}}
+	return event
+}
+
+func rustCancelFailed(id int64, seconds int) *historypb.HistoryEvent {
+	event := rustEvent(300+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED)
+	event.Attributes = &historypb.HistoryEvent_NexusOperationCancelRequestFailedEventAttributes{NexusOperationCancelRequestFailedEventAttributes: &historypb.NexusOperationCancelRequestFailedEventAttributes{ScheduledEventId: id, Failure: rustFailure}}
+	return event
+}
+
+func rustClosed(id int64, seconds int, request string) []*historypb.HistoryEvent {
+	completed := rustEvent(400+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED)
+	completed.Attributes = &historypb.HistoryEvent_NexusOperationCompletedEventAttributes{NexusOperationCompletedEventAttributes: &historypb.NexusOperationCompletedEventAttributes{ScheduledEventId: id, RequestId: request}}
+	failed := rustEvent(400+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_FAILED)
+	failed.Attributes = &historypb.HistoryEvent_NexusOperationFailedEventAttributes{NexusOperationFailedEventAttributes: &historypb.NexusOperationFailedEventAttributes{ScheduledEventId: id, RequestId: request, Failure: rustFailure}}
+	canceled := rustEvent(400+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCELED)
+	canceled.Attributes = &historypb.HistoryEvent_NexusOperationCanceledEventAttributes{NexusOperationCanceledEventAttributes: &historypb.NexusOperationCanceledEventAttributes{ScheduledEventId: id, RequestId: request, Failure: rustFailure}}
+	timedOut := rustEvent(400+id, seconds, enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT)
+	timedOut.Attributes = &historypb.HistoryEvent_NexusOperationTimedOutEventAttributes{NexusOperationTimedOutEventAttributes: &historypb.NexusOperationTimedOutEventAttributes{ScheduledEventId: id, RequestId: request, Failure: rustFailure}}
+	return []*historypb.HistoryEvent{completed, failed, canceled, timedOut}
+}
+
+func rustCompare(t *testing.T, out *strings.Builder, registry *hsm.Registry, key hsm.Key, states []proto.Message) {
+	var nodes []*hsm.Node
+	for _, state := range states {
+		data, err := proto.Marshal(state)
+		require.NoError(t, err)
+		root, err := hsm.NewRoot(registry, workflow.StateMachineType, nil, map[string]*persistencespb.StateMachineMap{
+			key.Type: {MachinesById: map[string]*persistencespb.StateMachineNode{key.ID: {Data: data}}},
+		}, &rustBackend{})
+		require.NoError(t, err)
+		node, err := root.Child([]hsm.Key{key})
+		require.NoError(t, err)
+		nodes = append(nodes, node)
+	}
+	for _, a := range nodes {
+		for _, b := range nodes {
+			result := "error"
+			if order, err := a.CompareState(b); err == nil {
+				result = map[bool]string{true: "greater", false: "less"}[order > 0]
+				if order == 0 {
+					result = "equal"
+				}
+			}
+			fmt.Fprintf(out, "compare %s x%x x%x %s\n", key, a.InternalRepr().Data, b.InternalRepr().Data, result)
+		}
+	}
+}
+
+func TestRustHSM(t *testing.T) {
+	out := &strings.Builder{}
+	create := func(name string) *rustHSM { return newRustHSM(t, out, name) }
+
+	r := create("retries and cancellation before the start")
+	require.NoError(t, r.apply(rustScheduled(5, 100, 200, 1000)))
+	require.Error(t, r.apply(rustScheduled(5)))
+	r.commit()
+	r.attemptFailed(5, 1)
+	r.attemptFailed(5, 1)
+	r.commit()
+	r.reschedule(5)
+	r.reschedule(5)
+	r.commit()
+	require.NoError(t, r.apply(rustCancelRequested(5, 12)))
+	require.Error(t, r.apply(rustCancelRequested(5, 13)))
+	r.commit()
+	beforeStart := r.copy("copy before the start")
+	require.NoError(t, r.apply(rustStarted(5, 14, "request-5", "token", "old")))
+	r.commit()
+	started := r.copy("copy after the start")
+	r.cancelationFailed(5, 15)
+	r.commit()
+	r.rescheduleCancelation(5)
+	r.rescheduleCancelation(5)
+	r.commit()
+	require.NoError(t, r.apply(rustCancelCompleted(5, 16)))
+	require.Error(t, r.apply(rustCancelCompleted(5, 17)))
+	r.commit()
+	beforeStart.sync(rustOperation(5), r)
+	beforeStart.sync(rustCancelation(5), r)
+	beforeStart.commit()
+	require.NoError(t, r.apply(rustClosed(5, 18, "request-5")[0]))
+	require.Error(t, r.apply(rustClosed(5, 19, "request-5")[0]))
+	r.commit()
+
+	for i := range 4 {
+		for _, state := range []string{"scheduled", "backing off", "started"} {
+			r = create(fmt.Sprintf("close %d while %s", i, state))
+			require.NoError(t, r.apply(rustScheduled(6, 0, 0, 0)))
+			require.NoError(t, r.apply(rustScheduled(7)))
+			if state == "backing off" {
+				r.attemptFailed(6, 1)
+			}
+			if state == "started" {
+				require.NoError(t, r.apply(rustStarted(6, 1, "", "", "old")))
+			}
+			r.commit()
+			require.Error(t, r.apply(rustClosed(6, 2, "another")[i]))
+			r.cherryPick(rustClosed(6, 2, "")[i], true)
+			r.cherryPick(rustClosed(6, 2, "")[i], false)
+			r.commit()
+		}
+	}
+
+	r = create("everything in one transaction")
+	require.NoError(t, r.apply(rustScheduled(5, 0, 200, 0)))
+	require.NoError(t, r.apply(rustScheduled(6)))
+	require.NoError(t, r.apply(rustCancelRequested(5, 1)))
+	require.NoError(t, r.apply(rustStarted(5, 2, "request-5", "", "")))
+	require.NoError(t, r.apply(rustCancelFailed(5, 3)))
+	require.NoError(t, r.apply(rustClosed(5, 4, "request-5")[1]))
+	require.NoError(t, r.apply(rustScheduled(5)))
+	r.attemptFailed(5, 5)
+	r.delete(rustOperation(6))
+	r.delete(rustOperation(6))
+	r.commit()
+
+	r = create("cancellation")
+	require.NoError(t, r.apply(rustScheduled(5)))
+	r.cherryPick(rustScheduled(6), false)
+	r.cherryPick(rustCancelRequested(5, 1), false)
+	r.cherryPick(rustCancelCompleted(5, 1), false)
+	r.cherryPick(rustCancelFailed(5, 1), false)
+	require.NoError(t, r.apply(rustCancelRequested(5, 1)))
+	r.cherryPick(rustCancelCompleted(5, 2), false)
+	r.cherryPick(rustCancelFailed(5, 2), true)
+	r.cherryPick(rustCancelFailed(5, 2), false)
+	r.commit()
+	r.cherryPick(rustStarted(5, 3, "another", "token", ""), false)
+	r.cherryPick(rustStarted(9, 3, "", "token", ""), false)
+	r.cherryPick(rustStarted(5, 3, "request-5", "token", ""), true)
+	// The cancellation is finished, so the start fails after it changed the machine.
+	r.cherryPick(rustStarted(5, 3, "request-5", "token", ""), false)
+	r.delete(rustCancelation(5))
+	r.cherryPick(rustStarted(5, 3, "request-5", "token", ""), false)
+	require.NoError(t, r.apply(rustCancelRequested(5, 4)))
+	r.commit()
+
+	other := create("same event in another cluster")
+	other.backend.transition = 40
+	fmt.Fprintf(out, "transition-count %s 40\n", other.name)
+	require.NoError(t, other.apply(rustScheduled(5)))
+	other.commit()
+	other.sync(rustOperation(5), started)
+
+	r = create("callbacks")
+	for id, callback := range map[string]*persistencespb.Callback{
+		"nexus": {Variant: &persistencespb.Callback_Nexus_{Nexus: &persistencespb.Callback_Nexus{Url: "http://address:666/path?query"}}},
+		"hsm":   {Variant: &persistencespb.Callback_Hsm{Hsm: &persistencespb.Callback_HSM{Method: "method"}}},
+		"none":  {},
+	} {
+		data := callbacks.NewCallback("request", timestamppb.New(rustBase), callbacks.NewWorkflowClosedTrigger(), callback)
+		require.NoError(t, r.step(func() error {
+			_, err := callbacks.MachineCollection(r.root).Add(id, data)
+			return err
+		}, "add-callback %s %s", id, rustHex(t, data.CallbackInfo)))
+		scheduled := func(cb callbacks.Callback) (hsm.TransitionOutput, error) {
+			return callbacks.TransitionScheduled.Apply(cb, callbacks.EventScheduled{})
+		}
+		r.commit()
+		r.callback("schedule", id, 0, scheduled)
+		r.callback("schedule", id, 0, scheduled)
+		r.commit()
+		for seconds := 1; seconds <= 2; seconds++ {
+			r.callback("attempt-failed", id, seconds, func(cb callbacks.Callback) (hsm.TransitionOutput, error) {
+				return callbacks.TransitionAttemptFailed.Apply(cb, callbacks.EventAttemptFailed{Time: rustTime(seconds), Err: errors.New("failure"), RetryPolicy: rustRetryPolicy{}})
+			})
+			r.commit()
+			r.callback("reschedule", id, 0, func(cb callbacks.Callback) (hsm.TransitionOutput, error) {
+				return callbacks.TransitionRescheduled.Apply(cb, callbacks.EventRescheduled{})
+			})
+			r.commit()
+		}
+		if id == "nexus" {
+			r.callback("succeed", id, 5, func(cb callbacks.Callback) (hsm.TransitionOutput, error) {
+				return callbacks.TransitionSucceeded.Apply(cb, callbacks.EventSucceeded{Time: rustTime(5)})
+			})
+		}
+		r.callback("fail", id, 6, func(cb callbacks.Callback) (hsm.TransitionOutput, error) {
+			return callbacks.TransitionFailed.Apply(cb, callbacks.EventFailed{Time: rustTime(6), Err: errors.New("failure")})
+		})
+		r.commit()
+	}
+
+	var operations, cancelations, callbackStates []proto.Message
+	for attempt := range int32(2) {
+		for state := range int32(8) {
+			operations = append(operations, &persistencespb.NexusOperationInfo{State: enumsspb.NexusOperationState(state), Attempt: attempt})
+			callbackStates = append(callbackStates, &persistencespb.CallbackInfo{State: enumsspb.CallbackState(state), Attempt: attempt})
+		}
+		for state := range int32(5) {
+			cancelations = append(cancelations, &persistencespb.NexusOperationCancellationInfo{State: enumspb.NexusOperationCancellationState(state), Attempt: attempt})
+		}
+	}
+	rustCompare(t, out, r.registry, rustOperation(5)[0], operations)
+	rustCompare(t, out, r.registry, nexusoperations.CancelationMachineKey, cancelations)
+	rustCompare(t, out, r.registry, hsm.Key{Type: callbacks.StateMachineType, ID: "5"}, callbackStates)
+	require.NoError(t, os.WriteFile(os.Getenv("CHASM_IDS")+".hsm", []byte(out.String()), 0600))
+}

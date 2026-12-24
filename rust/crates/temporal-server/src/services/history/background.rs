@@ -7,10 +7,12 @@ use async_trait::async_trait;
 use temporal_client::MatchingClient;
 use temporal_common::clock::RealTimeSource;
 use temporal_dynamicconfig::{Collection, keys};
+use temporal_history::engine::WorkflowApi;
+use temporal_history::engine::callback::CallbackOutcome;
 use temporal_history::error::Error;
 use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptions, TaskError};
 use temporal_history::shard::ShardContext;
-use temporal_history::tasks::{Category, TaskKind};
+use temporal_history::tasks::{Category, Task, TaskKind};
 use temporal_persistence_visibility::{
     ManagerConfig, ManagerParams, new_manager,
     query::ChasmMapper,
@@ -78,9 +80,41 @@ struct Background {
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
     config: Arc<Collection>,
+    callbacks: Arc<super::callback::Delivery>,
 }
 
 impl Background {
+    /// A callback that has to be tried again counts against its destination, although the task is
+    /// done: a timer brings the next attempt.
+    async fn deliver_callback(
+        &self,
+        shard: &dyn ShardContext,
+        api: &WorkflowApi,
+        task: &Task,
+    ) -> Result<(), TaskError> {
+        let Some(invocation) = api.prepare_callback_invocation(task).await? else {
+            return Ok(());
+        };
+        let namespaces = &shard.services().namespaces;
+        let namespace = namespaces.by_id(&task.workflow_key.namespace_id).await?;
+        let outcome = self
+            .callbacks
+            .invoke(namespace.name(), task, invocation)
+            .await?;
+        let down = match &outcome {
+            CallbackOutcome::Retryable(message) => Some(message.clone()),
+            _ => None,
+        };
+        let saved = api.apply_callback_outcome(task, outcome).await;
+        match down {
+            Some(message) => {
+                let error = saved.err().map(TaskError::from);
+                Err(TaskError::destination_down(message, error))
+            }
+            None => saved.map_err(TaskError::from),
+        }
+    }
+
     async fn process(&self, executable: &dyn Executable) -> Result<(), TaskError> {
         let task = executable.task();
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
@@ -115,6 +149,10 @@ impl Background {
                     dispatch::activity_task(api, self.matching.as_ref(), request).await?;
                 }
             }
+            TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {
+                self.deliver_callback(shard.as_ref(), api, task).await?;
+            }
+            TaskKind::ChasmPure { .. } => api.process_callback_backoff(task).await?,
             TaskKind::WorkflowRunTimeout { .. } => api.time_out_run(task).await?,
             TaskKind::WorkflowExecutionTimeout { .. } => api.time_out_execution(task).await?,
             TaskKind::DeleteHistoryEvent { .. } => api.delete_after_retention(task).await?,
@@ -154,12 +192,14 @@ pub(super) fn queues(
     transfer: Arc<dyn Executor>,
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
+    callbacks: Arc<super::callback::Delivery>,
 ) -> BTreeMap<Category, QueueOptions> {
     let background: Arc<dyn Executor> = Arc::new(Background {
         shard: Arc::downgrade(shard),
         matching,
         visibility,
         config: host.config.clone(),
+        callbacks,
     });
     let timer = host.by_active_cluster(shard, background.clone());
     let mut executors = vec![

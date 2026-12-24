@@ -1,0 +1,3 @@
+# The scenario "pause_handoff" pauses workflows, which is disabled by default.
+frontend.WorkflowPauseEnabled:
+  - value: true

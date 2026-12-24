@@ -1,0 +1,538 @@
+package nexusoperations_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/nexus/nexusrpc"
+	"go.temporal.io/server/common/nexus/nexustest"
+	test "go.temporal.io/server/common/testing"
+	"go.temporal.io/server/service/history/hsm"
+	"go.temporal.io/server/service/history/hsm/hsmtest"
+	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// Records the requests that the executors of Nexus operations send, and what they make of canned
+// responses, one JSON object per line. The Rust test in rust/crates/temporal-nexus/src/client/tests.rs
+// repeats the calls from the recording, so that new scenarios are only needed here.
+
+type rustResponse struct {
+	Status     int         `json:"status"`
+	StatusText string      `json:"status_text"`
+	Headers    [][2]string `json:"headers"`
+	Body       string      `json:"body"`
+	BodyError  string      `json:"body_error"`
+}
+
+type rustRequest struct {
+	URL     string      `json:"url"`
+	Headers [][2]string `json:"headers"`
+	Body    string      `json:"body"`
+}
+
+type rustOutcome struct {
+	Kind            string   `json:"kind"`
+	Token           string   `json:"token"`
+	Result          string   `json:"result"`
+	Links           []string `json:"links"`
+	Failure         string   `json:"failure"`
+	Timeout         int32    `json:"timeout"`
+	DestinationDown string   `json:"destination_down"`
+	Error           bool     `json:"error"`
+}
+
+type rustCall struct {
+	Name            string            `json:"name"`
+	Cancel          bool              `json:"cancel"`
+	NoEndpoint      bool              `json:"no_endpoint"`
+	BaseURL         string            `json:"base_url"`
+	Service         string            `json:"service"`
+	Operation       string            `json:"operation"`
+	Header          map[string]string `json:"header"`
+	Input           string            `json:"input"`
+	Link            string            `json:"link"`
+	RequestTimeout  int64             `json:"request_timeout"`
+	ScheduleToClose int64             `json:"schedule_to_close"`
+	ScheduleToStart int64             `json:"schedule_to_start"`
+	StartToClose    int64             `json:"start_to_close"`
+	OldFormat       bool              `json:"old_format"`
+	// TransportError is what the connection reports. It is a timeout if this is "timeout".
+	TransportError string        `json:"transport_error"`
+	Response       *rustResponse `json:"response"`
+	Request        *rustRequest  `json:"request"`
+	Outcome        rustOutcome   `json:"outcome"`
+
+	input *commonpb.Payload
+}
+
+type rustTransport func(*http.Request) (*http.Response, error)
+
+func (f rustTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type rustBody struct {
+	io.Reader
+	err error
+}
+
+func (b rustBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err == io.EOF {
+		err = b.err
+	}
+	return n, err
+}
+
+func (rustBody) Close() error { return nil }
+
+func rustMarshal(t *testing.T, message proto.Message) string {
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
+	require.NoError(t, err)
+	return hex.EncodeToString(data)
+}
+
+func (c *rustCall) roundTrip(t *testing.T, r *http.Request) (*http.Response, error) {
+	request := &rustRequest{URL: r.URL.String()}
+	for name, values := range r.Header {
+		for _, value := range values {
+			if name == "Request-Timeout" {
+				// Round back to the fixture grid, including the 1500 ms boundary.
+				ms, err := strconv.Atoi(strings.TrimSuffix(value, "ms"))
+				require.NoError(t, err)
+				value = strconv.Itoa((ms+499)/500*500) + "ms"
+			}
+			request.Headers = append(request.Headers, [2]string{strings.ToLower(name), value})
+		}
+	}
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		request.Body = hex.EncodeToString(body)
+	}
+	c.Request = request
+	switch c.TransportError {
+	case "":
+	case "timeout":
+		return nil, context.DeadlineExceeded
+	default:
+		return nil, errors.New(c.TransportError)
+	}
+	header := http.Header{}
+	for _, entry := range c.Response.Headers {
+		header.Add(entry[0], entry[1])
+	}
+	end := error(io.EOF)
+	if c.Response.BodyError != "" {
+		end = errors.New(c.Response.BodyError)
+	}
+	body, err := hex.DecodeString(c.Response.Body)
+	require.NoError(t, err)
+	return &http.Response{
+		Status:     c.Response.StatusText,
+		StatusCode: c.Response.Status,
+		Header:     header,
+		Body:       rustBody{bytes.NewReader(body), end},
+		Request:    r,
+	}, nil
+}
+
+func (c *rustCall) run(t *testing.T) {
+	now := time.Date(2027, time.January, 1, 12, 0, 0, 0, time.UTC)
+	ms := func(n int64) *durationpb.Duration { return durationpb.New(time.Duration(n) * time.Millisecond) }
+	attributes := &historypb.NexusOperationScheduledEventAttributes{
+		Service:                c.Service,
+		Operation:              c.Operation,
+		NexusHeader:            c.Header,
+		RequestId:              "request-id",
+		Input:                  c.input,
+		ScheduleToCloseTimeout: ms(c.ScheduleToClose),
+		ScheduleToStartTimeout: ms(c.ScheduleToStart),
+		StartToCloseTimeout:    ms(c.StartToClose),
+	}
+	event := mustNewScheduledEvent(now, attributes)
+	stored := event.GetNexusOperationScheduledEventAttributes()
+	// The helper replaces what is missing.
+	stored.Input = c.input
+	if c.NoEndpoint {
+		stored.EndpointId = ""
+	}
+	backend := &hsmtest.NodeBackend{Events: []*historypb.HistoryEvent{event}}
+	backend.WorkflowTimeFn = func() time.Time { return now }
+	node := newOperationNode(t, backend, event)
+	if c.input != nil {
+		c.Input = rustMarshal(t, c.input)
+	}
+	c.Link = rustMarshal(t, &commonpb.Link_WorkflowEvent{
+		Namespace:  "ns name",
+		WorkflowId: "wf/id",
+		RunId:      "run-id",
+		Reference: &commonpb.Link_WorkflowEvent_EventRef{EventRef: &commonpb.Link_WorkflowEvent_EventReference{
+			EventId:   1,
+			EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+		}},
+	})
+	if c.Cancel {
+		op, err := hsm.MachineData[nexusoperations.Operation](node)
+		require.NoError(t, err)
+		_, err = nexusoperations.TransitionStarted.Apply(op, nexusoperations.EventStarted{
+			Time:       now,
+			Attributes: &historypb.NexusOperationStartedEventAttributes{OperationToken: "op-token"},
+			Node:       node,
+		})
+		require.NoError(t, err)
+		_, err = op.Cancel(node, now, 0)
+		require.NoError(t, err)
+		node, err = node.Child([]hsm.Key{nexusoperations.CancelationMachineKey})
+		require.NoError(t, err)
+	}
+	namespaces := namespace.NewMockRegistry(gomock.NewController(t))
+	namespaces.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(
+		namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns name"}, nil, false, nil, 0), nil)
+
+	registry := newRegistry(t)
+	require.NoError(t, nexusoperations.RegisterExecutor(registry, nexusoperations.TaskExecutorOptions{
+		LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
+		Config: &nexusoperations.Config{
+			RequestTimeout:                      dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Duration(c.RequestTimeout) * time.Millisecond),
+			MaxOperationTokenLength:             dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
+			MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(1500 * time.Millisecond),
+			PayloadSizeLimit:                    dynamicconfig.GetIntPropertyFnFilteredByNamespace(100),
+			CallbackURLTemplate:                 dynamicconfig.GetStringPropertyFn("http://localhost/{{.NamespaceName}}/callback?a=b"),
+			UseNewFailureWireFormat:             dynamicconfig.GetBoolPropertyFnFilteredByNamespace(!c.OldFormat),
+			EnableNexusEndpointNameFallback:     dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			EnablePrincipalPropagation:          dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			RecordCancelRequestCompletionEvents: dynamicconfig.GetBoolPropertyFn(true),
+			RetryPolicy: func() backoff.RetryPolicy {
+				return backoff.NewExponentialRetryPolicy(time.Second)
+			},
+			EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
+		},
+		CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+		NamespaceRegistry:      namespaces,
+		MetricsHandler:         metrics.NoopMetricsHandler,
+		Logger:                 log.NewNoopLogger(),
+		EndpointRegistry: nexustest.FakeEndpointRegistry{
+			OnGetByID: func(context.Context, string) (*persistencespb.NexusEndpointEntry, error) {
+				return endpointEntry, nil
+			},
+		},
+		ClientProvider: func(_ context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
+			client := http.Client{Transport: commonnexus.RejectRedirects(rustTransport(func(r *http.Request) (*http.Response, error) {
+				return c.roundTrip(t, r)
+			}))}
+			return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+				BaseURL:    c.BaseURL,
+				Service:    service,
+				HTTPCaller: client.Do,
+				Serializer: commonnexus.PayloadSerializer,
+			})
+		},
+	}))
+	ref := hsm.Ref{
+		WorkflowKey:     definition.NewWorkflowKey("ns-id", "wf/id", "run-id"),
+		StateMachineRef: &persistencespb.StateMachineRef{},
+	}
+	env := fakeEnv{node: node, nowFn: func() time.Time { return now }}
+	var task hsm.Task = nexusoperations.InvocationTask{EndpointName: "endpoint"}
+	if c.Cancel {
+		task = nexusoperations.CancelationTask{EndpointName: "endpoint"}
+	}
+	err := registry.ExecuteImmediateTask(t.Context(), env, ref, task)
+	var down *queueserrors.DestinationDownError
+	if errors.As(err, &down) {
+		c.Outcome.DestinationDown = strings.TrimPrefix(down.Message, "destination down: ")
+	} else if err != nil {
+		c.Outcome.Error = true
+		return
+	}
+	if c.Cancel {
+		c.cancelOutcome(t, node, backend.Events[1:])
+	} else {
+		c.startOutcome(t, node, backend.Events[1:])
+	}
+}
+
+func (c *rustCall) failed(t *testing.T, kind string, failure *failurepb.Failure) {
+	require.NotNil(t, failure)
+	c.Outcome.Kind = kind
+	c.Outcome.Failure = rustMarshal(t, failure)
+}
+
+func (c *rustCall) startOutcome(t *testing.T, node *hsm.Node, events []*historypb.HistoryEvent) {
+	if len(events) == 0 {
+		op, err := hsm.MachineData[nexusoperations.Operation](node)
+		require.NoError(t, err)
+		c.failed(t, "retry", op.LastAttemptFailure)
+		return
+	}
+	require.Len(t, events, 1)
+	event := events[0]
+	for _, link := range event.Links {
+		c.Outcome.Links = append(c.Outcome.Links, rustMarshal(t, link))
+	}
+	switch event.EventType { // nolint:exhaustive
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED:
+		c.Outcome.Kind = "started"
+		c.Outcome.Token = event.GetNexusOperationStartedEventAttributes().OperationToken
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED:
+		c.Outcome.Kind = "succeeded"
+		c.Outcome.Result = rustMarshal(t, event.GetNexusOperationCompletedEventAttributes().Result)
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_FAILED:
+		c.failed(t, "failed", event.GetNexusOperationFailedEventAttributes().Failure.Cause)
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCELED:
+		c.failed(t, "canceled", event.GetNexusOperationCanceledEventAttributes().Failure.Cause)
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT:
+		c.Outcome.Kind = "timed out"
+		cause := event.GetNexusOperationTimedOutEventAttributes().Failure.Cause
+		c.Outcome.Timeout = int32(cause.GetTimeoutFailureInfo().TimeoutType)
+	default:
+		t.Fatalf("unexpected event %v", event)
+	}
+}
+
+func (c *rustCall) cancelOutcome(t *testing.T, node *hsm.Node, events []*historypb.HistoryEvent) {
+	if len(events) == 0 {
+		cancelation, err := hsm.MachineData[nexusoperations.Cancelation](node)
+		require.NoError(t, err)
+		c.failed(t, "retry", cancelation.LastAttemptFailure)
+		return
+	}
+	require.Len(t, events, 1)
+	if attributes := events[0].GetNexusOperationCancelRequestFailedEventAttributes(); attributes != nil {
+		c.failed(t, "rejected", attributes.Failure)
+		return
+	}
+	require.NotNil(t, events[0].GetNexusOperationCancelRequestCompletedEventAttributes())
+	c.Outcome.Kind = "accepted"
+}
+
+func rustReply(status int, body string, headers ...string) *rustResponse {
+	reason := http.StatusText(status)
+	if status == 520 {
+		reason = "Whatever"
+	}
+	response := &rustResponse{
+		Status:     status,
+		StatusText: strconv.Itoa(status) + " " + reason,
+		Headers:    [][2]string{},
+		Body:       hex.EncodeToString([]byte(body)),
+	}
+	isTyped := false
+	for i := 0; i < len(headers); i += 2 {
+		isTyped = isTyped || strings.EqualFold(headers[i], "Content-Type")
+		response.Headers = append(response.Headers, [2]string{headers[i], headers[i+1]})
+	}
+	if !isTyped {
+		response.Headers = append(response.Headers, [2]string{"Content-Type", "application/json"})
+	}
+	return response
+}
+
+func rustResponses() map[string]*rustResponse {
+	const link = `<temporal:///namespaces/a%20b/workflows/w%2Fi/r/history?eventID=5&eventType=WorkflowExecutionStarted&referenceType=EventReference>; type="temporal.api.common.v1.Link.WorkflowEvent"`
+	const requestLink = `<temporal:///namespaces/n/workflows/w/r/history?requestID=q%26+x&eventType=EVENT_TYPE_WORKFLOW_EXECUTION_STARTED&referenceType=RequestIdReference>; type="temporal.api.common.v1.Link.WorkflowEvent"`
+	const operationLink = `<temporal:///namespaces/n/nexus-operations/o/r/details>;type=temporal.api.common.v1.Link.NexusOperation; other="x"`
+	const activityLink = `<temporal:///namespaces/n/activities/o/r/details>; type="temporal.api.common.v1.Link.Activity"`
+	const unknownLink = `<https://example.com/x>; type="other"`
+	const badLink = `<temporal:///namespaces/n/workflows/w/history>; type="temporal.api.common.v1.Link.WorkflowEvent"`
+
+	const temporalFailure = `{"message": "outer", "stackTrace": "trace", "metadata": {"type": "temporal.api.failure.v1.Failure"},
+		"details": {"source": "GoSDK", "applicationFailureInfo": {"type": "T", "nonRetryable": true}, "future": 1},
+		"cause": {"message": "inner", "metadata": {"type": "temporal.api.failure.v1.Failure"}, "details": {"canceledFailureInfo": {}}}}`
+	const plain = `{"message": "plain", "metadata": {"k": "v<"}, "details": {"a": [1, "<&> \" \\"]}}`
+	operationError := func(state, metadata, cause string) string {
+		return `{"message": "op", "metadata": {"type": "nexus.OperationError"` + metadata + `}, "details": {"state": "` + state + `"}` + cause + `}`
+	}
+	handlerError := func(details, cause string) string {
+		return `{"message": "handler", "stackTrace": "s", "metadata": {"type": "nexus.HandlerError"}, "details": ` + details + cause + `}`
+	}
+	const attributes = "eyJtZXRhZGF0YSI6eyJlbmNvZGluZyI6ImFuTnZiaTl3YkdGcGJnPT0ifSwiZGF0YSI6IklpST0ifQ"
+	limit := `{"message": "slow down", "metadata": {"type": "temporal.api.errordetails.v1.ResourceExhaustedFailure"}, "details": {"cause": "RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT", "scope": "RESOURCE_EXHAUSTED_SCOPE_NAMESPACE"}}`
+
+	responses := map[string]*rustResponse{
+		"started":                  rustReply(201, `{"token": "token", "state": "running"}`),
+		"started with links":       rustReply(201, `{"token": "token", "state": "running", "x": 1}`, "Nexus-Link", link+", "+operationLink, "Nexus-Link", requestLink, "Nexus-Link", unknownLink+","+badLink, "Nexus-Link", activityLink),
+		"started without token":    rustReply(201, `{"state": "running"}`),
+		"started with long token":  rustReply(201, `{"token": "token678901", "state": "running"}`),
+		"started in wrong state":   rustReply(201, `{"token": "token", "state": "succeeded", "message": "why"}`),
+		"started as text":          rustReply(201, `x`, "Content-Type", "text/plain"),
+		"started with parameters":  rustReply(201, `{"token": "token", "state": "running"}`, "Content-Type", "Application/JSON; charset=utf-8"),
+		"started with null token":  rustReply(201, `{"token": null, "state": "running"}`),
+		"invalid link":             rustReply(201, `{"token": "token", "state": "running", "message": "m"}`, "Nexus-Link", "no", "Nexus-Link", `<a>; type="b"`),
+		"link without type":        rustReply(200, `1`, "Nexus-Link", "<http://a>; x=y"),
+		"json result":              rustReply(200, `{"a": 1}`, "Nexus-Link", link, "Content-Length", "8"),
+		"protobuf json result":     rustReply(200, `{}`, "Content-Type", `application/json; format=protobuf; message-type="a.B"`),
+		"other json result":        rustReply(200, `{}`, "Content-Type", `application/json; charset=utf-8`),
+		"protobuf result":          rustReply(200, "\x01", "Content-Type", `application/x-protobuf; message-type=a.B`),
+		"untyped protobuf result":  rustReply(200, "\x01", "Content-Type", `application/x-protobuf`),
+		"bytes result":             rustReply(200, "\x01\xff", "Content-Type", `application/octet-stream`),
+		"payload result":           rustReply(200, "\x0a\x06\x0a\x01k\x12\x01v\x12\x01d", "Content-Type", `application/x-temporal-payload`),
+		"text result":              rustReply(200, "text", "Content-Type", "text/plain"),
+		"result with more headers": rustReply(200, "text", "Content-Type", "application/json", "Content-Language", "en", "Content-Encoding", "x"),
+		"no result":                {Status: 200, StatusText: "200 OK", Headers: [][2]string{}},
+		"untyped result":           {Status: 200, StatusText: "200 OK", Headers: [][2]string{}, Body: "00"},
+		"large result":             rustReply(200, strings.Repeat("1", 100)),
+		"broken result":            {Status: 200, StatusText: "200 OK", Headers: [][2]string{}, Body: "00", BodyError: "http: request body too large"},
+		"broken error":             {Status: 400, StatusText: "400 Bad Request", Headers: [][2]string{}, Body: "00", BodyError: "connection reset"},
+		"accepted":                 rustReply(202, ``),
+		"redirect":                 rustReply(302, ``, "Location", "http://other"),
+		"permanent redirect":       rustReply(308, ``, "Location", "http://other"),
+		"failed":                   rustReply(424, operationError("failed", "", "")),
+		"canceled":                 rustReply(424, operationError("canceled", "", "")),
+		"failed with cause":        rustReply(424, operationError("failed", "", `, "cause": `+temporalFailure)),
+		"failed as wrapper":        rustReply(424, operationError("failed", `, "unwrap-error": "true"`, `, "cause": `+temporalFailure)),
+		"canceled as wrapper":      rustReply(424, operationError("canceled", `, "unwrap-error": "true"`, `, "cause": `+plain)),
+		"wrapper without cause":    rustReply(424, operationError("canceled", `, "unwrap-error": "true"`, "")),
+		"unknown state":            rustReply(424, operationError("running", "", "")),
+		"failed by header":         rustReply(424, plain, "Nexus-Operation-State", "failed"),
+		"canceled by header":       rustReply(424, temporalFailure, "Nexus-Operation-State", "canceled"),
+		"failed by handler error":  rustReply(424, handlerError(`{"type": "INTERNAL"}`, ""), "Nexus-Operation-State", "failed"),
+		"no state":                 rustReply(424, plain),
+		"failed as text":           rustReply(424, "x", "Content-Type", "text/plain", "Nexus-Operation-State", "failed"),
+		"unreadable details":       rustReply(424, `{"message": "m", "metadata": {"type": "temporal.api.failure.v1.Failure"}, "details": {"source": 1}}`, "Nexus-Operation-State", "failed"),
+		"handler error":            rustReply(400, handlerError(`{"type": "BAD_REQUEST"}`, "")),
+		"handler error retried":    rustReply(400, handlerError(`{"type": "BAD_REQUEST", "retryableOverride": true}`, `, "cause": `+temporalFailure)),
+		"handler error final":      rustReply(500, handlerError(`{"type": "INTERNAL", "retryableOverride": false, "encodedAttributes": "`+attributes+`"}`, "")),
+		"handler error untyped":    rustReply(500, handlerError(`{}`, `, "cause": `+plain)),
+		"handler error for client": rustReply(418, handlerError(`{"type": "NEW"}`, "")),
+		"handler with operation":   rustReply(500, handlerError(`{"type": "INTERNAL"}`, `, "cause": `+operationError("failed", "", ""))),
+		"operation error by 500":   rustReply(500, operationError("canceled", "", "")),
+		"plain error":              rustReply(500, plain),
+		"message only":             rustReply(404, `{"message": "gone"}`),
+		"empty metadata":           rustReply(404, `{"message": "gone", "metadata": {}, "details": null}`),
+		"retry by header":          rustReply(404, temporalFailure, "Nexus-Request-Retryable", "True"),
+		"final by header":          rustReply(503, `{"message": "m"}`, "Nexus-Request-Retryable", "false"),
+		"final by header and type": rustReply(503, handlerError(`{"type": "UNAVAILABLE"}`, ""), "Nexus-Request-Retryable", "false"),
+		"rate limit":               rustReply(429, handlerError(`{"type": "RESOURCE_EXHAUSTED"}`, `, "cause": `+limit)),
+		"teapot":                   rustReply(418, `{"message": "short and stout"}`),
+		"teapot as text":           rustReply(418, `short and stout`, "Content-Type", "text/plain"),
+		"success of another kind":  rustReply(204, ``),
+	}
+	for _, status := range []int{400, 401, 403, 404, 408, 409, 429, 500, 501, 502, 503, 504, 520} {
+		responses["status "+strconv.Itoa(status)] = rustReply(status, "text", "Content-Type", "text/plain")
+	}
+	return responses
+}
+
+func TestRustNexusCalls(t *testing.T) {
+	recordCompletionFailures(t)
+	payload := func(data string, metadata ...string) *commonpb.Payload {
+		p := &commonpb.Payload{Data: []byte(data)}
+		for i := 0; i < len(metadata); i += 2 {
+			if p.Metadata == nil {
+				p.Metadata = map[string][]byte{}
+			}
+			p.Metadata[metadata[i]] = []byte(metadata[i+1])
+		}
+		return p
+	}
+	started := rustReply(201, `{"token": "token", "state": "running"}`)
+	calls := []*rustCall{
+		{Name: "escapes the path", BaseURL: "http://h:80/base/../x%2Fy/?q=2&b=%zz&callback=c", Service: "s/ö ?", Operation: "o#;,:@&=+$!"},
+		{Name: "header", Header: map[string]string{"nexus-request-id": "mine", "operation-timeout": "5s", "x": " spaced ", "nexus-link": "l"}, ScheduleToClose: 20000},
+		{Name: "all timeouts", ScheduleToStart: 5000, ScheduleToClose: 30000, StartToClose: 20000},
+		{Name: "close timeout", ScheduleToClose: 4000, StartToClose: 20000},
+		{Name: "too late to start", ScheduleToStart: 1000, ScheduleToClose: 30000},
+		{Name: "too late to close", ScheduleToClose: 1499, StartToClose: 20000},
+		{Name: "just in time", ScheduleToClose: 1500},
+		{Name: "run timeout", StartToClose: 1000},
+		{Name: "short request timeout", RequestTimeout: 1000},
+		{Name: "old format", OldFormat: true},
+		{Name: "no endpoint", NoEndpoint: true},
+		{Name: "no connection", TransportError: "dial <x>"},
+		{Name: "timeout", TransportError: "timeout"},
+		{Name: "null input", input: payload("", "encoding", "binary/null")},
+		{Name: "json input", input: payload("{}", "encoding", "json/plain")},
+		{Name: "bytes input", input: payload("\x00", "encoding", "binary/plain")},
+		{Name: "protobuf json input", input: payload("{}", "encoding", "json/protobuf", "messageType", "a.B")},
+		{Name: "protobuf input", input: payload("\x01", "encoding", "binary/protobuf", "messageType", "a.B")},
+		{Name: "untyped protobuf input", input: payload("\x01", "encoding", "binary/protobuf")},
+		{Name: "input without metadata", input: payload("x")},
+		{Name: "encrypted input", input: payload("x", "encoding", "binary/encrypted")},
+		{Name: "unknown input", input: payload("x", "encoding", "unknown/nexus-content", "type", "text/plain", "language", "en")},
+	}
+	for name, response := range rustResponses() {
+		calls = append(calls, &rustCall{Name: name, Response: response})
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	for _, isCancel := range []bool{false, true} {
+		for _, call := range calls {
+			c := *call
+			c.Cancel = isCancel
+			if c.BaseURL == "" {
+				c.BaseURL = "http://handler/nexus"
+			}
+			if c.Service == "" {
+				c.Service = "service"
+			}
+			if c.Operation == "" {
+				c.Operation = "operation"
+			}
+			if c.RequestTimeout == 0 {
+				c.RequestTimeout = 10000
+			}
+			if c.Response == nil {
+				c.Response = started
+				if isCancel {
+					c.Response = rustReply(202, ``)
+				}
+			}
+			t.Run(c.Name+"/"+strconv.FormatBool(isCancel), func(t *testing.T) { c.run(t) })
+			require.NoError(t, encoder.Encode(&c))
+		}
+	}
+	require.NoError(t, os.WriteFile(os.Getenv("NEXUS_CALLS"), out.Bytes(), 0600))
+}
+
+// Compare the handler classification after a complete error body has been read.
+func recordCompletionFailures(t *testing.T) {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	for name, response := range rustResponses() {
+		if response.Status < 400 || response.BodyError != "" {
+			continue
+		}
+		call := rustCall{Response: response}
+		client := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{
+			HTTPCaller: func(r *http.Request) (*http.Response, error) { return call.roundTrip(t, r) },
+			Serializer: commonnexus.PayloadSerializer,
+		})
+		err := client.CompleteOperation(t.Context(), "http://handler/callback", nexusrpc.CompleteOperationOptions{
+			Result: &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}},
+		})
+		require.Error(t, err, name)
+		handler, ok := errors.AsType[*nexus.HandlerError](err)
+		require.NoError(t, encoder.Encode(map[string]any{
+			"name": name, "response": response, "retryable": !ok || handler.Retryable(),
+		}))
+	}
+	require.NoError(t, os.WriteFile(os.Getenv("NEXUS_CALLS")+".completions", out.Bytes(), 0600))
+}

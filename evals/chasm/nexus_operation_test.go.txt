@@ -1,0 +1,212 @@
+package nexusoperation
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/callback"
+	callbackspb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"go.temporal.io/server/chasm/lib/rusttest"
+	"go.temporal.io/server/common/backoff"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/nexus/nexusrpc"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// The Rust test in rust/crates/temporal-chasm/src/nexus_operation/tests.rs runs the same steps. The
+// format is that of live_tree_test.go.txt.
+//
+// Go visits siblings in random order, which decides the numbers of new tasks. So an operation has
+// either visibility or a callback.
+
+type rustTree struct {
+	*rusttest.Tree
+	kind string
+}
+
+// kind is "visibility", "callback", "system" or "store". Only the last is not a root component.
+func newRustTree(t *testing.T, out *rusttest.Recording, kind, name string, timeouts [3]int) *rustTree {
+	r := &rustTree{
+		Tree: rusttest.NewTree(t, out, kind+"/"+name, &mockStoreLibrary{}, callback.NewNilLibrary(), NewRustLibrary()),
+		kind: kind,
+	}
+
+	r.Step("create", 0, func(ctx chasm.MutableContext) {
+		endpoint := "endpoint"
+		if kind == "system" {
+			endpoint = commonnexus.SystemEndpoint
+		}
+		seconds := func(seconds int) *durationpb.Duration {
+			if seconds == 0 {
+				return nil
+			}
+			return durationpb.New(time.Duration(seconds) * time.Second)
+		}
+		op := NewOperation(&nexusoperationpb.OperationState{
+			EndpointId:             "endpoint-id",
+			Endpoint:               endpoint,
+			Service:                "service",
+			Operation:              "operation",
+			ScheduledTime:          timestamppb.New(rusttest.Base),
+			ScheduleToStartTimeout: seconds(timeouts[0]),
+			StartToCloseTimeout:    seconds(timeouts[1]),
+			ScheduleToCloseTimeout: seconds(timeouts[2]),
+			RequestId:              "request",
+		})
+		if kind == "store" {
+			require.NoError(t, TransitionScheduled.Apply(op, ctx, EventScheduled{}))
+			require.NoError(t, r.Root.SetRootComponent(&mockStoreComponent{
+				Data: &nexusoperationpb.OperationState{Endpoint: "store"},
+				Op:   chasm.NewComponentField(ctx, op),
+			}))
+			return
+		}
+		op.RequestData = chasm.NewDataField(ctx, &nexusoperationpb.OperationRequestData{Input: rusttest.Payload("input"), Identity: "identity"})
+		if kind == "visibility" {
+			op.Visibility = chasm.NewComponentField(ctx, chasm.NewVisibility(ctx))
+		}
+		if kind == "callback" {
+			op.CompletionCallbacks()["attach-0"] = chasm.NewComponentField(ctx, callback.NewCallback(
+				"callback-request",
+				timestamppb.New(rusttest.Base),
+				&callbackspb.Callback{Variant: &callbackspb.Callback_Nexus_{Nexus: &callbackspb.Callback_Nexus{Url: "http://address:666/path"}}},
+			))
+		}
+		require.NoError(t, TransitionScheduled.Apply(op, ctx, EventScheduled{}))
+		require.NoError(t, r.Root.SetRootComponent(op))
+	})
+	return r
+}
+
+func (r *rustTree) operation(ctx chasm.MutableContext) *Operation {
+	component, err := r.Root.Component(ctx, chasm.ComponentRef{})
+	require.NoError(r.T, err)
+	if store, ok := component.(*mockStoreComponent); ok {
+		return store.Op.Get(ctx)
+	}
+	return component.(*Operation)
+}
+
+func (r *rustTree) save(name string, seconds int, result invocationResult) {
+	r.Step(name, seconds, func(ctx chasm.MutableContext) {
+		_, err := r.operation(ctx).saveInvocationResult(ctx, saveInvocationResultInput{result: result, retryPolicy: rusttest.RetryPolicy{}})
+		require.NoError(r.T, err)
+	})
+}
+
+func (r *rustTree) start(seconds int) {
+	r.save("start", seconds, invocationResultOK{
+		response: &nexusrpc.ClientStartOperationResponse[*commonpb.Payload]{
+			Pending: &nexusrpc.OperationHandle[*commonpb.Payload]{Token: "token"},
+		},
+		links: rusttest.Links("start"),
+	})
+}
+
+func (r *rustTree) requestCancel(name string, seconds int) {
+	r.Step(name, seconds, func(ctx chasm.MutableContext) {
+		require.NoError(r.T, r.operation(ctx).RequestCancel(ctx, &nexusoperationpb.CancellationState{
+			RequestId:     "cancel",
+			RequestedTime: timestamppb.New(rusttest.Base),
+			Identity:      "identity",
+			Reason:        "reason",
+		}))
+	})
+}
+
+func (r *rustTree) saveCancel(name string, seconds int, result cancellationResult) {
+	r.Step(name, seconds, func(ctx chasm.MutableContext) {
+		_, err := r.operation(ctx).Cancellation.Get(ctx).saveResult(ctx, saveCancellationResultInput{
+			result:      result,
+			retryPolicy: func() backoff.RetryPolicy { return rusttest.RetryPolicy{} },
+		})
+		require.NoError(r.T, err)
+	})
+}
+
+func (r *rustTree) complete(seconds int, completion *persistencespb.ChasmNexusCompletion) {
+	completion.RequestId = "request"
+	completion.OperationToken = "completion-token"
+	completion.StartTime = timestamppb.New(rusttest.Base.Add(2 * time.Second))
+	completion.Links = rusttest.Links("completion")
+	r.Step("complete", seconds, func(ctx chasm.MutableContext) {
+		require.NoError(r.T, r.operation(ctx).HandleNexusCompletion(ctx, completion))
+	})
+}
+
+func TestRustNexusOperations(t *testing.T) {
+	out := &rusttest.Recording{}
+	success := func() *persistencespb.ChasmNexusCompletion {
+		return &persistencespb.ChasmNexusCompletion{Outcome: &persistencespb.ChasmNexusCompletion_Success{Success: rusttest.Payload("result")}}
+	}
+	failure := func(failure *failurepb.Failure) *persistencespb.ChasmNexusCompletion {
+		return &persistencespb.ChasmNexusCompletion{Outcome: &persistencespb.ChasmNexusCompletion_Failure{Failure: failure}}
+	}
+	for _, kind := range []string{"visibility", "callback", "system", "store"} {
+		create := func(name string, timeouts ...int) *rustTree {
+			if timeouts == nil {
+				timeouts = []int{100, 200, 1000}
+			}
+			return newRustTree(t, out, kind, name, [3]int(timeouts))
+		}
+
+		r := create("canceled while waiting")
+		r.save("retry", 1, invocationResultRetry{failure: rusttest.Failure("retry")})
+		r.Due(11)
+		r.requestCancel("cancel", 12)
+		r.requestCancel("cancel again", 13)
+		r.start(14)
+		r.saveCancel("cancel retry", 15, cancellationResultRetry{failure: rusttest.Failure("cancel retry")})
+		r.Due(25)
+		r.saveCancel("cancel result", 26, cancellationResultOK{})
+		r.complete(27, failure(rusttest.Canceled()))
+
+		r = create("cancellation refused", 0, 0, 0)
+		r.start(1)
+		r.requestCancel("cancel", 2)
+		r.saveCancel("cancel result", 3, cancellationResultFail{failure: rusttest.Failure("refused")})
+		r.complete(4, success())
+		r.requestCancel("cancel again", 5)
+
+		r = create("completed before start")
+		r.complete(3, success())
+		r = create("failed while backing off")
+		r.save("retry", 1, invocationResultRetry{failure: rusttest.Failure("retry")})
+		r.complete(3, failure(rusttest.Failure("failed")))
+
+		r = create("synchronous")
+		r.save("result", 1, invocationResultOK{
+			response: &nexusrpc.ClientStartOperationResponse[*commonpb.Payload]{Successful: rusttest.Payload("result")},
+			links:    rusttest.Links("result"),
+		})
+		r = create("attempt failed")
+		r.save("result", 1, invocationResultFail{failure: rusttest.Failure("failed")})
+		r = create("attempt canceled")
+		r.save("result", 1, invocationResultCancel{failure: rusttest.Canceled()})
+		r = create("attempt timed out")
+		r.save("result", 1, invocationResultTimeout{failure: rusttest.Failure("timeout")})
+
+		r = create("schedule to start")
+		r.Due(100)
+		r = create("start to close")
+		r.start(1)
+		r.Due(201)
+		r = create("schedule to close", 0, 0, 1000)
+		r.Due(1000)
+
+		if kind != "store" {
+			r = create("terminated")
+			r.start(1)
+			r.Terminate("terminate", 2)
+			r.Terminate("terminate again", 3)
+		}
+	}
+	out.Save(t, "nexus-operations")
+}

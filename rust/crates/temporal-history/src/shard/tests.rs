@@ -1,16 +1,23 @@
 //! Shards on a store in memory that can fail, lose answers and apply writes late.
 
+mod activity_control;
+mod admin;
 mod context;
 mod controller;
 mod executors;
 mod queues;
 mod race;
+mod repair;
+mod reset;
+mod starts;
+mod workflow_tasks;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use prost::Message as _;
 use temporal_common::clock::EventTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_common::go::Duration;
@@ -22,19 +29,22 @@ use temporal_namespace::{
     ClusterMetadataPersistence, Lookup, Metadata, NamespacePage, NamespacePersistence,
     NamespaceRecord, Registry,
 };
+use temporal_persistence::error::CurrentWorkflowConditionFailed;
 use temporal_persistence::manager::calls::{Calls, RetryPolicy};
 use temporal_persistence::manager::execution::{ExecutionManager, ExecutionOptions};
 use temporal_persistence::manager::shard::ShardManager;
 use temporal_persistence::store::{ExecutionStore, ShardStore};
 use temporal_persistence::tasks::{Category, Key};
 use temporal_persistence::types::{self, HistoryTask};
+use temporal_persistence::wire::WorkflowExecutionState as WireState;
 use temporal_persistence::{DataBlob, PersistenceError, Stored};
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
 use super::context::{Phase, ShardImpl};
 use super::{Config, Engine, EngineFactory, ShardContext, ShardServices, TaskMap};
 use crate::tasks::{CategoryRegistry, Task, TaskKind, WorkflowKey};
-use crate::time::{Time, add};
+use crate::time::{Time, add, time_value};
 
 type StoreResult<T> = Result<T, PersistenceError>;
 
@@ -91,7 +101,9 @@ enum Plan {
 #[derive(Default)]
 struct Rows {
     history: Vec<types::AppendHistoryNodesRequest>,
+    /// The current run.
     snapshot: Option<types::WorkflowSnapshot>,
+    previous_runs: Vec<types::WorkflowSnapshot>,
     buffered_events: Vec<DataBlob>,
     mutation: Option<types::WorkflowMutation>,
     /// Range ID and info.
@@ -113,11 +125,14 @@ impl Rows {
     // A rejected task may evict the run. A subsequent read must see the
     // committed mutation, including removed activities and the next task.
     fn apply_mutation(&mut self, change: &types::WorkflowMutation) {
-        let Some(row) = self.snapshot.as_mut().filter(|row| {
+        let is_changed = |row: &types::WorkflowSnapshot| {
             row.namespace_id == change.namespace_id
                 && row.workflow_id == change.workflow_id
                 && row.run_id == change.run_id
-        }) else {
+        };
+        let is_current = self.snapshot.as_ref().is_some_and(is_changed);
+        let mut runs = self.snapshot.iter_mut().chain(&mut self.previous_runs);
+        let Some(row) = runs.find(|row| is_changed(row)) else {
             return;
         };
         row.execution_info.clone_from(&change.execution_info);
@@ -150,11 +165,57 @@ impl Rows {
             .retain(|key| !change.delete_signal_requested_ids.contains(key));
         row.signal_requested_ids
             .extend(change.upsert_signal_requested_ids.iter().cloned());
+        if !is_current {
+            return;
+        }
         if change.clear_buffered_events {
             self.buffered_events.clear();
         }
         self.buffered_events
             .extend(change.new_buffered_events.iter().cloned());
+    }
+
+    /// The state in the current record. Only runs with a start event have a first run.
+    fn current(&self, namespace_id: &str, workflow_id: &str) -> Option<WireState> {
+        let row = self.snapshot.as_ref()?;
+        let state = WireState::decode(row.execution_state.data.as_slice());
+        let state = state.expect("a valid state");
+        let same = row.namespace_id == namespace_id && row.workflow_id == workflow_id;
+        (same && !state.first_execution_run_id.is_empty()).then_some(state)
+    }
+
+    fn check_current(&self, request: &types::CreateWorkflowExecutionRequest) -> StoreResult<()> {
+        let new = &request.new_workflow_snapshot;
+        let Some(state) = self.current(&new.namespace_id, &new.workflow_id) else {
+            return Ok(());
+        };
+        let last_write_version = self.snapshot.as_ref().unwrap().last_write_version;
+        if request.mode == types::CreateWorkflowMode::UpdateCurrent
+            && state.state == WorkflowExecutionState::Completed as i32
+            && state.run_id == request.previous_run_id
+            && last_write_version == request.previous_last_write_version
+        {
+            return Ok(());
+        }
+        let failed = CurrentWorkflowConditionFailed {
+            msg: "test".into(),
+            start_time: state.start_time.as_ref().map(|t| time_value(Some(t))),
+            request_ids: state.request_ids.into_iter().collect(),
+            run_id: state.run_id,
+            first_execution_run_id: state.first_execution_run_id,
+            state: state.state,
+            status: state.status,
+            last_write_version,
+        };
+        Err(PersistenceError::CurrentWorkflowConditionFailed(Box::new(
+            failed,
+        )))
+    }
+
+    fn set_current(&mut self, new: &types::WorkflowSnapshot) {
+        self.buffered_events.clear();
+        self.previous_runs
+            .extend(self.snapshot.replace(new.clone()));
     }
 
     fn check_range(&self, shard_id: i32, range_id: i64) -> StoreResult<()> {
@@ -331,15 +392,14 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::CreateWorkflowExecutionRequest,
     ) -> StoreResult<()> {
+        self.rows().check_current(request)?;
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
             .await?;
         self.rows()
             .history
             .extend_from_slice(&request.new_workflow_new_events);
-        let mut rows = self.rows();
-        rows.buffered_events.clear();
-        rows.snapshot = Some(request.new_workflow_snapshot.clone());
+        self.rows().set_current(&request.new_workflow_snapshot);
         Ok(())
     }
 
@@ -359,6 +419,13 @@ impl ExecutionStore for FakeStore {
         let mut rows = self.rows();
         rows.apply_mutation(&request.update_workflow_mutation);
         rows.mutation = Some(request.update_workflow_mutation.clone());
+        if let Some(new) = &request.new_workflow_snapshot
+            && rows.snapshot.is_some()
+        {
+            rows.history
+                .extend_from_slice(&request.new_workflow_new_events);
+            rows.set_current(new);
+        }
         Ok(())
     }
 
@@ -366,14 +433,39 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ConflictResolveWorkflowExecutionRequest,
     ) -> StoreResult<()> {
-        let tasks = request.reset_workflow_snapshot.tasks.clone();
+        let base = &request.reset_workflow_snapshot;
+        let new = request.new_workflow_snapshot.iter();
+        let current = request.current_workflow_mutation.iter();
+        let tasks = base.tasks.clone().into_iter();
+        let tasks = tasks
+            .chain(new.flat_map(|new| new.tasks.clone()))
+            .chain(current.flat_map(|current| current.tasks.clone()));
         self.write(
             "conflict_resolve",
             request.shard_id,
             request.range_id,
             tasks,
         )
-        .await
+        .await?;
+        let mut rows = self.rows();
+        for events in [
+            &request.reset_workflow_new_events,
+            &request.new_workflow_new_events,
+            &request.current_workflow_new_events,
+        ] {
+            rows.history.extend_from_slice(events);
+        }
+        let mut runs = rows.previous_runs.iter_mut();
+        if let Some(row) = runs.find(|row| row.run_id == base.run_id) {
+            row.clone_from(base);
+        }
+        if let Some(current) = &request.current_workflow_mutation {
+            rows.apply_mutation(current);
+        }
+        if let Some(new) = &request.new_workflow_snapshot {
+            rows.set_current(new);
+        }
+        Ok(())
     }
 
     async fn set_workflow_execution(
@@ -401,19 +493,13 @@ impl ExecutionStore for FakeStore {
         request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetCurrentExecutionResponse> {
         self.call("get_current", |_| Ok(())).await?;
-        // The only run that the store keeps is the current one.
-        let rows = self.rows();
-        let snapshot = rows
-            .snapshot
-            .as_ref()
-            .filter(|s| {
-                s.namespace_id == request.namespace_id && s.workflow_id == request.workflow_id
-            })
+        let state = self
+            .rows()
+            .current(&request.namespace_id, &request.workflow_id)
             .ok_or_else(|| PersistenceError::NotFound("no current run".into()))?;
-        let state = snapshot.execution_state.data.as_slice();
         Ok(types::GetCurrentExecutionResponse {
-            run_id: snapshot.run_id.clone(),
-            execution_state: prost::Message::decode(state).unwrap(),
+            run_id: state.run_id.clone(),
+            execution_state: state,
         })
     }
 
@@ -421,16 +507,25 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetWorkflowExecutionResponse> {
-        let rows = self.rows();
+        let mut rows = self.rows();
+        rows.calls.push("get_workflow");
         let snapshot = rows
             .snapshot
-            .as_ref()
-            .filter(|s| {
+            .iter()
+            .chain(&rows.previous_runs)
+            .find(|s| {
                 s.namespace_id == request.namespace_id
                     && s.workflow_id == request.workflow_id
                     && s.run_id == request.run_id
             })
             .ok_or_else(|| PersistenceError::NotFound("run".into()))?;
+        let current = rows.snapshot.as_ref();
+        let is_current = current.is_some_and(|row| row.run_id == request.run_id);
+        let buffered_events = if is_current {
+            rows.buffered_events.clone()
+        } else {
+            Vec::new()
+        };
         Ok(types::GetWorkflowExecutionResponse {
             db_record_version: snapshot.db_record_version,
             state: types::WorkflowMutableState {
@@ -446,7 +541,7 @@ impl ExecutionStore for FakeStore {
                 signal_requested_ids: snapshot.signal_requested_ids.iter().cloned().collect(),
                 chasm_nodes: snapshot.chasm_nodes.clone(),
                 checksum: snapshot.checksum.clone(),
-                buffered_events: rows.buffered_events.clone(),
+                buffered_events,
             },
         })
     }
@@ -585,24 +680,44 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        let nodes = self
+        let mut nodes: Vec<_> = self
             .rows()
             .history
             .iter()
             .filter(|batch| {
-                batch.branch_token == request.branch_token
+                batch.branch_info.branch_id == request.branch_id
                     && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)
             })
             .map(|batch| batch.node.clone())
             .collect();
+        if request.reverse_order {
+            nodes.reverse();
+        }
+        if !request.next_page_token.is_empty() {
+            let cursor = i64::from_be_bytes(request.next_page_token[..].try_into().unwrap());
+            nodes.retain(|node| {
+                if request.reverse_order {
+                    node.node_id < cursor
+                } else {
+                    node.node_id > cursor
+                }
+            });
+        }
+        let mut next_page_token = Vec::new();
+        let limit = request.page_size.max(1) as usize;
+        if nodes.len() > limit {
+            nodes.truncate(limit);
+            next_page_token = nodes[limit - 1].node_id.to_be_bytes().to_vec();
+        }
         Ok(types::ReadHistoryBranchResponse {
             nodes,
-            next_page_token: Vec::new(),
+            next_page_token,
         })
     }
 
+    // The token of the new branch names its ancestors, and reads ask for them.
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {
-        unimplemented!()
+        self.call("fork", |_| Ok(())).await
     }
 
     async fn delete_history_branch(
