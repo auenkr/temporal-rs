@@ -1,6 +1,9 @@
 //! Errors that several handlers return (`service/frontend/errors.go`).
 
-use temporal_common::{error::ServiceError, go::strconv::quote};
+use temporal_common::{
+    error::{ErrorKind, ServiceError},
+    go::strconv::quote,
+};
 
 macro_rules! invalid_arguments {
     ($($name:ident: $message:literal,)*) => {
@@ -27,12 +30,14 @@ invalid_arguments! {
     fairness_key_empty: "fairness weight override key must not be empty",
     fast_forward_id_not_set: "time-skipping config invalid: fast_forward_id must be set",
     id_reuse_policy_not_allowed: "Scheduled workflow must not contain WorkflowIDReusePolicy",
+    identity_not_set: "Identity is not set on request.",
     identity_too_long: "Identity length exceeds limit.",
     invalid_event_query_range: "Invalid event query range.",
     invalid_page_size: "Invalid PageSize.",
     invalid_run_id: "Invalid RunId.",
     invalid_task_queue_partition: "Task Queue Partition invalid, use a different Task Queue or Task Queue Type",
     invalid_task_token: "Invalid TaskToken.",
+    migration_target_not_set: "Target is not set on request.",
     multi_operation_cron_schedule: "CronSchedule is not allowed.",
     multi_operation_eager_workflow: "RequestEagerExecution is not supported.",
     multi_operation_first_execution_run_id: "FirstExecutionRunId is not allowed.",
@@ -49,6 +54,7 @@ invalid_arguments! {
     request_id_not_set: "RequestId is not set on request.",
     request_id_too_long: "RequestId length exceeds limit.",
     request_not_set: "Request is nil.",
+    schedule_id_not_set: "ScheduleId is not set on request.",
     schedule_patch_not_set: "Patch is not set on request.",
     signal_name_not_set: "SignalName is not set on request.",
     signal_name_too_long: "SignalName length exceeds limit.",
@@ -153,4 +159,8 @@ mod tests {
             assert_eq!(parse_uuid(&id).unwrap_err(), error);
         }
     }
+}
+
+pub fn is_not_found(status: &tonic::Status) -> bool {
+    *ServiceError::from(status.clone()).kind() == ErrorKind::NotFound
 }

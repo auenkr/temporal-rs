@@ -54,14 +54,14 @@ const RUN_ID: &str = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
 
 /// The next answers of methods, instead of the usual ones.
 #[derive(Default)]
-struct Answers(Mutex<Vec<(&'static str, Box<dyn Any + Send>)>>);
+pub(crate) struct Answers(Mutex<Vec<(&'static str, Box<dyn Any + Send>)>>);
 
 impl Answers {
-    fn push<T: Send + 'static>(&self, method: &'static str, answer: Result<T, Status>) {
+    pub(crate) fn push<T: Send + 'static>(&self, method: &'static str, answer: Result<T, Status>) {
         lock(&self.0).push((method, Box::new(answer)));
     }
 
-    fn take<T: 'static>(&self, method: &str) -> Option<Result<T, Status>> {
+    pub(crate) fn take<T: 'static>(&self, method: &str) -> Option<Result<T, Status>> {
         let mut answers = lock(&self.0);
         let i = answers.iter().position(|(name, _)| *name == method)?;
         let answer = answers.remove(i).1;

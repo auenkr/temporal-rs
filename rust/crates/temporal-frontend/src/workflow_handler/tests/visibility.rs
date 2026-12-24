@@ -34,15 +34,15 @@ use super::*;
 
 /// Keeps the requests it gets. There is one workflow, unless there is an error.
 #[derive(Default)]
-pub(super) struct Visibility {
-    pub(super) error: Option<PersistenceError>,
-    pub(super) lists: Mutex<Vec<ListRequest>>,
-    pub(super) counts: Mutex<Vec<CountRequest>>,
+pub(crate) struct Visibility {
+    pub(crate) error: Option<PersistenceError>,
+    pub(crate) lists: Mutex<Vec<ListRequest>>,
+    pub(crate) counts: Mutex<Vec<CountRequest>>,
     /// Instead of the usual workflow.
-    pub(super) workflows: Option<Vec<WorkflowExecutionInfo>>,
-    pub(super) chasm_executions: Vec<VisibilityExecutionInfo>,
-    pub(super) chasm_lists: Mutex<Vec<ListChasmExecutionsRequest>>,
-    pub(super) chasm_counts: Mutex<Vec<CountChasmExecutionsRequest>>,
+    pub(crate) workflows: Option<Vec<WorkflowExecutionInfo>>,
+    pub(crate) chasm_executions: Vec<VisibilityExecutionInfo>,
+    pub(crate) chasm_lists: Mutex<Vec<ListChasmExecutionsRequest>>,
+    pub(crate) chasm_counts: Mutex<Vec<CountChasmExecutionsRequest>>,
 }
 
 impl Visibility {
@@ -197,7 +197,7 @@ impl ClusterMetadataStore for Cluster {
     }
 }
 
-pub(super) fn stores_with(visibility: Arc<Visibility>) -> Stores {
+pub(crate) fn stores_with(visibility: Arc<Visibility>) -> Stores {
     Stores {
         visibility,
         cluster_metadata: Arc::new(Cluster),
@@ -209,7 +209,7 @@ pub(crate) fn stores() -> Stores {
     stores_with(Arc::default())
 }
 
-pub(super) fn handler_of(
+pub(crate) fn handler_of(
     visibility: Visibility,
     matching: Arc<Matching>,
     settings: &[(&str, Value)],

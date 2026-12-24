@@ -506,7 +506,7 @@ impl WorkflowHandler {
             .await;
         match described {
             Ok(info) => Ok(is_schedule(&info)),
-            Err(status) if is_not_found(&status) => Ok(false),
+            Err(status) if errors::is_not_found(&status) => Ok(false),
             Err(status) => Err(status),
         }
     }
@@ -763,7 +763,7 @@ impl WorkflowHandler {
                     && state.first_execution_run_id == execution.run_id
             }
             // After other errors it is not known, so it stays.
-            Err(status) => !is_not_found(&status),
+            Err(status) => !errors::is_not_found(&status),
         }
     }
 
@@ -1218,10 +1218,6 @@ impl WorkflowHandler {
             groups: groups.collect(),
         })
     }
-}
-
-fn is_not_found(status: &Status) -> bool {
-    *ServiceError::from(status.clone()).kind() == ErrorKind::NotFound
 }
 
 fn is_already_started(status: &Status) -> bool {

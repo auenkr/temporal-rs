@@ -16,12 +16,16 @@ use temporal_proto::temporal::{
             TaskQueueUserData, VersionedTaskQueueUserData,
         },
     },
+    server::chasm::lib::scheduler::proto::v1 as scheduler,
 };
 
 use super::{admin_service_server::AdminService, *};
 use crate::{
     chain::testing::{self, CURRENT, NAMESPACE, lock},
-    workflow_handler::tests::visibility,
+    workflow_handler::tests::{
+        Answers,
+        visibility::{self, Visibility},
+    },
 };
 
 const NAMESPACE_ID: &str = "test-namespace-id";
@@ -31,6 +35,7 @@ const RUN_ID: &str = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
 #[derive(Default)]
 struct Peers {
     requests: Mutex<Vec<Box<dyn Any + Send>>>,
+    answers: Answers,
 }
 
 impl Peers {
@@ -66,7 +71,10 @@ macro_rules! peers {
                 request: Request<$module::$request>,
             ) -> Result<Response<$module::$response>, Status> {
                 self.keep(request.into_inner());
-                Ok(Response::new($module::$response { $($value)* }))
+                let answer = self.answers.take(stringify!($name));
+                answer
+                    .unwrap_or(Ok($module::$response { $($value)* }))
+                    .map(Response::new)
             })*
         }
     };
@@ -112,6 +120,17 @@ peers! {
         next_page_token: "next".into(),
     };
     reapply_events: ReapplyEventsRequest => ReapplyEventsResponse {};
+    describe_workflow_execution: DescribeWorkflowExecutionRequest
+        => DescribeWorkflowExecutionResponse { ..Default::default() };
+    signal_workflow_execution: SignalWorkflowExecutionRequest
+        => SignalWorkflowExecutionResponse { ..Default::default() };
+    start_workflow_execution: StartWorkflowExecutionRequest
+        => StartWorkflowExecutionResponse { ..Default::default() };
+}
+
+peers! {
+    SchedulerService, scheduler;
+    migrate_to_workflow: MigrateToWorkflowRequest => MigrateToWorkflowResponse {};
 }
 
 fn user_data() -> TaskQueueTypeUserData {
@@ -242,16 +261,27 @@ impl Database for Peers {
 }
 
 fn handler_with(settings: &[(&str, Value)]) -> (Arc<dyn AdminService>, Arc<Peers>) {
+    handler_of(settings, Arc::default())
+}
+
+fn handler_of(
+    settings: &[(&str, Value)],
+    visibility: Arc<Visibility>,
+) -> (Arc<dyn AdminService>, Arc<Peers>) {
     let peers = Arc::new(Peers::default());
-    let store = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]);
+    let store = testing::Store::new(vec![
+        testing::namespace(NAMESPACE, CURRENT),
+        testing::namespace("passive", testing::OTHER),
+    ]);
     let parts = Parts {
         registry: store.registry(),
         current_cluster: CURRENT.into(),
         shard_count: 4,
         history: peers.clone(),
         matching: peers.clone(),
+        scheduler: peers.clone(),
         operator: peers.clone(),
-        stores: visibility::stores(),
+        stores: visibility::stores_with(visibility),
         hosts: peers.clone(),
         database: peers.clone(),
     };
@@ -285,6 +315,9 @@ fn assert_error<T: std::fmt::Debug>(
 fn assert_invalid<T: std::fmt::Debug>(result: Result<Response<T>, Status>, message: &str) {
     assert_error(result, &ErrorKind::InvalidArgument, message);
 }
+
+mod batch;
+mod migration;
 
 #[test]
 fn resolves_archetypes() {

@@ -1,6 +1,8 @@
 //! The handlers of AdminService (`service/frontend/admin_handler.go`). Methods that are not here answer
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
+mod batch;
+mod migration;
 #[cfg(test)]
 mod tests;
 
@@ -34,6 +36,7 @@ use temporal_proto::temporal::{
         matchingservice::v1::{self as matching, matching_service_server::MatchingService},
         persistence::v1::ClusterMetadata,
     },
+    server::chasm::lib::scheduler::proto::v1::scheduler_service_server::SchedulerService,
 };
 use tonic::{Request, Response, Status};
 
@@ -85,6 +88,7 @@ pub struct Parts {
     pub shard_count: i32,
     pub history: Arc<dyn HistoryService>,
     pub matching: Arc<dyn MatchingService>,
+    pub scheduler: Arc<dyn SchedulerService>,
     /// The client of this cluster's OperatorService.
     pub operator: Arc<dyn OperatorService>,
     pub stores: Stores,
@@ -95,6 +99,7 @@ pub struct Parts {
 pub struct AdminHandler {
     parts: Parts,
     list_history_tasks: Property<bool, Global>,
+    max_batches: Property<i64, Global>,
     max_page_size: Property<i64, Namespace>,
 }
 
@@ -131,6 +136,7 @@ impl AdminHandler {
         Self {
             parts,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
+            max_batches: keys::FRONTEND_MAX_CONCURRENT_ADMIN_BATCH_OPERATION.get(config),
             max_page_size: keys::FRONTEND_VISIBILITY_MAX_PAGE_SIZE.get(config),
         }
     }
@@ -933,9 +939,11 @@ handlers! {
     list_executions: ListExecutionsRequest => ListExecutionsResponse,
     list_history_tasks: ListHistoryTasksRequest => ListHistoryTasksResponse,
     list_queues: ListQueuesRequest => ListQueuesResponse,
+    migrate_schedule: MigrateScheduleRequest => MigrateScheduleResponse,
     reapply_events: ReapplyEventsRequest => ReapplyEventsResponse,
     rebuild_mutable_state: RebuildMutableStateRequest => RebuildMutableStateResponse,
     refresh_workflow_tasks: RefreshWorkflowTasksRequest => RefreshWorkflowTasksResponse,
     remove_search_attributes: RemoveSearchAttributesRequest => RemoveSearchAttributesResponse,
     remove_task: RemoveTaskRequest => RemoveTaskResponse,
+    start_admin_batch_operation: StartAdminBatchOperationRequest => StartAdminBatchOperationResponse,
 }

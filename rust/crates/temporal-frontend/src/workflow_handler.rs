@@ -3,7 +3,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod activities;
-mod batch;
+pub(crate) mod batch;
 mod standalone;
 mod standalone_activities;
 mod standalone_nexus;

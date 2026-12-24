@@ -153,6 +153,7 @@ pub(super) fn handler(shared: &Shared, stores: Stores) -> Result<AdminHandler, S
         shard_count: shared.config.persistence.num_history_shards,
         history: shared.clients.history(),
         matching: shared.matching().map_err(|e| e.to_string())?,
+        scheduler: shared.clients.history(),
         operator: shared.clients.operator(),
         stores,
         hosts: Arc::new(Members {
