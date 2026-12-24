@@ -311,3 +311,33 @@ With d1bf4a16, 51609020844 passed all four handoff tests including stale,
 early, rounded and repeated keys. In 51609015904 callback_timer passed
 16/16 across eight configurations with the original owner persisting
 success before Go takeover.
+
+## Workflow start registration
+
+The callback_start scenario starts the run on the selected History owner.
+In control 51630080143 the all-Go baseline and Rust Frontend with Go History
+passed, then Rust History rejected the start with "completion callbacks of
+a workflow". The older handoff scenarios start on Go and miss this case.
+
+For a fresh CHASM workflow, convert every HTTP Nexus callback before
+publishing the tree. Use the start event timestamp and the original request
+ID for every child. Go deliberately reuses this ID for workflow callbacks.
+The map key is the request ID, a hyphen and the zero-based index. Encode the
+path with the collection separator. The root records the count and combined
+encoded size of the API callbacks, including headers and links. Standby
+children have no tasks. Publish the collection and children in the same
+transaction as the workflow root. After restart, a successful close
+schedules independent deliveries. The comparison checks one retry and one
+successful sibling, transfers the retry to Go and reloads both outcomes.
+
+History owns HTTP invocation and backoff. These callbacks require no
+temporal-worker registration. The scheduler MigrateScheduleToChasm
+activity has a separate MigrationTarget dependency. The worker still
+registers it with no target. Keep shared polling guarded until the scheduler
+client and service are available. HSM fallback when CHASM callbacks are
+disabled, NexusHandler registration, subsequent attachment, update
+callbacks and non-successful workflow closes still need coverage.
+
+On 70df9760 the live registration comparison passed all eight configurations
+in 51631609995. History CHASM handoff 51630523733 and Worker components
+51630524506 also passed.
