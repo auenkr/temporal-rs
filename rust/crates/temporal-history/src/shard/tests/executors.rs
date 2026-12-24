@@ -745,6 +745,7 @@ async fn activity_slots_survive_duplicate_start_and_release_retry() {
     run.complete_task(Attributes::ScheduleActivityTaskCommandAttributes(
         ScheduleActivityTaskCommandAttributes {
             activity_id: "a".into(),
+            task_queue: Some(super::workflow_tasks::queue()),
             activity_type: Some(ActivityType {
                 name: "echo".into(),
             }),

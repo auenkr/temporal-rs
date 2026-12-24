@@ -40,3 +40,9 @@ also changes the duplicate's slot ID and simulates an unavailable reply to
 the first Batch. It verifies a retryable error and identical release requests
 on redelivery. This fault is injected at the dispatcher boundary, not on
 the live gRPC connection.
+
+The combined preview includes M6 command validation and M1's full-precision
+timer check. The activity command in a shard test must specify the task queue,
+as it does in the live comparison. In 51609749399 that test alone failed
+validation before scheduling an activity. Live dispatch 51609515962 passed
+with the stricter validator and both implementations.
