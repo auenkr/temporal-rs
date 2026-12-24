@@ -70,10 +70,7 @@ impl IntoResponse for Error {
 }
 
 fn decode(value: &str) -> Result<String> {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8()
-        .map(|s| s.into_owned())
-        .map_err(|_| bad("invalid URL"))
+    temporal_nexus::url::unescape_segment(value).map_err(|_| bad("invalid URL"))
 }
 
 struct Call<'a> {
@@ -195,7 +192,10 @@ impl Call<'_> {
         let failure = match state {
             "succeeded" => None,
             "failed" | "canceled" if !content::is_json(self.header("content-type")) => {
-                return Err(bad(format!("invalid request content type: {:?}", self.header("content-type"))));
+                return Err(bad(format!(
+                    "invalid request content type: {:?}",
+                    self.header("content-type")
+                )));
             }
             "failed" | "canceled" => Some(
                 NexusFailure::from_json(self.body).map_err(|_| bad("invalid failure content"))?,
@@ -277,7 +277,13 @@ impl Call<'_> {
                 .complete_nexus_operation(tonic::Request::new(request)),
         )
         .await
-        .map_err(rpc_error)?;
+        .map_err(|status| {
+            if status.code() == tonic::Code::NotFound {
+                missing(status.message())
+            } else {
+                downstream_error(status)
+            }
+        })?;
         Ok(StatusCode::OK.into_response())
     }
 
@@ -337,7 +343,10 @@ impl Call<'_> {
             _ => return Err(missing("not found")),
         };
         if self.method != Method::POST {
-            return Err(bad(format!("invalid request method: expected POST, got {:?}", self.method.as_str())));
+            return Err(bad(format!(
+                "invalid request method: expected POST, got {:?}",
+                self.method.as_str()
+            )));
         }
         let ns = shared
             .namespaces
@@ -429,7 +438,7 @@ impl Call<'_> {
             client.dispatch_nexus_task(tonic::Request::new(req)),
         )
         .await
-        .map_err(rpc_error)?
+        .map_err(downstream_error)?
         .into_inner();
         dispatch_response(response, cancel)
     }
@@ -443,6 +452,19 @@ fn lookup(err: temporal_common::error::ServiceError, msg: String) -> Error {
     }
 }
 
+fn downstream_error(status: Status) -> Error {
+    match status.code() {
+        tonic::Code::InvalidArgument => bad("bad request"),
+        tonic::Code::NotFound => missing("not found"),
+        tonic::Code::Unauthenticated => Error(
+            StatusCode::UNAUTHORIZED,
+            "authentication failed".into(),
+            None,
+        ),
+        _ => rpc_error(status),
+    }
+}
+
 fn rpc_error(status: Status) -> Error {
     use tonic::Code;
     match status.code() {
@@ -450,14 +472,19 @@ fn rpc_error(status: Status) -> Error {
         Code::PermissionDenied => Error(StatusCode::FORBIDDEN, "permission denied".into(), None),
         Code::Unauthenticated => Error(StatusCode::UNAUTHORIZED, "unauthorized".into(), None),
         Code::InvalidArgument => bad(status.message()),
-        Code::Unavailable => Error(
+        Code::AlreadyExists | Code::FailedPrecondition | Code::OutOfRange => bad("bad request"),
+        Code::Unimplemented => Error(StatusCode::NOT_IMPLEMENTED, "not implemented".into(), None),
+        Code::Cancelled => Error(StatusCode::INTERNAL_SERVER_ERROR, "canceled".into(), None),
+        Code::Aborted | Code::Unavailable => Error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable".into(),
             None,
         ),
-        Code::DeadlineExceeded => {
-            Error(StatusCode::GATEWAY_TIMEOUT, "request timeout".into(), None)
-        }
+        Code::DeadlineExceeded => Error(
+            StatusCode::from_u16(520).unwrap(),
+            "request timeout".into(),
+            None,
+        ),
         Code::ResourceExhausted => Error(
             StatusCode::TOO_MANY_REQUESTS,
             "resource exhausted".into(),
