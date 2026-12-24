@@ -1445,6 +1445,25 @@ async fn session_queues_are_drained_without_rate_limit() {
     assert!(!drain.await.unwrap());
 }
 
+/// Otherwise the parent would give a task to a worker that is gone.
+#[tokio::test(start_paused = true)]
+async fn forwarded_polls_end_with_the_request() {
+    let mut setup = Setup::new(child());
+    let mut calls = answered_by_test(&mut setup);
+    let f = setup.build();
+    let request = call(None);
+    let poll = f.start_poll(PollMetadata::default(), request.clone());
+    let forwarded = recv(&mut calls).await;
+    // The server drops the handler and cancels the request if the client goes away.
+    poll.abort();
+    settle().await;
+    assert!(!forwarded.is_closed());
+    request.canceled.cancel();
+    settle().await;
+    assert!(forwarded.is_closed());
+    assert_eq!(f.matcher.data.waiting().1, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn polls_go_to_backlogs_with_a_higher_priority() {
     let (sender, mut requests) = unbounded_channel();

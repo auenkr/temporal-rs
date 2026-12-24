@@ -393,6 +393,15 @@ task into the backlog. After any other error the caller gets that error, and His
 Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
 stored without trying pollers.
 
+## Requests end with their client
+
+tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the
+request, unlike Go, where the context of the request is canceled. After a Frontend stopped, a poll that had
+been forwarded to the root stayed there until its deadline and swallowed the next task: the workflow only
+went on after the workflow task timeout of 10 s. `restart_history` in the evals took 15.4 s instead of 5.4 s
+in about half of the runs, right after `restart_frontend`. `Incoming` in `handler.rs` now cancels the
+`CallContext` when the handler ends or is dropped. Other services need the same for work they spawn.
+
 ## The way of requests to the handler
 
 `temporal_rpc::inbound` does what Go's unary interceptors do for History and Matching, in the same
