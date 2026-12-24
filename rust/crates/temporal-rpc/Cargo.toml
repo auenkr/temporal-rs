@@ -15,6 +15,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 h2 = "0.4"
 http = "1"
 http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 md-5 = "0.10"
 prost = { workspace = true }

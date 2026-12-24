@@ -237,3 +237,21 @@ async fn receives_baggage() {
     assert_eq!(received.metadata(baggage::WORKFLOW_TYPE).unwrap(), "type");
     server.abort();
 }
+
+#[tokio::test]
+async fn closed_dispatch_is_unavailable_but_rpc_cancellation_is_preserved() {
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (mut sender, connection) =
+        http2::handshake::<_, _, Body>(TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .unwrap();
+    drop(connection);
+    let error = sender.send_request(Request::new(Body::empty())).await.unwrap_err();
+    assert!(error.is_canceled() || error.is_closed());
+    assert_eq!(to_status(Box::new(error)).code(), Code::Unavailable);
+    let cancelled = Status::cancelled("operation was canceled");
+    assert_eq!(to_status(Box::new(cancelled)).code(), Code::Cancelled);
+}
