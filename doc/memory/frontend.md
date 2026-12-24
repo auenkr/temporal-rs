@@ -1016,3 +1016,53 @@ standalone roots. For CHASM workflow tokens set nexus_chasm=true.
 Use keep_go_history=true to replace only Frontend, or keep_go_frontend=true
 to replace only History. The last row uses the harness-only change at
 7b822d9b. All rows have identical Rust code. Setup requires Go scheduling.
+### Cross-cluster Nexus HTTP
+
+The joint base 68c4b787 combines Worker eee4d7a0, HTTP 2f91195a, M1
+History completion c06edbb7 and the official SDK example 3d10e1f8. Keep
+the Worker's unconditional futures dependency and include temporalio-workflow
+in the sdk feature. Actions 51665602901 passed the Frontend swap,
+51665606809 passed the History takeover, and 51665614517 passed the
+direct completion baseline and all seven candidate combinations.
+
+Dispatch namespace-smoke.yml with global_restore=true on the forwarding
+branch. Send requests to the previous owner after failover versions 2 and
+11 and poll the new owner. Endpoints are local to a cluster. By default
+the receiver resolves the worker target and forwards by namespace and
+queue, preserving an escaped slash in the queue. The endpoint forwarding
+flag instead preserves the endpoint URL. With xdc-redirection=false an
+inactive cluster returns 503. Resolve the destination only from cluster
+metadata and disable HTTP redirects. Do not use plaintext for peers
+configured for remote TLS. TLS forwarding is still unsupported.
+
+Sending a Vec through Axum added application/octet-stream to empty 202
+cancellation responses in 51666050000 and 200 completions in 51666519144.
+Use an explicit Body and copy the upstream headers. The Go baseline also
+occasionally returned NamespaceNotActive on failback after both History
+servers had converged. Probe forwarding through the previous Frontend
+with a missing execution before starting the workflow.
+
+The callback comparison uses a dedicated replicated namespace so the
+restore job's exact visibility counts stay unchanged. Only configurations
+with Go History can schedule the initial workflow operation on this base.
+Compare terminal histories on the active cluster after posting to standby.
+
+Actions 51667605945 on d306ed8b passed all four combinations of Go and
+Rust History and Matching. All compared 11 HTTP responses per direction.
+With Go History, both Matching configurations also matched all 12 standby
+callback responses and terminal histories. The earlier 51666914349
+passed three configurations and failed in the Go baseline before the
+Frontend probe was added.
+
+The separate joint candidate 36627a23 merges 68c4b787 with M3's
+7d42dd1b on eee4d7a0. On that exact head, official SDK 51667731255,
+HTTP 51667731089, joint takeover 51667730358, direct completion
+51667731413 and Worker compatibility 51667731349 passed. The SDK
+reported the same AlreadyStarted run ID and NotFound behavior, query
+value 3, result 7 and successful replay. The forwarding and CHASM
+follow-ups remain separate from this candidate.
+
+Full CI 51667730817 passed on 36627a23, including 154 paired
+Go/candidate rows in job 159718021546. The general matrix keeps Worker
+on Go. The separate Worker workflow above covers the SDK migration.
+Forwarding CI 51667611320 passed on d306ed8b.
