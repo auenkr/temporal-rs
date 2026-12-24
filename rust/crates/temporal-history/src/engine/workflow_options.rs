@@ -33,6 +33,9 @@ fn merge(
         if !["versioningOverride", "priority", "timeSkippingConfig"].contains(&root) {
             return Err(invalid(&format!("invalid path {path:?}")));
         }
+        if root == "priority" && !matches!(path, "priority" | "priority.priorityKey" | "priority.fairnessKey" | "priority.fairnessWeight") {
+            return Err(invalid(&format!("invalid path {path:?}")));
+        }
         if root == "timeSkippingConfig" {
             return Err(Error::NotPorted("time skipping"));
         }

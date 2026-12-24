@@ -1,6 +1,7 @@
 //! A new run that begins with the first events of another one (`ndc/state_rebuilder.go` and
 //! `ndc/workflow_resetter.go`). Reading and writing the runs is up to the engine.
 
+use temporal_chasm::hsm;
 use temporal_common::failure;
 use temporal_proto::temporal::api::enums::v1::{
     ResetReapplyExcludeType as Exclude, RetryState, UpdateAdmittedEventOrigin,
@@ -178,8 +179,7 @@ impl MutableState {
     /// `reapplyEvents` for a reset: adds what happened after the reset point again, unless its
     /// type (`ResetReapplyExcludeType`) is excluded.
     ///
-    /// The new run is neither canceled nor terminated because the old one was. It has no Nexus
-    /// operations, as their events cannot be replayed yet, so later events of them have no target.
+    /// The new run is neither canceled nor terminated because the old one was.
     pub fn reapply_event(&mut self, event: &HistoryEvent, excluded: &BTreeSet<i32>) -> Result<()> {
         let excludes = |kind: Exclude| excluded.contains(&(kind as i32));
         match event.event_type() {
@@ -209,6 +209,17 @@ impl MutableState {
                 }
             }
             EventType::WorkflowExecutionOptionsUpdated => self.reapply_options(event)?,
+            kind if hsm::nexus::triggers_workflow_task(kind).is_some() => {
+                match self.change_machines(|tree| hsm::nexus::cherry_pick(tree, event, excludes(Exclude::Nexus))) {
+                    Ok(()) => {
+                        // Reset schedules one workflow task after all reapplied events.
+                        let appended = self.history.reappend(event);
+                        self.cache_event(&appended);
+                    }
+                    Err(hsm::Error::NotFound(_) | hsm::Error::InvalidTransition(_) | hsm::Error::NotCherryPickable(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             _ => self.reapply_child_event(event)?,
         }
         Ok(())

@@ -19,11 +19,15 @@ import (
 )
 
 func resetPriority(path string, key int32) *workflowpb.PostResetOperation {
-	return &workflowpb.PostResetOperation{
+	fairness := "original"
+ if path != "priority" {
+  fairness = "ignored"
+ }
+ return &workflowpb.PostResetOperation{
 		Variant: &workflowpb.PostResetOperation_UpdateWorkflowOptions_{
 			UpdateWorkflowOptions: &workflowpb.PostResetOperation_UpdateWorkflowOptions{
 				WorkflowExecutionOptions: &workflowpb.WorkflowExecutionOptions{
-					Priority: &commonpb.Priority{PriorityKey: key, FairnessKey: "original"},
+					Priority: &commonpb.Priority{PriorityKey: key, FairnessKey: fairness},
 				},
 				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{path}},
 			},
@@ -56,7 +60,7 @@ func ResetOptions(original string) Scenario {
 		request := &workflowservice.ResetWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowExecution: w.execution(first), Reason: "options",
 			RequestId: uuid.NewString(), WorkflowTaskFinishEventId: 4,
-			PostResetOperations: []*workflowpb.PostResetOperation{resetPriority("priority", 2), resetPriority("unknown", 3)},
+			PostResetOperations: []*workflowpb.PostResetOperation{resetPriority("priority", 2), resetPriority("priority.unknown", 3)},
 		}
 		_, err = env.Client.ResetWorkflowExecution(ctx, request)
 		var invalid *serviceerror.InvalidArgument

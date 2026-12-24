@@ -652,3 +652,34 @@ fn visibility_snapshots_follow_workflow_status() {
     assert_eq!(closed.execution, open.execution);
     assert_eq!(closed.start_time, open.start_time);
 }
+
+#[test]
+fn reset_reapplies_only_matching_nexus_outcomes_once() {
+    use temporal_proto::temporal::api::enums::v1::ResetReapplyExcludeType;
+    use temporal_proto::temporal::api::history::v1::{
+        NexusOperationCompletedEventAttributes, NexusOperationScheduledEventAttributes,
+    };
+
+    let (mut state, _, _) = started_run(Settings::default());
+    let (scheduled, batch) = state.add_nexus_event(NexusOperationScheduledEventAttributes {
+        request_id: "operation".into(),
+        ..Default::default()
+    }, |_| {});
+    state.apply_nexus_event(batch, &scheduled).unwrap();
+    let outcome = |request: &str| state.history.create(NexusOperationCompletedEventAttributes {
+        scheduled_event_id: scheduled.event_id,
+        request_id: request.into(),
+        ..Default::default()
+    }, NOW);
+    let stale = outcome("another");
+    let completed = outcome("operation");
+    let before = state.history.next_event_id();
+    let none = BTreeSet::new();
+    state.reapply_event(&scheduled, &none).unwrap();
+    state.reapply_event(&stale, &none).unwrap();
+    state.reapply_event(&completed, &BTreeSet::from([ResetReapplyExcludeType::Nexus as i32])).unwrap();
+    assert_eq!(state.history.next_event_id(), before);
+    state.reapply_event(&completed, &none).unwrap();
+    state.reapply_event(&completed, &none).unwrap();
+    assert_eq!(state.history.next_event_id(), before + 1);
+}
