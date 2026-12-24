@@ -17,6 +17,7 @@ mod local;
 mod markers;
 mod matching;
 mod registry;
+mod replay;
 mod task;
 pub mod value;
 
@@ -29,5 +30,8 @@ pub use failure::{Error, FailedActivity, FailedChild};
 pub use history::HistoryPages;
 pub use local::{ActivityContext, ActivityInfo};
 pub use registry::{ContinueAsNew, Exit, Registry, WorkflowResult};
-pub use task::{Completion, Outcome, Responder, Run, TaskError, WorkerOptions};
+pub use replay::replay;
+pub use task::{
+    Completion, Heartbeat, Responder, Run, TaskError, WorkerOptions, WorkflowTask,
+};
 pub use temporal_common::go::Duration;
