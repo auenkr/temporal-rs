@@ -11,6 +11,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
     DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, DispatchNexusTaskResponse,
+    ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
     GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse, PollActivityTaskQueueRequest,
     PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
     PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, QueryWorkflowRequest,
@@ -75,6 +76,12 @@ pub trait MatchingClient: Send + Sync {
         request: DescribeTaskQueuePartitionRequest,
         deadline: Deadline,
     ) -> Result<DescribeTaskQueuePartitionResponse>;
+
+    async fn force_load_task_queue_partition(
+        &self,
+        request: ForceLoadTaskQueuePartitionRequest,
+        deadline: Deadline,
+    ) -> Result<ForceLoadTaskQueuePartitionResponse>;
 }
 
 /// The matching node that owns the task queue partition in the request, or for updates the user data

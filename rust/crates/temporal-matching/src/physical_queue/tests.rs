@@ -303,7 +303,7 @@ impl Fixture {
         };
         let decision = self
             .queue
-            .decide_on_pollers(now - nanos(waited), &task, ready(stats));
+            .decide_on_pollers(now - nanos(waited), (&task).into(), ready(stats));
         let decision = decision.await;
         decision.map(|decision| decision.poll_request_delta_suggestion)
     }

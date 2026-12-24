@@ -20,7 +20,9 @@ use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
-    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, PollActivityTaskQueueRequest,
+    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest,
+    ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
+    PollActivityTaskQueueRequest,
     PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
     PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, QueryWorkflowRequest,
 };
@@ -53,11 +55,14 @@ const UNLIMITED: Params = Params {
 /// Calls without a handler fail the test.
 #[derive(Default)]
 pub(crate) struct TestClient {
-    add_workflow_task: Option<Handler<AddWorkflowTaskRequest, Added>>,
-    add_activity_task: Option<Handler<AddActivityTaskRequest, Added>>,
-    query: Option<Handler<QueryWorkflowRequest, Result<QueryWorkflowResponse>>>,
+    pub(crate) add_workflow_task: Option<Handler<AddWorkflowTaskRequest, Added>>,
+    pub(crate) add_activity_task: Option<Handler<AddActivityTaskRequest, Added>>,
+    pub(crate) query: Option<Handler<QueryWorkflowRequest, Result<QueryWorkflowResponse>>>,
     pub(crate) poll:
         Option<Handler<PollWorkflowTaskQueueRequest, Result<PollWorkflowTaskQueueResponse>>>,
+    pub(crate) force_load: Option<
+        Handler<ForceLoadTaskQueuePartitionRequest, Result<ForceLoadTaskQueuePartitionResponse>>,
+    >,
 }
 
 #[async_trait]
@@ -116,6 +121,14 @@ impl MatchingClient for TestClient {
         _: Deadline,
     ) -> Result<DescribeTaskQueuePartitionResponse> {
         panic!("unexpected {request:?}")
+    }
+
+    async fn force_load_task_queue_partition(
+        &self,
+        request: ForceLoadTaskQueuePartitionRequest,
+        end: Deadline,
+    ) -> Result<ForceLoadTaskQueuePartitionResponse> {
+        self.force_load.as_ref().expect("no calls")(request, end).await
     }
 }
 

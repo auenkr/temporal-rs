@@ -123,6 +123,34 @@ pub struct PhysicalQueueParts {
     pub metrics: Handler,
 }
 
+/// What the number of pollers depends on of a task that a poller got.
+#[derive(Debug, Clone, Copy)]
+pub struct PolledTask {
+    is_from_backlog: bool,
+    /// In unix nanoseconds.
+    created: i64,
+}
+
+impl PolledTask {
+    /// For a task from another partition, about which nothing is known.
+    pub fn unknown(now: i64) -> Self {
+        Self {
+            is_from_backlog: false,
+            created: now,
+        }
+    }
+}
+
+impl From<&Task> for PolledTask {
+    fn from(task: &Task) -> Self {
+        Self {
+            is_from_backlog: task.source == TaskSource::DbBacklog,
+            // A task without a time counts as old, as in Go.
+            created: task.create_time().map_or(0, |time| proto_nanos(&time)),
+        }
+    }
+}
+
 /// The rates of one priority. They start together, so that they can be compared.
 struct Rates {
     added: RateTracker,
@@ -634,7 +662,6 @@ impl PhysicalQueue {
                 rate_per_second: rps.unwrap_or(DEFAULT_DISPATCH_RPS),
                 worker_version_capabilities: metadata.worker_version_capabilities.clone(),
                 deployment_options: metadata.deployment_options.clone(),
-                ..Default::default()
             }
         });
         pollers.collect()
@@ -663,7 +690,6 @@ impl PhysicalQueue {
                 task_queue_status: status,
                 ..Default::default()
             }),
-            ..Default::default()
         }
     }
 
@@ -714,6 +740,11 @@ impl PhysicalQueue {
     /// The workflow whose session the only worker of this queue has, or empty.
     pub fn exclusive_worker_workflow_id(&self) -> String {
         self.backlog.exclusive_worker_workflow_id()
+    }
+
+    /// Makes the session of a workflow the only one of this queue.
+    pub async fn assign_exclusive_worker(&self, workflow_id: &str) -> Result<()> {
+        Ok(self.backlog.assign_exclusive_worker(workflow_id).await?)
     }
 
     /// Moves the workflows of a session worker that is gone back to their normal queue. Returns
@@ -778,7 +809,7 @@ impl PhysicalQueue {
     pub async fn poller_scaling_decision(
         &self,
         poll_start: i64,
-        task: &Task,
+        task: PolledTask,
     ) -> Option<PollerScalingDecision> {
         let stats = async {
             match self.parts.host.upgrade() {
@@ -792,7 +823,7 @@ impl PhysicalQueue {
     async fn decide_on_pollers(
         &self,
         poll_start: i64,
-        task: &Task,
+        task: PolledTask,
         stats: impl Future<Output = TaskQueueStats>,
     ) -> Option<PollerScalingDecision> {
         use defs::names::*;
@@ -806,8 +837,7 @@ impl PhysicalQueue {
         let waited = Duration(unix_nanos(&**time).saturating_sub(poll_start));
         // Sync matched tasks usually arrive within milliseconds, so this poller was idle. The wait
         // for a task from the backlog is rather that for the database.
-        let is_from_backlog = task.source == TaskSource::DbBacklog;
-        if waited >= config.poller_scaling_wait_time() && !is_from_backlog {
+        if waited >= config.poller_scaling_wait_time() && !task.is_from_backlog {
             self.record_decision(POLLER_SCALE_DECISION_DOWN, POLLER_SCALE_REASON_IDLE);
             return decision(-1);
         }
@@ -855,14 +885,12 @@ impl PhysicalQueue {
     }
 
     /// Whether tasks take too long to get to a worker.
-    fn are_tasks_delayed(&self, stats: &TaskQueueStats, task: &Task) -> bool {
+    fn are_tasks_delayed(&self, stats: &TaskQueueStats, task: PolledTask) -> bool {
         let config = &self.parts.config;
         let limit = config.poller_scaling_backlog_age_scale_up().as_nanos();
         if config.use_signals_v2_for_poller_scaling() {
-            // A task without a time counts as old, as in Go.
-            let created = task.create_time().map_or(0, |time| proto_nanos(&time));
             let now = unix_nanos(&*self.parts.services.time);
-            return now.saturating_sub(created) > limit;
+            return now.saturating_sub(task.created) > limit;
         }
         let age = stats.approximate_backlog_age.unwrap_or_default();
         let age = age.seconds.saturating_mul(NANOS_PER_SECOND) + i64::from(age.nanos);
@@ -1229,7 +1257,7 @@ impl MatcherHost for Link {
 
     async fn assign_exclusive_worker(&self, workflow_id: &str) -> Result<()> {
         let queue = self.0.upgrade().ok_or_else(task_queue_closed)?;
-        Ok(queue.backlog.assign_exclusive_worker(workflow_id).await?)
+        queue.assign_exclusive_worker(workflow_id).await
     }
 }
 

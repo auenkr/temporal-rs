@@ -19,6 +19,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
     DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, DispatchNexusTaskResponse,
+    ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
     PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
     PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
     QueryWorkflowRequest, QueryWorkflowResponse,
@@ -167,6 +168,14 @@ impl MatchingClient for NoCalls {
         request: DescribeTaskQueuePartitionRequest,
         _: Deadline,
     ) -> Result<DescribeTaskQueuePartitionResponse> {
+        panic!("unexpected {request:?}")
+    }
+
+    async fn force_load_task_queue_partition(
+        &self,
+        request: ForceLoadTaskQueuePartitionRequest,
+        _: Deadline,
+    ) -> Result<ForceLoadTaskQueuePartitionResponse> {
         panic!("unexpected {request:?}")
     }
 }
