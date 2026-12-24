@@ -484,6 +484,24 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 					return fmt.Errorf("unexpected takeover events %v", events)
 				}
 				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+				// A planned failback must not reactivate an old, still-open copy.
+				// Check the actual reverse stream, with forwarding disabled, before
+				// moving ownership again or swapping the Frontends.
+				if err := awaitRestore(ctx, "previous owner stored the same takeover termination", func(ctx context.Context) error {
+					local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+					replica, err := previous.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{
+						Namespace: name, Execution: takeover,
+					})
+					if err != nil {
+						return err
+					}
+					if !proto.Equal(replica.History, closed.History) {
+						return fmt.Errorf("previous owner has different takeover history: %v", replica.History)
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
 			}
 		}
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {

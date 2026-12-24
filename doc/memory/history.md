@@ -1225,3 +1225,12 @@ Frontend still returned NamespaceNotActive for the next forwarded start.
 Probe the same nonexistent run through the old Frontend with redirection enabled
 and wait for the new owner's NotFound before issuing the start. Keep checking
 the actual five events at the expected failover version.
+
+In Worker integration 51663090849 attempt 1, the receiver verified five
+events and the promoted owner terminated the open run at version 2. Immediately
+failing back to version 11 was followed by repeated branch conflicts on shard 1
+(ack 1048575, target 1048607). The logs did not identify the conflicting run.
+For a planned ownership change, verify reverse replication of the full three
+events including the termination through a local read on the previous owner
+before failing back or replacing Frontends. Do not advance an acknowledgement
+past a branch conflict. Reconciliation of genuinely divergent runs remains open.
