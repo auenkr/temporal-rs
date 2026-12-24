@@ -79,6 +79,20 @@ impl Engine {
                 Some(PollMatch::Task(matched)) => matched,
             };
             let task = matched.task().clone();
+            if let crate::task::Payload::Query(query)=&task.payload {
+                matched.finish(Ok(()));
+                match self.query_poll(query,&p,&call).await {
+                    Ok(mut response)=>{
+                        response.backlog_count_hint=q.backlog_count_hint();
+                        response.poller_scaling_decision=q.poller_scaling_decision(start,task.as_ref().into()).await;
+                        return Ok(Some(StartedTask::Workflow(Box::new(response))));
+                    }
+                    Err(error)=>{
+                        let _=self.queries.deliver(&query.request.namespace_id,&query.id,Err(error));
+                        return Ok(None);
+                    }
+                }
+            }
             let refs = if let Some(tx) = matched.tx() {
                 if let Err(e) = tx.reserve(call.deadline).await {
                     matched.finish(Err(e.clone()));

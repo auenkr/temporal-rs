@@ -52,6 +52,23 @@ fn partitions(
 
 #[tonic::async_trait]
 impl MatchingService for Handler {
+    async fn query_workflow(&self,request:Request<QueryWorkflowRequest>)->Result<Response<QueryWorkflowResponse>,Status>{
+        let (headers,_,r)=request.into_parts();
+        scope::scope(headers,async { Ok(Response::new(self.engine.query(r,context()).await?)) }).await
+    }
+
+    async fn respond_query_task_completed(&self,request:Request<RespondQueryTaskCompletedRequest>)->Result<Response<RespondQueryTaskCompletedResponse>,Status>{
+        use temporal_proto::temporal::api::enums::v1::QueryResultType;
+        let r=request.into_inner();
+        let completed=r.completed_request.ok_or_else(||Status::invalid_argument("missing query completion"))?;
+        let result=match completed.completed_type(){
+            QueryResultType::Answered=>Ok(QueryWorkflowResponse{query_result:completed.query_result,query_rejected:None}),
+            QueryResultType::Failed=>Err(Error::query_failed(completed.error_message,completed.failure)),
+            _=>Err(Error::internal("unknown query completed type")),
+        };
+        self.engine.queries.deliver(&r.namespace_id,&r.task_id,result)?;
+        Ok(Response::new(Default::default()))
+    }
     async fn add_workflow_task(&self, request: Request<AddWorkflowTaskRequest>) -> Result<Response<AddWorkflowTaskResponse>,Status> {
         let (headers,_,r) = request.into_parts();
         scope::scope(headers,async {

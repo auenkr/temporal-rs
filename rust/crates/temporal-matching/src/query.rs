@@ -1,0 +1,65 @@
+use std::sync::Arc;
+use prost::Message;
+use temporal_common::tqid::Partition;
+use temporal_dynamicconfig::keys;
+use temporal_proto::temporal::api::{enums::v1::TaskQueueType,history::v1::History,workflowservice::v1 as workflow};
+use temporal_proto::temporal::server::api::{historyservice::v1 as history,matchingservice::v1::*,persistence::v1::TaskInfo,token::v1::QueryTask as Token};
+use crate::{call::CallContext,client::rpc::call,engine::Engine,error::{Error,Result},task::{QueryTask,Task}};
+
+impl Engine {
+    pub(crate) fn timestamp(&self)->prost_types::Timestamp{
+        let now=self.services.queues.time.now();
+        prost_types::Timestamp{seconds:now.timestamp(),nanos:now.timestamp_subsec_nanos() as i32}
+    }
+
+    pub(crate) async fn query(self:&Arc<Self>,r:QueryWorkflowRequest,ctx:CallContext)->Result<QueryWorkflowResponse>{
+        if r.session_directive.is_some(){return Err(Error::unimplemented("session queries"));}
+        let p=Partition::from_proto(r.task_queue.as_ref().ok_or_else(||Error::invalid_argument("missing task queue"))?,&r.namespace_id,TaskQueueType::Workflow as i32)?;
+        let execution=r.query_request.as_ref().and_then(|q|q.execution.as_ref()).ok_or_else(||Error::invalid_argument("missing query execution"))?;
+        if p.sticky_name().is_some() && !self.partitions.lookup(&p).is_some_and(|m| m.queue().has_poller_after(crate::clock::unix_nanos(self.services.queues.time.as_ref())-10_000_000_000)) {
+            return Err(Error::sticky_worker_unavailable());
+        }
+        let (manager,_)=self.load(&p).await?;
+        let info=TaskInfo{workflow_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),version_directive:r.version_directive.clone(),..Default::default()};
+        let route=manager.route(&info,r.forward_info.as_ref())?;
+        let queue=manager.physical(route.queues.dispatch).await?;
+        let wait=self.queries.register(&r.namespace_id);
+        let (task,reply)=Task::query(wait.id(),r,self.timestamp());
+        if let Some(response)=queue.dispatch_query(Arc::new(task),reply,ctx.clone()).await? {return Ok(*response);}
+        wait.receive(&ctx).await
+    }
+
+    pub(crate) async fn query_poll(&self,task:&QueryTask,p:&Partition,ctx:&CallContext)->Result<PollWorkflowTaskQueueResponse>{
+        let req=&task.request;
+        let query=req.query_request.as_ref().ok_or_else(||Error::invalid_argument("missing query"))?;
+        let history=&self.services.history.0;
+        let state=call(history::GetMutableStateRequest {
+            namespace_id:req.namespace_id.clone(), execution:query.execution.clone(),..Default::default()
+        },ctx.deadline,|r|history.get_mutable_state(r)).await?.into_inner();
+        let sticky=state.sticky_task_queue.as_ref().is_some_and(|q|q.name==p.rpc_name());
+        let mut events=History::default();
+        let mut next_page_token=Default::default();
+        if !sticky {
+            let ns=self.services.queues.namespaces.by_id(&req.namespace_id).await?;
+            let response=call(history::GetWorkflowExecutionHistoryRequest{
+                namespace_id:req.namespace_id.clone(),
+                request:Some(workflow::GetWorkflowExecutionHistoryRequest{
+                    namespace:ns.name().into(),execution:query.execution.clone(),skip_archival:true,
+                    maximum_page_size:keys::MATCHING_HISTORY_MAX_PAGE_SIZE.get(&self.config).value(ns.name()) as i32,
+                    ..Default::default()
+                }),
+            },ctx.deadline,|r|history.get_workflow_execution_history(r)).await?.into_inner();
+            let page=response.response.unwrap_or_default();
+            events=response.history.or(page.history).unwrap_or_default();
+            for blob in page.raw_history {events.merge(&blob.data[..]).map_err(|e|Error::data_loss(e.to_string()))?;}
+            next_page_token=page.next_page_token;
+        }
+        let token=Token{namespace_id:req.namespace_id.clone(),task_queue:req.task_queue.as_ref().map(|q|q.name.clone()).unwrap_or_default(),task_id:task.id.clone()};
+        Ok(PollWorkflowTaskQueueResponse{
+            task_token:token.encode_to_vec().into(),workflow_execution:query.execution.clone(),query:query.query.clone(),
+            workflow_type:state.workflow_type,previous_started_event_id:state.previous_started_event_id,next_event_id:state.next_event_id,
+            sticky_execution_enabled:sticky,workflow_execution_task_queue:state.task_queue,branch_token:state.current_branch_token,
+            attempt:1,history:Some(events),next_page_token,..Default::default()
+        })
+    }
+}

@@ -46,10 +46,11 @@ impl ConcurrencyClient for RemoteSlots {
 pub struct Engine {
     pub services: NodeServices,
     pub partitions: PartitionEngine<Manager>,
-    config: Arc<Collection>,
+    pub(crate) config: Arc<Collection>,
     readiness: Arc<Readiness>,
     stopping: TaskTracker,
     pub polls: Mutex<HashMap<String, CancellationToken>>,
+    pub(crate) queries:crate::pending::Pending<temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse>,
     loaded: AtomicI64,
 }
 
@@ -60,7 +61,7 @@ impl Engine {
         let readiness = Readiness::new(services.queues.time.clone(), Arc::new(RemoteSlots), fc::Config::new(&config));
         Arc::new(Self {
             services, partitions, config, readiness, stopping: TaskTracker::new(),
-            polls: Mutex::default(), loaded: AtomicI64::new(0),
+            queries: Default::default(), polls: Mutex::default(), loaded: AtomicI64::new(0),
         })
     }
 

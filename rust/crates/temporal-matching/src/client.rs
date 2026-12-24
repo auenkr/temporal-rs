@@ -26,7 +26,7 @@ pub mod activity;
 pub mod workflow;
 mod registration;
 pub use registration::{DeploymentVisibility, Deployments};
-mod rpc;
+pub(crate) mod rpc;
 pub use rpc::{HistoryRpc, MatchingRpc};
 
 type Deadline = Option<Instant>;
