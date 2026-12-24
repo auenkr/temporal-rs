@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::startup::Shared;
 use async_trait::async_trait;
 use temporal_client::{HistoryClient, MatchingClient};
-use temporal_history::engine::child::ChildTransfer;
+use temporal_history::engine::child::{ChildTransfer, CloseTransfer};
 use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_dynamicconfig::keys;
@@ -66,9 +66,14 @@ impl Transfer {
             return Ok(());
         }
         if matches!(task.kind, TaskKind::CloseExecution { .. }) {
-            if let Some(request) = api.prepare_parent_notification(task).await? {
-                match self.history.record_child_execution_completed(tonic::Request::new(request)).await {
-                    Ok(_) => {}
+            for action in api.prepare_parent_notification(task).await? {
+                let result = match action {
+                    CloseTransfer::Notify(req) => self.history.record_child_execution_completed(tonic::Request::new(*req)).await.map(drop),
+                    CloseTransfer::Terminate(req) => self.history.terminate_workflow_execution(tonic::Request::new(*req)).await.map(drop),
+                    CloseTransfer::Cancel(req) => self.history.request_cancel_workflow_execution(tonic::Request::new(*req)).await.map(drop),
+                };
+                match result {
+                    Ok(()) => {}
                     Err(status) if status.code() == tonic::Code::NotFound => {}
                     Err(status) => return Err(ServiceError::from(status).into()),
                 }
