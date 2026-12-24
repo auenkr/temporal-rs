@@ -1,0 +1,92 @@
+//! Errors that several handlers return (`service/frontend/errors.go`).
+
+use temporal_common::error::ServiceError;
+
+macro_rules! invalid_arguments {
+    ($($name:ident: $message:literal,)*) => {
+        $(pub fn $name() -> ServiceError {
+            ServiceError::invalid_argument($message)
+        })*
+    };
+}
+
+invalid_arguments! {
+    activity_id_not_set: "ActivityId is not set on request.",
+    activity_not_set: "Either Activity.Id or Activity.Type should be set on request.",
+    application_failure_info_not_set: "Failure must have ApplicationFailureInfo.",
+    blob_size_exceeds_limit: "Blob data size exceeds limit.",
+    build_id_too_long: "Build ID exceeds configured limit.workerBuildIdSize, use a shorter build ID.",
+    deployment_options_not_set: "Deployment name and build id must be set together.",
+    deserializing_token: "Error deserializing task token.",
+    enhanced_describe_of_partition: "Enhanced DescribeTaskQueue is not valid for non-root queue partitions, use api_mode=UNSPECIFIED or a normal queue root name.",
+    enhanced_describe_of_sticky_queue: "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.",
+    earliest_time_after_latest_time: "EarliestTime in StartTimeFilter should not be larger than LatestTime.",
+    execution_not_set: "Execution is not set on request.",
+    fairness_key_empty: "fairness weight override key must not be empty",
+    fast_forward_id_not_set: "time-skipping config invalid: fast_forward_id must be set",
+    identity_too_long: "Identity length exceeds limit.",
+    invalid_run_id: "Invalid RunId.",
+    invalid_task_queue_partition: "Task Queue Partition invalid, use a different Task Queue or Task Queue Type",
+    invalid_task_token: "Invalid TaskToken.",
+    multi_operation_cron_schedule: "CronSchedule is not allowed.",
+    multi_operation_eager_workflow: "RequestEagerExecution is not supported.",
+    multi_operation_first_execution_run_id: "FirstExecutionRunId is not allowed.",
+    multi_operation_namespace_mismatch: "Operation namespace did not match request's namespace.",
+    multi_operation_not_start_and_update: "Operations have to be exactly [Start, Update].",
+    multi_operation_run_id: "RunId is not allowed.",
+    multi_operation_start_delay: "WorkflowStartDelay is not supported.",
+    multi_operation_workflow_id_inconsistent: "WorkflowId is not consistent with previous operation(s).",
+    queries_not_allowed: "Namespace is not allowed to query, please contact temporal team to re-enable queries.",
+    query_not_set: "WorkflowQuery is not set on request.",
+    query_type_not_set: "QueryType is not set on request.",
+    request_id_not_set: "RequestId is not set on request.",
+    request_id_too_long: "RequestId length exceeds limit.",
+    signal_name_not_set: "SignalName is not set on request.",
+    signal_name_too_long: "SignalName length exceeds limit.",
+    status_filter_must_be_not_running: "StatusFilter must be specified and must be not Running.",
+    update_id_too_long: "UpdateId length exceeds limit.",
+    update_input_not_set: "Update input is not set on request.",
+    update_meta_not_set: "Update meta is not set on request.",
+    update_name_not_set: "Update name is not set on request.",
+    update_ref_not_set: "UpdateRef is not set on request.",
+    use_versioning_without_build_id: "WorkerVersionStamp must be present if UseVersioning is true.",
+    use_versioning_without_normal_name: "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.",
+    workflow_id_not_set: "WorkflowId is not set on request.",
+    workflow_type_not_set: "WorkflowType is not set on request.",
+    workflow_type_too_long: "WorkflowType length exceeds limit.",
+}
+
+macro_rules! permissions_denied {
+    ($($name:ident: $message:literal,)*) => {
+        $(pub fn $name() -> ServiceError {
+            ServiceError::permission_denied($message, "")
+        })*
+    };
+}
+
+permissions_denied! {
+    list_not_allowed: "List is disabled on this namespace.",
+    old_versioning_poller_not_allowed: "Deprecated worker versioning pollers are disabled on this namespace.",
+    time_skipping_state_propagation_not_internal: "Time skipping state propagation is reserved for internal Temporal services.",
+    updates_not_allowed: "UpdateWorkflowExecution operation is disabled on this namespace.",
+    updates_waiting_for_acceptance_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update accepted is disabled on this namespace.",
+    updates_waiting_for_admission_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.",
+    worker_versioning_not_allowed: "Worker versioning in workflow progress APIs is disabled on this namespace.",
+    worker_versioning_rules_not_allowed: "Worker versioning v0.2 (Rules-based, deprecated) is disabled on this namespace.",
+    worker_versioning_sets_not_allowed: "Worker versioning v0.1 (Version Set-based, deprecated) is disabled on this namespace.",
+    workflow_time_skipping_not_enabled: "workflow time skipping is not enabled for the namespace",
+}
+
+pub fn single_session_workers_disabled() -> ServiceError {
+    let message = "Single-session workers are disabled for this namespace.";
+    ServiceError::failed_precondition(message)
+}
+
+pub fn multi_session_workers_disabled() -> ServiceError {
+    let message = "Multi-session workers are disabled for this namespace.";
+    ServiceError::failed_precondition(message)
+}
+
+pub fn standalone_activities_disabled() -> ServiceError {
+    ServiceError::unimplemented("Standalone activity is disabled")
+}

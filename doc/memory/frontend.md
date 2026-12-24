@@ -142,7 +142,18 @@ Routes outside the protos, tried before the proto routes:
 
 ## RPCs and HTTP routes
 
-From the `service.proto` files at the pinned API version.
+From the `service.proto` files at the pinned API version. The status is that of the gRPC handler. HTTP is
+not ported at all. RPCs with status `no` answer `UNIMPLEMENTED`.
+
+Handlers call the other services through `workflow_handler::Services`: the generated server traits as
+`Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. They read
+visibility and the metadata of the cluster through `workflow_handler::Stores`. What differs from Go:
+
+- Archived histories are not read, and ListArchivedWorkflowExecutions is not ported.
+- An abandoned poll is cancelled in the background, not before the method returns.
+- Sizes of failures are those of prost. The warning about large payloads is not rate limited.
+- When the time for a query is over, tonic answers `CANCELLED`, which the handler turns into Go's
+  `DEADLINE_EXCEEDED`.
 
 ### WorkflowService (123 RPCs, 216 HTTP bindings)
 
@@ -153,44 +164,44 @@ From the `service.proto` files at the pinned API version.
 | ListNamespaces | no | GET `/cluster/namespaces` |
 | UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
 | DeprecateNamespace | no |  |
-| StartWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
-| ExecuteMultiOperation | no |  |
-| GetWorkflowExecutionHistory | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history` |
-| GetWorkflowExecutionHistoryReverse | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history-reverse` |
-| PollWorkflowTaskQueue | no |  |
-| RespondWorkflowTaskCompleted | no |  |
-| RespondWorkflowTaskFailed | no |  |
-| PollActivityTaskQueue | no |  |
-| RecordActivityTaskHeartbeat | no | POST `/namespaces/{namespace}/activity-heartbeat` |
-| RecordActivityTaskHeartbeatById | no | POST `/namespaces/{namespace}/activities/{activity_id}/heartbeat`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/heartbeat` |
-| RespondActivityTaskCompleted | no | POST `/namespaces/{namespace}/activity-complete` |
-| RespondActivityTaskCompletedById | no | POST `/namespaces/{namespace}/activities/{activity_id}/complete`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/complete` |
-| RespondActivityTaskFailed | no | POST `/namespaces/{namespace}/activity-fail` |
-| RespondActivityTaskFailedById | no | POST `/namespaces/{namespace}/activities/{activity_id}/fail`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/fail` |
-| RespondActivityTaskCanceled | no | POST `/namespaces/{namespace}/activity-resolve-as-canceled` |
-| RespondActivityTaskCanceledById | no | POST `/namespaces/{namespace}/activities/{activity_id}/resolve-as-canceled`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/resolve-as-canceled` |
-| RequestCancelWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/cancel` |
-| SignalWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/signal/{signal_name}` |
-| SignalWithStartWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/signal-with-start/{signal_name}` |
-| ResetWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/reset` |
-| TerminateWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/terminate` |
-| DeleteWorkflowExecution | no |  |
-| ListOpenWorkflowExecutions | no |  |
-| ListClosedWorkflowExecutions | no |  |
-| ListWorkflowExecutions | no | GET `/namespaces/{namespace}/workflows` |
+| StartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
+| ExecuteMultiOperation | yes |  |
+| GetWorkflowExecutionHistory | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history` |
+| GetWorkflowExecutionHistoryReverse | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}/history-reverse` |
+| PollWorkflowTaskQueue | yes |  |
+| RespondWorkflowTaskCompleted | yes |  |
+| RespondWorkflowTaskFailed | yes |  |
+| PollActivityTaskQueue | yes |  |
+| RecordActivityTaskHeartbeat | yes | POST `/namespaces/{namespace}/activity-heartbeat` |
+| RecordActivityTaskHeartbeatById | yes | POST `/namespaces/{namespace}/activities/{activity_id}/heartbeat`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/heartbeat` |
+| RespondActivityTaskCompleted | yes | POST `/namespaces/{namespace}/activity-complete` |
+| RespondActivityTaskCompletedById | yes | POST `/namespaces/{namespace}/activities/{activity_id}/complete`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/complete` |
+| RespondActivityTaskFailed | yes | POST `/namespaces/{namespace}/activity-fail` |
+| RespondActivityTaskFailedById | yes | POST `/namespaces/{namespace}/activities/{activity_id}/fail`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/fail` |
+| RespondActivityTaskCanceled | yes | POST `/namespaces/{namespace}/activity-resolve-as-canceled` |
+| RespondActivityTaskCanceledById | yes | POST `/namespaces/{namespace}/activities/{activity_id}/resolve-as-canceled`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/resolve-as-canceled` |
+| RequestCancelWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/cancel` |
+| SignalWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/signal/{signal_name}` |
+| SignalWithStartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/signal-with-start/{signal_name}` |
+| ResetWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/reset` |
+| TerminateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/terminate` |
+| DeleteWorkflowExecution | yes |  |
+| ListOpenWorkflowExecutions | yes |  |
+| ListClosedWorkflowExecutions | yes |  |
+| ListWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflows` |
 | ListArchivedWorkflowExecutions | no | GET `/namespaces/{namespace}/archived-workflows` |
-| ScanWorkflowExecutions | no |  |
-| CountWorkflowExecutions | no | GET `/namespaces/{namespace}/workflow-count` |
-| GetSearchAttributes | no |  |
-| RespondQueryTaskCompleted | no |  |
-| ResetStickyTaskQueue | no |  |
-| ShutdownWorker | no |  |
-| QueryWorkflow | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/query/{query.query_type}` |
-| DescribeWorkflowExecution | no | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}` |
-| DescribeTaskQueue | no | GET `/namespaces/{namespace}/task-queues/{task_queue.name}` |
-| GetClusterInfo | no | GET `/cluster` |
-| GetSystemInfo | no | GET `/system-info` |
-| ListTaskQueuePartitions | no |  |
+| ScanWorkflowExecutions | yes |  |
+| CountWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflow-count` |
+| GetSearchAttributes | yes |  |
+| RespondQueryTaskCompleted | yes |  |
+| ResetStickyTaskQueue | yes |  |
+| ShutdownWorker | yes |  |
+| QueryWorkflow | yes | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/query/{query.query_type}` |
+| DescribeWorkflowExecution | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}` |
+| DescribeTaskQueue | yes | GET `/namespaces/{namespace}/task-queues/{task_queue.name}` |
+| GetClusterInfo | yes | GET `/cluster` |
+| GetSystemInfo | yes | GET `/system-info` |
+| ListTaskQueuePartitions | yes |  |
 | CreateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
 | DescribeSchedule | no | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
 | UpdateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
@@ -199,11 +210,11 @@ From the `service.proto` files at the pinned API version.
 | DeleteSchedule | no | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
 | ListSchedules | no | GET `/namespaces/{namespace}/schedules` |
 | CountSchedules | no | GET `/namespaces/{namespace}/schedule-count` |
-| UpdateWorkerBuildIdCompatibility | no |  |
-| GetWorkerBuildIdCompatibility | no | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
-| UpdateWorkerVersioningRules | no |  |
-| GetWorkerVersioningRules | no | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
-| GetWorkerTaskReachability | no | GET `/namespaces/{namespace}/worker-task-reachability` |
+| UpdateWorkerBuildIdCompatibility | yes |  |
+| GetWorkerBuildIdCompatibility | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
+| UpdateWorkerVersioningRules | yes |  |
+| GetWorkerVersioningRules | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
+| GetWorkerTaskReachability | yes | GET `/namespaces/{namespace}/worker-task-reachability` |
 | DescribeDeployment | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
 | DescribeWorkerDeploymentVersion | no | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
 | ListDeployments | no | GET `/namespaces/{namespace}/deployments` |
@@ -222,34 +233,34 @@ From the `service.proto` files at the pinned API version.
 | ValidateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
 | UpdateWorkerDeploymentVersionMetadata | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
 | SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
-| UpdateWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
-| PollWorkflowExecutionUpdate | no |  |
+| UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
+| PollWorkflowExecutionUpdate | yes |  |
 | StartBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
 | StopBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
 | DescribeBatchOperation | no | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
 | ListBatchOperations | no | GET `/namespaces/{namespace}/batch-operations` |
-| PollNexusTaskQueue | no |  |
-| RespondNexusTaskCompleted | no |  |
-| RespondNexusTaskFailed | no |  |
-| UpdateActivityOptions | no | POST `/namespaces/{namespace}/activities-deprecated/update-options` |
-| UpdateWorkflowExecutionOptions | no | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update-options` |
-| PauseActivity | no | POST `/namespaces/{namespace}/activities-deprecated/pause` |
-| UnpauseActivity | no | POST `/namespaces/{namespace}/activities-deprecated/unpause` |
-| ResetActivity | no | POST `/namespaces/{namespace}/activities-deprecated/reset` |
+| PollNexusTaskQueue | yes |  |
+| RespondNexusTaskCompleted | yes |  |
+| RespondNexusTaskFailed | yes |  |
+| UpdateActivityOptions | yes | POST `/namespaces/{namespace}/activities-deprecated/update-options` |
+| UpdateWorkflowExecutionOptions | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update-options` |
+| PauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/pause` |
+| UnpauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/unpause` |
+| ResetActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/reset` |
 | CreateWorkflowRule | no | POST `/namespaces/{namespace}/workflow-rules` |
 | DescribeWorkflowRule | no | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
 | DeleteWorkflowRule | no | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
 | ListWorkflowRules | no | GET `/namespaces/{namespace}/workflow-rules` |
 | TriggerWorkflowRule | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
-| RecordWorkerHeartbeat | no | POST `/namespaces/{namespace}/workers/heartbeat` |
-| ListWorkers | no | GET `/namespaces/{namespace}/workers` |
-| CountWorkers | no | GET `/namespaces/{namespace}/worker-count` |
-| UpdateTaskQueueConfig | no | POST `/namespaces/{namespace}/task-queues/{task_queue}/update-config` |
-| FetchWorkerConfig | no | POST `/namespaces/{namespace}/workers/fetch-config` |
-| UpdateWorkerConfig | no | POST `/namespaces/{namespace}/workers/update-config` |
-| DescribeWorker | no | GET `/namespaces/{namespace}/workers/describe/{worker_instance_key}` |
-| PauseWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
-| UnpauseWorkflowExecution | no | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
+| RecordWorkerHeartbeat | yes | POST `/namespaces/{namespace}/workers/heartbeat` |
+| ListWorkers | yes | GET `/namespaces/{namespace}/workers` |
+| CountWorkers | yes | GET `/namespaces/{namespace}/worker-count` |
+| UpdateTaskQueueConfig | yes | POST `/namespaces/{namespace}/task-queues/{task_queue}/update-config` |
+| FetchWorkerConfig | yes | POST `/namespaces/{namespace}/workers/fetch-config` |
+| UpdateWorkerConfig | yes | POST `/namespaces/{namespace}/workers/update-config` |
+| DescribeWorker | yes | GET `/namespaces/{namespace}/workers/describe/{worker_instance_key}` |
+| PauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
+| UnpauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
 | StartActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}` |
 | StartNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
 | DescribeActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}` |
@@ -270,7 +281,7 @@ From the `service.proto` files at the pinned API version.
 | UpdateActivityExecutionOptions | no | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
 | TerminateNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
 | DeleteNexusOperationExecution | no |  |
-| PollWorkflowExecutionTimeSkipping | no | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
+| PollWorkflowExecutionTimeSkipping | yes | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
 
 ### OperatorService (15 RPCs, 12 HTTP bindings)
 
@@ -348,3 +359,13 @@ From the `service.proto` files at the pinned API version.
 | ListExecutions | no |
 | CountExecutions | no |
 | CloseNamespaceRestore | no |
+
+### M5 integration on M3
+
+The persistence interop server shares the SQL factory between managers and
+registries. Keep the visibility dispatch before the raw store fallback.
+The persistence workflow discovers namespace-store changes through the interop
+crate dependency. Its eval wrapper requires the Go registry, cluster metadata
+and search attribute comparisons to pass on each database.
+The uncommitted namespace RPC work from the m5-namespaces checkout is preserved
+separately on worker/m5-namespaces-snapshot for follow-up.

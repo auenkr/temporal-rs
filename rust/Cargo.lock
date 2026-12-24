@@ -2865,14 +2865,23 @@ dependencies = [
  "prost",
  "prost-reflect",
  "prost-types",
+ "serde",
+ "serde_json",
  "temporal-common",
  "temporal-dynamicconfig",
  "temporal-namespace",
+ "temporal-persistence",
+ "temporal-persistence-visibility-manager",
  "temporal-proto",
+ "temporal-searchattribute",
+ "temporal-sqlparser",
+ "temporal-validation",
+ "temporal-worker-versioning",
  "tokio",
  "tonic",
  "tonic-prost",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2970,6 +2979,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-namespace-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-proto",
+ "temporal-searchattribute",
+ "tokio",
+]
+
+[[package]]
 name = "temporal-nexus"
 version = "0.1.0"
 dependencies = [
@@ -3019,6 +3042,8 @@ dependencies = [
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
  "temporal-persistence-visibility",
  "temporal-persistence-visibility-manager",
@@ -3196,6 +3221,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "chrono",
  "prost",
  "prost-types",
  "serde",
@@ -3205,6 +3231,7 @@ dependencies = [
  "temporal-namespace",
  "temporal-nexus",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
  "tracing",
  "uuid",
