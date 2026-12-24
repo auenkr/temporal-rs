@@ -2919,6 +2919,7 @@ dependencies = [
  "temporal-persistence",
  "temporal-proto",
  "temporal-streambatcher",
+ "temporal-worker-versioning",
  "thiserror",
  "tokio",
  "tokio-util",
