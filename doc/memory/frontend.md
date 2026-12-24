@@ -992,3 +992,27 @@ returned "component not found" in 51666568174. With M1 176e76c6 the
 joint takeover passed 51667408069 on a81e046e. This covers workflow
 components, not standalone operations or conversion after a migration
 between HSM and CHASM while an operation is pending.
+
+### Combined HistoryV2 and CHASM HTTP verification
+
+The HTTP integration at d9066e7c is based on M1's 48353f37. Use
+namespace-smoke.yml with nexus_history=true. The harness issues paired
+Go callbacks before takeover, retains their original header tokens,
+and compares both scoped and unscoped endpoints. Workflow duplicates
+return 404. Standalone duplicates return HTTP 400 with "bad request"
+because the underlying RPC returns FailedPrecondition. Require the
+original success, failure or cancellation to remain after a Go History
+restart. Read workflow events and standalone outcomes, including the
+exact standalone run ID and the current execution.
+
+| Candidate Frontend | Candidate History | HSM workflows | CHASM workflows |
+| --- | --- | --- | --- |
+| Rust | Go | 51676500344 | 51676500334 |
+| Rust | Rust | 51676500378 | 51676500428 |
+| Go | Rust | 51677264520 | 51677264544 |
+
+All six runs passed. Each uses Go/Go as its control and also tests
+standalone roots. For CHASM workflow tokens set nexus_chasm=true.
+Use keep_go_history=true to replace only Frontend, or keep_go_frontend=true
+to replace only History. The last row uses the harness-only change at
+7b822d9b. All rows have identical Rust code. Setup requires Go scheduling.
