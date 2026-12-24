@@ -13,7 +13,9 @@ pub fn archetype() -> u32 {
 
 pub fn initial(request: &Batch) -> State {
     let mut state = State {
-        config: Some(ConcurrencyLimit { concurrent_tasks: 1_000_000 }),
+        config: Some(ConcurrencyLimit {
+            concurrent_tasks: 1_000_000,
+        }),
         ..Default::default()
     };
     configure(&mut state, request);
@@ -29,7 +31,11 @@ fn configure(state: &mut State, request: &Batch) {
 }
 
 fn capacity(state: &State) -> i32 {
-    state.config.as_ref().map_or(0, |c| c.concurrent_tasks).max(0)
+    state
+        .config
+        .as_ref()
+        .map_or(0, |c| c.concurrent_tasks)
+        .max(0)
 }
 
 fn expired(slot: &Slot, seconds: i64) -> bool {
@@ -42,11 +48,21 @@ fn available(state: &State) -> i32 {
 
 /// A stale generation must re-enter the poll with the newer value. A future
 /// generation cannot see an earlier wake, even when capacity is available.
-pub fn poll(state: &State, seconds: i64, generation: i64, priority: i64, tokens: i32) -> Option<i32> {
+pub fn poll(
+    state: &State,
+    seconds: i64,
+    generation: i64,
+    priority: i64,
+    tokens: i32,
+) -> Option<i32> {
     if generation != state.generation {
         return None;
     }
-    let used = state.slots.iter().filter(|slot| !expired(slot, seconds)).count() as i32;
+    let used = state
+        .slots
+        .iter()
+        .filter(|slot| !expired(slot, seconds))
+        .count() as i32;
     let free = (capacity(state) - used).max(0);
     (state.wake_all || priority.max(1) <= state.wake_up_to || (available(state) == 0 && free > 0))
         .then(|| free.min(tokens.max(1)))
@@ -54,12 +70,19 @@ pub fn poll(state: &State, seconds: i64, generation: i64, priority: i64, tokens:
 
 /// Process a single RPC in Go's order. Duplicate reservations preserve the
 /// original owner and deadline. A release must never cancel a reservation.
-pub fn apply(state: &mut State, request: &Batch, now: DateTime<Utc>, timeout: Duration) -> Response {
+pub fn apply(
+    state: &mut State,
+    request: &Batch,
+    now: DateTime<Utc>,
+    timeout: Duration,
+) -> Response {
     let before = available(state);
     state.slots.retain(|slot| !expired(slot, now.timestamp()));
     let effective = available(state);
     configure(state, request);
-    state.slots.retain(|slot| !slot.committed || !request.release_slots.contains(&slot.slot_id));
+    state
+        .slots
+        .retain(|slot| !slot.committed || !request.release_slots.contains(&slot.slot_id));
     let mut response = Response::default();
     for id in &request.commit_slots {
         let slot = state.slots.iter_mut().find(|slot| slot.slot_id == *id);
@@ -69,8 +92,13 @@ pub fn apply(state: &mut State, request: &Batch, now: DateTime<Utc>, timeout: Du
             slot.expires = None;
         }
     }
-    state.slots.retain(|slot| slot.committed || !request.cancel_reservation_slots.contains(&slot.slot_id));
-    let expires = prost_types::Timestamp { seconds: add(now, timeout).timestamp(), nanos: 0 };
+    state
+        .slots
+        .retain(|slot| slot.committed || !request.cancel_reservation_slots.contains(&slot.slot_id));
+    let expires = prost_types::Timestamp {
+        seconds: add(now, timeout).timestamp(),
+        nanos: 0,
+    };
     for (i, id) in request.reserve_slots.iter().enumerate() {
         let held = state.slots.iter().any(|slot| slot.slot_id == *id);
         let reserve = !held && available(state) > 0;
@@ -79,7 +107,11 @@ pub fn apply(state: &mut State, request: &Batch, now: DateTime<Utc>, timeout: Du
                 slot_id: id.clone(),
                 committed: false,
                 expires: Some(expires),
-                owner: request.reserve_slot_owners.get(i).filter(|owner| owner.owner.is_some()).cloned(),
+                owner: request
+                    .reserve_slot_owners
+                    .get(i)
+                    .filter(|owner| owner.owner.is_some())
+                    .cloned(),
             });
         }
         response.reserve_success.push(held || reserve);
@@ -106,7 +138,9 @@ mod tests {
     #[test]
     fn expiry_is_strict_and_commit_survives_cancellation() {
         let req = Batch {
-            config_update: Some(ConcurrencyLimit { concurrent_tasks: 1 }),
+            config_update: Some(ConcurrencyLimit {
+                concurrent_tasks: 1,
+            }),
             config_update_version: 1,
             reserve_slots: vec!["a".into(), "b".into()],
             ..Default::default()
@@ -114,7 +148,10 @@ mod tests {
         let mut state = initial(&req);
         let now = DateTime::UNIX_EPOCH;
         let timeout = Duration::from_secs(3);
-        assert_eq!(apply(&mut state, &req, now, timeout).reserve_success, [true, false]);
+        assert_eq!(
+            apply(&mut state, &req, now, timeout).reserve_success,
+            [true, false]
+        );
         assert_eq!(poll(&state, 3, 1, 1, 1), None);
         assert_eq!(poll(&state, 4, 1, 1, 1), Some(1));
         let commit = Batch {
@@ -122,7 +159,10 @@ mod tests {
             cancel_reservation_slots: vec!["a".into()],
             ..Default::default()
         };
-        assert_eq!(apply(&mut state, &commit, now, timeout).commit_success, [true]);
+        assert_eq!(
+            apply(&mut state, &commit, now, timeout).commit_success,
+            [true]
+        );
         assert_eq!(poll(&state, 4, 1, 1, 1), None);
         assert!(state.slots[0].committed);
     }

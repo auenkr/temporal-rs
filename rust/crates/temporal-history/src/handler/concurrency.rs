@@ -39,9 +39,16 @@ struct Registration<'a> {
 
 impl Drop for Registration<'_> {
     fn drop(&mut self) {
-        let mut waiters = self.handler.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiters = self
+            .handler
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(group) = waiters.get_mut(&self.key) {
-            let count = group.priorities.get_mut(&self.priority).expect("registered");
+            let count = group
+                .priorities
+                .get_mut(&self.priority)
+                .expect("registered");
             *count -= self.tokens;
             if *count == 0 {
                 group.priorities.remove(&self.priority);
@@ -55,7 +62,10 @@ impl Drop for Registration<'_> {
 
 impl Handler {
     pub fn new(history: Arc<HistoryHandler>) -> Self {
-        Self { history, waiters: Mutex::default() }
+        Self {
+            history,
+            waiters: Mutex::default(),
+        }
     }
 
     fn register(&self, input: &Wait) -> Registration<'_> {
@@ -65,13 +75,23 @@ impl Handler {
         let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let group = waiters.entry(key.clone()).or_default();
         *group.priorities.entry(priority).or_default() += tokens;
-        Registration { handler: self, key, priority, tokens, changes: group.changed.subscribe() }
+        Registration {
+            handler: self,
+            key,
+            priority,
+            tokens,
+            changes: group.changed.subscribe(),
+        }
     }
 
     fn eligible(&self, waiter: &Registration<'_>, free: i32, stage: i32) -> bool {
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         let group = &waiters[&waiter.key];
-        let higher: i64 = group.priorities.range(..waiter.priority).map(|(_, count)| count).sum();
+        let higher: i64 = group
+            .priorities
+            .range(..waiter.priority)
+            .map(|(_, count)| count)
+            .sum();
         higher < (i64::from(free.min(1_000_000)) << stage)
     }
 }
@@ -80,9 +100,18 @@ impl Handler {
 impl ConcurrencyService for Handler {
     async fn batch(&self, request: Request<Batch>) -> Result<Response<BatchResponse>, Status> {
         let input = request.into_inner();
-        let engine = self.history.engine(&input.namespace_id, &input.key).await.map_err(|e| self.history.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-        let response = api.limiter_batch(&input).await.map_err(|e| self.history.status(e))?;
+        let engine = self
+            .history
+            .engine(&input.namespace_id, &input.key)
+            .await
+            .map_err(|e| self.history.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        let response = api
+            .limiter_batch(&input)
+            .await
+            .map_err(|e| self.history.status(e))?;
         let key = (input.namespace_id, input.key);
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(group) = waiters.get(&key) {
@@ -106,15 +135,36 @@ impl ConcurrencyService for Handler {
         let poll = async {
             let mut stage = 0;
             loop {
-                let engine = self.history.engine(&input.namespace_id, &input.key).await.map_err(|e| self.history.status(e))?;
-                let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-                let (state, seconds) = api.read_limiter(&input.namespace_id, &input.key).await.map_err(|e| self.history.status(e))?;
+                let engine = self
+                    .history
+                    .engine(&input.namespace_id, &input.key)
+                    .await
+                    .map_err(|e| self.history.status(e))?;
+                let api = engine
+                    .workflows()
+                    .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+                let (state, seconds) = api
+                    .read_limiter(&input.namespace_id, &input.key)
+                    .await
+                    .map_err(|e| self.history.status(e))?;
                 generation = generation.max(state.generation);
-                let free = concurrency::poll(&state, seconds, generation, waiter.priority, i32::MAX);
-                if let Some(tokens) = free && (tokens == 0 || stage >= wake.max_stage.min(10) || self.eligible(&waiter, tokens, stage)) {
-                    return Ok(Response::new(WaitResponse { generation, wake_tokens: tokens.min(input.requested_wake_tokens.max(1)) }));
+                let free =
+                    concurrency::poll(&state, seconds, generation, waiter.priority, i32::MAX);
+                if let Some(tokens) = free
+                    && (tokens == 0
+                        || stage >= wake.max_stage.min(10)
+                        || self.eligible(&waiter, tokens, stage))
+                {
+                    return Ok(Response::new(WaitResponse {
+                        generation,
+                        wake_tokens: tokens.min(input.requested_wake_tokens.max(1)),
+                    }));
                 }
-                let delay = if free.is_some() { wake.interval.to_std() } else { Duration::from_secs(60) };
+                let delay = if free.is_some() {
+                    wake.interval.to_std()
+                } else {
+                    Duration::from_secs(60)
+                };
                 tokio::select! {
                     _ = waiter.changes.changed() => stage = 0,
                     _ = tokio::time::sleep(delay) => stage += 1,
@@ -123,7 +173,10 @@ impl ConcurrencyService for Handler {
         };
         match tokio::time::timeout(timeout, poll).await {
             Ok(result) => result,
-            Err(_) => Ok(Response::new(WaitResponse { generation, wake_tokens: 0 })),
+            Err(_) => Ok(Response::new(WaitResponse {
+                generation,
+                wake_tokens: 0,
+            })),
         }
     }
 }

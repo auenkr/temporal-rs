@@ -205,8 +205,13 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());
     use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
     let routes = Routes::new(reporter)
-        .add_service(ConcurrencyServiceServer::new(concurrency).accept_compressed(tonic::codec::CompressionEncoding::Gzip))
-        .add_service(Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+        .add_service(
+            ConcurrencyServiceServer::new(concurrency)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
+        .add_service(
+            Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        );
     Ok(Box::new(History {
         readiness: Default::default(),
         schedulers,
