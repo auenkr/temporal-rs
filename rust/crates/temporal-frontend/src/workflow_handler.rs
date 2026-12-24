@@ -405,6 +405,7 @@ handlers! {
     create_schedule: CreateScheduleRequest => CreateScheduleResponse,
     delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
     describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
+    describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
     describe_schedule: DescribeScheduleRequest => DescribeScheduleResponse,
     get_current_deployment: GetCurrentDeploymentRequest => GetCurrentDeploymentResponse,
     get_deployment_reachability: GetDeploymentReachabilityRequest => GetDeploymentReachabilityResponse,

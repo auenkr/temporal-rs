@@ -128,6 +128,12 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	add := func(name string, resp proto.Message, err error) {
 		answers = append(answers, standaloneAnswer{name, resp, err})
 	}
+	deployments, err := svc.ListWorkerDeployments(ctx, &workflowservice.ListWorkerDeploymentsRequest{Namespace: ns, PageSize: 1})
+	add("list worker deployments", deployments, err)
+	for _, name := range []string{"", "missing", strings.Repeat("x", 1001)} {
+		deployment, err := svc.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{Namespace: ns, DeploymentName: name})
+		add("describe worker deployment "+name, deployment, err)
+	}
 	for _, id := range []string{rustActivity, "target-1", "missing", "", strings.Repeat("a", 1001)} {
 		describe, err := svc.DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, IncludeInput: true, IncludeOutcome: true})
 		add("describe activity "+id, describe, err)

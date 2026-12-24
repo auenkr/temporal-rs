@@ -597,3 +597,10 @@ Keep a separate namespace for the deprecation check. The second Go frontend
 reloads namespace state on startup. If the standalone namespace is deprecated
 between passes, its start RPCs fail before request validation on Go.
 The poll shutdown test needs the concrete Setup handler for its task tracker.
+
+DescribeWorkerDeployment queries the deployment workflow through History with
+query type describe-deployment. A deleted workflow can return QueryFailed
+before closing. Translate that case and a missing workflow to the same
+deployment-specific NotFound. Compare empty, oversized and missing names
+in standalone_reads.go. Dedicated deployment read limits and retry policy
+still need verification against the Go client.

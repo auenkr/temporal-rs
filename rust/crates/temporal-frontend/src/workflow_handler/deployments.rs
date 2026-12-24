@@ -35,9 +35,9 @@ deprecated! {
     set_current_deployment: SetCurrentDeploymentRequest => SetCurrentDeploymentResponse,
 }
 
-use prost::Message;
-use temporal_common::payload;
-use temporal_persistence::serialization::json;
+use temporal_workflow::value;
+use temporal_worker_versioning::{version, WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX};
+use temporal_proto::temporal::{api::{common::v1::WorkflowExecution, query::v1::WorkflowQuery, deployment::v1::{WorkerDeploymentInfo, worker_deployment_info::WorkerDeploymentVersionSummary}, enums::v1::RoutingConfigUpdateState}, server::api::{deployment::v1::QueryDescribeWorkerDeploymentResponse, historyservice::v1 as history}};
 use std::collections::HashMap;
 use temporal_proto::temporal::{
     api::{deployment::v1::RoutingConfig, workflow::v1::WorkflowExecutionInfo},
@@ -52,14 +52,7 @@ impl WorkflowHandler {
         request: ListWorkerDeploymentsRequest,
     ) -> Result<ListWorkerDeploymentsResponse, Status> {
         let namespace = request.namespace;
-        if namespace.is_empty() {
-            return Err(crate::errors::namespace_not_set().into());
-        }
-        if !self.limits.deployment_versions.value(&namespace) {
-            return Err(ServiceError::permission_denied(
-                "Worker Deployment Versions are disabled on this namespace.", "",
-            ).into());
-        }
+        self.check_deployments(&namespace)?;
         let id = self.namespace_id(&namespace).await?;
         self.visibility.check_filters(&namespace)?;
         let size = self.visibility.page_size(&namespace, request.page_size);
@@ -80,12 +73,7 @@ fn summaries(executions: Vec<WorkflowExecutionInfo>) -> Vec<Summary> {
         let start = execution.start_time.map(|t| (t.seconds, t.nanos)).unwrap_or_default();
         let memo = if let Some(memo) = execution.memo {
             let Some(payload) = memo.fields.get("WorkerDeploymentMemo") else { continue };
-            let Some(encoding) = payload.metadata.get(payload::ENCODING) else { continue };
-            let Some(decoded) = (match String::from_utf8_lossy(encoding).as_ref() {
-                payload::encoding::PROTO => WorkerDeploymentWorkflowMemo::decode(payload.data.as_ref()).ok(),
-                payload::encoding::PROTO_JSON => json::decode(&payload.data, false).ok(),
-                _ => None,
-            }) else { continue };
+            let Ok(decoded) = value::to_message::<WorkerDeploymentWorkflowMemo>(Some(payload)) else { continue };
             decoded
         } else {
             // Visibility can see the start before the workflow upserts its memo.
@@ -136,4 +124,95 @@ fn overlapping_runs_keep_the_newest_in_the_first_slot() {
     assert_eq!(page[0].name, "a");
     assert_eq!(page[0].create_time.unwrap().seconds, 4);
     assert_eq!(page[1].name, "b");
+}
+
+impl WorkflowHandler {
+    fn check_deployments(&self, namespace: &str) -> Result<(), ServiceError> {
+        if namespace.is_empty() {
+            return Err(crate::errors::namespace_not_set());
+        }
+        if !self.limits.deployment_versions.value(namespace) {
+            return Err(ServiceError::permission_denied(
+                "Worker Deployment Versions are disabled on this namespace.", "",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    pub(super) async fn describe_worker_deployment(
+        &self,
+        context: Context,
+        request: DescribeWorkerDeploymentRequest,
+    ) -> Result<DescribeWorkerDeploymentResponse, Status> {
+        let namespace = request.namespace;
+        self.check_deployments(&namespace)?;
+        let namespace_id = self.namespace_id(&namespace).await?;
+        let name = request.deployment_name;
+        version::validate_field(version::DEPLOYMENT_NAME_FIELD, &name, self.limits.max_id_length.get())?;
+        let request = history::QueryWorkflowRequest {
+            namespace_id,
+            request: Some(QueryWorkflowRequest {
+                namespace,
+                execution: Some(WorkflowExecution {
+                    workflow_id: format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{name}"),
+                    ..Default::default()
+                }),
+                query: Some(WorkflowQuery {
+                    query_type: "describe-deployment".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let response = self.history.query_workflow(context.call(request)).await.map_err(|status| {
+            if crate::errors::is_not_found(&status) ||
+                (status.message() == "worker deployment deleted" && matches!(ServiceError::from(status.clone()).kind(), temporal_common::error::ErrorKind::QueryFailed(_))) {
+                Status::from(ServiceError::not_found(format!("no Worker Deployment found with name '{name}'; does your Worker Deployment have pollers?")))
+            } else {
+                status
+            }
+        })?.into_inner().response.unwrap_or_default();
+        if let Some(rejected) = response.query_rejected {
+            return Err(ServiceError::internal(format!("describe deployment query rejected with status {:?}", rejected.status())).into());
+        }
+        let missing = || ServiceError::internal("Did not receive deployment info");
+        let result = response.query_result.ok_or_else(missing)?;
+        let decoded: QueryDescribeWorkerDeploymentResponse = value::to_message(value::first(Some(&result))).map_err(|e| Status::unknown(e.to_string()))?;
+        let state = decoded.state.ok_or_else(missing)?;
+        let mut versions: Vec<_> = state.versions.into_values().map(|v| WorkerDeploymentVersionSummary {
+            deployment_version: version::external_from_string_v31(&v.version),
+            version: v.version,
+            create_time: v.create_time,
+            drainage_status: v.drainage_info.as_ref().map_or(0, |info| info.status),
+            drainage_info: v.drainage_info,
+            routing_update_time: v.routing_update_time,
+            current_since_time: v.current_since_time,
+            ramping_since_time: v.ramping_since_time,
+            first_activation_time: v.first_activation_time,
+            last_current_time: v.last_current_time,
+            last_deactivation_time: v.last_deactivation_time,
+            status: v.status,
+            compute_config: v.compute_config,
+            compute_status: v.compute_status,
+        }).collect();
+        versions.sort_by_key(|v| std::cmp::Reverse(v.create_time.map(|t| (t.seconds,t.nanos)).unwrap_or_default()));
+        let update = if state.propagating_revisions.is_empty() {
+            RoutingConfigUpdateState::Completed
+        } else {
+            RoutingConfigUpdateState::InProgress
+        };
+        Ok(DescribeWorkerDeploymentResponse {
+            conflict_token: state.conflict_token,
+            worker_deployment_info: Some(WorkerDeploymentInfo {
+                name,
+                create_time: state.create_time,
+                routing_config: state.routing_config,
+                last_modifier_identity: state.last_modifier_identity,
+                manager_identity: state.manager_identity,
+                version_summaries: versions,
+                routing_config_update_state: update.into(),
+            }),
+        })
+    }
 }
