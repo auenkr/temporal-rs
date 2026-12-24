@@ -55,6 +55,7 @@ func namespaceSmoke() (err error) {
 	var rustHistory *historypb.History
 	var deployment deploymentState
 	var targets standaloneTargets
+	var goNexus []nexusHTTPResult
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
@@ -118,12 +119,25 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return err
 				}
+				goNexus, err = nexusHTTP(ctx, goName)
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
 				return err
 			}
 			if i == 1 {
+				got, err := nexusHTTP(ctx, goName)
+				if err != nil {
+					return err
+				}
+				for index, result := range got {
+					if result != goNexus[index] {
+						return fmt.Errorf("Nexus HTTP case %d Go %+v Rust %+v", index, goNexus[index], result)
+					}
+				}
 				deployment, err = deploymentSmoke(ctx, client, deploymentName)
 				if err != nil {
 					return fmt.Errorf("create deployment through Rust: %w", err)
