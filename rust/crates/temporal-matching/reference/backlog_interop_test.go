@@ -462,9 +462,12 @@ func testContention(q *interopQueue) {
 	q.t.Logf("%d owners, %d writes failed", owners, refused)
 
 	kind := randomOwner()
-	last := q.start(kind)
-	q.finishAll(kind, last)
-	q.stopEmpty(kind, last)
+	// A previous owner may have delivered a task without persisting its ack.
+	// outstanding() excludes those repeats, and Count is only an estimate.
+	// Wait for every reader to reach the end before checking the next lease.
+	last := q.newOwner(kind, true)
+	q.NoError(last.start())
+	q.finishDraining(kind, last)
 	q.checkEmpty()
 }
 
@@ -536,14 +539,18 @@ func testDraining(q *interopQueue, writer, drainer ownerKind) {
 	draining := q.newOwner(drainer, true)
 	q.NoError(draining.start())
 	q.False(q.status(draining).IsDrained)
+	q.finishDraining(drainer, draining)
+	q.checkEmpty()
+}
+
+func (q *interopQueue) finishDraining(drainer ownerKind, draining interopOwner) {
 	q.finishAll(drainer, draining)
 	q.eventually("the end of draining", func() bool {
 		_, err := q.finish(drainer, draining, 1000)
 		q.NoError(err)
 		return q.status(draining).IsDrained
 	})
-	q.NoError(draining.stop())
-	q.checkEmpty()
+	q.stopEmpty(drainer, draining)
 }
 
 type goInteropOwner struct {

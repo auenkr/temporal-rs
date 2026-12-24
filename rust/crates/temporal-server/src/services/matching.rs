@@ -1,0 +1,209 @@
+//! Build matching from the host's stores, membership and routed clients.
+
+use std::sync::Arc;
+
+use temporal_client::Retryable;
+use temporal_common::{backoff::policies, error::ServiceError};
+use temporal_dynamicconfig::keys;
+use temporal_matching::client::{DeploymentVisibility, Deployments};
+use temporal_matching::handler::Handler;
+use temporal_matching::services::{NodeServices, ServiceParts};
+use temporal_membership::ServiceName;
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
+
+use crate::startup::Shared;
+use crate::startup::{Listener, Service};
+use async_trait::async_trait;
+use temporal_matching::engine::Engine;
+use tonic::service::Routes;
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
+
+/// The caller owns the shared clients and closes them after the service stops.
+pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
+    shared: &Shared,
+    visibility: Arc<V>,
+) -> Result<MatchingServiceServer<Handler>, String> {
+    Ok(parts(shared, visibility)?.0)
+}
+
+fn parts<V: DeploymentVisibility + ?Sized + 'static>(
+    shared: &Shared,
+    visibility: Arc<V>,
+) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
+    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
+    let history: Arc<dyn HistoryService> = Arc::new(Retryable::new(
+        shared.clients.history(),
+        policies::history_client(move || extended.get()),
+        ServiceError::is_client_transient,
+    ));
+    let deployments = Arc::new(Deployments {
+        history: history.clone(),
+        visibility,
+        config: shared.dynamic_config.clone(),
+        metrics: shared.metrics.clone(),
+    });
+    let resolver = shared
+        .monitor
+        .resolver(ServiceName::Matching)
+        .map_err(|e| e.to_string())?;
+    let tasks = shared
+        .persistence
+        .task_manager()
+        .map_err(|e| e.to_string())?;
+    let fair_tasks = shared
+        .persistence
+        .fair_task_manager()
+        .map_err(|e| e.to_string())?;
+    let services = NodeServices::new(ServiceParts {
+        namespaces: shared.namespaces.clone(),
+        current_cluster: shared.cluster.current_cluster_name().into(),
+        tasks: Arc::new(tasks),
+        fair_tasks: Arc::new(fair_tasks),
+        matching,
+        history,
+        deployments,
+        metrics: shared.metrics.clone(),
+    });
+    let engine = Engine::new(services, shared.dynamic_config.clone(), resolver.clone());
+    Ok((
+        MatchingServiceServer::new(Handler {
+            engine: engine.clone(),
+            resolver,
+            config: shared.dynamic_config.clone(),
+        })
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        engine,
+    ))
+}
+
+use temporal_common::clock::RealTimeSource;
+use temporal_namespace_store::SearchAttributes;
+use temporal_persistence_visibility::{
+    ManagerConfig, ManagerParams, new_manager,
+    query::ChasmMapper,
+    store::{ChasmRegistry, SearchAttributeSources},
+};
+use temporal_persistence_visibility_manager::VisibilityManager;
+use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
+
+// Deployment counts query workflow executions only.
+struct WorkflowExecutions;
+impl ChasmRegistry for WorkflowExecutions {
+    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
+        None
+    }
+}
+
+async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, String> {
+    let config = &shared.dynamic_config;
+    let persistence = &shared.config.persistence;
+    let metadata = shared
+        .persistence
+        .cluster_metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let cluster_metadata = Arc::new(SearchAttributes(metadata));
+    let provider = Arc::new(CachedManager::new(
+        Arc::new(RealTimeSource),
+        cluster_metadata.clone(),
+        keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(config),
+    ));
+    let mappers = Arc::new(NamespaceMapperProvider::new(
+        None,
+        shared.namespaces.clone(),
+        provider.clone(),
+        "",
+    ));
+    let params = ManagerParams {
+        attributes: SearchAttributeSources {
+            types: provider.clone(),
+            mappers: mappers.clone(),
+        },
+        namespaces: shared.namespaces.clone(),
+        chasm: Arc::new(WorkflowExecutions),
+        custom_store: None,
+        metrics: shared.metrics.clone(),
+    };
+    let limits = ManagerConfig {
+        max_read_qps: keys::VISIBILITY_PERSISTENCE_MAX_READ_QPS.get(config),
+        max_write_qps: keys::VISIBILITY_PERSISTENCE_MAX_WRITE_QPS.get(config),
+        operator_rps_ratio: keys::OPERATOR_RPS_RATIO.get(config),
+        slow_query_threshold: keys::VISIBILITY_PERSISTENCE_SLOW_QUERY_THRESHOLD.get(config),
+        read_from_secondary: keys::ENABLE_READ_FROM_SECONDARY_VISIBILITY.get(config),
+        shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
+        secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
+    };
+    new_manager(persistence, &params, &limits)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+struct Matching {
+    visibility: Arc<dyn VisibilityManager>,
+    shared: Shared,
+    routes: Routes,
+    health: HealthReporter,
+    engine: Arc<Engine>,
+}
+
+pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    let visibility = visibility(shared).await?;
+    let (server, engine) = parts(shared, visibility.clone())?;
+    let (health, reporter) = health_reporter();
+    let service = Matching {
+        visibility,
+        shared: shared.clone(),
+        routes: Routes::new(reporter).add_service(server),
+        health,
+        engine,
+    };
+    service.status(ServingStatus::NotServing).await;
+    Ok(Box::new(service))
+}
+
+impl Matching {
+    async fn status(&self, status: ServingStatus) {
+        for name in [
+            "",
+            "temporal.api.workflowservice.v1.MatchingService",
+            "temporal.server.api.matchingservice.v1.MatchingService",
+        ] {
+            self.health.set_service_status(name, status).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Service for Matching {
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+    fn listener(&self) -> Listener {
+        Listener::Internode
+    }
+    async fn start(&self) -> Result<(), String> {
+        self.engine.start();
+        self.status(ServingStatus::Serving).await;
+        Ok(())
+    }
+    async fn drain(&self) {
+        self.status(ServingStatus::NotServing).await;
+        if let Err(error) = self.shared.monitor.set_draining(true) {
+            tracing::warn!(%error,"failed to drain matching membership");
+        }
+    }
+    async fn stop(&self) {
+        self.engine.stop().await;
+        self.visibility.close().await;
+    }
+    fn grace(&self) -> std::time::Duration {
+        keys::MATCHING_SHUTDOWN_DRAIN_DURATION
+            .get(&self.shared.dynamic_config)
+            .get()
+            .to_std()
+    }
+}
