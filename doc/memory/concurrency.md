@@ -25,3 +25,14 @@ connects directly to the History listener on port 7234. The first run
 51602523036 on the fixture alone passed with Go History and reached
 UNIMPLEMENTED with Rust History. ReserveAndCommitSlot and CheckSlotAvailable
 are also available for the ReleaseLimiter transfer task comparison.
+
+Run 51604515038 passed bidirectional slot persistence and full-limiter
+timeout in all eight configurations. The added competing waiters in
+51606389646 exposed a different issue. Rust priority 100 timed out even
+though priority 1 woke. Shard TaskKeys::assign rounds physical timer keys
+up by at least one millisecond relative to the logical millisecond bucket,
+and can move them farther to stay ahead of the read cursor. A strict
+timestamp equality check discarded the staged wake. Compare the current
+logical deadline against the physical visibility upper bound, retain
+the current-run guard, and never execute before the actual deadline.
+The same rule applies to callback timers.
