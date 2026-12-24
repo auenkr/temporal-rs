@@ -941,5 +941,29 @@ retry the write, since that could mask incorrect duplicate handling.
 
 An unrelated standalone describe can observe Go History's approximate
 CHASM state size changing after termination. In 51659786716 the same
-run reported 700 and then 724 bytes. Keep the exact assertion and take
-the snapshot after the existing visibility convergence wait.
+run reported 700 and then 724 bytes. Waiting for visibility did not fix
+this in 51661532646, and 51661724541 saw 694 then 717. At each read,
+require a positive size and compare the entire successful response with
+the live NexusOperationService on History. Only after that check, clear
+the estimate for the comparison across the swap. Preserve the long poll
+token, all stable fields and exact gRPC errors.
+
+Go control 51661028790 exercised typed protobuf and unknown content,
+worker retry overrides and failed and canceled HTTP 424 outcomes. Both
+frontends agreed on the dispatch cases in 51661724541 before the separate
+size assertion failed. Run 51660546300 on 6e07277f verified success,
+failure, cancellation and duplicate callbacks with Rust History. Go still
+schedules the initial operation. Rust History does not yet handle the
+ScheduleNexusOperation workflow command on this base.
+
+The HTTP fixture covers HSM completion. CHASM completion, forwarding to
+another active cluster, TLS and exhaustive request timeout, link and
+failure negotiation tests remain open. Use M4's official_sdk scenario
+for Rust application interop on the existing gRPC listener. The Nexus
+HTTP probes are raw protocol comparisons and require no SDK changes.
+
+Actions 51662509325 passed on dda055b9 with both live History checks,
+all ten dispatch cases, callback outcomes and the Go → Rust → Go swap.
+Actions 51662568894 passed on 7fb15879 with M1 c06edbb7 and Rust History
+taking over pending callbacks. The Rust code on dda055b9 is identical
+to fb991cad, which passed the check job of 51662366066.
