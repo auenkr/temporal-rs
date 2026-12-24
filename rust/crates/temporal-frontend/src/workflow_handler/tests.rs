@@ -16,12 +16,14 @@ use temporal_proto::temporal::{
         taskqueue::v1::TaskQueue,
         workflow::v1::{PostResetOperation, WorkflowExecutionOptions, post_reset_operation},
     },
-    server::api::historyservice::v1 as history,
+    server::api::{historyservice::v1 as history, matchingservice::v1 as matching},
 };
 use temporal_validation::workflow::NoSearchAttributes;
 
 mod activities;
+mod polls;
 mod start;
+mod tasks;
 mod updates;
 
 use super::{
@@ -58,25 +60,67 @@ struct Requests {
     activity_completed: Vec<history::RespondActivityTaskCompletedRequest>,
     activity_failed: Vec<history::RespondActivityTaskFailedRequest>,
     activity_canceled: Vec<history::RespondActivityTaskCanceledRequest>,
+    workflow_completed: Vec<history::RespondWorkflowTaskCompletedRequest>,
+    workflow_failed: Vec<history::RespondWorkflowTaskFailedRequest>,
+    reset_sticky: Vec<history::ResetStickyTaskQueueRequest>,
     metadata: Vec<MetadataMap>,
 }
 
-macro_rules! history {
-    ($($name:ident, $field:ident: $request:ident => $response:ident { $($value:tt)* };)*) => {
+impl History {
+    async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(Response::new(response)),
+        }
+    }
+}
+
+/// Keeps the requests it gets. There may be no tasks for polls, which then wait.
+#[derive(Default)]
+struct Matching {
+    no_tasks: bool,
+    requests: Mutex<MatchingRequests>,
+}
+
+#[derive(Default)]
+struct MatchingRequests {
+    poll_workflow: Vec<matching::PollWorkflowTaskQueueRequest>,
+    poll_activity: Vec<matching::PollActivityTaskQueueRequest>,
+    poll_nexus: Vec<matching::PollNexusTaskQueueRequest>,
+    cancel_poll: Vec<matching::CancelOutstandingPollRequest>,
+    heartbeat: Vec<matching::RecordWorkerHeartbeatRequest>,
+    query_completed: Vec<matching::RespondQueryTaskCompletedRequest>,
+    nexus_completed: Vec<matching::RespondNexusTaskCompletedRequest>,
+    nexus_failed: Vec<matching::RespondNexusTaskFailedRequest>,
+    metadata: Vec<MetadataMap>,
+}
+
+impl Matching {
+    async fn answer<T>(&self, method: &str, response: T) -> Result<Response<T>, Status> {
+        if self.no_tasks && method.starts_with("poll_") {
+            std::future::pending::<()>().await;
+        }
+        Ok(Response::new(response))
+    }
+}
+
+macro_rules! mock {
+    ($mock:ident: $service:ident, $module:ident;
+     $($name:ident, $field:ident: $request:ident => $response:ident { $($value:tt)* };)*) => {
         #[tonic::async_trait]
-        impl HistoryService for History {
+        impl $service for $mock {
             $(async fn $name(
                 &self,
-                request: Request<history::$request>,
-            ) -> Result<Response<history::$response>, Status> {
+                request: Request<$module::$request>,
+            ) -> Result<Response<$module::$response>, Status> {
                 let (metadata, _, message) = request.into_parts();
-                let mut requests = lock(&self.requests);
-                requests.metadata.push(metadata);
-                requests.$field.push(message);
-                match &self.error {
-                    Some(error) => Err(error.clone()),
-                    None => Ok(Response::new(history::$response { $($value)* })),
+                {
+                    let mut requests = lock(&self.requests);
+                    requests.metadata.push(metadata);
+                    requests.$field.push(message);
                 }
+                let response = $module::$response { $($value)* };
+                self.answer(stringify!($name), response).await
             })*
         }
     };
@@ -116,7 +160,8 @@ fn both() -> Vec<history::execute_multi_operation_response::Response> {
     responses.into()
 }
 
-history! {
+mock! {
+    History: HistoryService, history;
     start_workflow_execution, start: StartWorkflowExecutionRequest
         => StartWorkflowExecutionResponse { ..started() };
     update_workflow_execution, update: UpdateWorkflowExecutionRequest
@@ -154,6 +199,52 @@ history! {
         => RespondActivityTaskFailedResponse {};
     respond_activity_task_canceled, activity_canceled: RespondActivityTaskCanceledRequest
         => RespondActivityTaskCanceledResponse {};
+    respond_workflow_task_completed, workflow_completed: RespondWorkflowTaskCompletedRequest
+        => RespondWorkflowTaskCompletedResponse {
+            reset_history_event_id: 7,
+            ..Default::default()
+        };
+    respond_workflow_task_failed, workflow_failed: RespondWorkflowTaskFailedRequest
+        => RespondWorkflowTaskFailedResponse {};
+    reset_sticky_task_queue, reset_sticky: ResetStickyTaskQueueRequest => ResetStickyTaskQueueResponse {};
+}
+
+mock! {
+    Matching: MatchingService, matching;
+    poll_workflow_task_queue, poll_workflow: PollWorkflowTaskQueueRequest
+        => PollWorkflowTaskQueueResponse { attempt: 5, ..Default::default() };
+    poll_activity_task_queue, poll_activity: PollActivityTaskQueueRequest
+        => PollActivityTaskQueueResponse { attempt: 5, ..Default::default() };
+    // As when no task came in time.
+    poll_nexus_task_queue, poll_nexus: PollNexusTaskQueueRequest
+        => PollNexusTaskQueueResponse { ..Default::default() };
+    cancel_outstanding_poll, cancel_poll: CancelOutstandingPollRequest
+        => CancelOutstandingPollResponse {};
+    record_worker_heartbeat, heartbeat: RecordWorkerHeartbeatRequest
+        => RecordWorkerHeartbeatResponse {};
+    respond_query_task_completed, query_completed: RespondQueryTaskCompletedRequest
+        => RespondQueryTaskCompletedResponse {};
+    respond_nexus_task_completed, nexus_completed: RespondNexusTaskCompletedRequest
+        => RespondNexusTaskCompletedResponse {};
+    respond_nexus_task_failed, nexus_failed: RespondNexusTaskFailedRequest
+        => RespondNexusTaskFailedResponse {};
+}
+
+fn new_handler(
+    config: &Arc<Collection>,
+    registry: Arc<Registry>,
+    history: Arc<History>,
+    matching: Arc<Matching>,
+) -> Arc<WorkflowHandler> {
+    Arc::new(WorkflowHandler::new(
+        config,
+        registry,
+        CURRENT,
+        history,
+        matching,
+        Arc::new(NoSearchAttributes),
+        Handler::noop(),
+    ))
 }
 
 /// The handler as a service, because its own methods have the names of those of the service.
@@ -166,15 +257,10 @@ fn handler_for(
         error,
         ..Default::default()
     });
-    let handler = WorkflowHandler::new(
-        &testing::config(settings),
-        testing::Store::new(vec![record]).registry(),
-        CURRENT,
-        history.clone(),
-        Arc::new(NoSearchAttributes),
-        Handler::noop(),
-    );
-    (Arc::new(handler), history)
+    let registry = testing::Store::new(vec![record]).registry();
+    let config = testing::config(settings);
+    let handler = new_handler(&config, registry, history.clone(), Arc::default());
+    (handler, history)
 }
 
 fn handler(settings: &[(&str, Value)]) -> (Arc<dyn WorkflowService>, Arc<History>) {

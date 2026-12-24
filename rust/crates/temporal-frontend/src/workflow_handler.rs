@@ -4,14 +4,17 @@
 
 mod activities;
 mod executions;
+mod polls;
 mod start;
+mod tasks;
 #[cfg(test)]
 mod tests;
 mod updates;
+mod versioning;
 
 use std::{sync::Arc, time::Duration};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use temporal_common::{
     error::ServiceError,
     headers,
@@ -27,7 +30,10 @@ use temporal_dynamicconfig::{
 use temporal_namespace::Registry;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, workflowservice::v1::*},
-    server::api::historyservice::v1::history_service_server::HistoryService,
+    server::api::{
+        historyservice::v1::history_service_server::HistoryService,
+        matchingservice::v1::matching_service_server::MatchingService,
+    },
 };
 use temporal_validation::{
     callbacks, links, time_skipping,
@@ -45,6 +51,10 @@ struct Limits {
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
     enable_updates: Property<bool, Namespace>,
     enable_async_updates: Property<bool, Namespace>,
+    max_build_id_size: Property<i64, Global>,
+    max_operation_token_length: Property<i64, Namespace>,
+    /// Versioning of workers before worker deployments.
+    old_worker_versioning: Property<bool, Namespace>,
     /// Activities without a workflow.
     standalone_activities: Property<bool, Namespace>,
 }
@@ -53,7 +63,9 @@ pub struct WorkflowHandler {
     registry: Arc<Registry>,
     current_cluster: String,
     history: Arc<dyn HistoryService>,
+    matching: Arc<dyn MatchingService>,
     limits: Limits,
+    polls: polls::Polls,
     callbacks: callbacks::Validator,
     links: links::Validator,
     time_skipping: time_skipping::Limits,
@@ -80,6 +92,17 @@ impl Context {
         self.extensions.get()
     }
 
+    fn deadline(&self) -> Option<DateTime<Utc>> {
+        self.info()?.deadline
+    }
+
+    /// A request to another service with the caller of this one.
+    fn call_without_deadline<T>(&self, message: T) -> Request<T> {
+        let mut request = Request::new(message);
+        headers::propagate(&self.metadata, request.metadata_mut());
+        request
+    }
+
     /// A request to another service on behalf of this one, with its caller and deadline.
     fn call<T>(&self, message: T) -> Request<T> {
         self.call_within(Duration::MAX, message)
@@ -87,10 +110,8 @@ impl Context {
 
     /// Like [`Self::call`], but with at most the given time to answer.
     fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
-        let mut request = Request::new(message);
-        headers::propagate(&self.metadata, request.metadata_mut());
-        let deadline = self.info().and_then(|info| info.deadline);
-        let remaining = deadline.map_or(Duration::MAX, |deadline| {
+        let mut request = self.call_without_deadline(message);
+        let remaining = self.deadline().map_or(Duration::MAX, |deadline| {
             (deadline - Utc::now()).to_std().unwrap_or_default()
         });
         let timeout = timeout.min(remaining);
@@ -107,16 +128,20 @@ impl WorkflowHandler {
         registry: Arc<Registry>,
         current_cluster: impl Into<String>,
         history: Arc<dyn HistoryService>,
+        matching: Arc<dyn MatchingService>,
         search_attributes: Arc<dyn SearchAttributeRules>,
         metrics: Handler,
     ) -> Self {
+        let current_cluster = current_cluster.into();
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
             callbacks: callbacks::Validator::new(callback_limits, registry.clone(), metrics),
+            polls: polls::Polls::new(config, registry.clone(), current_cluster.clone()),
             registry,
-            current_cluster: current_cluster.into(),
+            current_cluster,
             history,
+            matching,
             limits: Limits {
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
@@ -125,6 +150,11 @@ impl WorkflowHandler {
                 enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
                 enable_async_updates:
                     keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED.get(config),
+                max_build_id_size: keys::WORKER_BUILD_ID_SIZE_LIMIT.get(config),
+                max_operation_token_length: keys::hsm_nexus_operation::MAX_OPERATION_TOKEN_LENGTH
+                    .get(config),
+                old_worker_versioning: keys::FRONTEND_ENABLE_WORKER_VERSIONING_WORKFLOW_AP_IS
+                    .get(config),
                 standalone_activities: keys::activity::ENABLED.get(config),
             },
             links: links.clone(),
@@ -225,11 +255,15 @@ handlers! {
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
     execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,
+    poll_activity_task_queue: PollActivityTaskQueueRequest => PollActivityTaskQueueResponse,
+    poll_nexus_task_queue: PollNexusTaskQueueRequest => PollNexusTaskQueueResponse,
     poll_workflow_execution_update: PollWorkflowExecutionUpdateRequest => PollWorkflowExecutionUpdateResponse,
+    poll_workflow_task_queue: PollWorkflowTaskQueueRequest => PollWorkflowTaskQueueResponse,
     record_activity_task_heartbeat: RecordActivityTaskHeartbeatRequest => RecordActivityTaskHeartbeatResponse,
     record_activity_task_heartbeat_by_id: RecordActivityTaskHeartbeatByIdRequest => RecordActivityTaskHeartbeatByIdResponse,
     request_cancel_workflow_execution: RequestCancelWorkflowExecutionRequest => RequestCancelWorkflowExecutionResponse,
     reset_activity: ResetActivityRequest => ResetActivityResponse,
+    reset_sticky_task_queue: ResetStickyTaskQueueRequest => ResetStickyTaskQueueResponse,
     reset_workflow_execution: ResetWorkflowExecutionRequest => ResetWorkflowExecutionResponse,
     respond_activity_task_canceled: RespondActivityTaskCanceledRequest => RespondActivityTaskCanceledResponse,
     respond_activity_task_canceled_by_id: RespondActivityTaskCanceledByIdRequest => RespondActivityTaskCanceledByIdResponse,
@@ -237,6 +271,11 @@ handlers! {
     respond_activity_task_completed_by_id: RespondActivityTaskCompletedByIdRequest => RespondActivityTaskCompletedByIdResponse,
     respond_activity_task_failed: RespondActivityTaskFailedRequest => RespondActivityTaskFailedResponse,
     respond_activity_task_failed_by_id: RespondActivityTaskFailedByIdRequest => RespondActivityTaskFailedByIdResponse,
+    respond_nexus_task_completed: RespondNexusTaskCompletedRequest => RespondNexusTaskCompletedResponse,
+    respond_nexus_task_failed: RespondNexusTaskFailedRequest => RespondNexusTaskFailedResponse,
+    respond_query_task_completed: RespondQueryTaskCompletedRequest => RespondQueryTaskCompletedResponse,
+    respond_workflow_task_completed: RespondWorkflowTaskCompletedRequest => RespondWorkflowTaskCompletedResponse,
+    respond_workflow_task_failed: RespondWorkflowTaskFailedRequest => RespondWorkflowTaskFailedResponse,
     signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
     signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,
     start_workflow_execution: StartWorkflowExecutionRequest => StartWorkflowExecutionResponse,

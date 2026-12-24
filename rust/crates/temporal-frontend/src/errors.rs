@@ -15,10 +15,13 @@ invalid_arguments! {
     activity_not_set: "Either Activity.Id or Activity.Type should be set on request.",
     application_failure_info_not_set: "Failure must have ApplicationFailureInfo.",
     blob_size_exceeds_limit: "Blob data size exceeds limit.",
+    build_id_too_long: "Build ID exceeds configured limit.workerBuildIdSize, use a shorter build ID.",
+    deployment_options_not_set: "Deployment name and build id must be set together.",
     deserializing_token: "Error deserializing task token.",
     execution_not_set: "Execution is not set on request.",
     identity_too_long: "Identity length exceeds limit.",
     invalid_run_id: "Invalid RunId.",
+    invalid_task_token: "Invalid TaskToken.",
     multi_operation_cron_schedule: "CronSchedule is not allowed.",
     multi_operation_eager_workflow: "RequestEagerExecution is not supported.",
     multi_operation_first_execution_run_id: "FirstExecutionRunId is not allowed.",
@@ -36,6 +39,8 @@ invalid_arguments! {
     update_meta_not_set: "Update meta is not set on request.",
     update_name_not_set: "Update name is not set on request.",
     update_ref_not_set: "UpdateRef is not set on request.",
+    use_versioning_without_build_id: "WorkerVersionStamp must be present if UseVersioning is true.",
+    use_versioning_without_normal_name: "NormalName must be set on sticky queue when UseVersioning is true or DeploymentOptions are set.",
     workflow_id_not_set: "WorkflowId is not set on request.",
     workflow_type_not_set: "WorkflowType is not set on request.",
     workflow_type_too_long: "WorkflowType length exceeds limit.",
@@ -50,10 +55,22 @@ macro_rules! permissions_denied {
 }
 
 permissions_denied! {
+    old_versioning_poller_not_allowed: "Deprecated worker versioning pollers are disabled on this namespace.",
     time_skipping_state_propagation_not_internal: "Time skipping state propagation is reserved for internal Temporal services.",
     updates_not_allowed: "UpdateWorkflowExecution operation is disabled on this namespace.",
     updates_waiting_for_acceptance_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update accepted is disabled on this namespace.",
     updates_waiting_for_admission_not_allowed: "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.",
+    worker_versioning_not_allowed: "Worker versioning in workflow progress APIs is disabled on this namespace.",
+}
+
+pub fn single_session_workers_disabled() -> ServiceError {
+    let message = "Single-session workers are disabled for this namespace.";
+    ServiceError::failed_precondition(message)
+}
+
+pub fn multi_session_workers_disabled() -> ServiceError {
+    let message = "Multi-session workers are disabled for this namespace.";
+    ServiceError::failed_precondition(message)
 }
 
 pub fn standalone_activities_disabled() -> ServiceError {
