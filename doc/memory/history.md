@@ -737,3 +737,10 @@ again. Closed executions still support queries unless rejected by the
 caller's condition. Session-bound queries remain unsupported. The query
 selection in Evals runs the existing open-query, signal, result and
 closed-query assertions from the full comparison.
+
+For a run with no workflow task yet, Go QueryWorkflow compares the caller
+deadline against start time plus first-workflow-task backoff. Rust persists
+that sum as execution_info.execution_time in mutable_state/start.rs. Capture
+the deadline at RPC receipt before shard acquisition. A missing deadline or
+a deadline earlier than execution time returns WorkflowNotReady. Equality
+can wait. This check precedes registration, so it consumes no query slot.

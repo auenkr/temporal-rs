@@ -100,12 +100,13 @@ macro_rules! workflow_methods {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
             async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
-                let (headers,_,input)=request.into_parts();
+                let (headers, _, input) = request.into_parts();
+                let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
                 temporal_common::headers::scope::scope(headers,async {
                     let execution=input.request.as_ref().and_then(|r|r.execution.as_ref()).ok_or_else(||Status::invalid_argument("WorkflowExecution not set on request."))?;
                     let engine=self.engine(&input.namespace_id,&execution.workflow_id).await.map_err(|e|self.status(e))?;
                     let api=engine.workflows().ok_or_else(||Status::unimplemented("workflow engine not configured"))?;
-                    api.query_workflow(input,self.matching.as_ref(),&self.dynamic_config).await.map(Response::new).map_err(|e|self.status(e))
+                    api.query_workflow(input, self.matching.as_ref(), &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
                 }).await
             }
 

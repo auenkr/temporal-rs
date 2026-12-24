@@ -99,6 +99,7 @@ impl WorkflowApi {
         input: api::QueryWorkflowRequest,
         client: &dyn MatchingService,
         config: &Arc<Collection>,
+        deadline: Option<crate::time::Time>,
     ) -> Result<api::QueryWorkflowResponse> {
         validate_namespace(&input.namespace_id)?;
         let mut request = input
@@ -149,6 +150,15 @@ impl WorkflowApi {
                 .into());
             }
             let info = state.execution_info();
+            if !state.had_or_has_workflow_task()
+                && !super::query_deadline::can_wait(info.execution_time.as_ref(), deadline)
+            {
+                lease.release()?;
+                return Err(ServiceError::workflow_not_ready(
+                    "Workflow task is not scheduled yet.",
+                )
+                .into());
+            }
             if info.workflow_task_attempt >= 3 {
                 lease.release()?;
                 return Err(ServiceError::workflow_not_ready(
@@ -246,7 +256,6 @@ impl WorkflowApi {
                             .query_request
                             .as_ref()
                             .and_then(|r| r.execution.clone()),
-                        ..Default::default()
                     };
                     if let Err(e) = self.reset_sticky_task_queue(reset).await
                         && !matches!(&e,Error::Service(s) if s.code()==Code::NotFound)

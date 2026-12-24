@@ -4,6 +4,7 @@ mod activity;
 pub(crate) mod background;
 mod history;
 mod query;
+pub(crate) mod query_deadline;
 mod signal;
 mod start;
 mod tasks;
