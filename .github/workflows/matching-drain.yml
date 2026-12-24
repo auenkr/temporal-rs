@@ -1,0 +1,80 @@
+# Experiment of wip/m4-drain, not for main: rows that stay behind in the backlog.
+name: Matching drain
+
+on:
+  push:
+    branches: [wip/m4-drain]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: matching-drain
+  cancel-in-progress: true
+
+jobs:
+  drain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
+      ITERATIONS: "3"
+      EVALS_SCENARIO: matching_drain
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the harness
+        working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust server
+        working-directory: rust
+        run: cargo build --release -p temporal-server --locked
+      - name: Measure Go and Rust Matching
+        working-directory: evals
+        run: |
+          mkdir -p "$RESULTS"
+          for impl in go rust; do
+            export DBNAME="temporal_$impl" VISIBILITY_DBNAME="temporal_visibility_$impl" MATCHING_IMPL="$impl"
+            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$impl" -iterations "$ITERATIONS" -out "$RESULTS/$impl.json" -logs "$RESULTS/$impl-logs"
+          done
