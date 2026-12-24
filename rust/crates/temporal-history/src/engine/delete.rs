@@ -28,10 +28,20 @@ fn is_pending(shard: &dyn ShardContext, task: &Task) -> Result<bool> {
         // Closed by an old server, or not closed.
         return Ok(false);
     }
-    match shard.queue_state(task.category()) {
-        Some(state) => Ok(!is_task_acked(task, &state)?),
-        None => Ok(true),
+    let state = shard.queue_state(task.category());
+    let is_pending = match &state {
+        Some(state) => !is_task_acked(task, state)?,
+        None => true,
+    };
+    if is_pending {
+        tracing::debug!(
+            task_id = task.task_id,
+            run_id = task.workflow_key.run_id,
+            ?state,
+            "Deletion waits for the checkpoint of the close task"
+        );
     }
+    Ok(is_pending)
 }
 
 fn with_id(task: &Task, id: i64, kind: TaskKind) -> Task {

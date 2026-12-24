@@ -209,7 +209,10 @@ fn rules_pause_activities() {
 fn rules_pause_the_next_attempt() {
     let mut state = run_with_activity(Some(policy()));
     assert!(start_activity(&mut state).is_none());
-    set_rules(&mut state, vec![pausing_rule("pause", "Attempts = 1", None)]);
+    set_rules(
+        &mut state,
+        vec![pausing_rule("pause", "Attempts = 1", None)],
+    );
     let retries = |state: &MutableState| {
         let tasks = state.insert_tasks().get(&Category::TIMER);
         let tasks = tasks.into_iter().flatten();

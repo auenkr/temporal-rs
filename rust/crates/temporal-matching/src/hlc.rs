@@ -21,6 +21,13 @@ pub fn max_optional(a: Option<&Clock>, b: Option<&Clock>) -> Option<Clock> {
     if compare_optional(b, a).is_gt() { b } else { a }.copied()
 }
 
+pub fn timestamp(clock: &Clock) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: clock.wall_clock.div_euclid(1000),
+        nanos: clock.wall_clock.rem_euclid(1000) as i32 * 1_000_000,
+    }
+}
+
 /// The wall clock part in unix nanoseconds; an absent clock is the epoch.
 pub fn unix_nanos(clock: Option<&Clock>) -> i64 {
     clock.map_or(0, |c| c.wall_clock.saturating_mul(NANOS_PER_MILLI))

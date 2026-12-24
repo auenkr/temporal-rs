@@ -18,6 +18,10 @@ use temporal_proto::temporal::server::api::matchingservice::v1::matching_service
     MatchingService, MatchingServiceServer,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::task_queue_partition::PartitionId;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1 as concurrency;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::{
+    ConcurrencyService, ConcurrencyServiceServer,
+};
 use temporal_rpc::client::{Connection, Options, Target};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -163,6 +167,7 @@ impl Server {
         });
         let serve = tonic::transport::Server::builder()
             .add_service(HistoryServiceServer::new(Service(server.clone())))
+            .add_service(ConcurrencyServiceServer::new(Service(server.clone())))
             .add_service(MatchingServiceServer::new(Service(server.clone())))
             .serve_with_incoming(temporal_rpc::server::incoming(listener, None));
         tokio::spawn(async move { serve.await.unwrap() });
@@ -275,6 +280,25 @@ impl HistoryService for Service {
             Ok(message.map(|_| (Default::default(), requests)))
         });
         Ok(Response::new(Box::pin(echo)))
+    }
+}
+
+#[tonic::async_trait]
+impl ConcurrencyService for Service {
+    async fn batch(
+        &self,
+        request: Request<concurrency::ConcurrencyServiceBatchRequest>,
+    ) -> Result<Response<concurrency::ConcurrencyServiceBatchResponse>, Status> {
+        let key = request.get_ref().key.clone();
+        self.respond("Batch", &request, key, Default::default())
+    }
+
+    async fn wait(
+        &self,
+        request: Request<concurrency::ConcurrencyServiceWaitRequest>,
+    ) -> Result<Response<concurrency::ConcurrencyServiceWaitResponse>, Status> {
+        let key = request.get_ref().key.clone();
+        self.respond("Wait", &request, key, Default::default())
     }
 }
 

@@ -228,7 +228,11 @@ impl Schedulers {
     }
 }
 
-fn fair(shared: &Shared, workers: &'static Setting<i64, Global>, weights: Weights) -> FairScheduler {
+fn fair(
+    shared: &Shared,
+    workers: &'static Setting<i64, Global>,
+    weights: Weights,
+) -> FairScheduler {
     let config = &shared.dynamic_config;
     let options = ExecutionQueueOptions {
         enabled: read(keys::TASK_SCHEDULER_ENABLE_EXECUTION_QUEUE_SCHEDULER.get(config)),
@@ -395,7 +399,10 @@ impl Rates {
         if self.log_namespace.observe(name, rate) > 0.0 {
             return rate;
         }
-        let rate = self.share(persistence.host.value(name), persistence.cluster.value(name));
+        let rate = self.share(
+            persistence.host.value(name),
+            persistence.cluster.value(name),
+        );
         if rate > 0.0 { rate } else { self.all() }
     }
 }
@@ -580,9 +587,7 @@ impl Outbound {
         GroupByScheduler::<dyn Executable, OutboundGroup>::new(
             |task| outbound_group(task.task()),
             move |task| self.runnable(task),
-            move |group| {
-                WorkerPool::new(for_pools.pool_options(group), for_pools.metrics(group))
-            },
+            move |group| WorkerPool::new(for_pools.pool_options(group), for_pools.metrics(group)),
         )
     }
 }
@@ -715,13 +720,19 @@ mod tests {
             slow.breaker.allow().unwrap().done(false);
         }
         let state = |destination| outbound.destination(&group(destination)).breaker.state();
-        assert_eq!((state("slow"), state("other")), (State::Open, State::Closed));
+        assert_eq!(
+            (state("slow"), state("other")),
+            (State::Open, State::Closed)
+        );
     }
 
     #[test]
     fn stages() {
         assert_eq!(nexus_stage("nexus"), Some("caller-outbound"));
-        assert_eq!(nexus_stage("callbacks.Invocation"), Some("handler-outbound"));
+        assert_eq!(
+            nexus_stage("callbacks.Invocation"),
+            Some("handler-outbound")
+        );
         assert_eq!(nexus_stage("WorkerCommands"), None);
     }
 }

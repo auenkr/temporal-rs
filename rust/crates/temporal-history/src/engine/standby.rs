@@ -43,9 +43,9 @@ fn is_open(state: &MutableState, task: &Task) -> bool {
             attempt,
             stamp,
             ..
-        } => pending.activity(*event_id).is_some_and(|ai| {
-            ai.stamp == *stamp && ai.attempt <= *attempt && can_start(state, ai)
-        }),
+        } => pending
+            .activity(*event_id)
+            .is_some_and(|ai| ai.stamp == *stamp && ai.attempt <= *attempt && can_start(state, ai)),
         TaskKind::ActivityTimeout {
             event_id,
             attempt,

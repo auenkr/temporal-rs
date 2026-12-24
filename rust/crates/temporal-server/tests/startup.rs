@@ -1,7 +1,9 @@
-//! Starts a server whose services only answer health checks.
+//! Starts a server with health checks and matching metadata RPCs.
 
 #[path = "startup/history.rs"]
 mod history;
+#[path = "startup/worker.rs"]
+mod worker;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,7 @@ use temporal_membership::ServiceName;
 use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory, RetryPolicy};
 use temporal_persistence::sql::SqlFactory;
 use temporal_persistence::types::GetNamespaceRequest;
+use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
 use temporal_server::startup::{Listener, Service, Services, Shared, run_until};
 use tokio::sync::oneshot;
 use tonic::service::Routes;
@@ -25,6 +28,10 @@ use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
 
 const CLUSTER: &str = "active";
+
+// Config stores ports, not listeners. Keep another fixture from reusing a port
+// between constructing this fixture's config and binding its services.
+static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type Events = Arc<Mutex<Vec<String>>>;
 
@@ -45,6 +52,15 @@ impl Services for Stubs {
     }
 }
 
+struct UnusedVisibility;
+
+#[async_trait]
+impl temporal_matching::client::DeploymentVisibility for UnusedVisibility {
+    async fn count(&self, _: &str, _: &str, _: &str) -> temporal_matching::error::Result<i64> {
+        panic!("metadata requests must not count deployments")
+    }
+}
+
 struct Stub {
     shared: Shared,
     events: Events,
@@ -60,7 +76,17 @@ impl Stub {
 #[async_trait]
 impl Service for Stub {
     fn routes(&self) -> Routes {
-        Routes::new(health_reporter().1)
+        let routes = Routes::new(health_reporter().1);
+        if self.shared.name == ServiceName::Matching {
+            let service = temporal_server::services::matching::server(
+                &self.shared,
+                Arc::new(UnusedVisibility),
+            )
+            .unwrap();
+            routes.add_service(service)
+        } else {
+            routes
+        }
     }
 
     fn listener(&self) -> Listener {
@@ -106,8 +132,16 @@ fn config(database: &str) -> Config {
         sql: Some(sql),
         ..Default::default()
     };
-    let [frontend, frontend_membership, matching, matching_membership] = free_ports();
-    let [history, history_membership] = free_ports();
+    let [
+        frontend,
+        frontend_membership,
+        matching,
+        matching_membership,
+        history,
+        history_membership,
+        worker,
+        worker_membership,
+    ] = free_ports();
     let section = |grpc_port, membership_port| Section {
         rpc: Rpc {
             grpc_port,
@@ -141,6 +175,7 @@ fn config(database: &str) -> Config {
             ("frontend".into(), section(frontend, frontend_membership)),
             ("matching".into(), section(matching, matching_membership)),
             ("history".into(), section(history, history_membership)),
+            ("worker".into(), section(worker, worker_membership)),
         ]),
         ..Default::default()
     }
@@ -172,18 +207,19 @@ async fn with_server(config: Config, test: impl AsyncFnOnce(Vec<Shared>)) -> Vec
     let stubs = Arc::new(Stubs::default());
     let (stop, stopped) = oneshot::channel::<()>();
     let names = [ServiceName::Frontend, ServiceName::Matching];
-    let server = tokio::spawn({
+    let mut server = tokio::spawn({
         let stubs = stubs.clone();
         async move {
             let stopped = async { stopped.await.unwrap() };
             run_until(config, &names, true, &*stubs, stopped).await
         }
     });
-    eventually("both services start", async || {
-        assert!(!server.is_finished(), "the server stopped");
-        (stubs.events.lock().unwrap().len() == 2).then_some(())
-    })
-    .await;
+    tokio::select! {
+        result = &mut server => panic!("server exited during startup: {result:?}"),
+        () = eventually("both services start", async || {
+            (stubs.events.lock().unwrap().len() == 2).then_some(())
+        }) => {}
+    }
     let shared = stubs.shared.lock().unwrap().clone();
     test(shared).await;
     stop.send(()).unwrap();
@@ -193,6 +229,7 @@ async fn with_server(config: Config, test: impl AsyncFnOnce(Vec<Shared>)) -> Vec
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_until_it_is_told_to_stop() {
+    let _guard = STARTUP.lock().await;
     let config = config("serves");
     let managers = managers(&config).await;
     let mut watching = None;
@@ -218,6 +255,42 @@ async fn serves_until_it_is_told_to_stop() {
                     (resolver.member_count() == 1).then_some(())
                 })
                 .await;
+            }
+            if shared.name == ServiceName::Matching {
+                let channel = tonic::transport::Endpoint::from_shared(url.clone())
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+                let mut rpc =
+                    matching::matching_service_client::MatchingServiceClient::new(channel)
+                        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+                let request = matching::ListTaskQueuePartitionsRequest {
+                    namespace: "temporal-system".into(),
+                    task_queue: Some(temporal_proto::temporal::api::taskqueue::v1::TaskQueue {
+                        name: "orders".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let info = rpc
+                    .list_task_queue_partitions(request)
+                    .await
+                    .unwrap()
+                    .into_inner();
+                for partitions in [
+                    info.activity_task_queue_partitions,
+                    info.workflow_task_queue_partitions,
+                ] {
+                    assert_eq!(partitions[0].key, "orders");
+                    assert_eq!(partitions[0].owner_host_name, shared.host.address());
+                }
+                let request = matching::GetBuildIdTaskQueueMappingRequest {
+                    namespace_id: "32049b68-7872-4094-8e63-d0dd59896a83".into(),
+                    build_id: "no-build".into(),
+                };
+                let result = rpc.get_build_id_task_queue_mapping(request).await.unwrap();
+                assert!(result.into_inner().task_queues.is_empty());
             }
             // Through the membership, too.
             let mut client = HealthClient::new(shared.rpc.local_frontend());
@@ -262,6 +335,7 @@ async fn serves_until_it_is_told_to_stop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_settings_that_the_database_has() {
+    let _guard = STARTUP.lock().await;
     let first = config("keeps");
     // Keeps the database in memory.
     let _managers = managers(&first).await;
@@ -282,6 +356,7 @@ async fn keeps_settings_that_the_database_has() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_what_is_missing() {
+    let _guard = STARTUP.lock().await;
     let start = async |config: Config| {
         let names = [ServiceName::Matching];
         let stop = std::future::pending();

@@ -182,7 +182,12 @@ impl Dispatch<'_> {
         }
         let request = request(self.namespace_id, control_queue, commands);
         let mut request = tonic::Request::new(request);
-        request.set_timeout(keys::WORKER_COMMANDS_DISPATCH_TIMEOUT.get(self.config).get().to_std());
+        request.set_timeout(
+            keys::WORKER_COMMANDS_DISPATCH_TIMEOUT
+                .get(self.config)
+                .get()
+                .to_std(),
+        );
         let response = match self.matching.dispatch_nexus_task(request).await {
             Ok(response) => response.into_inner(),
             Err(status) => {

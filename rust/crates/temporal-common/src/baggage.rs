@@ -27,6 +27,7 @@ struct Content {
     counters: BTreeMap<String, i64>,
     metadata: BTreeMap<String, String>,
     activity_ids: BTreeSet<String>,
+    trailers: BTreeMap<&'static str, Vec<u8>>,
 }
 
 /// The name for the type of an activity in the metadata.
@@ -65,6 +66,12 @@ pub fn set_metadata(key: &str, value: &str) {
     let _ = CURRENT.try_with(|baggage| baggage.set_metadata(key, value));
 }
 
+/// Sends a binary trailer with the response of the current request (`grpc.SetTrailer`), in place of
+/// one with the same name. Does nothing outside of one.
+pub fn set_trailer(name: &'static str, value: Vec<u8>) {
+    let _ = CURRENT.try_with(|baggage| baggage.content().trailers.insert(name, value));
+}
+
 impl Baggage {
     fn content(&self) -> MutexGuard<'_, Content> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -90,6 +97,11 @@ impl Baggage {
 
     pub fn metadata(&self, key: &str) -> Option<String> {
         self.content().metadata.get(key).cloned()
+    }
+
+    /// Binary trailers for the caller only. They are not passed on.
+    pub fn trailers(&self) -> BTreeMap<&'static str, Vec<u8>> {
+        self.content().trailers.clone()
     }
 
     pub fn all_metadata(&self) -> BTreeMap<String, String> {
@@ -134,11 +146,14 @@ mod tests {
             add_counter("a", 1);
             add_counter("a", 2);
             set_metadata(WORKFLOW_TYPE, "type");
+            set_trailer("b-bin", vec![1]);
+            set_trailer("b-bin", vec![2]);
         })
         .await;
         assert_eq!(baggage.counter("a"), Some(3));
         assert_eq!(baggage.counter("b"), None);
         assert_eq!(baggage.metadata(WORKFLOW_TYPE).unwrap(), "type");
+        assert_eq!(baggage.trailers(), [("b-bin", vec![2])].into());
     }
 
     #[test]

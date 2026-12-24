@@ -28,7 +28,7 @@ pub struct ChannelKey {
 }
 
 impl ChannelKey {
-    pub fn new(executable: &dyn Executable) -> Self {
+    pub fn new(executable: &(dyn Executable + 'static)) -> Self {
         Self {
             namespace_id: executable.task().workflow_key.namespace_id.clone(),
             priority: executable.priority(),
@@ -81,7 +81,7 @@ impl FairScheduler {
         ));
         let channels = RoundRobinScheduler::<dyn Executable, ChannelKey>::new(
             by_workflow.clone(),
-            |task| ChannelKey::new(task),
+            ChannelKey::new,
             weight,
             Some(idle_timeout),
             time,
@@ -148,12 +148,7 @@ impl TaskLabels {
 
     fn tags(&self, executable: &dyn Executable) -> Vec<Tag> {
         let task = executable.task();
-        let mut result = base_tags(
-            task,
-            &self.namespaces,
-            &self.current_cluster,
-            &*self.names,
-        );
+        let mut result = base_tags(task, &self.namespaces, &self.current_cluster, &*self.names);
         result.push(archetype_tag(task, &*self.names));
         result.push(tags::task_priority(executable.priority().name()));
         result

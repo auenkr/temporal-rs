@@ -97,6 +97,7 @@ go_enums! {
     api::ScheduleOverlapPolicy => "SCHEDULE_OVERLAP_POLICY_",
     api::TaskQueueKind => "TASK_QUEUE_KIND_",
     api::TaskQueueType => "TASK_QUEUE_TYPE_",
+    api::WorkerStatus => "WORKER_STATUS_",
     api::TimeoutType => "TIMEOUT_TYPE_",
     api::VersioningBehavior => "VERSIONING_BEHAVIOR_",
     api::WorkflowExecutionStatus => "WORKFLOW_EXECUTION_STATUS_",
