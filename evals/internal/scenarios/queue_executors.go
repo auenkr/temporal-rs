@@ -56,12 +56,30 @@ func queueExecutors(ctx context.Context, e *Env) error {
 	return all
 }
 
+// lastEvent waits for the end of a run. It takes the event from the whole history: to a request for
+// the close event only, the server answers with a made up WorkflowExecutionContinuedAsNew if there
+// is a next run and the client does not say that it follows the runs itself.
 func (e *Env) lastEvent(ctx context.Context, id, runID string) (*historypb.HistoryEvent, error) {
-	events := e.Client.GetWorkflowHistory(ctx, id, runID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
-	if !events.HasNext() {
+	closed := e.Client.GetWorkflowHistory(ctx, id, runID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	if !closed.HasNext() {
 		return nil, fmt.Errorf("no close event in %s/%s", id, runID)
 	}
-	return events.Next()
+	if _, err := closed.Next(); err != nil {
+		return nil, err
+	}
+	var last *historypb.HistoryEvent
+	events := e.Client.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			return nil, err
+		}
+		last = event
+	}
+	if last == nil {
+		return nil, fmt.Errorf("no history of %s/%s", id, runID)
+	}
+	return last, nil
 }
 
 // wantTimeout waits for the end of a run and returns the ID of the next one.
@@ -435,7 +453,16 @@ func speculativeTimeout(ctx context.Context, e *Env) error {
 	if err := equal("messages of the lost task", len(lost.GetMessages()), 1); err != nil {
 		return err
 	}
-	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, 1); err != nil {
+	// Not the history itself: the server appends the events of the task to it, although it did not
+	// write them. The written ones are the start and the first workflow task.
+	description, err := service.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: e.Namespace,
+		Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()},
+	})
+	if err != nil {
+		return err
+	}
+	if err := equal("history length", description.GetWorkflowExecutionInfo().GetHistoryLength(), int64(4)); err != nil {
 		return fmt.Errorf("the task is not speculative: %w", err)
 	}
 	again, err := poll()
