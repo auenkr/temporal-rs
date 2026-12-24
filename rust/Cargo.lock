@@ -3817,6 +3817,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
  "prost",
  "temporal-common",
  "temporal-dynamicconfig",
@@ -3830,6 +3831,7 @@ dependencies = [
  "temporalio-macros",
  "temporalio-protos",
  "temporalio-sdk",
+ "temporalio-workflow",
  "thiserror",
  "tokio",
  "tokio-util",

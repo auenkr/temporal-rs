@@ -14,7 +14,8 @@ use temporalio_client::Client;
 use temporalio_common::data_converters::RawValue;
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    Runtime, Worker, WorkerOptions, WorkflowContext, WorkflowResult, WorkflowTermination, TimerResult,
+    Runtime, TimerResult, Worker, WorkerOptions, WorkflowContext, WorkflowResult,
+    WorkflowTermination,
     activities::{ActivityContext, ActivityError},
 };
 

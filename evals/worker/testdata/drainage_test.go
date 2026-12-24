@@ -74,7 +74,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	defer cli.Close()
 	w := worker.New(cli, goQueue, worker.Options{})
 	w.RegisterWorkflow(compareDrainage)
-	w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name:dummy.DummyWFTypeName})
+	w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 	w.RegisterActivity(workerdeployment.DrainageForEval(env.Namespace, cli).GetVersionDrainageStatus)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
@@ -126,20 +126,34 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: "reservation-" + queue, TaskQueue: queue,
 	}, dummy.DummyWFTypeName)
-	if err != nil { t.Fatal(err) }
-	history := cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),true,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	started := false
 	for history.HasNext() {
 		event, err := history.Next()
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
 		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
-			if timer.StartToFireTimeout.AsDuration() != 15*time.Minute { t.Fatalf("timer: %v",timer) }
+			if timer.StartToFireTimeout.AsDuration() != 15*time.Minute {
+				t.Fatalf("timer: %v", timer)
+			}
 			started = true
 			break
 		}
-		if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil { t.Fatalf("workflow task failed: %v",failed) }
+		if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+			t.Fatalf("workflow task failed: %v", failed)
+		}
 	}
-	if !started { t.Fatal("missing schedule reservation timer") }
-	if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil { t.Fatal(err) }
-	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) { t.Fatalf("expected cancellation, got %v",err) }
+	if !started {
+		t.Fatal("missing schedule reservation timer")
+	}
+	if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
 }
