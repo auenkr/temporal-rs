@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -285,7 +286,8 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	goHTTP := make(map[int64][]nexusHTTPResult)
+	if err := compareFailover(ctx, active, standby, goHTTP, true); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
 	var want *op.DescribeNamespaceRestoreResponse
@@ -388,7 +390,7 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	if err := compareFailover(ctx, active, standby, goHTTP, false); err != nil {
 		return err
 	}
 	for _, c := range []*restoreCluster{active, standby} {
@@ -404,7 +406,7 @@ func globalRestore() (err error) {
 
 // Promotion starts in the active cell at version 1. Failover to the peer
 // advances to 2 and switching back uses the next increment (11).
-func compareFailover(ctx context.Context, active, standby *restoreCluster) error {
+func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTTP map[int64][]nexusHTTPResult, baseline bool) error {
 	name := "promote-" + uuid.NewString()
 	if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 		Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
@@ -448,6 +450,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
+			answers, err := dispatchAt(ctx, target.workflow, previous.operator, name, previous.httpPort, true)
+			if err != nil {
+				return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
+			}
+			if baseline {
+				goHTTP[version] = answers
+			} else if !slices.Equal(goHTTP[version], answers) {
+				return fmt.Errorf("Nexus forwarding at version %d: Go %+v, Rust %+v", version, goHTTP[version], answers)
+			}
+			fmt.Printf("Nexus forwarding to %s at version %d, %d responses\n", target.name, version, len(answers))
 		}
 	}
 	return nil

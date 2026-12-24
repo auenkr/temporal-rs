@@ -21,6 +21,11 @@ import (
 // A real poller receives the HTTP request through Matching. Echo the payload
 // it received rather than constructing a fresh copy of the expected result.
 func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string) ([]nexusHTTPResult, error) {
+	return dispatchAt(ctx, wf, op, ns, 7243, false)
+}
+
+func dispatchAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, op operatorservice.OperatorServiceClient, ns string, port int, forwarded bool) ([]nexusHTTPResult, error) {
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	queue := "echo/" + uuid.NewString()
 	name := "echo-" + uuid.NewString()
 	created, err := op.CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
@@ -35,6 +40,23 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 	direct := "/namespaces/" + ns + "/task-queues/" + url.PathEscape(queue) + "/nexus-services/"
 	byID := "/nexus/endpoints/" + ep.Id + "/services/"
 	var results []nexusHTTPResult
+	if forwarded {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+direct+"svc/echo", nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("xdc-redirection", "false")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+			return nil, fmt.Errorf("disabled forwarding: %d %q, %v", resp.StatusCode, body, err)
+		}
+		results = append(results, recordNexusHTTP(resp, body))
+	}
 	for _, trial := range []struct{ prefix, suffix, kind, content, body, encoding string }{
 		{direct, "", "echo", "application/json", `{"hello":"world"}`, "json/plain"},
 		{byID, "", "echo", "application/octet-stream", "\x00\xffecho", "binary/plain"},
@@ -48,7 +70,7 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 		{byID, "", "unknown", "text/plain; charset=utf-8", "hello", "unknown/nexus-content"},
 	} {
 		call, cancel := context.WithTimeout(ctx, 25*time.Second)
-		req, err := http.NewRequestWithContext(call, http.MethodPost, "http://127.0.0.1:7243"+trial.prefix+"svc/echo"+trial.suffix, strings.NewReader(trial.body))
+		req, err := http.NewRequestWithContext(call, http.MethodPost, base+trial.prefix+"svc/echo"+trial.suffix, strings.NewReader(trial.body))
 		if err != nil {
 			cancel()
 			return nil, err
@@ -72,7 +94,7 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 			}
 			input := task.GetRequest()
 			expectedEndpoint := ""
-			if trial.prefix == byID {
+			if trial.prefix == byID && !forwarded {
 				expectedEndpoint = name
 			}
 			if input.GetEndpoint() != expectedEndpoint || input.GetHeader()["x-echo"] != "present" {
