@@ -207,3 +207,9 @@ The eval `dlq_handoff` (dispatch evals.yml with that scenario and history=rust) 
 across languages: the timer of a Nexus operation (StateMachineTimer) fires while Rust owns the
 shard, Rust writes it to the DLQ, and Go reads, merges and runs it. It needs a Go frontend, for
 AdminService. Give it another unported kind once Rust runs StateMachineTimer.
+
+Rust refuses to load a run with state machines (a Nexus operation). So every task of such a run
+goes to the DLQ, ordinary ones too, for example workflow tasks and timeouts, until HSM is ported.
+Also those that Go had finished before the swap, because Go saves its queue state only now and
+then. Merging them with Go is safe: it drops the finished ones. Do not swap a cluster with
+running Nexus operations to Rust before that, unless you merge the DLQ afterwards.

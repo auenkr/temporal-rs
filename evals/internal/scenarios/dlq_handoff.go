@@ -2,8 +2,10 @@ package scenarios
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +21,7 @@ import (
 	commonspb "go.temporal.io/server/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -31,8 +34,6 @@ const (
 	dlqOperation = "never-finishes"
 	// Long enough to replace the history service before the timer fires.
 	dlqOperationTimeout = 45 * time.Second
-	// The task category of timers.
-	timerCategory = 2
 	// The cluster name in the default configuration.
 	localCluster = "active"
 )
@@ -134,15 +135,38 @@ func startUnfinishedOperation(ctx context.Context, env *Env) (client.WorkflowRun
 	return run, w.Stop, nil
 }
 
-// mergeWithGo waits for the task in the DLQ, and merges it after Go has taken over.
+// dlqTask is what the task blobs of all categories have in common.
+type dlqTask interface {
+	proto.Message
+	GetRunId() string
+	GetTaskType() enumsspb.TaskType
+}
+
+func newDLQTask(category int) (dlqTask, error) {
+	switch category {
+	case tasks.CategoryIDTransfer:
+		return &persistencespb.TransferTaskInfo{}, nil
+	case tasks.CategoryIDTimer:
+		return &persistencespb.TimerTaskInfo{}, nil
+	case tasks.CategoryIDVisibility:
+		return &persistencespb.VisibilityTaskInfo{}, nil
+	case tasks.CategoryIDOutbound:
+		return &persistencespb.OutboundTaskInfo{}, nil
+	default:
+		return nil, fmt.Errorf("unexpected task category %d in the DLQ", category)
+	}
+}
+
+// mergeWithGo waits for the timer in the DLQ, and merges everything Rust put there after Go has taken
+// over. Rust cannot load a run with a Nexus operation, so it also puts tasks there that Go had
+// finished but not yet deleted. Go has to read all of them, and has to drop the finished ones.
 func mergeWithGo(ctx context.Context, env *Env, run client.WorkflowRun) error {
 	err := eventually(ctx, dlqOperationTimeout+30*time.Second, func() error {
-		rows, err := chainSQL(ctx, run.GetRunID(), `
-SELECT count(*) FROM queue_messages WHERE position(convert_to(:'wid', 'UTF8') IN message_payload) > 0;`)
+		timers, err := countOperationTimers(ctx, run)
 		if err != nil {
 			return err
 		}
-		return equal("tasks in the DLQ", rows, "1")
+		return equal("timers of the operation in the DLQ", timers, 1)
 	})
 	if err != nil {
 		return err
@@ -156,67 +180,149 @@ SELECT count(*) FROM queue_messages WHERE position(convert_to(:'wid', 'UTF8') IN
 	}
 	defer conn.Close()
 	admin := adminservice.NewAdminServiceClient(conn)
-	key := &commonspb.HistoryDLQKey{TaskCategory: timerCategory, SourceCluster: localCluster, TargetCluster: localCluster}
 
-	stored, err := storedTimers(ctx, admin, key, run)
+	written, err := writtenToDLQ(ctx, run)
 	if err != nil {
 		return err
 	}
-	if len(stored) != 1 {
-		return fmt.Errorf("Go reads %d tasks of the run from the DLQ, want 1", len(stored))
+	last := map[int]*commonspb.HistoryDLQTaskMetadata{}
+	timers := 0
+	for category, count := range written {
+		stored, err := readDLQ(ctx, admin, category, run)
+		if err != nil {
+			return err
+		}
+		if err := equal(fmt.Sprintf("tasks of category %d that Go reads", category), len(stored), count); err != nil {
+			return err
+		}
+		for _, task := range stored {
+			if task.kind == enumsspb.TASK_TYPE_STATE_MACHINE_TIMER {
+				timers++
+			}
+			last[category] = task.metadata
+		}
+	}
+	if err := equal("timers of the operation that Go reads", timers, 1); err != nil {
+		return err
 	}
 	// Go has loaded the shard by now, and the timer is overdue. Only the DLQ knows about it.
 	if err := env.wantEvents(ctx, run, enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT, 0); err != nil {
 		return err
 	}
+	for category, metadata := range last {
+		if err := mergeDLQ(ctx, admin, category, metadata, written[category]); err != nil {
+			return fmt.Errorf("merge category %d: %w", category, err)
+		}
+		stored, err := readDLQ(ctx, admin, category, run)
+		if err != nil {
+			return err
+		}
+		if err := equal("tasks in the DLQ after the merge", len(stored), 0); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Go merged the DLQ tasks of %s, by category: %v\n", run.GetRunID(), written)
+	return nil
+}
+
+func mergeDLQ(ctx context.Context, admin adminservice.AdminServiceClient, category int, last *commonspb.HistoryDLQTaskMetadata, count int) error {
 	merge, err := admin.MergeDLQTasks(ctx, &adminservice.MergeDLQTasksRequest{
-		DlqKey: key, InclusiveMaxTaskMetadata: stored[0],
+		DlqKey: dlqKey(category), InclusiveMaxTaskMetadata: last,
 	})
 	if err != nil {
-		return fmt.Errorf("merge: %w", err)
+		return err
 	}
-	err = eventually(ctx, time.Minute, func() error {
+	return eventually(ctx, time.Minute, func() error {
 		job, err := admin.DescribeDLQJob(ctx, &adminservice.DescribeDLQJobRequest{JobToken: merge.GetJobToken()})
 		if err != nil {
 			return err
 		}
-		if job.GetMessagesProcessed() < 1 {
-			return fmt.Errorf("the job has merged nothing: %v", job)
+		if job.GetMessagesProcessed() < int64(count) {
+			return fmt.Errorf("the job has not merged %d tasks: %v", count, job)
 		}
 		return equal("state of the merge", job.GetOperationState(), enumsspb.DLQ_OPERATION_STATE_COMPLETED)
 	})
-	if err != nil {
-		return err
-	}
-	stored, err = storedTimers(ctx, admin, key, run)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Go merged the DLQ task of %s\n", run.GetRunID())
-	return equal("tasks in the DLQ after the merge", len(stored), 0)
 }
 
-// storedTimers reads the timer DLQ through Go and returns where the tasks of the run are.
-func storedTimers(ctx context.Context, admin adminservice.AdminServiceClient, key *commonspb.HistoryDLQKey, run client.WorkflowRun) ([]*commonspb.HistoryDLQTaskMetadata, error) {
-	var found []*commonspb.HistoryDLQTaskMetadata
-	request := &adminservice.GetDLQTasksRequest{DlqKey: key, PageSize: 100}
+func dlqKey(category int) *commonspb.HistoryDLQKey {
+	return &commonspb.HistoryDLQKey{TaskCategory: int32(category), SourceCluster: localCluster, TargetCluster: localCluster}
+}
+
+// countOperationTimers reads the database, because Rust does not serve the DLQ yet.
+func countOperationTimers(ctx context.Context, run client.WorkflowRun) (int, error) {
+	rows, err := chainSQL(ctx, run.GetRunID(), `
+SELECT encode(message_payload, 'hex') FROM queue_messages
+WHERE queue_type = 2 AND split_part(queue_name, '_', 1) = '2'
+  AND position(convert_to(:'wid', 'UTF8') IN message_payload) > 0;`)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, row := range strings.Fields(rows) {
+		payload, err := hex.DecodeString(row)
+		if err != nil {
+			return 0, err
+		}
+		var stored persistencespb.HistoryTask
+		if err := proto.Unmarshal(payload, &stored); err != nil {
+			return 0, err
+		}
+		var timer persistencespb.TimerTaskInfo
+		if err := proto.Unmarshal(stored.GetBlob().GetData(), &timer); err != nil {
+			return 0, err
+		}
+		if timer.GetTaskType() == enumsspb.TASK_TYPE_STATE_MACHINE_TIMER {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// writtenToDLQ counts the tasks of the run in the database by category.
+func writtenToDLQ(ctx context.Context, run client.WorkflowRun) (map[int]int, error) {
+	rows, err := chainSQL(ctx, run.GetRunID(), `
+SELECT split_part(queue_name, '_', 1) || ':' || count(*) FROM queue_messages
+WHERE queue_type = 2 AND position(convert_to(:'wid', 'UTF8') IN message_payload) > 0
+GROUP BY queue_name;`)
+	if err != nil {
+		return nil, err
+	}
+	written := map[int]int{}
+	for _, row := range strings.Fields(rows) {
+		var category, count int
+		if _, err := fmt.Sscanf(row, "%d:%d", &category, &count); err != nil {
+			return nil, fmt.Errorf("%q: %w", row, err)
+		}
+		written[category] = count
+	}
+	return written, nil
+}
+
+type storedTask struct {
+	kind     enumsspb.TaskType
+	metadata *commonspb.HistoryDLQTaskMetadata
+}
+
+// readDLQ returns the tasks of the run in the DLQ of the category, as Go reads them.
+func readDLQ(ctx context.Context, admin adminservice.AdminServiceClient, category int, run client.WorkflowRun) ([]storedTask, error) {
+	var found []storedTask
+	request := &adminservice.GetDLQTasksRequest{DlqKey: dlqKey(category), PageSize: 100}
 	for {
 		page, err := admin.GetDLQTasks(ctx, request)
 		if err != nil {
-			return nil, fmt.Errorf("read the DLQ: %w", err)
+			return nil, fmt.Errorf("read the DLQ of category %d: %w", category, err)
 		}
-		for _, task := range page.GetDlqTasks() {
-			var timer persistencespb.TimerTaskInfo
-			if err := proto.Unmarshal(task.GetPayload().GetBlob().GetData(), &timer); err != nil {
+		for _, stored := range page.GetDlqTasks() {
+			task, err := newDLQTask(category)
+			if err != nil {
 				return nil, err
 			}
-			if timer.GetRunId() != run.GetRunID() {
-				continue
-			}
-			if err := equal("task type", timer.GetTaskType(), enumsspb.TASK_TYPE_STATE_MACHINE_TIMER); err != nil {
+			if err := proto.Unmarshal(stored.GetPayload().GetBlob().GetData(), task); err != nil {
 				return nil, err
 			}
-			found = append(found, task.GetMetadata())
+			if task.GetRunId() == run.GetRunID() {
+				found = append(found, storedTask{kind: task.GetTaskType(), metadata: stored.GetMetadata()})
+			}
 		}
 		if len(page.GetNextPageToken()) == 0 {
 			return found, nil

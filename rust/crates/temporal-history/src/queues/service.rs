@@ -93,7 +93,10 @@ impl Engine for QueueEngine {
         for (category, tasks) in tasks {
             if *category == Category::MEMORY_TIMER {
                 for task in tasks {
-                    self.wait_in_memory(task.clone());
+                    // The wake-up of all queues after the acquisition has nothing to run here.
+                    if !matches!(task.kind, TaskKind::Fake { .. }) {
+                        self.wait_in_memory(task.clone());
+                    }
                 }
             } else if let Some(wake) = self.wakes.get(category) {
                 wake.notify_one();
