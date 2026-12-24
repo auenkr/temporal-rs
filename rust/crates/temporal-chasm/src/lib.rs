@@ -5,5 +5,6 @@
 pub mod component_ref;
 pub mod nexus;
 pub mod path;
+pub mod request_ids;
 pub mod transition_history;
 pub mod type_id;

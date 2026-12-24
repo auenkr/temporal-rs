@@ -1,0 +1,24 @@
+package chasm
+
+import (
+	"os"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+)
+
+func (s *nodeSuite) TestRustRequestIDs() {
+	node := s.testComponentTree()
+	for _, entry := range []struct {
+		id string
+		seconds int64
+	}{{"b", 10}, {"d", 10}, {"c", 10}, {"e", 9}, {"a", 10}} {
+		s.timeSource.Update(time.Unix(entry.seconds, 123))
+		s.Require().NoError(node.AttachRequestID(entry.id, 4, 0))
+	}
+	ids, err := node.requestIDs(false)
+	s.Require().NoError(err)
+	data, err := proto.Marshal(ids)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS"), data, 0600))
+}

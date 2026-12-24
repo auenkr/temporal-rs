@@ -104,3 +104,13 @@ updated nodes and deleted paths.
 Proof: ports of Go's tree tests, and trees written by one side, changed by the
 other and compared, including the calls to the backend. All registered type IDs
 are compared as well.
+
+## Request ID data
+
+`request_ids.rs` implements the payload operations from Go's request_ids.go.
+Tree integration remains open. Restrict access to the root, preserve the
+reserved child during structure sync, and dirty it only after successful
+attach. The Go implementation only replaces an expired duplicate or trims
+on overflow despite the proto comment suggesting an expiry sweep.
+CHASM interop overlays a Go suite method from evals/chasm without editing
+the submodule and compares decoded maps because protobuf map order varies.
