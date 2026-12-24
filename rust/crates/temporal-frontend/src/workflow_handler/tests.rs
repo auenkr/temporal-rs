@@ -29,6 +29,7 @@ use temporal_validation::search_attributes::testing::translator;
 use tokio::sync::Barrier;
 
 mod activities;
+mod deployments;
 mod histories;
 mod polls;
 mod queries;
