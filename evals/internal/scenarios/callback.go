@@ -80,7 +80,7 @@ func CallbackHandoff(original string) Scenario {
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
-		open, err := inspectNodes(ctx, id, run, 2)
+		open, err := inspectNodes(ctx, id, run, true)
 		if err != nil {
 			return err
 		}
@@ -124,7 +124,7 @@ func CallbackHandoff(original string) Scenario {
 		if err := checkOpen(); err != nil {
 			return err
 		}
-		guarded, err := inspectNodes(ctx, id, run, 2)
+		guarded, err := inspectNodes(ctx, id, run, true)
 		if err != nil {
 			return err
 		}
@@ -167,7 +167,7 @@ func CallbackHandoff(original string) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
-		closed, err := inspectNodes(ctx, id, run, 2)
+		closed, err := inspectNodes(ctx, id, run, true)
 		if err != nil {
 			return err
 		}

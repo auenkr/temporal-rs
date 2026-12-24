@@ -37,17 +37,18 @@ type storedRun struct {
 
 // Read the authoritative PostgreSQL row without altering ownership or CHASM.
 func inspectRun(ctx context.Context, ns string, run client.WorkflowRun) (storedRun, error) {
-	return inspectNodes(ctx, ns, run, 1)
+	return inspectNodes(ctx, ns, run, false)
 }
 
-func inspectNodes(ctx context.Context, ns string, run client.WorkflowRun, expected int) (storedRun, error) {
+func inspectNodes(ctx context.Context, ns string, run client.WorkflowRun, callback bool) (storedRun, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader(`SELECT e.shard_id, s.range_id, count(c.chasm_path), e.next_event_id,
 coalesce(max(encode(c.metadata,'hex')) FILTER (WHERE octet_length(c.chasm_path)=0),'-'),
-encode(convert_to(jsonb_agg(to_jsonb(c) ORDER BY c.chasm_path)::text,'UTF8'),'hex')
+encode(convert_to(jsonb_agg(to_jsonb(c) ORDER BY c.chasm_path)::text,'UTF8'),'hex'),
+count(*) FILTER (WHERE starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#'))
 FROM executions e JOIN shards s USING (shard_id)
 LEFT JOIN chasm_node_maps c USING (shard_id, namespace_id, workflow_id, run_id)
 WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND e.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid)
@@ -58,11 +59,12 @@ GROUP BY e.shard_id,s.range_id,e.next_event_id;`)
 	}
 	var row storedRun
 	var metadata string
-	if _, err := fmt.Sscan(string(out), &row.shard, &row.epoch, &row.nodes, &row.next, &metadata, &row.nodeBytes); err != nil {
+	var callbacks int
+	if _, err := fmt.Sscan(string(out), &row.shard, &row.epoch, &row.nodes, &row.next, &metadata, &row.nodeBytes, &callbacks); err != nil {
 		return row, fmt.Errorf("invalid execution row %q: %w", out, err)
 	}
-	if row.nodes != expected || metadata == "-" {
-		return row, fmt.Errorf("expected %d nodes including workflow root, got %d nodes and root present=%t", expected, row.nodes, metadata != "-")
+	if metadata == "-" || (!callback && row.nodes != 1) || (callback && callbacks != 1) {
+		return row, fmt.Errorf("unexpected CHASM tree: nodes=%d callbacks=%d root present=%t", row.nodes, callbacks, metadata != "-")
 	}
 	data, err := hex.DecodeString(metadata)
 	if err != nil {
