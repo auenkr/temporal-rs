@@ -724,3 +724,16 @@ workflow, destination, decoded CHASM path, component initial transition,
 logical task transition and offset. The logical task holds the attempt.
 After success only a stale physical task may remain. This compares the live
 Go invocation after handoff. Forced regeneration is a separate fixture.
+
+### Child workflow transfers
+
+Full gate 51513648642 exposed the missing child command. Record the
+initiation with the parent task completion. Start with the pending child's
+stable create_request_id, record ChildWorkflowExecutionStarted in the parent
+and only then schedule the first child task. A retried transfer with a known
+run skips starting and retries scheduling. Never hold a workflow lease over
+the History client call. Close transfers report the first child run ID and
+parent initiation version. The focused child_workflow comparison validates
+both histories and links the exact child run to its parent. This slice handles
+ordinary same-namespace children. Outstanding parent-close policies, cron
+and deployment inheritance need separate implementations.

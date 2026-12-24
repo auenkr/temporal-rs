@@ -233,3 +233,26 @@ impl WorkflowApi {
         Ok(api::RecordChildExecutionCompletedResponse {})
     }
 }
+
+impl WorkflowApi {
+    /// A conflicting workflow ID is a durable parent event, not a retryable transfer error.
+    pub async fn child_already_exists(&self, task: &Task) -> Result<()> {
+        use temporal_proto::temporal::api::enums::v1::StartChildWorkflowExecutionFailedCause;
+        let TaskKind::StartChildExecution { initiated_event_id, version, .. } = &task.kind else {
+            return Err(Error::NotPorted("not a child transfer"));
+        };
+        let shard = self.shard()?;
+        let mut lease = self.running(&shard, task.workflow_key.clone(), None).await?;
+        let state = lease.state().expect("loaded");
+        if !state.pending().child(*initiated_event_id).is_some_and(|c| c.version == *version && c.started_event_id == EMPTY_EVENT_ID) {
+            return lease.release();
+        }
+        let event = loader(shard.as_ref()).child_initiated_event(state, *initiated_event_id).await?;
+        let Some(Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(a)) = &event.attributes else {
+            return Err(Error::internal("invalid child initiation event"));
+        };
+        state.add_start_child_workflow_failed(*initiated_event_id, StartChildWorkflowExecutionFailedCause::WorkflowAlreadyExists, a)?;
+        state.schedule_workflow_task()?;
+        persist(lease, shard.as_ref()).await
+    }
+}

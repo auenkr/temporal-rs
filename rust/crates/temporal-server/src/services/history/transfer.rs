@@ -49,7 +49,14 @@ impl Transfer {
                 None => return Ok(()),
                 Some(ChildTransfer::Schedule(request)) => Some(request),
                 Some(ChildTransfer::Start(request)) => {
-                    let response = self.history.start_workflow_execution(tonic::Request::new(*request)).await.map_err(ServiceError::from)?;
+                    let response = match self.history.start_workflow_execution(tonic::Request::new(*request)).await {
+                        Ok(response) => response,
+                        Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                            api.child_already_exists(task).await?;
+                            return Ok(());
+                        }
+                        Err(status) => return Err(ServiceError::from(status).into()),
+                    };
                     api.child_started(task, response.into_inner()).await?
                 }
             };
