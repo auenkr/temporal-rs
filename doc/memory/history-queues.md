@@ -150,17 +150,36 @@ Other differences from Go:
 - Metric tags of executors are empty, and the failure metrics of external
   signals are missing.
 - Deletion uses the start time as create time, which is wrong with time skipping.
+- An update gets a speculative workflow task, which UpdateWorkflowExecution sends to
+  Matching itself. An update that arrives while a workflow task is running gets a
+  normal one after it. Go uses a speculative one there too if the worker asks for the
+  next task in the answer (ReturnNewWorkflowTask).
+- If the answer to a speculative task fails, Go also clears the sticky queue in the
+  database. Rust only drops the run from the cache.
+- Updates return no link, and those of workflows that belong to a session worker
+  return UNIMPLEMENTED.
+- GetWorkflowExecutionHistory does not append the events of a transient or
+  speculative workflow task, as Go does.
 
 DeleteWorkflowExecution is ported with the executors. A running workflow is
 terminated and its close task deletes it. A closed one gets a DeleteExecution
 task. The metric for forced terminations is missing.
 
-Evals: queue_executors is part of every full run. It covers run and execution
+Evals: transfer_dispatch follows one workflow task and one activity task from a transfer
+row to Matching's task table in PostgreSQL, before anybody polls. Run it with
+`gh workflow run evals.yml -f scenario=transfer_dispatch`. Production uses the routed gRPC
+clients of temporal-client (Shared::matching, clients.history), never a local handler.
+queue_executors is part of every full run. It covers run and execution
 timeouts, start delay, the four activity timeouts, activity retry, external
 signals and cancels, deletion and the timeout of a speculative workflow task.
 retention only runs by itself (-f scenario=retention), because it needs
 config/retention.yaml: the default minimum is an hour. Neither covers standby
 clusters, archival or tasks in the DLQ.
+
+Two traps for scenarios: the server sends an SDK worker a made-up close event of type
+continued-as-new for some history filters, so read all events to see the real one. Go also appends
+the unsaved events of a transient or speculative workflow task to the history it returns, so
+compare with the history length in the database, not with the number of returned events.
 
 ## Checkpoints
 
@@ -201,3 +220,6 @@ concurrent steps are not part of this comparison.
 
 Go's reader forgets its position if shrink removes the slice that it reads. Only a new range
 or a merge sets it again, so the generator always follows a checkpoint with a range.
+
+Go's first reader keeps a slice without tasks until the next checkpoint, and reading that slice
+uses up one read. Rust does the same, or the two would read different tasks after a restart.
