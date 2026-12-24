@@ -1,0 +1,47 @@
+# Compares temporal-searchattribute with the pinned Go server.
+name: Search attribute compatibility
+
+on:
+  push:
+    branches: [main, "worker/searchattribute*"]
+    paths:
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-namespace/**
+      - rust/crates/temporal-searchattribute/**
+      - .github/workflows/searchattribute-compat.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: searchattribute-compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SEARCHATTRIBUTE_VECTORS: ${{ github.workspace }}/vectors.jsonl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Run the cases in Go
+        run: |
+          rust/crates/temporal-searchattribute/reference/build.sh "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference" > "$SEARCHATTRIBUTE_VECTORS"
+          wc -l "$SEARCHATTRIBUTE_VECTORS"
+      - name: Compare with Rust
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --package temporal-searchattribute --test go_compat --locked -- --ignored --nocapture

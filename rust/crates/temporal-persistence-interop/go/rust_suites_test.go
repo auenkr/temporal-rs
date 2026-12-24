@@ -2,10 +2,13 @@ package tests
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,7 +94,7 @@ type rustEnv struct {
 func (db rustDatabase) start(t *testing.T, routing routing) *rustEnv {
 	cfg, goFactory, tearDown := db.setUp(t)
 	t.Cleanup(tearDown)
-	server, err := startRustServer(cfg, "rust_test_cluster", routing)
+	server, err := startRustServer(cfg, rustTestCluster, routing)
 	require.NoError(t, err)
 	t.Cleanup(server.stop)
 	return &rustEnv{cfg, &rustFactory{server, goFactory}, log.NewNoopLogger()}
@@ -168,6 +171,8 @@ func (c rustCluster) Config() config.Persistence {
 // rustDataStores implements client.AbstractDataStoreFactory.
 type rustDataStores struct {
 	routing routing
+	// created, if set, gets the new factory and its cluster name.
+	created func(*rustFactory, string)
 }
 
 func (s rustDataStores) NewFactory(
@@ -184,6 +189,9 @@ func (s rustDataStores) NewFactory(
 	if err != nil {
 		panic(err)
 	}
+	if s.created != nil {
+		s.created(factory, clusterName)
+	}
 	return factory
 }
 
@@ -192,7 +200,7 @@ func TestRustManagers(t *testing.T) {
 	db := selectedDatabase(t)
 	base := func(routing routing) *persistencetests.TestBase {
 		b := persistencetests.NewTestBaseWithSQL(db.options())
-		b.AbstractDataStoreFactory = rustDataStores{routing}
+		b.AbstractDataStoreFactory = rustDataStores{routing: routing}
 		cluster := b.DefaultTestCluster
 		b.DefaultTestCluster = rustCluster{cluster}
 		b.Setup(nil)
@@ -390,6 +398,117 @@ func TestRustContention(t *testing.T) {
 			}
 		}, isError[*p.WorkflowConditionFailedError])
 	})
+}
+
+// TestRustTaskQueueKeys checks that both servers derive the same row key, the task queue id and its
+// hash, from a task queue: each must find what the other wrote.
+func TestRustTaskQueueKeys(t *testing.T) {
+	env := selectedDatabase(t).start(t, allRust)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	var names []string
+	// The hash treats the lengths up to 24 separately and works on longer ids in blocks of 20.
+	for length := 1; length <= 230; length++ {
+		names = append(names, strings.Repeat("q", length))
+	}
+	// Whether an addition overflows depends on the namespace id, which is new for each name.
+	for range 50 {
+		names = append(names, "a", "Z9", "é", "任务", "\u007f\U0010ffff")
+	}
+	for _, base := range []string{"q", "é", "任务队列", "a/b|c#d:e", strings.Repeat("long", 30)} {
+		// The formats of PhysicalTaskQueueKey.PersistenceName in service/matching.
+		buildID := base64.URLEncoding.EncodeToString([]byte("build 1é"))
+		rawBuildID := base64.RawURLEncoding.EncodeToString([]byte("build 1é"))
+		deployment := base64.RawURLEncoding.EncodeToString([]byte("deployment?"))
+		names = append(names,
+			base+":"+uuid.NewString(), // sticky
+			"/temporal-sys/worker-commands/"+base+"/"+uuid.NewString(),
+			"/_sys/"+base+"/1",
+			"/_sys/"+base+"/4095",
+			"/_sys/"+base+"/set-id:0",
+			"/_sys/"+base+"/"+buildID+"#3",
+			"/_sys/"+base+"/"+deployment+"|"+rawBuildID+"#12",
+		)
+	}
+	// Subqueue ids are varints of one or two bytes.
+	subqueues := []int{0, 1, 127, 128, 300}
+	blob := func(data string) *commonpb.DataBlob {
+		return &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte(data)}
+	}
+
+	for _, version := range []struct {
+		name     string
+		pass     int64
+		newStore [2]func() (p.TaskStore, error)
+	}{
+		{"V1", 0, [2]func() (p.TaskStore, error){env.factory.goFactory.NewTaskStore, env.factory.NewTaskStore}},
+		{"V2", 1, [2]func() (p.TaskStore, error){env.factory.goFactory.NewFairTaskStore, env.factory.NewFairTaskStore}},
+	} {
+		goStore, rustStore := open(t, version.newStore[0]), open(t, version.newStore[1])
+		for _, direction := range []struct {
+			name           string
+			writer, reader p.TaskStore
+		}{
+			{"GoWrites", goStore, rustStore},
+			{"RustWrites", rustStore, goStore},
+		} {
+			t.Run(version.name+"/"+direction.name, func(t *testing.T) {
+				for i, name := range names {
+					namespaceID, taskType := uuid.NewString(), enumspb.TaskQueueType(i%3+1)
+					require.NoError(t, direction.writer.CreateTaskQueue(ctx, &p.InternalCreateTaskQueueRequest{
+						NamespaceID:   namespaceID,
+						TaskQueue:     name,
+						TaskType:      taskType,
+						RangeID:       7,
+						TaskQueueInfo: blob("info"),
+						TaskQueueKind: enumspb.TASK_QUEUE_KIND_NORMAL,
+					}), "%q", name)
+					queue, err := direction.reader.GetTaskQueue(ctx, &p.InternalGetTaskQueueRequest{
+						NamespaceID: namespaceID,
+						TaskQueue:   name,
+						TaskType:    taskType,
+					})
+					require.NoError(t, err, "%q in namespace %s", name, namespaceID)
+					require.Equal(t, int64(7), queue.RangeID)
+
+					var tasks []*p.InternalCreateTask
+					for _, subqueue := range subqueues {
+						tasks = append(tasks, &p.InternalCreateTask{
+							TaskPass: version.pass,
+							TaskId:   10,
+							Task:     blob(strconv.Itoa(subqueue)),
+							Subqueue: subqueue,
+						})
+					}
+					_, err = direction.writer.CreateTasks(ctx, &p.InternalCreateTasksRequest{
+						NamespaceID:   namespaceID,
+						TaskQueue:     name,
+						TaskType:      taskType,
+						RangeID:       7,
+						TaskQueueInfo: blob("info"),
+						Tasks:         tasks,
+					})
+					require.NoError(t, err, "%q", name)
+					for _, subqueue := range subqueues {
+						found, err := direction.reader.GetTasks(ctx, &p.GetTasksRequest{
+							NamespaceID:        namespaceID,
+							TaskQueue:          name,
+							TaskType:           taskType,
+							InclusiveMinPass:   version.pass,
+							InclusiveMinTaskID: 1,
+							ExclusiveMaxTaskID: math.MaxInt64,
+							Subqueue:           subqueue,
+							PageSize:           10,
+						})
+						require.NoError(t, err)
+						require.Len(t, found.Tasks, 1, "%q in namespace %s, subqueue %d", name, namespaceID, subqueue)
+						require.Equal(t, strconv.Itoa(subqueue), string(found.Tasks[0].Data))
+					}
+				}
+			})
+		}
+	}
 }
 
 // TestRustUnknownEncoding replaces two QueueV2 subtests that write an encoding the Rust types

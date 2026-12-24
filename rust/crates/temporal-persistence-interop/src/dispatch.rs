@@ -23,7 +23,7 @@ pub struct Stores {
     nexus: Arc<dyn NexusEndpointStore>,
 }
 
-fn done(result: Result<()>) -> Result<Value> {
+pub fn done(result: Result<()>) -> Result<Value> {
     result.map(|()| Value::Null)
 }
 
@@ -67,12 +67,73 @@ fn queue_messages(messages: &[QueueMessage]) -> Value {
         .collect()
 }
 
+pub fn queues(response: &ListQueuesResponse) -> Value {
+    let queues = response.queues.iter().map(|q| {
+        json!({
+            "QueueName": q.queue_name,
+            "MessageCount": q.message_count,
+            "LastMessageID": q.last_message_id,
+        })
+    });
+    json!({
+        "Queues": queues.collect::<Value>(),
+        "NextPageToken": bytes(&response.next_page_token),
+    })
+}
+
 fn queue_metadata(m: &QueueMetadata) -> Value {
     json!({ "Blob": blob(&m.blob), "Version": m.version })
 }
 
 fn nexus_endpoint(e: &NexusEndpoint) -> Value {
     json!({ "ID": e.id, "Version": e.version, "Data": blob(&e.data) })
+}
+
+pub fn members_request(a: Go<'_>) -> GetClusterMembersRequest {
+    let within = u64::try_from(a.i64("LastHeartbeatWithin")).expect("duration");
+    let started = a.time("SessionStartedAfter");
+    let host_id = a.bytes("HostIDEquals");
+    let address = a.str("RPCAddressEquals");
+    GetClusterMembersRequest {
+        last_heartbeat_within: (within > 0).then(|| Duration::from_nanos(within)),
+        rpc_address_equals: (!address.is_empty()).then(|| address.parse().expect("IP address")),
+        host_id_equals: (!host_id.is_empty()).then_some(host_id),
+        role_equals: role(a.i64("RoleEquals")),
+        // Go's zero time is in the year 1.
+        session_started_after: (started.timestamp() > -62_135_596_800).then_some(started),
+        next_page_token: a.bytes("NextPageToken"),
+        page_size: a.i32("PageSize"),
+    }
+}
+
+pub fn members(response: &GetClusterMembersResponse) -> Value {
+    let members = response.active_members.iter().map(|m| {
+        json!({
+            "Role": m.role as i32,
+            "HostID": bytes(&m.host_id),
+            "RPCAddress": m.rpc_address.map(|a| a.to_string()).unwrap_or_default(),
+            "RPCPort": m.rpc_port,
+            "SessionStart": time(m.session_start),
+            "LastHeartbeat": time(m.last_heartbeat),
+            "RecordExpiry": time(m.record_expiry),
+        })
+    });
+    json!({
+        "ActiveMembers": members.collect::<Value>(),
+        "NextPageToken": bytes(&response.next_page_token),
+    })
+}
+
+pub fn membership(a: Go<'_>) -> UpsertClusterMembershipRequest {
+    let expiry = u64::try_from(a.i64("RecordExpiry")).expect("duration");
+    UpsertClusterMembershipRequest {
+        role: role(a.i64("Role")),
+        host_id: a.bytes("HostID"),
+        rpc_address: a.str("RPCAddress").parse().expect("IP address"),
+        rpc_port: a.i32("RPCPort").try_into().expect("port"),
+        session_start: a.time("SessionStart"),
+        record_expiry: Duration::from_nanos(expiry),
+    }
 }
 
 impl Stores {
@@ -213,50 +274,11 @@ impl Stores {
             }
             "DeleteClusterMetadata" => done(store.delete_cluster_metadata(name).await),
             "GetClusterMembers" => {
-                let within = u64::try_from(a.i64("LastHeartbeatWithin")).expect("duration");
-                let started = a.time("SessionStartedAfter");
-                let host_id = a.bytes("HostIDEquals");
-                let address = a.str("RPCAddressEquals");
-                let request = GetClusterMembersRequest {
-                    last_heartbeat_within: (within > 0).then(|| Duration::from_nanos(within)),
-                    rpc_address_equals: (!address.is_empty())
-                        .then(|| address.parse().expect("IP address")),
-                    host_id_equals: (!host_id.is_empty()).then_some(host_id),
-                    role_equals: role(a.i64("RoleEquals")),
-                    // Go's zero time is in the year 1.
-                    session_started_after: (started.timestamp() > -62_135_596_800)
-                        .then_some(started),
-                    next_page_token: a.bytes("NextPageToken"),
-                    page_size: a.i32("PageSize"),
-                };
-                let response = store.get_cluster_members(&request).await?;
-                let members = response.active_members.iter().map(|m| {
-                    json!({
-                        "Role": m.role as i32,
-                        "HostID": bytes(&m.host_id),
-                        "RPCAddress": m.rpc_address.map(|a| a.to_string()).unwrap_or_default(),
-                        "RPCPort": m.rpc_port,
-                        "SessionStart": time(m.session_start),
-                        "LastHeartbeat": time(m.last_heartbeat),
-                        "RecordExpiry": time(m.record_expiry),
-                    })
-                });
-                Ok(json!({
-                    "ActiveMembers": members.collect::<Value>(),
-                    "NextPageToken": bytes(&response.next_page_token),
-                }))
+                let response = store.get_cluster_members(&members_request(a)).await?;
+                Ok(members(&response))
             }
             "UpsertClusterMembership" => {
-                let expiry = u64::try_from(a.i64("RecordExpiry")).expect("duration");
-                let request = UpsertClusterMembershipRequest {
-                    role: role(a.i64("Role")),
-                    host_id: a.bytes("HostID"),
-                    rpc_address: a.str("RPCAddress").parse().expect("IP address"),
-                    rpc_port: a.i32("RPCPort").try_into().expect("port"),
-                    session_start: a.time("SessionStart"),
-                    record_expiry: Duration::from_nanos(expiry),
-                };
-                done(store.upsert_cluster_membership(&request).await)
+                done(store.upsert_cluster_membership(&membership(a)).await)
             }
             "PruneClusterMembership" => done(store.prune_cluster_membership().await),
             _ => panic!("unknown method {method}"),
@@ -594,17 +616,7 @@ impl Stores {
             "ListQueues" => {
                 let page = a.page("NextPageToken");
                 let response = queue.list_queues(queue_type, &page).await?;
-                let queues = response.queues.iter().map(|q| {
-                    json!({
-                        "QueueName": q.queue_name,
-                        "MessageCount": q.message_count,
-                        "LastMessageID": q.last_message_id,
-                    })
-                });
-                Ok(json!({
-                    "Queues": queues.collect::<Value>(),
-                    "NextPageToken": bytes(&response.next_page_token),
-                }))
+                Ok(queues(&response))
             }
             _ => panic!("unknown method {method}"),
         }
