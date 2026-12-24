@@ -7,7 +7,7 @@
 //! stop at the end of the input. See `evals/functional` and `doc/memory/functional-tests.md`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::process::ExitCode;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -107,7 +107,8 @@ fn run(args: &[String]) -> Result<(), String> {
         dynamic_config: Some(mirror.clone()),
         static_hosts: Some(hosts(addresses)?),
     };
-    let mut lines = std::io::stdin().lines();
+    // Unlike its lock, the input itself can go to another thread.
+    let mut lines = BufReader::new(std::io::stdin()).lines();
     let first = lines
         .next()
         .and_then(Result::ok)
