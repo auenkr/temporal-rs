@@ -1,6 +1,7 @@
 //! History RPC dispatch. The shard owns one workflow cache and one queue
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
+mod replication;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -21,6 +22,7 @@ pub struct WorkflowEngineFactory<F> {
 }
 
 struct WorkflowEngine {
+    replication_max: std::sync::Mutex<Option<(i64, crate::time::Time)>>,
     queues: Arc<dyn Engine>,
     api: WorkflowApi,
 }
@@ -33,7 +35,11 @@ where
     async fn create_engine(&self, shard: Arc<dyn ShardContext>) -> Arc<dyn Engine> {
         let api = (self.workflows)(&shard);
         let queues = self.queues.create_engine(shard).await;
-        Arc::new(WorkflowEngine { queues, api })
+        Arc::new(WorkflowEngine {
+            queues,
+            api,
+            replication_max: Default::default(),
+        })
     }
 }
 
@@ -44,7 +50,25 @@ impl Engine for WorkflowEngine {
     }
 
     fn notify_new_tasks(&self, tasks: &TaskMap) {
+        if let Some(batch) = tasks.get(&crate::tasks::Category::REPLICATION) {
+            let mut max = self
+                .replication_max
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for task in batch.iter().filter(|task| task.task_id > 0) {
+                let (id, time) = max.get_or_insert((task.task_id, task.visibility_time));
+                *id = (*id).max(task.task_id);
+                *time = (*time).max(task.visibility_time);
+            }
+        }
         self.queues.notify_new_tasks(tasks);
+    }
+
+    fn max_replication_task(&self) -> Option<(i64, crate::time::Time)> {
+        *self
+            .replication_max
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn stop(&self) {
@@ -152,6 +176,17 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)* $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn stream_workflow_replication_messages(
+                &self,
+                request: Request<tonic::Streaming<StreamWorkflowReplicationMessagesRequest>>,
+            ) -> std::result::Result<Response<tonic::codegen::BoxStream<StreamWorkflowReplicationMessagesResponse>>, Status> {
+                self.replication_stream(request).await
+            }
+
+            async fn get_replication_status(&self, request: Request<GetReplicationStatusRequest>) -> std::result::Result<Response<GetReplicationStatusResponse>, Status> {
+                self.replication_status(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             async fn describe_history_host(&self, request: Request<DescribeHistoryHostRequest>) -> std::result::Result<Response<DescribeHistoryHostResponse>, Status> {
                 self.describe_host(request.into_inner()).map(Response::new).map_err(|e| self.status(e))
             }

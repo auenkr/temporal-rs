@@ -16,6 +16,7 @@ prost = { workspace = true }
 prost-types = { workspace = true }
 serde = { workspace = true }
 temporal-chasm = { path = "../temporal-chasm" }
+temporal-client = { path = "../temporal-client" }
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }

@@ -3534,6 +3534,7 @@ dependencies = [
  "serde",
  "serde_json",
  "temporal-chasm",
+ "temporal-client",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",

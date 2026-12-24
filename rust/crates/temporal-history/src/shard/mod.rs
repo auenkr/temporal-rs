@@ -93,6 +93,9 @@ impl ToHistoryTask for Task {
 /// acquired until the shard stops.
 #[async_trait]
 pub trait Engine: Send + Sync {
+    fn max_replication_task(&self) -> Option<(i64, Time)> {
+        None
+    }
     fn workflows(&self) -> Option<&crate::engine::WorkflowApi> {
         None
     }

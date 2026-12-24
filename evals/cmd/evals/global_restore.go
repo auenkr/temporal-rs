@@ -148,6 +148,16 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "sender-rust" {
+		mode = "history"
+	}
+	if mode == "sender" || mode == "receiver" || mode == "receiver-reverse" {
+		rustHistory := (offset != 0) == (mode == "receiver")
+		mode = "go"
+		if rustHistory {
+			mode = "history"
+		}
+	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
@@ -419,7 +429,17 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	if err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
-	for i, version := range []int64{1, 2, 11} {
+	var takeover *commonpb.WorkflowExecution
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	sourceIndex := 0
+	if mode == "receiver-reverse" {
+		sourceIndex = 1
+		if err := waitForReplicationAcks(ctx, active.name, time.Now(), time.Time{}); err != nil {
+			return err
+		}
+	}
+	versions := []int64{1, 2, 11}
+	for i, version := range versions {
 		target := []*restoreCluster{active, standby, active}[i]
 		if i > 0 {
 			if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
@@ -447,6 +467,55 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			previous := []*restoreCluster{active, standby}[i-1]
 			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
+			}
+			if i == sourceIndex+1 && takeover != nil {
+				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
+					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
+				}); err != nil {
+					return fmt.Errorf("terminate original run after takeover: %w", err)
+				}
+				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				if err != nil {
+					return err
+				}
+				events := closed.GetHistory().GetEvents()
+				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+					return fmt.Errorf("unexpected takeover events %v", events)
+				}
+				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+			}
+		}
+		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
+			replica := []*restoreCluster{standby, active}[i]
+			request := smokeStartRequest(name)
+			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
+				started, err := target.workflow.StartWorkflowExecution(ctx, request)
+				if err != nil {
+					return err
+				}
+				takeover = &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: started.RunId}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
+				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
+				before, err := target.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				replicated, err := replica.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				if len(before.History.Events) != 2 || before.History.Events[0].Version != version || !proto.Equal(before.History, replicated.History) {
+					return fmt.Errorf("open run differs: %v vs %v", before.History, replicated.History)
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 	}
@@ -482,13 +551,11 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 	}, nil
 }
 
-// The active host must receive a start sent to the standby. With Go History
-// also read the replicated events locally on the standby. Rust History has
-// no replication stream consumer yet, independently of frontend forwarding.
+// Require local standby state whenever the active History has a stream sender.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "go" || mode == "matching" {
-		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch); err != nil {
+	if mode == "go" || mode == "matching" || mode == "receiver" || strings.HasPrefix(mode, "sender") {
+		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
 			return err
 		}
 	}
@@ -508,14 +575,24 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	}); err != nil {
 		return err
 	}
+	writeEpoch := time.Now()
 	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name, active.httpPort)
 	if err != nil {
 		return err
 	}
-	if mode == "history" || mode == "both" {
+	if mode == "history" || mode == "both" || mode == "receiver-reverse" {
 		return nil
 	}
-	return awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
+	conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ns, err := standby.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		response, err := standby.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{
 			Namespace: name, Execution: execution,
@@ -526,20 +603,39 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 		if !proto.Equal(response.History, history) {
 			return fmt.Errorf("standby history differs: %v", response.History)
 		}
+		state, err := historyservice.NewHistoryServiceClient(conn).GetMutableState(local, &historyservice.GetMutableStateRequest{NamespaceId: ns.NamespaceInfo.Id, Execution: execution})
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(state.Execution, execution) || state.NextEventId != 6 || state.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || len(state.GetVersionHistories().GetHistories()) != 1 {
+			return fmt.Errorf("unexpected standby state %v", state)
+		}
+		items := state.VersionHistories.Histories[0].Items
+		if len(items) != 1 || items[0].EventId != 5 || items[0].Version != history.Events[4].Version {
+			return fmt.Errorf("unexpected standby version history %v", items)
+		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return waitForReplicationAcks(ctx, standby.name, streamEpoch, writeEpoch)
 }
 
 // Without a persisted reader, Go starts catch-up at the current end of the
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
-func waitForReplicationAcks(ctx context.Context, remote string, since time.Time) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoch time.Time) error {
+	address := "127.0.0.1:7234"
+	if remote == "active" {
+		address = "127.0.0.1:8234"
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	client := historyservice.NewHistoryServiceClient(conn)
+	required := make(map[int32]int64)
 	return awaitRestore(ctx, "all active shards received fresh standby acknowledgements", func(ctx context.Context) error {
 		resp, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
 		if err != nil {
@@ -548,11 +644,24 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 		if len(resp.Shards) != 4 {
 			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
 		}
+		// Go TrackTasks ignores repeated watermarks. Idle shards retain their
+		// timestamp while the shard receiving a workflow advances.
+		advanced := writeEpoch.IsZero()
 		for _, shard := range resp.Shards {
+			if _, seen := required[shard.ShardId]; !seen {
+				required[shard.ShardId] = shard.MaxReplicationTaskId
+			}
+			if id := shard.RemoteClusters[remote].GetAckedTaskId(); id < required[shard.ShardId] {
+				return fmt.Errorf("waiting for %s shard %d ack %d, have %d", remote, shard.ShardId, required[shard.ShardId], id)
+			}
 			ack := shard.RemoteClusters[remote].GetAckedTaskVisibilityTime()
 			if ack == nil || ack.AsTime().Before(since) {
 				return fmt.Errorf("waiting for %s ack on shard %d, last %v", remote, shard.ShardId, ack)
 			}
+			advanced = advanced || !ack.AsTime().Before(writeEpoch)
+		}
+		if !advanced {
+			return fmt.Errorf("no shard acknowledged the workflow write")
 		}
 		return nil
 	})
@@ -579,6 +688,18 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 			}
 		}
 		return fmt.Errorf("expected inactive namespace on %s, got %v", previous.name, err)
+	}); err != nil {
+		return err
+	}
+	// History ownership and the Frontend routing caches converge separately.
+	// Probe the same nonexistent run with forwarding enabled before starting
+	// a real workflow. The old owner must now relay the new owner's NotFound.
+	if err := awaitRestore(ctx, "Frontend forwards to "+target.name, func(ctx context.Context) error {
+		_, err := previous.workflow.SignalWorkflowExecution(ctx, probe)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected forwarded missing execution from %s, got %v", target.name, err)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
