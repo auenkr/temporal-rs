@@ -36,6 +36,15 @@ use temporalio_sdk::{
     activities::{ActivityContext, ActivityError},
 };
 
+// Cross between the server and SDK bindings for the same public protobuf.
+// Internal schedule payloads and Go marker construction stay on server types.
+pub(crate) fn sdk_message<T: prost::Message + Default>(
+    message: &impl prost::Message,
+) -> Result<T, tonic::Status> {
+    T::decode(message.encode_to_vec().as_slice())
+        .map_err(|e| tonic::Status::internal(e.to_string()))
+}
+
 struct VersionActivities {
     client: Client,
     matching: NamespaceMatching,
@@ -47,7 +56,7 @@ pub struct NamespaceMatching {
     pub max_blob_size: usize,
     pub start_limit: SimpleRateLimiter,
     pub local_sleep: std::time::Duration,
-    pub frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient<tonic::transport::Channel>,
+    pub frontend: temporalio_client::Connection,
     pub batch_rps: f64,
     pub batch_concurrency: usize,
     pub page_size: i32,
