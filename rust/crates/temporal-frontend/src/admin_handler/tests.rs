@@ -192,7 +192,9 @@ fn cluster(name: &str) -> ClusterMetadata {
 
 #[async_trait]
 impl Database for Peers {
-    async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> { panic!("unexpected cluster deletion: {name}") }
+    async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> {
+        panic!("unexpected cluster deletion: {name}")
+    }
 
     async fn namespace(&self, key: &NamespaceKey) -> Result<metadata::Namespace, ServiceError> {
         self.keep((key.name.clone(), key.id.clone()));

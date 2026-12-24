@@ -266,8 +266,14 @@ async fn invoke(
     let path: Vec<_> = uri.path().split('/').collect();
     // A 404 permanently fails a Nexus operation. Preserve retryability while
     // this frontend lacks a dispatch handler, as when no listener was present.
-    if matches!(path.as_slice(), ["", "namespaces", _, "task-queues", _, "nexus-services", ..] | ["", "nexus", "endpoints", _, "services", ..]) {
-        return Err(Status::unavailable("Nexus HTTP dispatch is not implemented"));
+    if matches!(
+        path.as_slice(),
+        ["", "namespaces", _, "task-queues", _, "nexus-services", ..]
+            | ["", "nexus", "endpoints", _, "services", ..]
+    ) {
+        return Err(Status::unavailable(
+            "Nexus HTTP dispatch is not implemented",
+        ));
     }
     let binding = gateway
         .bindings
@@ -330,13 +336,15 @@ async fn invoke(
                 .strip_suffix('*')
                 .map_or(pattern == key, |prefix| key.starts_with(prefix))
         });
-        if !forward { continue; }
-            if let (Ok(key), Ok(value)) = (
-                tonic::metadata::MetadataKey::<tonic::metadata::Ascii>::from_bytes(key.as_bytes()),
-                tonic::metadata::MetadataValue::try_from(value.as_bytes()),
-            ) {
-                metadata.insert(key, value);
-            }
+        if !forward {
+            continue;
+        }
+        if let (Ok(key), Ok(value)) = (
+            tonic::metadata::MetadataKey::<tonic::metadata::Ascii>::from_bytes(key.as_bytes()),
+            tonic::metadata::MetadataValue::try_from(value.as_bytes()),
+        ) {
+            metadata.insert(key, value);
+        }
     }
     let mut grpc = Grpc::new(gateway.routes.clone());
     grpc.ready().await.expect("in-process Routes is infallible");

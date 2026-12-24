@@ -964,20 +964,43 @@ handlers! {
     start_admin_batch_operation: StartAdminBatchOperationRequest => StartAdminBatchOperationResponse,
 }
 
-pub(crate) fn check_cluster_unused(registry: &Registry, current: &str, name: &str) -> Result<(), ServiceError> {
+pub(crate) fn check_cluster_unused(
+    registry: &Registry,
+    current: &str,
+    name: &str,
+) -> Result<(), ServiceError> {
     use temporal_proto::temporal::api::enums::v1::NamespaceState;
     for ns in registry.all() {
-        if ns.is_replicated() && ns.state() != NamespaceState::Deleted && ns.is_on_cluster(current) && ns.is_on_cluster(name) {
-            return Err(ServiceError::failed_precondition(format!("cannot remove cluster {}: still referenced by namespace {}", quote(name), quote(ns.name()))));
+        if ns.is_replicated()
+            && ns.state() != NamespaceState::Deleted
+            && ns.is_on_cluster(current)
+            && ns.is_on_cluster(name)
+        {
+            return Err(ServiceError::failed_precondition(format!(
+                "cannot remove cluster {}: still referenced by namespace {}",
+                quote(name),
+                quote(ns.name())
+            )));
         }
     }
     Ok(())
 }
 
 impl AdminHandler {
-    async fn remove_remote_cluster(&self, _: Context, request: RemoveRemoteClusterRequest) -> Result<RemoveRemoteClusterResponse, Status> {
-        check_cluster_unused(&self.parts.registry, &self.parts.current_cluster, &request.cluster_name)?;
-        self.parts.database.delete_cluster(&request.cluster_name).await?;
+    async fn remove_remote_cluster(
+        &self,
+        _: Context,
+        request: RemoveRemoteClusterRequest,
+    ) -> Result<RemoveRemoteClusterResponse, Status> {
+        check_cluster_unused(
+            &self.parts.registry,
+            &self.parts.current_cluster,
+            &request.cluster_name,
+        )?;
+        self.parts
+            .database
+            .delete_cluster(&request.cluster_name)
+            .await?;
         Ok(RemoveRemoteClusterResponse {})
     }
 }

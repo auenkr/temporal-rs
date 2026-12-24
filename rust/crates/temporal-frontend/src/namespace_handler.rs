@@ -215,7 +215,9 @@ fn by_name(name: &str) -> GetNamespaceRequest {
 }
 
 impl NamespaceHandler {
-    pub fn replication_queue(&self) -> NamespaceReplicationQueue { self.parts.queue.clone() }
+    pub fn replication_queue(&self) -> NamespaceReplicationQueue {
+        self.parts.queue.clone()
+    }
 
     pub(crate) fn check_visibility_archival(&self) -> Result<(), ServiceError> {
         let config = &self.parts.archival.visibility;

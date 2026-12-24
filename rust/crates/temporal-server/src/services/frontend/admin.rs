@@ -91,7 +91,9 @@ struct Tables {
 
 #[async_trait]
 impl Database for Tables {
-    async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> { Ok(self.clusters.delete_cluster_metadata(name).await?) }
+    async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> {
+        Ok(self.clusters.delete_cluster_metadata(name).await?)
+    }
 
     async fn namespace(&self, key: &GetNamespaceRequest) -> Result<Namespace, ServiceError> {
         Ok(self.namespaces.get_namespace(key).await?)
