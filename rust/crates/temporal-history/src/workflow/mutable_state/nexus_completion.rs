@@ -169,7 +169,7 @@ impl MutableState {
         };
         let registry = Arc::new(registry);
         let tree = Tree::load(registry, &backend, nodes)?;
-        Ok((tree,backend))
+        Ok((tree, backend))
     }
 
     fn commit_tree(mut tree: Tree, backend: &mut Backend<'_>) -> Result<()> {
@@ -220,33 +220,57 @@ impl MutableState {
         Ok(())
     }
 
-    pub(crate) fn operation_visibility(&mut self, task: &Chasm, metrics: &Handler) -> Result<Option<temporal_proto::temporal::api::common::v1::SearchAttributes>> {
+    pub(crate) fn operation_visibility(
+        &mut self,
+        task: &Chasm,
+        metrics: &Handler,
+    ) -> Result<Option<temporal_proto::temporal::api::common::v1::SearchAttributes>> {
         use temporal_chasm::component::Component;
         use temporal_chasm::live::SideEffectTaskState;
-        use temporal_searchattribute::{encode_keyword,encode_value};
+        use temporal_searchattribute::{encode_keyword, encode_value};
         let info = &task.info;
-        if info.type_id != visibility::task_id() || self.root_archetype()!=info.archetype_id {
+        if info.type_id != visibility::task_id() || self.root_archetype() != info.archetype_id {
             return Err(Error::NotPorted("unsupported CHASM visibility task"));
         }
-        let (tree,backend) = self.operation_tree(metrics)?;
-        if tree.check_side_effect_task(&backend, info, &Default::default())? != SideEffectTaskState::Valid {
+        let (tree, backend) = self.operation_tree(metrics)?;
+        if tree.check_side_effect_task(&backend, info, &Default::default())?
+            != SideEffectTaskState::Valid
+        {
             return Ok(None);
         }
-        let reference = ComponentRef { path: info.path.clone(), ..Default::default() };
-        let custom = tree.read(&backend,&reference,visibility::search_attributes)?;
+        let reference = ComponentRef {
+            path: info.path.clone(),
+            ..Default::default()
+        };
+        let custom = tree.read(&backend, &reference, visibility::search_attributes)?;
         let ns = backend.state.namespace();
         let mapper = ns.custom_search_attributes_mapper();
         let mut fields = visibility::Fields::new();
         for (alias, value) in custom {
-            if let Ok(name) = mapper.field(&alias,ns.name()) {
-                fields.insert(name.to_owned(),value);
+            if let Ok(name) = mapper.field(&alias, ns.name()) {
+                fields.insert(name.to_owned(), value);
             }
         }
-        let attrs = tree.read(&backend,&ComponentRef::default(),nexus_operation::Operation::search_attributes)?;
+        let attrs = tree.read(
+            &backend,
+            &ComponentRef::default(),
+            nexus_operation::Operation::search_attributes,
+        )?;
         for attr in attrs.unwrap_or_default() {
-            fields.insert(attr.key.field.into(),encode_value(Some(&attr.value),attr.key.value_type).map_err(|e| Error::internal(e.to_string()))?);
+            fields.insert(
+                attr.key.field.into(),
+                encode_value(Some(&attr.value), attr.key.value_type)
+                    .map_err(|e| Error::internal(e.to_string()))?,
+            );
         }
-        fields.insert("TemporalNamespaceDivision".into(),encode_keyword(&info.archetype_id.to_string()));
-        Ok(Some(temporal_proto::temporal::api::common::v1::SearchAttributes{indexed_fields:fields}))
+        fields.insert(
+            "TemporalNamespaceDivision".into(),
+            encode_keyword(&info.archetype_id.to_string()),
+        );
+        Ok(Some(
+            temporal_proto::temporal::api::common::v1::SearchAttributes {
+                indexed_fields: fields,
+            },
+        ))
     }
 }

@@ -176,7 +176,8 @@ impl Background {
                     .await?
             }
             TaskKind::Chasm(c) if c.category == Category::VISIBILITY => {
-                api.process_visibility(task, self.visibility.as_ref()).await?
+                api.process_visibility(task, self.visibility.as_ref())
+                    .await?
             }
             TaskKind::StartVisibility { .. }
             | TaskKind::UpsertVisibility
