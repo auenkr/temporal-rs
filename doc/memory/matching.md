@@ -360,3 +360,11 @@ Rust PIDs 18460 and 18922 were checked against the release executable.
 The handoff uses a new queue for each direction so a previous poller cannot
 consume the task before its replacement starts. The all-Go control restarts
 Matching twice. This probe covers unversioned workflow tasks.
+
+The all-Go baseline of 51516494095 restarted History at shard range 1→2
+before the worker polled. It produced two pending allocations for a single
+scheduled event. A History takeover can replay an unacknowledged transfer.
+The paired probe therefore verifies every row's execution, scheduled event,
+namespace and stamp and requires the original allocation to survive exactly.
+It also counts SDK poll deliveries and checks a single start and completion.
+The Matching-only probe still requires exactly one row.
