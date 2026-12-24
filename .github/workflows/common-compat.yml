@@ -125,5 +125,6 @@ jobs:
           export MESSAGES_CASES="$RUNNER_TEMP/messages.jsonl"
           export SETTINGS_CASES="$RUNNER_TEMP/settings.jsonl"
           export OUTPUT_CASES="$RUNNER_TEMP/output.jsonl"
+          cargo test --locked --package temporal-common --lib backoff::cron::tests
           cargo test --locked --no-fail-fast --package temporal-common --package temporal-dynamicconfig \
             --test reference -- --ignored --nocapture
