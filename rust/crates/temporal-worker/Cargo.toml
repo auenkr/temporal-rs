@@ -53,3 +53,7 @@ sdk = ["dep:temporal-persistence", "dep:anyhow", "dep:futures", "dep:temporalio-
 [[example]]
 name = "drainage"
 required-features = ["sdk"]
+
+[[example]]
+name = "scheduler"
+required-features = ["sdk"]
