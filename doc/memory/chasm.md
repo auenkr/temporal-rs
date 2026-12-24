@@ -114,3 +114,9 @@ attach. The Go implementation only replaces an expired duplicate or trims
 on overflow despite the proto comment suggesting an expiry sweep.
 CHASM interop overlays a Go suite method from evals/chasm without editing
 the submodule and compares decoded maps because protobuf map order varies.
+
+`registry.rs` indexes persisted names and IDs, with separate task and
+component namespaces and ascending numeric iteration. Only component ID
+zero is reserved by Go's registry. The overlay exports the test library and
+CoreLibrary registrations from TestNodeSuite. Rust type binding, library
+registration, handlers and context value checks remain open.

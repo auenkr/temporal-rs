@@ -1,6 +1,8 @@
 package chasm
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"time"
 
@@ -8,6 +10,14 @@ import (
 )
 
 func (s *nodeSuite) TestRustRequestIDs() {
+	var types bytes.Buffer
+	for id, component := range s.registry.Components() {
+		fmt.Fprintf(&types, "component %d %s\n", id, component.FullyQualifiedName())
+	}
+	for id, task := range s.registry.Tasks() {
+		fmt.Fprintf(&types, "task %d %s\n", id, task.fqType())
+	}
+	s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS")+".types", types.Bytes(), 0600))
 	node := s.testComponentTree()
 	for _, entry := range []struct {
 		id string
