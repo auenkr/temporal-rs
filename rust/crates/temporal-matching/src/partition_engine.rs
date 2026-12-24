@@ -87,12 +87,17 @@ impl<P: ManagedPartition> PartitionEngine<P> {
             if single_session {
                 let actual = existing.as_ref().map_or(partition, |p| p.partition());
                 if actual.sticky_name().is_none() {
-                    return Err(Error::invalid_argument("single-session poll requires a sticky task queue partition"));
+                    return Err(Error::invalid_argument(
+                        "single-session poll requires a sticky task queue partition",
+                    ));
                 }
                 let sessions = state.sessions.get(id);
                 if !sessions.is_some_and(|s| s.contains(&key)) {
                     let limit = (self.session_limit)();
-                    if limit > 0 && sessions.map_or(0, HashSet::len) >= limit as usize / (self.member_count)().max(1) {
+                    if limit > 0
+                        && sessions.map_or(0, HashSet::len)
+                            >= limit as usize / (self.member_count)().max(1)
+                    {
                         return Err(Error::resource_exhausted(
                             ResourceExhaustedCause::ConcurrentLimit,
                             ResourceExhaustedScope::Namespace,
@@ -105,7 +110,10 @@ impl<P: ManagedPartition> PartitionEngine<P> {
             let manager = match existing {
                 Some(manager) => manager,
                 None => {
-                    let namespace = self.namespaces.cached(Lookup::Id(id)).ok_or_else(|| Error::namespace_not_found(id))?;
+                    let namespace = self
+                        .namespaces
+                        .cached(Lookup::Id(id))
+                        .ok_or_else(|| Error::namespace_not_found(id))?;
                     let manager = build(namespace)?;
                     manager.start();
                     state.partitions.insert(key.clone(), manager.clone());
@@ -124,11 +132,18 @@ impl<P: ManagedPartition> PartitionEngine<P> {
         Ok((manager, created))
     }
 
-    pub fn unload(&self, partition: &Partition, expected: Option<&Arc<P>>, cause: UnloadCause) -> bool {
+    pub fn unload(
+        &self,
+        partition: &Partition,
+        expected: Option<&Arc<P>>,
+        cause: UnloadCause,
+    ) -> bool {
         let manager = {
             let mut state = lock(&self.state);
             let key = partition.key();
-            let Some(current) = state.partitions.get(&key) else { return false };
+            let Some(current) = state.partitions.get(&key) else {
+                return false;
+            };
             if expected.is_some_and(|owner| !Arc::ptr_eq(owner, current)) {
                 return false;
             }
@@ -146,7 +161,12 @@ impl<P: ManagedPartition> PartitionEngine<P> {
     }
 
     /// Recheck ownership after the membership propagation delay. Lookup errors keep the lease.
-    pub fn reconcile(&self, owner: &Arc<P>, local: &str, route: impl FnOnce(&Partition) -> Result<String>) -> bool {
+    pub fn reconcile(
+        &self,
+        owner: &Arc<P>,
+        local: &str,
+        route: impl FnOnce(&Partition) -> Result<String>,
+    ) -> bool {
         let partition = owner.partition();
         route(partition).is_ok_and(|address| address != local)
             && self.unload(partition, Some(owner), UnloadCause::Membership)
@@ -180,25 +200,38 @@ mod tests {
 
     impl Manager {
         fn new(partition: &Partition, fail: bool) -> Arc<Self> {
-            Arc::new(Self { partition: partition.clone(), fail, stops: Mutex::default() })
+            Arc::new(Self {
+                partition: partition.clone(),
+                fail,
+                stops: Mutex::default(),
+            })
         }
     }
 
     #[async_trait]
     impl ManagedPartition for Manager {
-        fn partition(&self) -> &Partition { &self.partition }
+        fn partition(&self) -> &Partition {
+            &self.partition
+        }
         fn start(&self) {}
         async fn initialized(&self) -> Result<()> {
             tokio::task::yield_now().await;
-            if self.fail { Err(task_queue_closed()) } else { Ok(()) }
+            if self.fail {
+                Err(task_queue_closed())
+            } else {
+                Ok(())
+            }
         }
-        fn stop(&self, cause: UnloadCause) { lock(&self.stops).push(cause); }
+        fn stop(&self, cause: UnloadCause) {
+            lock(&self.stops).push(cause);
+        }
     }
 
     #[tokio::test]
     async fn one_owner_across_concurrent_loads_and_stale_callbacks() {
         let engine = PartitionEngine::new(crate::testing::namespaces(), || 2, || 2);
-        let queue = TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
+        let queue =
+            TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
         let p = queue.sticky_partition("worker");
         let load = || engine.load(&p, true, |_| Ok(Manager::new(&p, false)));
         let (one, two) = tokio::join!(load(), load());
@@ -225,16 +258,29 @@ mod tests {
     #[tokio::test]
     async fn failures_release_single_session_admission() {
         let engine = PartitionEngine::new(crate::testing::namespaces(), || 0, || 1);
-        let queue = TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
+        let queue =
+            TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
         let p = queue.sticky_partition("worker");
         let fail = Manager::new(&p, true);
         assert!(engine.load(&p, true, |_| Ok(fail.clone())).await.is_err());
         assert_eq!(*lock(&fail.stops), [UnloadCause::InitError]);
         assert!(engine.lookup(&p).is_none());
         let other = queue.sticky_partition("other");
-        assert!(engine.load(&other, true, |_| Err(task_queue_closed())).await.is_err());
-        assert!(engine.load(&p, true, |_| Ok(Manager::new(&p, false))).await.is_ok());
-        let invalid = engine.load(&queue.root_partition(), true, |_| panic!("normal queue")).await;
+        assert!(
+            engine
+                .load(&other, true, |_| Err(task_queue_closed()))
+                .await
+                .is_err()
+        );
+        assert!(
+            engine
+                .load(&p, true, |_| Ok(Manager::new(&p, false)))
+                .await
+                .is_ok()
+        );
+        let invalid = engine
+            .load(&queue.root_partition(), true, |_| panic!("normal queue"))
+            .await;
         assert_eq!(invalid.unwrap_err().code(), tonic::Code::InvalidArgument);
     }
 }
