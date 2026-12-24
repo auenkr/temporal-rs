@@ -165,10 +165,13 @@ async fn forward_tls(
         .map_err(|_| forwarding_failed())?;
     *request.headers_mut() = headers;
     if h2 {
-        *request.uri_mut() = format!("https://{authority}{path}").parse().map_err(|_| forwarding_failed())?;
+        *request.uri_mut() = format!("https://{authority}{path}")
+            .parse()
+            .map_err(|_| forwarding_failed())?;
         *request.version_mut() = hyper::Version::HTTP_2;
         let (mut sender, connection) = http2::handshake(TokioExecutor::new(), io)
-            .await.map_err(|_| forwarding_failed())?;
+            .await
+            .map_err(|_| forwarding_failed())?;
         return drive(connection, sender.send_request(request)).await;
     }
     request.headers_mut().insert(
@@ -178,14 +181,18 @@ async fn forward_tls(
             .parse()
             .map_err(|_| forwarding_failed())?,
     );
-    let (mut sender, connection) = http1::handshake(io).await.map_err(|_| forwarding_failed())?;
+    let (mut sender, connection) = http1::handshake(io)
+        .await
+        .map_err(|_| forwarding_failed())?;
     drive(connection, sender.send_request(request)).await
 }
 
 // Drive the transport for the lifetime of this call, including body reads.
 async fn drive(
     connection: impl Future<Output = std::result::Result<(), hyper::Error>>,
-    response: impl Future<Output = std::result::Result<hyper::Response<hyper::body::Incoming>, hyper::Error>>,
+    response: impl Future<
+        Output = std::result::Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+    >,
 ) -> Result<Response> {
     use axum::body::{Body, to_bytes};
     let exchange = async {
