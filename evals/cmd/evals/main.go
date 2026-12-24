@@ -172,6 +172,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
 	for _, scenario := range selected {
+		if os.Getenv("EVALS_SCENARIO") == "timer_visibility" && scenario.Name != "timer" && scenario.Name != "cancellation" && scenario.Name != "visibility_list" {
+			continue
+		}
 		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
 			continue
 		}
