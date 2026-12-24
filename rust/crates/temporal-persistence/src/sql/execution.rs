@@ -582,7 +582,7 @@ impl ExecutionStore for SqlExecutionStore {
         let result = shard_locked!(self, "CreateWorkflowExecution", request, |tx| create_tx(
             tx, request, &mut times
         ));
-        eprintln!("TRACE {} sql {} {} {} {} {}",request.new_workflow_snapshot.run_id,store,appended,times[0],times[1],stamp());
+        std::io::Write::write_all(&mut std::io::stderr(),format!("TRACE {} sql {} {} {} {} {}\n",request.new_workflow_snapshot.run_id,store,appended,times[0],times[1],stamp()).as_bytes()).unwrap();
         result
     }
 

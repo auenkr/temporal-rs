@@ -103,7 +103,7 @@ async fn serve(stream: UnixStream, server: Arc<Server>) -> anyhow::Result<()> {
         if method == "Execution.CreateWorkflowExecution" {
             let run = request["args"]["NewWorkflowSnapshot"]["RunID"].as_str().unwrap();
             let nanos = |ts: std::time::SystemTime| ts.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-            eprintln!("TRACE {run} server {} {}", nanos(received), nanos(parsed));
+            std::io::Write::write_all(&mut std::io::stderr(),format!("TRACE {run} server {} {}\n", nanos(received), nanos(parsed)).as_bytes()).unwrap();
         }
         let answer = match result {
             Ok(result) => json!({ "result": result }),
