@@ -46,3 +46,20 @@ Remaining work includes concrete category executors, host construction in the se
 binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
 mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
 after each batch. Replication and in-memory timers need their own paths.
+
+## PostgreSQL crash and fencing evaluation
+
+The queue_crash Evals scenario uses an eval-only build overlay on Go Matching. For a
+private queue it records successful AddWorkflowTask before returning the RPC and blocks
+that response until the first History process is killed. With no worker polling yet,
+the driver inspects the original transfer blob and checks Go IsTaskAcked against the
+PostgreSQL shard row. A second successful dispatch must occur after restart, before
+starting the worker. The Go SQL shard store must reject an ownership check and UpdateShard
+using the previous range and accept the new range. The stale write uses the current
+blob so that even an unexpected acceptance cannot roll back the test fixture.
+
+The final check reads the original key against the new checkpoint even if the queue
+already deleted the physical task. Direct paginated History reads must return exactly
+the five ordered events and one matching completion payload. This exercises process
+death and reacquisition on the same address, with real Go Matching and PostgreSQL.
+It does not model two live hosts partitioned from one another.

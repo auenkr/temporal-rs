@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, workflow_complete, history_handoff]
+        options: [all, workflow_complete, history_handoff, queue_crash]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -81,7 +81,13 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          if [ "$EVALS_SCENARIO" = queue_crash ]; then
+            python3 ../evals/history/testdata/queuecrash/overlay.py "$RUNNER_TEMP"
+            go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
+            go build -o "$RUNNER_TEMP/fence" ../evals/history/testdata/queuecrash/fence.go
+          else
+            go build -o "$GO_SERVER" ./cmd/server
+          fi
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the harness
         working-directory: evals

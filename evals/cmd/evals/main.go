@@ -117,6 +117,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if err != nil {
 		return err
 	}
+	if os.Getenv("EVALS_SCENARIO") == "queue_crash" {
+		serverEnv = append(serverEnv, "QUEUE_CRASH_DIR="+logs)
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{
 			cluster.Go:   os.Getenv("GO_SERVER"),
@@ -152,6 +155,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "queue_crash" {
+		selected = []scenarios.Scenario{scenarios.QueueCrash(impl["history"], logs)}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
