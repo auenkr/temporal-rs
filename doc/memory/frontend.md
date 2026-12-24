@@ -680,3 +680,15 @@ Operator.ListClusters shares the Admin database page reader and its default
 of 100 entries. Map cluster_address to address. Archived workflow listing
 now checks page size and both archival gates before namespace state. It
 returns Unimplemented for enabled archives until a visibility archiver exists.
+
+Run 51582807210 caught a full-page token mismatch. The pinned PostgreSQL,
+MySQL and SQLite cluster queries select data, data_encoding and version but
+omit cluster_name. Admin and Operator therefore emit a gob empty string on
+full pages and a request with this token repeats page one. Match that at
+the SQL frontend adapter only. Keep the persistence manager's advancing
+token for internal users. The comparison follows one token, never loops.
+
+DescribeNamespaceRestore reads the registry by ID before name and looks up
+temporal-sys-restore-namespace/{namespaceID}/{restoreID} in temporal-system.
+RefreshExecutions heartbeat and RestoreStats memo use Go PascalCase JSON.
+Remote host forwarding is pending. Only the stored record is returned there.

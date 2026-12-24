@@ -23,6 +23,12 @@ func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceCli
 	answers = append(answers, standaloneAnswer{"operator list clusters", clusters, err})
 	page, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{PageSize: 1})
 	answers = append(answers, standaloneAnswer{"operator first cluster", page, err})
+	if len(page.GetNextPageToken()) != 0 {
+		next, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{PageSize: 1, NextPageToken: page.GetNextPageToken()})
+		answers = append(answers, standaloneAnswer{"operator cluster continuation", next, err})
+	}
+	restore, err := svc.DescribeNamespaceRestore(ctx, &operatorservice.DescribeNamespaceRestoreRequest{Namespace: ns})
+	answers = append(answers, standaloneAnswer{"namespace restore status", restore, err})
 	created := map[string]string{}
 	normalize := func(endpoint *nexuspb.Endpoint) {
 		name, ok := created[endpoint.GetId()]

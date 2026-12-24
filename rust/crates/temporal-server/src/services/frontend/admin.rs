@@ -112,7 +112,14 @@ impl Database for Tables {
         let page = self.clusters.list_cluster_metadata(&page).await?;
         let clusters = page.cluster_metadata.into_iter();
         let clusters = clusters.map(|cluster| cluster.metadata.into_message());
-        Ok((clusters.collect(), page.next_page_token))
+        // All three pinned Go SQL plugins omit cluster_name from the SELECT.
+        // At the RPC boundary they therefore return a gob empty string for a full page.
+        let token = if page.next_page_token.is_empty() {
+            Vec::new()
+        } else {
+            temporal_persistence::token::gob::encode_string("")
+        };
+        Ok((clusters.collect(), token))
     }
 
     async fn cluster_members(
