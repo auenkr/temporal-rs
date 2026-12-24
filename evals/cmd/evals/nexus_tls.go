@@ -20,15 +20,15 @@ import (
 type nexusTLSGateway struct {
 	*httptest.Server
 	settings, address string
-	calls atomic.Int64
+	calls             atomic.Int64
 }
 
 func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
-	pair, err := tls.LoadX509KeyPair(filepath.Join(dir,"server.pem"), filepath.Join(dir,"server.key"))
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "server.pem"), filepath.Join(dir, "server.key"))
 	if err != nil {
 		return nil, err
 	}
-	ca, err := os.ReadFile(filepath.Join(dir,"ca.pem"))
+	ca, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
 	if err != nil {
 		return nil, err
 	}
@@ -37,20 +37,20 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 		return nil, fmt.Errorf("bad Nexus test CA")
 	}
 	g := &nexusTLSGateway{}
-	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme:"http",Host:fmt.Sprintf("127.0.0.1:%d",port)})
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.TLS.ServerName != "server.nexus.test" || r.TLS.PeerCertificates[0].VerifyHostname("client.nexus.test") != nil {
-			http.Error(w,"unexpected gateway identity",http.StatusForbidden)
+			http.Error(w, "unexpected gateway identity", http.StatusForbidden)
 			return
 		}
-		if strings.Contains(r.URL.Path,"/nexus-services/") {
+		if strings.Contains(r.URL.Path, "/nexus-services/") {
 			g.calls.Add(1)
 		}
-		proxy.ServeHTTP(w,r)
+		proxy.ServeHTTP(w, r)
 	}))
-	g.TLS = &tls.Config{Certificates:[]tls.Certificate{pair},ClientCAs:roots,ClientAuth:tls.RequireAndVerifyClientCert, MinVersion:tls.VersionTLS12}
+	g.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
 	g.StartTLS()
-	g.address = fmt.Sprintf("localhost:%d",g.Listener.Addr().(*net.TCPAddr).Port)
+	g.address = fmt.Sprintf("localhost:%d", g.Listener.Addr().(*net.TCPAddr).Port)
 	g.settings = fmt.Sprintf(`        remoteClusters:
             localhost:
                 client:
@@ -62,7 +62,7 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
                     keyFile: "%[1]s/client.key"
                     clientCaFiles: ["%[1]s/ca.pem"]
 `, dir)
-	return g,nil
+	return g, nil
 }
 
 func checkNexusTLS(impl string, clusters ...*restoreCluster) error {
@@ -71,9 +71,9 @@ func checkNexusTLS(impl string, clusters ...*restoreCluster) error {
 			continue
 		}
 		if n := c.gateway.calls.Load(); n != 10 {
-			return fmt.Errorf("%s forwarded %d authenticated requests to %s, want 10",impl,n,c.name)
+			return fmt.Errorf("%s forwarded %d authenticated requests to %s, want 10", impl, n, c.name)
 		}
-		fmt.Printf("%s forwarded 10 dispatches to %s with mutual TLS\n",impl,c.name)
+		fmt.Printf("%s forwarded 10 dispatches to %s with mutual TLS\n", impl, c.name)
 	}
 	return nil
 }

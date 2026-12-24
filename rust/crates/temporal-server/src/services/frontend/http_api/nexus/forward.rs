@@ -147,23 +147,42 @@ async fn forward_tls(
 ) -> Result<Response> {
     use axum::body::{Body, to_bytes};
     use hyper_util::rt::TokioIo;
-    let tcp = tokio::net::TcpStream::connect(authority.as_str()).await.map_err(|_| forwarding_failed())?;
+    let tcp = tokio::net::TcpStream::connect(authority.as_str())
+        .await
+        .map_err(|_| forwarding_failed())?;
     // The shared RPC provider advertises h2 for gRPC. Negotiate HTTP/1.1
     // for the Nexus gateway while retaining its verifier and identity.
     Arc::make_mut(&mut tls.config).alpn_protocols = vec![b"http/1.1".to_vec()];
-    let stream = tls.connect(authority.host(), tcp).await.map_err(|_| forwarding_failed())?;
+    let stream = tls
+        .connect(authority.host(), tcp)
+        .await
+        .map_err(|_| forwarding_failed())?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await.map_err(|_| forwarding_failed())?;
-    let mut request = axum::http::Request::post(path).body(Body::from(body)).map_err(|_| forwarding_failed())?;
+        .await
+        .map_err(|_| forwarding_failed())?;
+    let mut request = axum::http::Request::post(path)
+        .body(Body::from(body))
+        .map_err(|_| forwarding_failed())?;
     *request.headers_mut() = headers;
-    request.headers_mut().insert("host", authority.as_str().parse().map_err(|_| forwarding_failed())?);
+    request.headers_mut().insert(
+        "host",
+        authority
+            .as_str()
+            .parse()
+            .map_err(|_| forwarding_failed())?,
+    );
     // Drive the connection only while this request is alive. Dropping the
     // future on timeout or cancellation closes the transport too.
     let exchange = async {
-        let response = sender.send_request(request).await.map_err(|_| forwarding_failed())?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|_| forwarding_failed())?;
         let (mut parts, body) = response.into_parts();
         strip_transport_headers(&mut parts.headers);
-        let bytes = to_bytes(Body::new(body), 4 * 1024 * 1024).await.map_err(|_| forwarding_failed())?;
+        let bytes = to_bytes(Body::new(body), 4 * 1024 * 1024)
+            .await
+            .map_err(|_| forwarding_failed())?;
         Ok(Response::from_parts(parts, Body::from(bytes)))
     };
     tokio::pin!(exchange);
