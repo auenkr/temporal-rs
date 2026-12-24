@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -191,7 +192,7 @@ func workflowActivity(ctx context.Context, e *Env) error {
 		return err
 	}
 	for _, check := range []struct {
-		kind enumspb.EventType
+		kind  enumspb.EventType
 		count int
 	}{
 		{enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 1},
@@ -340,6 +341,12 @@ func childWorkflow(ctx context.Context, e *Env) error {
 }
 
 func continueAsNew(ctx context.Context, e *Env) error {
+	observe := os.Getenv("EVALS_SCENARIO") == "continue_as_new" && os.Getenv("GITHUB_ACTIONS") == "true"
+	if observe {
+		if _, err := chainSQL(ctx, "", observeChain); err != nil {
+			return err
+		}
+	}
 	run, err := e.start(ctx, continueWorkflow, 2, 0)
 	if err != nil {
 		return err
@@ -354,6 +361,11 @@ func continueAsNew(ctx context.Context, e *Env) error {
 	}
 	if latest.GetWorkflowExecutionInfo().GetExecution().GetRunId() == firstRunID {
 		return errors.New("latest run is still the first run")
+	}
+	if observe {
+		if err := checkChain(ctx, run.GetID(), firstRunID, latest.GetWorkflowExecutionInfo().GetExecution().GetRunId()); err != nil {
+			return err
+		}
 	}
 	first, err := e.Client.DescribeWorkflowExecution(ctx, run.GetID(), firstRunID)
 	if err != nil {

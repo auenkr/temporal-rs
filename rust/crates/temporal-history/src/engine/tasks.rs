@@ -196,7 +196,8 @@ impl WorkflowApi {
         let buffered = state.has_buffered_events();
         if let Some(sticky) = &request.sticky_attributes
             && let Some(queue) = &sticky.worker_task_queue
-            && !queue.name.is_empty() {
+            && !queue.name.is_empty()
+        {
             state.set_sticky_task_queue(&queue.name, sticky.schedule_to_start_timeout)?;
         }
         let event = state

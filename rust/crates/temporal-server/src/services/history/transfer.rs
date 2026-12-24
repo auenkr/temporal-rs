@@ -82,7 +82,10 @@ impl Transfer {
         }
         if matches!(task.kind, TaskKind::Activity { .. }) {
             if let Some(request) = api.prepare_activity_transfer(task).await? {
-                self.matching.add_activity_task(tonic::Request::new(request)).await.map_err(ServiceError::from)?;
+                self.matching
+                    .add_activity_task(tonic::Request::new(request))
+                    .await
+                    .map_err(ServiceError::from)?;
             }
             return Ok(());
         }
