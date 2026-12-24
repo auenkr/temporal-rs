@@ -32,8 +32,8 @@ func (v drainageVisibility) CountWorkflowExecutions(ctx context.Context, request
 func DrainageForEval(name, id string, sdk client.Client, matching matchingservice.MatchingServiceClient) (*VersionActivities, *Activities) {
 	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: name, Id: id}, nil, "active")
 	deps := activityDeps{MatchingClient: matching, MetricsHandler: metrics.NoopMetricsHandler, WorkerDeploymentClient: &ClientImpl{
-			visibilityManager: drainageVisibility{sdk: sdk},
-			metricsHandler:    metrics.NoopMetricsHandler,
-		}}
+		visibilityManager: drainageVisibility{sdk: sdk},
+		metricsHandler:    metrics.NoopMetricsHandler,
+	}}
 	return &VersionActivities{namespace: ns, activityDeps: deps}, &Activities{namespace: ns, activityDeps: deps}
 }
