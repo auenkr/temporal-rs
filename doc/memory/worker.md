@@ -204,3 +204,8 @@ workflow task identities, retried activity identity, completion memo,
 and one signal per target. Process loss is injected only after a nonempty
 page token is persisted. The replacement reuses the namespace, job and
 database. The original history is replayed through both SDKs.
+
+SDK Core can evict a workflow with WorkflowExecutionEnding after a successful
+terminal command, or CacheMiss when a restarted process receives partial
+history. Acknowledge those evictions and discard local state. Nondeterminism
+and workflow activation failures still fail the replay check.

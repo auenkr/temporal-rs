@@ -115,7 +115,10 @@ impl Reservations {
                     ensure!(
                         matches!(
                             remove.reason(),
-                            EvictionReason::CacheFull | EvictionReason::LangRequested
+                            EvictionReason::CacheFull
+                                | EvictionReason::CacheMiss
+                                | EvictionReason::WorkflowExecutionEnding
+                                | EvictionReason::LangRequested
                         ),
                         "workflow evicted: {:?}: {}",
                         remove.reason(),
