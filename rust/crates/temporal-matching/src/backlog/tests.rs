@@ -124,6 +124,7 @@ struct Options {
     store: Option<Arc<FakeStore>>,
     settings: Arc<MemoryClient>,
     time: Arc<dyn TimeSource>,
+    lease_turns: Arc<LeaseTurns>,
 }
 
 impl Options {
@@ -136,6 +137,7 @@ impl Options {
             store: None,
             settings: MemoryClient::new(),
             time: TokioTime::started_now(),
+            lease_turns: Arc::default(),
         }
     }
 
@@ -163,6 +165,7 @@ impl Options {
             host: host.clone(),
             metrics: metrics.handler(),
             time: self.time.clone(),
+            lease_turns: self.lease_turns.clone(),
             stop: stop.clone(),
             tasks: tasks.clone(),
             caller: CallerInfo::background("nsname", caller_type::BACKGROUND_LOW),
@@ -175,6 +178,7 @@ impl Options {
             host,
             metrics,
             time: self.time,
+            lease_turns: self.lease_turns,
             stop,
             tasks,
             manager,
@@ -191,6 +195,7 @@ struct Setup {
     host: Arc<TestHost>,
     metrics: Arc<Capture>,
     time: Arc<dyn TimeSource>,
+    lease_turns: Arc<LeaseTurns>,
     stop: CancellationToken,
     tasks: TaskTracker,
     manager: Arc<BacklogManager>,
@@ -433,6 +438,7 @@ for_both_kinds! {
     drops_tasks_that_expire_in_memory
     offers_again_after_transient_start_errors
     final_write
+    reload_waits_for_the_final_write
     no_final_write_after_lost_lease
     throttles_writes
     writes_although_the_caller_gave_up
@@ -1090,6 +1096,31 @@ async fn metadata(is_fair: bool) {
         assert_eq!(subqueue.fair_max_read_level, None);
         assert_eq!((info.ack_level, subqueue.ack_level), (1, 1));
     }
+}
+
+async fn reload_waits_for_the_final_write(is_fair: bool) {
+    let setup = Setup::new(is_fair);
+    setup.start().await;
+    setup.spool(3).await;
+    setup.wait_for_tasks(3).await;
+    finish(&setup.host.tasks()[0], Ok(()));
+
+    // The queue is loaded again on the same node before the old one has stopped.
+    let mut options = Options::new(is_fair);
+    options.store = Some(setup.store.clone());
+    options.time = setup.time.clone();
+    options.lease_turns = setup.lease_turns.clone();
+    let reloaded = options.build();
+    reloaded.manager.start();
+    sleep(StdDuration::from_secs(1)).await;
+    assert_eq!(setup.stored().range_id, 1);
+
+    setup.stop().await;
+    let initialized = reloaded.manager.wait_until_initialized().await;
+    initialized.unwrap();
+    assert_eq!(reloaded.count(), 2);
+    reloaded.wait_for_tasks(2).await;
+    assert_eq!(setup.host.unloads(), []);
 }
 
 async fn subqueues_for_priorities(is_fair: bool) {
