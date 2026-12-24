@@ -2,6 +2,8 @@
 
 pub mod frontend;
 pub mod history;
+pub mod matching;
+pub mod worker;
 
 use async_trait::async_trait;
 use temporal_membership::ServiceName;
@@ -9,7 +11,7 @@ use temporal_membership::ServiceName;
 use crate::startup::{Service, Services, Shared};
 
 /// Production entry points. Registration does not imply full API parity.
-pub const IMPLEMENTED: &[ServiceName] = &[ServiceName::Frontend];
+pub const IMPLEMENTED: &[ServiceName] = &[ServiceName::Frontend, ServiceName::Matching];
 
 /// Creates the services in [`IMPLEMENTED`].
 pub struct Implementations;
@@ -17,8 +19,15 @@ pub struct Implementations;
 #[async_trait]
 impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        #[cfg(feature = "worker-batch")]
+        if shared.name == ServiceName::Worker {
+            return worker::build_batch(shared).await;
+        }
         if shared.name == ServiceName::Frontend {
             return frontend::build(shared).await;
+        }
+        if shared.name == ServiceName::Matching {
+            return matching::build(shared).await;
         }
         Err(format!(
             "not implemented in the Rust server: {}",

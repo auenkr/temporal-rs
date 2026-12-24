@@ -16,6 +16,7 @@
 
 mod bean;
 mod call;
+mod concurrency;
 mod direct;
 mod factory;
 pub mod history;
@@ -45,6 +46,7 @@ use temporal_proto::temporal::server::api::adminservice::v1::admin_service_serve
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_proto::temporal::server::api::{adminservice, historyservice};
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
 
 /// The time limits of a client for requests that have no earlier one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,11 +99,12 @@ use temporal_proto::temporal::server::chasm::lib::{
     nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
 };
 
-/// History and its shard-routed standalone execution services.
+/// Everything that a client of the history hosts can do.
 pub trait HistoryClient:
     HistoryService
     + ActivityService
     + NexusOperationService
+    + ConcurrencyService
     + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
     + Close
 {
@@ -111,6 +114,7 @@ impl<T> HistoryClient for T where
     T: HistoryService
         + ActivityService
         + NexusOperationService
+        + ConcurrencyService
         + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
         + Close
 {

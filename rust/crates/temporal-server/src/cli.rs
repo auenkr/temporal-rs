@@ -382,7 +382,12 @@ fn start(global: &Parsed, local: &Parsed, env: Env<'_>) -> Outcome {
         return Outcome::fail(stderr, 1);
     }
 
-    let implemented = |service: &str| IMPLEMENTED.iter().any(|name| name.as_str() == service);
+    let implemented = |service: &str| {
+        IMPLEMENTED.iter().any(|name| name.as_str() == service)
+            || (cfg!(feature = "worker-batch")
+                && service == "worker"
+                && env("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some_and(|name| !name.is_empty()))
+    };
     let missing: Vec<&str> = services
         .iter()
         .map(String::as_str)
@@ -448,7 +453,7 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(&run_with(&["start"], &[]), "history, matching, worker");
+        assert_missing(&run_with(&["start"], &[]), "history, worker");
     }
 
     #[test]
@@ -471,14 +476,14 @@ mod tests {
                 ],
                 &[],
             ),
-            "history, worker, matching",
+            "history, worker",
         );
     }
 
     #[test]
     fn command_line_services_replace_environment() {
         let env = [("TEMPORAL_SERVICES", "history,matching")];
-        assert_missing(&run_with(&["start"], &env), "history, matching");
+        assert_missing(&run_with(&["start"], &env), "history");
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 

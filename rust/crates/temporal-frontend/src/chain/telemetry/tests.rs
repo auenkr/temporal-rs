@@ -5,7 +5,7 @@ use std::sync::Arc;
 use temporal_common::metrics::Capture;
 use temporal_proto::temporal::api::{
     command::v1::Command,
-    enums::v1::ResourceExhaustedCause,
+    enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope},
     protocol::v1::Message,
     query::v1::WorkflowQuery,
     workflow::v1::OnConflictOptions,

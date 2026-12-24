@@ -59,6 +59,6 @@ pub fn canceled() -> Error {
     Error::cancelled("context canceled")
 }
 
-fn expired() -> Error {
+pub fn expired() -> Error {
     Error::deadline_exceeded("context deadline exceeded")
 }
