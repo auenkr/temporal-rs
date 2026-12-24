@@ -44,6 +44,8 @@ pub struct QueueConfig {
     task_type: TaskQueueType,
     settings: Settings,
     query_poller_unavailable_window: Property<Duration, Global>,
+    get_user_data_long_poll_timeout: Property<Duration, Global>,
+    get_user_data_refresh: Property<Duration, Global>,
     /// Always [`RANGE_SIZE`], except in tests.
     pub(crate) range_size: i64,
 }
@@ -66,6 +68,8 @@ task_queue_settings! {
     emit_dispatch_latency_at_poll: bool = MATCHING_EMIT_TASK_DISPATCH_LATENCY_AT_POLL;
     session_worker_queue_drain_max_rate_per_second: f64 =
         MATCHING_SESSION_WORKER_QUEUE_DRAIN_MAX_RATE_PER_SECOND;
+    configured_read_partitions: i64 = MATCHING_NUM_TASKQUEUE_READ_PARTITIONS;
+    configured_write_partitions: i64 = MATCHING_NUM_TASKQUEUE_WRITE_PARTITIONS;
     configured_priority_levels: i64 = MATCHING_PRIORITY_LEVELS;
     /// How many tasks of a subqueue to keep in memory.
     get_tasks_batch_size: i64 = MATCHING_GET_TASKS_BATCH_SIZE;
@@ -97,12 +101,33 @@ impl QueueConfig {
                 .unwrap_or(TaskQueueType::Unspecified),
             settings: Settings::new(collection),
             query_poller_unavailable_window: keys::QUERY_POLLER_UNAVAILABLE_WINDOW.get(collection),
+            get_user_data_long_poll_timeout: keys::MATCHING_GET_USER_DATA_LONG_POLL_TIMEOUT
+                .get(collection),
+            get_user_data_refresh: keys::MATCHING_GET_USER_DATA_REFRESH.get(collection),
             range_size: RANGE_SIZE,
         }
     }
 
     pub fn query_poller_unavailable_window(&self) -> Duration {
         self.query_poller_unavailable_window.get()
+    }
+
+    /// How long partitions wait for new user data in one request.
+    pub fn get_user_data_long_poll_timeout(&self) -> Duration {
+        self.get_user_data_long_poll_timeout.get()
+    }
+
+    /// How often the owner of user data reads it from the database.
+    pub fn get_user_data_refresh(&self) -> Duration {
+        self.get_user_data_refresh.get()
+    }
+
+    pub fn num_read_partitions(&self) -> i64 {
+        self.configured_read_partitions().max(1)
+    }
+
+    pub fn num_write_partitions(&self) -> i64 {
+        self.configured_write_partitions().max(1)
     }
 
     /// The degree of the tree of partitions.

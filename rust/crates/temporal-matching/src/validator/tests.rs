@@ -4,56 +4,16 @@ use std::sync::Mutex;
 
 use prost_types::Timestamp;
 use temporal_common::clock::EventTimeSource;
-use temporal_common::metrics::Handler;
-use temporal_dynamicconfig::{Collection, MemoryClient, Property, keys};
-use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord};
+use temporal_dynamicconfig::{Collection, MemoryClient, keys};
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
-use temporal_proto::temporal::server::api::persistence::v1::{
-    NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
-};
 
 use super::*;
 use crate::clock::NANOS_PER_SECOND;
 use crate::error::Error;
-use crate::lock;
+use crate::{lock, testing};
 
 const WORKFLOW: TaskQueueType = TaskQueueType::Workflow;
 const ACTIVITY: TaskQueueType = TaskQueueType::Activity;
-
-/// Knows the namespaces `active` and `passive`, which are active in the clusters of these names.
-struct Namespaces;
-
-#[async_trait]
-impl NamespacePersistence for Namespaces {
-    async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord> {
-        let (Lookup::Id(id) | Lookup::Name(id)) = lookup;
-        if !["active", "passive"].contains(&id) {
-            return Err(Error::namespace_not_found(id));
-        }
-        Ok(NamespaceRecord {
-            namespace: NamespaceDetail {
-                info: Some(NamespaceInfo {
-                    id: id.to_owned(),
-                    name: id.to_owned(),
-                    ..Default::default()
-                }),
-                config: Some(NamespaceConfig::default()),
-                replication_config: Some(NamespaceReplicationConfig {
-                    active_cluster_name: id.to_owned(),
-                    clusters: vec!["active".to_owned(), "passive".to_owned()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            is_global: true,
-            notification_version: 1,
-        })
-    }
-
-    async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage> {
-        panic!("not started")
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Request {
@@ -103,13 +63,7 @@ impl Fixture {
     fn new(response: Result<bool>) -> Self {
         let settings = MemoryClient::new();
         let config = QueueConfig::for_test_with(&Collection::new(settings.clone()), WORKFLOW);
-        let namespaces = Registry::new(
-            Arc::new(Namespaces),
-            "active",
-            Property::fixed(Duration::SECOND),
-            Property::fixed(false),
-            &Handler::noop(),
-        );
+        let namespaces = testing::namespaces();
         let history = Arc::new(History {
             response,
             requests: Mutex::default(),

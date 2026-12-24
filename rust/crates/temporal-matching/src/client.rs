@@ -7,9 +7,11 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 };
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DispatchNexusTaskRequest,
-    DispatchNexusTaskResponse, PollActivityTaskQueueRequest, PollActivityTaskQueueResponse,
+    DispatchNexusTaskResponse, GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse,
+    PollActivityTaskQueueRequest, PollActivityTaskQueueResponse,
     PollNexusTaskQueueRequest, PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest,
     PollWorkflowTaskQueueResponse, QueryWorkflowRequest, QueryWorkflowResponse,
+    ReplicateTaskQueueUserDataRequest, UpdateTaskQueueUserDataRequest,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterHint;
 use tokio::time::Instant;
@@ -64,6 +66,31 @@ pub trait MatchingClient: Send + Sync {
         request: PollNexusTaskQueueRequest,
         deadline: Deadline,
     ) -> Result<PollNexusTaskQueueResponse>;
+}
+
+/// The matching node that owns the task queue partition in the request, or for updates the user data
+/// of the namespace.
+#[async_trait]
+pub trait UserDataClient: Send + Sync {
+    async fn get_task_queue_user_data(
+        &self,
+        request: GetTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<GetTaskQueueUserDataResponse>;
+
+    /// Writes user data to the database if it still has the version in the request.
+    async fn update_task_queue_user_data(
+        &self,
+        request: UpdateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()>;
+
+    /// Sends user data to the other clusters of the namespace.
+    async fn replicate_task_queue_user_data(
+        &self,
+        request: ReplicateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()>;
 }
 
 /// The history shard that owns the workflow in the request.

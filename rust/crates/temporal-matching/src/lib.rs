@@ -32,6 +32,7 @@ pub mod task_tracker;
 #[cfg(test)]
 mod testing;
 pub mod unload;
+pub mod user_data;
 pub mod user_data_merge;
 pub mod validator;
 pub mod version_rules;
