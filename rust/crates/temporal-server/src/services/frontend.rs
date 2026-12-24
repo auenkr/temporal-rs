@@ -102,14 +102,20 @@ impl Service for Frontend {
 
 /// Build the interceptor chain from the same authorization and membership settings
 /// as the rest of this service. Both frontends share the public API.
-pub fn interceptor_chain(shared: &Shared, remote: Arc<dyn RemoteFrontends>) -> Result<Arc<Chain>, String> {
+pub fn interceptor_chain(
+    shared: &Shared,
+    remote: Arc<dyn RemoteFrontends>,
+) -> Result<Arc<Chain>, String> {
     let config = &shared.dynamic_config;
     let auth = &shared.config.global.authorization;
     let expose = keys::EXPOSE_AUTHORIZER_ERRORS.get(config);
     let cross = keys::ENABLE_CROSS_NAMESPACE_COMMANDS.get(config);
     let principal = keys::ENABLE_PRINCIPAL_HEADER.get(config);
     let registry = shared.namespaces.clone();
-    let resolver = shared.monitor.resolver(shared.name).map_err(|e| e.to_string())?;
+    let resolver = shared
+        .monitor
+        .resolver(shared.name)
+        .map_err(|e| e.to_string())?;
     let gate = Gate {
         claim_mapper: shared.claim_mapper.clone(),
         authorizer: shared.authorizer.clone(),
@@ -132,7 +138,8 @@ pub fn interceptor_chain(shared: &Shared, remote: Arc<dyn RemoteFrontends>) -> R
         members: Arc::new(move || resolver.available_member_count()),
         internal: shared.name == ServiceName::InternalFrontend,
         metrics: shared.metrics.clone(),
-    }).map(Arc::new)
+    })
+    .map(Arc::new)
 }
 
 /// Use this service's rate-limited persistence managers for namespace RPCs.
@@ -146,8 +153,15 @@ pub async fn namespace_handler(
         &shared.config.archival,
         &shared.config.namespace_defaults.archival,
     )?;
-    let metadata = shared.persistence.metadata_manager().map_err(|e| e.to_string())?;
-    let queue = shared.persistence.namespace_replication_queue().await.map_err(|e| e.to_string())?;
+    let metadata = shared
+        .persistence
+        .metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let queue = shared
+        .persistence
+        .namespace_replication_queue()
+        .await
+        .map_err(|e| e.to_string())?;
     let parts = Parts {
         metadata,
         registry: shared.namespaces.clone(),
@@ -158,5 +172,8 @@ pub async fn namespace_handler(
         replication,
         metrics: shared.metrics.clone(),
     };
-    Ok(Arc::new(NamespaceHandler::new(&shared.dynamic_config, parts)))
+    Ok(Arc::new(NamespaceHandler::new(
+        &shared.dynamic_config,
+        parts,
+    )))
 }

@@ -8,8 +8,7 @@ mod transport;
 use std::sync::Arc;
 
 use temporal_common::{
-    error::ServiceError, go::Duration, log::tags as log_tags, metrics::Handler,
-    timestamp,
+    error::ServiceError, go::Duration, log::tags as log_tags, metrics::Handler, timestamp,
 };
 use temporal_dynamicconfig::{
     Collection, Global, Namespace, Property, converters::CallbackKind, keys,
