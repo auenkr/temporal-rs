@@ -409,7 +409,11 @@ impl WorkflowApi {
                 let events = batch.events.into_iter().map(Stored::new).collect();
                 run.apply_events(&reset.request_id, vec![events], NewRun::default())?;
             }
-            transaction_id = page.transaction_ids.last().copied().unwrap_or(transaction_id);
+            transaction_id = page
+                .transaction_ids
+                .last()
+                .copied()
+                .unwrap_or(transaction_id);
         }
         run.finish_replay(branch_token, last, transaction_id, &loader(shard.as_ref()))
             .await?;

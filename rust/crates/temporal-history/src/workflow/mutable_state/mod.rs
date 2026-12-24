@@ -53,13 +53,13 @@ pub use temporal_persistence::Stored;
 pub use temporal_persistence::manager::execution::{WorkflowEvents, WorkflowMutableState};
 
 pub use self::activities::ActivityStart;
+pub(crate) use self::activities::activity_not_found;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
 pub use self::reset::ResetPoint;
 pub use self::sticky::StickyClearReason;
-pub(crate) use self::activities::activity_not_found;
 pub(crate) use self::sticky::is_session_activity;
 pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{

@@ -207,14 +207,17 @@ impl WorkflowApi {
                 activity_options = Some(options);
             }
         } else {
-            let from = from
-                .ok_or_else(|| Error::invalid_argument("ActivityOptions are not provided"))?;
+            let from =
+                from.ok_or_else(|| Error::invalid_argument("ActivityOptions are not provided"))?;
             let selected = select(state, activity)?;
             let fields =
                 fields.ok_or_else(|| Error::invalid_argument("UpdateMask is not provided"))?;
             let limits = Limits::new(&self.dynamic, state.namespace().name());
             for (id, _) in selected {
-                let ai = state.pending().activity(id).ok_or_else(activity_not_found)?;
+                let ai = state
+                    .pending()
+                    .activity(id)
+                    .ok_or_else(activity_not_found)?;
                 let options = changed(state, ai, &from, &fields, &limits)?;
                 state.change_activity_options(id, &options)?;
                 activity_options = Some(options);

@@ -56,8 +56,8 @@ impl MutableState {
         events: &EventLoader,
     ) -> Result<()> {
         let histories = self.execution_info.version_histories.as_mut();
-        let histories = histories
-            .ok_or_else(|| Error::internal("version histories index is out of range."))?;
+        let histories =
+            histories.ok_or_else(|| Error::internal("version histories index is out of range."))?;
         let history = version_history::current_mut(histories)?;
         history.branch_token = branch_token.into();
         if version_history::last_item(history)? != last {
