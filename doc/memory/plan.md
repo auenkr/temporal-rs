@@ -100,6 +100,10 @@ first item whose dependencies are met. If none is ready, split a running milesto
 
 ## Known gaps
 
+- The shard controller uses a test engine until the history engine is ready. The Go comparison
+  for task assignment and watermarks runs in `shard-compat.yml`. See [shards.md](shards.md)
+  for what the comparison and ownership tests cover.
+
 Everything from M2 onward. In addition, from M0:
 
 - `temporal-server` implements no service. `start` does not load the configuration, and

@@ -41,6 +41,7 @@ jobs:
           target="$PWD/service/history/shard/rust_task_keys_test.go"
           printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
           go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustShardTaskKeys$' ./service/history/shard
+          test "$(wc -l < "$SHARD_VECTORS")" -eq 10000
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
@@ -48,4 +49,6 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo test --locked -p temporal-history --lib compare_go_task_keys -- --ignored
+          set -o pipefail
+          cargo test --locked -p temporal-history --lib compare_go_task_keys -- --ignored | tee "$RUNNER_TEMP/shard.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/shard.log"
