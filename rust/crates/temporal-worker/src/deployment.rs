@@ -263,26 +263,30 @@ impl Registration<'_> {
 }
 
 /// Start and update the same deployment atomically on History.
-pub fn update_with_start(namespace_id: &str, start: api::StartWorkflowExecutionRequest, update: api::UpdateWorkflowExecutionRequest) -> history::ExecuteMultiOperationRequest {
-        let workflow_id = start.workflow_id.clone();
-        let ops = [
-            Op::StartWorkflow(history::StartWorkflowExecutionRequest {
-                namespace_id: namespace_id.into(),
-                start_request: Some(start),
-                ..Default::default()
-            }),
-            Op::UpdateWorkflow(history::UpdateWorkflowExecutionRequest {
-                namespace_id: namespace_id.into(),
-                request: Some(update),
-            }),
-        ];
-        history::ExecuteMultiOperationRequest {
+pub fn update_with_start(
+    namespace_id: &str,
+    start: api::StartWorkflowExecutionRequest,
+    update: api::UpdateWorkflowExecutionRequest,
+) -> history::ExecuteMultiOperationRequest {
+    let workflow_id = start.workflow_id.clone();
+    let ops = [
+        Op::StartWorkflow(history::StartWorkflowExecutionRequest {
             namespace_id: namespace_id.into(),
-            workflow_id,
-            operations: ops
-                .map(|operation| Operation {
-                    operation: Some(operation),
-                })
-                .into(),
-        }
+            start_request: Some(start),
+            ..Default::default()
+        }),
+        Op::UpdateWorkflow(history::UpdateWorkflowExecutionRequest {
+            namespace_id: namespace_id.into(),
+            request: Some(update),
+        }),
+    ];
+    history::ExecuteMultiOperationRequest {
+        namespace_id: namespace_id.into(),
+        workflow_id,
+        operations: ops
+            .map(|operation| Operation {
+                operation: Some(operation),
+            })
+            .into(),
     }
+}
