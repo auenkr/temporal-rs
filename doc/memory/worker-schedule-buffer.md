@@ -55,3 +55,21 @@ reconstructing the result but does not change Core's replay state machine.
 The isolated eval forces a retry of the Go scheduler's StartWorkflow, reads
 the original marker in both languages and checks the continuation input
 against the marker's target ID and start time. No history is rewritten.
+
+## Native workflow-task handoff
+
+The separate `--schedule-handoff` path uses the generated WorkflowService
+RPCs and is restricted to dedicated evaluation queues. Go initializes a
+paused schedule and records its version 12 completed next-time cache. After
+Go stops, Rust accepts one trigger on a full, non-sticky history. It records
+the next SideEffect (ten stable request UUIDs), the first LocalActivity
+result and the updated ScheduleInfo memo. The side effect and local activity
+counters are independent and start at one in the Go SDK. The workflow task
+completion includes the original poll token.
+
+The eval then starts a fresh Go worker that fails the test if it executes
+StartWorkflow again. It checks Go's describe result, the actual target
+execution, the identity and command events of the Rust worker task, and
+Go's continuation. The direct handler does not support arbitrary histories,
+repeated actions, timers, mixed queries, or CHASM schedules. This experiment
+is separate from the SDK Core worker and is never registered on system queues.

@@ -382,6 +382,9 @@ func TestDeploymentDrainage(t *testing.T) {
 			})
 		})
 	}
+	t.Run("schedule-live-handoff", func(t *testing.T) {
+		verifyLiveScheduleHandoff(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id)
+	})
 	t.Run("visibility", func(t *testing.T) {
 		version := worker.WorkerDeploymentVersion{DeploymentName: "demo", BuildID: "1.2.3"}
 		const queue = "eval-versioned-worker"
@@ -631,6 +634,140 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, nam
 	}
 	replayHistory(t, ctx, full, queue)
 	return timers
+}
+
+func verifyLiveScheduleHandoff(t *testing.T, ctx context.Context, cli client.Client, namespace, namespaceID string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	queue := "eval-schedule-handoff-" + namespace
+	startGo := func() func() {
+		w := worker.New(cli, queue, worker.Options{Identity: "go-schedule-handoff"})
+		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
+		w.RegisterActivityWithOptions(func(context.Context, *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
+			t.Error("Go attempted to run the Rust start again")
+			return nil, temporal.NewNonRetryableApplicationError("unexpected start", "duplicate", nil)
+		}, activity.RegisterOptions{Name: "StartWorkflow"})
+		if err := w.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return w.Stop
+	}
+	stop := startGo()
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
+	id := "handoff-" + namespace
+	at := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+	expected := id + "-target-" + at.Format(time.RFC3339)
+	args := &schedulespb.StartScheduleArgs{
+		State: &schedulespb.InternalState{Namespace: namespace, NamespaceId: namespaceID, ScheduleId: id},
+		Schedule: &schedulepb.Schedule{
+			State: &schedulepb.ScheduleState{Paused: true, LimitedActions: true},
+			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+					WorkflowId: id + "-target", WorkflowType: &commonpb.WorkflowType{Name: "handoff-target"},
+					TaskQueue: &taskqueuepb.TaskQueue{Name: "handoff-no-poller"},
+				},
+			}},
+		},
+	}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, scheduler.WorkflowType, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.TerminateWorkflow(ctx, id, "", "cleanup")
+	defer cli.TerminateWorkflow(ctx, expected, "", "cleanup")
+	query := func(runID string) *schedulespb.DescribeResponse {
+		t.Helper()
+		value, err := cli.QueryWorkflow(ctx, id, runID, scheduler.QueryNameDescribe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state schedulespb.DescribeResponse
+		if err := value.Get(&state); err != nil {
+			t.Fatal(err)
+		}
+		return &state
+	}
+	if initial := query(run.GetRunID()); initial.GetConflictToken() != 1 || !initial.Schedule.State.Paused || initial.Info.ActionCount != 0 {
+		t.Fatalf("unexpected initial schedule: %v", initial)
+	}
+	stop()
+	stop = nil
+	_, err = cli.WorkflowService().ResetStickyTaskQueue(ctx, &workflowservice.ResetStickyTaskQueueRequest{
+		Namespace: namespace, Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: run.GetRunID()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := &schedulepb.SchedulePatch{TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{ScheduledTime: timestamppb.New(at)}}
+	if err := cli.SignalWorkflow(ctx, id, run.GetRunID(), scheduler.SignalNamePatch, patch); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"), "--schedule-handoff")
+	cmd.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+namespace, "DRAINAGE_QUEUE="+queue)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Rust workflow task: %v %s", err, out)
+	}
+	target, err := cli.DescribeWorkflowExecution(ctx, expected, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop = startGo()
+	check := func(runID string) {
+		t.Helper()
+		state := query(runID)
+		if state.ConflictToken != 1 || state.Info.ActionCount != 1 || len(state.Info.RunningWorkflows) != 1 ||
+			!proto.Equal(state.Info.RunningWorkflows[0], target.WorkflowExecutionInfo.Execution) {
+			t.Fatalf("Go did not recover Rust start: %v", state)
+		}
+	}
+	check(run.GetRunID())
+	if err := cli.SignalWorkflow(ctx, id, run.GetRunID(), scheduler.SignalNameForceCAN, nil); err != nil {
+		t.Fatal(err)
+	}
+	events := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var next string
+	var completed int64
+	var local, side, memo int
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a := event.GetWorkflowTaskCompletedEventAttributes(); a.GetIdentity() == "rust-schedule-handoff" {
+			completed = event.EventId
+		}
+		if completed != 0 {
+			if a := event.GetMarkerRecordedEventAttributes(); a.GetWorkflowTaskCompletedEventId() == completed {
+				switch a.MarkerName {
+				case "SideEffect":
+					side++
+				case "LocalActivity":
+					local++
+					var result schedulespb.StartWorkflowResponse
+					if err := sdk.PreferProtoDataConverter.FromPayloads(a.Details["result"], &result); err != nil || result.RunId != target.WorkflowExecutionInfo.Execution.RunId {
+						t.Fatalf("Rust marker does not identify the target: %v %v", &result, err)
+					}
+				}
+			}
+			if event.GetWorkflowPropertiesModifiedEventAttributes().GetWorkflowTaskCompletedEventId() == completed {
+				memo++
+			}
+		}
+		if event.GetWorkflowTaskFailedEventAttributes() != nil {
+			t.Fatalf("failed handoff task: %v", event)
+		}
+		if next = event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId(); next != "" {
+			break
+		}
+	}
+	if local != 1 || side != 1 || memo != 1 || next == "" {
+		t.Fatalf("incomplete Rust task: local=%d side=%d memo=%d next=%q", local, side, memo, next)
+	}
+	check(next)
 }
 
 func verifyScheduleState(t *testing.T, ctx context.Context, cli client.Client, namespace, namespaceID, queue string, restart func()) {

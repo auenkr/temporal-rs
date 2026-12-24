@@ -207,40 +207,11 @@ impl Run {
                 continue;
             }
             let seq = activation.history_length.checked_add(2).context("activity ID overflow")?;
-            let nominal = from_proto_timestamp(start.nominal_time.as_ref()).format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            let workflow_id = if start.workflow_id.is_empty() {
-                format!("{}-{nominal}",target.workflow_id)
-            } else {start.workflow_id.clone()};
             let request_id = if start.request_id.is_empty() {
                 uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID,format!("{}:{seq}",activation.run_id).as_bytes()).to_string()
             } else {start.request_id.clone()};
-            let mut attributes = target.search_attributes.clone().unwrap_or_default();
-            attributes.indexed_fields.insert("TemporalScheduledStartTime".into(),payload::from_string(&nominal));
-            attributes.indexed_fields.insert("TemporalScheduledById".into(),payload::from_string(&internal.schedule_id));
-            let mut req = StartWorkflowExecutionRequest {
-                workflow_id: workflow_id.clone(),
-                workflow_type: target.workflow_type.clone(),
-                task_queue: target.task_queue.clone(),
-                input: target.input.clone(),
-                workflow_execution_timeout: target.workflow_execution_timeout,
-                workflow_run_timeout: target.workflow_run_timeout,
-                workflow_task_timeout: target.workflow_task_timeout,
-                identity: format!("temporal-scheduler-{}-{}",internal.namespace,internal.schedule_id),
-                request_id,
-                workflow_id_reuse_policy: if start.manual {WorkflowIdReusePolicy::AllowDuplicate} else {WorkflowIdReusePolicy::RejectDuplicate} as i32,
-                retry_policy: target.retry_policy.clone(),
-                memo: target.memo.clone(),
-                search_attributes: Some(attributes),
-                header: target.header.clone(),
-                user_metadata: target.user_metadata.clone(),
-                priority: target.priority.clone(),
-                versioning_override: target.versioning_override.clone(),
-                ..Default::default()
-            };
-            if start.overlap_policy != Policy::AllowAll as i32 {
-                req.last_completion_result = internal.last_completion_result.clone();
-                req.continued_failure = internal.continued_failure.clone();
-            }
+            let req = start_request(target,internal,&start,request_id);
+            let workflow_id = req.workflow_id.clone();
             self.pending = Some((seq,workflow_id,start,exclusive));
             let request = StartWorkflowRequest {request:Some(req),..Default::default()};
             return Ok(Some(Command::ScheduleActivity(ScheduleActivity {
@@ -253,4 +224,44 @@ impl Run {
         }
         Ok(None)
     }
+}
+
+pub(super) fn start_request(
+    target: &temporal_proto::temporal::api::workflow::v1::NewWorkflowExecutionInfo,
+    internal: &temporal_proto::temporal::server::api::schedule::v1::InternalState,
+    start: &BufferedStart,
+    request_id: String,
+) -> StartWorkflowExecutionRequest {
+    let nominal = from_proto_timestamp(start.nominal_time.as_ref()).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let workflow_id = if start.workflow_id.is_empty() {
+        format!("{}-{nominal}",target.workflow_id)
+    } else {start.workflow_id.clone()};
+    let mut attributes = target.search_attributes.clone().unwrap_or_default();
+    attributes.indexed_fields.insert("TemporalScheduledStartTime".into(),payload::from_string(&nominal));
+    attributes.indexed_fields.insert("TemporalScheduledById".into(),payload::from_string(&internal.schedule_id));
+    let mut req = StartWorkflowExecutionRequest {
+        workflow_id: workflow_id.clone(),
+        workflow_type: target.workflow_type.clone(),
+        task_queue: target.task_queue.clone(),
+        input: target.input.clone(),
+        workflow_execution_timeout: target.workflow_execution_timeout,
+        workflow_run_timeout: target.workflow_run_timeout,
+        workflow_task_timeout: target.workflow_task_timeout,
+        identity: format!("temporal-scheduler-{}-{}",internal.namespace,internal.schedule_id),
+        request_id,
+        workflow_id_reuse_policy: if start.manual {WorkflowIdReusePolicy::AllowDuplicate} else {WorkflowIdReusePolicy::RejectDuplicate} as i32,
+        retry_policy: target.retry_policy.clone(),
+        memo: target.memo.clone(),
+        search_attributes: Some(attributes),
+        header: target.header.clone(),
+        user_metadata: target.user_metadata.clone(),
+        priority: target.priority.clone(),
+        versioning_override: target.versioning_override.clone(),
+        ..Default::default()
+    };
+    if start.overlap_policy != Policy::AllowAll as i32 {
+        req.last_completion_result = internal.last_completion_result.clone();
+        req.continued_failure = internal.continued_failure.clone();
+    }
+    req
 }

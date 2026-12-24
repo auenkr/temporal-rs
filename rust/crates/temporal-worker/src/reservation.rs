@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 mod schedule;
 pub mod go_marker;
+pub mod handoff;
 
 const WORKFLOW: &str = "temporal-sys-dummy-workflow";
 

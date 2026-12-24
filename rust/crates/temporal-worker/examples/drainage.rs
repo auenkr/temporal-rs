@@ -50,6 +50,13 @@ impl MatchingService for EvalMatching {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--schedule-handoff") {
+        use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
+        let frontend = WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?;
+        return temporal_worker::reservation::handoff::manual_trigger(
+            frontend, std::env::var("TEMPORAL_NAMESPACE")?, std::env::var("DRAINAGE_QUEUE")?,
+        ).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("--read-go-start") {
         use prost::Message;
         use std::io::{Read, Write};
