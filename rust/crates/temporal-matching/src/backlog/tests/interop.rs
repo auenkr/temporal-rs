@@ -133,6 +133,7 @@ impl Owner {
             host: host.clone(),
             metrics: Handler::noop(),
             time: Arc::new(RealTimeSource),
+            lease_turns: Arc::default(),
             stop: stop.clone(),
             tasks: tasks.clone(),
             caller: CallerInfo::background("nsname", caller_type::BACKGROUND_LOW),
