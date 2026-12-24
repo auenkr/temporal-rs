@@ -472,7 +472,7 @@ fn nanos(time: DateTime<Utc>) -> i64 {
 /// One effect of a transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Line {
-    Node(String, ProtoNode),
+    Node(String, Box<ProtoNode>),
     Deleted(String),
     State(i32, i32),
     Prune(Option<i64>),
@@ -527,7 +527,8 @@ fn parse(recorded: &str) -> Vec<Step> {
         let parts: Vec<_> = rest.split(' ').collect();
         let line = match (kind, &parts[..]) {
             ("node", &[path, node]) => {
-                Line::Node(string(path), ProtoNode::decode(&bytes(node)[..]).unwrap())
+                let node = ProtoNode::decode(&bytes(node)[..]).unwrap();
+                Line::Node(string(path), Box::new(node))
             }
             ("deleted", &[path]) => Line::Deleted(string(path)),
             ("state", &[state, status]) => {
@@ -558,10 +559,10 @@ pub(crate) fn node_lines(nodes: &BTreeMap<String, ChasmNode>) -> impl Iterator<I
     nodes.iter().map(|(path, node)| {
         Line::Node(
             path.clone(),
-            ProtoNode {
+            Box::new(ProtoNode {
                 metadata: Some(node.metadata.clone().into_message()),
                 data: node.data.clone().map(Into::into),
-            },
+            }),
         )
     })
 }
