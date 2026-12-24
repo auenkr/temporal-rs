@@ -1,0 +1,22 @@
+[package]
+name = "temporal-namespace-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Feeds the namespace registry and the cluster metadata from the persistence managers"
+
+[dependencies]
+async-trait.workspace = true
+temporal-common = { path = "../temporal-common" }
+temporal-namespace = { path = "../temporal-namespace" }
+temporal-persistence = { path = "../temporal-persistence" }
+
+[dev-dependencies]
+temporal-config = { path = "../temporal-config" }
+temporal-proto.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
