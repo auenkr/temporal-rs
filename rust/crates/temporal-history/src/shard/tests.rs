@@ -43,7 +43,7 @@ const SHARD: i32 = 1;
 /// The range ID of shards in the store before a test starts.
 const RANGE: i64 = 5;
 
-const LOCAL_NS: &str = "local-ns-id";
+const LOCAL_NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
 /// Replicated, and active here.
 const ACTIVE_NS: &str = "active-ns-id";
 /// Replicated, and active in the other cluster.
@@ -88,6 +88,7 @@ enum Plan {
 
 #[derive(Default)]
 struct Rows {
+    history: Vec<types::AppendHistoryNodesRequest>,
     snapshot: Option<types::WorkflowSnapshot>,
     mutation: Option<types::WorkflowMutation>,
     /// Range ID and info.
@@ -280,6 +281,7 @@ impl ExecutionStore for FakeStore {
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
             .await?;
+        self.rows().history.extend_from_slice(&request.new_workflow_new_events);
         self.rows().snapshot = Some(request.new_workflow_snapshot.clone());
         Ok(())
     }
@@ -294,6 +296,7 @@ impl ExecutionStore for FakeStore {
         let tasks = tasks.into_iter().chain(new);
         self.write("update", request.shard_id, request.range_id, tasks)
             .await?;
+        self.rows().history.extend_from_slice(&request.update_workflow_new_events);
         self.rows().mutation = Some(request.update_workflow_mutation.clone());
         Ok(())
     }
@@ -469,10 +472,10 @@ impl ExecutionStore for FakeStore {
 
     async fn read_history_branch(
         &self,
-        _: &types::ReadHistoryBranchRequest,
+        request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        // A failed conditional write checks for history nodes to trim.
-        Ok(Default::default())
+        let nodes = self.rows().history.iter().filter(|batch| batch.branch_token == request.branch_token && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)).map(|batch| batch.node.clone()).collect();
+        Ok(types::ReadHistoryBranchResponse { nodes, next_page_token: Vec::new() })
     }
 
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {

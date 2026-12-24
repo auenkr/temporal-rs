@@ -1,5 +1,8 @@
 //! Workflow operations of the shard's history engine. The queue engine owns
 //! this object, so keep only a weak reference back to the shard.
+mod start;
+mod tasks;
+
 use std::sync::{Arc, Weak};
 
 use temporal_common::error::ServiceError;

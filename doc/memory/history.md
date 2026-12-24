@@ -545,3 +545,16 @@ workflow_id. The handler resolves that shard once for the whole request.
    missing, running and closed deployments, duplicate request IDs, update
    rejection, and rollback after a conditional write failure. Keep these
    two methods unimplemented until their dependencies are available.
+
+### Start and first workflow task
+
+worker/m6-start builds the History routes from Shared and an injected queue
+factory. Start persists a normal first task, RecordWorkflowTaskStarted reads
+the persisted history, and RespondWorkflowTaskCompleted supports a single
+complete-workflow command. The shard test uses the real manager with in-memory
+rows and retries the same poll. This is not yet an end-to-end worker test.
+The CLI still needs the concrete queue factory and dispatch to Matching.
+Unsupported work includes versioned/limited dispatch, eager execution,
+termination on conflict, multi-command workflows, long polling and paging
+for large task histories. A Go frontend needs the current-state/history
+read path to wait for a result.

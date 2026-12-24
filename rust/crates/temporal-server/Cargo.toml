@@ -11,6 +11,7 @@ async-trait = { workspace = true }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
@@ -24,7 +25,6 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
-[dev-dependencies]
 tonic-health = "0.14"
 
 [lints]

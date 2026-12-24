@@ -97,6 +97,20 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn respond_workflow_task_completed(&self, request: Request<RespondWorkflowTaskCompletedRequest>) -> std::result::Result<Response<RespondWorkflowTaskCompletedResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
+                let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.respond_workflow_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
                 let input = request.into_inner();
                 if input.namespace_id.is_empty() {
@@ -115,6 +129,8 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
+    record_workflow_task_started RecordWorkflowTaskStartedRequest RecordWorkflowTaskStartedResponse workflow_execution,
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,
     is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution[component_ref],
     reset_sticky_task_queue ResetStickyTaskQueueRequest ResetStickyTaskQueueResponse execution,
