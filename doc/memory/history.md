@@ -507,3 +507,14 @@ In the shard fake, a failed conditional update goes through the execution
 manager's trim_history_node path. Its read_history_branch needs an empty
 page when no history nodes were stored. An unimplemented read panics in
 the detached write and hides the original condition failure.
+
+### Go workflow CHASM handoff
+
+History keeps persistence-manager CHASM nodes (Stored metadata and opaque
+data) in MutableState. Ordinary updates leave their upsert/delete sets empty.
+Snapshots and to_record carry the map, and checksums include sorted paths.
+An empty map or a single default workflow root with absent or zero-length
+state can close a transaction. Child nodes, unknown metadata, other types,
+tasks or nonempty state require the runtime and block both close paths
+before Lease::persist calls the shard. State sync with local nodes is
+also blocked. Never clear the node map to bypass this guard.

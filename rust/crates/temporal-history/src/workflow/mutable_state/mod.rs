@@ -6,6 +6,7 @@
 
 mod activities;
 mod chain;
+mod chasm;
 mod children;
 mod close;
 mod external;
@@ -194,6 +195,7 @@ pub struct MutableState {
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
     pending: Pending,
+    chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -280,6 +282,7 @@ impl MutableState {
             execution_info,
             execution_state,
             pending: Pending::default(),
+            chasm_nodes: BTreeMap::new(),
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
@@ -348,7 +351,7 @@ impl MutableState {
                         state: execution_state.state,
                         next_event_id: record.next_event_id,
                         pending: &pending,
-                        chasm_node_paths: &[],
+                        chasm_node_paths: &record.chasm_nodes.keys().cloned().collect::<Vec<_>>(),
                     };
                     if let Err(error) = checksum::verify(content, &stored) {
                         tracing::error!(%error, "mutable state checksum mismatch");
@@ -374,6 +377,7 @@ impl MutableState {
             execution_info,
             execution_state,
             pending,
+            chasm_nodes: record.chasm_nodes,
             history,
             current_version: EMPTY_VERSION,
             buffered_events_in_db: record.buffered_events,
@@ -396,6 +400,7 @@ impl MutableState {
             next_event_id: self.next_event_id(),
             buffered_events: self.buffered_events_in_db.clone(),
             checksum: self.checksum.clone(),
+            chasm_nodes: self.chasm_nodes.clone(),
             ..Default::default()
         };
         self.pending.copy_to(&mut record);
@@ -796,9 +801,6 @@ fn history_builder(
 fn check_ported(record: &WorkflowMutableState) -> Result<()> {
     let info = &record.execution_info;
     let mut machines = info.sub_state_machines_by_type.values();
-    if !record.chasm_nodes.is_empty() {
-        return Err(Error::NotPorted("a run with CHASM nodes"));
-    }
     if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
         return Err(Error::NotPorted("a run with state machines (HSM)"));
     }
