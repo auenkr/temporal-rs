@@ -513,3 +513,8 @@ Go returns a retryable error when that pointer moved. ResetStickyTaskQueue
 changes the cache only. RemoveSignalMutableState commits an active mutation.
 Standalone activity component validation, queue engine wiring and gRPC
 registration remain open.
+
+In the shard fake, a failed conditional update goes through the execution
+manager's trim_history_node path. Its read_history_branch needs an empty
+page when no history nodes were stored. An unimplemented read panics in
+the detached write and hides the original condition failure.

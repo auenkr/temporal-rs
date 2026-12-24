@@ -471,7 +471,8 @@ impl ExecutionStore for FakeStore {
         &self,
         _: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        unimplemented!()
+        // A failed conditional write checks for history nodes to trim.
+        Ok(Default::default())
     }
 
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {

@@ -1356,12 +1356,7 @@ async fn cache_round_trip_preserves_future_fields() {
         .await
         .unwrap();
     let expected = lease.state().unwrap().update_condition();
-    let stats = lease
-        .state()
-        .unwrap()
-        .execution_info()
-        .execution_stats
-        .clone();
+    let stats = lease.state().unwrap().execution_info().execution_stats;
     lease.clear();
     lease.release().unwrap();
 
