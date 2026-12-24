@@ -622,3 +622,10 @@ and version. The mutable state builder postpones retryable started events
 until completion. The current command path handles a single unversioned
 activity without eager return. Failure, retry dispatch, heartbeat, sessions,
 multi-command batches and cancellation still need their own handlers.
+
+The activity branch replaces the initial 200ms polling loop with the shard's
+workflow notifier. Register under the lease, drop the lease while waiting,
+then reread after wake or timeout. Notify only after persistence commits and
+the stored task keys are applied. The shard tests race a GetMutableState
+wait with the final completion and require it to return within one second,
+well before the ten-second long poll expires.

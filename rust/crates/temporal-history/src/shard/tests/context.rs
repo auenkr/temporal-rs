@@ -1707,7 +1707,13 @@ async fn run_workflow(with_activity: bool) {
         )),
         ..Default::default()
     };
-    api.respond_workflow_task_completed(
+    let wait = api.get_mutable_state(api::GetMutableStateRequest {
+        namespace_id: LOCAL_NS.into(),
+        execution: Some(execution.clone()),
+        expected_next_event_id: token.started_event_id + 1,
+        ..Default::default()
+    });
+    let finish = api.respond_workflow_task_completed(
         token,
         api::RespondWorkflowTaskCompletedRequest {
             namespace_id: LOCAL_NS.into(),
@@ -1717,9 +1723,12 @@ async fn run_workflow(with_activity: bool) {
                 ..Default::default()
             }),
         },
-    )
-    .await
-    .unwrap();
+    );
+    let (snapshot, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        async { tokio::try_join!(biased; wait, finish) },
+    ).await.unwrap().unwrap();
+    assert_eq!(snapshot.workflow_status, WorkflowExecutionStatus::Completed as i32);
     let response = api
         .get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
             namespace_id: LOCAL_NS.into(),

@@ -62,6 +62,7 @@ impl Drop for Pin {
 }
 
 pub struct Cache {
+    pub(crate) notifier: crate::events::Notifier,
     shard_id: i32,
     entries: Arc<Entries>,
 }
@@ -101,6 +102,7 @@ impl Cache {
             ..Options::default()
         };
         Self {
+            notifier: Default::default(),
             shard_id,
             entries: Arc::new(Lru::new(capacity, options)),
         }
@@ -186,6 +188,7 @@ impl Cache {
             std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
         let (archetype_id, key) = identity;
         Ok(Lease {
+            notifier: self.notifier.clone(),
             request: WorkflowKeyRequest {
                 shard_id: self.shard_id,
                 namespace_id: key.namespace_id,
@@ -205,6 +208,7 @@ impl Cache {
 /// successful release may put it back, before handing the lock to a waiter.
 #[must_use]
 pub struct Lease {
+    notifier: crate::events::Notifier,
     request: WorkflowKeyRequest,
     context: Context,
     _permit: Permit,
@@ -322,6 +326,21 @@ impl Lease {
         };
         state.record_write(&written);
         effects.0.apply();
+        let workflow = state.workflow_key();
+        if self.notifier.has_subscribers(&workflow) {
+            let info = state.execution_info();
+            self.notifier.notify(crate::events::Notification {
+                workflow,
+                last_first_event_id: info.last_first_event_id,
+                last_first_event_txn_id: info.last_first_event_txn_id,
+                next_event_id: state.next_event_id(),
+                previous_started_event_id: info.last_completed_workflow_task_started_event_id,
+                workflow_state: state.execution_state().state(),
+                workflow_status: state.execution_state().status(),
+                version_histories: info.version_histories.clone(),
+                transition_history: info.transition_history.clone(),
+            });
+        }
         Ok(self)
     }
 
