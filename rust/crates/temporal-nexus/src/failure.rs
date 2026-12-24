@@ -176,7 +176,7 @@ impl NexusFailure {
         }
     }
 
-    pub(crate) fn handler_error(
+    pub fn handler_error(
         r#type: &str,
         retryable_override: Option<bool>,
         message: &str,

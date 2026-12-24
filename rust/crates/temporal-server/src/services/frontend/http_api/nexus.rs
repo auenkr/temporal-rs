@@ -39,10 +39,24 @@ fn internal() -> Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        let kind = match self.0.as_u16() {
+            400 => "BAD_REQUEST",
+            401 => "UNAUTHENTICATED",
+            403 => "UNAUTHORIZED",
+            404 => "NOT_FOUND",
+            408 => "REQUEST_TIMEOUT",
+            409 => "CONFLICT",
+            429 => "RESOURCE_EXHAUSTED",
+            501 => "NOT_IMPLEMENTED",
+            503 => "UNAVAILABLE",
+            520 => "UPSTREAM_TIMEOUT",
+            _ => "INTERNAL",
+        };
+        let failure = NexusFailure::handler_error(kind, self.2, &self.1, None);
         let mut response = (
             self.0,
             [("content-type", "application/json")],
-            json!({"message":self.1}).to_string(),
+            temporal_common::go::json::to_vec(&failure).unwrap_or_default(),
         )
             .into_response();
         if let Some(retry) = self.2 {
@@ -177,20 +191,16 @@ impl Call<'_> {
 
     async fn complete(&self, path_namespace: Option<&str>) -> Result<Response> {
         use history::complete_nexus_operation_request::Outcome;
-        if self.method != Method::POST {
-            return Err(Error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method not allowed".into(),
-                None,
-            ));
-        }
         let state = self.header("nexus-operation-state");
         let failure = match state {
             "succeeded" => None,
+            "failed" | "canceled" if !content::is_json(self.header("content-type")) => {
+                return Err(bad(format!("invalid request content type: {:?}", self.header("content-type"))));
+            }
             "failed" | "canceled" => Some(
                 NexusFailure::from_json(self.body).map_err(|_| bad("invalid failure content"))?,
             ),
-            _ => return Err(bad("invalid completion state")),
+            _ => return Err(bad(format!("invalid request operation state: {state:?}"))),
         };
         let invalid = || bad("invalid callback token");
         let completion = callback_token::decode(self.header("temporal-callback-token"))
@@ -327,11 +337,7 @@ impl Call<'_> {
             _ => return Err(missing("not found")),
         };
         if self.method != Method::POST {
-            return Err(Error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method not allowed".into(),
-                None,
-            ));
+            return Err(bad(format!("invalid request method: expected POST, got {:?}", self.method.as_str())));
         }
         let ns = shared
             .namespaces
@@ -357,7 +363,7 @@ impl Call<'_> {
             endpoint: endpoint_name,
             ..Default::default()
         };
-        let mut callback_header = std::collections::HashMap::new();
+        let mut callback_header = std::collections::BTreeMap::new();
         for (key, value) in self.headers {
             let key = key.as_str();
             let Ok(value) = value.to_str() else { continue };
