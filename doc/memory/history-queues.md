@@ -304,3 +304,15 @@ Actions uses config/matrix.yaml for both the Go baseline and every swap. A 10 s 
 checkpoint interval (up to 11.5 s with jitter) leaves time for multiple retries. The
 production defaults, dependency check, retry policy and deletion deadline are unchanged.
 Standalone evals without DYNAMIC_CONFIG still exercise the server defaults.
+
+The services map in rust_together.json at 20887cda has Rust History and Go Frontend,
+Matching and Worker. In that run the label repeated the single swap. Job 159356824187
+logged the tenth iteration's activity dispatch at 10:21:44.828 UTC and the timeout at
+10:22:29.903 UTC, putting the start of the 45 s wait around 10:21:44.9 UTC. History
+first received its restart signal at 10:22:35.766 UTC. The info logs cannot establish
+when the checkpoint ran or which retries occurred. The schedule above explains a
+possible timeout, not an observed sequence for that run.
+
+Dispatch Evals with scenario=queue_executors for a focused comparison using the
+original 30 s interval. The full matrix checkpoints the transfer queue about three
+times as often, which also increases checkpoint writes and can advance cleanup.
