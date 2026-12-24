@@ -34,6 +34,10 @@ func CallbackHandoff(original string) Scenario {
 	return callbackScenario("callback_handoff", original, false)
 }
 
+func CallbackTimer(original string) Scenario {
+	return callbackScenario("callback_timer", original, true)
+}
+
 func CallbackRetry(original string) Scenario {
 	return callbackScenario("callback_retry", original, true)
 }
@@ -225,19 +229,41 @@ func callbackScenario(name, original string, retry bool) Scenario {
 				return err
 			}
 			fmt.Printf("%s stored callback backoff for run %s due %s\n", original, start.RunId, due)
-			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			local := name == "callback_timer"
+			if local {
+				if err := inspectCallbackTimer(ctx, run, due); err != nil {
+					return err
+				}
+			} else if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
 			}
 			if time.Now().After(due) || attempts.Load() != 1 || (multi && successes.Load() != 1) {
-				return fmt.Errorf("Go did not take ownership before retry")
+				return fmt.Errorf("callback retried before the backoff inspection finished")
 			}
 			select {
 			case err := <-delivered:
 				if err != nil {
 					return err
 				}
+				if time.Now().Before(due) {
+					return fmt.Errorf("callback retried before the logical deadline %s", due)
+				}
+			case <-time.After(time.Until(due) + 15*time.Second):
+				return fmt.Errorf("callback retry missing after %s on %s", due, original)
 			case <-ctx.Done():
 				return ctx.Err()
+			}
+			if local {
+				if err := eventually(ctx, 10*time.Second, func() error {
+					_, err := inspectStatuses(ctx, id, run, server.URL+path, siblingURL, true)
+					return err
+				}); err != nil {
+					return err
+				}
+				fmt.Printf("%s persisted callback retry success before takeover\n", original)
+				if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+					return err
+				}
 			}
 		}
 		if err := eventually(ctx, 30*time.Second, func() error {
@@ -257,7 +283,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("Go delivered Nexus callback for %s with expected result and persisted success\n", start.RunId)
+		fmt.Printf("Verified Nexus callback for %s with expected result and persisted success\n", start.RunId)
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}

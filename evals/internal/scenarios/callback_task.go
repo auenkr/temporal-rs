@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/client"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
@@ -158,4 +159,31 @@ func verifySuccess(state *callbackpb.CallbackState, attempts int32) error {
 		return fmt.Errorf("callback status %v attempt %d, expected success after %d", state.GetStatus(), state.GetAttempt(), attempts)
 	}
 	return nil
+}
+
+func inspectCallbackTimer(ctx context.Context, run client.WorkflowRun, due time.Time) error {
+	rows, err := chainSQL(ctx, run.GetRunID(), timersInQueue)
+	if err != nil {
+		return err
+	}
+	for _, row := range strings.Fields(rows) {
+		data, err := hex.DecodeString(row)
+		if err != nil {
+			return err
+		}
+		var timer persistencepb.TimerTaskInfo
+		if err := proto.Unmarshal(data, &timer); err != nil {
+			return err
+		}
+		if timer.GetTaskType() != enumsspb.TASK_TYPE_CHASM_PURE || timer.GetRunId() != run.GetRunID() {
+			continue
+		}
+		physical := timer.GetVisibilityTime().AsTime()
+		fmt.Printf("callback timer logical=%s physical=%s delta=%s\n", due, physical, physical.Sub(due))
+		if physical.UnixMilli() <= due.UnixMilli() {
+			return fmt.Errorf("expected the physical key to round forward")
+		}
+		return nil
+	}
+	return fmt.Errorf("missing physical callback timer for %s", run.GetRunID())
 }
