@@ -38,7 +38,7 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::new(connection.clone(), options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
     let matching = temporal_worker::sdk::NamespaceMatching {
-        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?,
+        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("BATCH_FRONTEND_URL").or_else(|_|std::env::var("TEMPORAL_ADDRESS"))?).await?,
         batch_rps: 50.0,
         batch_concurrency: 5,
         page_size: 1000,

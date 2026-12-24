@@ -204,6 +204,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	}
 	defer conn.Close()
 	versions, deployments := workerdeployment.DrainageForEval(env.Namespace, ns.NamespaceInfo.Id, cli, matchingservice.NewMatchingServiceClient(conn))
+	t.Run("standalone",func(t *testing.T){verifyStandalone(t,ctx,cli,env.Namespace,ns.NamespaceInfo.Id)})
 	startGo := func(t *testing.T) func() {
 		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
 		w.RegisterWorkflow(compareDrainage)

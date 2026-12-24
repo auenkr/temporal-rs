@@ -217,3 +217,13 @@ SDK Core can evict a workflow with WorkflowExecutionEnding after a successful
 terminal command, or CacheMiss when a restarted process receives partial
 history. Acknowledge those evictions and discard local state. Nondeterminism
 and workflow activation failures still fail the replay check.
+
+### Standalone target RPC comparison
+
+The standalone eval keeps the SDK client, matching, history and workers live.
+Only the six final standalone operation RPCs are sent to a recording gRPC
+server. Compare the full request including deduplication ID, per-operation
+reason and identity. Delete returns NotFound, which counts as success.
+Terminate and cancel return FailedPrecondition, which counts as one failure
+without retries. The recorder does not verify actual persistence of standalone
+operations. End-to-end testing still needs a frontend with those APIs.
