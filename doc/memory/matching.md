@@ -266,3 +266,7 @@ cap by at least one member. Failed builds and failed initialization must free ad
 manager's start method only signals background tasks and must not reenter the map. Recheck the
 route after propagation delay and retain ownership on lookup failure. A concrete partition manager,
 membership scheduling and RPC dispatch still need to use this registry.
+
+After deployment routing, apply build_id_route for legacy task directives. Compatibility sets
+spool on the default queue. A build ID redirect changes only the dispatch queue. Forwarded
+requests take the source partition's destination and cannot spool again.
