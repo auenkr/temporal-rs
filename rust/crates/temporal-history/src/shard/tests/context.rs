@@ -136,7 +136,8 @@ async fn unknown_result_renews_the_range() {
         assert_eq!(shard.range_id(), RANGE + 2);
         assert_eq!(host.store.range_id(SHARD), RANGE + 2);
         let watermark = shard.queue_exclusive_high_read_watermark(Category::TRANSFER);
-        assert_eq!(watermark, Key::immediate((RANGE + 2) << BITS));
+        let next = ((RANGE + 2) << BITS) + i64::from(second.is_ok());
+        assert_eq!(watermark, Key::immediate(next));
         assert_eq!(host.engines.all().len(), 1, "the engine stays");
 
         shard
