@@ -135,3 +135,5 @@ From `temporal-client`, details in [client.md](client.md):
 
 - `tests/interop.rs` is ignored in a plain `cargo test`. `client-interop.yml` runs it.
 - Tested with one cluster only. Clients of remote clusters wait for the multi-cluster evals.
+
+Nexus differential exception: a literal JSON null 201 response panics in the Go oracle (see chasm.md). The comparison covers a null token instead.

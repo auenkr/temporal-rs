@@ -383,7 +383,7 @@ func rustResponses() map[string]*rustResponse {
 		"started in wrong state":   rustReply(201, `{"token": "token", "state": "succeeded", "message": "why"}`),
 		"started as text":          rustReply(201, `x`, "Content-Type", "text/plain"),
 		"started with parameters":  rustReply(201, `{"token": "token", "state": "running"}`, "Content-Type", "Application/JSON; charset=utf-8"),
-		"started as null":          rustReply(201, `null`),
+		"started with null token":  rustReply(201, `{"token": null, "state": "running"}`),
 		"invalid link":             rustReply(201, `{"token": "token", "state": "running", "message": "m"}`, "Nexus-Link", "no", "Nexus-Link", `<a>; type="b"`),
 		"link without type":        rustReply(200, `1`, "Nexus-Link", "<http://a>; x=y"),
 		"json result":              rustReply(200, `{"a": 1}`, "Nexus-Link", link, "Content-Length", "8"),

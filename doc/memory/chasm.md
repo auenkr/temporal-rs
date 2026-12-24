@@ -234,3 +234,8 @@ package `chasm/lib/rusttest`.
 Not ported: the commands that schedule and cancel operations, loading the arguments of an
 operation from its scheduled event, completions for callbacks, the Nexus service of the
 system endpoint, and time skipping settings. History does not use the library yet.
+
+Run 51574290997 panicked in the pinned Go nexusrpc.newUnexpectedResponseError
+when a 201 JSON body was literal null. Decoding into **Failure succeeds with
+a nil pointer which Go dereferences. Compare a null token inside a running
+operation instead. Literal null has no Go outcome to compare.
