@@ -152,6 +152,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
+		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
@@ -192,6 +195,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
+		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
+	}
 	if err != nil {
 		return nil, err
 	}

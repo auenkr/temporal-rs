@@ -690,3 +690,18 @@ After matching identity, validate Scheduled and attempt. callback.backoff
 requires BackingOff and the same attempt. A validated task is not permission
 to dispatch. Keep all callback writes blocked until transaction close and
 outbound queue handling support them. Unknown children stay opaque.
+
+Expanded handoff run 51514223294, job 159202604384, commit c682823 passed
+ten completions and one restart sequence per selection. Rust and Go stored
+one root with type ID 2918170192 and both transition counts 1. Protobuf
+metadata matched across creators and mutations. Shard 3 ranges 3→4→5 saw
+Go start, Rust close, Go reload. Ranges 6→7→8 saw Rust start, Go close,
+Rust reload. Each mutation advanced next event ID 3→6. Direct paginated
+rereads verified all five events and decoded the completion result.
+
+callback_handoff uses a separate dynamic config allowing only the harness
+receiver on 127.0.0.1:18988. Go starts the workflow with a Nexus callback,
+Rust reads the exact run and rejects a signal before any write, then Go
+finishes the workflow and delivers the callback. The harness checks payload,
+state, persisted callback success and a post-delivery reload. The default
+production matrix retains its original dynamic config and scenario set.
