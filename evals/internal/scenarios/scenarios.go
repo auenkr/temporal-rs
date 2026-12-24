@@ -191,7 +191,7 @@ func workflowActivity(ctx context.Context, e *Env) error {
 		return err
 	}
 	for _, check := range []struct {
-		kind enumspb.EventType
+		kind  enumspb.EventType
 		count int
 	}{
 		{enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 1},

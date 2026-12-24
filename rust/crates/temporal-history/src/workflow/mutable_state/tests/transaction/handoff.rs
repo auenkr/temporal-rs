@@ -112,8 +112,10 @@ fn creates_root_once_and_respects_transition_settings() {
 #[test]
 #[ignore = "Go callback lifecycle from evals/history/handoff"]
 fn go_callback_handoff() {
-    use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{BackoffTask, CallbackStatus::*};
     use crate::workflow::mutable_state::callbacks::Validation;
+    use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{
+        BackoffTask, CallbackStatus::*,
+    };
 
     let prefix = std::env::var("HANDOFF_ROOT").unwrap();
     let read = |name: &str| std::fs::read(format!("{prefix}.{name}")).unwrap();
@@ -126,37 +128,73 @@ fn go_callback_handoff() {
         ("succeeded", Succeeded, 2),
     ] {
         let wire = pb::WorkflowMutableState::decode(read(stage).as_slice()).unwrap();
-        let nodes = wire.chasm_nodes.into_iter().map(|(path, node)| {
-            (path, ChasmNode {
-                metadata: Stored::new(node.metadata.unwrap()),
-                data: node.data.map(DataBlob::try_from).transpose().unwrap(),
+        let nodes = wire
+            .chasm_nodes
+            .into_iter()
+            .map(|(path, node)| {
+                (
+                    path,
+                    ChasmNode {
+                        metadata: Stored::new(node.metadata.unwrap()),
+                        data: node.data.map(DataBlob::try_from).transpose().unwrap(),
+                    },
+                )
             })
-        }).collect();
+            .collect();
         let mut state = load(nodes);
         let cb = state.workflow_callback("req-1-0").unwrap().unwrap();
         assert_eq!((cb.status, cb.attempt), (status as i32, attempt));
-        assert_eq!(state.validate_callback_backoff("req-1-0", &BackoffTask { attempt }).unwrap(), status == BackingOff);
+        assert_eq!(
+            state
+                .validate_callback_backoff("req-1-0", &BackoffTask { attempt })
+                .unwrap(),
+            status == BackingOff
+        );
         if status == Scheduled {
-            let task = pb::ChasmTaskInfo::decode(read(&format!("{stage}.task")).as_slice()).unwrap();
-            assert_eq!(state.validate_callback_invocation(&task).unwrap(), Validation::Current);
+            let task =
+                pb::ChasmTaskInfo::decode(read(&format!("{stage}.task")).as_slice()).unwrap();
+            assert_eq!(
+                state.validate_callback_invocation(&task).unwrap(),
+                Validation::Current
+            );
             let mut stale = task.clone();
             stale.task_versioned_transition_offset += 1;
-            assert_eq!(state.validate_callback_invocation(&stale).unwrap(), Validation::Missing);
+            assert_eq!(
+                state.validate_callback_invocation(&stale).unwrap(),
+                Validation::Missing
+            );
             let mut legacy = task;
             legacy.task_versioned_transition = None;
-            assert_eq!(state.validate_callback_invocation(&legacy).unwrap(), Validation::Current);
+            assert_eq!(
+                state.validate_callback_invocation(&legacy).unwrap(),
+                Validation::Current
+            );
         }
         if stage != "scheduled" {
-            assert_ne!(state.validate_callback_invocation(&first).unwrap(), Validation::Current);
+            assert_ne!(
+                state.validate_callback_invocation(&first).unwrap(),
+                Validation::Current
+            );
         }
-        assert!(matches!(state.close_transaction_as_mutation(Active, None), Err(Error::NotPorted(_))));
+        assert!(matches!(
+            state.close_transaction_as_mutation(Active, None),
+            Err(Error::NotPorted(_))
+        ));
         let result = pb::WorkflowMutableState {
-            chasm_nodes: state.to_record().chasm_nodes.into_iter().map(|(path, node)| {
-                (path, pb::ChasmNode {
-                    metadata: Some(node.metadata.into_message()),
-                    data: node.data.map(Into::into),
+            chasm_nodes: state
+                .to_record()
+                .chasm_nodes
+                .into_iter()
+                .map(|(path, node)| {
+                    (
+                        path,
+                        pb::ChasmNode {
+                            metadata: Some(node.metadata.into_message()),
+                            data: node.data.map(Into::into),
+                        },
+                    )
                 })
-            }).collect(),
+                .collect(),
             ..Default::default()
         };
         std::fs::write(format!("{prefix}.{stage}.rust"), result.encode_to_vec()).unwrap();
