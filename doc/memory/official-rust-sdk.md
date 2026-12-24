@@ -30,3 +30,15 @@ TLS, cloud authentication, activities, updates, or histories produced by a diffe
   temporal-server/src/services/worker.rs. It implements Go-compatible system worker polling,
   deadlines, retries and history paging. Switching those semantics requires system workflow
   replay coverage. No service listener, address, or server routing changed for this comparison.
+
+## Actions evidence
+
+[Focused run 51662461112](https://github.com/auenkr/temporal-rs/actions/runs/51662461112)
+on `3d10e1f8` and [combined Frontend run 51662621709](https://github.com/auenkr/temporal-rs/actions/runs/51662621709)
+on `546f64a3` each passed one iteration per Frontend. All four executions reported the
+duplicate run ID match, NotFound, query 3, result 7 and successful replay. No endpoint or
+error translation adjustment was needed. These are correctness checks only.
+
+[CI 51662369045](https://github.com/auenkr/temporal-rs/actions/runs/51662369045)
+passed the check job and standard eight-way matrix on `3d10e1f8`. The optional application
+runs in the focused workflow only.
