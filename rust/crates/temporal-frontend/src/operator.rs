@@ -158,9 +158,14 @@ fn allocate(
 
 #[tonic::async_trait]
 impl OperatorService for Operator {
-    async fn describe_namespace_restore(&self, request: Request<DescribeNamespaceRestoreRequest>) -> Result<Response<DescribeNamespaceRestoreResponse>, Status> {
+    async fn describe_namespace_restore(
+        &self,
+        request: Request<DescribeNamespaceRestoreRequest>,
+    ) -> Result<Response<DescribeNamespaceRestoreResponse>, Status> {
         let (context, request) = Context::split(request);
-        self.restore_status(context, request).await.map(Response::new)
+        self.restore_status(context, request)
+            .await
+            .map(Response::new)
     }
 
     async fn list_clusters(

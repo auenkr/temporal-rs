@@ -236,7 +236,9 @@ impl WorkflowHandler {
         &self.polls.tasks
     }
 
-    pub(crate) fn namespace_registry(&self) -> &Registry { &self.registry }
+    pub(crate) fn namespace_registry(&self) -> &Registry {
+        &self.registry
+    }
 
     pub fn stores(&self) -> &Stores {
         &self.stores
