@@ -220,9 +220,7 @@ impl Shared {
         }
         if activities {
             for _ in 0..self.config.activity_pollers {
-                let poller = self
-                    .clone()
-                    .poll_activities(stop.clone(), give_up.clone());
+                let poller = self.clone().poll_activities(stop.clone(), give_up.clone());
                 pollers.spawn(poller);
             }
         }
