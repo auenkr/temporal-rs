@@ -175,7 +175,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
 			continue
 		}
-		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "query") && scenario.Name != focus {
 			continue
 		}
 		n := iterations
