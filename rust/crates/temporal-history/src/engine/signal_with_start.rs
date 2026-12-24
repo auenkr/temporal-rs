@@ -50,7 +50,15 @@ fn current_record(state: &MutableState) -> CurrentWorkflowConditionFailed {
         request_ids: execution
             .request_ids
             .iter()
-            .map(|(id, info)| (id.clone(), info.clone()))
+            .map(|(id, info)| {
+                let info = RequestIdInfo {
+                    event_type: info.event_type,
+                    event_id: info.event_id,
+                    attach_time: info.attach_time,
+                    buffered_event_position: info.buffered_event_position,
+                };
+                (id.clone(), info)
+            })
             .collect(),
         run_id: execution.run_id.clone(),
         first_execution_run_id: execution.first_execution_run_id.clone(),
