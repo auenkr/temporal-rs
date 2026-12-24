@@ -1,6 +1,8 @@
 //! The Temporal matching service, interchangeable with `go/service/matching`.
 //!
 //! The design, and the rules that keep tasks from getting lost, are in `doc/memory/matching.md`.
+// Older workers and nodes still use the deprecated fields.
+#![allow(deprecated)]
 
 pub mod backlog;
 pub mod backlog_age;

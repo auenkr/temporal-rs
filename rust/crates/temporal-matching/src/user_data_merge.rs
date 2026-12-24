@@ -340,7 +340,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn everything_else_comes_from_the_base() {
         let full = |name: &str, ramp_percentage: f32, wall_clock| {
             let mut data = user_data(&[(name, deployment(Some(routing(1, name)), &[]))]);

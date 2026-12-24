@@ -186,7 +186,7 @@ fn draining() -> PartitionScaleManagerSettings {
 fn parts(
     settings: PartitionScaleManagerSettings,
     scaler: impl PartitionScaler + 'static,
-    metrics: &Capture,
+    metrics: &Arc<Capture>,
     time: Arc<dyn TimeSource>,
 ) -> ScaleManagerParts {
     let family = TaskQueueFamily::unchecked("nsid", "tq");
@@ -866,7 +866,7 @@ async fn background() {
         ..settings()
     };
     let scaler = SharedScaler::default();
-    let (host, metrics) = (Arc::new(TestHost::default()), Capture::default());
+    let (host, metrics) = (Arc::new(TestHost::default()), Arc::new(Capture::default()));
     host.set_partitions([(500, false); 4]);
     let metrics = Arc::new(metrics);
     let parts = parts(settings, scaler.clone(), &metrics, TokioTime::started_now());
