@@ -12,7 +12,7 @@ use temporalio_common::{
                 WorkflowActivation, remove_from_cache::EvictionReason,
                 workflow_activation_job::Variant as Job,
             },
-            workflow_commands::{CancelTimer, StartTimer, workflow_command::Variant as Command},
+            workflow_commands::{CancelTimer, RequestCancelActivity, StartTimer, workflow_command::Variant as Command},
             workflow_completion::WorkflowActivationCompletion,
         },
         temporal::api::history::v1::History,
@@ -46,6 +46,8 @@ fn config(namespace: &str, queue: &str) -> anyhow::Result<WorkerConfig> {
 #[derive(Default)]
 struct Reservations {
     timers: HashMap<String, u32>,
+    activities: HashMap<String, u32>,
+    queue: String,
     initialized: bool,
 }
 
@@ -58,6 +60,16 @@ impl Reservations {
         let mut commands = Vec::new();
         for job in activation.jobs {
             match job.variant.context("missing activation job")? {
+                Job::InitializeWorkflow(start) if crate::batch::NAMES.contains(&start.workflow_type.as_str()) => {
+                    let seq = activation.history_length.checked_add(2).context("activity ID overflow")?;
+                    commands.push(crate::batch::schedule(start, seq, &self.queue)?);
+                    self.activities.insert(id.clone(), seq);
+                    self.initialized = true;
+                }
+                Job::ResolveActivity(activity) => {
+                    ensure!(self.activities.remove(&id) == Some(activity.seq), "unexpected batch activity");
+                    commands.extend(crate::batch::resolve(activity)?);
+                }
                 Job::InitializeWorkflow(start) => {
                     ensure!(
                         start.workflow_type == WORKFLOW,
@@ -89,6 +101,9 @@ impl Reservations {
                     );
                     commands.push(Command::CompleteWorkflowExecution(Default::default()));
                 }
+                Job::CancelWorkflow(_) if self.activities.contains_key(&id) => {
+                    commands.push(Command::RequestCancelActivity(RequestCancelActivity {seq: self.activities[&id]}));
+                }
                 Job::CancelWorkflow(_) => {
                     let seq = self
                         .timers
@@ -99,6 +114,7 @@ impl Reservations {
                 }
                 Job::RemoveFromCache(remove) => {
                     self.timers.remove(&id);
+                    self.activities.remove(&id);
                     ensure!(
                         matches!(
                             remove.reason(),
@@ -117,8 +133,8 @@ impl Reservations {
     }
 }
 
-async fn poll(worker: &Worker, replay: bool) -> anyhow::Result<()> {
-    let mut state = Reservations::default();
+async fn poll(worker: &Worker, replay: bool, queue: &str) -> anyhow::Result<()> {
+    let mut state = Reservations {queue: queue.to_owned(), ..Default::default()};
     loop {
         match worker.poll_workflow_activation().await {
             Ok(activation) => {
@@ -139,12 +155,19 @@ async fn poll(worker: &Worker, replay: bool) -> anyhow::Result<()> {
 
 pub async fn replay(bytes: &[u8]) -> anyhow::Result<()> {
     let history = History::decode(bytes)?;
+    let queue = history.events.iter().find_map(|event| {
+        use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
+        match event.attributes.as_ref()? {
+            Attributes::WorkflowExecutionStartedEventAttributes(start) => Some(start.task_queue.as_ref()?.name.clone()),
+            _ => None,
+        }
+    }).context("missing workflow task queue")?;
     let input = HistoryForReplay::new(history, "reservation");
     let worker = init_replay_worker(ReplayWorkerInput::new(
-        config("replay", "reservation")?,
+        config("replay", &queue)?,
         futures::stream::iter([input]),
     ))?;
-    poll(&worker, true).await?;
+    poll(&worker, true, &queue).await?;
     worker.finalize_shutdown().await;
     Ok(())
 }
@@ -159,7 +182,7 @@ pub async fn run(
     let worker = init_worker(&runtime, config(namespace, queue)?, connection)?;
     worker.validate().await?;
     {
-        let polling = poll(&worker, false);
+        let polling = poll(&worker, false, queue);
         tokio::pin!(polling);
         tokio::select! {
             result = &mut polling => result?,
