@@ -2,6 +2,18 @@ name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
     inputs:
+      keep_go_frontend:
+        description: Swap only History in the Nexus takeover comparison
+        type: boolean
+        default: false
+      keep_go_history:
+        description: Swap only Frontend in the Nexus takeover comparison
+        type: boolean
+        default: false
+      nexus_chasm:
+        description: Require Go-issued CHASM workflow callback tokens
+        type: boolean
+        default: false
       nexus_history:
         description: Compare Go and Rust HTTP completions across a History takeover
         type: boolean
@@ -112,6 +124,7 @@ jobs:
           DBNAME: temporal_namespace
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
+          DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
       - name: Compare HTTP completions after swapping Frontend and History
         if: matrix.peers == 'go' && inputs.nexus_history
@@ -121,6 +134,9 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
           NEXUS_HISTORY_SWAP: "true"
+          KEEP_GO_HISTORY: ${{ inputs.keep_go_history }}
+          KEEP_GO_FRONTEND: ${{ inputs.keep_go_frontend }}
+          DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
         if: inputs.global_restore

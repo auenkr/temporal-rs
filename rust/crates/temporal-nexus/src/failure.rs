@@ -196,7 +196,7 @@ impl NexusFailure {
     }
 
     /// `UnwrapFailure`.
-    pub(crate) fn unwrapped(&self) -> &Self {
+    pub fn unwrapped(&self) -> &Self {
         match &self.cause {
             Some(cause) if self.metadata(UNWRAP_ERROR) == "true" => cause,
             _ => self,

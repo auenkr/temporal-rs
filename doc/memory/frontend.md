@@ -975,3 +975,44 @@ existing gRPC address. Duplicate start preserved the run ID, missing
 query returned NotFound, query returned 3, result was 7 and replay
 passed. M4 also passed 51662461112 independently. No server correction
 was indicated by these cases. This does not test Nexus over the SDK.
+
+### Workflow CHASM callbacks
+
+On wip/m5-chasm-joint, dispatch namespace-smoke.yml with nexus_chasm=true
+to require a component reference in every Go-issued token. Add
+nexus_history=true to transfer pending operations to Rust History too.
+The HTTP receiver unwraps the operation failure and coerces canceled
+failures to CanceledFailureInfo. Absent start and close times stay unset
+on the CHASM RPC. The HSM RPC retains its existing timestamp semantics.
+
+CHASM duplicates carry the workflow ID in the 404 response. Compare
+each ID to its own fixture before comparing all remaining response bytes.
+Go History passed 51666980473 on 75c838b5. Rust History originally
+returned "component not found" in 51666568174. With M1 176e76c6 the
+joint takeover passed 51667408069 on a81e046e. This covers workflow
+components, not standalone operations or conversion after a migration
+between HSM and CHASM while an operation is pending.
+
+### Combined HistoryV2 and CHASM HTTP verification
+
+The HTTP integration at d9066e7c is based on M1's 48353f37. Use
+namespace-smoke.yml with nexus_history=true. The harness issues paired
+Go callbacks before takeover, retains their original header tokens,
+and compares both scoped and unscoped endpoints. Workflow duplicates
+return 404. Standalone duplicates return HTTP 400 with "bad request"
+because the underlying RPC returns FailedPrecondition. Require the
+original success, failure or cancellation to remain after a Go History
+restart. Read workflow events and standalone outcomes, including the
+exact standalone run ID and the current execution.
+
+| Candidate Frontend | Candidate History | HSM workflows | CHASM workflows |
+| --- | --- | --- | --- |
+| Rust | Go | 51676500344 | 51676500334 |
+| Rust | Rust | 51676500378 | 51676500428 |
+| Go | Rust | 51677264520 | 51677264544 |
+
+All six runs passed. Each uses Go/Go as its control and also tests
+standalone roots. For CHASM workflow tokens set nexus_chasm=true.
+Use keep_go_history=true to replace only Frontend, or keep_go_frontend=true
+to replace only History. The last row uses the harness-only change at
+7b822d9b. All rows have identical Rust code. Setup requires Go scheduling.

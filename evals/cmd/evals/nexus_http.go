@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -94,9 +95,12 @@ func prepareHTTPCompletions(ctx context.Context, ns string) ([]httpCompletion, e
 	defer c.Close()
 	var pending []httpCompletion
 	for _, state := range []string{"succeeded", "succeeded", "failed", "failed", "canceled", "canceled"} {
-		run, token, _, err := scenarios.StartNexusCompletion(ctx, c, ns, false)
+		run, token, completion, err := scenarios.StartNexusCompletion(ctx, c, ns, false)
 		if err != nil {
 			return nil, err
+		}
+		if strings.HasSuffix(os.Getenv("DYNAMIC_CONFIG"), "nexus-chasm.yaml") && len(completion.GetComponentRef()) == 0 {
+			return nil, fmt.Errorf("expected CHASM callback for %s", state)
 		}
 		pending = append(pending, httpCompletion{state, run, token})
 		// The endpoint table is also used by the exact Operator list comparison.
@@ -164,48 +168,65 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 			return nil, err
 		}
 		fmt.Printf("Nexus callback %s %d %q\n", trial.path, resp.StatusCode, body)
-		results = append(results, recordNexusHTTP(resp, body))
+		result := recordNexusHTTP(resp, body)
+		if index == 3 && strings.HasSuffix(os.Getenv("DYNAMIC_CONFIG"), "nexus-chasm.yaml") {
+			// Each side completes a different workflow. Require its own ID in
+			// History's duplicate error before comparing the remaining bytes.
+			const prefix = "workflow not found for ID: "
+			if !strings.Contains(result.Body, prefix+c.run.GetID()+"\"") {
+				return nil, fmt.Errorf("duplicate for %s: %s", c.run.GetID(), body)
+			}
+			result.Body = strings.Replace(result.Body, prefix+c.run.GetID(), prefix+"<workflow>", 1)
+		}
+		results = append(results, result)
 	}
 	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status != 200 || results[3].Status != 404 {
 		return nil, fmt.Errorf("Nexus callback statuses %+v", results)
 	}
+	if err := c.verify(ctx, wf, ns); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string) error {
 	history, err := wf.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: c.run.GetID(), RunId: c.run.GetRunID()},
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	count := 0
 	for _, event := range history.GetHistory().GetEvents() {
 		if attrs := event.GetNexusOperationFailedEventAttributes(); attrs != nil {
 			count++
 			if c.state != "failed" || attrs.Failure.GetCause().GetMessage() != "operation failed" {
-				return nil, fmt.Errorf("unexpected failure: %v", attrs)
+				return fmt.Errorf("unexpected failure: %v", attrs)
 			}
 		}
 		if attrs := event.GetNexusOperationCanceledEventAttributes(); attrs != nil {
 			count++
 			cause := attrs.Failure.GetCause()
 			if c.state != "canceled" || cause.GetMessage() != "operation canceled" || cause.GetCanceledFailureInfo() == nil {
-				return nil, fmt.Errorf("unexpected cancellation: %v", attrs)
+				return fmt.Errorf("unexpected cancellation: %v", attrs)
 			}
 		}
 		if attrs := event.GetNexusOperationCompletedEventAttributes(); attrs != nil {
 			count++
 			want := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"delivered"`)}
 			if c.state != "succeeded" || !proto.Equal(attrs.Result, want) {
-				return nil, fmt.Errorf("unexpected HTTP completion payload %v", attrs.Result)
+				return fmt.Errorf("unexpected HTTP completion payload %v", attrs.Result)
 			}
 		}
 	}
 	if count != 1 {
-		return nil, fmt.Errorf("expected exactly one Nexus completion, got %d", count)
+		return fmt.Errorf("expected exactly one Nexus completion, got %d", count)
 	}
-	return results, nil
+	return nil
 }
 
-// Issue both tokens with Go and keep the databases and workflow runs intact
-// while replacing History and Frontend with their production Rust binaries.
+// Issue paired tokens with Go and keep the same databases while replacing
+// Frontend, History or both with their production Rust binaries.
 func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	ns := "http-" + uuid.NewString()
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress})
@@ -227,11 +248,27 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+	standalone, err := prepareStandaloneHTTP(ctx, ns)
+	if err != nil {
 		return err
 	}
-	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
-		return err
+	if err := standalone.complete(ctx, ns, 0); err != nil {
+		return fmt.Errorf("Go standalone: %w", err)
+	}
+	swapHistory := os.Getenv("KEEP_GO_HISTORY") != "true"
+	swapFrontend := os.Getenv("KEEP_GO_FRONTEND") != "true"
+	if !swapHistory && !swapFrontend {
+		return fmt.Errorf("Nexus comparison must replace at least one service")
+	}
+	if swapHistory {
+		if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+			return err
+		}
+	}
+	if swapFrontend {
+		if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
+			return err
+		}
 	}
 	reconnected, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
 	if err != nil {
@@ -240,7 +277,7 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	defer reconnected.Close()
 	// Health can precede membership bootstrap. Probe a read on this exact run
 	// before submitting a callback whose duplicate status is under test.
-	if err := awaitRestore(ctx, "Rust Frontend reached the new History owner", func(ctx context.Context) error {
+	if err := awaitRestore(ctx, "Frontend reached the History owner", func(ctx context.Context) error {
 		_, err := reconnected.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: pending[1].run.GetID(), RunId: pending[1].run.GetRunID()},
 		})
@@ -257,6 +294,26 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 			return fmt.Errorf("HTTP completion %d Go %+v Rust %+v", i, want[i], got[i])
 		}
 	}
-	fmt.Println("Rust Frontend and History completed the Go-issued callback exactly once")
+	if err := standalone.complete(ctx, ns, 1); err != nil {
+		return fmt.Errorf("Rust standalone: %w", err)
+	}
+	if swapFrontend {
+		if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+			return err
+		}
+	}
+	// Reload from storage even when Go handled both sets of History calls.
+	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	for _, op := range pending {
+		if err := op.verify(ctx, wf, ns); err != nil {
+			return fmt.Errorf("Go reread of %s: %w", op.state, err)
+		}
+	}
+	if err := standalone.verify(ctx, wf, ns); err != nil {
+		return err
+	}
+	fmt.Printf("Go reloaded all workflow and standalone outcomes after HTTP callbacks, Rust Frontend=%v History=%v\n", swapFrontend, swapHistory)
 	return nil
 }

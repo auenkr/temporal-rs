@@ -23,11 +23,15 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
 
-func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus) (*historyservice.CompleteNexusOperationChasmRequest, error) {
-	return standaloneWithCallbacks(ctx, env, state, nil)
+// StartStandaloneHTTP keeps the original Go-issued callback header alongside
+// the expected result used by the direct History comparison.
+func StartStandaloneHTTP(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus) (string, *historyservice.CompleteNexusOperationChasmRequest, error) {
+	var raw string
+	req, err := standaloneRequest(ctx, env, state, &raw, nil)
+	return raw, req, err
 }
 
-func standaloneWithCallbacks(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callbacks []*commonpb.Callback) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus, callback *string, callbacks []*commonpb.Callback) (*historyservice.CompleteNexusOperationChasmRequest, error) {
 	id := uuid.NewString()
 	queue := "standalone-" + id
 	w, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
@@ -87,6 +91,9 @@ func standaloneWithCallbacks(ctx context.Context, env *Env, state enumspb.NexusO
 		}
 		req.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Failure{Failure: failure}
 	}
+	if callback != nil {
+		*callback = raw
+	}
 	return req, nil
 }
 
@@ -131,7 +138,7 @@ func standaloneScenario(name, frontend, history string) Scenario {
 			if receiver != nil {
 				callbacks = receiver.callbacks(state)
 			}
-			req, err := standaloneWithCallbacks(ctx, env, state, callbacks)
+			req, err := standaloneRequest(ctx, env, state, nil, callbacks)
 			if err != nil {
 				return fmt.Errorf("standalone setup: %w", err)
 			}
