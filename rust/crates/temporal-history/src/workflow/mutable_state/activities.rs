@@ -733,7 +733,8 @@ impl MutableState {
         })?;
         // Go clears heartbeats after the nested retry update has accounted for its size.
         if reset_heartbeats {
-            self.pending.change_and_sync_activity(scheduled_event_id, clear_heartbeat)?;
+            self.pending
+                .change_and_sync_activity(scheduled_event_id, clear_heartbeat)?;
         }
         Ok(())
     }

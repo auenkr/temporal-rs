@@ -432,21 +432,33 @@ impl Differences {
     }
 
     fn task(&mut self, go_category: i32, go: &Blob, category: Category, rust: &Task) {
-        let blob = serialization::serialize(rust).expect("serialized task").data;
+        let blob = serialization::serialize(rust)
+            .expect("serialized task")
+            .data;
         self.compare("category", &go_category, &category.id);
         if go_category != category.id || go.0 == blob {
             return;
         }
         let blob = Blob(blob);
         let decode: fn(&Blob) -> String = match category.id {
-            categories::CATEGORY_ID_TRANSFER => |b| format!("{:#?}", b.decode::<pb::TransferTaskInfo>()),
+            categories::CATEGORY_ID_TRANSFER => {
+                |b| format!("{:#?}", b.decode::<pb::TransferTaskInfo>())
+            }
             categories::CATEGORY_ID_TIMER => |b| format!("{:#?}", b.decode::<pb::TimerTaskInfo>()),
-            categories::CATEGORY_ID_VISIBILITY => |b| format!("{:#?}", b.decode::<pb::VisibilityTaskInfo>()),
-            categories::CATEGORY_ID_REPLICATION => |b| format!("{:#?}", b.decode::<pb::ReplicationTaskInfo>()),
-            categories::CATEGORY_ID_ARCHIVAL => |b| format!("{:#?}", b.decode::<pb::ArchivalTaskInfo>()),
+            categories::CATEGORY_ID_VISIBILITY => {
+                |b| format!("{:#?}", b.decode::<pb::VisibilityTaskInfo>())
+            }
+            categories::CATEGORY_ID_REPLICATION => {
+                |b| format!("{:#?}", b.decode::<pb::ReplicationTaskInfo>())
+            }
+            categories::CATEGORY_ID_ARCHIVAL => {
+                |b| format!("{:#?}", b.decode::<pb::ArchivalTaskInfo>())
+            }
             categories::CATEGORY_ID_OUTBOUND => |b| {
                 let mut info = b.decode::<pb::OutboundTaskInfo>();
-                if let Some(pb::outbound_task_info::TaskDetails::WorkerCommandsTask(task)) = &mut info.task_details {
+                if let Some(pb::outbound_task_info::TaskDetails::WorkerCommandsTask(task)) =
+                    &mut info.task_details
+                {
                     // Go groups activity cancellations by queue while iterating a map.
                     task.commands.sort_by_cached_key(Message::encode_to_vec);
                 }
@@ -457,7 +469,11 @@ impl Differences {
         let (go, rust) = (decode(go), decode(&blob));
         // Go writes fields of a oneof last, so equal tasks can have different bytes.
         let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
-        self.compare(format!("{} task", category.name), &lines(&go), &lines(&rust));
+        self.compare(
+            format!("{} task", category.name),
+            &lines(&go),
+            &lines(&rust),
+        );
     }
 }
 
@@ -552,7 +568,8 @@ impl Replay {
         let mut differences = Differences::default();
         self.shard.now.store(step.now, Ordering::Relaxed);
         let outcome = if let Some(closed) = &step.closed {
-            self.close(step, closed, &mut differences).map(Outcome::from)
+            self.close(step, closed, &mut differences)
+                .map(Outcome::from)
         } else {
             self.apply(step)
         };
@@ -623,7 +640,9 @@ impl Replay {
         let mut assigned = Vec::new();
         for (category, tasks) in tasks {
             for mut task in tasks {
-                let Some((index, go)) = go_tasks.next() else { break };
+                let Some((index, go)) = go_tasks.next() else {
+                    break;
+                };
                 let blob = if sync.contains_key(&index) {
                     blobs.next().unwrap().1
                 } else {
@@ -642,8 +661,16 @@ impl Replay {
         self.state.record_task_keys(&assigned);
         self.state.add_history_size(go.history_size);
 
-        out.compare("update condition", &go.expected, &self.state.update_condition());
-        compare_records(&from_proto(go.record.decode()), &self.state.to_record(), out);
+        out.compare(
+            "update condition",
+            &go.expected,
+            &self.state.update_condition(),
+        );
+        compare_records(
+            &from_proto(go.record.decode()),
+            &self.state.to_record(),
+            out,
+        );
         Ok(())
     }
 
@@ -1063,11 +1090,17 @@ fn load(details: &[pb::NamespaceDetail], is_global: bool) -> Vec<Arc<Namespace>>
     details.iter().map(namespace).map(Arc::new).collect()
 }
 
-fn compare_info(go: &pb::WorkflowExecutionInfo, rust: &pb::WorkflowExecutionInfo, out: &mut Differences) {
+fn compare_info(
+    go: &pb::WorkflowExecutionInfo,
+    rust: &pb::WorkflowExecutionInfo,
+    out: &mut Differences,
+) {
     let normalize = |info: &pb::WorkflowExecutionInfo| {
         let mut info = info.clone();
         for batch in &mut info.sub_state_machine_tombstone_batches {
-            batch.state_machine_tombstones.sort_by_cached_key(Message::encode_to_vec);
+            batch
+                .state_machine_tombstones
+                .sort_by_cached_key(Message::encode_to_vec);
         }
         info
     };
@@ -1092,16 +1125,40 @@ fn compare_mutation(go: &Closed, rust: &WorkflowMutation, out: &mut Differences)
     out.map("signals", &go.signals, &rust.upsert_signal_infos);
     let requested = &rust.upsert_signal_requested_ids;
     out.compare("signal requests", &go.requested, requested);
-    out.compare("deleted activities", &go.deleted_activities, &rust.delete_activity_infos);
-    out.compare("deleted timers", &go.deleted_timers, &rust.delete_timer_infos);
-    out.compare("deleted children", &go.deleted_children, &rust.delete_child_execution_infos);
-    out.compare("deleted cancels", &go.deleted_cancels, &rust.delete_request_cancel_infos);
-    out.compare("deleted signals", &go.deleted_signals, &rust.delete_signal_infos);
+    out.compare(
+        "deleted activities",
+        &go.deleted_activities,
+        &rust.delete_activity_infos,
+    );
+    out.compare(
+        "deleted timers",
+        &go.deleted_timers,
+        &rust.delete_timer_infos,
+    );
+    out.compare(
+        "deleted children",
+        &go.deleted_children,
+        &rust.delete_child_execution_infos,
+    );
+    out.compare(
+        "deleted cancels",
+        &go.deleted_cancels,
+        &rust.delete_request_cancel_infos,
+    );
+    out.compare(
+        "deleted signals",
+        &go.deleted_signals,
+        &rust.delete_signal_infos,
+    );
     let requested = &rust.delete_signal_requested_ids;
     out.compare("deleted signal requests", &go.deleted_requested, requested);
 
     out.blobs("buffered events", &go.buffered, &rust.new_buffered_events);
-    out.compare("clear buffer", &go.clear_buffered, &rust.clear_buffered_events);
+    out.compare(
+        "clear buffer",
+        &go.clear_buffered,
+        &rust.clear_buffered_events,
+    );
     let mut deleted = Vec::new();
     for (category, keys) in &rust.best_effort_delete_tasks {
         deleted.extend(keys.iter().map(|key: &Key| TaskKey {
@@ -1141,15 +1198,17 @@ fn compare_batches(go: &[Batch], rust: &[WorkflowEvents], out: &mut Differences)
         let token = go.token.clone().map_or_else(Vec::new, |token| token.0);
         out.compare("branch token", &token, &rust.branch_token);
         let transactions = (rust.prev_transaction_id, rust.transaction_id);
-        out.compare("transactions", &(go.previous, go.transaction), &transactions);
+        out.compare(
+            "transactions",
+            &(go.previous, go.transaction),
+            &transactions,
+        );
         out.blobs("batch events", &go.events, &rust.events);
     }
 }
 
 fn from_proto(record: pb::WorkflowMutableState) -> WorkflowMutableState {
-    fn stored<K: Ord, M>(
-        items: BTreeMap<K, M>,
-    ) -> BTreeMap<K, Stored<M>> {
+    fn stored<K: Ord, M>(items: BTreeMap<K, M>) -> BTreeMap<K, Stored<M>> {
         let items = items.into_iter();
         items.map(|(key, item)| (key, Stored::new(item))).collect()
     }
@@ -1165,28 +1224,56 @@ fn from_proto(record: pb::WorkflowMutableState) -> WorkflowMutableState {
         execution_info: Stored::new(record.execution_info.unwrap()),
         execution_state: Stored::new(record.execution_state.unwrap()),
         next_event_id: record.next_event_id,
-        buffered_events: record.buffered_events.into_iter().map(Stored::new).collect(),
+        buffered_events: record
+            .buffered_events
+            .into_iter()
+            .map(Stored::new)
+            .collect(),
         checksum: record.checksum,
     }
 }
 
-fn compare_records(
-    go: &WorkflowMutableState,
-    rust: &WorkflowMutableState,
-    out: &mut Differences,
-) {
+fn compare_records(go: &WorkflowMutableState, rust: &WorkflowMutableState, out: &mut Differences) {
     compare_info(&go.execution_info, &rust.execution_info, out);
-    out.compare("record: execution state", &go.execution_state, &rust.execution_state);
-    out.compare("record: next event ID", &go.next_event_id, &rust.next_event_id);
+    out.compare(
+        "record: execution state",
+        &go.execution_state,
+        &rust.execution_state,
+    );
+    out.compare(
+        "record: next event ID",
+        &go.next_event_id,
+        &rust.next_event_id,
+    );
     out.compare("record: checksum", &go.checksum, &rust.checksum);
-    out.compare("record: activities", &go.activity_infos, &rust.activity_infos);
+    out.compare(
+        "record: activities",
+        &go.activity_infos,
+        &rust.activity_infos,
+    );
     out.compare("record: timers", &go.timer_infos, &rust.timer_infos);
-    out.compare("record: children", &go.child_execution_infos, &rust.child_execution_infos);
-    out.compare("record: cancels", &go.request_cancel_infos, &rust.request_cancel_infos);
+    out.compare(
+        "record: children",
+        &go.child_execution_infos,
+        &rust.child_execution_infos,
+    );
+    out.compare(
+        "record: cancels",
+        &go.request_cancel_infos,
+        &rust.request_cancel_infos,
+    );
     out.compare("record: signals", &go.signal_infos, &rust.signal_infos);
     let requested = &rust.signal_requested_ids;
-    out.compare("record: signal requests", &go.signal_requested_ids, requested);
-    out.compare("record: buffered events", &go.buffered_events, &rust.buffered_events);
+    out.compare(
+        "record: signal requests",
+        &go.signal_requested_ids,
+        requested,
+    );
+    out.compare(
+        "record: buffered events",
+        &go.buffered_events,
+        &rust.buffered_events,
+    );
 }
 
 /// Returns the first step that differs. Later ones would differ as a consequence.
@@ -1220,12 +1307,11 @@ fn mutable_state_matches_go() {
     let mut mismatches = BTreeMap::<String, usize>::new();
     let mut printed = 0;
     for line in file.lines() {
-        let case: Case = serde_json::from_str(&line.unwrap())
-            .unwrap_or_else(|error| {
-                // The hook does not print it.
-                println!("case {cases}: {error}");
-                panic!("invalid output of the reference program");
-            });
+        let case: Case = serde_json::from_str(&line.unwrap()).unwrap_or_else(|error| {
+            // The hook does not print it.
+            println!("case {cases}: {error}");
+            panic!("invalid output of the reference program");
+        });
         cases += 1;
         let mismatch = replay(&case, &last_panic);
         let compared = mismatch.as_ref().map_or(case.steps.len(), |m| m.0 + 1);
