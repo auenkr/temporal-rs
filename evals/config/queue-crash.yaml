@@ -1,0 +1,10 @@
+# Keep the same checkpoint gates on both implementations and allow a quiet
+# single-workflow shard to publish its acknowledged key within the scenario.
+history.shardUpdateMinInterval:
+  - value: 2s
+history.shardFirstUpdateInterval:
+  - value: 1s
+history.transferProcessorUpdateAckInterval:
+  - value: 1s
+history.shardUpdateMinTasksCompleted:
+  - value: 1

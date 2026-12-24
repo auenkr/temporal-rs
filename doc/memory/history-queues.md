@@ -63,3 +63,9 @@ already deleted the physical task. Direct paginated History reads must return ex
 the five ordered events and one matching completion payload. This exercises process
 death and reacquisition on the same address, with real Go Matching and PostgreSQL.
 It does not model two live hosts partitioned from one another.
+
+Run 51512860925 confirmed Go Matching acceptance, range 1 to 2, stale SQL rejection and
+SDK completion. The final checkpoint did not reach disk within 60 seconds. Go normally
+checkpoints transfer after 30 seconds and gates shard updates for five minutes or 1,000
+tasks. The crash-only fixture shortens both gates on both services, keeping the same
+ownership and acknowledgement checks.

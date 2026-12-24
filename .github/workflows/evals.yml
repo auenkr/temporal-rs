@@ -82,6 +82,7 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           if [ "$EVALS_SCENARIO" = queue_crash ]; then
+            echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/queue-crash.yaml" >> "$GITHUB_ENV"
             python3 ../evals/history/testdata/queuecrash/overlay.py "$RUNNER_TEMP"
             go build -overlay "$RUNNER_TEMP/overlay.json" -o "$GO_SERVER" ./cmd/server
             go build -o "$RUNNER_TEMP/fence" ../evals/history/testdata/queuecrash/fence.go
