@@ -454,7 +454,9 @@ mod tests {
     use temporal_common::metrics::{Capture, RecordedValue};
     use temporal_proto::temporal::server::api::enums::v1::TaskType;
 
-    use super::super::testing::{Pages, TestExecutable, constant, context, key, namespace_task, range};
+    use super::super::testing::{
+        Pages, TestExecutable, constant, context, key, namespace_task, range,
+    };
     use super::super::{DEFAULT_READER_ID, Page, Range};
     use super::*;
     use crate::error::Error;
@@ -609,7 +611,10 @@ mod tests {
                     }
                     let merged = a.merge_with(b);
                     merged.iter().for_each(validate);
-                    assert_eq!(merged.iter().map(|s| pending(s).len()).sum::<usize>(), total);
+                    assert_eq!(
+                        merged.iter().map(|s| pending(s).len()).sum::<usize>(),
+                        total
+                    );
                     if scopes[0].predicate == scopes[1].predicate {
                         assert_eq!(merged.len(), 1);
                     }

@@ -196,10 +196,7 @@ mod tests {
     }
 
     fn scope(min: i64, max: i64, ids: &[&str]) -> Scope {
-        Scope::new(
-            range(min, max),
-            Predicate::namespace(ids.iter().copied()),
-        )
+        Scope::new(range(min, max), Predicate::namespace(ids.iter().copied()))
     }
 
     #[test]

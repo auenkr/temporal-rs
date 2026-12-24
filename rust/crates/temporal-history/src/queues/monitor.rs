@@ -367,7 +367,10 @@ mod tests {
 
         assert_eq!(s.monitor.reader_slices(1), 3);
         s.monitor.remove_reader(1);
-        assert_eq!((s.monitor.reader_slices(1), s.monitor.total_slices()), (0, 50));
+        assert_eq!(
+            (s.monitor.reader_slices(1), s.monitor.total_slices()),
+            (0, 50)
+        );
     }
 
     #[test]

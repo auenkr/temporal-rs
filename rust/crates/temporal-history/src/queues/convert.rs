@@ -122,10 +122,11 @@ pub fn from_proto(state: &pb::QueueState) -> Result<(QueueState, usize)> {
             .scopes
             .iter()
             .map(|s| (s.range.as_ref(), s.predicate.as_ref()));
-        let grouped = reader_state
-            .predicate_groups
-            .iter()
-            .flat_map(|g| g.ranges.iter().map(move |r| (Some(r), g.predicate.as_ref())));
+        let grouped = reader_state.predicate_groups.iter().flat_map(|g| {
+            g.ranges
+                .iter()
+                .map(move |r| (Some(r), g.predicate.as_ref()))
+        });
         for (range, predicate) in plain.chain(grouped) {
             let (scope, resolved) = scope_from_proto(range, predicate, table)?;
             unresolved += usize::from(!resolved);

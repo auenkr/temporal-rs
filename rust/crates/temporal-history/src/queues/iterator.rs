@@ -159,10 +159,7 @@ mod tests {
         iterator.next(&source).await.unwrap();
         let mut again = iterator.restart();
         assert_eq!(again.range(), range(4, 10));
-        assert_eq!(
-            again.next(&source).await.unwrap().unwrap().key(),
-            key(5)
-        );
+        assert_eq!(again.next(&source).await.unwrap().unwrap().key(), key(5));
         let (left, right) = iterator.split(key(7));
         assert_eq!((left.range(), right.range()), (range(4, 7), range(7, 10)));
         assert_eq!(right.merge(left).range(), range(4, 10));
