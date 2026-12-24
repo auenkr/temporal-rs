@@ -55,11 +55,7 @@ struct Write {
 impl Write {
     /// `written` are the tasks of the request. The engine is notified of them if the write may have
     /// taken effect.
-    async fn finish<T>(
-        mut self,
-        result: PersistenceResult<T>,
-        written: &[&TaskMap],
-    ) -> Result<T> {
+    async fn finish<T>(mut self, result: PersistenceResult<T>, written: &[&TaskMap]) -> Result<T> {
         let failed = result.as_ref().is_err_and(definitely_failed);
         if let Some(tracked) = self.tracked.take() {
             let known = failed || result.is_ok();
@@ -104,7 +100,10 @@ async fn with_timeout<T>(
 ) -> PersistenceResult<T> {
     let result = tokio::time::timeout(WRITE_TIMEOUT.to_std(), write).await;
     result.unwrap_or_else(|_| {
-        let message = format!("write took longer than {} s", WRITE_TIMEOUT.to_std().as_secs());
+        let message = format!(
+            "write took longer than {} s",
+            WRITE_TIMEOUT.to_std().as_secs()
+        );
         Err(PersistenceError::Timeout(message))
     })
 }
@@ -136,9 +135,7 @@ fn update_close_task_ids(
 
 impl ShardImpl {
     fn arc(&self) -> Result<Arc<Self>> {
-        self.me
-            .upgrade()
-            .ok_or_else(|| self.closed_error().into())
+        self.me.upgrade().ok_or_else(|| self.closed_error().into())
     }
 
     pub(super) async fn acquire_io(&self) -> Result<Permit> {
@@ -263,7 +260,9 @@ impl ShardImpl {
     ) -> Result<Written> {
         let shard = self.arc()?;
         detached(async move {
-            shard.validate_events(&[&request.new_workflow_events]).await?;
+            shard
+                .validate_events(&[&request.new_workflow_events])
+                .await?;
             let info = &request.new_workflow_snapshot.execution_info;
             let namespace = shard.namespace(&info.namespace_id).await?;
             let workflow_id = info.workflow_id.clone();
@@ -297,7 +296,10 @@ impl ShardImpl {
         let shard = self.arc()?;
         detached(async move {
             shard
-                .validate_events(&[&request.update_workflow_events, &request.new_workflow_events])
+                .validate_events(&[
+                    &request.update_workflow_events,
+                    &request.new_workflow_events,
+                ])
                 .await?;
             let info = &request.update_workflow_mutation.execution_info;
             let namespace = shard.namespace(&info.namespace_id).await?;
@@ -378,14 +380,13 @@ impl ShardImpl {
         .await
     }
 
-    pub(super) async fn set(
-        &self,
-        mut request: SetWorkflowExecutionRequest<Task>,
-    ) -> Result<()> {
+    pub(super) async fn set(&self, mut request: SetWorkflowExecutionRequest<Task>) -> Result<()> {
         let shard = self.arc()?;
         detached(async move {
             let snapshot = &mut request.set_workflow_snapshot;
-            let namespace = shard.namespace(&snapshot.execution_info.namespace_id).await?;
+            let namespace = shard
+                .namespace(&snapshot.execution_info.namespace_id)
+                .await?;
             let workflow_id = snapshot.execution_info.workflow_id.clone();
             let _permit = shard.acquire_io().await?;
             let write = shard

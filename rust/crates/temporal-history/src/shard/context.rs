@@ -42,11 +42,11 @@ use super::business_id::BusinessIdLimiters;
 use super::handover::HandoverTracker;
 use super::keys::{TaskKeys, definitely_failed};
 use super::util::trim_shard_info;
-use super::{Engine, Finalizer, SCHEDULED_TASK_MIN_PRECISION, ShardServices, TaskMap, keys};
 use super::{
     AddTasksRequest, DeleteWorkflowExecution, ShardContext, Written, WrittenConflictResolve,
     WrittenUpdate, is_shard_ownership_lost,
 };
+use super::{Engine, Finalizer, SCHEDULED_TASK_MIN_PRECISION, ShardServices, TaskMap, keys};
 use crate::constants::EMPTY_VERSION;
 use crate::error::{Error, Result};
 use crate::events::{EventCache, EventKey};
@@ -166,7 +166,9 @@ impl ShardImpl {
         let concurrency = if services.serialize_writes {
             1
         } else {
-            usize::try_from(config.shard_io_concurrency.get()).unwrap_or(0).max(1)
+            usize::try_from(config.shard_io_concurrency.get())
+                .unwrap_or(0)
+                .max(1)
         };
         // The first update of the shard info comes soon, so that queues make progress even if
         // shards often move.
@@ -380,7 +382,10 @@ impl ShardImpl {
         if stealing {
             info.stolen_since_renew += 1;
         }
-        let write = self.services.shard_manager.update_shard(&mut info, previous);
+        let write = self
+            .services
+            .shard_manager
+            .update_shard(&mut info, previous);
         if let Err(error) = self.shard_io(write).await {
             tracing::error!(
                 shard_id = self.id,
@@ -391,7 +396,11 @@ impl ShardImpl {
             self.handle_write_error_locked(previous, &error);
             return Err(error.into());
         }
-        tracing::info!(shard_id = self.id, range_id = info.range_id, "Range updated for shard");
+        tracing::info!(
+            shard_id = self.id,
+            range_id = info.range_id,
+            "Range updated for shard"
+        );
         let mut state = self.state();
         state.keys.set_range_id(info.range_id);
         state.info = info;
@@ -451,7 +460,10 @@ impl ShardImpl {
         if self.state().loaded {
             return Ok(());
         }
-        let load = self.services.shard_manager.get_or_create_shard(self.id, None);
+        let load = self
+            .services
+            .shard_manager
+            .get_or_create_shard(self.id, None);
         let mut info = self.shard_io(load).await.inspect_err(|error| {
             tracing::error!(shard_id = self.id, %error, "Failed to load shard");
         })?;
@@ -489,9 +501,10 @@ impl ShardImpl {
         let mut state = self.state();
         state.info = info;
         state.remote_clusters = remote_clusters;
-        state
-            .keys
-            .advance_min_scheduled_time(keys::truncate(add(read_time, SCHEDULED_TASK_MIN_PRECISION)));
+        state.keys.advance_min_scheduled_time(keys::truncate(add(
+            read_time,
+            SCHEDULED_TASK_MIN_PRECISION,
+        )));
         state.loaded = true;
         Ok(())
     }
@@ -872,12 +885,8 @@ impl ShardContext for ShardImpl {
         business_id: &str,
         archetype_id: u32,
     ) -> Option<Arc<dyn RateLimiter>> {
-        self.business_id_limiters.get(
-            &self.services.config,
-            namespace,
-            business_id,
-            archetype_id,
-        )
+        self.business_id_limiters
+            .get(&self.services.config, namespace, business_id, archetype_id)
     }
 }
 

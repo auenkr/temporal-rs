@@ -104,7 +104,8 @@ impl Generator {
                     CategoryType::Scheduled => {
                         // Rounded up, because the database may round down and tasks must not fire
                         // early.
-                        let time = truncate(add(task.visibility_time, SCHEDULED_TASK_MIN_PRECISION));
+                        let time =
+                            truncate(add(task.visibility_time, SCHEDULED_TASK_MIN_PRECISION));
                         task.visibility_time = if time < self.min_scheduled_time {
                             tracing::debug!(
                                 %category,
@@ -464,10 +465,8 @@ mod tests {
         }
         assert_eq!(watermark(&mut keys), Key::immediate(FIRST + 5));
 
-        let _unknown = keys.assign_and_track(now(), &mut [&mut map([task(
-            Category::TRANSFER,
-            now(),
-        )])]);
+        let _unknown =
+            keys.assign_and_track(now(), &mut [&mut map([task(Category::TRANSFER, now())])]);
         keys.set_range_id(2);
         assert_eq!(watermark(&mut keys), Key::immediate(2 << BITS));
     }
@@ -490,16 +489,15 @@ mod tests {
 
         // A task written now fires after what was read already.
         let mut tasks = map([task(Category::TIMER, now())]);
-        assert!(
-            keys.assign_and_track(now(), &mut [&mut tasks])
-                .is_some()
-        );
+        assert!(keys.assign_and_track(now(), &mut [&mut tasks]).is_some());
         assert!(tasks[&Category::TIMER][0].key() > limit);
     }
 
     #[test]
     fn definite_failures() {
-        assert!(definitely_failed(&PersistenceError::NotFound(String::new())));
+        assert!(definitely_failed(
+            &PersistenceError::NotFound(String::new())
+        ));
         assert!(definitely_failed(&PersistenceError::ShardOwnershipLost {
             shard_id: 1,
             msg: String::new(),

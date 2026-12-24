@@ -70,7 +70,9 @@ pub use util::{
 
 use crate::error::{Error, Result};
 use crate::events::EventCache;
-use crate::tasks::{Category, CategoryRegistry, DeleteStage, Key, Task, WorkflowKey, serialization};
+use crate::tasks::{
+    Category, CategoryRegistry, DeleteStage, Key, Task, WorkflowKey, serialization,
+};
 use crate::time::Time;
 use crate::workflow::mutable_state::Shard;
 

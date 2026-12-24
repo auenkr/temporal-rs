@@ -47,7 +47,11 @@ impl Finalizer {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn register(&self, id: impl Into<String>, callback: Callback) -> Result<(), FinalizerError> {
+    pub fn register(
+        &self,
+        id: impl Into<String>,
+        callback: Callback,
+    ) -> Result<(), FinalizerError> {
         let mut callbacks = self.lock();
         let callbacks = callbacks.as_mut().ok_or(FinalizerError::AlreadyDone)?;
         let id = id.into();
@@ -88,7 +92,12 @@ impl Finalizer {
         let all = async {
             let mut waiting = callbacks.into_values();
             let mut running = FuturesUnordered::new();
-            running.extend(waiting.by_ref().take(CONCURRENCY).map(|callback| callback()));
+            running.extend(
+                waiting
+                    .by_ref()
+                    .take(CONCURRENCY)
+                    .map(|callback| callback()),
+            );
             while running.next().await.is_some() {
                 completed.fetch_add(1, Ordering::Relaxed);
                 running.extend(waiting.next().map(|callback| callback()));
@@ -160,7 +169,8 @@ mod tests {
     async fn runs_all_callbacks() {
         let (capture, finalizer) = capturing();
         for i in 0..40 {
-            let registered = finalizer.register(i.to_string(), callback(Duration::MILLISECOND * 50));
+            let registered =
+                finalizer.register(i.to_string(), callback(Duration::MILLISECOND * 50));
             assert_eq!(registered, Ok(()));
         }
         assert_eq!(finalizer.run(Duration::SECOND).await, 40);
@@ -185,7 +195,10 @@ mod tests {
     async fn stops_at_the_timeout() {
         let (capture, finalizer) = capturing();
         let timeout = Duration::MILLISECOND * 50;
-        assert_eq!(finalizer.register("before", callback(Duration::ZERO)), Ok(()));
+        assert_eq!(
+            finalizer.register("before", callback(Duration::ZERO)),
+            Ok(())
+        );
         assert_eq!(finalizer.register("after", callback(timeout * 2)), Ok(()));
         assert_eq!(finalizer.run(timeout).await, 1);
         assert_eq!(

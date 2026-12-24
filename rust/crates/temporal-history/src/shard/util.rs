@@ -163,9 +163,12 @@ mod tests {
                 ..Default::default()
             };
             pb::ShardInfo {
-                queue_states: [(Category::REPLICATION.id, replication), (1, queue(1, vec![]))]
-                    .into_iter()
-                    .collect(),
+                queue_states: [
+                    (Category::REPLICATION.id, replication),
+                    (1, queue(1, vec![])),
+                ]
+                .into_iter()
+                .collect(),
                 ..Default::default()
             }
         };
