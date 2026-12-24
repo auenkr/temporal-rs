@@ -77,6 +77,7 @@ impl WorkflowApi {
                 worker_control_queue: poll.worker_control_task_queue,
                 ..Default::default()
             })?;
+            state.prepare_callback_workflow_task()?;
             lease = lease
                 .persist(
                     shard.as_ref(),
@@ -232,6 +233,7 @@ impl WorkflowApi {
         if buffered && !state.has_pending_workflow_task() {
             state.add_workflow_task_scheduled(false, temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal)?;
         }
+        state.prepare_callback_workflow_task()?;
         lease
             .persist(
                 shard.as_ref(),

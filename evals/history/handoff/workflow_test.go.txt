@@ -115,8 +115,10 @@ func TestRustCallbackHandoff(t *testing.T) {
 				err = callback.TransitionSucceeded.Apply(cb, ctx, callback.EventSucceeded{Time: backend.Now()})
 			}
 			require.NoError(t, err)
-			_, err = tree.CloseTransaction(t.Context(), true)
+			change, err := tree.CloseTransaction(t.Context(), true)
 			require.NoError(t, err)
+			write(stage+".delta", &persistencespb.WorkflowMutableState{ChasmNodes: change.UpdatedNodes})
+			require.Empty(t, change.DeletedNodes)
 			nodes = tree.Snapshot(nil).Nodes
 			for _, group := range backend.TasksByCategory {
 				for _, task := range group {

@@ -131,6 +131,8 @@ pub struct Settings {
     pub enable_transition_history: bool,
     /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
     pub chasm_workflow_root_on_start: bool,
+    pub callback_retry_initial: Duration,
+    pub callback_retry_max: Duration,
     pub enable_activity_retry_stamp_increment: bool,
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
@@ -170,6 +172,8 @@ impl Default for Settings {
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
             chasm_workflow_root_on_start: true,
+            callback_retry_initial: Duration::from_secs(1),
+            callback_retry_max: Duration::from_secs(3600),
             enable_activity_retry_stamp_increment: false,
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
@@ -201,6 +205,9 @@ pub struct MutableState {
     pending: Pending,
     chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
     new_chasm_root: Option<VersionedTransition>,
+    callback_update: Option<String>,
+    callback_regeneration: bool,
+    callback_workflow_task: bool,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -289,6 +296,9 @@ impl MutableState {
             pending: Pending::default(),
             chasm_nodes: BTreeMap::new(),
             new_chasm_root: None,
+            callback_update: None,
+            callback_regeneration: false,
+            callback_workflow_task: false,
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
@@ -717,7 +727,7 @@ impl MutableState {
 
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
-        self.history.is_dirty()
+        (self.callback_update.is_some() && !self.callback_regeneration) || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated
             || self.execution_state_updated
