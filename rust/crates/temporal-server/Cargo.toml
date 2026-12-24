@@ -37,6 +37,8 @@ tonic-health = "0.14"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+prost = { workspace = true }
 
 [features]
 # The worker service, as long as components are missing. See `doc/memory/worker.md`.

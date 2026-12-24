@@ -5,7 +5,9 @@
 //! halfway, so the caller must drop it and load the run again.
 
 mod activities;
+pub mod callbacks;
 mod chain;
+mod chasm;
 mod children;
 mod close;
 mod external;
@@ -54,6 +56,7 @@ pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
 pub use self::sticky::StickyClearReason;
+pub(crate) use self::sticky::is_session_activity;
 pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
     ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,
@@ -127,6 +130,8 @@ pub struct Settings {
     pub enable_send_target_version_changed: bool,
     pub enable_workflow_execution_timeout_timer: bool,
     pub enable_transition_history: bool,
+    /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
+    pub chasm_workflow_root_on_start: bool,
     pub enable_activity_retry_stamp_increment: bool,
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
@@ -165,6 +170,7 @@ impl Default for Settings {
             enable_send_target_version_changed: true,
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
+            chasm_workflow_root_on_start: true,
             enable_activity_retry_stamp_increment: false,
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
@@ -194,6 +200,8 @@ pub struct MutableState {
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
     pending: Pending,
+    chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
+    new_chasm_root: Option<VersionedTransition>,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -280,6 +288,8 @@ impl MutableState {
             execution_info,
             execution_state,
             pending: Pending::default(),
+            chasm_nodes: BTreeMap::new(),
+            new_chasm_root: None,
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
@@ -348,7 +358,7 @@ impl MutableState {
                         state: execution_state.state,
                         next_event_id: record.next_event_id,
                         pending: &pending,
-                        chasm_node_paths: &[],
+                        chasm_node_paths: &record.chasm_nodes.keys().cloned().collect::<Vec<_>>(),
                     };
                     if let Err(error) = checksum::verify(content, &stored) {
                         tracing::error!(%error, "mutable state checksum mismatch");
@@ -374,6 +384,7 @@ impl MutableState {
             execution_info,
             execution_state,
             pending,
+            chasm_nodes: record.chasm_nodes,
             history,
             current_version: EMPTY_VERSION,
             buffered_events_in_db: record.buffered_events,
@@ -396,6 +407,7 @@ impl MutableState {
             next_event_id: self.next_event_id(),
             buffered_events: self.buffered_events_in_db.clone(),
             checksum: self.checksum.clone(),
+            chasm_nodes: self.chasm_nodes.clone(),
             ..Default::default()
         };
         self.pending.copy_to(&mut record);
@@ -796,9 +808,6 @@ fn history_builder(
 fn check_ported(record: &WorkflowMutableState) -> Result<()> {
     let info = &record.execution_info;
     let mut machines = info.sub_state_machines_by_type.values();
-    if !record.chasm_nodes.is_empty() {
-        return Err(Error::NotPorted("a run with CHASM nodes"));
-    }
     if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
         return Err(Error::NotPorted("a run with state machines (HSM)"));
     }

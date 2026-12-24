@@ -1,0 +1,373 @@
+//! An admitted update lives in the run cache until a worker accepts or rejects
+//! it. Publish acceptance and completion only after the history write commits.
+use super::*;
+use crate::workflow::event_loader::EventLoader;
+use crate::workflow::update::{Limits, Registry, StoredUpdates, Update, WithEffects};
+use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::api::enums::v1::{
+    ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
+    UpdateWorkflowExecutionLifecycleStage as Stage,
+};
+use temporal_proto::temporal::api::protocol::v1::Message;
+use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::api::update::v1::{Request as UpdateRequest, UpdateRef};
+use temporal_proto::temporal::api::workflowservice::v1 as public;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
+use temporal_proto::temporal::server::api::matchingservice::v1::{
+    AddWorkflowTaskRequest, matching_service_server::MatchingService,
+};
+use temporal_worker_versioning::capabilities::{WorkflowTaskVersioning, workflow_task_directive};
+
+use temporal_dynamicconfig::keys;
+
+/// An update cannot repair a workflow task that keeps failing.
+const FAILED_TASK_ATTEMPTS: i32 = 3;
+
+/// Schedules a workflow task that only exists in memory, because the history does not need it if
+/// the worker rejects the update. No transfer task brings it to Matching, so the caller must send
+/// the returned request after it has released the workflow.
+fn schedule_speculative(state: &mut MutableState) -> Result<AddWorkflowTaskRequest> {
+    let task = state.add_workflow_task_scheduled(false, WorkflowTaskType::Speculative)?;
+    if task.kind != WorkflowTaskType::Speculative {
+        return Err(Error::unavailable("Workflow task state is inconsistent."));
+    }
+    let queue = state.current_task_queue();
+    let (_, timeout) = state.task_queue_schedule_to_start_timeout(&queue.name);
+    let key = state.workflow_key();
+    let info = state.execution_info();
+    Ok(AddWorkflowTaskRequest {
+        namespace_id: key.namespace_id,
+        execution: Some(WorkflowExecution {
+            workflow_id: key.workflow_id,
+            run_id: key.run_id,
+        }),
+        session_directive: state.session_directive(&queue),
+        task_queue: Some(queue),
+        scheduled_event_id: task.scheduled_event_id,
+        schedule_to_start_timeout: Some(timeout.unwrap_or_default()),
+        version_directive: workflow_task_directive(WorkflowTaskVersioning {
+            inherited_build_id: &info.inherited_build_id,
+            assigned_build_id: &info.assigned_build_id,
+            stamp: info.most_recent_worker_version_stamp.as_ref(),
+            has_completed_workflow_task: state.has_completed_any_workflow_task(),
+            behavior: state.effective_versioning_behavior(),
+            deployment: state.effective_deployment().as_ref(),
+            revision_number: state.versioning_revision_number(),
+            use_ramping_version: state.should_use_ramping_version(),
+        }),
+        priority: info.priority.clone(),
+        stamp: task.stamp,
+        ..Default::default()
+    })
+}
+
+async fn add_to_matching(
+    shard: &dyn ShardContext,
+    client: &dyn MatchingService,
+    request: &AddWorkflowTaskRequest,
+) -> Result<()> {
+    let mut rpc = tonic::Request::new(AddWorkflowTaskRequest {
+        clock: Some(shard.new_vector_clock()?),
+        ..request.clone()
+    });
+    temporal_common::headers::scope::propagate_current(rpc.metadata_mut());
+    let answer = client.add_workflow_task(rpc).await;
+    answer.map_err(ServiceError::from)?;
+    Ok(())
+}
+
+/// Finds or admits the update. The second value is a workflow task to send to Matching.
+async fn admit(
+    state: &mut MutableState,
+    registry: &Registry,
+    events: &EventLoader,
+    id: &str,
+    request: &UpdateRequest,
+) -> Result<(Arc<Update>, Option<AddWorkflowTaskRequest>)> {
+    if !state.is_running() {
+        // The same request gets the same answer after the end of the workflow.
+        let update = registry.find(&StoredUpdates { state, events }, id).await;
+        let closed = || Error::not_found("workflow execution already completed");
+        return Ok((update.ok_or_else(closed)?, None));
+    }
+    if state.is_paused() {
+        return Err(ServiceError::failed_precondition(
+            "Workflow is paused. Cannot update the workflow.",
+        )
+        .into());
+    }
+    if state.execution_info().workflow_task_attempt >= FAILED_TASK_ATTEMPTS {
+        return Err(ServiceError::workflow_not_ready(
+            "Unable to perform workflow execution update due to Workflow Task in failed state.",
+        )
+        .into());
+    }
+    if state.is_workflow_close_attempted() && state.has_started_workflow_task() {
+        return Err(ServiceError::resource_exhausted(
+            ResourceExhaustedCause::BusyWorkflow,
+            ResourceExhaustedScope::Namespace,
+            "workflow operation can not be applied because workflow is closing",
+        )
+        .into());
+    }
+    let (update, existed) = registry
+        .find_or_create(&StoredUpdates { state, events }, id)
+        .await?;
+    if existed {
+        return Ok((update, None));
+    }
+    let mut effects = WriteEffects::default();
+    update.admit(
+        request,
+        &mut WithEffects {
+            state,
+            effects: &mut effects.0,
+        },
+    )?;
+    effects.0.apply();
+    // A scheduled workflow task takes the update along. After a started one there is a new task.
+    let task = if state.has_pending_workflow_task() {
+        None
+    } else {
+        Some(schedule_speculative(state)?)
+    };
+    Ok((update, task))
+}
+
+fn is_concurrent_limit(error: &Error) -> bool {
+    matches!(error, Error::Service(e) if matches!(
+        e.kind(),
+        ErrorKind::ResourceExhausted(detail)
+            if detail.cause() == ResourceExhaustedCause::ConcurrentLimit
+    ))
+}
+
+pub(super) fn loader(shard: &dyn ShardContext) -> EventLoader {
+    EventLoader {
+        cache: shard.event_cache().clone(),
+        shard_id: shard.shard_id(),
+        shard_uuid: shard.owner().to_owned(),
+    }
+}
+
+pub(super) async fn process(
+    state: &mut MutableState,
+    registry: &Registry,
+    events: &EventLoader,
+    effects: &mut WriteEffects,
+    message: &Message,
+) -> Result<()> {
+    let update = match registry
+        .find(
+            &StoredUpdates { state, events },
+            &message.protocol_instance_id,
+        )
+        .await
+    {
+        Some(update) => update,
+        None => registry
+            .try_resurrect(message)?
+            .ok_or_else(|| Error::invalid_argument("unknown update instance"))?,
+    };
+    update.on_protocol_message(
+        message,
+        &mut WithEffects {
+            state,
+            effects: &mut effects.0,
+        },
+    )
+}
+
+impl WorkflowApi {
+    /// Only logs an error. The task then times out in memory and a normal one follows it, which
+    /// may still be in time for the caller.
+    async fn dispatch_speculative(
+        &self,
+        shard: &dyn ShardContext,
+        client: &dyn MatchingService,
+        mut request: AddWorkflowTaskRequest,
+        normal_queue: String,
+    ) {
+        let mut result = add_to_matching(shard, client, &request).await;
+        if matches!(&result, Err(Error::Service(e)) if matches!(e.kind(), ErrorKind::StickyWorkerUnavailable))
+        {
+            let normal = TaskQueue {
+                name: normal_queue,
+                kind: TaskQueueKind::Normal as i32,
+                ..Default::default()
+            };
+            let sticky = request.task_queue.replace(normal).unwrap_or_default();
+            result = Ok(());
+            if request.session_directive.take().is_some() {
+                // This write turns the speculative task into a normal one.
+                let execution = request.execution.clone();
+                result = self
+                    .unbind_from_dead_worker(&request.namespace_id, execution, &sticky.name)
+                    .await;
+            }
+            if result.is_ok() {
+                result = add_to_matching(shard, client, &request).await;
+            }
+        }
+        if let Err(error) = result {
+            tracing::warn!(
+                %error,
+                execution = ?request.execution,
+                "Unable to add WorkflowTask directly to matching."
+            );
+        }
+    }
+
+    pub(super) fn update_registry<'a>(
+        &self,
+        lease: &'a mut Lease,
+        shard: &dyn ShardContext,
+        events: &EventLoader,
+    ) -> (&'a mut MutableState, &'a Registry) {
+        let namespace = lease.state().expect("loaded").namespace().name().to_owned();
+        let config = self.dynamic.clone();
+        lease
+            .with_updates(
+                events,
+                shard.services().metrics.clone(),
+                Box::new(move || Limits {
+                    total: keys::WORKFLOW_EXECUTION_MAX_TOTAL_UPDATES
+                        .get(&config)
+                        .value(&namespace),
+                    in_flight: keys::WORKFLOW_EXECUTION_MAX_IN_FLIGHT_UPDATES
+                        .get(&config)
+                        .value(&namespace),
+                    in_flight_size: keys::WORKFLOW_EXECUTION_MAX_IN_FLIGHT_UPDATE_PAYLOADS
+                        .get(&config)
+                        .value(&namespace),
+                    suggest_continue_as_new:
+                        keys::WORKFLOW_EXECUTION_MAX_TOTAL_UPDATES_SUGGEST_CONTINUE_AS_NEW_THRESHOLD
+                            .get(&config)
+                            .value(&namespace),
+                }),
+            )
+            .expect("loaded")
+    }
+
+    pub async fn update_workflow_execution(
+        &self,
+        req: api::UpdateWorkflowExecutionRequest,
+        client: &dyn MatchingService,
+    ) -> Result<api::UpdateWorkflowExecutionResponse> {
+        let input = req
+            .request
+            .ok_or_else(|| Error::invalid_argument("missing update request"))?;
+        let key = key(req.namespace_id, input.workflow_execution)?;
+        let request = input
+            .request
+            .ok_or_else(|| Error::invalid_argument("missing update"))?;
+        let id = request
+            .meta
+            .as_ref()
+            .map(|m| m.update_id.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::invalid_argument("missing update ID"))?;
+        if !request.completion_callbacks.is_empty() {
+            return Err(Error::NotPorted("update completion callbacks"));
+        }
+        let stage = input
+            .wait_policy
+            .map_or(Stage::Completed, |p| p.lifecycle_stage());
+        let shard = self.shard()?;
+        let mut lease = self.request_lease(&shard, key).await?;
+        let events = loader(shard.as_ref());
+        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
+            .get(&self.dynamic)
+            .value(state.namespace().name())
+            .to_std();
+        if !input.first_execution_run_id.is_empty()
+            && input.first_execution_run_id != state.execution_info().first_execution_run_id
+        {
+            return Err(Error::not_found("Workflow execution not found"));
+        }
+        let run = state.workflow_key();
+        let reference = UpdateRef {
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: run.workflow_id,
+                run_id: run.run_id,
+            }),
+            update_id: id.to_owned(),
+        };
+        let normal_queue = state.execution_info().task_queue.clone();
+        let (update, task) = match admit(state, registry, &events, id, &request).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                // Any other error drops the workflow from the cache, and its updates with it.
+                if is_concurrent_limit(&error) {
+                    lease.release()?;
+                }
+                return Err(error);
+            }
+        };
+        lease.release()?;
+        if let Some(task) = task {
+            self.dispatch_speculative(shard.as_ref(), client, task, normal_queue)
+                .await;
+        }
+        let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
+        Ok(api::UpdateWorkflowExecutionResponse {
+            response: Some(public::UpdateWorkflowExecutionResponse {
+                update_ref: Some(reference),
+                stage: status.stage as i32,
+                outcome: status.outcome,
+                propagated_nexus_serialization_context: update.nexus_context(),
+                ..Default::default()
+            }),
+        })
+    }
+
+    pub async fn poll_workflow_execution_update(
+        &self,
+        req: api::PollWorkflowExecutionUpdateRequest,
+    ) -> Result<api::PollWorkflowExecutionUpdateResponse> {
+        let input = req
+            .request
+            .ok_or_else(|| Error::invalid_argument("missing poll request"))?;
+        let mut reference = input
+            .update_ref
+            .ok_or_else(|| Error::invalid_argument("missing update reference"))?;
+        let key = key(req.namespace_id, reference.workflow_execution.take())?;
+        let stage = input
+            .wait_policy
+            .map_or(Stage::Unspecified, |p| p.lifecycle_stage());
+        let shard = self.shard()?;
+        let mut lease = self.request_lease(&shard, key).await?;
+        let events = loader(shard.as_ref());
+        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL
+            .get(&self.dynamic)
+            .value(state.namespace().name())
+            .to_std();
+        let run = state.workflow_key();
+        reference.workflow_execution = Some(WorkflowExecution {
+            workflow_id: run.workflow_id,
+            run_id: run.run_id,
+        });
+        let update = registry
+            .find(
+                &StoredUpdates {
+                    state,
+                    events: &events,
+                },
+                &reference.update_id,
+            )
+            .await;
+        lease.release()?;
+        let update = update.ok_or_else(|| Error::not_found("Update not found"))?;
+        let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
+        Ok(api::PollWorkflowExecutionUpdateResponse {
+            response: Some(public::PollWorkflowExecutionUpdateResponse {
+                update_ref: Some(reference),
+                stage: status.stage as i32,
+                outcome: status.outcome,
+                propagated_nexus_serialization_context: update.nexus_context(),
+            }),
+        })
+    }
+}
