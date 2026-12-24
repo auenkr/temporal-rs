@@ -1006,3 +1006,18 @@ The callback comparison uses a dedicated replicated namespace so the
 restore job's exact visibility counts stay unchanged. Only configurations
 with Go History can schedule the initial workflow operation on this base.
 Compare terminal histories on the active cluster after posting to standby.
+
+Actions 51667605945 on d306ed8b passed all four combinations of Go and
+Rust History and Matching. All compared 11 HTTP responses per direction.
+With Go History, both Matching configurations also matched all 12 standby
+callback responses and terminal histories. The earlier 51666914349
+passed three configurations and failed in the Go baseline before the
+Frontend probe was added.
+
+The separate joint candidate 36627a23 merges 68c4b787 with M3's
+7d42dd1b on eee4d7a0. On that exact head, official SDK 51667731255,
+HTTP 51667731089, joint takeover 51667730358, direct completion
+51667731413 and Worker compatibility 51667731349 passed. The SDK
+reported the same AlreadyStarted run ID and NotFound behavior, query
+value 3, result 7 and successful replay. The forwarding and CHASM
+follow-ups remain separate from this candidate.
