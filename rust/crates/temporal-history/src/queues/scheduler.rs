@@ -28,3 +28,11 @@ pub trait QueueScheduler: Scheduler<dyn Executable> {
         false
     }
 }
+
+impl QueueScheduler for crate::scheduler::FifoScheduler<dyn Executable> {}
+
+impl QueueScheduler for crate::scheduler::ExecutionAwareScheduler<dyn Executable, crate::tasks::WorkflowKey> {
+    fn handle_busy_workflow(&self, task: Arc<dyn Executable>) -> bool {
+        crate::scheduler::ExecutionAwareScheduler::handle_busy_workflow(self, task)
+    }
+}

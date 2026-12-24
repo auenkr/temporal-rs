@@ -306,3 +306,9 @@ pub fn context(source: Pages) -> SliceContext {
         metrics: Handler::noop(),
     }
 }
+
+pub async fn queue_dependencies() -> (Arc<super::DlqWriter>, Arc<super::ThrottleState>) {
+    let writer = super::dlq_writer::tests::writer(Default::default(), Handler::noop()).await;
+    let throttle = super::throttle::tests::fixture(|s| s.enabled = false);
+    (Arc::new(writer), throttle.state)
+}

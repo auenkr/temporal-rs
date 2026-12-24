@@ -13,7 +13,7 @@ use crate::error::Error;
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum TaskError {
     #[error(transparent)]
-    History(#[from] Error),
+    History(Error),
     /// A standby task waited too long. This ends it (`consts.ErrTaskDiscarded`).
     #[error("passive task pending for too long")]
     Discarded,
@@ -40,6 +40,18 @@ pub enum TaskError {
     /// Writing to the dead letter queue failed.
     #[error("{0}")]
     DeadLetter(String),
+}
+
+impl From<Error> for TaskError {
+    fn from(error: Error) -> Self {
+        if let Error::Persistence(ref cause) = error {
+            let service = ServiceError::from(cause.clone());
+            if !matches!(service.kind(), ErrorKind::Unknown) {
+                return service.into();
+            }
+        }
+        Self::History(error)
+    }
 }
 
 impl From<ServiceError> for TaskError {
@@ -132,6 +144,7 @@ impl TaskError {
     }
 
     pub fn is_shard_ownership_lost(&self) -> bool {
+        if matches!(self, Self::History(Error::Persistence(temporal_persistence::PersistenceError::ShardOwnershipLost { .. }))) { return true; }
         matches!(
             self.service().map(ServiceError::kind),
             Some(ErrorKind::ShardOwnershipLost(_))
@@ -161,6 +174,7 @@ impl TaskError {
             Self::History(Error::Stale(StalenessError::StaleReference(_))) => {
                 "serviceerror.NotFound"
             }
+            Self::History(Error::Persistence(error)) => error.go_type_name(),
             Self::History(Error::Deserialization(_)) => "serialization.DeserializationError",
             Self::History(Error::ObsoleteDispatchBuildId(_)) => {
                 "serviceerror.ObsoleteDispatchBuildId"
