@@ -77,7 +77,7 @@ impl Workers {
 /// What the shards of this host share.
 pub struct Host {
     pub workers: Arc<Workers>,
-    config: Arc<Collection>,
+    pub(super) config: Arc<Collection>,
     throttle: Arc<ThrottleState>,
     writer: Arc<DlqWriter>,
     rules: Arc<DlqErrorRules>,

@@ -86,6 +86,7 @@ pub fn shard_controller(
 }
 mod queues;
 mod transfer;
+mod worker_commands;
 use async_trait::async_trait;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};

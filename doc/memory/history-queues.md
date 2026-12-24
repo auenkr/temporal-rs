@@ -123,11 +123,12 @@ backoff, activity retry, user timers and retention; all visibility kinds; the
 retention step of archival; speculative workflow task timeouts.
 
 Not ported, so they go to the DLQ:
-- ResetWorkflow and ReleaseLimiter transfers (no-ops in a standby cluster).
-- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer,
-  TimeSkippingFastForward and CHASM tasks. M1 adds callbacks.
-- WorkerCommands. Go sends them to the worker as a Nexus task. Rust History does
-  not create them, but a Go server that ran before may have.
+- ResetWorkflow transfers wait for the port of the reset. ReleaseLimiter transfers call the
+  CHASM ConcurrencyService (`Batch` with `ReleaseSlots`). Both are no-ops in a standby
+  cluster.
+- TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
+- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer and CHASM
+  tasks. M1 adds callbacks.
 - ArchiveExecution, if the namespace really archives: Rust has no archivers. The
   run then stays, instead of being deleted without an archive.
 
@@ -136,6 +137,10 @@ Matching answers StickyWorkerUnavailable when the worker of a sticky queue is go
 services/history/dispatch.rs then sends the task to the normal queue, or ends the binding
 of a multi-session worker; its activities wait until a workflow task binds the run again.
 Without sticky attributes in a completed workflow task, the run now leaves its sticky queue.
+
+Worker commands: services/history/worker_commands.rs sends them to the control queue of the
+worker as a Nexus task. Rust creates them when a run closes, but not yet when a workflow
+cancels a single activity. Only errors of the transport are tried again.
 
 Workflow rules: workflow/rules.rs evaluates the rules of the namespace before the first
 start and before each retry of an activity. `LastFailure contains` is a syntax error in Go

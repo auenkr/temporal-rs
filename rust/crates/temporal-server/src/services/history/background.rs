@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use temporal_client::MatchingClient;
 use temporal_common::clock::RealTimeSource;
-use temporal_dynamicconfig::keys;
+use temporal_dynamicconfig::{Collection, keys};
 use temporal_history::error::Error;
 use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptions, TaskError};
 use temporal_history::shard::ShardContext;
@@ -21,6 +21,7 @@ use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
 
 use super::dispatch;
 use super::queues::Host;
+use super::worker_commands;
 use crate::startup::Shared;
 
 struct Workflows;
@@ -76,12 +77,32 @@ struct Background {
     shard: Weak<dyn ShardContext>,
     matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
+    config: Arc<Collection>,
 }
 
 impl Background {
     async fn process(&self, executable: &dyn Executable) -> Result<(), TaskError> {
         let task = executable.task();
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+        if let TaskKind::WorkerCommands {
+            commands,
+            control_task_queue,
+        } = &task.kind
+        {
+            let services = shard.services();
+            let namespace_id = &task.workflow_key.namespace_id;
+            let namespace = services.namespaces.by_id(namespace_id).await.ok();
+            let dispatch = worker_commands::Dispatch {
+                matching: self.matching.as_ref(),
+                config: &self.config,
+                metrics: &services.metrics,
+                namespace_id,
+                namespace: namespace.as_ref().map_or("", |namespace| namespace.name()),
+            };
+            return dispatch
+                .send(control_task_queue, commands, executable.attempt())
+                .await;
+        }
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
@@ -138,6 +159,7 @@ pub(super) fn queues(
         shard: Arc::downgrade(shard),
         matching,
         visibility,
+        config: host.config.clone(),
     });
     let timer = host.by_active_cluster(shard, background.clone());
     let mut executors = vec![
