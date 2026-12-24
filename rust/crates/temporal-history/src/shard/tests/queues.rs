@@ -42,6 +42,7 @@ async fn queue_host(
     let host = Host::with(store, |services| {
         services.config.shard_update_min_tasks_completed = Property::fixed(1);
         services.config.shard_update_min_interval = Property::fixed(Duration::ZERO);
+        services.config.shard_first_update_interval = Property::fixed(Duration::ZERO);
         let ctx = Arc::new(QueueContext {
             executor: executor.clone(),
             scheduler: workers.clone(),

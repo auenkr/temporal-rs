@@ -53,3 +53,7 @@ checks IsTaskAcked, converts the queue state and reserializes the tasks between 
 The first owner leaves the second delivery pending. Its replacement must run only that
 task. The last owner must execute neither. This exercises codecs and process restart,
 without a database driver, a live lease race or a real Matching dispatch.
+
+A test clock held fixed must also set shard_first_update_interval to zero. In run
+51509113839 the first two owners completed tasks and forced updates by task count.
+The final owner had no work, so the initial time gate prevented its checkpoint.
