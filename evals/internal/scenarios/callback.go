@@ -44,11 +44,21 @@ func CallbackHandoff(original string) Scenario {
 		want := "completed:" + input
 		path := "/" + uuid.NewString()
 		delivered := make(chan error, 2)
+		ready := make(chan struct{})
+		var verifyInvocation func() error
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var got string
 			err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&got)
 			if err == nil && (r.URL.Path != path || r.Method != http.MethodPost || r.Header.Get("Nexus-Operation-State") != "succeeded" || got != want) {
 				err = fmt.Errorf("unexpected callback %s %s state=%q result=%q", r.Method, r.URL.Path, r.Header.Get("Nexus-Operation-State"), got)
+			}
+			if err == nil {
+				select {
+				case <-ready:
+					err = verifyInvocation()
+				case <-r.Context().Done():
+					err = r.Context().Err()
+				}
 			}
 			select {
 			case delivered <- err:
@@ -79,6 +89,8 @@ func CallbackHandoff(original string) Scenario {
 			return err
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
+		verifyInvocation = func() error { return inspectInvocation(ctx, id, run, server.URL) }
+		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
 		open, err := inspectNodes(ctx, id, run, true)
 		if err != nil {

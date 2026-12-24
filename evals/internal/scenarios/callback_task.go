@@ -1,0 +1,93 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+
+	"go.temporal.io/sdk/client"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+// Inspect the physical task while the HTTP receiver has not acknowledged
+// delivery yet. Success removes the logical task from the callback node.
+func inspectInvocation(ctx context.Context, ns string, run client.WorkflowRun, destination string) error {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
+		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
+		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT encode(c.chasm_path,'hex'),encode(c.metadata,'hex'),encode(t.data,'hex')
+FROM chasm_node_maps c JOIN history_immediate_tasks t USING (shard_id)
+WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.run_id=uuid_send(:'rid'::uuid)
+AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_id=7;`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("inspect outbound tasks: %w (%s)", err, out)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			continue
+		}
+		raw, err := hex.DecodeString(fields[2])
+		if err != nil {
+			return err
+		}
+		var physical persistencepb.OutboundTaskInfo
+		if err := proto.Unmarshal(raw, &physical); err != nil {
+			return err
+		}
+		if physical.NamespaceId != ns || physical.WorkflowId != run.GetID() || physical.RunId != run.GetRunID() {
+			continue
+		}
+		info := physical.GetChasmTaskInfo()
+		if info.GetTypeId() != chasm.GenerateTypeID("callback.invoke") {
+			continue
+		}
+		key, err := hex.DecodeString(fields[0])
+		if err != nil {
+			return err
+		}
+		path, err := chasm.DefaultPathEncoder.Decode(string(key))
+		if err != nil {
+			return err
+		}
+		raw, err = hex.DecodeString(fields[1])
+		if err != nil {
+			return err
+		}
+		var node persistencepb.ChasmNodeMetadata
+		if err := proto.Unmarshal(raw, &node); err != nil {
+			return err
+		}
+		if len(path) != 2 || !slices.Equal(path, info.Path) || physical.Destination != destination ||
+			node.InitialVersionedTransition == nil || !proto.Equal(node.InitialVersionedTransition, info.ComponentInitialVersionedTransition) ||
+			info.TaskVersionedTransition == nil {
+			continue
+		}
+		for _, logical := range node.GetComponentAttributes().GetSideEffectTasks() {
+			if logical.TypeId != info.TypeId || logical.Destination != destination ||
+				!proto.Equal(logical.VersionedTransition, info.TaskVersionedTransition) ||
+				logical.VersionedTransitionOffset != info.TaskVersionedTransitionOffset {
+				continue
+			}
+			var task callbackpb.InvocationTask
+			if err := proto.Unmarshal(logical.Data.GetData(), &task); err != nil {
+				return err
+			}
+			if task.Attempt != 0 {
+				return fmt.Errorf("unexpected invocation attempt %d", task.Attempt)
+			}
+			fmt.Printf("verified callback.invoke task %d transition %v offset %d before HTTP acknowledgement\n", physical.TaskId, info.TaskVersionedTransition, info.TaskVersionedTransitionOffset)
+			return nil
+		}
+	}
+	return fmt.Errorf("no matching logical and physical callback invocation for %s", run.GetRunID())
+}

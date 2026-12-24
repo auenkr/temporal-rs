@@ -711,3 +711,16 @@ the root and callback byte-for-byte across the read-only takeover. A fresh
 shard range and unchanged next event ID exclude a stale host or committed
 signal. After Go delivery, require changed persisted nodes and next ID 6,
 then reread all five events and decode the result on the replacement host.
+
+Production activity run 51515308798 job 159206123224 on 1700a54 passed
+three iterations each of Go, Rust History, and the repeated Rust History
+selection. The harness checks one scheduled/started/completed activity, two
+completed workflow tasks and the result. Rust p95 was 1079.9 ms in the first
+selection and 109.3 ms in the second. This sample does not prove latency parity.
+
+For callback.invoke, inspect history_immediate_tasks category 7 while the
+HTTP handler is still holding the response. Match outbound namespace, run,
+workflow, destination, decoded CHASM path, component initial transition,
+logical task transition and offset. The logical task holds the attempt.
+After success only a stale physical task may remain. This compares the live
+Go invocation after handoff. Forced regeneration is a separate fixture.
