@@ -434,7 +434,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	sourceIndex := 0
 	if mode == "receiver-reverse" {
 		sourceIndex = 1
-		if err := waitForReplicationAcks(ctx, active.name, time.Now()); err != nil {
+		if err := waitForReplicationAcks(ctx, active.name, time.Now(), time.Time{}); err != nil {
 			return err
 		}
 	}
@@ -555,7 +555,7 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	if mode == "go" || mode == "matching" || mode == "receiver" || strings.HasPrefix(mode, "sender") {
-		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch); err != nil {
+		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch, time.Time{}); err != nil {
 			return err
 		}
 	}
@@ -575,6 +575,7 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	}); err != nil {
 		return err
 	}
+	writeEpoch := time.Now()
 	execution, history, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name, active.httpPort)
 	if err != nil {
 		return err
@@ -617,13 +618,13 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	}); err != nil {
 		return err
 	}
-	return waitForReplicationAcks(ctx, standby.name, time.Now())
+	return waitForReplicationAcks(ctx, standby.name, streamEpoch, writeEpoch)
 }
 
 // Without a persisted reader, Go starts catch-up at the current end of the
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
-func waitForReplicationAcks(ctx context.Context, remote string, since time.Time) error {
+func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoch time.Time) error {
 	address := "127.0.0.1:7234"
 	if remote == "active" {
 		address = "127.0.0.1:8234"
@@ -643,6 +644,9 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 		if len(resp.Shards) != 4 {
 			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
 		}
+		// Go TrackTasks ignores repeated watermarks. Idle shards retain their
+		// timestamp while the shard receiving a workflow advances.
+		advanced := writeEpoch.IsZero()
 		for _, shard := range resp.Shards {
 			if _, seen := required[shard.ShardId]; !seen {
 				required[shard.ShardId] = shard.MaxReplicationTaskId
@@ -654,6 +658,10 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 			if ack == nil || ack.AsTime().Before(since) {
 				return fmt.Errorf("waiting for %s ack on shard %d, last %v", remote, shard.ShardId, ack)
 			}
+			advanced = advanced || !ack.AsTime().Before(writeEpoch)
+		}
+		if !advanced {
+			return fmt.Errorf("no shard acknowledged the workflow write")
 		}
 		return nil
 	})
