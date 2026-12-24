@@ -172,28 +172,7 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.callback_lease(&shard, task).await?;
         let state = lease.state().expect("loaded");
-        let Some(key) = state.single_callback_key()? else {
-            return Err(Error::NotPorted("unknown CHASM timer"));
-        };
-        let cb = state
-            .workflow_callback(&key)?
-            .ok_or_else(|| Error::not_found("callback"))?;
-        let Some(due) = cb.next_attempt_schedule_time else {
-            return lease.release();
-        };
-        let due = time::time_value(Some(&due));
-        if due.timestamp_millis() != task.visibility_time.timestamp_millis() {
-            return lease.release();
-        }
-        let now = state.now();
-        if now < due {
-            return Err(Error::unavailable("callback timer not due"));
-        }
-        let resume = CallbackEvent::Resume {
-            attempt: cb.attempt,
-            now,
-        };
-        if !state.stage_callback(&key, resume, false)? {
+        if !state.resume_callback_timers(task.visibility_time, state.now())? {
             return lease.release();
         }
         persist(lease, shard.as_ref()).await

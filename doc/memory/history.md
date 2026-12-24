@@ -748,3 +748,12 @@ scenario sets callback retry intervals to 45 seconds. It exercises a single
 successful workflow payload and external Nexus callbacks. It does not
 cover internal endpoints, failed workflows, multiple callbacks or prove
 exactly-once delivery.
+
+Multi-callback CHASM transactions check the root, collection and every callback
+before scheduling or external I/O. Go tree.closeTransactionUpdateComponentTasks
+uses offsets starting at one across the transaction, not per callback. Paths
+identify siblings even when Go's map traversal assigns offsets in a different
+order. Only the earliest pure task needs a physical timer. When it fires,
+resume all due callbacks and arm the next unmaterialized deadline atomically.
+The three-callback handoff fixture exercises immediate success, retry success
+and permanent failure after retry, stale tasks and an unknown sibling.
