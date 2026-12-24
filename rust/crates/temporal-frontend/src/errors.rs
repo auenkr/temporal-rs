@@ -131,7 +131,6 @@ pub(crate) fn parse_uuid(id: &str) -> Result<Vec<u8>, String> {
     Ok(id.as_bytes().to_vec())
 }
 
-
 pub fn is_not_found(status: &tonic::Status) -> bool {
     matches!(
         ServiceError::from(status.clone()).kind(),
