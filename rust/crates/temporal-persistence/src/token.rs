@@ -112,6 +112,26 @@ pub struct NexusEndpointToken {
     pub last_id: Vec<u8>,
 }
 
+/// `historyPagingToken` in `go/common/persistence/json_history_token_serializer.go`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoryPagingToken {
+    #[serde(rename = "LastEventID")]
+    pub last_event_id: i64,
+    /// The token of the store within the current range.
+    #[serde(rename = "StoreToken", with = "go_bytes")]
+    pub store_token: Vec<u8>,
+    /// The branch range being read, or -1 before the first read.
+    #[serde(rename = "CurrentRangeIndex")]
+    pub current_range_index: i64,
+    #[serde(rename = "FinalRangeIndex")]
+    pub final_range_index: i64,
+    #[serde(rename = "LastNodeID")]
+    pub last_node_id: i64,
+    #[serde(rename = "LastTransactionID")]
+    pub last_transaction_id: i64,
+}
+
 /// The two values the SQL stores put into `encoding/gob` tokens.
 pub mod gob {
     use super::*;
