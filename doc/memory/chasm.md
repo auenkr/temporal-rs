@@ -246,3 +246,8 @@ responses, bestEffortHandlerErrorFromResponse gives structured handler
 failures priority over HTTP status. A legacy retry override applies only
 to a recognized status. Redirects remain terminal. Rust buffers only error
 responses, up to the Nexus body limit.
+
+Run 51575439311 recorded the Go tree successfully. Only the two 1500 ms
+minimum-timeout cases differed. The Go recorder rounded remaining time
+up to whole seconds, incorrectly producing 2000 ms. All timeouts that
+reach the transport are multiples of 500 ms, so restore that grid.

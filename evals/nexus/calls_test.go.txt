@@ -123,10 +123,10 @@ func (c *rustCall) roundTrip(t *testing.T, r *http.Request) (*http.Response, err
 	for name, values := range r.Header {
 		for _, value := range values {
 			if name == "Request-Timeout" {
-				// Some of the time has already passed.
+				// Round back to the fixture grid, including the 1500 ms boundary.
 				ms, err := strconv.Atoi(strings.TrimSuffix(value, "ms"))
 				require.NoError(t, err)
-				value = strconv.Itoa((ms+999)/1000*1000) + "ms"
+				value = strconv.Itoa((ms+499)/500*500) + "ms"
 			}
 			request.Headers = append(request.Headers, [2]string{strings.ToLower(name), value})
 		}
