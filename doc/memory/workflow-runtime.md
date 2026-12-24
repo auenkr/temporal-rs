@@ -20,9 +20,25 @@ choose behaviour by that name and version.
 - The state that queries read must be stored while the workflow waits. The scheduler does this in
   `Scheduler::wait`.
 
+## Worker (`worker.rs`)
+
+- The server hands out eager activities only if the worker asks for them in the completion. Those it
+  hands out must be run; otherwise they wait for their timeout.
+- `WorkerConfig::client_name` and `client_version` are the headers that the frontend checks. Workers in the
+  server use `temporal-server`, like Go's. The SDK name in histories stays `temporal-go`.
+- The limit of activities per second applies to polled tasks, not to eager ones. 0 in Go's options means
+  100000.
+- `Registry::run_activities_as` sets the caller of the requests that activities make.
+  `tokio::spawn` loses the caller: use `headers::scope::spawn` or `scope::background`.
+- The failure of an error has the type of the outermost Go error, without its package: `fmt.Errorf` with
+  `%w` gives `wrapError`, and `errors.New` gives an empty type. `temporal_worker::service_error` does this
+  for errors of the server.
+- `ActivityContext` can be built by hand in tests, see `batcher/tests.rs`.
+
 ## Not there
 
 - Workflow updates and Nexus operations. A history with their events is refused, not ignored.
+- Activities per second for a whole task queue.
 - Completions over 4 MB in pages, poller groups, worker heartbeats and the worker
   control queue, activity rate metadata, deadlock detection.
 - The queries `__stack_trace`, `__open_sessions` and `__temporal_workflow_metadata` say that this worker
