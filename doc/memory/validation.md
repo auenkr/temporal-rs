@@ -8,6 +8,9 @@ from `common/nexus`. Clients see the error texts, so they are the same as in Go.
   differently (punycode, default ports, `127.1`). The check of callback addresses depends on this: use
   `callbacks::validate_address`, never another parser. Whoever connects to a checked URL must make sure
   that the HTTP client goes to the same host.
+- Go 1.27 (the version in `go/go.mod`) writes `%2F` for the first slash of a path that starts with two
+  slashes and has no authority. The seed of run 51539759772 found it. An older local Go source does not
+  have this, so read the pinned version.
 - Sizes of messages in limits are Go sizes. Go always writes the key and value of a map entry, also if
   they are empty, and prost does not.
 - `.github/workflows/validation.yml` compares both with the Go server on generated requests. The

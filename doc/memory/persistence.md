@@ -157,7 +157,10 @@ Configuration (`sql/config.rs`):
 
 - Not supported, and refused: `passwordCommand`; connect attributes that sqlx has no equivalent for;
   MySQL `serverName` that differs from the host when the certificate is verified.
-- `maxIdleConns` is ignored, sqlx has no equivalent. `maxConns` 0 (unlimited in Go) becomes 1000.
+- `maxConns` 0 (unlimited in Go) becomes 1000. sqlx has no `maxIdleConns`, so `connect_limited` closes a
+  connection that is returned while that many are idle (0 means 2, as in Go). Without it a process kept
+  the connections of each burst for 10 minutes, and in Go's functional tests PostgreSQL then refused
+  connections to other services ("too many clients already"). SQLite pools have no such limit.
 - PostgreSQL `require` with a CA file verifies the CA, like libpq.
 - SQLite in memory, or with `setup=true`, installs the schema from `go/schema`.
 

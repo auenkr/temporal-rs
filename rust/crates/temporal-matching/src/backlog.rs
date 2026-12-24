@@ -47,6 +47,7 @@ use crate::counter::Counter;
 use crate::error::{Error, ErrorKind};
 use crate::fair_level::FairLevel;
 use crate::fairness::WeightOverrides;
+use crate::lease_turns::{LeaseTurn, LeaseTurns};
 use crate::lock;
 use crate::queue_key::QueueKey;
 use crate::task::Task;
@@ -95,6 +96,8 @@ pub struct BacklogParts {
     /// With the tags of the queue.
     pub metrics: Handler,
     pub time: Arc<dyn TimeSource>,
+    /// Of this node.
+    pub lease_turns: Arc<LeaseTurns>,
     /// Canceled when the queue closes, after [`BacklogManager::stop`].
     pub stop: CancellationToken,
     /// Runs the background jobs.
@@ -113,6 +116,18 @@ pub struct BacklogManager {
     /// Held while a subqueue is added.
     allocation: tokio::sync::Mutex<()>,
     initialized: watch::Sender<Option<Result<()>>>,
+    lease_turns: Arc<LeaseTurns>,
+    turn: Mutex<TurnState>,
+}
+
+/// Whether this backlog may use the metadata of its queue, see [`LeaseTurns`].
+#[derive(Default)]
+enum TurnState {
+    #[default]
+    Waiting,
+    /// Until the last update.
+    Taken(#[allow(dead_code)] LeaseTurn),
+    Stopped,
 }
 
 #[derive(Default)]
@@ -197,6 +212,8 @@ impl BacklogManager {
                 subqueues: Mutex::default(),
                 allocation: tokio::sync::Mutex::default(),
                 initialized: watch::Sender::new(None),
+                lease_turns: parts.lease_turns,
+                turn: Mutex::default(),
             }
         })
     }
@@ -212,6 +229,35 @@ impl BacklogManager {
     /// Writes the metadata a last time, unless another node has the lease or it may be wrong. Has
     /// to be called before the `stop` token is canceled, which ends the background jobs.
     pub async fn stop(&self) {
+        self.save().await;
+        // From now on this node can load the queue again.
+        *lock(&self.turn) = TurnState::Stopped;
+    }
+
+    /// Waits until a predecessor on this node has saved its state. Without that the queue still
+    /// works, so there is a limit.
+    async fn wait_for_turn(&self) {
+        let db = &self.core.db;
+        let taking = timeout(IO_TIMEOUT, self.lease_turns.take(db.queue(), db.is_fair));
+        let turn = match self.core.stop.run_until_cancelled(taking).await {
+            None => return,
+            Some(Ok(turn)) => turn,
+            Some(Err(_)) => {
+                let queue = db.queue().persistence_name();
+                tracing::warn!(
+                    queue,
+                    "the queue was loaded before its last owner has stopped"
+                );
+                return;
+            }
+        };
+        let mut state = lock(&self.turn);
+        if matches!(*state, TurnState::Waiting) {
+            *state = TurnState::Taken(turn);
+        }
+    }
+
+    async fn save(&self) {
         let is_initialized = matches!(*self.initialized.borrow(), Some(Ok(())));
         if !is_initialized || self.core.skip_final_update.load(Ordering::SeqCst) {
             return;

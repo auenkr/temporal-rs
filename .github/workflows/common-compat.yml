@@ -4,7 +4,7 @@ name: Common compatibility
 
 on:
   push:
-    branches: [main, "worker/m2-*"]
+    branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
     inputs:
@@ -12,23 +12,32 @@ on:
         description: Replay a specific numeric Go reference seed
         type: string
         required: false
+  workflow_call:
+    inputs:
+      selected:
+        type: boolean
+        required: true
+      seed:
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: common-compat-${{ github.ref }}
+  group: common-compat-${{ github.ref }}${{ inputs.selected && '-worker-push' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   affected:
+    if: ${{ !inputs.selected }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-common temporal-config temporal-dynamicconfig
 
   generated:
     needs: affected
-    if: needs.affected.outputs.run == 'true'
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -78,7 +87,7 @@ jobs:
 
   compare:
     needs: affected
-    if: needs.affected.outputs.run == 'true'
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
