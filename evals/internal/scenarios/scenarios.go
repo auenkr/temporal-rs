@@ -333,7 +333,7 @@ func childWorkflow(ctx context.Context, e *Env) error {
 	if err := wantResult(ctx, run, "child:hello"); err != nil {
 		return err
 	}
-	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED, 1)
+	return verifyChildHistory(ctx, e, run)
 }
 
 func continueAsNew(ctx context.Context, e *Env) error {

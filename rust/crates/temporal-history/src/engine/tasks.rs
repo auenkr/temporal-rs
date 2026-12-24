@@ -221,6 +221,9 @@ impl WorkflowApi {
             }
             write = super::continuation::prepare(shard.as_ref(), state, event.event_id, command.clone()).await?;
         }
+        Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)) => {
+            super::child::initiate(state, event.event_id, command.clone())?;
+        }
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
         }

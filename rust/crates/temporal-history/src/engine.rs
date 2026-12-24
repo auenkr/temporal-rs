@@ -3,6 +3,7 @@
 pub(crate) mod background;
 mod activity;
 mod continuation;
+pub mod child;
 mod history;
 mod query;
 mod signal;

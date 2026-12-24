@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, query, workflow_complete, history_handoff, workflow_activity, update, signal_cancel, signal_timers, continue_as_new, callback_handoff, workflow_timeout_visibility]
+        options: [all, restarts, query, workflow_complete, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, workflow_timeout_visibility]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
