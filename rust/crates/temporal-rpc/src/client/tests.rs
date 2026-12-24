@@ -2,6 +2,7 @@ use temporal_common::baggage::Baggage;
 use temporal_common::headers::scope::with_caller;
 use temporal_common::headers::{CALLER_NAME, CallerInfo};
 use temporal_common::metrics::Capture;
+use tokio::time::Instant;
 use tonic::service::interceptor::InterceptorLayer;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
@@ -117,6 +118,29 @@ async fn fails_fast_and_recovers() {
 }
 
 #[tokio::test]
+async fn retries_at_once_when_asked() {
+    let server = Server::start(None).await;
+    let address = server.address;
+    server.stop().await;
+    let connection = connect(Target::Host(address.to_string()));
+    // Until the delay is at least two seconds.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        check(&connection).await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let server = Server::start_at(address, None).await;
+    let mut attempts = 0;
+    while server.count() == 0 {
+        connection.reset_connect_backoff();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = check(&connection).await;
+        attempts += 1;
+        assert!(attempts < 30);
+    }
+}
+
+#[tokio::test]
 async fn closes() {
     let server = Server::start(None).await;
     let connection = connect(Target::Host(server.address.to_string()));
@@ -212,4 +236,25 @@ async fn receives_baggage() {
     assert_eq!(received.counter("calls"), Some(2));
     assert_eq!(received.metadata(baggage::WORKFLOW_TYPE).unwrap(), "type");
     server.abort();
+}
+
+#[tokio::test]
+async fn closed_dispatch_is_unavailable_but_rpc_cancellation_is_preserved() {
+    use hyper::client::conn::http2;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (mut sender, connection) =
+        http2::handshake::<_, _, Body>(TokioExecutor::new(), TokioIo::new(io))
+            .await
+            .unwrap();
+    drop(connection);
+    let error = sender
+        .send_request(Request::new(Body::empty()))
+        .await
+        .unwrap_err();
+    assert!(error.is_canceled() || error.is_closed());
+    assert_eq!(to_status(Box::new(error)).code(), Code::Unavailable);
+    let cancelled = Status::cancelled("operation was canceled");
+    assert_eq!(to_status(Box::new(cancelled)).code(), Code::Cancelled);
 }

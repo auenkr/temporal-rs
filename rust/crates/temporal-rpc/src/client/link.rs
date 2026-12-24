@@ -171,6 +171,7 @@ impl Address {
             dialer,
             phase: watch::channel(Phase::Idle).0,
             connected: Mutex::default(),
+            retry: Arc::default(),
         });
         let channel = endpoint.connect_with_connector_lazy(tower::service_fn({
             let link = link.clone();
@@ -200,6 +201,8 @@ pub(super) struct Link {
     phase: watch::Sender<Phase>,
     /// A new connection until the channel picks it up.
     connected: Mutex<Option<Tracked>>,
+    /// Ends the delay before the next attempt.
+    retry: Arc<Notify>,
 }
 
 impl Link {
@@ -212,6 +215,11 @@ impl Link {
         if self.replace(&Phase::Idle, Phase::Connecting) {
             tokio::spawn(dial(Arc::downgrade(self)));
         }
+    }
+
+    /// Tries again at once if the last attempt failed.
+    pub fn reset_backoff(&self) {
+        self.retry.notify_waiters();
     }
 
     fn replace(&self, from: &Phase, to: Phase) -> bool {
@@ -256,6 +264,7 @@ impl Link {
 async fn dial(link: Weak<Link>) {
     let mut failures = 0;
     while let Some(link) = link.upgrade() {
+        let retry = link.retry.clone();
         match link.dialer.dial(&link.address).await {
             Ok(io) => {
                 let id = link.dialer.next_id.fetch_add(1, Ordering::Relaxed);
@@ -279,8 +288,10 @@ async fn dial(link: Weak<Link>) {
             }
         }
         drop(link);
-        tokio::time::sleep(backoff(failures, MAX_BACKOFF)).await;
-        failures += 1;
+        tokio::select! {
+            () = tokio::time::sleep(backoff(failures, MAX_BACKOFF)) => failures += 1,
+            () = retry.notified() => failures = 0,
+        }
     }
 }
 
