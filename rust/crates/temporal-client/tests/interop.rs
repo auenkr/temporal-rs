@@ -73,7 +73,7 @@ fn variable(name: &str) -> String {
 }
 
 /// Starts one service of the Go server on 127.0.0.`host`.
-fn start_server(service: &str, host: u8) -> Child {
+async fn start_server(service: &str, host: u8, address: &str) -> Child {
     let logs = PathBuf::from(variable("INTEROP_DIR"));
     fs::create_dir_all(&logs).unwrap();
     let log = fs::File::options()
@@ -82,7 +82,7 @@ fn start_server(service: &str, host: u8) -> Child {
         .open(logs.join(format!("{service}-{host}.log")))
         .unwrap();
     let ip = format!("127.0.0.{host}");
-    Command::new(variable("TEMPORAL_SERVER"))
+    let mut child = Command::new(variable("TEMPORAL_SERVER"))
         .args(["--allow-no-auth", "start", "--service", service])
         .env("NUM_HISTORY_SHARDS", SHARDS.to_string())
         .env("BIND_ON_IP", &ip)
@@ -92,7 +92,19 @@ fn start_server(service: &str, host: u8) -> Child {
         .stderr(log)
         .kill_on_drop(true)
         .spawn()
-        .unwrap()
+        .unwrap();
+    // Go updates cluster metadata before binding RPC. Concurrent initializers can lose the CAS.
+    wait(address, async || {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("{service}-{host} exited during startup: {status}");
+        }
+        tokio::net::TcpStream::connect(address)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    child
 }
 
 /// Asks a server to shut down and waits until it has.
@@ -362,13 +374,11 @@ fn queue(name: &str) -> Option<TaskQueue> {
 async fn go_cluster() {
     let _limit = limit::seconds(900);
 
-    // The first one initializes the database, so it needs a head start.
-    let _matching = start_server("matching", 1);
-    sleep(Duration::from_secs(10)).await;
-    let _matching_2 = start_server("matching", 2);
-    let _history = start_server("history", 1);
-    let history_2 = start_server("history", 2);
-    let _frontend = start_server("frontend", 1);
+    let _matching = start_server("matching", 1, MATCHING[0]).await;
+    let _matching_2 = start_server("matching", 2, MATCHING[1]).await;
+    let _history = start_server("history", 1, HISTORY[0]).await;
+    let history_2 = start_server("history", 2, HISTORY[1]).await;
+    let _frontend = start_server("frontend", 1, FRONTEND).await;
 
     let monitor = join(metadata_manager().await).await;
     let history_hosts = monitor.resolver(ServiceName::History).unwrap();
@@ -422,7 +432,6 @@ async fn go_cluster() {
     })
     .await;
     // All hosts of the cluster have to notice it.
-    sleep(Duration::from_secs(10)).await;
 
     let names = {
         let namespace_id = namespace_id.clone();
@@ -645,7 +654,7 @@ async fn go_cluster() {
     })
     .await;
     assert_eq!(hosts.into_keys().collect::<Vec<_>>(), HISTORY[..1]);
-    let mut history_2 = start_server("history", 2);
+    let mut history_2 = start_server("history", 2, HISTORY[1]).await;
     has_members(&*history_hosts, &HISTORY).await;
     let hosts = wait("shards have moved back", async || {
         check_shards(&*history, &*history_hosts).await
