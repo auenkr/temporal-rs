@@ -73,7 +73,7 @@ type rustConn struct {
 	reader *bufio.Reader
 }
 
-func startRustServer(cfg *config.SQL, clusterName string, routing routing) (*rustServer, error) {
+func startRustServer(cfg any, clusterName string, routing routing) (*rustServer, error) {
 	binary := os.Getenv("RUST_STORE_SERVER")
 	if binary == "" {
 		return nil, errors.New("RUST_STORE_SERVER is not set")

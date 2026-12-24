@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 use temporal_common::error::ServiceError;
 use temporal_common::go::Duration;
 use temporal_common::metrics::Handler;
-use temporal_config::{DataStore, Persistence, Sql};
+use temporal_config::{DataStore, Persistence};
 use temporal_dynamicconfig::Property;
 use temporal_persistence::Result;
-use temporal_persistence_visibility::elasticsearch::ElasticsearchConfig;
+use temporal_persistence_visibility::elasticsearch::{ElasticsearchConfig, ProcessorConfig};
 use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_persistence_visibility::store::{ChasmRegistry, Namespaces, SearchAttributeSources};
 use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager};
 use temporal_persistence_visibility_manager::*;
+use temporal_proto::temporal::api::enums::v1::IndexedValueType;
 use temporal_searchattribute::NoopMapper;
 use temporal_searchattribute::testing::{TestMapperProvider, TestProvider};
 use tokio::sync::OnceCell;
@@ -96,27 +97,23 @@ fn base(a: Go<'_>) -> VisibilityRequestBase {
 }
 
 pub struct Visibility {
-    config: Sql,
+    store: DataStore,
     /// Only the visibility tests have the tables.
     manager: OnceCell<Arc<dyn VisibilityManager>>,
 }
 
 impl Visibility {
-    pub fn new(config: Sql) -> Self {
+    pub fn new(store: DataStore) -> Self {
         Self {
-            config,
+            store,
             manager: OnceCell::new(),
         }
     }
 
     async fn open(&self) -> Result<Arc<dyn VisibilityManager>> {
-        let store = DataStore {
-            sql: Some(self.config.clone()),
-            ..DataStore::default()
-        };
         let persistence = Persistence {
             visibility_store: "test".into(),
-            data_stores: [("test".to_owned(), store)].into(),
+            data_stores: [("test".to_owned(), self.store.clone())].into(),
             ..Persistence::default()
         };
         let params = ManagerParams {
@@ -142,7 +139,14 @@ impl Visibility {
             elasticsearch: ElasticsearchConfig {
                 disable_order_by_clause: Property::fixed(false),
                 enable_manual_pagination: Property::fixed(true),
-                processor: None,
+                // Those of Go's suite.
+                processor: Some(ProcessorConfig {
+                    workers: Property::fixed(2),
+                    bulk_actions: Property::fixed(10),
+                    bulk_size: Property::fixed(1 << 20),
+                    flush_interval: Property::fixed(Duration::SECOND),
+                    ack_timeout: Property::fixed(Duration::from_secs(30)),
+                }),
             },
         };
         new_manager(&persistence, &params, &config).await
@@ -234,6 +238,19 @@ impl Visibility {
             "AdminCountExecutions" => {
                 let response = manager.admin_count_executions(&message(a)).await?;
                 Ok(encoded(&response))
+            }
+            "AddSearchAttributes" => {
+                let attributes = a.0["SearchAttributes"]
+                    .as_object()
+                    .expect("an object")
+                    .iter()
+                    .map(|(name, value)| {
+                        let number = value.as_i64().and_then(|n| i32::try_from(n).ok());
+                        let value_type = number.and_then(|n| IndexedValueType::try_from(n).ok());
+                        (name.clone(), value_type.expect("a type"))
+                    })
+                    .collect();
+                done(manager.add_search_attributes(&attributes).await)
             }
             _ => panic!("unknown method {method}"),
         }

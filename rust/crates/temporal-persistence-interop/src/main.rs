@@ -5,7 +5,8 @@
 //! or `{"error"}`. `args` are Go's store requests in `encoding/json`'s default form. Closing the
 //! connection cancels its call, as cancelling a context does in Go.
 //!
-//! Usage: `temporal-persistence-interop <socket> <sql config as JSON> <cluster name>`
+//! Usage: `temporal-persistence-interop <socket> <config as JSON> <cluster name>`. The config is
+//! Go's `config.SQL`, or `{"Elasticsearch": {"URL", "Version", "Index"}}` for visibility only.
 
 mod dispatch;
 mod go_json;
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use serde_json::{Value, json};
-use temporal_config::{Sql, Tls};
+use temporal_config::{DataStore, Sql, Tls, elasticsearch};
 use temporal_persistence::sql::SqlFactory;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -26,19 +27,23 @@ use managers::Managers;
 use visibility::Visibility;
 
 struct Server {
-    stores: Stores,
-    managers: Managers,
+    /// `None` for Elasticsearch.
+    persistence: Option<(Stores, Managers)>,
     visibility: Visibility,
 }
 
 impl Server {
     async fn call(&self, method: &str, args: &Value) -> temporal_persistence::Result<Value> {
-        if let Some(result) = self.managers.call(method, args).await {
+        if let Some(result) = self.visibility.call(method, args).await {
             return result;
         }
-        match self.visibility.call(method, args).await {
+        let (stores, managers) = self
+            .persistence
+            .as_ref()
+            .expect("Elasticsearch has only visibility");
+        match managers.call(method, args).await {
             Some(result) => result,
-            None => self.stores.call(method, args).await,
+            None => stores.call(method, args).await,
         }
     }
 }
@@ -80,6 +85,47 @@ fn sql_config(json: &Value) -> Sql {
     }
 }
 
+fn elasticsearch_config(json: &Value) -> anyhow::Result<elasticsearch::Config> {
+    let text = |key: &str| json[key].as_str().context("incomplete config");
+    let (scheme, host) = text("URL")?.split_once("://").context("not a URL")?;
+    let mut config = elasticsearch::Config {
+        version: text("Version")?.to_owned(),
+        indices: [(
+            elasticsearch::VISIBILITY_INDEX.to_owned(),
+            text("Index")?.to_owned(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    config.url.scheme = scheme.to_owned();
+    config.url.host = host.to_owned();
+    Ok(config)
+}
+
+async fn new_server(config: &Value, cluster_name: &str) -> anyhow::Result<Server> {
+    if let Some(config) = config.get("Elasticsearch") {
+        return Ok(Server {
+            persistence: None,
+            visibility: Visibility::new(DataStore {
+                elasticsearch: Some(elasticsearch_config(config)?),
+                ..DataStore::default()
+            }),
+        });
+    }
+    let config = sql_config(config);
+    let factory = Arc::new(SqlFactory::new(&config, cluster_name).await?);
+    Ok(Server {
+        persistence: Some((
+            Stores::new(&*factory)?,
+            Managers::new(factory, cluster_name)?,
+        )),
+        visibility: Visibility::new(DataStore {
+            sql: Some(config),
+            ..DataStore::default()
+        }),
+    })
+}
+
 async fn serve(stream: UnixStream, server: Arc<Server>) -> anyhow::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
@@ -106,13 +152,7 @@ async fn main() -> anyhow::Result<()> {
     let [_, socket, config, cluster_name] = args.as_slice() else {
         anyhow::bail!("usage: temporal-persistence-interop <socket> <config> <cluster name>");
     };
-    let config = sql_config(&serde_json::from_str(config)?);
-    let factory = Arc::new(SqlFactory::new(&config, cluster_name).await?);
-    let server = Arc::new(Server {
-        stores: Stores::new(&*factory)?,
-        managers: Managers::new(factory, cluster_name)?,
-        visibility: Visibility::new(config),
-    });
+    let server = Arc::new(new_server(&serde_json::from_str(config)?, cluster_name).await?);
     let listener = UnixListener::bind(socket)?;
     // The client waits for this line.
     println!("ready");

@@ -2,7 +2,9 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +22,6 @@ import (
 	"go.temporal.io/server/common/payload"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
 	"go.temporal.io/server/common/persistence/serialization"
-	"go.temporal.io/server/common/persistence/sql/sqlplugin"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"google.golang.org/protobuf/proto"
@@ -79,6 +80,10 @@ func (s *rustVisibilityManager) GetWorkflowExecution(ctx context.Context, reques
 	return routed(ctx, s.m, "GetWorkflowExecution", request, manager.AdminVisibilityManager.GetWorkflowExecution)
 }
 
+func (s *rustVisibilityManager) AddSearchAttributes(ctx context.Context, request *manager.AddSearchAttributesRequest) error {
+	return routedError(ctx, s.m, "AddSearchAttributes", request, manager.AdminVisibilityManager.AddSearchAttributes)
+}
+
 func (s *rustVisibilityManager) AdminListExecutions(ctx context.Context, request *adminservice.ListExecutionsRequest) (*adminservice.ListExecutionsResponse, error) {
 	return routed(ctx, s.m, "AdminListExecutions", request, manager.AdminVisibilityManager.AdminListExecutions)
 }
@@ -117,21 +122,35 @@ func clearMessageState(list reflect.Value) {
 // rustVisibilitySuite is Go's suite with the manager replaced.
 type rustVisibilitySuite struct {
 	VisibilityPersistenceSuite
-	routing routing
+	routing       routing
+	elasticsearch bool
 	// goManager is the one that the suite made.
 	goManager manager.AdminVisibilityManager
 }
 
-func newRustVisibilitySuite(db rustDatabase, routing routing) *rustVisibilitySuite {
+func newRustVisibilitySuite(t *testing.T, routing routing) *rustVisibilitySuite {
 	s := &rustVisibilitySuite{routing: routing}
-	s.TestBase = persistencetests.NewTestBaseWithSQL(db.options())
+	switch os.Getenv("RUST_STORE_DB") {
+	case "elasticsearch", "elasticsearch8", "opensearch2":
+		s.TestBase = persistencetests.NewTestBaseWithEs(persistencetests.GetEsTestClusterOption())
+	default:
+		s.TestBase = persistencetests.NewTestBaseWithSQL(selectedDatabase(t).options())
+	}
 	return s
 }
 
 func (s *rustVisibilitySuite) SetupSuite() {
 	s.VisibilityPersistenceSuite.SetupSuite()
 	cfg := s.DefaultTestCluster.Config()
-	server, err := startRustServer(cfg.DataStores[cfg.VisibilityStore].SQL, rustTestCluster, s.routing)
+	store := cfg.DataStores[cfg.VisibilityStore]
+	var rustConfig any = store.SQL
+	if es := store.Elasticsearch; es != nil {
+		s.elasticsearch = true
+		rustConfig = map[string]any{"Elasticsearch": map[string]string{
+			"URL": es.URL.String(), "Version": es.Version, "Index": es.GetVisibilityIndex(),
+		}}
+	}
+	server, err := startRustServer(rustConfig, rustTestCluster, s.routing)
 	require.NoError(s.T(), err)
 	s.goManager = s.VisibilityMgr.(manager.AdminVisibilityManager)
 	s.VisibilityMgr = newRustVisibilityManager(server, s.goManager)
@@ -139,10 +158,9 @@ func (s *rustVisibilitySuite) SetupSuite() {
 
 // TestRustVisibility runs Go's visibility suite with each routing.
 func TestRustVisibility(t *testing.T) {
-	db := selectedDatabase(t)
 	for _, routing := range routings {
 		t.Run(string(routing), func(t *testing.T) {
-			suite.Run(t, newRustVisibilitySuite(db, routing))
+			suite.Run(t, newRustVisibilitySuite(t, routing))
 		})
 	}
 }
@@ -150,7 +168,7 @@ func TestRustVisibility(t *testing.T) {
 // TestRustVisibilityQueries has records with all fields, written by both implementations, and checks
 // that both give the same answers and errors.
 func TestRustVisibilityQueries(t *testing.T) {
-	s := newRustVisibilitySuite(selectedDatabase(t), allRust)
+	s := newRustVisibilitySuite(t, allRust)
 	// Only the set-up of the suite is needed, not its tests.
 	s.SetT(t)
 	s.SetupSuite()
@@ -163,11 +181,13 @@ func TestRustVisibilityQueries(t *testing.T) {
 		"go":   s.goManager,
 		"rust": s.VisibilityMgr.(manager.AdminVisibilityManager),
 	}
+	s.addSearchAttributes(t, writers)
 	start := time.Date(2026, 3, 1, 12, 0, 0, 123456789, time.UTC)
 	for _, name := range []string{"go", "rust"} {
 		s.writeRecords(t, writers[name], namespaceID, name, start)
 		start = start.Add(time.Hour)
 	}
+	s.waitForCount(t, namespaceID, 10)
 	for _, query := range visibilityQueries {
 		t.Run(query, func(t *testing.T) { s.compare(t, namespaceID, query) })
 	}
@@ -181,6 +201,41 @@ func TestRustVisibilityQueries(t *testing.T) {
 		require.ErrorAs(t, err, &invalid)
 	})
 	s.checkDeletes(t, writers, namespaceID)
+}
+
+// addSearchAttributes makes the fields of the test searchable. The index of the test does not have
+// them, SQL databases do.
+func (s *rustVisibilitySuite) addSearchAttributes(t *testing.T, writers map[string]manager.AdminVisibilityManager) {
+	add := func(writer string, attributes map[string]enumspb.IndexedValueType) error {
+		return writers[writer].AddSearchAttributes(s.ctx, &manager.AddSearchAttributesRequest{SearchAttributes: attributes})
+	}
+	if !s.elasticsearch {
+		requireSameError(t, add("go", nil), add("rust", map[string]enumspb.IndexedValueType{}))
+		return
+	}
+	require.NoError(t, add("go", map[string]enumspb.IndexedValueType{
+		"Bool01": enumspb.INDEXED_VALUE_TYPE_BOOL,
+	}))
+	all := map[string]enumspb.IndexedValueType{
+		"Bool01":        enumspb.INDEXED_VALUE_TYPE_BOOL,
+		"Int01":         enumspb.INDEXED_VALUE_TYPE_INT,
+		"Double01":      enumspb.INDEXED_VALUE_TYPE_DOUBLE,
+		"Datetime01":    enumspb.INDEXED_VALUE_TYPE_DATETIME,
+		"Keyword01":     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"Text01":        enumspb.INDEXED_VALUE_TYPE_TEXT,
+		"KeywordList01": enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+	}
+	require.NoError(t, add("rust", all))
+	// It would fail if Rust had used different types.
+	require.NoError(t, add("go", all))
+}
+
+// waitForCount waits until Elasticsearch finds the latest writes.
+func (s *rustVisibilitySuite) waitForCount(t *testing.T, namespaceID namespace.ID, count int64) {
+	require.Eventually(t, func() bool {
+		found, err := s.goManager.CountWorkflowExecutions(s.ctx, &manager.CountWorkflowExecutionsRequest{NamespaceID: namespaceID})
+		return err == nil && found.Count == count
+	}, 30*time.Second, 200*time.Millisecond)
 }
 
 func allAttributes(i int, start time.Time) *commonpb.SearchAttributes {
@@ -316,17 +371,19 @@ func requireSamePageToken(t *testing.T, first bool, want, got []byte) {
 		require.Equal(t, string(want), string(got))
 		return
 	}
-	wantToken, err := sqlplugin.DeserializeVisibilityPageToken(want)
-	require.NoError(t, err)
-	gotToken, err := sqlplugin.DeserializeVisibilityPageToken(got)
-	require.NoError(t, err)
-	require.NotNil(t, wantToken.QueryTime)
-	require.NotNil(t, gotToken.QueryTime)
-	require.WithinDuration(t, *wantToken.QueryTime, *gotToken.QueryTime, time.Minute)
-	gotToken.QueryTime = wantToken.QueryTime
-	got, err = sqlplugin.SerializeVisibilityPageToken(gotToken)
-	require.NoError(t, err)
-	require.Equal(t, string(want), string(got))
+	// Tokens of SQL and Elasticsearch have different fields apart from this one.
+	split := func(token []byte) (time.Time, map[string]json.RawMessage) {
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(token, &fields))
+		var queryTime time.Time
+		require.NoError(t, json.Unmarshal(fields["QueryTime"], &queryTime))
+		delete(fields, "QueryTime")
+		return queryTime, fields
+	}
+	wantTime, wantFields := split(want)
+	gotTime, gotFields := split(got)
+	require.WithinDuration(t, wantTime, gotTime, time.Minute)
+	require.Equal(t, wantFields, gotFields)
 }
 
 func requireSameError(t *testing.T, want, got error) {
@@ -372,6 +429,7 @@ func (s *rustVisibilitySuite) checkDeletes(t *testing.T, writers map[string]mana
 		_, rustErr := s.VisibilityMgr.GetWorkflowExecution(s.ctx, get)
 		requireSameError(t, goErr, rustErr)
 	}
+	s.waitForCount(t, namespaceID, 0)
 	// The attributes are in tables of their own.
 	s.compare(t, namespaceID, "Keyword01 IS NOT NULL")
 	s.compare(t, namespaceID, "")
