@@ -1,8 +1,8 @@
 //! Timers of the workflow, and the tasks for the next timer that fires.
 
-use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
 use temporal_common::enums::GoEnum;
 use temporal_common::failure;
+use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
 use temporal_proto::temporal::api::enums::v1::{RetryState, TimeoutType};
 use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
 use temporal_proto::temporal::api::history::v1::{

@@ -70,7 +70,10 @@ impl Transfer {
         if matches!(task.kind, TaskKind::CancelExecution { .. }) {
             if let Some(transfer) = api.prepare_cancel_transfer(task).await? {
                 let request = tonic::Request::new(transfer.request.clone());
-                let answer = self.history.request_cancel_workflow_execution(request).await;
+                let answer = self
+                    .history
+                    .request_cancel_workflow_execution(request)
+                    .await;
                 let answer = answer.map(drop).map_err(ServiceError::from);
                 api.finish_cancel(task, transfer, answer).await?;
             }

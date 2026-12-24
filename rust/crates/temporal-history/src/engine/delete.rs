@@ -306,7 +306,8 @@ impl WorkflowApi {
             .any_run(&shard, &task.workflow_key, workflow_archetype_id())
             .await?;
         let state = lease.state().expect("loaded");
-        if state.is_running() || (state.namespace().is_global() && state.close_version()? != version)
+        if state.is_running()
+            || (state.namespace().is_global() && state.close_version()? != version)
         {
             return lease.release();
         }

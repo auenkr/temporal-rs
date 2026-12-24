@@ -289,7 +289,9 @@ impl WorkflowApi {
         super::child::require_active(state, shard.as_ref())?;
         let is_global = state.namespace().is_global();
         let infos = state.pending().request_cancels().items();
-        let info = infos.get(&id).filter(|i| !is_global || i.version == version);
+        let info = infos
+            .get(&id)
+            .filter(|i| !is_global || i.version == version);
         let Some(request_id) = info.map(|i| i.cancel_request_id.clone()) else {
             lease.release()?;
             return Ok(None);
@@ -301,7 +303,12 @@ impl WorkflowApi {
         let execution = a.workflow_execution.as_ref();
         let namespaces = &shard.services().namespaces;
         let namespace = find_namespace(namespaces, &a.namespace_id, &a.namespace).await?;
-        let target = target_of(namespace.as_deref(), &a.namespace, &a.namespace_id, execution);
+        let target = target_of(
+            namespace.as_deref(),
+            &a.namespace,
+            &a.namespace_id,
+            execution,
+        );
         let cause = if namespace.is_none() {
             Some(CancelCause::NamespaceNotFound)
         } else if is_self(task, &target.namespace_id, execution) {
@@ -381,7 +388,9 @@ impl WorkflowApi {
         super::child::require_active(state, shard.as_ref())?;
         let is_global = state.namespace().is_global();
         let infos = state.pending().signals().items();
-        let info = infos.get(&id).filter(|i| !is_global || i.version == version);
+        let info = infos
+            .get(&id)
+            .filter(|i| !is_global || i.version == version);
         let Some(request_id) = info.map(|i| i.request_id.clone()) else {
             lease.release()?;
             return Ok(None);
@@ -393,7 +402,12 @@ impl WorkflowApi {
         let execution = a.workflow_execution.as_ref();
         let namespaces = &shard.services().namespaces;
         let namespace = find_namespace(namespaces, &a.namespace_id, &a.namespace).await?;
-        let target = target_of(namespace.as_deref(), &a.namespace, &a.namespace_id, execution);
+        let target = target_of(
+            namespace.as_deref(),
+            &a.namespace,
+            &a.namespace_id,
+            execution,
+        );
         let cause = if namespace.is_none() {
             Some(SignalCause::NamespaceNotFound)
         } else if is_self(task, &target.namespace_id, execution) {
