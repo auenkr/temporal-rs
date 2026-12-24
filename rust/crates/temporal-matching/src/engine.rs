@@ -664,6 +664,10 @@ impl ManagedPartition for Manager {
 
 #[async_trait]
 impl QueueHost for Manager {
+    async fn wait_for_user_data_write(&self) -> Result<()> {
+        self.user_data.latest_user_data().await.map(|_| ())
+    }
+
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause) {
         if Arc::ptr_eq(self.queue(), &queue) {
             self.unload(cause);

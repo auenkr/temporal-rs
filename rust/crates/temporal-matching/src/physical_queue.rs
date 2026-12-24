@@ -93,6 +93,9 @@ fn version_not_ready() -> Error {
 /// The partition of a physical queue.
 #[async_trait]
 pub trait QueueHost: Send + Sync {
+    /// Wait for the partition owner to publish any pending user data write.
+    async fn wait_for_user_data_write(&self) -> Result<()>;
+
     /// Starts to unload the queue. May be called more than once.
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause);
 
@@ -975,7 +978,9 @@ impl PhysicalQueue {
         })
     }
 
-    fn is_registered(&self, version: &WorkerDeploymentVersion) -> Result<bool> {
+    async fn is_registered(&self, version: &WorkerDeploymentVersion) -> Result<bool> {
+        let host = self.parts.host.upgrade().ok_or_else(task_queue_closed)?;
+        host.wait_for_user_data_write().await?;
         self.deployment_data(|data| deployment_data::has_version(data, version))
     }
 
@@ -994,7 +999,7 @@ impl PhysicalQueue {
             return Ok(());
         }
         let version = version::from_deployment(&deployment);
-        if self.is_registered(&version)? {
+        if self.is_registered(&version).await? {
             return Ok(());
         }
         let _turn = tokio::select! {
@@ -1003,7 +1008,7 @@ impl PhysicalQueue {
             turn = self.registration.lock() => turn,
         };
         // Another poll may have registered it in the meantime.
-        if self.is_registered(&version)? {
+        if self.is_registered(&version).await? {
             return Ok(());
         }
         if let Err(error) = self.register(&deployment, call).await {
