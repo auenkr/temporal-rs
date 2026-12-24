@@ -28,7 +28,7 @@ impl MapCounter {
     /// Also returns whether the key did not fit.
     pub(super) fn get_pass_with_overflow(&mut self, key: &str, base: i64, inc: i64) -> (i64, bool) {
         if let Some(&i) = self.index.get(key) {
-            let count = base.max(self.heap[i].count + inc);
+            let count = base.max(self.heap[i].count.wrapping_add(inc));
             self.set_count(i, count);
             (count, false)
         } else {

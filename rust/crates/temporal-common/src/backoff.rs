@@ -100,7 +100,7 @@ impl Exponential {
             return None;
         }
         let mut next = self.initial.0 as f64 * powi(self.coefficient, i64::from(attempts) - 1);
-        if next <= 0.0 {
+        if next.is_nan() || next <= 0.0 {
             return None;
         }
         if let Some(maximum) = self.maximum {
