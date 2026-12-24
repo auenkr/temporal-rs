@@ -502,3 +502,14 @@ TestRustUnknownFields. It runs in the persistence matrix on SQLite, PostgreSQL
 and MySQL. The test shard only supplies a local clock and cluster identity.
 The signal request advances LastRunningClock even without a history batch.
 The fixture reserves one clock ID in the shard range and rejects emitted tasks or events.
+
+### Engine API follow-up
+
+WorkflowApi is a per-shard API surface for matching validity checks, reset
+sticky queue and remove signal mutable state. A future vector clock only
+triggers an ownership check if cluster and shard IDs both match. For an
+implicit current run which has closed, reread the pointer under its own lock.
+Go returns a retryable error when that pointer moved. ResetStickyTaskQueue
+changes the cache only. RemoveSignalMutableState commits an active mutation.
+Standalone activity component validation, queue engine wiring and gRPC
+registration remain open.

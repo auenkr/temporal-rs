@@ -106,6 +106,13 @@ impl Cache {
         }
     }
 
+    pub(crate) async fn current_run_id(&self, shard: &dyn ShardContext, key: WorkflowKey, archetype: ArchetypeId, priority: Priority) -> Result<String> {
+        let pointer = self.acquire(key, archetype, priority).await?;
+        let id = shard.get_current_execution(pointer.request.clone()).await?.run_id;
+        pointer.release()?;
+        Ok(id)
+    }
+
     /// Resolve the current pointer under its own lock. Release it before
     /// taking the run lock, as in GetCurrentRunID.
     pub async fn acquire_run(
@@ -116,12 +123,7 @@ impl Cache {
         priority: Priority,
     ) -> Result<Lease> {
         if key.run_id.is_empty() {
-            let pointer = self.acquire(key.clone(), archetype, priority).await?;
-            key.run_id = shard
-                .get_current_execution(pointer.request.clone())
-                .await?
-                .run_id;
-            pointer.release()?;
+            key.run_id = self.current_run_id(shard, key.clone(), archetype, priority).await?;
             if key.run_id.is_empty() {
                 return Err(Error::internal("current execution has no run ID"));
             }
