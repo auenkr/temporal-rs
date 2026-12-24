@@ -48,7 +48,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         return Err("the Rust frontend does not yet support global namespace replication".into());
     }
     tracing::warn!(
-        "Rust frontend has partial gRPC coverage; HTTP, most OperatorService methods, some AdminService methods, archival and worker state RPCs are unavailable"
+        "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, archival reads and worker state RPCs are unavailable"
     );
     let unsupported = Arc::new(Unsupported);
     let chain = interceptor_chain(shared, unsupported.clone())?;

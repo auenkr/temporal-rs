@@ -39,6 +39,7 @@ struct Frontend {
     stores: temporal_frontend::workflow_handler::Stores,
     endpoints: Option<Arc<EndpointRegistry>>,
     polls: TaskTracker,
+    http: http_api::Server,
 }
 
 /// Wrap all RPCs, including namespace calls, in the same interceptor chain.
@@ -85,6 +86,7 @@ pub async fn workflow_service(
         stores,
         endpoints,
         polls,
+        http: http_api::Server::default(),
     };
     service.set_status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
@@ -117,6 +119,7 @@ impl Service for Frontend {
     }
 
     async fn start(&self) -> Result<(), String> {
+        self.http.start(&self.shared, self.routes.clone()).await?;
         if let Some(endpoints) = &self.endpoints {
             endpoints.start();
         }
@@ -137,6 +140,7 @@ impl Service for Frontend {
     }
 
     async fn stop(&self) {
+        self.http.stop(self.grace()).await;
         // The server ended the open polls. Matching has to hear of it before the clients close,
         // or it could hand tasks to them.
         self.polls.close();
@@ -239,6 +243,7 @@ pub async fn namespace_handler(
 
 mod admin;
 mod endpoints;
+mod http_api;
 mod production;
 pub use production::build;
 mod workflows;

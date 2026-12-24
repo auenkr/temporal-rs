@@ -692,3 +692,13 @@ DescribeNamespaceRestore reads the registry by ID before name and looks up
 temporal-sys-restore-namespace/{namespaceID}/{restoreID} in temporal-system.
 RefreshExecutions heartbeat and RestoreStats memo use Go PascalCase JSON.
 Remote host forwarding is pending. Only the stored record is returned there.
+
+History main 322ae5ed merged cleanly in fddd7e73. Run 51583537714 passed
+the SQL cluster continuation and restore status comparison on 4b2d529c.
+The HTTP gateway derives routes only from public Workflow and Operator
+google.api.http options, forwarding through tonic Routes for interception.
+The external listener uses the same bind IP and httpPort, with zero disabling
+it. TLS listeners are currently skipped to avoid a plaintext downgrade.
+The namespace swap checks both DescribeNamespace aliases on port 7243.
+Missing HTTP features include payload shorthand, richer query decoding,
+status details, streaming, OpenAPI, Nexus and TLS.

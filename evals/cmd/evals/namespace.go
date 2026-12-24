@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"errors"
 	"fmt"
 	"os"
@@ -96,6 +98,9 @@ func namespaceSmoke() (err error) {
 					return fmt.Errorf("unexpected namespace %s: %v", name, resp)
 				}
 				*id = info.GetId()
+				if err := checkHTTPNamespace(ctx, name, *id); err != nil {
+					return err
+				}
 			}
 			if i == 0 {
 				// Keep the standalone targets registered across both comparison passes.
@@ -178,6 +183,30 @@ func namespaceSmoke() (err error) {
 			return fmt.Errorf("frontend %s step %d: %w", implementation, i, err)
 		}
 		fmt.Printf("namespace RPCs passed on %s frontend, step %d\n", implementation, i)
+	}
+	return nil
+}
+
+// Compare both HTTP bindings with the gRPC namespace ID on each side of the swap.
+func checkHTTPNamespace(ctx context.Context, name, id string) error {
+	for _, prefix := range []string{"/cluster/namespaces/", "/api/v1/namespaces/"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:7243"+prefix+name+"?pretty", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		var result struct {
+			NamespaceInfo struct{ ID, Name string }
+			Message       string
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || result.NamespaceInfo.ID != id || result.NamespaceInfo.Name != name {
+			return fmt.Errorf("HTTP %s: %s, response %+v, decode error %v", req.URL, resp.Status, result, err)
+		}
 	}
 	return nil
 }
