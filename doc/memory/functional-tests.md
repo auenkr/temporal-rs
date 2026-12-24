@@ -114,3 +114,17 @@ After both registration reads waited for the pending owner write, run 5158486297
 passed five rollback and five stale-Matching PinnedCaN trials per implementation.
 This explains the extra failure behind the rollback hook. The full seven-group
 comparison has not been repeated with all of the above changes together.
+
+### Combined rerun 51587864664 at 05ddf437 against Go 51550613704
+
+All seven groups again had zero PostgreSQL connection-limit lines on both sides.
+TestVersioning3FunctionalSuite passed 304 with 4 shared skips on each side. The
+one-time override and query suites passed 13 and 56 respectively on each side.
+Neither forced session acquisition case failed. Of 62 Rust-only results, 57 are
+the capture assertions above and 4 still need the assignment and task-add hooks.
+The remaining TestNexusStandaloneCallbacksTestSuite/TestCompletionCallbacks parent
+timed out at 90 s after its children passed. Go appears as absent because compare.py
+omits passing parents. Five isolated repeats on each side with the same binaries
+(51594026201) passed. The timeout remains unexplained. The two query tests that
+previously failed only in Go failed on both sides. The workflow redirect test
+still failed only on Go. The seven-group comparison remains red.
