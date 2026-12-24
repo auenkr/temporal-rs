@@ -55,7 +55,13 @@ fn opaque_nodes_survive_reads_and_block_writes() {
     assert_eq!(record.chasm_nodes, nodes);
     let retained = &record.chasm_nodes["Callbacks#opaque"];
     assert_eq!(retained.metadata.to_blob().unwrap().data, bytes);
-    assert!(matches!(state.close_transaction_as_snapshot(Active, None), Err(Error::NotPorted(_))));
-    assert!(matches!(state.close_transaction_as_mutation(Passive, None), Err(Error::NotPorted(_))));
+    assert!(matches!(
+        state.close_transaction_as_snapshot(Active, None),
+        Err(Error::NotPorted(_))
+    ));
+    assert!(matches!(
+        state.close_transaction_as_mutation(Passive, None),
+        Err(Error::NotPorted(_))
+    ));
     assert_eq!(state.to_record().chasm_nodes, nodes);
 }
