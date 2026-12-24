@@ -1,4 +1,4 @@
-package main
+package cluster
 
 import (
 	"bytes"
@@ -6,15 +6,14 @@ import (
 	"net"
 	"time"
 
-	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
 // Send an empty HealthCheckRequest. Standard gRPC clients normalize the
 // authority, so use a framer to distinguish absent and explicitly empty values.
-func authorityProbe(authorities []string, contentType string, host bool) (bool, error) {
-	conn, err := net.DialTimeout("tcp", cluster.FrontendAddress, 5*time.Second)
+func authorityProbe(address string, authorities []string, contentType string, host bool) (bool, error) {
+	conn, err := net.DialTimeout("tcp", cluster.address, 5*time.Second)
 	if err != nil {
 		return false, err
 	}
@@ -84,7 +83,8 @@ func authorityProbe(authorities []string, contentType string, host bool) (bool, 
 	}
 }
 
-func checkAuthorities(impl string) error {
+// CheckAuthorities compares HTTP/2 authority handling on the gRPC health endpoint.
+func CheckAuthorities(address, impl string) error {
 	for _, test := range []struct {
 		name        string
 		values      []string
@@ -98,10 +98,10 @@ func checkAuthorities(impl string) error {
 		{"ambiguous host", []string{""}, "application/grpc", true, false},
 		{"non-gRPC", []string{""}, "application/json", false, false},
 	} {
-		if impl == cluster.Go && !test.want {
+		if impl == Go && !test.want {
 			continue
 		}
-		ok, err := authorityProbe(test.values, test.contentType, test.host)
+		ok, err := authorityProbe(address, test.values, test.contentType, test.host)
 		if err != nil || ok != test.want {
 			return fmt.Errorf("%s authority %s: success=%t, expected %t, error=%v", impl, test.name, ok, test.want, err)
 		}
