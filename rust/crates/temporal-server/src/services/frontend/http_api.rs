@@ -119,7 +119,12 @@ fn bindings() -> Result<(DescriptorPool, Vec<Binding>), String> {
 }
 
 impl Server {
-    pub(super) async fn start(&self, shared: &Shared, routes: Routes, chain: Arc<temporal_frontend::chain::Chain>) -> Result<(), String> {
+    pub(super) async fn start(
+        &self,
+        shared: &Shared,
+        routes: Routes,
+        chain: Arc<temporal_frontend::chain::Chain>,
+    ) -> Result<(), String> {
         let rpc = shared.rpc_settings();
         if shared.name != ServiceName::Frontend || rpc.http_port == 0 {
             return Ok(());

@@ -1,9 +1,11 @@
 //! Incoming Nexus HTTP calls have their own protocol and failure envelope.
 //! Decode each path component only after splitting, so escaped slashes stay in IDs.
 mod response;
-use response::dispatch_response;
 use super::*;
-use temporal_frontend::configs::quotas::{COMPLETE_NEXUS_OPERATION,DISPATCH_NEXUS_BY_ENDPOINT,DISPATCH_NEXUS_BY_TASK_QUEUE};
+use response::dispatch_response;
+use temporal_frontend::configs::quotas::{
+    COMPLETE_NEXUS_OPERATION, DISPATCH_NEXUS_BY_ENDPOINT, DISPATCH_NEXUS_BY_TASK_QUEUE,
+};
 use temporal_nexus::{
     callback_token, content, endpoint_registry::Endpoints, failure::NexusFailure, link::NexusLink,
 };
@@ -117,8 +119,22 @@ impl Call<'_> {
             .unwrap_or_default()
     }
 
-    async fn authorize(&self, method: &'static str, ns: &str, endpoint: &str) -> Result<temporal_frontend::chain::NexusAdmission> {
-        self.gateway.chain.admit_nexus(method,ns,endpoint,MetadataMap::from_headers(self.headers.clone())).await.map_err(rpc_error)
+    async fn authorize(
+        &self,
+        method: &'static str,
+        ns: &str,
+        endpoint: &str,
+    ) -> Result<temporal_frontend::chain::NexusAdmission> {
+        self.gateway
+            .chain
+            .admit_nexus(
+                method,
+                ns,
+                endpoint,
+                MetadataMap::from_headers(self.headers.clone()),
+            )
+            .await
+            .map_err(rpc_error)
     }
 
     fn payload(
@@ -402,11 +418,13 @@ impl Call<'_> {
             ..Default::default()
         };
         let client = shared.matching().map_err(|_| internal())?;
-        let response =
-            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(tonic::Request::new(req)))
-                .await
-                .map_err(rpc_error)?
-                .into_inner();
+        let response = headers::scope::scope(
+            admission.metadata,
+            client.dispatch_nexus_task(tonic::Request::new(req)),
+        )
+        .await
+        .map_err(rpc_error)?
+        .into_inner();
         dispatch_response(response, cancel)
     }
 }
@@ -423,9 +441,9 @@ fn rpc_error(status: Status) -> Error {
     use tonic::Code;
     match status.code() {
         Code::NotFound => missing(status.message()),
-        Code::PermissionDenied=>Error(StatusCode::FORBIDDEN,"permission denied".into(),None),
-        Code::Unauthenticated=>Error(StatusCode::UNAUTHORIZED,"unauthorized".into(),None),
-        Code::InvalidArgument=>bad(status.message()),
+        Code::PermissionDenied => Error(StatusCode::FORBIDDEN, "permission denied".into(), None),
+        Code::Unauthenticated => Error(StatusCode::UNAUTHORIZED, "unauthorized".into(), None),
+        Code::InvalidArgument => bad(status.message()),
         Code::Unavailable => Error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable".into(),
@@ -466,4 +484,3 @@ fn proto_failure(f: NexusFailure, depth: u8) -> Result<nx::Failure> {
             .transpose()?,
     })
 }
-

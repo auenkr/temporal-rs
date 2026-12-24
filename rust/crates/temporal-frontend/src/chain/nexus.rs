@@ -25,19 +25,35 @@ impl Chain {
     ) -> Result<NexusAdmission, Status> {
         let mut request = NexusRequest(namespace.to_owned());
         self.namespaces.fill_in(&mut request).await?;
-        self.gate.check(&mut metadata, None, &CallTarget{
-            api:method,namespace,nexus_endpoint:endpoint,request:None,
-        }).await?;
-        self.namespaces.check(method,&request).await?;
+        self.gate
+            .check(
+                &mut metadata,
+                None,
+                &CallTarget {
+                    api: method,
+                    namespace,
+                    nexus_endpoint: endpoint,
+                    request: None,
+                },
+            )
+            .await?;
+        self.namespaces.check(method, &request).await?;
         // Only trusted metadata may affect service quotas or propagate to peers.
-        let mut output=MetadataMap::new();
-        headers::set_principal(&mut output,headers::get_principal(&metadata).as_ref());
-        headers::set(&mut output,headers::CALLER_NAME,namespace);
-        headers::set(&mut output,headers::CALLER_TYPE,caller_type::API);
-        headers::set(&mut output,headers::CALL_ORIGIN,api::method_name(method));
-        let permit=self.concurrency.enter(method,&request,namespace,&self.metrics)?;
-        self.namespace_rate.check(method,&request,namespace,&output,None).await?;
-        self.host_rate.check(method,&request,&output)?;
-        Ok(NexusAdmission{metadata:output,_permit:permit})
+        let mut output = MetadataMap::new();
+        headers::set_principal(&mut output, headers::get_principal(&metadata).as_ref());
+        headers::set(&mut output, headers::CALLER_NAME, namespace);
+        headers::set(&mut output, headers::CALLER_TYPE, caller_type::API);
+        headers::set(&mut output, headers::CALL_ORIGIN, api::method_name(method));
+        let permit = self
+            .concurrency
+            .enter(method, &request, namespace, &self.metrics)?;
+        self.namespace_rate
+            .check(method, &request, namespace, &output, None)
+            .await?;
+        self.host_rate.check(method, &request, &output)?;
+        Ok(NexusAdmission {
+            metadata: output,
+            _permit: permit,
+        })
     }
 }
