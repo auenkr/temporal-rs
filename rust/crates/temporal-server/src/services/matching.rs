@@ -2,17 +2,15 @@
 
 use std::sync::Arc;
 
-use temporal_matching::client::{DeploymentVisibility, Deployments};
+use temporal_client::Retryable;
 use temporal_common::{backoff::policies, error::ServiceError};
 use temporal_dynamicconfig::keys;
-use temporal_client::Retryable;
+use temporal_matching::client::{DeploymentVisibility, Deployments};
 use temporal_matching::handler::Handler;
 use temporal_matching::services::{NodeServices, ServiceParts};
 use temporal_membership::ServiceName;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
-use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::{
-    MatchingServiceServer,
-};
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingServiceServer;
 
 use crate::startup::Shared;
 
@@ -60,5 +58,6 @@ pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
         services,
         resolver,
         config: shared.dynamic_config.clone(),
-    }).accept_compressed(tonic::codec::CompressionEncoding::Gzip))
+    })
+    .accept_compressed(tonic::codec::CompressionEncoding::Gzip))
 }

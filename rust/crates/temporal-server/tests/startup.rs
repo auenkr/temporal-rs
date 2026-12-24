@@ -47,7 +47,10 @@ struct UnusedVisibility;
 
 #[async_trait]
 impl temporal_matching::client::DeploymentVisibility for UnusedVisibility {
-    async fn count(&self, _: &temporal_namespace::Namespace) -> temporal_matching::error::Result<i64> {
+    async fn count(
+        &self,
+        _: &temporal_namespace::Namespace,
+    ) -> temporal_matching::error::Result<i64> {
         panic!("metadata requests must not count deployments")
     }
 }
@@ -69,7 +72,11 @@ impl Service for Stub {
     fn routes(&self) -> Routes {
         let routes = Routes::new(health_reporter().1);
         if self.shared.name == ServiceName::Matching {
-            let service = temporal_server::services::matching::server(&self.shared, Arc::new(UnusedVisibility)).unwrap();
+            let service = temporal_server::services::matching::server(
+                &self.shared,
+                Arc::new(UnusedVisibility),
+            )
+            .unwrap();
             routes.add_service(service)
         } else {
             routes
@@ -239,7 +246,8 @@ async fn serves_until_it_is_told_to_stop() {
                     .await
                     .unwrap();
                 let mut rpc =
-                    matching::matching_service_client::MatchingServiceClient::new(channel).send_compressed(tonic::codec::CompressionEncoding::Gzip);
+                    matching::matching_service_client::MatchingServiceClient::new(channel)
+                        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
                 let request = matching::ListTaskQueuePartitionsRequest {
                     namespace: "temporal-system".into(),
                     task_queue: Some(temporal_proto::temporal::api::taskqueue::v1::TaskQueue {
