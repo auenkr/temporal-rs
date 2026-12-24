@@ -221,3 +221,206 @@ fn add_prefix(expr: &mut Expr) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use temporal_common::error::ErrorKind;
+    use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+    use temporal_searchattribute::{
+        NoopMapper, TypeMap,
+        testing::{TestMapper, name_type_map},
+    };
+
+    use super::*;
+
+    fn names(types: &NameTypeMap, mapper: impl Mapper + 'static) -> Names<'_> {
+        Names {
+            namespace: "test-namespace",
+            types,
+            mapper: Arc::new(mapper),
+            chasm: None,
+        }
+    }
+
+    #[track_caller]
+    fn assert_invalid<T: std::fmt::Debug>(
+        result: std::result::Result<T, ServiceError>,
+        message: &str,
+    ) {
+        let error = result.unwrap_err();
+        assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
+        assert!(error.message().contains(message), "{error:?}");
+    }
+
+    /// `TestGetQueryFields`
+    #[test]
+    fn finds_the_fields_of_a_query() {
+        let types = name_type_map();
+        let names = names(&types, TestMapper::default());
+        for (query, expected) in [
+            ("", &[][..]),
+            ("AliasForKeyword01 = 'foo'", &["AliasForKeyword01"]),
+            (
+                "(AliasForKeyword01 = 'foo' AND AliasForInt01 = 123) OR AliasForKeyword01 = 'bar'",
+                &["AliasForInt01", "AliasForKeyword01"],
+            ),
+            ("TemporalSchedulePaused = true", &["TemporalSchedulePaused"]),
+            (
+                "TemporalSchedulePaused = true AND AliasForKeyword01 = 'foo'",
+                &["AliasForKeyword01", "TemporalSchedulePaused"],
+            ),
+            ("ExecutionDuration > '1s'", &["ExecutionDuration"]),
+        ] {
+            let fields = fields(query, &names, &Handler::noop()).unwrap();
+            assert_eq!(Vec::from_iter(fields), expected, "{query}");
+        }
+        for (query, message) in [
+            ("AliasForKeyword01 = foo", "invalid query"),
+            ("Foo = 'bar'", "invalid search attribute: Foo"),
+        ] {
+            assert_invalid(fields(query, &names, &Handler::noop()), message);
+        }
+    }
+
+    /// `TestValidateVisibilityQuery`
+    #[test]
+    fn allows_only_some_fields() {
+        let types = name_type_map();
+        let names = names(&types, TestMapper::default());
+        for query in [
+            "",
+            "AliasForKeyword01 = 'foo'",
+            "(AliasForKeyword01 = 'foo' AND AliasForInt01 = 123) OR AliasForKeyword01 = 'bar'",
+            "TemporalSchedulePaused = true",
+            "TemporalSchedulePaused = true AND AliasForKeyword01 = 'foo'",
+        ] {
+            validate(query, &names, &Handler::noop()).unwrap();
+        }
+        for (query, message) in [
+            (
+                "ExecutionDuration > '1s'",
+                "invalid query filter for schedules: cannot filter on \"ExecutionDuration\"",
+            ),
+            ("AliasForKeyword01 = foo", "invalid query"),
+            ("Foo = foo", "invalid search attribute: Foo"),
+        ] {
+            assert_invalid(validate(query, &names, &Handler::noop()), message);
+        }
+    }
+
+    /// `TestRewriteScheduleIDQuery`
+    #[test]
+    fn rewrites_schedule_ids() {
+        let types = NameTypeMap::new(TypeMap::new());
+        let names_without = names(&types, NoopMapper);
+        for (chasm, query, expected) in [
+            (false, "", ""),
+            (
+                true,
+                "ScheduleId = 'my-sched' Group By TemporalSchedulePaused",
+                "(WorkflowId = '{p}my-sched' or WorkflowId = 'my-sched') group by TemporalSchedulePaused",
+            ),
+            (false, "   ", "   "),
+            (
+                false,
+                "ExecutionStatus = 'Running'",
+                "ExecutionStatus = 'Running'",
+            ),
+            (
+                false,
+                "ScheduleId = 'my-sched'",
+                "WorkflowId = '{p}my-sched'",
+            ),
+            (
+                false,
+                "ScheduleId != 'my-sched'",
+                "WorkflowId != '{p}my-sched'",
+            ),
+            (
+                false,
+                "ScheduleId STARTS_WITH 'my-'",
+                "WorkflowId starts_with '{p}my-'",
+            ),
+            (
+                false,
+                "ScheduleId NOT STARTS_WITH 'my-'",
+                "WorkflowId not starts_with '{p}my-'",
+            ),
+            (
+                false,
+                "ScheduleId IN ('foo', 'bar')",
+                "WorkflowId in ('{p}foo', '{p}bar')",
+            ),
+            (
+                false,
+                "ScheduleId NOT IN ('foo', 'bar')",
+                "WorkflowId not in ('{p}foo', '{p}bar')",
+            ),
+            (
+                false,
+                "TemporalScheduleId = 'my-sched'",
+                "WorkflowId = '{p}my-sched'",
+            ),
+            (
+                false,
+                "ScheduleId IS NOT NULL",
+                "WorkflowId is not null",
+            ),
+            (
+                true,
+                "ScheduleId = 'my-sched'",
+                "(WorkflowId = '{p}my-sched' or WorkflowId = 'my-sched')",
+            ),
+            (
+                true,
+                "TemporalScheduleId = 'my-sched'",
+                "(WorkflowId = '{p}my-sched' or WorkflowId = 'my-sched')",
+            ),
+            (
+                true,
+                "ScheduleId STARTS_WITH 'my-'",
+                "(WorkflowId starts_with '{p}my-' or WorkflowId starts_with 'my-')",
+            ),
+            (
+                true,
+                "ScheduleId IN ('foo', 'bar')",
+                "(WorkflowId in ('{p}foo', '{p}bar') or WorkflowId in ('foo', 'bar'))",
+            ),
+            (
+                true,
+                "ScheduleId != 'my-sched'",
+                "(WorkflowId != '{p}my-sched' and WorkflowId != 'my-sched')",
+            ),
+            (
+                true,
+                "ScheduleId NOT STARTS_WITH 'my-'",
+                "(WorkflowId not starts_with '{p}my-' and WorkflowId not starts_with 'my-')",
+            ),
+            (
+                true,
+                "ScheduleId NOT IN ('foo', 'bar')",
+                "(WorkflowId not in ('{p}foo', '{p}bar') and WorkflowId not in ('foo', 'bar'))",
+            ),
+            (true, "ScheduleId IS NOT NULL", "WorkflowId is not null"),
+            (
+                true,
+                "ScheduleId = 'my-sched' AND TemporalSchedulePaused = true",
+                "(WorkflowId = '{p}my-sched' or WorkflowId = 'my-sched') and TemporalSchedulePaused = true",
+            ),
+        ] {
+            let expected = expected.replace("{p}", SCHEDULE_WORKFLOW_ID_PREFIX);
+            assert_eq!(rewrite(query, chasm, &names_without), expected, "{query}");
+        }
+
+        // The user's own search attribute stays.
+        let query = "ScheduleId = 'my-sched'";
+        let mapper = TestMapper {
+            with_custom_schedule_id: true,
+            ..Default::default()
+        };
+        assert_eq!(rewrite(query, true, &names(&types, mapper)), query);
+        let custom = [(sadefs::SCHEDULE_ID.to_owned(), IndexedValueType::Keyword)];
+        let types = NameTypeMap::new(custom.into());
+        assert_eq!(rewrite(query, true, &names(&types, NoopMapper)), query);
+    }
+}

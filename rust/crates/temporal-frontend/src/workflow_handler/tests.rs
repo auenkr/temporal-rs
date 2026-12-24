@@ -1,6 +1,6 @@
 //! The cases of `workflow_handler_test.go`, and some for what those leave out.
 
-use std::sync::Mutex;
+use std::{any::Any, sync::Mutex};
 
 use temporal_common::error::ErrorKind;
 use temporal_dynamicconfig::Value;
@@ -20,7 +20,7 @@ use temporal_proto::temporal::{
         api::{historyservice::v1 as history, matchingservice::v1 as matching},
         chasm::lib::{
             activity::proto::v1 as activity, nexusoperation::proto::v1 as nexus,
-            worker::proto::v1 as worker,
+            scheduler::proto::v1 as scheduler, worker::proto::v1 as worker,
         },
     },
 };
@@ -33,6 +33,7 @@ mod histories;
 mod polls;
 mod queries;
 mod reachability;
+mod schedules;
 mod standalone_activities;
 mod standalone_nexus;
 mod start;
@@ -51,10 +52,28 @@ use crate::chain::testing::{self, CURRENT, NAMESPACE, OTHER, lock};
 
 const RUN_ID: &str = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
 
+/// The next answers of methods, instead of the usual ones.
+#[derive(Default)]
+struct Answers(Mutex<Vec<(&'static str, Box<dyn Any + Send>)>>);
+
+impl Answers {
+    fn push<T: Send + 'static>(&self, method: &'static str, answer: Result<T, Status>) {
+        lock(&self.0).push((method, Box::new(answer)));
+    }
+
+    fn take<T: 'static>(&self, method: &str) -> Option<Result<T, Status>> {
+        let mut answers = lock(&self.0);
+        let i = answers.iter().position(|(name, _)| *name == method)?;
+        let answer = answers.remove(i).1;
+        Some(*answer.downcast().expect("an answer of the method's type"))
+    }
+}
+
 /// Keeps the requests it gets, and answers with an error if there is one.
 #[derive(Default)]
 struct History {
     error: Option<Status>,
+    answers: Answers,
     requests: Mutex<Requests>,
 }
 
@@ -86,11 +105,19 @@ struct Requests {
     get_history: Vec<history::GetWorkflowExecutionHistoryRequest>,
     get_history_reverse: Vec<history::GetWorkflowExecutionHistoryReverseRequest>,
     describe: Vec<history::DescribeWorkflowExecutionRequest>,
+    state: Vec<history::GetMutableStateRequest>,
     metadata: Vec<MetadataMap>,
 }
 
 impl History {
-    async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
+    async fn answer<T: 'static>(
+        &self,
+        method: &str,
+        response: T,
+    ) -> Result<Response<T>, Status> {
+        if let Some(answer) = self.answers.take(method) {
+            return answer.map(Response::new);
+        }
         match &self.error {
             Some(error) => Err(error.clone()),
             None => Ok(Response::new(response)),
@@ -206,6 +233,38 @@ struct StandaloneRequests {
 impl Standalone {
     async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
         Ok(Response::new(response))
+    }
+}
+
+/// The schedules in CHASM.
+#[derive(Default)]
+struct Scheduler {
+    answers: Answers,
+    requests: Mutex<SchedulerRequests>,
+}
+
+#[derive(Default)]
+struct SchedulerRequests {
+    create: Vec<scheduler::CreateScheduleRequest>,
+    update: Vec<scheduler::UpdateScheduleRequest>,
+    patch: Vec<scheduler::PatchScheduleRequest>,
+    delete: Vec<scheduler::DeleteScheduleRequest>,
+    describe: Vec<scheduler::DescribeScheduleRequest>,
+    times: Vec<scheduler::ListScheduleMatchingTimesRequest>,
+    sentinel: Vec<scheduler::CreateSentinelRequest>,
+    metadata: Vec<MetadataMap>,
+}
+
+impl Scheduler {
+    async fn answer<T: 'static>(
+        &self,
+        method: &str,
+        response: T,
+    ) -> Result<Response<T>, Status> {
+        self.answers
+            .take(method)
+            .unwrap_or(Ok(response))
+            .map(Response::new)
     }
 }
 
@@ -344,6 +403,38 @@ mock! {
             workflow_execution_info: Some(histories::description()),
             ..Default::default()
         };
+    get_mutable_state, state: GetMutableStateRequest
+        => GetMutableStateResponse { ..Default::default() };
+}
+
+mock! {
+    Scheduler: SchedulerService, scheduler;
+    create_schedule, create: CreateScheduleRequest
+        => CreateScheduleResponse {
+            frontend_response: Some(CreateScheduleResponse {
+                conflict_token: "token".into(),
+            }),
+        };
+    update_schedule, update: UpdateScheduleRequest
+        => UpdateScheduleResponse { frontend_response: None };
+    patch_schedule, patch: PatchScheduleRequest
+        => PatchScheduleResponse { frontend_response: None };
+    delete_schedule, delete: DeleteScheduleRequest
+        => DeleteScheduleResponse { frontend_response: None };
+    describe_schedule, describe: DescribeScheduleRequest
+        => DescribeScheduleResponse {
+            frontend_response: Some(DescribeScheduleResponse {
+                conflict_token: "token".into(),
+                ..Default::default()
+            }),
+        };
+    list_schedule_matching_times, times: ListScheduleMatchingTimesRequest
+        => ListScheduleMatchingTimesResponse {
+            frontend_response: Some(ListScheduleMatchingTimesResponse {
+                start_time: vec![Default::default()],
+            }),
+        };
+    create_sentinel, sentinel: CreateSentinelRequest => CreateSentinelResponse {};
 }
 
 mock! {
