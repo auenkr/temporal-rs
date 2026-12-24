@@ -613,3 +613,10 @@ namespaces to check both sharing and isolation.
 Frontend swap run 51575565627 passed at 57c019f6. The two implementations
 matched 131 Admin, 75 Nexus endpoint and 57 standalone answers. This run
 predates the worker deployment checks.
+
+Run 51576968761 passed on d36009ac. The standalone comparison increased to
+61 answers including ListWorkerDeployments and three DescribeWorkerDeployment
+cases. This verifies an empty page and validation/missing deployment errors,
+not populated deployment state. Deployment updates use one UUID per logical
+update including across retries. SetManagerIdentity returns a conflict token
+from application failure details on errNoChange.

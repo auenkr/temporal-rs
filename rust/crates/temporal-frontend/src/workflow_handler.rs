@@ -14,6 +14,7 @@ use temporal_proto::temporal::server::chasm::lib::{
 };
 mod build_ids;
 mod deployment_limits;
+mod deployment_updates;
 mod deployments;
 mod executions;
 mod histories;
@@ -409,6 +410,8 @@ handlers! {
     delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
     describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
     describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
+    set_worker_deployment_manager: SetWorkerDeploymentManagerRequest => SetWorkerDeploymentManagerResponse,
+    update_worker_deployment_version_metadata: UpdateWorkerDeploymentVersionMetadataRequest => UpdateWorkerDeploymentVersionMetadataResponse,
     describe_schedule: DescribeScheduleRequest => DescribeScheduleResponse,
     get_current_deployment: GetCurrentDeploymentRequest => GetCurrentDeploymentResponse,
     get_deployment_reachability: GetDeploymentReachabilityRequest => GetDeploymentReachabilityResponse,

@@ -128,6 +128,12 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	add := func(name string, resp proto.Message, err error) {
 		answers = append(answers, standaloneAnswer{name, resp, err})
 	}
+	metadata, err := svc.UpdateWorkerDeploymentVersionMetadata(ctx, &workflowservice.UpdateWorkerDeploymentVersionMetadataRequest{Namespace: ns})
+	add("empty deployment metadata update", metadata, err)
+	for _, identity := range []string{"", "operator"} {
+		manager, err := svc.SetWorkerDeploymentManager(ctx, &workflowservice.SetWorkerDeploymentManagerRequest{Namespace: ns, Identity: identity})
+		add("empty deployment manager "+identity, manager, err)
+	}
 	deployments, err := svc.ListWorkerDeployments(ctx, &workflowservice.ListWorkerDeploymentsRequest{Namespace: ns, PageSize: 1})
 	add("list worker deployments", deployments, err)
 	for _, name := range []string{"", "missing", strings.Repeat("x", 1001)} {
