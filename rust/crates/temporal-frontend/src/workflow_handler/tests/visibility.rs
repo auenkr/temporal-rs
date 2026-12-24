@@ -209,7 +209,7 @@ pub(crate) fn stores() -> Stores {
     stores_with(Arc::default())
 }
 
-pub(crate) fn handler_of(
+pub(super) fn handler_of(
     visibility: Visibility,
     matching: Arc<Matching>,
     settings: &[(&str, Value)],

@@ -1013,7 +1013,9 @@ async fn updates_schedules() {
     // The workflow gets the aliases.
     let expected = attributes(&[("AliasForKeyword01", "value")]);
     assert_eq!(sent.search_attributes, expected);
-    assert_eq!(sent.schedule.unwrap().action, schedule().action);
+    let mut expected = started_workflow();
+    expected.task_queue.as_mut().unwrap().kind = temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal.into();
+    assert_eq!(sent.schedule.unwrap().action, starting(expected).action);
 
     answers.push::<scheduler::UpdateScheduleResponse>("update_schedule", Err(closed()));
     let request = UpdateScheduleRequest {

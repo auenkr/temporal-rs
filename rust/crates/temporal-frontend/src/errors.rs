@@ -131,6 +131,14 @@ pub(crate) fn parse_uuid(id: &str) -> Result<Vec<u8>, String> {
     Ok(id.as_bytes().to_vec())
 }
 
+
+pub fn is_not_found(status: &tonic::Status) -> bool {
+    matches!(
+        ServiceError::from(status.clone()).kind(),
+        ErrorKind::NotFound(_)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_uuid;
@@ -159,11 +167,4 @@ mod tests {
             assert_eq!(parse_uuid(&id).unwrap_err(), error);
         }
     }
-}
-
-pub fn is_not_found(status: &tonic::Status) -> bool {
-    matches!(
-        ServiceError::from(status.clone()).kind(),
-        ErrorKind::NotFound(_)
-    )
 }
