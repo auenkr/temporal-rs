@@ -1,7 +1,7 @@
 use crate::{
     call::CallContext,
     client::rpc::call,
-    engine::Engine,
+    engine::{Engine, Manager},
     error::{Error, Result},
     task::{QueryTask, Task, reprocess_error},
 };
@@ -69,11 +69,38 @@ impl Engine {
             let dispatched = queue.dispatch_query(Arc::new(task), reply, ctx.clone());
             match dispatched.await {
                 Ok(Some(response)) => return Ok(*response),
-                Ok(None) => return wait.receive(&ctx).await,
+                Ok(None) => {
+                    let id = wait.id();
+                    let response = wait.receive(&ctx).await;
+                    if ctx.error().is_some() && response.is_err() {
+                        self.log_unanswered(&manager, &info, &id);
+                    }
+                    return response;
+                }
                 // The user data changed while the query waited.
                 Err(error) if error == reprocess_error() => {}
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    /// Logs some of the queries that a worker got but did not answer in time.
+    fn log_unanswered(&self, manager: &Manager, info: &TaskInfo, id: &str) {
+        let namespace = manager.config.namespace();
+        let task_queue = manager.partition.task_queue().name();
+        let args = (namespace, task_queue, TaskQueueType::Workflow);
+        let rate = keys::MATCHING_QUERY_WORKFLOW_TASK_TIMEOUT_LOG_RATE
+            .get(&self.config)
+            .value(args);
+        if rand::random::<f64>() < rate {
+            tracing::info!(
+                namespace,
+                task_queue,
+                workflow_id = info.workflow_id,
+                run_id = info.run_id,
+                task_id = id,
+                "Workflow Query Task timed out"
+            );
         }
     }
 
