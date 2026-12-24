@@ -9,6 +9,19 @@ As in Go, starting a controller twice registers just one listener. Stopping befo
 no-op, and a controller that was started and then stopped cannot be restarted. The controller
 holds the task-list lock across listener registration to avoid racing shutdown.
 
+## Connecting the service
+
+`temporal_server::services::history::shard_controller` takes the history service's `Shared`
+and an `EngineFactory`. It uses the cluster's configured shard count after database overrides,
+the history membership resolver, and the same persistence managers as the other services. It
+also configures the shared event cache and registers archival tasks when history or visibility
+archival is enabled.
+
+Call `start` before joining the ring. Waiting for `initial_shards_acquired` inside
+`Service::start` would block startup because membership joins after the service starts.
+The startup integration test uses SQLite and the actual membership monitor with a test engine.
+The binary still rejects history until a real engine and gRPC handlers are registered.
+
 ## What the range ID guarantees
 
 A shard can reserve task IDs only after it updates the range ID in storage. The range ID fences

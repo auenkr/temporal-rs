@@ -2,10 +2,16 @@ name: Shard compatibility
 
 on:
   push:
-    branches: [main, "worker/m3-shard*"]
+    branches: [main, "worker/**"]
     paths:
       - go
       - evals/shard/**
+      - rust/Cargo.toml
+      - rust/rust-toolchain.toml
+      - rust/crates/temporal-common/src/clock.rs
+      - rust/crates/temporal-common/src/clock/**
+      - rust/crates/temporal-common/src/timestamp.rs
+      - rust/crates/temporal-history/src/time.rs
       - rust/crates/temporal-history/src/shard/**
       - rust/crates/temporal-history/src/tasks/**
       - rust/crates/temporal-persistence/src/tasks.rs

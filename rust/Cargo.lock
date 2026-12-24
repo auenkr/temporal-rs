@@ -3207,6 +3207,7 @@ dependencies = [
  "temporal-dynamicconfig",
  "temporal-frontend",
  "temporal-matching",
+ "temporal-history",
  "temporal-membership",
  "temporal-namespace",
  "temporal-namespace-store",
@@ -3286,9 +3287,13 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-membership",
+ "temporal-namespace",
  "temporal-proto",
  "temporal-searchattribute",
  "temporal-worker-versioning",
+ "thiserror",
 ]
 
 [[package]]

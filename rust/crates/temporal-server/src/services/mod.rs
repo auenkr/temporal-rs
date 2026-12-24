@@ -2,6 +2,7 @@
 
 pub mod frontend;
 pub mod matching;
+pub mod history;
 
 use async_trait::async_trait;
 use temporal_membership::ServiceName;

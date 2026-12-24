@@ -14,6 +14,7 @@ temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-frontend = { path = "../temporal-frontend" }
 temporal-matching = { path = "../temporal-matching" }
+temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-namespace-store = { path = "../temporal-namespace-store" }
