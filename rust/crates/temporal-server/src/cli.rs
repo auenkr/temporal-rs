@@ -448,18 +448,18 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(&run_with(&["start"], &[]), "frontend, worker");
+        assert_missing(&run_with(&["start"], &[]), "worker");
     }
 
     #[test]
     fn service_flag_spellings() {
         for args in [
-            ["start", "--service", "frontend"].as_slice(),
-            &["start", "-service", "frontend"],
-            &["start", "--svc=frontend"],
-            &["start", "-svc", "frontend"],
+            ["start", "--service", "worker"].as_slice(),
+            &["start", "-service", "worker"],
+            &["start", "--svc=worker"],
+            &["start", "-svc", "worker"],
         ] {
-            assert_missing(&run_with(args, &[]), "frontend");
+            assert_missing(&run_with(args, &[]), "worker");
         }
         assert_missing(
             &run_with(
@@ -477,8 +477,8 @@ mod tests {
 
     #[test]
     fn command_line_services_replace_environment() {
-        let env = [("TEMPORAL_SERVICES", "history,matching,frontend")];
-        assert_missing(&run_with(&["start"], &env), "frontend");
+        let env = [("TEMPORAL_SERVICES", "nope")];
+        assert!(run_with(&["start"], &env).stderr.contains("invalid service"));
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 
@@ -488,9 +488,9 @@ mod tests {
             &[
                 "start",
                 "--service",
-                "worker",
+                "nope",
                 "--services",
-                "frontend,history",
+                "worker,history",
             ],
             &[],
         );
@@ -499,7 +499,7 @@ mod tests {
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "frontend");
+        assert_missing(&outcome, "worker");
     }
 
     #[test]
