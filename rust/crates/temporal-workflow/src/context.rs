@@ -8,7 +8,10 @@ use std::{
     fmt::Display,
     future::poll_fn,
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
 };
 
@@ -37,7 +40,9 @@ use crate::{
     },
     flags,
     local::{self, LocalTask},
-    markers, value,
+    markers,
+    update::{self, UpdateInfo},
+    value,
 };
 
 /// Ends the workflow task. The dispatcher tells this from an ordinary panic by its payload.
@@ -52,8 +57,9 @@ fn legal<T>(result: Result<T, IllegalState>) -> T {
 /// The access of workflow code to its run, in one scope of cancellation.
 #[derive(Clone)]
 pub struct Context {
-    env: Arc<Mutex<Env>>,
+    pub(crate) env: Arc<Mutex<Env>>,
     scope: Option<ScopeId>,
+    update: Option<Arc<UpdateInfo>>,
 }
 
 /// Something that ends once with a result.
@@ -362,6 +368,33 @@ impl Selector {
     }
 }
 
+/// Lets one coroutine at a time do something (`workflow.Mutex`).
+#[derive(Clone, Default)]
+pub struct Lock(Arc<AtomicBool>);
+
+impl Lock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fails if the scope is cancelled before. After it, the caller has to call [`Self::unlock`].
+    pub async fn lock(&self, context: &Context) -> Result<(), Error> {
+        context.wait_until(|| !self.is_locked()).await?;
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Panics if it is not locked.
+    pub fn unlock(&self) {
+        let was_locked = self.0.swap(false, Ordering::Relaxed);
+        assert!(was_locked, "Mutex.Unlock() was called on an unlocked mutex");
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// An empty text stands for the default.
 fn or<'a>(value: &'a str, default: &'a str) -> String {
     if value.is_empty() { default } else { value }.to_owned()
@@ -385,13 +418,29 @@ impl Context {
         Self {
             env,
             scope: Some(0),
+            update: None,
         }
     }
 
     /// Runs `f` with the locked state, and ends the workflow task on an error after unlocking it.
-    fn with<T>(&self, f: impl FnOnce(&mut Env) -> Result<T, IllegalState>) -> T {
-        let result = f(&mut lock(&self.env));
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut Env) -> Result<T, IllegalState>) -> T {
+        let result = {
+            let mut env = lock(&self.env);
+            env.commands
+                .event_groups
+                .extend(self.update.as_deref().map(update::event_group));
+            let result = f(&mut env);
+            env.commands.event_groups.clear();
+            result
+        };
         legal(result)
+    }
+
+    pub(crate) fn for_update(&self, update: UpdateInfo) -> Self {
+        Self {
+            update: Some(Arc::new(update)),
+            ..self.clone()
+        }
     }
 
     /// The time at which the current workflow task started, or a local activity completed in it.
@@ -426,6 +475,7 @@ impl Context {
         let context = Self {
             env: self.env.clone(),
             scope: Some(scope),
+            update: self.update.clone(),
         };
         (
             context,
@@ -441,6 +491,7 @@ impl Context {
         Self {
             env: self.env.clone(),
             scope: None,
+            update: self.update.clone(),
         }
     }
 
@@ -559,7 +610,7 @@ impl Context {
             let outcome = loop {
                 let try_once = Future::new(&context.env);
                 context.with(|env| {
-                    let task = LocalTask::new(
+                    let mut task = LocalTask::new(
                         env.next_local_id(),
                         activity_type.clone(),
                         input.clone(),
@@ -568,6 +619,7 @@ impl Context {
                         attempt,
                         try_once.id,
                     );
+                    task.event_groups.clone_from(&env.commands.event_groups);
                     let id = task.id.clone();
                     env.local.push(task);
                     env.cancel_with(
@@ -740,6 +792,66 @@ impl Context {
         lock(&self.env)
             .queries
             .insert(query_type.to_owned(), Arc::new(handler));
+    }
+
+    // Updates
+
+    /// Lets clients change the workflow and wait for the result. `validate` may refuse an update
+    /// before it is in the history. It must not change anything, and a replay does not run it.
+    ///
+    /// Returns after the updates have run that came before the handler was there.
+    pub async fn set_update_handler<I, F>(
+        &self,
+        name: &str,
+        decode: fn(Option<&Payloads>) -> Result<I, value::DecodeError>,
+        validate: impl Fn(&I) -> Result<(), Error> + Send + Sync + 'static,
+        run: impl Fn(Self, I) -> F + Send + Sync + 'static,
+    ) where
+        I: Send + 'static,
+        F: std::future::Future<Output = Outcome> + Send + 'static,
+    {
+        let has_priority = {
+            let mut env = lock(&self.env);
+            env.update_handlers
+                .insert(name.to_owned(), update::handler(decode, validate, run));
+            let has_priority = env.try_use(flags::PRIORITY_UPDATE_HANDLING);
+            if has_priority {
+                env.start_queued_updates(name);
+            }
+            has_priority
+        };
+        if has_priority {
+            update::yield_once().await;
+            lock(&self.env).kept_blocked = false;
+        }
+    }
+
+    /// The update whose handler this context belongs to.
+    pub fn update_info(&self) -> Option<&UpdateInfo> {
+        self.update.as_deref()
+    }
+
+    pub fn all_handlers_finished(&self) -> bool {
+        lock(&self.env).running_updates.is_empty()
+    }
+
+    // Waiting
+
+    /// Waits until the condition holds, which is checked whenever the workflow runs. It must not
+    /// change anything. Fails if the scope is cancelled before.
+    pub async fn wait_until(&self, mut condition: impl FnMut() -> bool + Send) -> Result<(), Error> {
+        let result = loop {
+            if condition() {
+                break Ok(());
+            }
+            if self.is_canceled() {
+                let details = value::single(value::json("Await context canceled"));
+                break Err(Error::canceled(Some(details)));
+            }
+            update::yield_once().await;
+        };
+        lock(&self.env).kept_blocked = false;
+        result
     }
 
     // Recorded values

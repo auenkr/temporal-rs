@@ -13,10 +13,11 @@ use temporal_proto::temporal::api::{
     },
     failure::v1::Failure,
     history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event::Attributes},
+    protocol::v1::Message,
 };
 
 use crate::{
-    Duration, Error, FailedActivity, FailedChild,
+    Context, Duration, Error, FailedActivity, FailedChild,
     command::{IllegalState, Reached},
     context::{already_started_cause, child_failure, plain},
     env::{CancelTarget, Env, Outcome, Slot, lock, metadata},
@@ -24,11 +25,11 @@ use crate::{
     flags, local,
     markers::{self, LocalActivityData, Marker},
     task::TaskError,
-    value,
+    update, value,
 };
 
-/// Why an event could not be applied.
-enum Refused {
+/// Why an event or a message could not be applied.
+pub(crate) enum Refused {
     /// As a panic in Go, this ends the run.
     Illegal(IllegalState),
     Task(TaskError),
@@ -68,13 +69,23 @@ impl Execution {
             }
             _ => apply(&mut lock(&self.env), event),
         };
+        let is_applied = applied.is_ok();
+        self.check(applied)?;
+        if is_applied && (is_start || last) {
+            self.run();
+        }
+        Ok(())
+    }
+
+    /// Takes a message of the server. The workflow sees it when it runs next.
+    pub fn receive(&mut self, message: &Message) -> Result<(), TaskError> {
+        let received = update::receive(&Context::new(self.env.clone()), message);
+        self.check(received)
+    }
+
+    fn check(&mut self, applied: Result<(), Refused>) -> Result<(), TaskError> {
         match applied {
-            Ok(()) => {
-                if is_start || last {
-                    self.run();
-                }
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(Refused::Illegal(error)) => {
                 self.break_off(error);
                 Ok(())
@@ -204,10 +215,13 @@ fn apply_local_activity(
         ..Default::default()
     };
     let summary = metadata(&task.options.summary, "");
+    let event_groups = task.event_groups.clone();
     // Skips the markers of versions, which would otherwise be counted wrongly.
     env.commands.next_id()?;
     let id = format!("{}_{}", markers::LOCAL_ACTIVITY, data.activity_id);
+    env.commands.event_groups = event_groups;
     env.commands.record_marker(id, command, summary)?;
+    env.commands.event_groups.clear();
     let task = env.local.remove(position);
     env.local_attempts_completed += task.metered_attempts();
     let outcome = match &attributes.failure {

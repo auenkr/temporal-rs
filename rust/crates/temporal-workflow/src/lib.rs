@@ -19,12 +19,13 @@ mod matching;
 mod registry;
 mod replay;
 mod task;
+mod update;
 pub mod value;
 pub mod worker;
 
 pub use context::{
     ActivityOptions, CancelHandle, ChildFuture, ChildOptions, Context, Future,
-    LocalActivityOptions, ReceiveChannel, Selector, Settable,
+    LocalActivityOptions, Lock, ReceiveChannel, Selector, Settable,
 };
 pub use env::Info;
 pub use failure::{Error, FailedActivity, FailedChild};
@@ -34,3 +35,4 @@ pub use registry::{ContinueAsNew, Exit, Registry, WorkflowResult};
 pub use replay::replay;
 pub use task::{Completion, Heartbeat, Responder, Run, TaskError, WorkerOptions, WorkflowTask};
 pub use temporal_common::go::Duration;
+pub use update::UpdateInfo;

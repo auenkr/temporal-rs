@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 pub(crate) const LIMIT_CHANGE_VERSION_SIZE: u32 = 1;
 pub(crate) const CHILD_WORKFLOW_ERROR_EXECUTION: u32 = 2;
 pub(crate) const PROTOCOL_MESSAGE_COMMAND: u32 = 3;
+pub(crate) const PRIORITY_UPDATE_HANDLING: u32 = 4;
 pub(crate) const BLOCKED_SELECTOR_SIGNAL_RECEIVE: u32 = 5;
 const CANCEL_AWAIT_TIMER_ON_CONDITION: u32 = 6;
 pub(crate) const MEMO_USER_CONVERTER: u32 = 7;

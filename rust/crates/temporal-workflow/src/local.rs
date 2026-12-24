@@ -11,6 +11,7 @@ use temporal_common::{
 use temporal_proto::temporal::api::{
     common::v1::{Payloads, RetryPolicy, WorkflowExecution},
     enums::v1::TimeoutType,
+    sdk::v1::EventGroupMarker,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender, watch};
 use tokio_util::sync::CancellationToken;
@@ -67,6 +68,8 @@ pub(crate) struct LocalTask {
     pub attempt: i32,
     pub future: FutureId,
     pub cancel: CancellationToken,
+    /// What its marker is marked with.
+    pub event_groups: Vec<EventGroupMarker>,
     input: Option<Payloads>,
     /// When it is started by the workflow task, for its first attempt.
     scheduled: DateTime<Utc>,
@@ -154,6 +157,7 @@ impl LocalTask {
             attempt,
             future,
             cancel: CancellationToken::new(),
+            event_groups: Vec::new(),
             input,
             scheduled,
             expires,

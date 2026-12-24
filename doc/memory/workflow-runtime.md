@@ -20,6 +20,19 @@ choose behaviour by that name and version.
 - The state that queries read must be stored while the workflow waits. The scheduler does this in
   `Scheduler::wait`.
 
+## Updates (`update.rs`)
+
+- `Context::set_update_handler` has to be awaited: updates that came before the handler run inside of it.
+  Updates of a name that has no handler once the workflow waits are rejected.
+- Accepting and completing an update sends a message and a `ProtocolMessage` command, which takes a place
+  in the history like any other command. A rejection is a message only.
+- A replay takes the request from the `UpdateAccepted` event, or from `UpdateAdmitted` if the server had
+  written that before. It does not validate the update again.
+- The commands of a handler carry the ID of the update (`event_group_markers`). They get it from the
+  `Context` that the handler receives, so do not use the context of the workflow in there.
+- `Context::wait_until` is `workflow.Await`, `Lock` is `workflow.Mutex`, `all_handlers_finished` is
+  `workflow.AllHandlersFinished`.
+
 ## Worker (`worker.rs`)
 
 - The server hands out eager activities only if the worker asks for them in the completion. Those it
@@ -37,7 +50,7 @@ choose behaviour by that name and version.
 
 ## Not there
 
-- Workflow updates and Nexus operations. A history with their events is refused, not ignored.
+- Nexus operations. A history with their events is refused, not ignored.
 - Activities per second for a whole task queue.
 - Completions over 4 MB in pages, poller groups, worker heartbeats and the worker
   control queue, activity rate metadata, deadlock detection.

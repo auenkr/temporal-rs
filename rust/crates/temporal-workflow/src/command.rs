@@ -21,7 +21,7 @@ use temporal_proto::temporal::api::{
     },
     common::v1::{Memo, SearchAttributes},
     enums::v1::CommandType,
-    sdk::v1::UserMetadata,
+    sdk::v1::{EventGroupMarker, UserMetadata},
 };
 
 /// A transition or lookup that the history does not allow: the workflow code or the history does
@@ -129,6 +129,7 @@ struct Machine<D> {
     id: CommandId,
     state: State,
     request: Request,
+    event_groups: Vec<EventGroupMarker>,
     data: Option<D>,
 }
 
@@ -160,8 +161,14 @@ impl<D> Machine<D> {
     }
 
     /// The command to send in the current state.
-    #[allow(deprecated)]
     fn command(&self) -> Option<Command> {
+        let mut command = self.request()?;
+        command.event_group_markers.clone_from(&self.event_groups);
+        Some(command)
+    }
+
+    #[allow(deprecated)]
+    fn request(&self) -> Option<Command> {
         match (&self.request, self.state) {
             (
                 Request::Activity {
@@ -357,6 +364,8 @@ pub struct Commands<D> {
     signals: HashMap<i64, String>,
     /// Version markers of the history by event ID, and whether a search attribute upsert follows.
     version_markers: HashMap<i64, bool>,
+    /// What the commands are marked with that are added now.
+    pub event_groups: Vec<EventGroupMarker>,
 }
 
 impl<D> Default for Commands<D> {
@@ -368,6 +377,7 @@ impl<D> Default for Commands<D> {
             cancellations: HashMap::new(),
             signals: HashMap::new(),
             version_markers: HashMap::new(),
+            event_groups: Vec::new(),
         }
     }
 }
@@ -429,6 +439,16 @@ impl<D: Clone> Commands<D> {
     }
 
     fn add(&mut self, id: CommandId, request: Request, data: Option<D>) -> Result<()> {
+        self.add_to(self.event_groups.clone(), id, request, data)
+    }
+
+    fn add_to(
+        &mut self,
+        event_groups: Vec<EventGroupMarker>,
+        id: CommandId,
+        request: Request,
+        data: Option<D>,
+    ) -> Result<()> {
         if self.position(&id).is_some() {
             return illegal(format!("[TMPRL1100] adding duplicate command {id}"));
         }
@@ -436,6 +456,7 @@ impl<D: Clone> Commands<D> {
             id,
             state: State::Created,
             request,
+            event_groups,
             data,
         });
         self.skip_version_markers();
@@ -516,6 +537,7 @@ impl<D: Clone> Commands<D> {
         let id = CommandId::new(Kind::Activity, activity_id);
         let position = self.find(&id)?;
         let state = self.machines[position].state;
+        let event_groups = self.machines[position].event_groups.clone();
         if let Request::Activity {
             schedule_id,
             attributes,
@@ -530,7 +552,8 @@ impl<D: Clone> Commands<D> {
             if state != State::CommandSent {
                 attributes.request_eager_execution = false;
             }
-            self.add(
+            self.add_to(
+                event_groups,
                 CommandId::new(
                     Kind::RequestCancelActivityTask,
                     scheduled_event_id.to_string(),
@@ -626,12 +649,14 @@ impl<D: Clone> Commands<D> {
 
     pub fn cancel_timer(&mut self, timer_id: &str) -> Result<Reached<D>> {
         let id = CommandId::new(Kind::Timer, timer_id);
-        let state = self.machines[self.find(&id)?].state;
+        let machine = &self.machines[self.find(&id)?];
+        let (state, event_groups) = (machine.state, machine.event_groups.clone());
         if matches!(
             state,
             State::Created | State::CommandSent | State::Initiated
         ) {
-            self.add(
+            self.add_to(
+                event_groups,
                 CommandId::new(Kind::CancelTimer, timer_id),
                 Request::Cancel(command(
                     CommandType::CancelTimer,
@@ -915,7 +940,8 @@ impl<D: Clone> Commands<D> {
     }
 
     pub fn protocol_message(&mut self, message_id: String) -> Result<()> {
-        self.add(
+        self.add_to(
+            Vec::new(),
             CommandId::new(Kind::ProtocolMessage, message_id.clone()),
             Request::OneShot(command(
                 CommandType::ProtocolMessage,
