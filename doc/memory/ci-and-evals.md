@@ -7,6 +7,7 @@ Nothing runs on development machines. All commands below use `gh`.
 | `ci.yml`, job `check` | pushes to `main` and `worker/**`, pull requests, dispatch | API pin, fmt, clippy with warnings denied, tests, protobuf comparison with Go |
 | `ci.yml`, job `evals` | after a green `check` | Calls `evals.yml`: Go baseline, candidate, comparison, negative check |
 | `evals.yml` | dispatch | The same by hand, with a choice of Go or Rust per service |
+| `persistence.yml`, `membership-interop.yml`, `common-compat.yml`, `matching.yml`, `validation.yml` | pushes to `main` and to `worker/**` (the last three only to the branches of their owner: `m2-*`, `m4-*`, `m5-*`), dispatch | Each compares one component with Go or tests it with real databases. See below for when |
 | `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts CI |
 
 A push that changes a manifest starts `lock.yml` by itself. If it commits something, it starts CI for
@@ -37,6 +38,16 @@ Runs on `main` check everything. Runs on other branches compare the branch with 
 - the protobuf comparison and the harness tests if `temporal-proto` or `evals/` is affected;
 - the evals if `temporal-server`, `evals/` or `evals.yml` is affected;
 - everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
+
+The workflows that test one component start with a short job, `affected.yml`, that asks the same script.
+On a branch their other jobs run only if one of the crates they name is affected, directly or through a
+dependency, or if the workflow's own file differs. On main they always run. To force a run on a branch,
+use `gh workflow run <file> --ref <branch>`. Do not use a `paths` filter for this: a push that merges
+main contains all of main's files, so the filter matches on branches that do not touch the component. A
+new workflow of this kind calls `affected.yml` with its crates, and each of its other jobs has
+`needs: affected` and `if: needs.affected.outputs.run == 'true'`.
+
+A green run whose jobs were skipped tested nothing. The summary then says `This workflow: NOT run`.
 
 A crate that reads files outside its own directory, other than from `go/` and `rust/third_party/`, needs
 a dependency on the crate that owns them or a rule in the script.

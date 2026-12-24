@@ -5,13 +5,7 @@ name: Common compatibility
 on:
   push:
     branches: [main, "worker/m2-*"]
-    paths:
-      - go
-      - rust/Cargo.lock
-      - rust/crates/temporal-common/**
-      - rust/crates/temporal-config/**
-      - rust/crates/temporal-dynamicconfig/**
-      - .github/workflows/common-compat.yml
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -19,10 +13,17 @@ permissions:
 
 concurrency:
   group: common-compat-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  affected:
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-common temporal-config temporal-dynamicconfig
+
   generated:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -71,6 +72,8 @@ jobs:
         run: git diff --exit-code --stat
 
   compare:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
