@@ -1,5 +1,6 @@
 //! Deployment version workflow and synchronous or revision-based propagation.
 mod routing;
+mod lifecycle;
 use temporal_proto::temporal::{
     api::enums::v1::{VersionDrainageStatus, WorkerDeploymentVersionStatus as Status},
     server::api::deployment::v1::{
@@ -23,6 +24,7 @@ struct Version {
     lock: temporal_workflow::Lock,
     data: VersionLocalState,
     dirty: bool,
+    deleted: bool,
 }
 
 type Handle = Arc<Mutex<Version>>;
@@ -103,8 +105,15 @@ fn sync(
     }
     data.drainage_info = None;
     data.last_deactivation_time = None;
-    SyncVersionStateResponse {
-        summary: Some(WorkerDeploymentVersionSummary {
+    SyncVersionStateResponse { summary: Some(summary(data)), ..Default::default() }
+}
+
+#[allow(deprecated)]
+fn summary(data:&VersionLocalState)->WorkerDeploymentVersionSummary {
+    WorkerDeploymentVersionSummary {
+        drainage_status:data.drainage_info.map(|d|d.status).unwrap_or_default(),
+        drainage_info:data.drainage_info,
+        last_deactivation_time:data.last_deactivation_time,
             version: to_string_v31(data.version.as_ref()),
             create_time: data.create_time,
             routing_update_time: data.routing_update_time,
@@ -116,14 +125,13 @@ fn sync(
             compute_config: data.compute_config.clone(),
             compute_status: data.compute_status.clone(),
             ..Default::default()
-        }),
-        ..Default::default()
     }
 }
 
 async fn handlers(ctx: &Context, handle: &Handle) {
     let query = handle.clone();
     ctx.set_query_handler("describe-version", move |_| {
+        if state(&query).deleted{return Err(lifecycle::DELETED.into());}
         Ok(encode(&QueryDescribeVersionResponse {
             version_state: Some(state(&query).data.clone()),
         }))
@@ -140,6 +148,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
             async move {
                 check_history(&ctx)?;
                 let _guard = enter(&ctx, &apply).await?;
+                lifecycle::live(&state(&apply))?;
                 if let Some(config) = args.routing_config.clone() {
                     if !state(&apply).revisioned {
                         return Err(unsupported("legacy async propagation"));
@@ -157,6 +166,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
         },
     )
     .await;
+    lifecycle::install(ctx,handle).await;
     let apply = handle.clone();
     ctx.set_update_handler(
         "update-version-metadata",
@@ -167,6 +177,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
             async move {
                 check_history(&ctx)?;
                 let mut version = state(&apply);
+                lifecycle::live(&version)?;
                 version.dirty = true;
                 let data = &mut version.data;
                 if !args.upsert_entries.is_empty() {
@@ -191,7 +202,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
 }
 
 #[allow(deprecated)]
-pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64) -> WorkflowResult {
+pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64, settings: DrainageSettings) -> WorkflowResult {
     let mut args: WorkerDeploymentVersionWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
     let version = workflow_version(&ctx, get);
@@ -202,13 +213,8 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
     if version < 2 && !data.started_deployment_workflow {
         return Err(unsupported("legacy deployment startup").into());
     }
-    if data.compute_config.is_some()
-        || data
-            .drainage_info
-            .as_ref()
-            .is_some_and(|d| d.status == VersionDrainageStatus::Draining as i32)
-    {
-        return Err(unsupported("compute controllers and drainage").into());
+    if data.compute_config.is_some() || (version<2 && lifecycle::draining(&data)) {
+        return Err(unsupported("compute controllers and legacy drainage").into());
     }
     data.create_time
         .get_or_insert_with(|| to_proto_timestamp(ctx.now()));
@@ -220,8 +226,12 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
         revisioned: version >= 2,
         data,
         dirty: false,
+        deleted:false,
         lock: Default::default(),
     }));
+    if lifecycle::draining(&state(&handle).data) {
+        lifecycle::refresh(&ctx,&handle,settings);
+    }
     handlers(&ctx, &handle).await;
     ctx.get_version("sync-compute-validation-status", -1, 0);
     let gate = ctx.get_version("wait-for-pending-propagations", -1, 1);
@@ -234,10 +244,14 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
     ] {
         ctx.get_version(id, -1, 0);
     }
+    let demote=ctx.signal_channel("demote-version",decode::<temporal_proto::temporal::server::api::deployment::v1::DemoteVersionSignalArgs>);
+    let reactivate=ctx.signal_channel("reactivate-version", |_|Ok(()));
     let mut forced = false;
     let mut skip_pending = false;
     let mut replacement = None;
+    loop {
     ctx.wait_until(|| {
+        if !demote.is_empty() || !reactivate.is_empty(){return true;}
         while let Some(signal) = force.try_receive() {
             forced = true;
             skip_pending = signal.skip_pending_propagations;
@@ -248,6 +262,7 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
         let finished = ctx.all_handlers_finished();
         let suggested = ctx.info().continue_as_new_suggested;
         let version = state(&handle);
+        if version.deleted{return finished && version.pending==0;}
         let may_skip = if gate < 0 {
             forced || suggested
         } else {
@@ -256,6 +271,20 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
         finished && (version.pending == 0 || may_skip) && (version.dirty || suggested || forced)
     })
     .await?;
+    if let Some(args)=demote.try_receive(){
+        if let Some(r)=args.routing_config {
+            let _guard=enter(&ctx,&handle).await?;
+            if !state(&handle).deleted {routing::demote(&ctx,&handle,r)?;}
+        }
+        continue;
+    }
+    if reactivate.try_receive().is_some(){
+        lifecycle::reactivate(&ctx,&handle).await?;
+        continue;
+    }
+    break;
+    }
+    if state(&handle).deleted{return Ok(None);}
     args.version_state = replacement.or_else(|| Some(state(&handle).data.clone()));
     Err(Exit::ContinueAsNew(Box::new(ContinueAsNew {
         workflow_type: VERSION_WORKFLOW_TYPE.to_owned(),
@@ -439,6 +468,7 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
             async move {
                 check_history(&ctx)?;
                 let _guard = enter(&ctx, &apply).await?;
+                lifecycle::live(&state(&apply))?;
                 let routing = args.routing_config.clone();
                 let request = register_queue(&mut state(&apply).data, args);
                 if let Some(request) = request {

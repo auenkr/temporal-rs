@@ -9,7 +9,7 @@ use temporal_proto::temporal::{
     },
     server::api::{
         deployment::v1::{
-            RegisterWorkerInVersionArgs, SyncVersionStateActivityArgs,
+            DeleteVersionActivityArgs, DeleteVersionArgs, DeleteWorkerControllerInstanceInput, RegisterWorkerInVersionArgs, SyncVersionStateActivityArgs,
             SyncVersionStateActivityResult, SyncVersionStateResponse, VersionLocalState,
             WorkerDeploymentVersionWorkflowArgs,
         },
@@ -22,6 +22,8 @@ use temporal_proto::temporal::{
 use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
 use temporal_worker_versioning::version as versions;
 
+pub(super) const DELETE:&str="DeleteWorkerDeploymentVersion";
+const WCI:&str="DeleteWorkerControllerInstance";
 pub(super) const REGISTER: &str = "RegisterWorkerInVersion";
 pub(super) const SYNC: &str = "SyncWorkerDeploymentVersion";
 
@@ -35,7 +37,7 @@ pub(super) fn register(
     namespace_id: String,
     max: i64,
 ) {
-    for action in [REGISTER, SYNC] {
+    for action in [REGISTER, SYNC, DELETE, WCI] {
         let history = history.clone();
         let namespace_id = namespace_id.clone();
         registry.activity(action, move |ctx, args| {
@@ -60,7 +62,7 @@ async fn execute(
     max: i64,
 ) -> Result<Option<Payloads>, Error> {
     let namespace = ctx.info.namespace.clone();
-    let identity = format!(
+    let mut identity = format!(
         "worker-deployment workflow {}",
         ctx.info.workflow_execution.workflow_id
     );
@@ -72,6 +74,15 @@ async fn execute(
             "register-task-queue-worker",
             encode(&a),
         )
+    }else if action==DELETE{
+        let a:DeleteVersionActivityArgs=decode(args.as_ref()).map_err(invalid)?;
+        (a.version.clone(),a.request_id,"delete-version",encode(&DeleteVersionArgs{identity:identity.clone(),version:a.version,skip_drainage:a.skip_drainage,async_propagation:a.async_propagation,..Default::default()}))
+    }else if action==WCI{
+        let a:DeleteWorkerControllerInstanceInput=decode(args.as_ref()).map_err(invalid)?;
+        identity=a.identity;
+        let mut input=std::collections::BTreeMap::new();
+        if !identity.is_empty(){input.insert("identity",&identity);}
+        (versions::external_to_string_v31(a.version.as_ref()),uuid::Uuid::new_v4().to_string(),"delete-worker-controller-instance",value::single(value::json(&input)))
     } else {
         let a: SyncVersionStateActivityArgs = decode(args.as_ref()).map_err(invalid)?;
         (
@@ -87,12 +98,12 @@ async fn execute(
     versions::validate_field(versions::DEPLOYMENT_NAME_FIELD, &v.deployment_name, max)
         .map_err(invalid)?;
     versions::validate_field(versions::BUILD_ID_FIELD, &v.build_id, max).map_err(invalid)?;
-    let workflow_id = format!(
+    let workflow_id = if action==WCI{format!("temporal-sys-worker-controller-instance:{}:{}",v.deployment_name,v.build_id)}else{format!(
         "{}{}{}",
         WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,
         versions::DELIMITER,
         versions::to_string_v32(Some(&v))
-    );
+    )};
     let update = api::UpdateWorkflowExecutionRequest {
         namespace: namespace.clone(),
         workflow_execution: Some(WorkflowExecution {
@@ -168,7 +179,12 @@ async fn execute(
                     .map(|r| r.into_inner().response)
             }
         };
-        let response=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r.map_err(|e|crate::service_error(&e.into()))?}.ok_or_else(||invalid("missing update response"))?;
+        let result=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
+        let response=match result{
+            Err(e) if matches!(action,DELETE|WCI) && e.code()==tonic::Code::NotFound=>return Ok(None),
+            Err(e)=>return Err(crate::service_error(&e.into())),
+            Ok(response)=>response.ok_or_else(||invalid("missing update response"))?,
+        };
         if response.stage() != UpdateWorkflowExecutionLifecycleStage::Completed {
             continue;
         }
@@ -189,7 +205,7 @@ async fn execute(
             },
             None => return Err(invalid("missing outcome")),
         };
-        if action == REGISTER {
+        if action != SYNC {
             return Ok(None);
         }
         let res: SyncVersionStateResponse = decode(payloads.as_ref()).map_err(invalid)?;

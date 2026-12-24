@@ -100,12 +100,18 @@ impl NamespaceMatching {
     #[allow(deprecated)]
     async fn has_pollers(&self, input: RawValue) -> anyhow::Result<bool> {
         let args = decode::<CheckTaskQueuesHavePollersActivityArgs>(input)?;
+        has_pollers(self.service.as_ref(),&self.id,&self.name,args).await
+    }
+}
+
+#[allow(deprecated)]
+async fn has_pollers(service:&dyn MatchingService,namespace_id:&str,namespace:&str,args:CheckTaskQueuesHavePollersActivityArgs)->anyhow::Result<bool>{
         let id = version::to_string_v32(args.worker_deployment_version.as_ref());
         for (name, types) in args.task_queues_and_types {
             let request = matching::DescribeTaskQueueRequest {
-                namespace_id: self.id.clone(),
+                namespace_id: namespace_id.to_owned(),
                 desc_request: Some(DescribeTaskQueueRequest {
-                    namespace: self.name.clone(),
+                    namespace: namespace.to_owned(),
                     task_queue: Some(TaskQueue {
                         name: name.clone(),
                         kind: TaskQueueKind::Normal as i32,
@@ -123,8 +129,7 @@ impl NamespaceMatching {
                 }),
                 ..Default::default()
             };
-            let response = self
-                .service
+            let response = service
                 .describe_task_queue(tonic::Request::new(request))
                 .await
                 .with_context(|| format!("error describing task queue with name {name}"))?
@@ -149,7 +154,6 @@ impl NamespaceMatching {
             }
         }
         Ok(false)
-    }
 }
 
 fn decode<T: Name + Default>(input: RawValue) -> anyhow::Result<T> {
@@ -171,7 +175,11 @@ fn decode<T: Name + Default>(input: RawValue) -> anyhow::Result<T> {
 }
 
 fn drainage_result(count: usize) -> RawValue {
-    let info = VersionDrainageInfo {
+    encode(&drainage_info(count))
+}
+
+fn drainage_info(count:usize)->VersionDrainageInfo{
+    VersionDrainageInfo {
         status: if count == 0 {
             VersionDrainageStatus::Drained
         } else {
@@ -179,8 +187,7 @@ fn drainage_result(count: usize) -> RawValue {
         } as i32,
         last_changed_time: None,
         last_checked_time: Some(SystemTime::now().into()),
-    };
-    encode(&info)
+    }
 }
 
 fn encode<T: Name>(info: &T) -> RawValue {
@@ -341,20 +348,45 @@ impl VersionActivities {
         input: RawValue,
     ) -> Result<RawValue, ActivityError> {
         let version = decode::<Version>(input)?;
+        Ok(drainage_result(pinned_count(&self.client,version).await?))
+    }
+}
+async fn pinned_count(client:&Client,version:Version)->anyhow::Result<usize>{
         let id = version::to_string_v32(Some(&version));
         let query = format!(
             "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
             id.replace('\'', "''")
         );
-        let response = self
-            .client
+        let response = client
             .count_workflows(query, Default::default())
             .await
             .context("count pinned workflow executions")?;
-        Ok(drainage_result(response.count()))
-    }
+    Ok(response.count())
 }
 
+/// Activity adapters for the isolated Go-compatible deployment workflow.
+pub fn register_lifecycle(registry:&mut temporal_workflow::Registry,client:Client,matching:Arc<dyn MatchingService>,namespace_id:String){
+    use temporal_workflow::{Error,value};
+    fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"InvalidArgument",true)}
+    fn failed(e:anyhow::Error)->Error{Error::application(e.to_string(),"Internal",false)}
+    registry.activity("GetVersionDrainageStatus",move|ctx,input|{
+        let client=client.clone();
+        async move{
+            let version=value::to_message(value::first(input.as_ref())).map_err(invalid)?;
+            let count=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),result=pinned_count(&client,version)=>result.map_err(failed)?};
+            Ok(Some(value::single(value::message(&drainage_info(count)))))
+        }
+    });
+    registry.activity("CheckIfTaskQueuesHavePollers",move|ctx,input|{
+        let matching=matching.clone();
+        let id=namespace_id.clone();
+        async move{
+            let args=value::to_message(value::first(input.as_ref())).map_err(invalid)?;
+            let active=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),result=has_pollers(matching.as_ref(),&id,&ctx.info.namespace,args)=>result.map_err(failed)?};
+            Ok(Some(value::single(value::json(&active))))
+        }
+    });
+}
 /// Use a namespace-bound SDK client for activity-only polling.
 pub fn drainage_worker(
     runtime: &Runtime,

@@ -114,7 +114,9 @@ func TestScheduleTakeover(t *testing.T) {
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
 		w.RegisterActivity(workerdeployment.ParentForEval(env.Namespace, namespaceID, historyservice.NewHistoryServiceClient(conn)).SyncWorkerDeploymentVersion)
-		w.RegisterActivity(versions.SyncDeploymentVersionUserData)
+		w.RegisterActivity(versions.GetVersionDrainageStatus)
+        w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
+        w.RegisterActivity(versions.SyncDeploymentVersionUserData)
 		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			if activity.GetInfo(ctx).Attempt == 1 {
@@ -598,7 +600,7 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return handle.Get(ctx, out)
 		}
-		var firstVersion string
+		var firstVersion, deletedID, deletedStart string
 		if automatic {
 			const family = "automatic-registration"
 			before := deployment()
@@ -693,6 +695,72 @@ func TestScheduleTakeover(t *testing.T) {
 			if !bytes.Equal(final.ConflictToken, promoted.ConflictToken) || final.RoutingConfig.CurrentVersion != key || final.RoutingConfig.RampingVersion != "" || describe().Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT {
 				t.Fatalf("Go takeover %v", final)
 			}
+            target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"deployment-pinned",TaskQueue:family,VersioningOverride:&client.PinnedVersioningOverride{Version:worker.WorkerDeploymentVersion{DeploymentName:name,BuildID:build}}},pinnedExecution)
+            if err!=nil{t.Fatal(err)}
+            visible:=func(expected int64){
+                t.Helper()
+                for {
+                    result,err:=cli.CountWorkflow(ctx,&workflowservice.CountWorkflowExecutionsRequest{Namespace:env.Namespace,Query:"TemporalWorkerDeploymentVersion = '"+name+":"+build+"' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'"})
+                    if err!=nil{t.Fatal(err)}
+                    if result.Count==expected{return}
+                    time.Sleep(200*time.Millisecond)
+                }
+            }
+            visible(1)
+            next(rust)
+            remove:=&deploymentspb.DeleteVersionArgs{Identity:"operator",Version:key}
+            reject(workerdeployment.DeleteVersion,remove,"current or ramping")
+            var demoted deploymentspb.SetCurrentVersionResponse
+            if err:=update(parent,workerdeployment.SetCurrentVersion,&deploymentspb.SetCurrentVersionArgs{Identity:"operator",Version:"__unversioned__",ConflictToken:promoted.ConflictToken},&demoted);err!=nil{t.Fatal(err)}
+            if demoted.PreviousVersion!=key||len(demoted.ConflictToken)==0||bytes.Equal(demoted.ConflictToken,promoted.ConflictToken){t.Fatalf("demotion %v",&demoted)}
+            wait(4,enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING)
+            if v:=describe();v.LastDeactivationTime==nil||v.CurrentSinceTime!=nil||deployment().RoutingConfig.CurrentVersion!="__unversioned__"{t.Fatalf("demoted version %v",v)}
+            reject(workerdeployment.DeleteVersion,remove,"it is draining")
+            remove.SkipDrainage=true
+            reject(workerdeployment.DeleteVersion,remove,"active pollers")
+            for {
+                v:=describe()
+                if v.Status!=enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING{t.Fatalf("premature drainage %v",v)}
+                if !proto.Equal(v.DrainageInfo.LastCheckedTime,v.DrainageInfo.LastChangedTime){break}
+                time.Sleep(200*time.Millisecond)
+            }
+            next(startGo)
+            if describe().Status!=enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING{t.Fatal("Go lost drainage")}
+            if err:=cli.CancelWorkflow(ctx,target.GetID(),target.GetRunID());err!=nil{t.Fatal(err)}
+            visible(0)
+            wait(4,enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED)
+            next(rust)
+            if describe().Status!=enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED{t.Fatal("Rust lost drained status")}
+            // Use a separate, never-polled family. A stopped worker remains in Matching's poller cache.
+            const spare="build-spare"
+            const unused="deployment-unused"
+            spareKey:=name+"."+spare
+            deletedID=workerdeployment.GenerateVersionWorkflowID(name,spare)
+            var created deploymentspb.CreateWorkerDeploymentVersionResponse
+            if err:=update(parent,workerdeployment.CreateWorkerDeploymentVersion,&deploymentspb.CreateWorkerDeploymentVersionArgs{Identity:"operator",Version:spareKey,RequestId:"cbcdf778-8ca4-4b70-a504-ec95a1cbcc44"},&created);err!=nil{t.Fatal(err)}
+            deletedStart=current(deletedID)
+            if err:=update(deletedID,workerdeployment.RegisterWorkerInDeploymentVersion,&deploymentspb.RegisterWorkerInVersionArgs{TaskQueueName:unused,TaskQueueType:enumspb.TASK_QUEUE_TYPE_WORKFLOW,MaxTaskQueues:10,Version:spareKey},nil);err!=nil{t.Fatal(err)}
+            present:=func()bool{
+                t.Helper()
+                response,err:=matching.GetTaskQueueUserData(ctx,&matchingservice.GetTaskQueueUserDataRequest{NamespaceId:namespaceID,TaskQueue:unused,TaskQueueType:enumspb.TASK_QUEUE_TYPE_WORKFLOW})
+                if err!=nil{t.Fatal(err)}
+                data:=response.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData()
+                return data.GetDeploymentsData()[name].GetVersions()[spare]!=nil
+            }
+            if !present(){t.Fatal("missing spare registration")}
+            deletion:=&deploymentspb.DeleteVersionArgs{Identity:"operator",Version:spareKey}
+            if err:=update(parent,workerdeployment.DeleteVersion,deletion,nil);err!=nil{t.Fatal(err)}
+            for {
+                d,err:=cli.DescribeWorkflowExecution(ctx,deletedID,"")
+                if err!=nil{t.Fatal(err)}
+                if d.WorkflowExecutionInfo.Status==enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED{break}
+                time.Sleep(200*time.Millisecond)
+            }
+            if present(){t.Fatal("Matching retained deleted version")}
+            reject(workerdeployment.DeleteVersion,deletion,"not found in deployment")
+            next(startGo)
+            if got:=deployment();got.Versions[spareKey]!=nil||got.Versions[key].GetStatus()!=enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED||!bytes.Equal(got.ConflictToken,demoted.ConflictToken){t.Fatalf("Go deletion takeover %v",got)}
+
 		} else {
 			before := deployment()
 			next(rustKilled)
@@ -884,8 +952,11 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		stop()
 		stop = func() {}
-		for id, start := range map[string]string{parent: first, version: firstVersion} {
+		chains:=map[string]string{parent:first,version:firstVersion}
+        if deletedID!=""{chains[deletedID]=deletedStart}
+        for id,start:=range chains {
 			last := current(id)
+            if id==deletedID{last=""}
 			count := 0
 			for runID := start; runID != last; {
 				if runID == "" || count > 20 {
@@ -924,7 +995,7 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
-			if automatic && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 8)) {
+			if id==deletedID && count<2 || automatic && id!=deletedID && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 8)) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
@@ -936,7 +1007,7 @@ func TestScheduleTakeover(t *testing.T) {
 func evalDeploymentVersion(ctx workflow.Context, args *deploymentspb.WorkerDeploymentVersionWorkflowArgs) error {
 	return workerdeployment.VersionWorkflow(ctx, func() workerdeployment.DeploymentWorkflowVersion {
 		return workerdeployment.VersionDataRevisionNumber
-	}, func() time.Duration { return 5 * time.Minute }, func() time.Duration { return 3 * time.Minute }, args)
+	}, func() time.Duration { return 3 * time.Second }, func() time.Duration { return 4 * time.Second }, args)
 }
 
 func evalDeployment(ctx workflow.Context, args *deploymentspb.WorkerDeploymentWorkflowArgs) error {
