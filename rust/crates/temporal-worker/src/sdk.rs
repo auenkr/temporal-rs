@@ -1,0 +1,223 @@
+//! Deployment activity registration. Do not poll the shared per-namespace queue until
+//! the remaining activities are implemented: matching routes by queue, not activity type.
+
+use std::{sync::Arc, time::SystemTime};
+
+use anyhow::{Context, ensure};
+use futures::{StreamExt, stream::FuturesUnordered};
+use temporal_proto::temporal::{
+    api::{enums::v1::{DescribeTaskQueueMode, TaskQueueKind, TaskQueueType}, taskqueue::v1::{TaskQueue, TaskQueueVersionSelection}, workflowservice::v1::DescribeTaskQueueRequest},
+    server::api::{deployment::v1::{CheckTaskQueuesHavePollersActivityArgs, CheckWorkerDeploymentUserDataPropagationRequest}, matchingservice::v1::{self as matching, matching_service_server::MatchingService}},
+};
+use prost::{Message, Name};
+use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
+use temporal_proto::temporal::api::{
+    deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
+};
+use temporal_worker_versioning::{Version, version};
+use temporalio_client::Client;
+use temporalio_common::data_converters::RawValue;
+use temporalio_macros::activities;
+use temporalio_sdk::{
+    Runtime, Worker, WorkerOptions,
+    activities::{ActivityContext, ActivityError},
+};
+
+struct VersionActivities {
+    client: Client,
+    matching: NamespaceMatching,
+}
+
+pub struct NamespaceMatching {
+    pub frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient<tonic::transport::Channel>,
+    pub batch_rps: f64,
+    pub batch_concurrency: usize,
+    pub name: String,
+    pub id: String,
+    pub service: Arc<dyn MatchingService>,
+    pub metrics: temporal_common::metrics::Handler,
+}
+
+impl NamespaceMatching {
+    async fn propagate(&self, input: RawValue) -> anyhow::Result<()> {
+        let args = decode::<CheckWorkerDeploymentUserDataPropagationRequest>(input)?;
+        let mut checks = FuturesUnordered::new();
+        for (task_queue, version) in args.task_queue_max_versions {
+            checks.push(self.service.check_task_queue_user_data_propagation(tonic::Request::new(
+                matching::CheckTaskQueueUserDataPropagationRequest {
+                    namespace_id: self.id.clone(), task_queue, version,
+                }
+            )));
+        }
+        let mut first = None;
+        while let Some(result) = checks.next().await {
+            if let Err(err) = result {
+                first.get_or_insert(err);
+            }
+        }
+        if let Some(err) = first {
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    #[allow(deprecated)]
+    async fn has_pollers(&self, input: RawValue) -> anyhow::Result<bool> {
+        let args = decode::<CheckTaskQueuesHavePollersActivityArgs>(input)?;
+        let id = version::to_string_v32(args.worker_deployment_version.as_ref());
+        for (name, types) in args.task_queues_and_types {
+            let request = matching::DescribeTaskQueueRequest {
+                namespace_id: self.id.clone(),
+                desc_request: Some(DescribeTaskQueueRequest {
+                    namespace: self.name.clone(),
+                    task_queue: Some(TaskQueue {name: name.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default()}),
+                    api_mode: DescribeTaskQueueMode::Enhanced as i32,
+                    versions: Some(TaskQueueVersionSelection {build_ids: vec![id.clone()], ..Default::default()}),
+                    report_pollers: true,
+                    task_queue_type: TaskQueueType::Workflow as i32,
+                    task_queue_types: types.types,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let response = self.service.describe_task_queue(tonic::Request::new(request)).await
+                .with_context(|| format!("error describing task queue with name {name}"))?.into_inner();
+            if let Some(info) = response.desc_response.as_ref().and_then(|r| r.versions_info.get(&id))
+                && [TaskQueueType::Workflow, TaskQueueType::Activity, TaskQueueType::Nexus].iter()
+                    .any(|kind| info.types_info.get(&(*kind as i32)).is_some_and(|v| !v.pollers.is_empty())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn decode<T: Name + Default>(input: RawValue) -> anyhow::Result<T> {
+    let [payload] = input.payloads.as_slice() else {
+        anyhow::bail!("expected one deployment activity input");
+    };
+    let encoding = payload.metadata.get(ENCODING).context("missing encoding")?;
+    ensure!(
+        encoding.as_slice() == encoding::PROTO.as_bytes(),
+        "expected binary protobuf"
+    );
+    if let Some(name) = payload.metadata.get(MESSAGE_TYPE) {
+        ensure!(
+            name.as_slice() == T::full_name().as_bytes(),
+            "unexpected message type"
+        );
+    }
+    Ok(T::decode(payload.data.as_slice())?)
+}
+
+fn drainage_result(count: usize) -> RawValue {
+    let info = VersionDrainageInfo {
+        status: if count == 0 {
+            VersionDrainageStatus::Drained
+        } else {
+            VersionDrainageStatus::Draining
+        } as i32,
+        last_changed_time: None,
+        last_checked_time: Some(SystemTime::now().into()),
+    };
+    let mut result = RawValue::empty();
+    let payload = &mut result.payloads[0];
+    payload
+        .metadata
+        .insert(ENCODING.into(), encoding::PROTO.as_bytes().to_vec());
+    payload.metadata.insert(
+        MESSAGE_TYPE.into(),
+        VersionDrainageInfo::full_name().into_bytes(),
+    );
+    payload.data = info.encode_to_vec();
+    result
+}
+
+#[activities]
+impl VersionActivities {
+    #[activity(name = "BatchActivityWithProtobuf")]
+    async fn batch_activity(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<crate::batch::Progress, ActivityError> {
+        let deps = &self.matching;
+        crate::batch::execute(ctx, decode(input)?, &deps.name, &deps.id, &deps.frontend, deps.batch_rps, deps.batch_concurrency).await
+    }
+
+    #[activity(name = "CheckIfTaskQueuesHavePollers")]
+    async fn check_pollers(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<bool, ActivityError> {
+        Ok(self.matching.has_pollers(input).await?)
+    }
+
+    #[activity(name = "CheckWorkerDeploymentUserDataPropagation")]
+    async fn check_propagation(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<(), ActivityError> {
+        let result = self.matching.propagate(input).await;
+        if let Some(duration) = ctx.info().scheduled_time.and_then(|t| t.elapsed().ok())
+            && duration > std::time::Duration::from_secs(10) {
+            tracing::warn!(namespace = %self.matching.name, ?duration, "slow deployment user data propagation");
+            temporal_common::metrics::defs::SLOW_VERSIONING_DATA_PROPAGATION_COUNTER.with(&self.matching.metrics).record(1);
+        }
+        Ok(result?)
+    }
+
+    #[activity(name = "CheckUnversionedRampUserDataPropagation")]
+    async fn check_ramp_propagation(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<(), ActivityError> {
+        Ok(self.matching.propagate(input).await?)
+    }
+
+    #[activity(name = "GetVersionDrainageStatus")]
+    async fn get_version_drainage_status(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<RawValue, ActivityError> {
+        let version = decode::<Version>(input)?;
+        let id = version::to_string_v32(Some(&version));
+        let query = format!(
+            "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+            id.replace('\'', "''")
+        );
+        let response = self
+            .client
+            .count_workflows(query, Default::default())
+            .await
+            .context("count pinned workflow executions")?;
+        Ok(drainage_result(response.count()))
+    }
+}
+
+/// Use a namespace-bound SDK client for activity-only polling.
+pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str, matching: NamespaceMatching) -> anyhow::Result<Worker> {
+    ensure!(
+        !queue.starts_with("temporal-sys-") && !queue.is_empty(),
+        "use an isolated queue"
+    );
+    let options = WorkerOptions::new(queue)
+        .register_activities(VersionActivities {
+            client: client.clone(),
+            matching,
+        })
+        .build();
+    Ok(Worker::new(runtime, client, options)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drainage_payload_reports_only_the_check_time() {
+        for (count, expected) in [
+            (0, VersionDrainageStatus::Drained),
+            (2, VersionDrainageStatus::Draining),
+        ] {
+            let result = drainage_result(count);
+            let payload = &result.payloads[0];
+            assert_eq!(
+                payload.metadata[MESSAGE_TYPE],
+                VersionDrainageInfo::full_name().as_bytes()
+            );
+            let info = VersionDrainageInfo::decode(payload.data.as_slice()).unwrap();
+            assert_eq!(info.status, expected as i32);
+            assert!(info.last_checked_time.is_some());
+            assert!(info.last_changed_time.is_none());
+        }
+    }
+}
