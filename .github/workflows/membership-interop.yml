@@ -2,15 +2,20 @@ name: Membership interop
 
 on:
   push:
-    branches: [main, "worker/**"]
+    branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      selected:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: membership-interop-${{ github.ref }}
+  group: membership-interop-${{ github.ref }}${{ inputs.selected && '-worker-push' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
@@ -18,13 +23,14 @@ env:
 
 jobs:
   affected:
+    if: ${{ !inputs.selected }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-membership temporal-tchannel
 
   interop:
     needs: affected
-    if: needs.affected.outputs.run == 'true'
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
