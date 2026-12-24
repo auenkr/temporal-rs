@@ -1,5 +1,5 @@
 //! History service and shared shard controller wiring.
-
+mod background;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;
@@ -99,13 +99,14 @@ const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
 struct History {
     readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Arc<transfer::Workers>,
+    visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
     health: HealthReporter,
     routes: Routes,
 }
 
-pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let resolver = shared
         .monitor
         .resolver(ServiceName::History)
@@ -126,7 +127,8 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
-    let (workers, queues) = transfer::build(shared)?;
+    let visibility = background::visibility(shared).await?;
+    let (workers, queues) = transfer::build(shared, visibility.clone())?;
     let factory = WorkflowEngineFactory {
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -158,6 +160,7 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     Ok(Box::new(History {
         readiness: Default::default(),
         workers,
+        visibility,
         monitor: shared.monitor.clone(),
         controller,
         health,
@@ -179,6 +182,7 @@ impl Service for History {
         self.workers.start();
         if let Err(error) = self.controller.start() {
             self.workers.stop().await;
+            self.visibility.close().await;
             return Err(error.to_string());
         }
         self.health.set_not_serving::<Rpc>().await;
@@ -211,5 +215,6 @@ impl Service for History {
     async fn stop(&self) {
         self.controller.stop().await;
         self.workers.stop().await;
+        self.visibility.close().await;
     }
 }
