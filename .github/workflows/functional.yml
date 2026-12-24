@@ -10,6 +10,9 @@ on:
       services:
         description: Services that run in Rust, separated by commas
         default: matching
+      binary_run:
+        description: Functional test binary run
+        default: ''
       rust_run:
         description: Recompare existing Rust artifacts (also supply go_run)
         default: ''
@@ -37,7 +40,7 @@ env:
 
 jobs:
   build:
-    if: ${{ !inputs.rust_run }}
+    if: ${{ !inputs.rust_run && !inputs.binary_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -77,6 +80,7 @@ jobs:
   test:
     name: ${{ matrix.group }} (${{ matrix.matching }})
     needs: build
+    if: always() && !cancelled() && !inputs.rust_run && (inputs.binary_run || needs.build.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -98,6 +102,8 @@ jobs:
         with:
           name: bin
           path: ${{ runner.temp }}/bin
+          run-id: ${{ inputs.binary_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Start the database
         run: docker compose -f go/develop/github/docker-compose.yml up --detach --wait postgresql
       - name: Test
@@ -125,7 +131,7 @@ jobs:
           export TEMPORAL_TEST_EXTERNAL_LOGS="$logs/external"
           run_tests() {
             local status=0
-            "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m "$@" \
+            "$RUNNER_TEMP/bin/functional.test" -test.count=3 -test.v=test2json -test.timeout 40m "$@" \
               -persistenceType=sql -persistenceDriver=postgres12 > "$logs/current.txt" 2>&1 || status=$?
             cat "$logs/current.txt" >> "$logs/output.txt"
             go tool test2json -t < "$logs/current.txt" > "$logs/current.jsonl"
