@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,7 @@ func namespaceSmoke() (err error) {
 	deprecatedName := goName + "-deprecated"
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
+	var deployment *workflowservice.DescribeWorkerDeploymentResponse
 	var targets standaloneTargets
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
@@ -111,6 +113,10 @@ func namespaceSmoke() (err error) {
 				return targets.start(ctx, conn, client, goName)
 			}
 			if i == 1 {
+				deployment, err = deploymentSmoke(ctx, client, rustName)
+				if err != nil {
+					return fmt.Errorf("create deployment through Rust: %w", err)
+				}
 				if err := targets.check(ctx, client, goName); err != nil {
 					return err
 				}
@@ -157,6 +163,14 @@ func namespaceSmoke() (err error) {
 				return err
 			}
 			if i == 2 {
+				replayed, err := deploymentSmoke(ctx, client, rustName)
+				if err != nil {
+					return fmt.Errorf("replay deployment through Go: %w", err)
+				}
+				if !proto.Equal(deployment, replayed) {
+					return fmt.Errorf("deployment changed across frontend swap: Rust %v, Go %v", deployment, replayed)
+				}
+				fmt.Println("Go replayed Rust deployment creation and returned the same state")
 				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
 					return err
 				}
@@ -236,4 +250,28 @@ func checkHTTPMissingNamespace(ctx context.Context, name string) error {
 		return fmt.Errorf("HTTP missing namespace %s: %s, response %+v", name, resp.Status, result)
 	}
 	return nil
+}
+
+// Replay the same request through both frontends against a single deployment workflow.
+func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) (*workflowservice.DescribeWorkerDeploymentResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	req := &workflowservice.CreateWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: "evals-deployment", Identity: "evals", RequestId: "evals-create",
+	}
+	created, err := client.CreateWorkerDeployment(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	state, err := client.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: req.DeploymentName,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if state.GetWorkerDeploymentInfo().GetName() != req.DeploymentName || len(state.GetConflictToken()) == 0 ||
+		!bytes.Equal(created.GetConflictToken(), state.GetConflictToken()) {
+		return nil, fmt.Errorf("inconsistent deployment create %v and describe %v", created, state)
+	}
+	return state, nil
 }
