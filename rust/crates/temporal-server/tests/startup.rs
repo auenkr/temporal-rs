@@ -238,7 +238,11 @@ async fn serves_until_it_is_told_to_stop() {
         .expect("the connection stays open");
 
     let cluster = managers.cluster_metadata_manager().unwrap();
-    let cluster = cluster.get_cluster_metadata(CLUSTER).await.unwrap().metadata;
+    let cluster = cluster
+        .get_cluster_metadata(CLUSTER)
+        .await
+        .unwrap()
+        .metadata;
     assert_eq!(cluster.history_shard_count, 4);
     assert!(cluster.use_cluster_id_membership);
     assert!(cluster.index_search_attributes.contains_key("serves"));

@@ -170,10 +170,13 @@ fn update(
             continue;
         };
         for (name, kind) in attributes.custom_search_attributes {
-            known.custom_search_attributes.entry(name).or_insert_with(|| {
-                changed = true;
-                kind
-            });
+            known
+                .custom_search_attributes
+                .entry(name)
+                .or_insert_with(|| {
+                    changed = true;
+                    kind
+                });
         }
     }
     changed
@@ -196,7 +199,11 @@ fn overwrite(config: &mut Config, row: &ClusterMetadata) {
     }
     let shards = &mut config.persistence.num_history_shards;
     if *shards != row.history_shard_count {
-        warn("persistence.numHistoryShards", *shards, row.history_shard_count);
+        warn(
+            "persistence.numHistoryShards",
+            *shards,
+            row.history_shard_count,
+        );
         *shards = row.history_shard_count;
     }
     let increment = &mut settings.failover_version_increment;
@@ -343,8 +350,10 @@ mod tests {
         let persistence = &mut config.persistence;
         persistence.visibility_store = "visibility".into();
         persistence.num_history_shards = 4;
-        persistence.data_stores =
-            BTreeMap::from([("visibility".into(), sql("first")), ("b".into(), sql("second"))]);
+        persistence.data_stores = BTreeMap::from([
+            ("visibility".into(), sql("first")),
+            ("b".into(), sql("second")),
+        ]);
         config
     }
 
@@ -355,7 +364,12 @@ mod tests {
         assert_eq!(names(&config), ["", "first"]);
         config.persistence.secondary_visibility_store = "b".into();
         assert_eq!(names(&config), ["first", "second"]);
-        assert_eq!(indexes(&config).unwrap()["first"].custom_search_attributes.len(), 28);
+        assert_eq!(
+            indexes(&config).unwrap()["first"]
+                .custom_search_attributes
+                .len(),
+            28
+        );
     }
 
     #[test]
@@ -368,7 +382,10 @@ mod tests {
         let attributes = attributes.custom_search_attributes;
         assert_eq!(attributes.len(), 23);
         assert_eq!(attributes["Keyword10"], IndexedValueType::Keyword as i32);
-        assert_eq!(attributes["KeywordList01"], IndexedValueType::KeywordList as i32);
+        assert_eq!(
+            attributes["KeywordList01"],
+            IndexedValueType::KeywordList as i32
+        );
         for (kind, count, error) in [
             ("Other", 1, "invalid search attribute type: Other"),
             (
@@ -392,14 +409,29 @@ mod tests {
             ..Default::default()
         };
         let mut row = ClusterMetadata::default();
-        assert!(update(&mut row, &config, &current, indexes(&config).unwrap()));
+        assert!(update(
+            &mut row,
+            &config,
+            &current,
+            indexes(&config).unwrap()
+        ));
         assert_eq!(row.cluster_address, "a:1");
-        assert!(!update(&mut row, &config, &current, indexes(&config).unwrap()));
+        assert!(!update(
+            &mut row,
+            &config,
+            &current,
+            indexes(&config).unwrap()
+        ));
 
         let known = row.index_search_attributes.get_mut("first").unwrap();
         known.custom_search_attributes.remove("Int02");
         known.custom_search_attributes.insert("Mine".into(), 1);
-        assert!(update(&mut row, &config, &current, indexes(&config).unwrap()));
+        assert!(update(
+            &mut row,
+            &config,
+            &current,
+            indexes(&config).unwrap()
+        ));
         let known = &row.index_search_attributes["first"].custom_search_attributes;
         assert!(known.contains_key("Int02") && known.contains_key("Mine"));
     }

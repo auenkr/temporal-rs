@@ -218,9 +218,7 @@ impl Server {
             Some(settings) => FileBasedClient::new(settings, metrics.clone())
                 .map_err(|e| format!("unable to create dynamic config client: {e}"))?,
             None => {
-                tracing::info!(
-                    "Dynamic config client is not configured. Using default values."
-                );
+                tracing::info!("Dynamic config client is not configured. Using default values.");
                 Arc::new(StaticClient::default())
             }
         };

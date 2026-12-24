@@ -48,10 +48,9 @@ impl GrpcServer {
                 closed: Box::pin(abort.clone().cancelled_owned()),
             })
         });
-        let serve = server.add_routes(routes).serve_with_incoming_shutdown(
-            connections,
-            draining.clone().cancelled_owned(),
-        );
+        let serve = server
+            .add_routes(routes)
+            .serve_with_incoming_shutdown(connections, draining.clone().cancelled_owned());
         let task = tokio::spawn(async move {
             tracing::info!(service = name, "Starting to serve on {name} listener");
             if let Err(error) = serve.await {

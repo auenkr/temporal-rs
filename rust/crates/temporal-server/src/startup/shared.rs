@@ -3,9 +3,7 @@ use std::time::Duration;
 
 use temporal_common::authorization::{Authorizer, ClaimMapper};
 use temporal_common::metrics::{Handler, tags};
-use temporal_config::{
-    Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc,
-};
+use temporal_config::{Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc};
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::{HostInfo, Monitor, RingpopMonitor, ServiceName};
 use temporal_namespace::{Metadata, Registry};
@@ -47,7 +45,9 @@ pub struct Shared {
 impl Shared {
     pub(super) async fn new(name: ServiceName, process: &Process) -> Result<Self, String> {
         let config = &process.config;
-        let metrics = process.metrics.with_tags(&[tags::service_name(name.as_str())]);
+        let metrics = process
+            .metrics
+            .with_tags(&[tags::service_name(name.as_str())]);
         let dynamic_config = Collection::new(process.dynamic_config.clone());
 
         // The rate limits depend on the number of hosts, which are known only through the database.
@@ -58,9 +58,14 @@ impl Shared {
             .cluster_metadata_manager()
             .map_err(|e| e.to_string())?;
 
-        let (monitor, channel) =
-            membership::monitor(name, config, &dynamic_config, &process.tls, clusters.clone())
-                .await?;
+        let (monitor, channel) = membership::monitor(
+            name,
+            config,
+            &dynamic_config,
+            &process.tls,
+            clusters.clone(),
+        )
+        .await?;
         let resolver = monitor.resolver(name).map_err(|e| e.to_string())?;
         // Nobody else has it, so this cannot fail.
         let _ = members.set(resolver);
@@ -74,9 +79,7 @@ impl Shared {
             keys::CLUSTER_METADATA_REFRESH_INTERVAL.get(&dynamic_config),
         )
         .map_err(|e| e.to_string())?;
-        let namespaces = persistence
-            .metadata_manager()
-            .map_err(|e| e.to_string())?;
+        let namespaces = persistence.metadata_manager().map_err(|e| e.to_string())?;
         let namespaces = Registry::new(
             Arc::new(persistence::Namespaces(namespaces)),
             settings.current_cluster_name,
