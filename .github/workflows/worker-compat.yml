@@ -93,6 +93,8 @@ jobs:
           grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage-restart' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage-restart' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage-retry' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage-retry' "$RUNNER_TEMP/drainage.log"
 
   compare:
     runs-on: ubuntu-24.04

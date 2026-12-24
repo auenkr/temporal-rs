@@ -6,15 +6,18 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -185,19 +188,18 @@ func TestDeploymentDrainage(t *testing.T) {
 		awaitVisibleCount(t, ctx, cli, env.Namespace, 0)
 		verifyDrainage(t, ctx, cli, "closed", "demo", enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
 	})
-	for _, suffix := range []string{"", "-restart"} {
+	for _, suffix := range []string{"", "-restart", "-retry"} {
 		timers := make(map[string]timerEvents)
 		for _, queue := range []string{goQueue, rustQueue} {
 			t.Run(queue+suffix, func(t *testing.T) {
-				restart := func() {
-					if suffix == "" {
-						return
-					}
+				pause := func() {
 					stop[queue]()
 					stop[queue] = nil
+				}
+				resume := func() {
 					stop[queue] = start[queue](t)
 				}
-				timers[queue] = verifyReservation(t, ctx, cli, queue, suffix, restart)
+				timers[queue] = verifyReservation(t, ctx, cli, env.Namespace, queue, suffix, pause, resume)
 			})
 		}
 		goEvents, rustEvents := timers[goQueue], timers[rustQueue]
@@ -237,16 +239,33 @@ type timerEvents struct {
 	canceled *historypb.TimerCanceledEventAttributes
 }
 
-func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, queue, suffix string, restart func()) timerEvents {
+func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, namespace, queue, suffix string, pause, resume func()) timerEvents {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
+	if suffix == "-retry" {
+		pause()
+	}
 	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: "reservation-" + queue + suffix, TaskQueue: queue,
 	}, dummy.DummyWFTypeName)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if suffix == "-retry" {
+		task, err := cli.WorkflowService().PollWorkflowTaskQueue(ctx,&workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:namespace, TaskQueue:&taskqueuepb.TaskQueue{Name:queue}, Identity:identity,
+		})
+		if err != nil { t.Fatal(err) }
+		if task.GetWorkflowExecution().GetRunId()!=run.GetRunID() { t.Fatal("failed task belonged to another run") }
+		_,err = cli.WorkflowService().RespondWorkflowTaskFailed(ctx,&workflowservice.RespondWorkflowTaskFailedRequest{
+			Namespace:namespace, Identity:identity, TaskToken:task.TaskToken,
+			Cause:enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+		})
+		if err!=nil { t.Fatal(err) }
+		resume()
+	}
 	history := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	expectedFailure := suffix=="-retry"
 	started := false
 	for history.HasNext() {
 		event, err := history.Next()
@@ -254,6 +273,9 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 			t.Fatal(err)
 		}
 		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			if expectedFailure || timer.TimerId != strconv.FormatInt(event.EventId,10) {
+				t.Errorf("Go timer ID must equal timer event ID %d after retry=%v, got %v",event.EventId, suffix=="-retry",timer)
+			}
 			if timer.StartToFireTimeout.AsDuration() != 15*time.Minute {
 				t.Fatalf("timer: %v", timer)
 			}
@@ -261,15 +283,33 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 			break
 		}
 		if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+			if expectedFailure && failed.Cause==enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE {
+				expectedFailure=false
+				continue
+			}
 			t.Fatalf("workflow task failed: %v", failed)
 		}
 	}
 	if !started {
 		t.Fatal("missing schedule reservation timer")
 	}
-	restart()
-	if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
-		t.Fatal(err)
+	if suffix == "-retry" {
+		// While no worker can close the execution, redeliver exactly the same cancel
+		// request. The server must persist one request and the replacement one cancel.
+		pause()
+		request := &workflowservice.RequestCancelWorkflowExecutionRequest{
+			Namespace:namespace,Identity:identity,RequestId:"cancel-"+queue,
+			WorkflowExecution:&commonpb.WorkflowExecution{WorkflowId:run.GetID(),RunId:run.GetRunID()},
+		}
+		for range 2 {
+			if _,err:=cli.WorkflowService().RequestCancelWorkflowExecution(ctx,request); err!=nil { t.Fatal(err) }
+		}
+		resume()
+	} else {
+		if suffix=="-restart" { pause(); resume() }
+		if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) {
 		t.Fatalf("expected cancellation, got %v", err)
@@ -277,17 +317,29 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	events := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	full := &historypb.History{}
 	var timers timerEvents
+	var startedID, requestedID, canceledID int64
 	for events.HasNext() {
 		event, err := events.Next()
 		if err != nil {
 			t.Fatal(err)
 		}
+		if event.EventId != int64(len(full.Events)+1) { t.Fatalf("history event out of order: %v",event) }
 		full.Events = append(full.Events, event)
 		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			if startedID!=0 { t.Fatal("duplicate timer start") }
+			startedID=event.EventId
 			t.Logf("TimerStarted event %d: %v", event.EventId, timer)
 			timers.started = timer
 		}
+		if event.GetWorkflowExecutionCancelRequestedEventAttributes()!=nil {
+			if requestedID!=0 || startedID==0 { t.Fatal("duplicate or premature cancellation request") }
+			requestedID=event.EventId
+		}
 		if timer := event.GetTimerCanceledEventAttributes(); timer != nil {
+			if canceledID!=0 || requestedID==0 || timer.StartedEventId!=startedID || timer.TimerId!=timers.started.GetTimerId() {
+				t.Errorf("timer cancellation out of order or mismatched: %v",timer)
+			}
+			canceledID=event.EventId
 			t.Logf("TimerCanceled event %d: %v", event.EventId, timer)
 			timers.canceled = timer
 		}
