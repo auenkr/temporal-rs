@@ -18,7 +18,7 @@ fn exists(name: &str, auto: bool) -> ServiceError {
 }
 
 impl WorkflowHandler {
-    async fn deployment_query<T: prost::Message + prost::Name + Default>(
+    async fn deployment_query<T: prost::Name + Default>(
         &self,
         context: &Context,
         namespace: &str,
@@ -215,5 +215,44 @@ impl WorkflowHandler {
         Ok(CreateWorkerDeploymentResponse {
             conflict_token: result.conflict_token,
         })
+    }
+}
+
+impl WorkflowHandler {
+    pub(crate) async fn create_worker_deployment_version(
+        &self, context: Context, request: CreateWorkerDeploymentVersionRequest,
+    ) -> Result<CreateWorkerDeploymentVersionResponse, Status> {
+        if request.namespace.is_empty() {
+            return Err(crate::errors::namespace_not_set().into());
+        }
+        let v = request.deployment_version.unwrap_or_default();
+        if v.deployment_name.is_empty() {
+            return Err(ServiceError::invalid_argument("deployment name cannot be empty").into());
+        }
+        if v.build_id.is_empty() {
+            return Err(ServiceError::invalid_argument("build ID cannot be empty").into());
+        }
+        self.check_deployments(&request.namespace)?;
+        let id = self.namespace_id(&request.namespace).await?;
+        let max = self.limits.max_id_length.get();
+        version::validate_field(version::DEPLOYMENT_NAME_FIELD, &v.deployment_name, max)?;
+        version::validate_field(version::BUILD_ID_FIELD, &v.build_id, max)?;
+        let request_id = if request.request_id.is_empty() { uuid::Uuid::new_v4().to_string() } else { request.request_id };
+        let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}", v.deployment_name);
+        let args = deployment::CreateWorkerDeploymentVersionArgs {
+            identity: request.identity.clone(),
+            request_id,
+            version: version::external_to_string_v31(Some(&v)),
+            compute_config: request.compute_config,
+        };
+        let mut update = input("create-deployment-version", &args, request.identity);
+        update.meta.get_or_insert_default().update_id = format!("_create_version_{}", args.request_id);
+        if let Err(error) = self.deployment_update(context, request.namespace, id, workflow, update, Some(&args.version)).await {
+            if matches!(error.kind(), ErrorKind::NotFound(_)) {
+                return Err(ServiceError::not_found(format!("no Worker Deployment found with name '{}'; does your Worker Deployment have pollers?", v.deployment_name)).into());
+            }
+            return Err(error.into());
+        }
+        Ok(CreateWorkerDeploymentVersionResponse {})
     }
 }

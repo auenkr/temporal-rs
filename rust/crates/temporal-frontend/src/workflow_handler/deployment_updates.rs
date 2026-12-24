@@ -42,7 +42,7 @@ fn retryable(error: &ServiceError) -> bool {
 
 fn outcome(
     response: Option<UpdateWorkflowExecutionResponse>,
-    manager: Option<&str>,
+    target: Option<&str>,
     operation: &str,
 ) -> Result<Payloads, ServiceError> {
     let response =
@@ -61,6 +61,7 @@ fn outcome(
             ));
         }
     };
+    let creating_version = operation == "create-deployment-version";
     let compute = operation == "update-version-compute-config";
     if operation == "delete-version" {
         if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info.as_ref()
@@ -76,6 +77,8 @@ fn outcome(
         }
     }
     let internal = |message: String| {
+        if creating_version { return ServiceError::internal(format!("create deployment version failed: {message}")); }
+        if operation == "create-deployment" { return ServiceError::internal(format!("create deployment failed {message}")); }
         if compute {
             ServiceError::internal(format!("update version compute config failed: {message}"))
         } else {
@@ -86,21 +89,23 @@ fn outcome(
         return Err(internal(failure.message));
     };
     Err(match info.r#type.as_str() {
+        "worker deployment version already exists" if creating_version => ServiceError::already_exists(format!("Worker Deployment Version {} already exists", temporal_common::go::strconv::quote(target.unwrap_or_default()))),
+        "errTooManyVersions" if creating_version => ServiceError::resource_exhausted(ResourceExhaustedCause::WorkerDeploymentLimits, temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace, failure.message),
         "errLongHistory" => ServiceError::workflow_not_ready(failure.message),
         "worker deployment version deleted" => {
             ServiceError::not_found("Worker Deployment Version not found")
         }
         "worker deployment deleted" => ServiceError::not_found("Worker Deployment not found"),
         "FailedPrecondition" => ServiceError::failed_precondition(failure.message),
-        "errInvalidComputeConfig" if compute => ServiceError::invalid_argument(failure.message),
-        "errWCILimitExceeded" if compute => ServiceError::resource_exhausted(
+        "errInvalidComputeConfig" if compute || creating_version => ServiceError::invalid_argument(failure.message),
+        "errWCILimitExceeded" if compute || creating_version => ServiceError::resource_exhausted(
             ResourceExhaustedCause::WorkerDeploymentLimits,
             temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace,
             failure.message,
         ),
-        "errNoChange" if manager.is_some() => {
+        "errNoChange" if operation == "set-manager-identity" => {
             let result = deployment::SetManagerIdentityResponse {
-                previous_manager_identity: manager.unwrap_or_default().into(),
+                previous_manager_identity: target.unwrap_or_default().into(),
                 conflict_token: value::first(info.details.as_ref())
                     .map(|p| p.data.clone())
                     .unwrap_or_default(),
@@ -113,7 +118,7 @@ fn outcome(
 
 fn input(
     name: &str,
-    args: &(impl prost::Message + prost::Name),
+    args: &impl prost::Name,
     identity: String,
 ) -> update::Request {
     update::Request {
@@ -138,7 +143,7 @@ impl WorkflowHandler {
         namespace_id: String,
         workflow_id: String,
         update: update::Request,
-        manager: Option<&str>,
+        target: Option<&str>,
     ) -> Result<Payloads, ServiceError> {
         let operation = update
             .input
@@ -169,7 +174,7 @@ impl WorkflowHandler {
                     .history
                     .update_workflow_execution(context.call(request.clone()))
                     .await?;
-                outcome(response.into_inner().response, manager, &operation)
+                outcome(response.into_inner().response, target, &operation)
             },
         )
         .await

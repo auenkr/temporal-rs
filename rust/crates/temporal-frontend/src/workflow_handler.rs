@@ -412,6 +412,7 @@ handlers! {
     delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
     describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
     create_worker_deployment: CreateWorkerDeploymentRequest => CreateWorkerDeploymentResponse,
+    create_worker_deployment_version: CreateWorkerDeploymentVersionRequest => CreateWorkerDeploymentVersionResponse,
     describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
     delete_worker_deployment: DeleteWorkerDeploymentRequest => DeleteWorkerDeploymentResponse,
     delete_worker_deployment_version: DeleteWorkerDeploymentVersionRequest => DeleteWorkerDeploymentVersionResponse,

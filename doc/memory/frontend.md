@@ -637,3 +637,9 @@ the Go baseline. Creation first queries create-request-id to avoid adding
 history on duplicate calls, then checks visibility before starting with an
 atomic update. The creation comparison covers invalid names only. A positive
 create needs a running per-namespace worker.
+
+CreateWorkerDeploymentVersion targets the deployment workflow, using the v3.1
+version string inside CreateWorkerDeploymentVersionArgs and "_create_version_"
+plus the request ID for the update. A missing parent is reported with the
+same message as DescribeWorkerDeployment. The SDK payload helper takes
+prost::Name, which already implies Message.

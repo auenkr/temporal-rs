@@ -130,6 +130,8 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		answers = append(answers, standaloneAnswer{name, resp, err})
 	}
 	for _, version := range []*deploymentpb.WorkerDeploymentVersion{nil, {DeploymentName: "missing"}, {DeploymentName: "missing", BuildId: "v1"}} {
+		created, err := svc.CreateWorkerDeploymentVersion(ctx, &workflowservice.CreateWorkerDeploymentVersionRequest{Namespace: ns, DeploymentVersion: version, RequestId: "missing-version"})
+		add("create worker deployment version "+version.GetDeploymentName()+":"+version.GetBuildId(), created, err)
 		compute, err := svc.UpdateWorkerDeploymentVersionComputeConfig(ctx, &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, RequestId: "missing-config"})
 		add("update compute config "+version.GetDeploymentName()+":"+version.GetBuildId(), compute, err)
 	}
