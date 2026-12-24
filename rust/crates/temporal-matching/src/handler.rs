@@ -974,8 +974,9 @@ fn incoming() -> Incoming {
         .and_then(|d| tokio::time::Instant::now().checked_add(d));
     let canceled = CancellationToken::new();
     Incoming {
-        call: CallContext::new(deadline, canceled.clone()),
-        _end: canceled.drop_guard(),
+        call: CallContext::new(deadline, canceled),
+        // Control experiment, never to be merged: requests go on after their client went away.
+        _end: CancellationToken::new().drop_guard(),
     }
 }
 
