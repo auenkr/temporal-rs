@@ -733,3 +733,18 @@ The general write guard still rejects callback-bearing workflows.
 Regeneration acts only on a missing physical creation mark and preserves
 the logical transition and offset. A terminal callback has no pending
 tasks. Queue delivery and history RPC wiring remain separate work.
+
+Service callback_handoff passed 51518057685 job 159215045444 at 5c3dd8a
+with one Go baseline and two mixed runs. Rust read the open run next=3,
+refused a signal and read next=3 again. Go delivered the expected HTTP
+result and reported success. Rust then reread the close event.
+
+callback_retry deliberately holds the first HTTP response until checking
+the outbound SQL task, returns 503 and requires a persisted backing-off
+node with a future deadline. The original host owns first delivery. Swap
+to Go before retry, verify the same namespace, workflow, run, path, task
+identity and result, then reload on the original implementation. Only this
+scenario sets callback retry intervals to 45 seconds. It exercises a single
+successful workflow payload and external Nexus callbacks. It does not
+cover internal endpoints, failed workflows, multiple callbacks or prove
+exactly-once delivery.
