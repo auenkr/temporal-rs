@@ -29,7 +29,12 @@ impl NodesSnapshot {
         Stored::from_blob(&blob).map_err(internal)
     }
 
-    pub fn has_request_id(&self, id: &str, now: Timestamp, max_age_ns: i64) -> Result<bool, ServiceError> {
+    pub fn has_request_id(
+        &self,
+        id: &str,
+        now: Timestamp,
+        max_age_ns: i64,
+    ) -> Result<bool, ServiceError> {
         let ids = self.request_ids()?;
         Ok(request_ids::has(&ids, id, now, max_age_ns))
     }
@@ -74,20 +79,36 @@ mod tests {
         let node = ChasmNode::decode(std::fs::read(path).unwrap().as_slice()).unwrap();
         let metadata = node.metadata.as_ref().unwrap();
         let mut transition = metadata.initial_versioned_transition.unwrap();
-        let now = Timestamp { seconds: 10, nanos: 123 };
+        let now = Timestamp {
+            seconds: 10,
+            nanos: 123,
+        };
         let mut tree = NodesSnapshot::default();
         assert!(!tree.has_request_id("one", now, 0).unwrap());
         assert!(tree.nodes.is_empty());
-        let delta = tree.attach_request_id("one".into(), now, 0, 0, transition).unwrap();
+        let delta = tree
+            .attach_request_id("one".into(), now, 0, 0, transition)
+            .unwrap();
         assert_eq!(delta.updated[NODE_NAME], node);
-        let mut loaded = NodesSnapshot { nodes: delta.updated };
+        let mut loaded = NodesSnapshot {
+            nodes: delta.updated,
+        };
         assert!(loaded.has_request_id("one", now, 0).unwrap());
         transition.transition_count += 1;
-        assert!(loaded.attach_request_id("one".into(), now, 0, 0, transition).is_err());
+        assert!(
+            loaded
+                .attach_request_id("one".into(), now, 0, 0, transition)
+                .is_err()
+        );
         assert_eq!(tree, loaded);
-        loaded.attach_request_id("two".into(), now, 0, 0, transition).unwrap();
+        loaded
+            .attach_request_id("two".into(), now, 0, 0, transition)
+            .unwrap();
         let changed = loaded.nodes[NODE_NAME].metadata.as_ref().unwrap();
-        assert_eq!(changed.initial_versioned_transition, metadata.initial_versioned_transition);
+        assert_eq!(
+            changed.initial_versioned_transition,
+            metadata.initial_versioned_transition
+        );
         assert_eq!(changed.last_update_versioned_transition, Some(transition));
     }
 }
