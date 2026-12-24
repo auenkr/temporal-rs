@@ -214,3 +214,17 @@ Skipped, with reasons:
   `TestRustUnknownEncoding` covers reading it.
 - Not run: `sql/sqlplugin/tests`, the closed connection, SQLite driver and query plan tests. They test Go's
   plugin layer, which has no Rust counterpart.
+
+### Contention start timing
+
+MySQL job 159499007460 had one successful CreateWorkflow writer per round,
+but Go won all 50. In seven preceding MySQL jobs Rust won only 22 of 350
+create rounds. The Rust bridge encodes a workflow snapshot as JSON and makes
+an extra process round trip. With four independent uniform Go delays from
+zero to five milliseconds, the expected earliest start was only one millisecond.
+
+Wait for all eight writers at the barrier. Keep 25 simultaneous rounds and
+cycle the other 25 through one to five milliseconds of delay shared by all
+four Go writers. Log Rust wins for both groups separately. This exercises
+both winner paths and is not a throughput benchmark. Keep the one-winner,
+expected loser errors and positive win count checks on each backend.

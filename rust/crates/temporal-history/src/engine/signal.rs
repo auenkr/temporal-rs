@@ -2,7 +2,9 @@
 //! MutableState buffers their events until the task finishes.
 use super::*;
 use crate::time::time_value;
-use temporal_proto::temporal::api::common::v1::{Link, link};
+use crate::workflow::update::workflow_closing;
+use temporal_dynamicconfig::keys;
+use temporal_proto::temporal::api::common::v1::{Link, Payloads};
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::WorkflowExecutionSignaledEventAttributes;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
@@ -18,9 +20,40 @@ fn verify_parent(
             p.workflow_id != info.parent_workflow_id || p.run_id != info.parent_run_id
         })
     {
-        return Err(Error::not_found("Workflow parent does not match"));
+        return Err(Error::not_found("workflow parent does not match"));
     }
     Ok(())
+}
+
+/// A signal that is not in the history yet.
+#[derive(Clone)]
+pub(super) struct Signal {
+    pub attributes: WorkflowExecutionSignaledEventAttributes,
+    pub links: Vec<Link>,
+}
+
+impl Signal {
+    /// Also remembers the request ID, if there is one.
+    pub fn add(self, state: &mut MutableState) -> Result<()> {
+        let request_id = &self.attributes.request_id;
+        if !request_id.is_empty() {
+            state.add_signal_requested(request_id);
+        }
+        state.add_workflow_execution_signaled(self.attributes, self.links)?;
+        Ok(())
+    }
+}
+
+/// `IsSignalRequested`.
+pub(super) fn is_duplicate(state: &MutableState, request_id: &str) -> bool {
+    !request_id.is_empty() && state.pending().signal_requests().ids.contains(request_id)
+}
+
+/// `IsWorkflowPendingOnWorkflowTaskBackoff`.
+pub(super) fn waits_for_first_task(state: &MutableState) -> bool {
+    !state.had_or_has_workflow_task()
+        && time_value(state.execution_info().execution_time.as_ref())
+            > time_value(state.execution_state().start_time.as_ref())
 }
 
 impl WorkflowApi {
@@ -53,13 +86,36 @@ impl WorkflowApi {
         Ok(lease)
     }
 
-    async fn persist_request(
+    /// `ValidateSignal`.
+    pub(super) fn validate_signal(
+        &self,
+        state: &MutableState,
+        input: Option<&Payloads>,
+    ) -> Result<()> {
+        let namespace = state.namespace().name();
+        let size = temporal_validation::size::optional_payloads(input);
+        self.check_blob_size(namespace, size)?;
+        let max = keys::MAXIMUM_SIGNALS_PER_EXECUTION
+            .get(&self.dynamic)
+            .value(namespace);
+        if max > 0 && state.execution_info().signal_count >= max {
+            return Err(Error::invalid_argument(
+                "exceeded workflow execution limit for signal events",
+            ));
+        }
+        if state.is_workflow_close_attempted() && state.started_workflow_task().is_some() {
+            return Err(workflow_closing());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn persist_request(
         shard: &dyn ShardContext,
         mut lease: Lease,
         schedule: bool,
     ) -> Result<()> {
         let state = lease.state().expect("loaded");
-        if schedule && !state.has_pending_workflow_task() {
+        if schedule && !state.has_pending_workflow_task() && !state.is_paused() {
             state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
         }
         lease
@@ -90,46 +146,30 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         let run = state.workflow_key();
         let response = api::SignalWorkflowExecutionResponse {
-            link: Some(Link {
-                variant: Some(link::Variant::WorkflowEvent(link::WorkflowEvent {
-                    namespace: signal.namespace,
-                    workflow_id: run.workflow_id,
-                    run_id: run.run_id,
-                    reference: Some(link::workflow_event::Reference::RequestIdRef(
-                        link::workflow_event::RequestIdReference {
-                            request_id: signal.request_id.clone(),
-                            event_type: EventType::WorkflowExecutionSignaled as i32,
-                        },
-                    )),
-                })),
-            }),
+            link: Some(super::start::request_id_link(
+                &signal.namespace,
+                &run.workflow_id,
+                &run.run_id,
+                &signal.request_id,
+                EventType::WorkflowExecutionSignaled,
+            )),
         };
-        if !signal.request_id.is_empty()
-            && state
-                .pending()
-                .signal_requests()
-                .ids
-                .contains(&signal.request_id)
-        {
+        if is_duplicate(state, &signal.request_id) {
             lease.release()?;
             return Ok(response);
         }
         if !state.is_running() {
             return Err(Error::not_found("workflow execution already completed"));
         }
+        self.validate_signal(state, signal.input.as_ref())?;
+        let backoff = waits_for_first_task(state);
         verify_parent(
             state,
             req.child_workflow_only,
             req.external_workflow_execution.as_ref(),
         )?;
-        let backoff = !state.had_or_has_workflow_task()
-            && time_value(state.execution_info().execution_time.as_ref())
-                > time_value(state.execution_state().start_time.as_ref());
-        if !signal.request_id.is_empty() {
-            state.add_signal_requested(&signal.request_id);
-        }
-        state.add_workflow_execution_signaled(
-            WorkflowExecutionSignaledEventAttributes {
+        let signal = Signal {
+            attributes: WorkflowExecutionSignaledEventAttributes {
                 signal_name: signal.signal_name,
                 input: signal.input,
                 identity: signal.identity,
@@ -138,8 +178,9 @@ impl WorkflowApi {
                 request_id: signal.request_id,
                 ..Default::default()
             },
-            signal.links,
-        )?;
+            links: signal.links,
+        };
+        signal.add(state)?;
         Self::persist_request(shard.as_ref(), lease, !backoff).await?;
         Ok(response)
     }

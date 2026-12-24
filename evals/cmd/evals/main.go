@@ -158,6 +158,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
+		selected = []scenarios.Scenario{scenarios.CallbackTimer(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_retry" {
 		selected = []scenarios.Scenario{scenarios.CallbackRetry(impl["history"])}
 	}
@@ -185,6 +188,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
+		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
+		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
 	}
 	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "restarts" && !strings.HasPrefix(scenario.Name, "restart_") {
@@ -230,11 +239,17 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
+		dynamicConfig, err = filepath.Abs("config/callback-timer.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		dynamicConfig, err = filepath.Abs("config/callback-retry.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
+		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")

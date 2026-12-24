@@ -10,6 +10,7 @@ use std::sync::Arc;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
+use temporal_proto::temporal::api::sdk::v1::{EventGroupMarker, UserMetadata};
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 
 use temporal_persistence::Stored;
@@ -199,6 +200,30 @@ impl HistoryBuilder {
             .last()
             .or_else(|| self.mem_events_batches.last()?.last())
             .map(|event| event.version)
+    }
+
+    /// Adds what the author of the workflow attached to the command that created an event of this
+    /// transaction. `None` if there is no such event.
+    pub fn annotate(
+        &mut self,
+        event_id: i64,
+        metadata: Option<&UserMetadata>,
+        markers: &[EventGroupMarker],
+    ) -> Option<&HistoryEvent> {
+        let earlier = self.mem_events_batches.iter_mut().rev().flatten();
+        let event = self
+            .mem_latest_batch
+            .iter_mut()
+            .rev()
+            .chain(earlier)
+            .find(|event| event.event_id == event_id)?;
+        if metadata.is_some() {
+            event.user_metadata = metadata.cloned();
+        }
+        if !markers.is_empty() {
+            event.event_group_markers = markers.to_vec();
+        }
+        Some(&**event)
     }
 
     pub fn latest_event_batch_id(&self) -> i64 {

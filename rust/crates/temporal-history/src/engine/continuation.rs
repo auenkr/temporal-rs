@@ -1,9 +1,7 @@
 //! Close the previous run and create its successor through one fenced shard update.
 use super::*;
 use crate::history_builder::EventAttributes;
-use crate::time::{
-    Duration, from_proto_duration, sub, time_value, to_proto_duration, to_proto_timestamp,
-};
+use crate::time::{Duration, sub, time_value, to_proto_duration, to_proto_timestamp};
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ContinueAsNew;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;
@@ -11,11 +9,21 @@ use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes, Workflow
 use temporal_proto::temporal::api::enums::v1::{
     PendingActivityState, PendingWorkflowTaskState, TaskQueueKind,
 };
-use temporal_proto::temporal::api::history::v1::ActivityTaskScheduledEventAttributes;
+use temporal_proto::temporal::api::history::v1::{
+    ActivityTaskScheduledEventAttributes, WorkflowExecutionStartedEventAttributes,
+};
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::api::workflow::v1::pending_activity_info::{
+    AssignedBuildId, PauseInfo,
+    pause_info::{Manual, PausedBy, Rule},
+};
 use temporal_proto::temporal::api::workflow::v1::{
-    PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo,
+    PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo, RequestIdInfo,
     WorkflowExecutionConfig, WorkflowExecutionExtendedInfo, WorkflowExecutionInfo,
+    WorkflowExecutionPauseInfo,
+};
+use temporal_proto::temporal::server::api::persistence::v1::activity_info::{
+    BuildIdInfo, PauseInfo as StoredPause, pause_info::PausedBy as StoredBy,
 };
 use uuid::Uuid;
 
@@ -27,36 +35,13 @@ fn loader(shard: &dyn ShardContext) -> EventLoader {
     }
 }
 
+/// Returns the ID of the closing event and the next run. The command has its defaults already.
 pub(super) async fn prepare(
     shard: &dyn ShardContext,
     state: &mut MutableState,
     completed: i64,
-    mut command: ContinueAsNewWorkflowExecutionCommandAttributes,
-) -> Result<Write> {
-    let info = state.execution_info();
-    if command
-        .task_queue
-        .as_ref()
-        .is_none_or(|q| q.name.is_empty())
-    {
-        command.task_queue = Some(TaskQueue {
-            name: info.task_queue.clone(),
-            kind: TaskQueueKind::Normal as i32,
-            ..Default::default()
-        });
-    }
-    if command
-        .workflow_type
-        .as_ref()
-        .is_none_or(|t| t.name.is_empty())
-    {
-        command.workflow_type = Some(WorkflowType {
-            name: info.workflow_type_name.clone(),
-        });
-    }
-    if from_proto_duration(command.workflow_run_timeout.as_ref()) == Duration::ZERO {
-        command.workflow_run_timeout = info.workflow_run_timeout;
-    }
+    command: ContinueAsNewWorkflowExecutionCommandAttributes,
+) -> Result<(i64, Box<MutableState>)> {
     if state
         .version_to_check_for_continue_as_new(&command)
         .is_some()
@@ -66,18 +51,15 @@ pub(super) async fn prepare(
         ));
     }
     let parent_namespace = if state.has_parent() {
-        shard
-            .services()
-            .namespaces
-            .by_id(&info.parent_namespace_id)
-            .await?
-            .name()
-            .to_owned()
+        let id = &state.execution_info().parent_namespace_id;
+        let parent = shard.services().namespaces.by_id(id).await;
+        // Like Go, continue without the name if the parent's namespace is gone.
+        parent.map_or_else(|_| String::new(), |namespace| namespace.name().to_owned())
     } else {
         String::new()
     };
     let start_event = loader(shard).start_event(state).await?;
-    let (_, next) = state.add_continued_as_new(ContinueAsNew {
+    let (event, next) = state.add_continued_as_new(ContinueAsNew {
         workflow_task_completed_event_id: completed,
         command,
         new_run_id: Uuid::new_v4().to_string(),
@@ -86,7 +68,33 @@ pub(super) async fn prepare(
         start_event: (*start_event).clone(),
         is_task_queue_in_version: None,
     })?;
-    Ok(Write::ContinueAsNew(Box::new(next)))
+    Ok((event.event_id, Box::new(next)))
+}
+
+fn describe_pause(state: &MutableState, pause: &StoredPause) -> PauseInfo {
+    let paused_by = match &pause.paused_by {
+        Some(StoredBy::Manual(manual)) => PausedBy::Manual(Manual {
+            identity: manual.identity.clone(),
+            reason: manual.reason.clone(),
+        }),
+        other => {
+            let rule_id = match other {
+                Some(StoredBy::RuleId(id)) => id.clone(),
+                _ => String::new(),
+            };
+            let mut rule = Rule::default();
+            if let Some(source) = state.namespace().workflow_rule(&rule_id) {
+                rule.identity.clone_from(&source.created_by_identity);
+                rule.reason.clone_from(&source.description);
+            }
+            rule.rule_id = rule_id;
+            PausedBy::Rule(rule)
+        }
+    };
+    PauseInfo {
+        pause_time: pause.pause_time,
+        paused_by: Some(paused_by),
+    }
 }
 
 async fn pending_activities(
@@ -111,7 +119,27 @@ async fn pending_activities(
             (PendingActivityState::Started, true) => PendingActivityState::PauseRequested,
             (status, _) => status,
         };
+        let mut options = super::activity_options::current(ai);
+        if let Some(queue) = &mut options.task_queue {
+            queue.normal_name.clone_from(&queue.name);
+        }
         let mut pending = PendingActivityInfo {
+            activity_options: Some(options),
+            pause_info: ai
+                .pause_info
+                .as_ref()
+                .filter(|_| ai.paused)
+                .map(|p| describe_pause(state, p)),
+            last_worker_deployment_version: ai.last_worker_deployment_version.clone(),
+            assigned_build_id: match &ai.build_id_info {
+                Some(BuildIdInfo::UseWorkflowBuildIdInfo(_)) => {
+                    Some(AssignedBuildId::UseWorkflowBuildId(()))
+                }
+                Some(BuildIdInfo::LastIndependentlyAssignedBuildId(id)) if !id.is_empty() => Some(
+                    AssignedBuildId::LastIndependentlyAssignedBuildId(id.clone()),
+                ),
+                _ => None,
+            },
             activity_id: ai.activity_id.clone(),
             activity_type,
             state: status as i32,
@@ -181,6 +209,16 @@ impl WorkflowApi {
         } else {
             Some(events.close_time(state).await?)
         };
+        let attributes = WorkflowExecutionStartedEventAttributes::of(&start)?;
+        let requests = execution.request_ids.iter().map(|(id, request)| {
+            let buffered = request.event_id == crate::constants::BUFFERED_EVENT_ID;
+            let info = RequestIdInfo {
+                event_type: request.event_type,
+                event_id: if buffered { 0 } else { request.event_id },
+                buffered,
+            };
+            (id.clone(), info)
+        });
         let response = api::DescribeWorkflowExecutionResponse {
             pending_activities: pending_activities(&events, state).await?,
             pending_children: state
@@ -260,6 +298,11 @@ impl WorkflowApi {
                     indexed_fields: info.search_attributes.clone(),
                 }),
                 auto_reset_points: info.auto_reset_points.clone(),
+                most_recent_worker_version_stamp: info.most_recent_worker_version_stamp.clone(),
+                assigned_build_id: info.assigned_build_id.clone(),
+                inherited_build_id: info.inherited_build_id.clone(),
+                versioning_info: info.versioning_info.clone(),
+                worker_deployment_name: info.worker_deployment_name.clone(),
                 priority: info.priority.clone(),
                 ..Default::default()
             }),
@@ -268,6 +311,23 @@ impl WorkflowApi {
                 run_expiration_time: info.workflow_run_expiration_time,
                 original_start_time: start.event_time,
                 cancel_requested: info.cancel_requested,
+                propagated_nexus_serialization_context: attributes
+                    .propagated_nexus_serialization_context
+                    .clone(),
+                reset_run_id: info.reset_run_id.clone(),
+                last_reset_time: state
+                    .is_reset_run()
+                    .then_some(execution.start_time)
+                    .flatten(),
+                request_id_infos: requests.collect(),
+                pause_info: info
+                    .pause_info
+                    .as_ref()
+                    .map(|pause| WorkflowExecutionPauseInfo {
+                        paused_time: pause.pause_time,
+                        identity: pause.identity.clone(),
+                        reason: pause.reason.clone(),
+                    }),
                 ..Default::default()
             }),
             ..Default::default()

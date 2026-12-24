@@ -5,7 +5,9 @@ use temporal_proto::temporal::api::command::v1::{
     SignalExternalWorkflowExecutionCommandAttributes,
 };
 use temporal_proto::temporal::api::common::v1::{ActivityType, WorkflowExecution, WorkflowType};
-use temporal_proto::temporal::api::enums::v1::{EventType, TaskQueueKind, TimeoutType};
+use temporal_proto::temporal::api::enums::v1::{
+    CommandType, EventType, TaskQueueKind, TimeoutType,
+};
 use temporal_proto::temporal::api::session::v1::activity_session_options::Placement;
 use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::session::v1::{
@@ -35,6 +37,19 @@ struct Run {
 
 fn seconds(count: i64) -> Option<prost_types::Duration> {
     Some(to_proto_duration(Duration::from_secs(count)))
+}
+
+fn command_type(attributes: &Attributes) -> CommandType {
+    match attributes {
+        Attributes::ScheduleActivityTaskCommandAttributes(_) => CommandType::ScheduleActivityTask,
+        Attributes::SignalExternalWorkflowExecutionCommandAttributes(_) => {
+            CommandType::SignalExternalWorkflowExecution
+        }
+        Attributes::CompleteWorkflowExecutionCommandAttributes(_) => {
+            CommandType::CompleteWorkflowExecution
+        }
+        other => panic!("no type for {other:?}"),
+    }
 }
 
 impl Run {
@@ -139,6 +154,7 @@ impl Run {
         commands: Vec<Attributes>,
     ) -> crate::error::Result<()> {
         let commands = commands.into_iter().map(|attributes| Command {
+            command_type: command_type(&attributes) as i32,
             attributes: Some(attributes),
             ..Default::default()
         });
@@ -265,6 +281,7 @@ async fn activity_timeout_wakes_the_workflow() {
             activity_type: Some(ActivityType {
                 name: "echo".into(),
             }),
+            task_queue: Some(super::workflow_tasks::queue()),
             schedule_to_start_timeout: seconds(5),
             schedule_to_close_timeout: seconds(20),
             start_to_close_timeout: seconds(10),
@@ -460,6 +477,7 @@ fn session_activity() -> Attributes {
             name: "echo".into(),
         }),
         start_to_close_timeout: seconds(10),
+        task_queue: Some(super::workflow_tasks::queue()),
         session_options: Some(ActivitySessionOptions {
             placement: Some(Placement::WorkflowSession(())),
         }),

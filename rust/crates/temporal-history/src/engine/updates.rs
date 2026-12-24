@@ -8,7 +8,6 @@ use temporal_proto::temporal::api::enums::v1::{
     ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueKind,
     UpdateWorkflowExecutionLifecycleStage as Stage,
 };
-use temporal_proto::temporal::api::protocol::v1::Message;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::update::v1::{Request as UpdateRequest, UpdateRef};
 use temporal_proto::temporal::api::workflowservice::v1 as public;
@@ -148,34 +147,6 @@ pub(super) fn loader(shard: &dyn ShardContext) -> EventLoader {
         shard_id: shard.shard_id(),
         shard_uuid: shard.owner().to_owned(),
     }
-}
-
-pub(super) async fn process(
-    state: &mut MutableState,
-    registry: &Registry,
-    events: &EventLoader,
-    effects: &mut WriteEffects,
-    message: &Message,
-) -> Result<()> {
-    let update = match registry
-        .find(
-            &StoredUpdates { state, events },
-            &message.protocol_instance_id,
-        )
-        .await
-    {
-        Some(update) => update,
-        None => registry
-            .try_resurrect(message)?
-            .ok_or_else(|| Error::invalid_argument("unknown update instance"))?,
-    };
-    update.on_protocol_message(
-        message,
-        &mut WithEffects {
-            state,
-            effects: &mut effects.0,
-        },
-    )
 }
 
 impl WorkflowApi {
