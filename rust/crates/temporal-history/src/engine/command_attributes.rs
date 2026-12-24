@@ -90,7 +90,13 @@ pub(super) fn activity(
     }
     let run_timeout = from_proto_duration(info.workflow_run_timeout.as_ref());
     let needs_session = state.has_exclusive_binding();
-    embedded_activity(command, limits, &info.task_queue, run_timeout, needs_session)?;
+    embedded_activity(
+        command,
+        limits,
+        &info.task_queue,
+        run_timeout,
+        needs_session,
+    )?;
     let same_queue = queue_name(command) == info.task_queue;
     if command.use_workflow_build_id && info.assigned_build_id.is_empty() && !same_queue {
         return Err(fail(

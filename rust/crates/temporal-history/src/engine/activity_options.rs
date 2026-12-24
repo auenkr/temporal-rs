@@ -56,7 +56,8 @@ impl Fields {
 
 /// `MergeActivityOptions`.
 fn merge(into: &mut ActivityOptions, from: &ActivityOptions, fields: &Fields) -> Result<()> {
-    let absent = |name: &'static str| move || Error::invalid_argument(format!("{name} is not provided"));
+    let absent =
+        |name: &'static str| move || Error::invalid_argument(format!("{name} is not provided"));
     if fields.has("taskQueue.name") {
         let queue = from.task_queue.as_ref().ok_or_else(absent("TaskQueue"))?;
         let name = &mut into.task_queue.get_or_insert_default().name;

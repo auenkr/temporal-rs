@@ -277,7 +277,10 @@ async fn reject_resets() {
     for (finish_event_id, expected) in [
         (1, "Workflow task finish ID must be > 1"),
         (8, "Workflow task finish ID must be > 1"),
-        (5, "StateRebuilder unable to Rebuild mutable state to event ID: 4"),
+        (
+            5,
+            "StateRebuilder unable to Rebuild mutable state to event ID: 4",
+        ),
         (6, "Can only reset workflow to event ID in range"),
     ] {
         let error = run.reset(run.reset_request(finish_event_id)).await;

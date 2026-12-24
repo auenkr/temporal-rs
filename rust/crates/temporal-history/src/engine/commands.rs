@@ -9,6 +9,7 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::RetryOrCron;
 use crate::workflow::retry;
 use crate::workflow::update::{PROTOCOL_V1, Registry, StoredUpdates, WithEffects};
+use std::collections::HashSet;
 use temporal_common::backoff::cron;
 use temporal_common::enums::GoEnum;
 use temporal_common::error::ErrorKind;
@@ -35,7 +36,6 @@ use temporal_proto::temporal::api::history::v1::{
 };
 use temporal_proto::temporal::api::protocol::v1::Message;
 use temporal_validation::size;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::history_builder::EventAttributes;
