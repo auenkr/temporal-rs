@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -11,9 +14,12 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -42,9 +48,15 @@ func namespaceSmoke() (err error) {
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
-	var goID, rustID string
+	var goID, rustID, deprecatedID string
+	deprecatedName := goName + "-deprecated"
+	deploymentName := goName + "-deployments"
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
+	var deployment deploymentState
+	var targets standaloneTargets
+	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
+	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
 			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
@@ -71,8 +83,8 @@ func namespaceSmoke() (err error) {
 					return fmt.Errorf("duplicate registration returned %v", err)
 				}
 			}
-			for j, name := range []string{goName, rustName} {
-				if j > i {
+			for j, name := range []string{goName, rustName, deprecatedName} {
+				if i == 0 && j != 0 {
 					continue
 				}
 				resp, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
@@ -80,18 +92,52 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				info := resp.GetNamespaceInfo()
-				id := []*string{&goID, &rustID}[j]
+				id := []*string{&goID, &rustID, &deprecatedID}[j]
 				want := enumspb.NAMESPACE_STATE_REGISTERED
-				if i == 2 && j == 0 {
+				if i == 2 && j == 2 {
 					want = enumspb.NAMESPACE_STATE_DEPRECATED
 				}
 				if info.GetId() == "" || (*id != "" && *id != info.GetId()) || info.GetState() != want ||
-					info.GetDescription() != []string{cluster.Go, cluster.Rust}[j] || resp.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
+					info.GetDescription() != []string{cluster.Go, cluster.Rust, cluster.Go}[j] || resp.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
 					return fmt.Errorf("unexpected namespace %s: %v", name, resp)
 				}
 				*id = info.GetId()
+				if err := checkHTTPNamespace(ctx, name, *id); err != nil {
+					return err
+				}
+			}
+			if i == 0 {
+				// Keep the standalone targets registered across both comparison passes.
+				_, err := client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: deprecatedName, Description: cluster.Go, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+				if err != nil {
+					return err
+				}
+				// Deployment updates can continue as new. Keep those changing visibility rows
+				// out of the namespaces used for exact Admin list and count comparisons.
+				_, err = client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: deploymentName, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+				if err != nil {
+					return err
+				}
+				return targets.start(ctx, conn, client, goName)
+			}
+			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
+				return err
 			}
 			if i == 1 {
+				deployment, err = deploymentSmoke(ctx, client, deploymentName)
+				if err != nil {
+					return fmt.Errorf("create deployment through Rust: %w", err)
+				}
+				if err := targets.check(ctx, client, goName); err != nil {
+					return err
+				}
+				if err := startThroughRust(ctx, client, goName); err != nil {
+					return fmt.Errorf("standalone through Rust: %w", err)
+				}
+				if err := targets.startNexusThroughRust(ctx, client, goName); err != nil {
+					return fmt.Errorf("standalone through Rust: %w", err)
+				}
+				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err
@@ -119,11 +165,35 @@ func namespaceSmoke() (err error) {
 				if !seen[goID] || !seen[rustID] {
 					return fmt.Errorf("missing namespace in list: %v", seen)
 				}
-				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
+				// The transfer and visibility tasks of the workflow change its state after it is closed.
+				time.Sleep(2 * time.Second)
+				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
+				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
+				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
 				return err
 			}
 			if i == 2 {
-				goHistory, err := smokeHistory(ctx, client, rustName, execution)
+				replayed, err := deploymentSmoke(ctx, client, deploymentName)
+				if err != nil {
+					return fmt.Errorf("replay deployment through Go: %w", err)
+				}
+				if !proto.Equal(deployment.parent, replayed.parent) || !proto.Equal(deployment.version, replayed.version) {
+					return fmt.Errorf("deployment changed across frontend swap: Rust %v %v, Go %v %v", deployment.parent, deployment.version, replayed.parent, replayed.version)
+				}
+				fmt.Println("Go replayed Rust deployment creation and returned the same state")
+				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
+					return err
+				}
+				// Two endpoints are created, updated and deleted.
+				if err := compareAnswers("Nexus endpoint", 11, endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-second"), rustEndpoints); err != nil {
+					return err
+				}
+				// Two activities and one Nexus operation are described and polled.
+				if err := compareAnswers("standalone", 8, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+					return err
+				}
+				goHistory, err := smokeHistory(ctx, client, rustName, execution, 7243)
 				if err != nil {
 					return err
 				}
@@ -140,4 +210,197 @@ func namespaceSmoke() (err error) {
 		fmt.Printf("namespace RPCs passed on %s frontend, step %d\n", implementation, i)
 	}
 	return nil
+}
+
+// Compare both HTTP bindings with the gRPC namespace ID on each side of the swap.
+func checkHTTPNamespace(ctx context.Context, name, id string) error {
+	for _, prefix := range []string{"/cluster/namespaces/", "/api/v1/namespaces/"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:7243"+prefix+name+"?pretty", nil)
+		if err != nil {
+			return err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		var result struct {
+			NamespaceInfo struct{ ID, Name string }
+			Message       string
+		}
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || result.NamespaceInfo.ID != id || result.NamespaceInfo.Name != name {
+			return fmt.Errorf("HTTP %s: %s, response %+v, decode error %v", req.URL, resp.Status, result, err)
+		}
+	}
+	return checkHTTPMissingNamespace(ctx, name+"-missing")
+}
+
+func checkHTTPMissingNamespace(ctx context.Context, name string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:7243/api/v1/namespaces/"+name, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Code    int
+		Details []struct {
+			Type      string `json:"@type"`
+			Namespace string
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusNotFound || result.Code != int(codes.NotFound) || len(result.Details) != 1 ||
+		result.Details[0].Type != "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure" || result.Details[0].Namespace != name {
+		return fmt.Errorf("HTTP missing namespace %s: %s, response %+v", name, resp.Status, result)
+	}
+	return nil
+}
+
+type deploymentState struct {
+	parent  *workflowservice.DescribeWorkerDeploymentResponse
+	version *workflowservice.DescribeWorkerDeploymentVersionResponse
+}
+
+// Replay the same request through both frontends against a single deployment workflow.
+func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) (deploymentState, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	req := &workflowservice.CreateWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: "evals-deployment", Identity: "evals", RequestId: "evals-create",
+	}
+	created, err := client.CreateWorkerDeployment(ctx, req)
+	if err != nil {
+		return deploymentState{}, err
+	}
+	state, err := client.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: req.DeploymentName,
+	})
+	if err != nil {
+		return deploymentState{}, err
+	}
+	if state.GetWorkerDeploymentInfo().GetName() != req.DeploymentName || len(state.GetConflictToken()) == 0 ||
+		!bytes.Equal(created.GetConflictToken(), state.GetConflictToken()) {
+		return deploymentState{}, fmt.Errorf("inconsistent deployment create %v and describe %v", created, state)
+	}
+	version := &deploymentpb.WorkerDeploymentVersion{DeploymentName: req.DeploymentName, BuildId: "evals-v1"}
+	_, err = client.CreateWorkerDeploymentVersion(ctx, &workflowservice.CreateWorkerDeploymentVersionRequest{
+		Namespace: ns, DeploymentVersion: version, Identity: req.Identity, RequestId: "evals-version",
+	})
+	if err != nil {
+		return deploymentState{}, fmt.Errorf("create version: %w", err)
+	}
+	detail, err := client.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace: ns, DeploymentVersion: version, ReportTaskQueueStats: true,
+	})
+	if err != nil {
+		return deploymentState{}, fmt.Errorf("describe version: %w", err)
+	}
+	state, err = client.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: req.DeploymentName,
+	})
+	if err != nil {
+		return deploymentState{}, err
+	}
+	if !proto.Equal(version, detail.GetWorkerDeploymentVersionInfo().GetDeploymentVersion()) ||
+		len(state.GetWorkerDeploymentInfo().GetVersionSummaries()) != 1 {
+		return deploymentState{}, fmt.Errorf("missing version in %v or %v", detail, state)
+	}
+	return deploymentState{state, detail}, nil
+}
+
+// Request the very same completion event in Temporal JSON and protobuf JSON.
+func checkHTTPResult(ctx context.Context, ns string, execution *commonpb.WorkflowExecution, httpPort int) error {
+	for _, full := range []bool{false, true} {
+		url := fmt.Sprintf("http://127.0.0.1:%d/api/v1/namespaces/", httpPort) + ns + "/workflows/" + execution.WorkflowId + "/history?execution.run_id=" + execution.RunId
+		accept := "application/json+pretty"
+		if full {
+			url += "&pretty&noPayloadShorthand"
+			accept += "+no-payload-shorthand"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		if !full {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		var answer struct {
+			History struct {
+				Events []struct {
+					Completed struct {
+						Result json.RawMessage
+					} `json:"workflowExecutionCompletedEventAttributes"`
+				}
+			}
+		}
+		err = json.NewDecoder(resp.Body).Decode(&answer)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || len(answer.History.Events) != 5 || resp.Header.Get("Content-Type") != accept {
+			return fmt.Errorf("HTTP history %s: %s, type %q, events %d, decode %v", url, resp.Status, resp.Header.Get("Content-Type"), len(answer.History.Events), err)
+		}
+		result := answer.History.Events[4].Completed.Result
+		if full {
+			var values struct{ Payloads []struct{ Data []byte } }
+			if json.Unmarshal(result, &values) != nil || len(values.Payloads) != 1 || string(values.Payloads[0].Data) != `{"answer":42}` {
+				return fmt.Errorf("unexpected protobuf JSON result %s", result)
+			}
+		} else {
+			var values []struct{ Answer int }
+			if json.Unmarshal(result, &values) != nil || len(values) != 1 || values[0].Answer != 42 {
+				return fmt.Errorf("unexpected shorthand result %s", result)
+			}
+		}
+	}
+	return nil
+}
+
+func checkHTTPStart(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) error {
+	id := uuid.NewString()
+	url := "http://127.0.0.1:7243/api/v1/namespaces/" + ns + "/workflows/" + id
+	body := fmt.Sprintf(`{"workflowType":{"name":"HTTPWorkflow"},"taskQueue":{"name":"http-%s"},"requestId":"%s","input":[{"answer":42},"text"]}`, id, id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBufferString(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	var started struct{ RunID, Message string }
+	err = json.NewDecoder(resp.Body).Decode(&started)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || started.RunID == "" {
+		return fmt.Errorf("HTTP start %s: %s, response %+v, decode %v", url, resp.Status, started, err)
+	}
+	execution := &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunID}
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: ns, Execution: execution,
+	})
+	if err != nil {
+		return err
+	}
+	if len(history.GetHistory().GetEvents()) == 0 {
+		return fmt.Errorf("empty history for HTTP start %s", id)
+	}
+	input := history.History.Events[0].GetWorkflowExecutionStartedEventAttributes().GetInput().GetPayloads()
+	if len(input) != 2 || string(input[0].Metadata["encoding"]) != "json/plain" ||
+		string(input[0].Data) != `{"answer":42}` || string(input[1].Data) != `"text"` {
+		return fmt.Errorf("unexpected HTTP workflow input %v", input)
+	}
+	_, err = client.TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: ns, WorkflowExecution: execution, Reason: "HTTP input checked",
+	})
+	return err
 }

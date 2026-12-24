@@ -3,19 +3,32 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod activities;
-mod batch;
+pub(crate) mod batch;
+mod standalone;
+mod standalone_activities;
+mod standalone_nexus;
+use temporal_proto::temporal::server::chasm::lib::{
+    activity::proto::v1::activity_service_server::ActivityService,
+    nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
+    scheduler::proto::v1::scheduler_service_server::SchedulerService,
+};
 mod build_ids;
+mod deployment_limits;
+mod deployment_updates;
+mod deployment_versions;
+mod deployments;
 mod executions;
 mod histories;
 mod namespaces;
 mod polls;
 mod queries;
 mod reachability;
+mod schedules;
 mod start;
 mod task_queues;
 mod tasks;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod updates;
 mod versioning;
 mod visibility;
@@ -38,6 +51,8 @@ use temporal_dynamicconfig::{
     Collection, Global, Namespace, Property, converters::CallbackKind, keys,
 };
 use temporal_namespace::Registry;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
+use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, workflowservice::v1::*},
     server::{
@@ -51,12 +66,14 @@ use temporal_proto::temporal::{
 use temporal_validation::{
     callbacks, links, search_attributes::Translator, time_skipping, workflow::RequestValidator,
 };
+use tokio_util::task::TaskTracker;
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
 
 pub use self::visibility::Stores;
 use crate::{chain::RequestInfo, errors};
 
 struct Limits {
+    nexus_reason: Property<i64, Namespace>,
     batch_targets: Property<i64, Namespace>,
     batch_memo_limit: Property<i64, Namespace>,
     omit_targets: Property<bool, Global>,
@@ -71,6 +88,12 @@ struct Limits {
     blob_size_warn: Property<i64, Namespace>,
     /// The kinds of callbacks that workflows may have.
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
+    workflow_rules: Property<bool, Namespace>,
+    archival_page_size: Property<i64, Global>,
+    max_rules: Property<i64, Namespace>,
+    controller_enabled: Property<bool, Namespace>,
+    max_deployments: Property<i64, Namespace>,
+    deployment_versions: Property<bool, Namespace>,
     enable_updates: Property<bool, Namespace>,
     enable_async_updates: Property<bool, Namespace>,
     max_build_id_size: Property<i64, Global>,
@@ -103,6 +126,12 @@ pub struct Services {
 }
 
 pub struct WorkflowHandler {
+    activity_client: Option<Arc<dyn ActivityService>>,
+    nexus_client: Option<Arc<dyn NexusOperationService>>,
+    scheduler_client: Option<Arc<dyn SchedulerService>>,
+    /// The search attributes of the scheduler.
+    scheduler_fields: Option<Arc<dyn ChasmMapper>>,
+    endpoint_registry: Option<Arc<EndpointRegistry>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     registry: Arc<Registry>,
     current_cluster: String,
@@ -114,8 +143,12 @@ pub struct WorkflowHandler {
     /// The HTTP API, which Nexus needs, is served.
     http_enabled: bool,
     limits: Limits,
+    activities: standalone_activities::Settings,
+    nexus_operations: standalone_nexus::Settings,
     build_ids: build_ids::Settings,
     reachability: reachability::Settings,
+    deployment_reads: temporal_common::quotas::MapRequestRateLimiter<String>,
+    schedules: schedules::Settings,
     visibility: visibility::Settings,
     task_queues: task_queues::Settings,
     workers: workers::Settings,
@@ -129,13 +162,13 @@ pub struct WorkflowHandler {
 
 /// What a handler knows about a request beside the message.
 #[derive(Clone)]
-struct Context {
+pub(crate) struct Context {
     metadata: MetadataMap,
     extensions: Extensions,
 }
 
 impl Context {
-    fn split<T>(request: Request<T>) -> (Self, T) {
+    pub(crate) fn split<T>(request: Request<T>) -> (Self, T) {
         let (metadata, extensions, message) = request.into_parts();
         let context = Self {
             metadata,
@@ -152,6 +185,12 @@ impl Context {
         self.info()?.deadline
     }
 
+    /// The time that is left for this request.
+    fn remaining(&self) -> Option<Duration> {
+        let left = self.deadline()? - Utc::now();
+        Some(left.to_std().unwrap_or_default())
+    }
+
     /// A request to another service with the caller of this one.
     fn call_without_deadline<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
@@ -160,17 +199,14 @@ impl Context {
     }
 
     /// A request to another service on behalf of this one, with its caller and deadline.
-    fn call<T>(&self, message: T) -> Request<T> {
+    pub(crate) fn call<T>(&self, message: T) -> Request<T> {
         self.call_within(Duration::MAX, message)
     }
 
     /// Like [`Self::call`], but with at most the given time to answer.
     fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
         let mut request = self.call_without_deadline(message);
-        let remaining = self.deadline().map_or(Duration::MAX, |deadline| {
-            (deadline - Utc::now()).to_std().unwrap_or_default()
-        });
-        let timeout = timeout.min(remaining);
+        let timeout = timeout.min(self.remaining().unwrap_or(Duration::MAX));
         if timeout != Duration::MAX {
             request.set_timeout(timeout);
         }
@@ -179,6 +215,31 @@ impl Context {
 }
 
 impl WorkflowHandler {
+    pub(crate) fn attribute_sources(&self) -> &Translator {
+        &self.search_attributes
+    }
+
+    /// Without this, Nexus operations cannot be started.
+    pub fn with_endpoint_registry(mut self, registry: Arc<EndpointRegistry>) -> Self {
+        self.endpoint_registry = Some(registry);
+        self
+    }
+
+    /// Whoever runs the service must start and stop it.
+    pub fn endpoint_registry(&self) -> Option<&Arc<EndpointRegistry>> {
+        self.endpoint_registry.as_ref()
+    }
+
+    /// Tracks open polls and the requests that cancel them. When the service stops, these need the
+    /// connections to matching.
+    pub fn poll_tasks(&self) -> &TaskTracker {
+        &self.polls.tasks
+    }
+
+    pub(crate) fn namespace_registry(&self) -> &Registry {
+        &self.registry
+    }
+
     pub fn stores(&self) -> &Stores {
         &self.stores
     }
@@ -196,6 +257,12 @@ impl WorkflowHandler {
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
+            activity_client: None,
+            nexus_client: None,
+            scheduler_client: None,
+            scheduler_fields: None,
+            endpoint_registry: None,
+            nexus_operations: standalone_nexus::Settings::new(config, metrics.clone()),
             namespaces: None,
             callbacks: callbacks::Validator::new(
                 callback_limits,
@@ -211,12 +278,16 @@ impl WorkflowHandler {
             worker_states: services.worker_states,
             stores: services.stores,
             http_enabled,
+            activities: standalone_activities::Settings::new(config),
             build_ids: build_ids::Settings::new(config),
             reachability: reachability::Settings::new(config),
+            deployment_reads: deployment_limits::limiter(config, Arc::new(|| 1)),
+            schedules: schedules::Settings::new(config),
             visibility: visibility::Settings::new(config),
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
+                nexus_reason: keys::nexus_operation::MAX_REASON_LENGTH.get(config),
                 batch_targets: keys::FRONTEND_MAX_EXECUTION_COUNT_BATCH_OPERATION_PER_NAMESPACE
                     .get(config),
                 batch_memo_limit: keys::MEMO_SIZE_LIMIT_ERROR.get(config),
@@ -234,6 +305,12 @@ impl WorkflowHandler {
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
                 callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
+                workflow_rules: keys::WORKFLOW_RULES_AP_IS_ENABLED.get(config),
+                archival_page_size: keys::VISIBILITY_ARCHIVAL_QUERY_MAX_PAGE_SIZE.get(config),
+                max_rules: keys::MAX_WORKFLOW_RULES_PER_NAMESPACE.get(config),
+                controller_enabled: keys::worker_controller::WORKER_CONTROLLER_ENABLED.get(config),
+                max_deployments: keys::MATCHING_MAX_DEPLOYMENTS.get(config),
+                deployment_versions: keys::ENABLE_DEPLOYMENT_VERSIONS.get(config),
                 enable_updates: keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION.get(config),
                 enable_async_updates:
                     keys::FRONTEND_ENABLE_UPDATE_WORKFLOW_EXECUTION_ASYNC_ACCEPTED.get(config),
@@ -311,7 +388,7 @@ impl WorkflowHandler {
 }
 
 /// `validateExecution`.
-fn validate_execution(
+pub(crate) fn validate_execution(
     execution: Option<&WorkflowExecution>,
 ) -> Result<&WorkflowExecution, ServiceError> {
     let execution = execution.ok_or_else(errors::execution_not_set)?;
@@ -343,10 +420,63 @@ macro_rules! handlers {
 }
 
 handlers! {
+    count_schedules: CountSchedulesRequest => CountSchedulesResponse,
+    create_schedule: CreateScheduleRequest => CreateScheduleResponse,
+    delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
+    describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
+    create_worker_deployment: CreateWorkerDeploymentRequest => CreateWorkerDeploymentResponse,
+    create_worker_deployment_version: CreateWorkerDeploymentVersionRequest => CreateWorkerDeploymentVersionResponse,
+    describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
+    describe_worker_deployment_version: DescribeWorkerDeploymentVersionRequest => DescribeWorkerDeploymentVersionResponse,
+    delete_worker_deployment: DeleteWorkerDeploymentRequest => DeleteWorkerDeploymentResponse,
+    delete_worker_deployment_version: DeleteWorkerDeploymentVersionRequest => DeleteWorkerDeploymentVersionResponse,
+    set_worker_deployment_manager: SetWorkerDeploymentManagerRequest => SetWorkerDeploymentManagerResponse,
+    set_worker_deployment_current_version: SetWorkerDeploymentCurrentVersionRequest => SetWorkerDeploymentCurrentVersionResponse,
+    set_worker_deployment_ramping_version: SetWorkerDeploymentRampingVersionRequest => SetWorkerDeploymentRampingVersionResponse,
+    update_worker_deployment_version_metadata: UpdateWorkerDeploymentVersionMetadataRequest => UpdateWorkerDeploymentVersionMetadataResponse,
+    update_worker_deployment_version_compute_config: UpdateWorkerDeploymentVersionComputeConfigRequest => UpdateWorkerDeploymentVersionComputeConfigResponse,
+    validate_worker_deployment_version_compute_config: ValidateWorkerDeploymentVersionComputeConfigRequest => ValidateWorkerDeploymentVersionComputeConfigResponse,
+    describe_schedule: DescribeScheduleRequest => DescribeScheduleResponse,
+    get_current_deployment: GetCurrentDeploymentRequest => GetCurrentDeploymentResponse,
+    get_deployment_reachability: GetDeploymentReachabilityRequest => GetDeploymentReachabilityResponse,
+    list_deployments: ListDeploymentsRequest => ListDeploymentsResponse,
+    list_worker_deployments: ListWorkerDeploymentsRequest => ListWorkerDeploymentsResponse,
+    list_schedule_matching_times: ListScheduleMatchingTimesRequest => ListScheduleMatchingTimesResponse,
+    list_schedules: ListSchedulesRequest => ListSchedulesResponse,
+    patch_schedule: PatchScheduleRequest => PatchScheduleResponse,
+    set_current_deployment: SetCurrentDeploymentRequest => SetCurrentDeploymentResponse,
+    update_schedule: UpdateScheduleRequest => UpdateScheduleResponse,
+    start_activity_execution: StartActivityExecutionRequest => StartActivityExecutionResponse,
+    describe_activity_execution: DescribeActivityExecutionRequest => DescribeActivityExecutionResponse,
+    poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
+    pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
+    unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
+    reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,
+    update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
+    start_nexus_operation_execution: StartNexusOperationExecutionRequest => StartNexusOperationExecutionResponse,
+    describe_nexus_operation_execution: DescribeNexusOperationExecutionRequest => DescribeNexusOperationExecutionResponse,
+    poll_nexus_operation_execution: PollNexusOperationExecutionRequest => PollNexusOperationExecutionResponse,
+    list_activity_executions: ListActivityExecutionsRequest => ListActivityExecutionsResponse,
+    list_nexus_operation_executions: ListNexusOperationExecutionsRequest => ListNexusOperationExecutionsResponse,
+    count_activity_executions: CountActivityExecutionsRequest => CountActivityExecutionsResponse,
+    count_nexus_operation_executions: CountNexusOperationExecutionsRequest => CountNexusOperationExecutionsResponse,
+    request_cancel_activity_execution: RequestCancelActivityExecutionRequest => RequestCancelActivityExecutionResponse,
+    request_cancel_nexus_operation_execution: RequestCancelNexusOperationExecutionRequest => RequestCancelNexusOperationExecutionResponse,
+    terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
+    terminate_nexus_operation_execution: TerminateNexusOperationExecutionRequest => TerminateNexusOperationExecutionResponse,
+    delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
+    delete_nexus_operation_execution: DeleteNexusOperationExecutionRequest => DeleteNexusOperationExecutionResponse,
     stop_batch_operation: StopBatchOperationRequest => StopBatchOperationResponse,
     describe_batch_operation: DescribeBatchOperationRequest => DescribeBatchOperationResponse,
     list_batch_operations: ListBatchOperationsRequest => ListBatchOperationsResponse,
     start_batch_operation: StartBatchOperationRequest => StartBatchOperationResponse,
+    update_namespace: UpdateNamespaceRequest => UpdateNamespaceResponse,
+    create_workflow_rule: CreateWorkflowRuleRequest => CreateWorkflowRuleResponse,
+    describe_workflow_rule: DescribeWorkflowRuleRequest => DescribeWorkflowRuleResponse,
+    delete_workflow_rule: DeleteWorkflowRuleRequest => DeleteWorkflowRuleResponse,
+    list_archived_workflow_executions: ListArchivedWorkflowExecutionsRequest => ListArchivedWorkflowExecutionsResponse,
+    list_workflow_rules: ListWorkflowRulesRequest => ListWorkflowRulesResponse,
+    trigger_workflow_rule: TriggerWorkflowRuleRequest => TriggerWorkflowRuleResponse,
     register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,
     list_namespaces: ListNamespacesRequest => ListNamespacesResponse,
     describe_namespace: DescribeNamespaceRequest => DescribeNamespaceResponse,

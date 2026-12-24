@@ -6,6 +6,7 @@ use temporal_common::{clock::RealTimeSource, error::ServiceError, tqid};
 use temporal_dynamicconfig::keys;
 use temporal_frontend::workflow_handler::{MatchingRoutes, Services, Stores, WorkflowHandler};
 use temporal_namespace_store::SearchAttributes;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_persistence_visibility::{
     ManagerConfig, ManagerParams, new_manager,
     store::{ChasmRegistry, SearchAttributeSources},
@@ -56,10 +57,14 @@ pub async fn workflow_handler(
             mappers: mappers.clone(),
         },
         namespaces: shared.namespaces.clone(),
-        chasm,
+        chasm: Arc::new(StandaloneRegistry(chasm)),
         custom_store: None,
         metrics: shared.metrics.clone(),
     };
+    let scheduler_fields = params
+        .chasm
+        .mapper(scheduler_archetype_id())
+        .ok_or("the scheduler has no search attributes")?;
     let limits = ManagerConfig {
         max_read_qps: keys::VISIBILITY_PERSISTENCE_MAX_READ_QPS.get(config),
         max_write_qps: keys::VISIBILITY_PERSISTENCE_MAX_WRITE_QPS.get(config),
@@ -84,8 +89,14 @@ pub async fn workflow_handler(
         .ok_or("frontend requires a SQL execution store")?
         .plugin_name
         .clone();
+    let endpoints = shared.persistence.nexus_endpoint_manager();
+    let endpoints = EndpointRegistry::new(
+        config,
+        matching.clone(),
+        Arc::new(endpoints.map_err(|e| e.to_string())?),
+    );
     let services = Services {
-        history,
+        history: history.clone(),
         matching_routes: Some(Arc::new(Routes(matching.clone()))),
         matching,
         worker_states,
@@ -95,6 +106,10 @@ pub async fn workflow_handler(
             execution_store_name,
         },
     };
+    let resolver = shared
+        .monitor
+        .resolver(shared.name)
+        .map_err(|e| e.to_string())?;
     Ok(WorkflowHandler::new(
         config,
         shared.namespaces.clone(),
@@ -103,5 +118,115 @@ pub async fn workflow_handler(
         http_enabled,
         translator,
         shared.metrics.clone(),
-    ))
+    )
+    .with_deployment_members(config, Arc::new(move || resolver.available_member_count()))
+    .with_standalone(history.clone(), history.clone())
+    .with_scheduler(history, scheduler_fields)
+    .with_endpoint_registry(endpoints))
+}
+
+// Resolve public standalone query names to the same preallocated columns
+// registered by go/chasm/lib/{activity,nexusoperation}/library.go.
+use temporal_common::farm;
+use temporal_persistence_visibility::query::{ChasmMapper, scheduler_archetype_id};
+use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+use temporal_searchattribute::TypeMap;
+
+struct StandaloneRegistry(Arc<dyn ChasmRegistry>);
+
+struct Fields {
+    mapping: &'static [(&'static str, &'static str)],
+    types: TypeMap,
+    overrides: TypeMap,
+}
+const ACTIVITY: &[(&str, &str)] = &[
+    ("ActivityId", "WorkflowId"),
+    ("ActivityType", "TemporalKeyword01"),
+    ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
+    ("ExecutionTime", "ExecutionTime"),
+    ("TaskQueue", "TaskQueue"),
+];
+const NEXUS: &[(&str, &str)] = &[
+    ("OperationId", "WorkflowId"),
+    ("Endpoint", "TemporalKeyword01"),
+    ("Service", "TemporalKeyword02"),
+    ("Operation", "TemporalKeyword03"),
+    ("RequestId", "TemporalKeyword04"),
+    ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
+];
+
+/// The names have no `Temporal` prefix here; the converter also finds them with it.
+const SCHEDULER: &[(&str, &str)] = &[
+    ("ScheduleId", "WorkflowId"),
+    ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
+    ("ScheduleNextActionTime", "TemporalDatetime01"),
+    ("ScheduleIdleCloseTime", "TemporalDatetime02"),
+    ("ScheduleRunningWorkflowCount", "TemporalInt01"),
+    ("ScheduleBufferedStartsCount", "TemporalInt02"),
+];
+
+/// The type of a preallocated column, which its name tells.
+fn column_type(field: &str) -> IndexedValueType {
+    if field.starts_with("TemporalDatetime") {
+        IndexedValueType::Datetime
+    } else if field.starts_with("TemporalInt") {
+        IndexedValueType::Int
+    } else {
+        IndexedValueType::Keyword
+    }
+}
+
+impl ChasmRegistry for StandaloneRegistry {
+    fn mapper(&self, id: u32) -> Option<Arc<dyn ChasmMapper>> {
+        let mut overrides = TypeMap::new();
+        let mapping = if id == farm::fingerprint32(b"activity.activity") {
+            overrides.insert("ExecutionTime".into(), IndexedValueType::Datetime);
+            overrides.insert("TaskQueue".into(), IndexedValueType::Keyword);
+            ACTIVITY
+        } else if id == farm::fingerprint32(b"nexusoperation.operation") {
+            NEXUS
+        } else if id == scheduler_archetype_id() {
+            SCHEDULER
+        } else {
+            return self.0.mapper(id);
+        };
+        let types = mapping
+            .iter()
+            .map(|&(_, field)| {
+                (
+                    field.into(),
+                    overrides
+                        .get(field)
+                        .copied()
+                        .unwrap_or_else(|| column_type(field)),
+                )
+            })
+            .collect();
+        Some(Arc::new(Fields {
+            mapping,
+            types,
+            overrides,
+        }))
+    }
+}
+
+impl ChasmMapper for Fields {
+    fn field(&self, alias: &str) -> Option<String> {
+        self.mapping
+            .iter()
+            .find(|(a, _)| *a == alias)
+            .map(|(_, f)| (*f).to_owned())
+    }
+    fn alias(&self, field: &str) -> Option<String> {
+        self.mapping
+            .iter()
+            .find(|(_, f)| *f == field)
+            .map(|(a, _)| (*a).to_owned())
+    }
+    fn type_map(&self) -> &TypeMap {
+        &self.types
+    }
+    fn overridden_system_fields(&self) -> &TypeMap {
+        &self.overrides
+    }
 }

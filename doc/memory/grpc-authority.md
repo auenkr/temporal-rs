@@ -26,3 +26,11 @@ The integration includes rust/vendor/h2/upstream.patch for both the manifest
 and server parser. A Git comparison against d1a9b403a6fc180c47e720274ad8f819d5187716
 found no other changes under src. LICENSE and README.md have identical Git
 blob IDs to upstream. The reverse patch applies to the vendored files.
+
+The namespace smoke workflow runs evals/scripts/verify-h2.sh. It fetches
+the exact upstream SHA, checks and applies upstream.patch, rejects changes
+outside Cargo.toml and src/server.rs, compares Git tree and blob IDs for
+all library files, LICENSE, README.md and Cargo.toml, and checks the vendor
+root for extra build inputs. The probes include DNS, mixed case, absolute
+DNS, IPv4, bracketed IPv6 and ports. The successful upstream Authority
+parse always passes through unchanged, before the empty-value exception.

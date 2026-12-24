@@ -140,7 +140,7 @@ pub fn members(count: usize) -> Members {
 pub struct NoRemote;
 
 impl RemoteFrontends for NoRemote {
-    fn channel(&self, cluster: &str) -> Result<Channel, ServiceError> {
+    fn channel(&self, cluster: &str) -> Result<Connection, ServiceError> {
         Err(ServiceError::unavailable(format!(
             "no client for {cluster}"
         )))

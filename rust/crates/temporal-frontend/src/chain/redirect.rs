@@ -19,10 +19,8 @@ use temporal_common::{
 };
 use temporal_dynamicconfig::{Collection, Namespace as PerNamespace, Property, keys};
 use temporal_namespace::Namespace;
-use tonic::{
-    metadata::{AsciiMetadataValue, MetadataMap},
-    transport::Channel,
-};
+use temporal_rpc::client::Connection;
+use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 
 use super::{Call, Chain, Invoke, Reply};
 use crate::{
@@ -32,7 +30,7 @@ use crate::{
 
 /// Connections to the frontends of other clusters.
 pub trait RemoteFrontends: Send + Sync {
-    fn channel(&self, cluster: &str) -> Result<Channel, ServiceError>;
+    fn channel(&self, cluster: &str) -> Result<Connection, ServiceError>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

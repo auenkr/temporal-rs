@@ -11,9 +11,13 @@ use temporal_frontend::{
     workflow_handler::WorkflowHandler,
 };
 use temporal_membership::ServiceName;
+use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_namespace::{Lookup, archival::ArchivalMetadata};
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
+use temporal_frontend::operator::Operator;
+use temporal_proto::temporal::api::operatorservice::v1::operator_service_server::OperatorServiceServer;
+use tokio_util::task::TaskTracker;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic_health::{
@@ -23,6 +27,8 @@ use tonic_health::{
 
 use crate::startup::{Listener, Service, Shared};
 
+/// How long the frontend waits for matching to cancel polls when it stops.
+const CANCEL_POLLS: Duration = Duration::from_secs(1);
 const WORKFLOW: &str = "temporal.api.workflowservice.v1.WorkflowService";
 
 struct Frontend {
@@ -31,6 +37,9 @@ struct Frontend {
     routes: Routes,
     health: HealthReporter,
     stores: temporal_frontend::workflow_handler::Stores,
+    endpoints: Option<Arc<EndpointRegistry>>,
+    polls: TaskTracker,
+    http: http_api::Server,
 }
 
 /// Wrap all RPCs, including namespace calls, in the same interceptor chain.
@@ -39,19 +48,53 @@ pub async fn workflow_service(
     chain: Arc<Chain>,
     workflow: WorkflowHandler,
     namespaces: Arc<NamespaceHandler>,
-) -> Box<dyn Service> {
-    let workflow = Arc::new(workflow.with_namespaces(namespaces));
+) -> Result<Box<dyn Service>, String> {
+    let queue = namespaces.replication_queue();
+    let workflow = Arc::new(workflow.with_namespaces(namespaces.clone()));
     let stores = workflow.stores().clone();
-    let admin = Arc::new(admin::Admin {
-        shared: shared.clone(),
-        stores: stores.clone(),
-    });
+    let endpoints = workflow.endpoint_registry().cloned();
+    let polls = workflow.poll_tasks().clone();
+    let admin = Arc::new(
+        admin::handler(shared, stores.clone())?
+            .with_namespace_queue(queue)
+            .with_replication_streams(shared.clients.history())
+            .with_namespaces(namespaces),
+    );
+    let database = admin.database();
     let admin = Intercepted::new(chain.clone(), admin);
+    let operator = Intercepted::new(
+        chain.clone(),
+        Arc::new(Operator {
+            remote_admin: {
+                let clients = shared.clients.clone();
+                Box::new(move |host| Ok(clients.admin(host)?))
+            },
+            remote_operator: {
+                let clients = shared.clients.clone();
+                Box::new(move |host| {
+                    let frontend = clients.remote_frontend(host)?;
+                    Ok(Arc::new(temporal_client::DirectClient::new(
+                        frontend.connection,
+                        temporal_client::Timeouts::OPERATOR,
+                    )))
+                })
+            },
+            clusters: shared.cluster.clone(),
+            database,
+            workflow: workflow.clone(),
+            frontend: shared.clients.frontend(),
+            current_cluster: shared.cluster.current_cluster_name().to_owned(),
+            endpoints: endpoints::client(shared)?,
+        }),
+    );
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter.accept_compressed(CompressionEncoding::Gzip))
         .add_service(
             WorkflowServiceServer::new(intercepted).accept_compressed(CompressionEncoding::Gzip),
+        )
+        .add_service(
+            OperatorServiceServer::new(operator).accept_compressed(CompressionEncoding::Gzip),
         )
         .add_service(
             admin::AdminServiceServer::new(admin).accept_compressed(CompressionEncoding::Gzip),
@@ -62,14 +105,22 @@ pub async fn workflow_service(
         routes,
         health,
         stores,
+        endpoints,
+        polls,
+        http: http_api::Server::default(),
     };
     service.set_status(ServingStatus::NotServing).await;
-    Box::new(service)
+    Ok(Box::new(service))
 }
 
 impl Frontend {
     async fn set_status(&self, status: ServingStatus) {
-        for name in ["", WORKFLOW, "temporal.api.adminservice.v1.AdminService"] {
+        for name in [
+            "",
+            WORKFLOW,
+            "temporal.api.operatorservice.v1.OperatorService",
+            "temporal.api.adminservice.v1.AdminService",
+        ] {
             self.health.set_service_status(name, status).await;
         }
     }
@@ -89,6 +140,10 @@ impl Service for Frontend {
     }
 
     async fn start(&self) -> Result<(), String> {
+        self.http.start(&self.shared, self.routes.clone()).await?;
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.start();
+        }
         self.chain.set_healthy(true);
         self.set_status(ServingStatus::Serving).await;
         Ok(())
@@ -106,6 +161,19 @@ impl Service for Frontend {
     }
 
     async fn stop(&self) {
+        self.http.stop(self.grace()).await;
+        // The server ended the open polls. Matching has to hear of it before the clients close,
+        // or it could hand tasks to them.
+        self.polls.close();
+        if tokio::time::timeout(CANCEL_POLLS, self.polls.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Stopped before all outstanding polls were canceled.");
+        }
+        if let Some(endpoints) = &self.endpoints {
+            endpoints.stop();
+        }
         self.stores.visibility.close().await;
         self.chain.set_healthy(false);
     }
@@ -195,6 +263,8 @@ pub async fn namespace_handler(
 }
 
 mod admin;
+mod endpoints;
+mod http_api;
 mod production;
 pub use production::build;
 mod workflows;

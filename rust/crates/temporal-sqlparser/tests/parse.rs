@@ -435,3 +435,12 @@ const VALID: &[(&str, &str)] = &[
     ("select status from t", "select `status` from t"),
     ("select variables from t", "select `variables` from t"),
 ];
+
+#[test]
+fn finds_all_columns() {
+    let query = "select a, count(b) from t where c = 1 and (d in (e, 2) or not f between g and h) \
+                 and i is null and lower(j) like 'x' group by k having l > 1 order by m limit 3";
+    let select = temporal_sqlparser::parse(query).unwrap();
+    let names: Vec<_> = select.columns().iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names.concat(), "abcdefghijklm");
+}

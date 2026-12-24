@@ -1,6 +1,6 @@
 //! The cases of `workflow_handler_test.go`, and some for what those leave out.
 
-use std::sync::Mutex;
+use std::{any::Any, sync::Mutex};
 
 use temporal_common::error::ErrorKind;
 use temporal_dynamicconfig::Value;
@@ -18,7 +18,10 @@ use temporal_proto::temporal::{
     },
     server::{
         api::{historyservice::v1 as history, matchingservice::v1 as matching},
-        chasm::lib::worker::proto::v1 as worker,
+        chasm::lib::{
+            activity::proto::v1 as activity, nexusoperation::proto::v1 as nexus,
+            scheduler::proto::v1 as scheduler, worker::proto::v1 as worker,
+        },
     },
 };
 use temporal_searchattribute::testing::TestMapper;
@@ -26,15 +29,19 @@ use temporal_validation::search_attributes::testing::translator;
 use tokio::sync::Barrier;
 
 mod activities;
+mod deployments;
 mod histories;
 mod polls;
 mod queries;
 mod reachability;
+mod schedules;
+mod standalone_activities;
+mod standalone_nexus;
 mod start;
 mod task_queues;
 mod tasks;
 mod updates;
-mod visibility;
+pub(crate) mod visibility;
 mod workers;
 
 use super::{
@@ -46,10 +53,28 @@ use crate::chain::testing::{self, CURRENT, NAMESPACE, OTHER, lock};
 
 const RUN_ID: &str = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b";
 
+/// The next answers of methods, instead of the usual ones.
+#[derive(Default)]
+pub(crate) struct Answers(Mutex<Vec<(&'static str, Box<dyn Any + Send>)>>);
+
+impl Answers {
+    pub(crate) fn push<T: Send + 'static>(&self, method: &'static str, answer: Result<T, Status>) {
+        lock(&self.0).push((method, Box::new(answer)));
+    }
+
+    pub(crate) fn take<T: 'static>(&self, method: &str) -> Option<Result<T, Status>> {
+        let mut answers = lock(&self.0);
+        let i = answers.iter().position(|(name, _)| *name == method)?;
+        let answer = answers.remove(i).1;
+        Some(*answer.downcast().expect("an answer of the method's type"))
+    }
+}
+
 /// Keeps the requests it gets, and answers with an error if there is one.
 #[derive(Default)]
 struct History {
     error: Option<Status>,
+    answers: Answers,
     requests: Mutex<Requests>,
 }
 
@@ -81,11 +106,15 @@ struct Requests {
     get_history: Vec<history::GetWorkflowExecutionHistoryRequest>,
     get_history_reverse: Vec<history::GetWorkflowExecutionHistoryReverseRequest>,
     describe: Vec<history::DescribeWorkflowExecutionRequest>,
+    state: Vec<history::GetMutableStateRequest>,
     metadata: Vec<MetadataMap>,
 }
 
 impl History {
-    async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
+    async fn answer<T: 'static>(&self, method: &str, response: T) -> Result<Response<T>, Status> {
+        if let Some(answer) = self.answers.take(method) {
+            return answer.map(Response::new);
+        }
         match &self.error {
             Some(error) => Err(error.clone()),
             None => Ok(Response::new(response)),
@@ -129,6 +158,7 @@ struct MatchingRequests {
     get_rules: Vec<matching::GetWorkerVersioningRulesRequest>,
     user_data: Vec<matching::GetTaskQueueUserDataRequest>,
     mapping: Vec<matching::GetBuildIdTaskQueueMappingRequest>,
+    list_endpoints: Vec<matching::ListNexusEndpointsRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -173,6 +203,61 @@ impl WorkerStates {
             Some(error) => Err(error.clone()),
             None => Ok(Response::new(response)),
         }
+    }
+}
+
+/// The state machines of activities and Nexus operations without a workflow.
+#[derive(Default)]
+struct Standalone {
+    requests: Mutex<StandaloneRequests>,
+}
+
+#[derive(Default)]
+struct StandaloneRequests {
+    start: Vec<activity::StartActivityExecutionRequest>,
+    describe: Vec<activity::DescribeActivityExecutionRequest>,
+    poll: Vec<activity::PollActivityExecutionRequest>,
+    pause: Vec<activity::PauseActivityExecutionRequest>,
+    unpause: Vec<activity::UnpauseActivityExecutionRequest>,
+    reset: Vec<activity::ResetActivityExecutionRequest>,
+    options: Vec<activity::UpdateActivityExecutionOptionsRequest>,
+    start_nexus: Vec<nexus::StartNexusOperationRequest>,
+    describe_nexus: Vec<nexus::DescribeNexusOperationRequest>,
+    poll_nexus: Vec<nexus::PollNexusOperationRequest>,
+    metadata: Vec<MetadataMap>,
+}
+
+impl Standalone {
+    async fn answer<T>(&self, _: &str, response: T) -> Result<Response<T>, Status> {
+        Ok(Response::new(response))
+    }
+}
+
+/// The schedules in CHASM.
+#[derive(Default)]
+struct Scheduler {
+    answers: Answers,
+    requests: Mutex<SchedulerRequests>,
+}
+
+#[derive(Default)]
+struct SchedulerRequests {
+    create: Vec<scheduler::CreateScheduleRequest>,
+    update: Vec<scheduler::UpdateScheduleRequest>,
+    patch: Vec<scheduler::PatchScheduleRequest>,
+    delete: Vec<scheduler::DeleteScheduleRequest>,
+    describe: Vec<scheduler::DescribeScheduleRequest>,
+    times: Vec<scheduler::ListScheduleMatchingTimesRequest>,
+    sentinel: Vec<scheduler::CreateSentinelRequest>,
+    metadata: Vec<MetadataMap>,
+}
+
+impl Scheduler {
+    async fn answer<T: 'static>(&self, method: &str, response: T) -> Result<Response<T>, Status> {
+        self.answers
+            .take(method)
+            .unwrap_or(Ok(response))
+            .map(Response::new)
     }
 }
 
@@ -311,6 +396,38 @@ mock! {
             workflow_execution_info: Some(histories::description()),
             ..Default::default()
         };
+    get_mutable_state, state: GetMutableStateRequest
+        => GetMutableStateResponse { ..Default::default() };
+}
+
+mock! {
+    Scheduler: SchedulerService, scheduler;
+    create_schedule, create: CreateScheduleRequest
+        => CreateScheduleResponse {
+            frontend_response: Some(CreateScheduleResponse {
+                conflict_token: "token".into(),
+            }),
+        };
+    update_schedule, update: UpdateScheduleRequest
+        => UpdateScheduleResponse { frontend_response: None };
+    patch_schedule, patch: PatchScheduleRequest
+        => PatchScheduleResponse { frontend_response: None };
+    delete_schedule, delete: DeleteScheduleRequest
+        => DeleteScheduleResponse { frontend_response: None };
+    describe_schedule, describe: DescribeScheduleRequest
+        => DescribeScheduleResponse {
+            frontend_response: Some(DescribeScheduleResponse {
+                conflict_token: "token".into(),
+                ..Default::default()
+            }),
+        };
+    list_schedule_matching_times, times: ListScheduleMatchingTimesRequest
+        => ListScheduleMatchingTimesResponse {
+            frontend_response: Some(ListScheduleMatchingTimesResponse {
+                start_time: vec![Default::default()],
+            }),
+        };
+    create_sentinel, sentinel: CreateSentinelRequest => CreateSentinelResponse {};
 }
 
 mock! {
@@ -384,10 +501,75 @@ mock! {
         => GetBuildIdTaskQueueMappingResponse {
             task_queues: vec!["first".into(), "second".into()],
         };
+    list_nexus_endpoints, list_endpoints: ListNexusEndpointsRequest
+        => ListNexusEndpointsResponse { ..standalone_nexus::endpoints() };
     get_worker_versioning_rules, get_rules: GetWorkerVersioningRulesRequest
         => GetWorkerVersioningRulesResponse {
             response: Some(GetWorkerVersioningRulesResponse {
                 conflict_token: "token".into(),
+                ..Default::default()
+            }),
+        };
+}
+
+mock! {
+    Standalone: ActivityService, activity;
+    start_activity_execution, start: StartActivityExecutionRequest
+        => StartActivityExecutionResponse {
+            frontend_response: Some(StartActivityExecutionResponse {
+                run_id: "run".into(),
+                started: true,
+                ..Default::default()
+            }),
+        };
+    describe_activity_execution, describe: DescribeActivityExecutionRequest
+        => DescribeActivityExecutionResponse {
+            frontend_response: Some(DescribeActivityExecutionResponse {
+                run_id: "run".into(),
+                ..Default::default()
+            }),
+        };
+    poll_activity_execution, poll: PollActivityExecutionRequest
+        => PollActivityExecutionResponse {
+            frontend_response: Some(PollActivityExecutionResponse {
+                run_id: "run".into(),
+                ..Default::default()
+            }),
+        };
+    pause_activity_execution, pause: PauseActivityExecutionRequest
+        => PauseActivityExecutionResponse {};
+    unpause_activity_execution, unpause: UnpauseActivityExecutionRequest
+        => UnpauseActivityExecutionResponse {};
+    reset_activity_execution, reset: ResetActivityExecutionRequest
+        => ResetActivityExecutionResponse {};
+    update_activity_execution_options, options: UpdateActivityExecutionOptionsRequest
+        => UpdateActivityExecutionOptionsResponse {
+            frontend_response: Some(UpdateActivityExecutionOptionsResponse {
+                activity_options: Some(ActivityOptions::default()),
+            }),
+        };
+}
+
+mock! {
+    Standalone: NexusOperationService, nexus;
+    start_nexus_operation, start_nexus: StartNexusOperationRequest
+        => StartNexusOperationResponse {
+            frontend_response: Some(StartNexusOperationExecutionResponse {
+                run_id: "run".into(),
+                started: true,
+            }),
+        };
+    describe_nexus_operation, describe_nexus: DescribeNexusOperationRequest
+        => DescribeNexusOperationResponse {
+            frontend_response: Some(DescribeNexusOperationExecutionResponse {
+                run_id: "run".into(),
+                ..Default::default()
+            }),
+        };
+    poll_nexus_operation, poll_nexus: PollNexusOperationRequest
+        => PollNexusOperationResponse {
+            frontend_response: Some(PollNexusOperationExecutionResponse {
+                run_id: "run".into(),
                 ..Default::default()
             }),
         };
@@ -414,7 +596,15 @@ fn handler_with(
     registry: Arc<Registry>,
     services: Services,
 ) -> Arc<WorkflowHandler> {
-    Arc::new(WorkflowHandler::new(
+    Arc::new(plain_handler(config, registry, services))
+}
+
+fn plain_handler(
+    config: &Arc<Collection>,
+    registry: Arc<Registry>,
+    services: Services,
+) -> WorkflowHandler {
+    WorkflowHandler::new(
         config,
         registry,
         CURRENT,
@@ -422,7 +612,26 @@ fn handler_with(
         true,
         translator(TestMapper::default()),
         Handler::noop(),
-    ))
+    )
+}
+
+fn standalone_handler(settings: &[(&str, Value)]) -> (Arc<dyn WorkflowService>, Arc<Standalone>) {
+    let standalone = Arc::new(Standalone::default());
+    let matching = Arc::new(Matching::default());
+    let registry = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]).registry();
+    let services = Services {
+        history: Arc::new(History::default()),
+        matching: matching.clone(),
+        matching_routes: None,
+        worker_states: Arc::new(WorkerStates::default()),
+        stores: visibility::stores(),
+    };
+    let config = testing::config(settings);
+    let endpoints = standalone_nexus::registry(&config, matching);
+    let handler = plain_handler(&config, registry, services)
+        .with_standalone(standalone.clone(), standalone.clone())
+        .with_endpoint_registry(endpoints);
+    (Arc::new(handler), standalone)
 }
 
 /// The handler as a service, because its own methods have the names of those of the service.

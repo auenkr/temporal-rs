@@ -92,6 +92,12 @@ func CheckAuthorities(address, impl string) error {
 		host, want  bool
 	}{
 		{"ordinary", []string{"localhost:7233"}, "application/grpc", false, true},
+		{"dns", []string{"frontend.example.org"}, "application/grpc", false, true},
+		{"mixed case", []string{"FRONTEND.Example.org:443"}, "application/grpc", false, true},
+		{"absolute dns", []string{"frontend.example.org.:7233"}, "application/grpc", false, true},
+		{"ipv4", []string{"127.0.0.1:7233"}, "application/grpc", false, true},
+		{"ipv6", []string{"[::1]"}, "application/grpc", false, true},
+		{"ipv6 port", []string{"[2001:db8::1]:7233"}, "application/grpc", false, true},
 		{"membership", []string{""}, "application/grpc", false, true},
 		{"malformed", []string{"bad authority"}, "application/grpc", false, false},
 		{"duplicate", []string{"", "localhost"}, "application/grpc", false, false},

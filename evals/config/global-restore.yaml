@@ -1,0 +1,12 @@
+system.clusterMetadataRefreshInterval:
+  - value: 1s
+system.namespaceCacheRefreshInterval:
+  - value: 1s
+frontend.enableNamespaceSoftDelete:
+  - value: true
+frontend.namespaceRestoreConvergenceWait:
+  - value: 45s
+system.enableNamespaceNotActiveAutoForwarding:
+  - value: true
+history.ReplicationStreamSendEmptyTaskDuration:
+  - value: 5s
