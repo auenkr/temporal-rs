@@ -395,7 +395,11 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
         let name = name.to_owned();
         ctx.set_update_handler(
             method,
-            if current { |input| decode::<SetCurrentVersionArgs>(input).map(Route::from) } else { |input| decode::<SetRampingVersionArgs>(input).map(Route::from) },
+            if current {
+                |input| decode::<SetCurrentVersionArgs>(input).map(Route::from)
+            } else {
+                |input| decode::<SetRampingVersionArgs>(input).map(Route::from)
+            },
             move |args| args.validate(&read(&check)),
             move |ctx, args| {
                 let state = apply.clone();
