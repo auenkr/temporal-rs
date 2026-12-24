@@ -1,6 +1,11 @@
 name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
+    inputs:
+      global_restore:
+        description: Run live two-cluster restore and replication swaps
+        type: boolean
+        default: false
   push:
     branches: [main, "worker/**"]
     paths:
@@ -90,6 +95,22 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
         run: ../bin/evals namespace-smoke
+      - name: Build production frontend for multi-cluster verification
+        if: inputs.global_restore
+        working-directory: rust
+        run: cargo build --locked -p temporal-server --bin temporal-server
+      - name: Install separate active and standby databases
+        if: inputs.global_restore
+        run: |
+          evals/scripts/setup-postgres.sh global_active visibility_active
+          evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - name: Compare global namespace restore through Go and Rust frontends
+        if: inputs.global_restore
+        working-directory: evals
+        env:
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          DYNAMIC_CONFIG: config/global-restore.yaml
+        run: ../bin/evals global-restore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
