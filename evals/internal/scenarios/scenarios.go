@@ -333,7 +333,10 @@ func childWorkflow(ctx context.Context, e *Env) error {
 	if err := wantResult(ctx, run, "child:hello"); err != nil {
 		return err
 	}
-	return verifyChildHistory(ctx, e, run)
+	if err := verifyChildHistory(ctx, e, run); err != nil {
+		return err
+	}
+	return verifyChildPolicies(ctx, e)
 }
 
 func continueAsNew(ctx context.Context, e *Env) error {

@@ -39,6 +39,51 @@ pub enum ChildTransfer {
     Schedule(api::ScheduleWorkflowTaskRequest),
 }
 
+pub enum CloseTransfer {
+    Notify(Box<api::RecordChildExecutionCompletedRequest>),
+    Terminate(Box<api::TerminateWorkflowExecutionRequest>),
+    Cancel(Box<api::RequestCancelWorkflowExecutionRequest>),
+}
+
+fn close_children(state: &MutableState) -> Result<Vec<CloseTransfer>> {
+    use temporal_proto::temporal::api::workflowservice::v1 as public;
+    let key = state.workflow_key();
+    let parent = WorkflowExecution { workflow_id: key.workflow_id, run_id: key.run_id };
+    let mut actions = Vec::new();
+    for child in state.pending().children().items().values() {
+        if child.parent_close_policy() == ParentClosePolicy::Abandon {
+            continue;
+        }
+        if child.namespace_id.is_empty() || child.started_workflow_id.is_empty() {
+            return Err(Error::NotPorted("incomplete child identity for parent close"));
+        }
+        let execution = WorkflowExecution { workflow_id: child.started_workflow_id.clone(), run_id: String::new() };
+        actions.push(match child.parent_close_policy() {
+            ParentClosePolicy::Terminate => CloseTransfer::Terminate(Box::new(api::TerminateWorkflowExecutionRequest {
+                namespace_id: child.namespace_id.clone(),
+                external_workflow_execution: Some(parent.clone()), child_workflow_only: true,
+                terminate_request: Some(public::TerminateWorkflowExecutionRequest {
+                    namespace: child.namespace.clone(), workflow_execution: Some(execution),
+                    first_execution_run_id: child.started_run_id.clone(), reason: "by parent close policy".into(),
+                    identity: "history-service".into(), ..Default::default()
+                }),
+            })),
+            ParentClosePolicy::RequestCancel => CloseTransfer::Cancel(Box::new(api::RequestCancelWorkflowExecutionRequest {
+                namespace_id: child.namespace_id.clone(),
+                external_workflow_execution: Some(parent.clone()), child_workflow_only: true,
+                cancel_request: Some(public::RequestCancelWorkflowExecutionRequest {
+                    namespace: child.namespace.clone(), workflow_execution: Some(execution),
+                    first_execution_run_id: child.started_run_id.clone(), identity: "history-service".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+            _ => return Err(Error::NotPorted("unknown parent close policy")),
+        });
+    }
+    Ok(actions)
+}
+
 pub(super) fn initiate(
     state: &mut MutableState, event_id: i64, mut command: StartChildWorkflowExecutionCommandAttributes,
 ) -> Result<()> {
@@ -110,13 +155,20 @@ impl WorkflowApi {
         };
         let shard = self.shard()?;
         let parent = &task.workflow_key;
-        let mut lease = self.running(&shard, parent.clone(), None).await?;
+        let mut lease = self.cache.acquire_run(shard.as_ref(), parent.clone(), workflow_archetype_id(), Priority::Low)
+            .await?.load_ready(shard.clone(), (self.settings)(&parent.namespace_id)).await?;
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;
         let Some(child) = state.pending().child(*initiated_event_id) else {
             lease.release()?;
             return Ok(None);
         };
+        // A parent may close after ChildWorkflowExecutionStarted but before
+        // ScheduleWorkflowTask succeeds. An abandoned child still needs that task.
+        if !state.is_running() && (child.started_event_id == EMPTY_EVENT_ID || child.parent_close_policy() != ParentClosePolicy::Abandon) {
+            lease.release()?;
+            return Ok(None);
+        }
         if child.version != *version || child.started_workflow_id != *target_workflow_id || child.namespace_id != *target_namespace_id {
             lease.release()?;
             return Ok(None);
@@ -214,7 +266,30 @@ impl WorkflowApi {
         Ok(api::ScheduleWorkflowTaskResponse {})
     }
 
-    pub async fn prepare_parent_notification(&self, task: &Task) -> Result<Option<api::RecordChildExecutionCompletedRequest>> {
+    pub async fn terminate_workflow_execution(&self, req: api::TerminateWorkflowExecutionRequest) -> Result<api::TerminateWorkflowExecutionResponse> {
+        let terminate = req.terminate_request.ok_or_else(|| Error::invalid_argument("missing terminate request"))?;
+        let mut target = key(req.namespace_id, terminate.workflow_execution)?;
+        if !terminate.first_execution_run_id.is_empty() {
+            target.run_id.clear();
+        }
+        let shard = self.shard()?;
+        let mut lease = self.running(&shard, target, None).await?;
+        let state = lease.state().expect("loaded");
+        require_active(state, shard.as_ref())?;
+        let info = state.execution_info();
+        if !terminate.first_execution_run_id.is_empty() && terminate.first_execution_run_id != info.first_execution_run_id {
+            return Err(Error::not_found("child first run does not match"));
+        }
+        if req.child_workflow_only && (!state.has_parent() || req.external_workflow_execution.as_ref().is_none_or(|p|
+            p.workflow_id != info.parent_workflow_id || p.run_id != info.parent_run_id)) {
+            return Err(Error::not_found("workflow parent does not match"));
+        }
+        state.terminate_workflow(&terminate.reason, terminate.details, &terminate.identity, false, terminate.links)?;
+        persist(lease, shard.as_ref()).await?;
+        Ok(api::TerminateWorkflowExecutionResponse {})
+    }
+
+    pub async fn prepare_parent_notification(&self, task: &Task) -> Result<Vec<CloseTransfer>> {
         let TaskKind::CloseExecution { version, delete_after_close: false, .. } = task.kind else {
             return Err(Error::NotPorted("not a workflow close task"));
         };
@@ -226,15 +301,13 @@ impl WorkflowApi {
         require_active(state, shard.as_ref())?;
         if state.is_running() || state.close_version()? != version {
             lease.release()?;
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        if !state.pending().children().items().is_empty() {
-            return Err(Error::NotPorted("outstanding child close policy"));
-        }
+        let mut actions = close_children(state)?;
         let info = state.execution_info();
         if !state.has_parent() || !info.new_execution_run_id.is_empty() {
             lease.release()?;
-            return Ok(None);
+            return Ok(actions);
         }
         let event = loader(shard.as_ref()).completion_event(state).await?;
         let request = api::RecordChildExecutionCompletedRequest {
@@ -246,7 +319,8 @@ impl WorkflowApi {
             clock: info.parent_clock, completion_event: Some((*event).clone()),
         };
         lease.release()?;
-        Ok(Some(request))
+        actions.push(CloseTransfer::Notify(Box::new(request)));
+        Ok(actions)
     }
 
     pub async fn record_child_execution_completed(&self, req: api::RecordChildExecutionCompletedRequest) -> Result<api::RecordChildExecutionCompletedResponse> {

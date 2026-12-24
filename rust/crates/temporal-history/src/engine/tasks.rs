@@ -242,6 +242,17 @@ impl WorkflowApi {
         Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
             super::activity::schedule(state, event.event_id, activity.clone())?;
         }
+        Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) if !buffered => {
+            if state.execution_info().has_retry_policy {
+                return Err(Error::NotPorted("workflow failure with retry policy"));
+            }
+            state.add_workflow_execution_failed(temporal_proto::temporal::api::history::v1::WorkflowExecutionFailedEventAttributes {
+                workflow_task_completed_event_id: event.event_id,
+                failure: fail.failure.clone(),
+                retry_state: temporal_proto::temporal::api::enums::v1::RetryState::RetryPolicyNotSet as i32,
+                ..Default::default()
+            })?;
+        }
         Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) if !buffered => {
         state.add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
             workflow_task_completed_event_id: event.event_id,

@@ -784,3 +784,12 @@ For child initiation, cap run timeout by execution timeout and task timeout by
 run timeout before recording the event. The Rust default is 10 seconds as in
 engine/start.rs. Namespace-specific default overrides and reset-chain redirects
 are still outside this path.
+
+On M6 matrix e977df62, child_workflow also exercises an SDK application failure
+and all three parent-close policies. The parent waits for the child start before
+returning. Terminate and request-cancel address the current execution by workflow
+ID, carry the first run ID and exact external parent, and set child_workflow_only
+as in Go transfer_queue_active_task_executor.applyParentClosePolicy. Retry of
+the first task after parent closure must still schedule a started abandoned child.
+History releases its lease before dispatching close RPCs. Failure with a retry
+policy, reset redirection and legacy name-only child namespaces remain unsupported.
