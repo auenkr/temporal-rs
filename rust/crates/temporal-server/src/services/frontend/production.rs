@@ -45,12 +45,22 @@ impl ChasmRegistry for Unsupported {
 
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     if shared.cluster.is_global_namespace_enabled() {
-        let mode = temporal_dynamicconfig::keys::NAMESPACE_REPLICATION_TRANSPORT_MODE.get(&shared.dynamic_config).get();
+        let mode = temporal_dynamicconfig::keys::NAMESPACE_REPLICATION_TRANSPORT_MODE
+            .get(&shared.dynamic_config)
+            .get();
         if mode != "legacy" {
-            return Err("global namespaces require the legacy namespace replication transport".into());
+            return Err(
+                "global namespaces require the legacy namespace replication transport".into(),
+            );
         }
-        if !matches!(shared.config.dc_redirection_policy.policy.as_str(), "" | "noop") {
-            return Err("global namespaces require noop DC redirection until remote routing is available".into());
+        if !matches!(
+            shared.config.dc_redirection_policy.policy.as_str(),
+            "" | "noop"
+        ) {
+            return Err(
+                "global namespaces require noop DC redirection until remote routing is available"
+                    .into(),
+            );
         }
     }
     tracing::warn!(
