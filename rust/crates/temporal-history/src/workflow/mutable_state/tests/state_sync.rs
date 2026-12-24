@@ -249,7 +249,10 @@ fn workflow_task() {
 #[test]
 fn tombstones() {
     let source = written_run();
-    let known = source.current_versioned_transition().unwrap().transition_count;
+    let known = source
+        .current_versioned_transition()
+        .unwrap()
+        .transition_count;
     let batch = |new, key| StateMachineTombstoneBatch {
         versioned_transition: transition(0, known + new),
         state_machine_tombstones: vec![StateMachineTombstone {
