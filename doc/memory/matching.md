@@ -360,7 +360,6 @@ from Matching while real RPCs pass on the stock production transport.
 
 Compared with `go/service/matching/handler.go` on `wip/m4-ownership`. These return UNIMPLEMENTED:
 
-- CreateNexusEndpoint, UpdateNexusEndpoint, DeleteNexusEndpoint, ListNexusEndpoints
 - ApplyTaskQueueUserDataReplicationEvent, ReplicateTaskQueueUserData
 - GrantEagerDispatch
 - DescribeVersionedTaskQueues
@@ -385,3 +384,16 @@ but cannot be evaluated (unknown column, wrong operator) matches nothing instead
 A worker's shutdown puts its instance key into a 30 s cache before its polls are canceled, and a
 poll registers before it reads that cache. Keep both orders, otherwise a poll can slip through.
 Every poll registers, also one forwarded from a child partition.
+
+## Nexus endpoints
+
+`nexus_endpoints.rs`. The node that owns the key `not-applicable:not-applicable:0` keeps the whole
+table in memory. Only List checks the ownership; writes rely on the table version in the database.
+The owner compares that version every `matching.nexusEndpointsRefreshInterval` and reloads the table
+if another node has changed it. Until then a write after a change by another node fails.
+
+Go quirks that Rust keeps: an update drops the creation time and does not check whether the new name
+is taken, and after a rename the old name stays taken until the table is loaded again.
+
+Different from Go: if a request ends during a write, the table is loaded again before the next use,
+because the outcome of the write is unknown. Go finds out with the next refresh.

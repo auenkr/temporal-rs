@@ -725,6 +725,57 @@ impl MatchingService for Handler {
         }))
     }
 
+    async fn create_nexus_endpoint(
+        &self,
+        request: Request<CreateNexusEndpointRequest>,
+    ) -> Result<Response<CreateNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            let entry = Some(endpoints.create(r.spec, &context()).await?);
+            Ok(Response::new(CreateNexusEndpointResponse { entry }))
+        })
+        .await
+    }
+
+    async fn update_nexus_endpoint(
+        &self,
+        request: Request<UpdateNexusEndpointRequest>,
+    ) -> Result<Response<UpdateNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            let entry = Some(endpoints.update(r, &context()).await?);
+            Ok(Response::new(UpdateNexusEndpointResponse { entry }))
+        })
+        .await
+    }
+
+    async fn delete_nexus_endpoint(
+        &self,
+        request: Request<DeleteNexusEndpointRequest>,
+    ) -> Result<Response<DeleteNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            endpoints.delete(&r.id, &context()).await?;
+            Ok(Response::new(DeleteNexusEndpointResponse {}))
+        })
+        .await
+    }
+
+    async fn list_nexus_endpoints(
+        &self,
+        request: Request<ListNexusEndpointsRequest>,
+    ) -> Result<Response<ListNexusEndpointsResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            Ok(Response::new(endpoints.list(&r, &context()).await?))
+        })
+        .await
+    }
+
     async fn force_load_task_queue_partition(
         &self,
         request: Request<ForceLoadTaskQueuePartitionRequest>,

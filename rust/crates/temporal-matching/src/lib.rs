@@ -30,6 +30,7 @@ pub mod liveness;
 pub mod matcher;
 pub mod matcher_data;
 mod nexus;
+pub mod nexus_endpoints;
 pub mod partition_counts;
 pub mod partition_engine;
 pub mod partition_routing;

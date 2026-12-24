@@ -5,6 +5,7 @@ use std::sync::Arc;
 use temporal_common::metrics::Handler;
 use temporal_common::tqid::Partition;
 use temporal_namespace::Registry;
+use temporal_persistence::manager::NexusEndpointManager;
 
 use crate::backlog::store::TaskStore;
 use crate::client::{DeploymentClient, HistoryClient, MatchingClient};
@@ -33,6 +34,7 @@ pub struct ServiceParts {
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
     pub deployments: Arc<dyn DeploymentClient>,
+    pub nexus_endpoints: NexusEndpointManager,
     pub metrics: Handler,
     /// Tells the clocks of this cluster from those of others.
     pub cluster_id: i64,
@@ -52,6 +54,7 @@ pub struct NodeServices {
     pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
     pub user_data_client: Arc<dyn crate::client::UserDataClient>,
     pub workers: Arc<dyn crate::client::WorkerClient>,
+    pub nexus_endpoints: NexusEndpointManager,
     route: Route,
     pub local_host: String,
 }
@@ -66,6 +69,7 @@ impl NodeServices {
             user_data_store: parts.tasks.clone(),
             user_data_client: matching.clone(),
             workers: matching.clone(),
+            nexus_endpoints: parts.nexus_endpoints,
             route: parts.route,
             local_host: parts.local_host,
             queues: Arc::new(Services {

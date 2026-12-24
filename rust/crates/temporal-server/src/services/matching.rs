@@ -1,6 +1,7 @@
 //! Build matching from the host's stores, membership and routed clients.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use temporal_client::Retryable;
 use temporal_common::{backoff::policies, error::ServiceError, tqid::Partition};
@@ -59,6 +60,10 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         .persistence
         .fair_task_manager()
         .map_err(|e| e.to_string())?;
+    let nexus_endpoints = shared
+        .persistence
+        .nexus_endpoint_manager()
+        .map_err(|e| e.to_string())?;
     let services = NodeServices::new(ServiceParts {
         namespaces: shared.namespaces.clone(),
         current_cluster: shared.cluster.current_cluster_name().into(),
@@ -72,6 +77,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         matching,
         history,
         deployments,
+        nexus_endpoints,
         metrics: shared.metrics.clone(),
         cluster_id: shared.cluster.cluster_id(),
     });
@@ -196,7 +202,10 @@ impl Matching {
             .add_listener(&name, tx)
             .map_err(|e| e.to_string())?;
         self.jobs.spawn(async move {
+            let table = temporal_matching::nexus_endpoints::routing_key();
             let mut next = None;
+            // Becoming a member may have been before the listener.
+            engine.nexus_endpoints.check_ownership();
             loop {
                 let timer = async {
                     match next {
@@ -218,14 +227,20 @@ impl Matching {
                 // During gradual changes ownership can move without another ring event.
                 let now = engine.services.queues.time.now();
                 let mut lost = Vec::new();
+                let mut check_at = |after: std::time::Duration| {
+                    let due = tokio::time::Instant::now()
+                        + after
+                        + std::time::Duration::from_millis(100);
+                    next = Some(next.map_or(due, |old| due.min(old)));
+                };
+                if let Some(at) = resolver.next_lookup_change(&table, 1) {
+                    check_at(at.duration_since(SystemTime::now()).unwrap_or_default());
+                }
+                engine.nexus_endpoints.check_ownership();
                 for manager in engine.partitions.loaded() {
                     let p = manager.partition();
                     if let Some(at) = matching.next_route_change(p) {
-                        let after = (at - now).to_std().unwrap_or_default();
-                        let due = tokio::time::Instant::now()
-                            + after
-                            + std::time::Duration::from_millis(100);
-                        next = Some(next.map_or(due, |old| due.min(old)));
+                        check_at((at - now).to_std().unwrap_or_default());
                     }
                     if matching.route(p).is_ok_and(|host| host != local) {
                         lost.push(manager);

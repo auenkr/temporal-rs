@@ -25,6 +25,7 @@ use crate::fc::client::{
 use crate::fc::{self, Readiness};
 use crate::fc_manager::FcManager;
 use crate::lock;
+use crate::nexus_endpoints::{self, NexusEndpoints};
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
 use crate::physical_queue::{PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
@@ -67,6 +68,7 @@ pub struct Engine {
     pub(crate) user_data_writer: crate::user_data_rpc::UserDataWriter,
     pub(crate) workers: Workers,
     pub(crate) worker_polls: WorkerPolls,
+    pub nexus_endpoints: Arc<NexusEndpoints>,
     stop: CancellationToken,
 }
 
@@ -76,10 +78,27 @@ impl Engine {
         config: Arc<Collection>,
         resolver: Arc<dyn ServiceResolver>,
     ) -> Arc<Self> {
+        let members = resolver.clone();
+        let table_key = nexus_endpoints::routing_key();
+        let local_host = services.local_host.clone();
+        let nexus_endpoints = NexusEndpoints::new(
+            &config,
+            services.nexus_endpoints.clone(),
+            services.cluster_id,
+            services.queues.time.clone(),
+            Box::new(move || {
+                let owner = resolver.lookup(&table_key).map_err(|e| {
+                    Error::unknown(format!(
+                        "cannot resolve Nexus endpoints partition owner: {e}"
+                    ))
+                })?;
+                Ok(owner.address() == local_host)
+            }),
+        );
         let limit = keys::MATCHING_MAX_LOADED_SINGLE_SESSION_QUEUES_GLOBAL.get(&config);
         let partitions = PartitionEngine::new(
             services.queues.namespaces.clone(),
-            move || resolver.member_count(),
+            move || members.member_count(),
             move || limit.get(),
         );
         let readiness = Readiness::new(
@@ -97,6 +116,7 @@ impl Engine {
         Arc::new(Self {
             workers,
             worker_polls: WorkerPolls::default(),
+            nexus_endpoints: Arc::new(nexus_endpoints),
             stop: CancellationToken::new(),
             user_data_writer,
             services,
@@ -120,6 +140,7 @@ impl Engine {
 
     pub async fn stop(&self) {
         self.stop.cancel();
+        self.nexus_endpoints.stop();
         self.partitions.shutdown();
         self.stopping.close();
         self.stopping.wait().await;
