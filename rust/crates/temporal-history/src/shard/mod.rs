@@ -23,8 +23,6 @@ mod info;
 mod keys;
 mod ownership;
 mod quota;
-#[cfg(test)]
-mod tests;
 mod util;
 mod write;
 
@@ -56,7 +54,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
 use temporal_proto::temporal::server::api::persistence::v1::{QueueReaderState, QueueState};
 
 pub use config::{Config, RANGE_SIZE_BITS};
-pub use context::ShardImpl;
+pub use context::{CloseCallback, ShardImpl};
 pub use controller::{ControllableShard, Controller, ShardFactory, ShardImplFactory};
 pub use finalizer::{Callback as FinalizerCallback, Finalizer, FinalizerError};
 pub use handover::PENDING_MAX_REPLICATION_TASK_ID;

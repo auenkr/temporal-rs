@@ -3,15 +3,38 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use async_trait::async_trait;
+use bytes::Bytes;
 use temporal_common::backoff::Retrier;
 use temporal_common::clock::RealTimeSource;
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::locks::PrioritySemaphore;
 use temporal_common::metrics::defs::names;
 use temporal_common::metrics::{defs, tags};
-use temporal_persistence::tasks::{Category, CategoryType};
+use temporal_common::quotas::RateLimiter;
+use temporal_namespace::Namespace;
+use temporal_persistence::manager::execution::{
+    ConflictResolveWorkflowExecutionRequest, CreateWorkflowExecutionRequest,
+    GetCurrentExecutionResponse, GetWorkflowExecutionResponse, SetWorkflowExecutionRequest,
+    UpdateWorkflowExecutionRequest,
+};
+use temporal_persistence::manager::history::{
+    AppendHistoryNodesRequest, AppendRawHistoryNodesRequest,
+};
+use temporal_persistence::manager::history_branch::new_history_branch;
+use temporal_persistence::tasks::{Category, CategoryType, Key};
+use temporal_persistence::types::{
+    GetHistoryTasksRequest, GetHistoryTasksResponse, WorkflowKeyRequest,
+};
 use temporal_persistence::{PersistenceError, Stored};
-use temporal_proto::temporal::server::api::persistence::v1::ShardInfo;
+use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::server::api::clock::v1::VectorClock;
+use temporal_proto::temporal::server::api::historyservice::v1::{
+    HandoverNamespaceInfo, ShardReplicationStatusPerCluster,
+};
+use temporal_proto::temporal::server::api::persistence::v1::{
+    QueueReaderState, QueueState, ShardInfo,
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -20,16 +43,20 @@ use super::handover::HandoverTracker;
 use super::keys::{TaskKeys, definitely_failed};
 use super::util::trim_shard_info;
 use super::{Engine, Finalizer, SCHEDULED_TASK_MIN_PRECISION, ShardServices, TaskMap, keys};
-use super::{ShardContext, is_shard_ownership_lost};
+use super::{
+    AddTasksRequest, DeleteWorkflowExecution, ShardContext, Written, WrittenConflictResolve,
+    WrittenUpdate, is_shard_ownership_lost,
+};
 use crate::constants::EMPTY_VERSION;
 use crate::error::{Error, Result};
-use crate::events::EventCache;
-use crate::tasks::{Task, TaskKind, WorkflowKey};
-use crate::time::{EPOCH, Time, ZERO, add, sub, time_value};
+use crate::events::{EventCache, EventKey};
+use crate::tasks::{DeleteStage, Task, TaskKind, WorkflowKey};
+use crate::time::{Duration, EPOCH, Time, ZERO, add, sub, time_value};
+use crate::workflow::mutable_state::Shard;
 
 /// Called when a shard finds that it must stop. Must not block. The receiver removes the shard and
 /// calls [`ShardImpl::finish_stop`].
-pub(super) type CloseCallback<S> = Arc<dyn Fn(Arc<S>) + Send + Sync>;
+pub type CloseCallback<S> = Arc<dyn Fn(Arc<S>) + Send + Sync>;
 
 /// The life of a shard. It only goes forward, except between `Acquiring` and `Acquired`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -144,9 +171,9 @@ impl ShardImpl {
         // The first update of the shard info comes soon, so that queues make progress even if
         // shards often move.
         let last_updated = add(
-            sub_duration(
+            add(
                 services.time_source.now(),
-                config.shard_update_min_interval.get(),
+                -config.shard_update_min_interval.get(),
             ),
             config.shard_first_update_interval.get(),
         );
@@ -614,10 +641,6 @@ impl ShardImpl {
     }
 }
 
-fn sub_duration(t: Time, d: crate::time::Duration) -> Time {
-    add(t, -d)
-}
-
 fn fake_task(category: Category, visibility_time: Time) -> Task {
     let kind = TaskKind::Fake {
         version: EMPTY_VERSION,
@@ -629,4 +652,321 @@ fn fake_task(category: Category, visibility_time: Time) -> Task {
 /// `ErrShardStatusUnknown`
 pub(super) fn status_unknown() -> Error {
     Error::unavailable("shard status unknown")
+}
+
+#[async_trait]
+impl ShardContext for ShardImpl {
+    fn shard_id(&self) -> i32 {
+        self.id
+    }
+
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn range_id(&self) -> i64 {
+        self.state().info.range_id
+    }
+
+    fn is_valid(&self) -> bool {
+        self.state().phase < Phase::Stopping
+    }
+
+    fn services(&self) -> &ShardServices {
+        &self.services
+    }
+
+    fn event_cache(&self) -> &Arc<EventCache> {
+        &self.event_cache
+    }
+
+    fn finalizer(&self) -> &Finalizer {
+        &self.finalizer
+    }
+
+    async fn engine(&self) -> Result<Arc<dyn Engine>> {
+        self.wait_for_engine().await
+    }
+
+    async fn assert_ownership(&self) -> Result<()> {
+        self.check_ownership().await
+    }
+
+    fn unload_for_ownership_lost(&self) {
+        let _ = self.transition(Request::Stop(StopReason::OwnershipLost));
+    }
+
+    async fn create_workflow_execution(
+        &self,
+        request: CreateWorkflowExecutionRequest<Task>,
+    ) -> Result<Written> {
+        self.create(request).await
+    }
+
+    async fn update_workflow_execution(
+        &self,
+        request: UpdateWorkflowExecutionRequest<Task>,
+    ) -> Result<WrittenUpdate> {
+        self.update(request).await
+    }
+
+    async fn conflict_resolve_workflow_execution(
+        &self,
+        request: ConflictResolveWorkflowExecutionRequest<Task>,
+    ) -> Result<WrittenConflictResolve> {
+        self.conflict_resolve(request).await
+    }
+
+    async fn set_workflow_execution(
+        &self,
+        request: SetWorkflowExecutionRequest<Task>,
+    ) -> Result<()> {
+        self.set(request).await
+    }
+
+    async fn add_tasks(&self, request: AddTasksRequest) -> Result<()> {
+        self.add(request).await
+    }
+
+    fn add_memory_task(&self, task: Task) -> Result<()> {
+        let engine = self.current_engine().ok_or_else(status_unknown)?;
+        engine.notify_new_tasks(&TaskMap::from([(task.category(), vec![task])]));
+        Ok(())
+    }
+
+    async fn delete_workflow_execution(
+        &self,
+        request: DeleteWorkflowExecution,
+        stage: &mut DeleteStage,
+    ) -> Result<()> {
+        self.delete(request, stage).await
+    }
+
+    async fn append_history_events(
+        &self,
+        namespace_id: &str,
+        request: AppendHistoryNodesRequest,
+    ) -> Result<usize> {
+        self.append_history(namespace_id, request).await
+    }
+
+    async fn append_raw_history_events(
+        &self,
+        request: AppendRawHistoryNodesRequest,
+    ) -> Result<usize> {
+        self.append_raw_history(request).await
+    }
+
+    async fn get_current_execution(
+        &self,
+        request: WorkflowKeyRequest,
+    ) -> Result<GetCurrentExecutionResponse> {
+        self.current_execution(request).await
+    }
+
+    async fn get_workflow_execution(
+        &self,
+        request: WorkflowKeyRequest,
+    ) -> Result<GetWorkflowExecutionResponse> {
+        self.workflow_execution(request).await
+    }
+
+    async fn get_history_tasks(
+        &self,
+        request: GetHistoryTasksRequest,
+    ) -> Result<GetHistoryTasksResponse> {
+        self.history_tasks(request).await
+    }
+
+    fn queue_exclusive_high_read_watermark(&self, category: Category) -> Key {
+        self.high_watermark(&mut self.state(), category)
+    }
+
+    fn queue_state(&self, category: Category) -> Option<QueueState> {
+        self.state().info.queue_states.get(&category.id).cloned()
+    }
+
+    async fn set_queue_state(
+        &self,
+        category: Category,
+        tasks_completed: usize,
+        queue: QueueState,
+    ) -> Result<()> {
+        self.update_info(tasks_completed, move |info| {
+            info.queue_states.insert(category.id, queue);
+        })
+        .await
+    }
+
+    async fn update_replication_queue_reader_state(
+        &self,
+        reader_id: i64,
+        reader: QueueReaderState,
+    ) -> Result<()> {
+        self.update_reader_state(reader_id, reader).await
+    }
+
+    fn replicator_dlq_ack_level(&self, source_cluster: &str) -> i64 {
+        let state = self.state();
+        let level = state.info.replication_dlq_ack_level.get(source_cluster);
+        level.copied().unwrap_or(-1)
+    }
+
+    async fn update_replicator_dlq_ack_level(
+        &self,
+        source_cluster: &str,
+        ack_level: i64,
+    ) -> Result<()> {
+        self.update_dlq_ack_level(source_cluster, ack_level).await
+    }
+
+    fn current_time(&self, cluster: &str) -> Time {
+        if cluster == self.services.clusters.current_cluster_name() {
+            return self.services.time_source.now();
+        }
+        let state = self.state();
+        let remote = state.remote_clusters.get(cluster);
+        remote.map_or(ZERO, |remote| remote.current_time)
+    }
+
+    fn set_current_time(&self, cluster: &str, time: Time) {
+        assert!(
+            cluster != self.services.clusters.current_cluster_name(),
+            "Cannot set current time for current cluster"
+        );
+        let mut state = self.state();
+        let remote = state.remote_clusters.entry(cluster.to_owned()).or_default();
+        remote.current_time = remote.current_time.max(time);
+    }
+
+    fn update_remote_cluster_info(&self, cluster: &str, ack_task_id: i64, ack_time: Time) {
+        self.set_acked(cluster, ack_task_id, ack_time);
+    }
+
+    fn update_remote_reader_info(
+        &self,
+        reader_id: i64,
+        ack_task_id: i64,
+        ack_time: Time,
+    ) -> Result<()> {
+        self.set_reader_acked(reader_id, ack_task_id, ack_time)
+    }
+
+    fn replication_status(
+        &self,
+        clusters: &[String],
+    ) -> (
+        HashMap<String, ShardReplicationStatusPerCluster>,
+        HashMap<String, HandoverNamespaceInfo>,
+    ) {
+        self.cluster_status(clusters)
+    }
+
+    fn update_handover_namespace(&self, namespace: &Namespace, deleted: bool) {
+        self.update_handover(namespace, deleted);
+    }
+
+    fn business_id_reuse_rate_limiter(
+        &self,
+        namespace: &str,
+        business_id: &str,
+        archetype_id: u32,
+    ) -> Option<Arc<dyn RateLimiter>> {
+        self.business_id_limiters.get(
+            &self.services.config,
+            namespace,
+            business_id,
+            archetype_id,
+        )
+    }
+}
+
+impl Shard for ShardImpl {
+    fn now(&self) -> Time {
+        self.services.time_source.now()
+    }
+
+    /// Fails with a retryable error if the range has too few IDs left. The shard takes a new one
+    /// in the background then, normally long before. Go waits for it here.
+    fn generate_task_ids(&self, count: usize) -> Result<Vec<i64>> {
+        let mut state = self.state();
+        self.check_acquired(&state)?;
+        match state.keys.generate_ids(count) {
+            Some(ids) => {
+                self.renew_early(&mut state);
+                Ok(ids)
+            }
+            None => {
+                self.renew_in_background(&mut state);
+                Err(status_unknown())
+            }
+        }
+    }
+
+    fn new_vector_clock(&self) -> Result<VectorClock> {
+        let clock = self.generate_task_ids(1)?[0];
+        Ok(self.vector_clock(clock))
+    }
+
+    fn current_vector_clock(&self) -> VectorClock {
+        let clock = self.state().keys.peek_id();
+        self.vector_clock(clock)
+    }
+
+    fn add_speculative_workflow_task_timeout_task(&self, task: Task) -> Result<()> {
+        self.add_memory_task(task)
+    }
+
+    fn cache_event(&self, workflow: &WorkflowKey, event: &HistoryEvent) {
+        let key = EventKey {
+            namespace_id: workflow.namespace_id.clone(),
+            workflow_id: workflow.workflow_id.clone(),
+            run_id: workflow.run_id.clone(),
+            event_id: event.event_id,
+            version: event.version,
+            shard_uuid: self.owner.clone(),
+        };
+        self.event_cache.put(key, Arc::new(event.clone()));
+    }
+
+    fn current_cluster_name(&self) -> String {
+        self.services.clusters.current_cluster_name().to_owned()
+    }
+
+    fn cluster_name_for_failover_version(&self, is_global: bool, version: i64) -> String {
+        self.services
+            .clusters
+            .cluster_name_for_failover_version(is_global, version)
+    }
+
+    fn is_version_from_same_cluster(&self, a: i64, b: i64) -> bool {
+        self.services.clusters.is_version_from_same_cluster(a, b)
+    }
+
+    fn new_history_branch(
+        &self,
+        workflow: &WorkflowKey,
+        _run_timeout: Duration,
+        _execution_timeout: Duration,
+        _retention: Duration,
+    ) -> Result<Bytes> {
+        // The SQL and Cassandra stores do not use the timeouts.
+        Ok(new_history_branch(workflow.run_id.as_str(), None, Vec::new()).into())
+    }
+
+    fn random(&self) -> f64 {
+        const BITS: u32 = 53;
+        let random = uuid::Uuid::new_v4().as_u128() & ((1 << BITS) - 1);
+        random as f64 / (1_u64 << BITS) as f64
+    }
+}
+
+impl ShardImpl {
+    fn vector_clock(&self, clock: i64) -> VectorClock {
+        VectorClock {
+            shard_id: self.id,
+            clock,
+            cluster_id: self.services.clusters.cluster_id(),
+        }
+    }
 }

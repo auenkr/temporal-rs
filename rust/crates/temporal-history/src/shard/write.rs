@@ -141,7 +141,7 @@ impl ShardImpl {
             .ok_or_else(|| self.closed_error().into())
     }
 
-    async fn acquire_io(&self) -> Result<Permit> {
+    pub(super) async fn acquire_io(&self) -> Result<Permit> {
         let priority = if current_caller().kind == caller_type::PREEMPTABLE {
             Priority::Low
         } else {
