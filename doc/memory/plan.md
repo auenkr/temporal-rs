@@ -38,9 +38,9 @@ A branch needs a complete green run of its own first. If main moved after that r
    independent: neither side changes a crate that the other side changes or depends on, directly or
    indirectly. Changes to `rust/Cargo.toml`, the toolchain, `.github/`, `evals/`, `temporal-proto` or
    `temporal-server` never count as independent. Changes under `doc/` always do. Exception: a workflow
-   file that tests only one component (`membership-interop.yml`, `persistence.yml`, `matching.yml`,
-   `common-compat.yml`, `validation.yml`) counts as part of the crates it tests. `ci.yml`, `evals.yml` and `lock.yml`
-   stay shared.
+   file that tests only one component (such as `persistence.yml`, `matching.yml`, `validation.yml` or
+   `searchattribute-compat.yml`) counts as part of the crates it tests, also when it is new.
+   `ci.yml`, `evals.yml`, `lock.yml` and `affected.yml` with its script stay shared.
 3. If `Cargo.lock` conflicts or changes, let the lock workflow regenerate it. If the two sides are
    independent (rule 2) and the new lock file only adds packages compared with main, land as soon as
    the lock workflow is green; the run on main checks the build. If it changes the version of a package
@@ -91,7 +91,7 @@ first item whose dependencies are met. If none is ready, split a running milesto
      Until this is on main, Rust cannot load runs that Go created, so nothing can be interchanged.
    - queue processing (`service/history/queues`) and the executors, after the shared startup: M2
 2. History: compare mutable state with Go on generated event sequences: M6, before the engine
-3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework in M6
+3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework
 4. M7 worker: evaluate the Rust SDK for system workflows and replay of Go histories, then port them
 5. M8 tools: schema tools and `tdbg`
 6. History: NDC and replication, then multi-cluster evals
