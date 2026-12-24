@@ -77,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let specs = Arc::new(SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 0));
     let mut registry = Registry::new();
+    temporal_worker::deployment::workflow::register(&mut registry, || 2);
     register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
 
     if env::args().nth(1).as_deref() == Some("--replay") {
