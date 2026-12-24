@@ -159,7 +159,7 @@ impl MutableState {
             upsert_chasm_nodes: if self.new_chasm_root.is_some() {
                 self.chasm_nodes.clone()
             } else {
-                self.callback_updates
+                self.chasm_updates
                     .iter()
                     .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
                     .collect()
@@ -219,7 +219,7 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        if self.callback_updates.is_empty() && !self.callback_workflow_task {
+        if self.chasm_updates.is_empty() && !self.callback_workflow_task {
             self.check_chasm_write()?;
         }
         self.persist_new_chasm_root();
@@ -568,7 +568,7 @@ impl MutableState {
     /// Makes the state equal to one that was loaded after the transaction.
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
-        self.callback_updates.clear();
+        self.chasm_updates.clear();
         self.callback_workflow_task = false;
         self.callback_regeneration = false;
         self.pending.clear_changes();

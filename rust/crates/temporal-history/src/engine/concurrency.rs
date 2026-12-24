@@ -1,0 +1,77 @@
+//! Limiter executions have their own archetype and no workflow history events.
+use super::*;
+use temporal_chasm::concurrency::{self, archetype};
+use temporal_dynamicconfig::keys::flow_control;
+use temporal_persistence::{PersistenceError, Stored, types::{CreateWorkflowMode, WorkflowKeyRequest}};
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::{
+    ConcurrencyServiceBatchRequest as Batch, ConcurrencyServiceBatchResponse as Response, ConcurrencyState,
+};
+
+impl WorkflowApi {
+    async fn lock_limiter(&self, namespace: &str, key: &str, create: bool) -> Result<(Lease, Lease, Write)> {
+        validate_namespace(namespace)?;
+        let shard = self.shard()?;
+        let ns = shard.services().namespaces.by_id(namespace).await?;
+        let cluster = shard.current_cluster_name();
+        if !ns.is_active_in(&cluster) {
+            return Err(ServiceError::namespace_not_active(ns.name(), &cluster, ns.active_cluster_name()).into());
+        }
+        let current = WorkflowKey::new(namespace, key, "");
+        let pointer = self.cache.acquire(current, archetype(), Priority::High).await?;
+        let request = WorkflowKeyRequest {
+            namespace_id: namespace.to_owned(),
+            workflow_id: key.to_owned(),
+            run_id: String::new(),
+            archetype_id: archetype(),
+            shard_id: shard.shard_id(),
+        };
+        let settings = (self.settings)(namespace);
+        match shard.get_current_execution(request).await {
+            Ok(current) => {
+                let key = WorkflowKey::new(namespace, key, &current.run_id);
+                let lease = self.cache.acquire(key, archetype(), Priority::High).await?
+                    .load_ready(shard, settings).await?;
+                Ok((pointer, lease, Write::Update(UpdateWorkflowMode::UpdateCurrent)))
+            }
+            Err(Error::Persistence(PersistenceError::NotFound(_))) if create => {
+                let run = uuid::Uuid::new_v4().to_string();
+                let state = MutableState::new(shard.clone(), settings, ns, key, &run, shard.now());
+                let mut lease = self.cache.acquire(state.workflow_key(), archetype(), Priority::High).await?;
+                lease.install(state)?;
+                Ok((pointer, lease, Write::Create {
+                    mode: CreateWorkflowMode::BrandNew,
+                    previous_run_id: String::new(),
+                    previous_last_write_version: 0,
+                    check_run_already_exists: false,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn limiter_batch(&self, request: &Batch) -> Result<Response> {
+        let shard = self.shard()?;
+        let (pointer, mut lease, write) = self.lock_limiter(&request.namespace_id, &request.key, !request.reserve_slots.is_empty()).await?;
+        let state = lease.state().expect("loaded limiter");
+        let mut limiter = if matches!(write, Write::Create { .. }) {
+            Stored::new(concurrency::initial(request))
+        } else {
+            state.limiter()?
+        };
+        let timeout = flow_control::RESERVE_TIMEOUT.get(&self.dynamic).get();
+        let response = concurrency::apply(&mut limiter, request, state.now(), timeout);
+        state.store_limiter(&limiter)?;
+        lease.persist(shard.as_ref(), write, TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+        pointer.release()?;
+        Ok(response)
+    }
+
+    pub(crate) async fn read_limiter(&self, namespace: &str, key: &str) -> Result<(Stored<ConcurrencyState>, i64)> {
+        let (pointer, mut lease, _) = self.lock_limiter(namespace, key, false).await?;
+        let state = lease.state().expect("loaded limiter");
+        let result = (state.limiter()?, state.now().timestamp());
+        lease.release()?;
+        pointer.release()?;
+        Ok(result)
+    }
+}

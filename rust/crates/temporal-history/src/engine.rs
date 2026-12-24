@@ -4,6 +4,7 @@ mod activity;
 pub(crate) mod background;
 pub mod callback;
 pub mod child;
+pub(crate) mod concurrency;
 mod continuation;
 mod delete;
 pub mod external;
