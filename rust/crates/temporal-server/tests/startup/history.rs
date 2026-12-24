@@ -80,8 +80,14 @@ impl Service for RunningHistory {
 
 /// Use a second connection to read a mixed write, just as a queue reader would.
 async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactory) {
-    let key = WorkflowKey::new(SYSTEM_NAMESPACE_ID, "history-round-trip", uuid::Uuid::new_v4().to_string());
-    let shard = controller.shard_of_workflow(&key.namespace_id, &key.workflow_id).unwrap();
+    let key = WorkflowKey::new(
+        SYSTEM_NAMESPACE_ID,
+        "history-round-trip",
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let shard = controller
+        .shard_of_workflow(&key.namespace_id, &key.workflow_id)
+        .unwrap();
     let transfer = TaskKind::Workflow {
         task_queue: "history-round-trip".into(),
         scheduled_event_id: 2,
@@ -94,12 +100,15 @@ async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactor
         let task = Task::new(key.clone(), ZERO, kind);
         tasks.insert(task.category(), vec![task]);
     }
-    shard.add_tasks(AddTasksRequest {
-        namespace_id: key.namespace_id.clone(),
-        workflow_id: key.workflow_id.clone(),
-        archetype_id: 0,
-        tasks,
-    }).await.unwrap();
+    shard
+        .add_tasks(AddTasksRequest {
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            archetype_id: 0,
+            tasks,
+        })
+        .await
+        .unwrap();
 
     let reader = managers.execution_manager().unwrap();
     let immediate_end = shard.queue_exclusive_high_read_watermark(Category::TRANSFER);
@@ -108,21 +117,27 @@ async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactor
         (Category::TRANSFER, transfer, immediate_end),
         (Category::TIMER, timer, timer_end),
     ] {
-        let result = reader.get_history_tasks(&GetHistoryTasksRequest {
-            shard_id: shard.shard_id(),
-            task_category: category,
-            inclusive_min_task_key: Key::MIN,
-            exclusive_max_task_key: end,
-            batch_size: 10,
-            next_page_token: Vec::new(),
-        }).await.unwrap();
+        let result = reader
+            .get_history_tasks(&GetHistoryTasksRequest {
+                shard_id: shard.shard_id(),
+                task_category: category,
+                inclusive_min_task_key: Key::MIN,
+                exclusive_max_task_key: end,
+                batch_size: 10,
+                next_page_token: Vec::new(),
+            })
+            .await
+            .unwrap();
         assert_eq!(result.tasks.len(), 1);
         let row = &result.tasks[0];
         let task = serialization::deserialize(category, &row.blob).unwrap();
         assert_eq!(task.workflow_key, key);
         assert_eq!(task.kind, expected);
         assert_eq!(task.key(), row.key);
-        assert_eq!(task.task_id >> temporal_history::shard::RANGE_SIZE_BITS, shard.range_id());
+        assert_eq!(
+            task.task_id >> temporal_history::shard::RANGE_SIZE_BITS,
+            shard.range_id()
+        );
     }
 }
 
