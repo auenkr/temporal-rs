@@ -150,3 +150,7 @@ Not ported:
 - Network tests start with `let _limit = limit::seconds(n);` (`temporal-tchannel/tests/limit/`), which ends the test
   process with a message when a test hangs. When a test plays the peer by hand, wait first for the side that can
   report an error: a TChannel test once hung waiting for a frame after the call that should have sent it had failed.
+
+In 51504896910 the frontend knew about the Rust history join while Go
+history still reported the original three members. Use the bounded
+convergence wait for full four-member JSON equality including checksum.
