@@ -4,6 +4,11 @@
 
 mod activities;
 mod batch;
+mod standalone;
+use temporal_proto::temporal::server::chasm::lib::{
+    activity::proto::v1::activity_service_server::ActivityService,
+    nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
+};
 mod build_ids;
 mod executions;
 mod histories;
@@ -57,6 +62,7 @@ pub use self::visibility::Stores;
 use crate::{chain::RequestInfo, errors};
 
 struct Limits {
+    nexus_reason: Property<i64, Namespace>,
     batch_targets: Property<i64, Namespace>,
     batch_memo_limit: Property<i64, Namespace>,
     omit_targets: Property<bool, Global>,
@@ -103,6 +109,8 @@ pub struct Services {
 }
 
 pub struct WorkflowHandler {
+    activity_client: Option<Arc<dyn ActivityService>>,
+    nexus_client: Option<Arc<dyn NexusOperationService>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     registry: Arc<Registry>,
     current_cluster: String,
@@ -200,6 +208,8 @@ impl WorkflowHandler {
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
+            activity_client: None,
+            nexus_client: None,
             namespaces: None,
             callbacks: callbacks::Validator::new(
                 callback_limits,
@@ -221,6 +231,7 @@ impl WorkflowHandler {
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
+                nexus_reason: keys::nexus_operation::MAX_REASON_LENGTH.get(config),
                 batch_targets: keys::FRONTEND_MAX_EXECUTION_COUNT_BATCH_OPERATION_PER_NAMESPACE
                     .get(config),
                 batch_memo_limit: keys::MEMO_SIZE_LIMIT_ERROR.get(config),
@@ -347,6 +358,16 @@ macro_rules! handlers {
 }
 
 handlers! {
+    list_activity_executions: ListActivityExecutionsRequest => ListActivityExecutionsResponse,
+    list_nexus_operation_executions: ListNexusOperationExecutionsRequest => ListNexusOperationExecutionsResponse,
+    count_activity_executions: CountActivityExecutionsRequest => CountActivityExecutionsResponse,
+    count_nexus_operation_executions: CountNexusOperationExecutionsRequest => CountNexusOperationExecutionsResponse,
+    request_cancel_activity_execution: RequestCancelActivityExecutionRequest => RequestCancelActivityExecutionResponse,
+    request_cancel_nexus_operation_execution: RequestCancelNexusOperationExecutionRequest => RequestCancelNexusOperationExecutionResponse,
+    terminate_activity_execution: TerminateActivityExecutionRequest => TerminateActivityExecutionResponse,
+    terminate_nexus_operation_execution: TerminateNexusOperationExecutionRequest => TerminateNexusOperationExecutionResponse,
+    delete_activity_execution: DeleteActivityExecutionRequest => DeleteActivityExecutionResponse,
+    delete_nexus_operation_execution: DeleteNexusOperationExecutionRequest => DeleteNexusOperationExecutionResponse,
     stop_batch_operation: StopBatchOperationRequest => StopBatchOperationResponse,
     describe_batch_operation: DescribeBatchOperationRequest => DescribeBatchOperationResponse,
     list_batch_operations: ListBatchOperationsRequest => ListBatchOperationsResponse,

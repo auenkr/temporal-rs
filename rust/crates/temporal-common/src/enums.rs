@@ -81,6 +81,8 @@ macro_rules! go_enums {
 }
 
 go_enums! {
+    api::ActivityExecutionStatus => "ACTIVITY_EXECUTION_STATUS_",
+    api::NexusOperationExecutionStatus => "NEXUS_OPERATION_EXECUTION_STATUS_",
     api::ArchivalState => "ARCHIVAL_STATE_",
     api::CommandType => "COMMAND_TYPE_",
     api::ContinueAsNewInitiator => "CONTINUE_AS_NEW_INITIATOR_",

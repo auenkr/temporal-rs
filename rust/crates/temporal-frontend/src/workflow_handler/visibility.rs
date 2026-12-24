@@ -49,7 +49,7 @@ impl Settings {
         }
     }
 
-    fn page_size(&self, namespace: &str, requested: i32) -> i32 {
+    pub(super) fn page_size(&self, namespace: &str, requested: i32) -> i32 {
         // Go truncates the setting in the same way.
         let max = self.max_page_size.value(namespace) as i32;
         if requested <= 0 || requested > max {

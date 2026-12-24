@@ -267,20 +267,20 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | DescribeNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
 | PollActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
 | PollNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
-| ListActivityExecutions | no | GET `/namespaces/{namespace}/activities` |
-| ListNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operations` |
-| CountActivityExecutions | no | GET `/namespaces/{namespace}/activity-count` |
-| CountNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operation-count` |
-| RequestCancelActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/cancel` |
-| RequestCancelNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
-| TerminateActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
-| DeleteActivityExecution | no |  |
+| ListActivityExecutions | partial | GET `/namespaces/{namespace}/activities` |
+| ListNexusOperationExecutions | partial | GET `/namespaces/{namespace}/nexus-operations` |
+| CountActivityExecutions | partial | GET `/namespaces/{namespace}/activity-count` |
+| CountNexusOperationExecutions | partial | GET `/namespaces/{namespace}/nexus-operation-count` |
+| RequestCancelActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/cancel` |
+| RequestCancelNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
+| TerminateActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
+| DeleteActivityExecution | partial |  |
 | PauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
 | ResetActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
 | UnpauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
 | UpdateActivityExecutionOptions | no | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
-| TerminateNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
-| DeleteNexusOperationExecution | no |  |
+| TerminateNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
+| DeleteNexusOperationExecution | partial |  |
 | PollWorkflowExecutionTimeSkipping | yes | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
 
 ### OperatorService (15 RPCs, 12 HTTP bindings)
@@ -501,3 +501,21 @@ unrelated CHASM changes inherited by the prototype. The follow-up Operator
 and local UpdateNamespace changes are separate. Evals 51515880627 passed
 all 14 scenarios for that follow-up on e94569a, including the additional
 metadata and alias checks. Neither result establishes a pass for a new SHA.
+
+### Standalone batch targets
+
+The follow-up branch wires ten more WorkflowService RPCs (81/123 explicit
+handlers). SQL count/list use FarmHash Fingerprint32 of activity.activity
+or nexusoperation.operation, with namespace-scoped CHASM queries. Map
+ActivityId and OperationId to WorkflowId, and ExecutionStatus to
+TemporalLowCardinalityKeyword01. The Go libraries use TemporalKeyword01
+for ActivityType or Endpoint, then 02 through 04 for Service, Operation
+and RequestId. Activity also overrides TaskQueue and ExecutionTime.
+
+RequestCancel, Terminate and Delete send the frontend request and namespace
+ID to the CHASM services on the owning History shard. They reuse the same
+routing, connection pool, retry and metrics layers as workflow operations.
+The Activity gate and Nexus gate (also requires CHASM) are independent.
+Standalone start, describe and poll are still unavailable on Rust. The
+namespace swap fixture therefore creates real targets on Go before
+checking filtered, paginated reads and mutations through Rust.

@@ -56,7 +56,7 @@ pub async fn workflow_handler(
             mappers: mappers.clone(),
         },
         namespaces: shared.namespaces.clone(),
-        chasm,
+        chasm: Arc::new(StandaloneRegistry(chasm)),
         custom_store: None,
         metrics: shared.metrics.clone(),
     };
@@ -85,7 +85,7 @@ pub async fn workflow_handler(
         .plugin_name
         .clone();
     let services = Services {
-        history,
+        history:history.clone(),
         matching_routes: Some(Arc::new(Routes(matching.clone()))),
         matching,
         worker_states,
@@ -103,5 +103,50 @@ pub async fn workflow_handler(
         http_enabled,
         translator,
         shared.metrics.clone(),
-    ))
+    ).with_standalone(history.clone(),history))
+}
+
+// Resolve public standalone query names to the same preallocated columns
+// registered by go/chasm/lib/{activity,nexusoperation}/library.go.
+use temporal_common::farm;
+use temporal_persistence_visibility::query::ChasmMapper;
+use temporal_proto::temporal::api::enums::v1::IndexedValueType;
+use temporal_searchattribute::TypeMap;
+
+struct StandaloneRegistry(Arc<dyn ChasmRegistry>);
+
+struct Fields {
+    mapping: &'static [(&'static str,&'static str)],
+    types:TypeMap,
+    overrides:TypeMap,
+}
+const ACTIVITY:&[(&str,&str)] = &[("ActivityId","WorkflowId"),("ActivityType","TemporalKeyword01"),("ExecutionStatus","TemporalLowCardinalityKeyword01"),("ExecutionTime","ExecutionTime"),("TaskQueue","TaskQueue")];
+const NEXUS:&[(&str,&str)] = &[("OperationId","WorkflowId"),("Endpoint","TemporalKeyword01"),("Service","TemporalKeyword02"),("Operation","TemporalKeyword03"),("RequestId","TemporalKeyword04"),("ExecutionStatus","TemporalLowCardinalityKeyword01")];
+
+impl ChasmRegistry for StandaloneRegistry {
+    fn mapper(&self,id:u32)->Option<Arc<dyn ChasmMapper>> {
+        let mut overrides = TypeMap::new();
+        let mapping = if id == farm::fingerprint32(b"activity.activity") {
+            overrides.insert("ExecutionTime".into(),IndexedValueType::Datetime);
+            overrides.insert("TaskQueue".into(),IndexedValueType::Keyword);
+            ACTIVITY
+        } else if id == farm::fingerprint32(b"nexusoperation.operation") {
+            NEXUS
+        } else {
+            return self.0.mapper(id);
+        };
+        let types = mapping.iter().map(|&(_,field)| (field.into(),overrides.get(field).copied().unwrap_or(IndexedValueType::Keyword))).collect();
+        Some(Arc::new(Fields { mapping,types,overrides }))
+    }
+}
+
+impl ChasmMapper for Fields {
+    fn field(&self,alias:&str)->Option<String> {
+        self.mapping.iter().find(|(a,_)|*a==alias).map(|(_,f)|(*f).to_owned())
+    }
+    fn alias(&self,field:&str)->Option<String> {
+        self.mapping.iter().find(|(_,f)|*f==field).map(|(a,_)|(*a).to_owned())
+    }
+    fn type_map(&self)->&TypeMap { &self.types }
+    fn overridden_system_fields(&self)->&TypeMap { &self.overrides }
 }
