@@ -1,4 +1,4 @@
-name: Namespace frontend interoperability
+name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
   push:
@@ -6,6 +6,9 @@ on:
     paths:
       - .github/workflows/namespace-smoke.yml
       - evals/cmd/evals/namespace.go
+      - evals/cmd/evals/workflow_smoke.go
+      - rust/crates/temporal-server/src/services/frontend/**
+      - rust/crates/temporal-frontend/src/workflow_handler/**
       - evals/internal/cluster/cluster.go
       - rust/crates/temporal-frontend/src/namespace_handler*
       - rust/crates/temporal-frontend/src/namespace_handler/**
@@ -70,7 +73,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Build the single-cluster Rust namespace frontend
+      - name: Build the single-cluster Rust frontend
         working-directory: rust
         run: cargo build --locked -p temporal-server --example namespace_frontend
       - name: Install the schema

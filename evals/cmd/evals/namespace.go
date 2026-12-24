@@ -10,6 +10,9 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"google.golang.org/protobuf/proto"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
@@ -40,6 +43,8 @@ func namespaceSmoke() (err error) {
 	defer func() { err = errors.Join(err, c.Stop()) }()
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
 	var goID, rustID string
+	var execution *commonpb.WorkflowExecution
+	var rustHistory *historypb.History
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
 			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
@@ -84,6 +89,11 @@ func namespaceSmoke() (err error) {
 				*id = info.GetId()
 			}
 			if i == 1 {
+				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
+				if err != nil {
+					return err
+				}
+				fmt.Println("Rust frontend started, polled, completed and read the workflow")
 				seen := map[string]bool{}
 				req := &workflowservice.ListNamespacesRequest{PageSize: 1}
 				for {
@@ -108,6 +118,16 @@ func namespaceSmoke() (err error) {
 				}
 				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
 				return err
+			}
+			if i == 2 {
+				goHistory, err := smokeHistory(ctx, client, rustName, execution)
+				if err != nil {
+					return err
+				}
+				if !proto.Equal(goHistory, rustHistory) {
+					return fmt.Errorf("Go and Rust returned different workflow histories")
+				}
+				fmt.Println("Go frontend returned the same five history events")
 			}
 			return nil
 		}()

@@ -388,3 +388,15 @@ then returns to Go. The example uses the server startup, auth chain and SQL
 namespace handler. Only local namespace operations are exposed. The fixture
 checks all four health services during the Rust phase and Go AdminService
 membership before and after it. It does not establish full frontend support.
+
+### Workflow round trip
+
+On worker/m5-workflow the frontend fixture uses WorkflowHandler, with M1
+ClientFactory history and matching clients, SQL visibility, and the namespace
+registry for queue routing and search attributes. The harness creates an
+isolated normal task queue, starts a workflow, polls with a deadline, sends a
+completion command using the returned token, and reads all five expected
+events. After the Go frontend replaces Rust, the harness compares both complete
+histories using proto.Equal. The same Go history, matching and worker processes
+stay up throughout. CHASM worker state, remote clusters and archival are outside
+the fixture.
