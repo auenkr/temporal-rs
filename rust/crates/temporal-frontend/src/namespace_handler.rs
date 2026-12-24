@@ -4,6 +4,7 @@
 //! Go reports the changes as wide events too, which are not ported.
 
 mod transport;
+pub(crate) mod rules;
 mod update;
 pub(crate) use update::ALLOCATED;
 

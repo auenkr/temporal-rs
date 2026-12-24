@@ -165,6 +165,16 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		response, err := svc.ValidateWorkerDeploymentVersionComputeConfig(ctx, validate)
 		add("validate compute "+validate.String(), response, err)
 	}
+	createdRule, err := svc.CreateWorkflowRule(ctx, &workflowservice.CreateWorkflowRuleRequest{Namespace: ns})
+	add("create rule without spec", createdRule, err)
+	describedRule, err := svc.DescribeWorkflowRule(ctx, &workflowservice.DescribeWorkflowRuleRequest{Namespace: ns, RuleId: "missing"})
+	add("describe missing rule", describedRule, err)
+	deletedRule, err := svc.DeleteWorkflowRule(ctx, &workflowservice.DeleteWorkflowRuleRequest{Namespace: ns, RuleId: "missing"})
+	add("delete missing rule", deletedRule, err)
+	rules, err := svc.ListWorkflowRules(ctx, &workflowservice.ListWorkflowRulesRequest{Namespace: ns})
+	add("list workflow rules", rules, err)
+	trigger, err := svc.TriggerWorkflowRule(ctx, &workflowservice.TriggerWorkflowRuleRequest{Namespace: ns})
+	add("trigger workflow rule", trigger, err)
 	metadata, err := svc.UpdateWorkerDeploymentVersionMetadata(ctx, &workflowservice.UpdateWorkerDeploymentVersionMetadataRequest{Namespace: ns})
 	add("empty deployment metadata update", metadata, err)
 	for _, identity := range []string{"", "operator"} {

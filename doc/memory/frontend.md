@@ -665,3 +665,12 @@ starts a 30-second validation workflow on temporal-sys-per-ns-tq and polls
 close events for up to 35 seconds. Its scaling group updates are JSON with
 snake_case keys. Compare empty, removal, missing version and disabled cases.
 The success path on an enabled controller still needs integration coverage.
+
+Workflow rules use namespace metadata, not the cached registry. Read the
+notification version before the namespace, then write config_version + 1.
+At capacity Go evicts at most one rule with the earliest expiration strictly
+before now. TriggerWorkflowRule is unconditionally unsupported in the pin.
+The other four methods default to disabled. Go records force_scan and the
+request ID only in its wide event, which the Rust namespace handler lacks.
+The swap comparison checks the default gate. Enabled CRUD still needs an
+integration fixture. ListArchivedWorkflowExecutions needs the archiver.

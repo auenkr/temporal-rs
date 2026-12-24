@@ -59,3 +59,53 @@ impl WorkflowHandler {
         Ok(DeprecateNamespaceResponse::default())
     }
 }
+
+impl WorkflowHandler {
+    fn check_rule(&self, namespace: &str, method: &str, id: Option<&str>) -> Result<(), ServiceError> {
+        if !self.limits.workflow_rules.value(namespace) {
+            return Err(ServiceError::unimplemented(format!("method {method} not supported")));
+        }
+        if id == Some("") {
+            return Err(ServiceError::invalid_argument("Workflow Rule ID is not set."));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn create_workflow_rule(&self, _: Context, request: CreateWorkflowRuleRequest) -> Result<CreateWorkflowRuleResponse, Status> {
+        self.check_rule(&request.namespace, "CreateWorkflowRule", request.spec.as_ref().map(|s| s.id.as_str()))?;
+        let spec = request.spec.ok_or_else(|| ServiceError::invalid_argument("Rule Specification is not set."))?;
+        if self.is_too_long(&spec.id) {
+            return Err(ServiceError::invalid_argument("Workflow Rule Id length exceeds limit.").into());
+        }
+        let id = spec.id.clone();
+        let rule = temporal_proto::temporal::api::rules::v1::WorkflowRule {
+            spec: Some(spec), created_by_identity: request.identity, description: request.description, create_time: None,
+        };
+        let max = self.limits.max_rules.value(&request.namespace);
+        let rule = self.namespaces()?.create_rule(&request.namespace, id, rule, max).await?;
+        Ok(CreateWorkflowRuleResponse { rule: Some(rule), job_id: String::new() })
+    }
+
+    pub(super) async fn describe_workflow_rule(&self, _: Context, request: DescribeWorkflowRuleRequest) -> Result<DescribeWorkflowRuleResponse, Status> {
+        self.check_rule(&request.namespace, "DescribeWorkflowRule", Some(&request.rule_id))?;
+        let mut rules = self.namespaces()?.rules(&request.namespace).await?;
+        let rule = rules.remove(&request.rule_id).ok_or_else(crate::namespace_handler::rules::missing_rule)?;
+        Ok(DescribeWorkflowRuleResponse { rule: Some(rule) })
+    }
+
+    pub(super) async fn delete_workflow_rule(&self, _: Context, request: DeleteWorkflowRuleRequest) -> Result<DeleteWorkflowRuleResponse, Status> {
+        self.check_rule(&request.namespace, "DeleteWorkflowRule", Some(&request.rule_id))?;
+        self.namespaces()?.delete_rule(&request.namespace, &request.rule_id).await?;
+        Ok(DeleteWorkflowRuleResponse {})
+    }
+
+    pub(super) async fn list_workflow_rules(&self, _: Context, request: ListWorkflowRulesRequest) -> Result<ListWorkflowRulesResponse, Status> {
+        self.check_rule(&request.namespace, "ListWorkflowRules", None)?;
+        let rules = self.namespaces()?.rules(&request.namespace).await?;
+        Ok(ListWorkflowRulesResponse { rules: rules.into_values().collect(), ..Default::default() })
+    }
+
+    pub(super) async fn trigger_workflow_rule(&self, _: Context, _: TriggerWorkflowRuleRequest) -> Result<TriggerWorkflowRuleResponse, Status> {
+        Err(ServiceError::unimplemented("method TriggerWorkflowRule not supported").into())
+    }
+}
