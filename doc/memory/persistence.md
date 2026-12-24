@@ -21,8 +21,10 @@ modes described under [Tests](#tests).
 | Nexus endpoints | tested | tested | tested | not ported |
 | Visibility | not ported | not ported | not ported | not applicable |
 
-Not ported: the manager layer (serialization, history branches, size limits, retry, rate limit, metric
-and health wrappers), all visibility stores including Elasticsearch, Cassandra.
+The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported but not tested
+yet.
+
+Not ported: all visibility stores including Elasticsearch, Cassandra.
 
 ## Design
 
@@ -36,6 +38,93 @@ and health wrappers), all visibility stores including Elasticsearch, Cassandra.
   the same rows. Check them against Go when changing a statement.
 - `queue_v2` metadata is a protobuf that the store itself modifies. If it contains unknown fields the
   store refuses to rewrite it.
+
+## Managers
+
+- Each manager is a struct over `Arc<dyn XStore>`. Every operation goes through `Calls::run`, which retries
+  (50 ms, factor 2, 2 attempts, on `Unavailable` and `DataLoss`) and calls the `Interceptor`.
+- `ClientInterceptor` has Go's rate limits, metrics and health signals. It takes the caller from
+  `temporal_common::headers::scope`, so run requests in their scope, and start tasks with `scope::spawn`.
+- A call that is dropped before it ends (timeout, cancellation) is recorded as `context.Canceled` and
+  counts as unhealthy. Go distinguishes a passed deadline; a dropped future cannot.
+- Latency quantiles are exact, Go estimates them with t-digests.
+- Tasks are passed in and out serialized (`HistoryTasks`): the history service owns the task types.
+- Errors convert to `ServiceError` with `From`. Types of Go's persistence package become `Unknown`, as in
+  Go. The history service must convert those first, like `convertError` in `go/service/history/handler.go`.
+- `NamespaceReplicationQueue::publish_to_dlq` returns the real message ID. Go returns 1 for the first
+  message, whose ID is 0, and passes the real one through the context.
+- `DlqMetricsEmitter` takes a closure that tells whether this host owns the key `"1"` in the history ring,
+  so that this crate does not depend on membership. The history service must run it.
+- `ManagerFactory::new` takes the metrics handler as its fifth argument; the replication queue gauges use it.
+- `serialization::count_conflicts_in` must be called once at startup, with the server's metrics handler.
+- The visibility manager trait is in its own crate, `temporal-persistence-visibility-manager`, without
+  implementations, to avoid a dependency cycle with search attributes.
+
+### Unknown fields
+
+prost drops fields that it does not know; Go keeps them. Whatever is read to be written back must stay in
+`Stored<T>`, which puts them back in `to_blob`.
+
+- Never write back the result of `into_message()` or `decode()`: it erases what a newer server wrote.
+- Unknown fields of a singular message or map value stay with the field or key, also if it was replaced.
+- In repeated fields the unknown fields follow the element, see below. A change that cannot be attributed
+  makes `to_blob` fail with `UnknownFieldsConflict`.
+- `Stored::encoded_len()` counts unknown fields, like `proto.Size`. `Message::encoded_len` does not.
+- JSON blobs must be canonical protobuf JSON without unknown fields. `TEMPORAL_TEST_DATA_ENCODING` is not
+  supported.
+- prost omits default keys and values in map entries and Go writes them, so sizes can differ by a few bytes.
+
+#### Elements of repeated fields
+
+`IDENTITIES` in `serialization/unknown.rs` lists the element type of every repeated message field in a
+persisted record; a unit test fails if a new one is missing. Unchanged elements are matched first, in any
+order. Then, by type:
+
+| Elements | How Go changes them | If changed in Rust |
+|---|---|---|
+| `VersionHistoryItem` | the last one grows with every event; new ones are appended | found by version |
+| `VersionHistory` | items change, histories are appended | found by branch token |
+| `VersionedTransition` | the last one is replaced in every transaction; the list moves between `transition_history` and `previous_transition_history` | found by failover version, also in the other field |
+| `StateMachineTimerGroup` | tasks and `scheduled` change | found by deadline |
+| CHASM `Task` | `physical_task_status` changes, invalid ones are removed | found by versioned transition and offset |
+| `SubqueueInfo` | ack levels and counts change constantly | found by key |
+| `CompatibleVersionSet`, `BuildId` | state and default time change, sets are merged | found by first set ID, by ID |
+| `AssignmentRule`, `RedirectRule` | only `delete_timestamp` changes | found by rule and creation time |
+| `DeploymentVersionData` | routing changes | found by version |
+| `ResetPointInfo` | `expire_time` is set, old ones are dropped | found by run, build ID and checksum |
+| queue scopes, ranges, predicates and groups, fairness key counts | built again for every write | dropped, as in Go |
+| branch ancestors, tombstones, limiter references, failover history, payloads, links, and the rest | never changed in place, only added and removed | dropped with the old element |
+
+- A removed element takes its unknown fields with it. Added elements have none.
+- `UnknownFieldsConflict` remains for two cases: several changed elements have the key of the old one, or the
+  type has no entry in `IDENTITIES`. No current Go code path is known to cause the first.
+- The error is logged with message type and field path and counted in `persistence_unknown_fields_conflicts`
+  (not a Go metric). Servers must call `serialization::count_conflicts_in(handler)` once at startup.
+- Managers do not retry it, and as a `ServiceError` it is `FailedPrecondition`, which clients do not retry.
+  Queue executors in the history service must treat it as terminal (DLQ), or they repeat the task forever.
+
+### Conditional updates
+
+- Namespace: call `get_metadata()` first, then `get_namespace`, and pass the version from `get_metadata()` as
+  `notification_version` to `update_namespace`. The version in the namespace's own row is that of its last
+  change and is not the expected version. A conflict is reported as `Unavailable`, as in Go.
+- Cluster metadata: `save_cluster_metadata` takes the version that was read, and returns false if an
+  immutable field would change.
+- Nexus endpoints: a version conflict that leaves the transaction is `Unavailable`.
+- Workflows: `db_record_version` is the version read plus one; `range_id` is that of the shard. The history
+  size in the request is increased only if the write succeeds.
+
+### Namespace and cluster metadata for `temporal-namespace`
+
+| Trait method | Manager call |
+|---|---|
+| `get_namespace(lookup)` | `MetadataManager::get_namespace`, with exactly one of `id` and `name`; a missing row is `NamespaceNotFound` |
+| `list_namespaces(size, token)` | `MetadataManager::list_namespaces(&PageRequest, true)`; the token is empty after the last page |
+| `list_cluster_metadata` | `ClusterMetadataManager::list_cluster_metadata(&PageRequest)` |
+
+Convert errors with `ServiceError::from`. Only a missing row (`PersistenceError::NamespaceNotFound`) becomes
+`NamespaceNotFound`; every other failure keeps its own kind. Never map more to it: the registry remembers
+"not found", and mutable state chooses a retention by it. The test is in `manager/metadata.rs`.
 
 ## Differences from Go
 
@@ -54,6 +143,9 @@ Behaviour that differs on purpose:
 - A new branch without tree info, and invalid UUIDs, return errors; Go panics.
 - A CHASM node with NULL data is read as `None`; Go returns an empty blob.
 - An encoding other than Proto3 and Json is an error on read. Go can write others, for example -1.
+- Managers return errors where Go panics: empty workflow event batches, version histories, a cycle of
+  history nodes, page tokens out of range.
+- CHASM nodes in Cassandra's single-blob format are `Unimplemented`.
 
 Configuration (`sql/config.rs`):
 

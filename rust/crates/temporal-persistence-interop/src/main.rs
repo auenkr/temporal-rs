@@ -1,5 +1,5 @@
-//! Serves the Rust stores on a Unix socket, so that Go's persistence test suites can run against
-//! them. See `go/rust_stores_test.go` for the other side.
+//! Serves the Rust stores and managers on a Unix socket, so that Go's persistence test suites can
+//! run against them. See `go/rust_stores_test.go` and `go/rust_managers_test.go` for the other side.
 //!
 //! A connection carries one JSON object per line: `{"method", "args"}` is answered by `{"result"}`
 //! or `{"error"}`. `args` are Go's store requests in `encoding/json`'s default form. Closing the
@@ -9,6 +9,7 @@
 
 mod dispatch;
 mod go_json;
+mod managers;
 
 use std::sync::Arc;
 
@@ -20,6 +21,21 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use dispatch::Stores;
+use managers::Managers;
+
+struct Server {
+    stores: Stores,
+    managers: Managers,
+}
+
+impl Server {
+    async fn call(&self, method: &str, args: &Value) -> temporal_persistence::Result<Value> {
+        match self.managers.call(method, args).await {
+            Some(result) => result,
+            None => self.stores.call(method, args).await,
+        }
+    }
+}
 
 /// Reads the fields of Go's `config.SQL` that the tests set.
 fn sql_config(json: &Value) -> Sql {
@@ -58,14 +74,14 @@ fn sql_config(json: &Value) -> Sql {
     }
 }
 
-async fn serve(stream: UnixStream, stores: Arc<Stores>) -> anyhow::Result<()> {
+async fn serve(stream: UnixStream, server: Arc<Server>) -> anyhow::Result<()> {
     let (read, mut write) = stream.into_split();
     let mut lines = BufReader::new(read).lines();
     while let Some(line) = lines.next_line().await? {
         let request: Value = serde_json::from_str(&line)?;
         let method = request["method"].as_str().context("no method")?;
         let result = tokio::select! {
-            result = stores.call(method, &request["args"]) => result,
+            result = server.call(method, &request["args"]) => result,
             // The client sends nothing until it has the answer, so this is the end of the stream.
             _ = lines.next_line() => return Ok(()),
         };
@@ -85,16 +101,19 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("usage: temporal-persistence-interop <socket> <config> <cluster name>");
     };
     let config = sql_config(&serde_json::from_str(config)?);
-    let factory = SqlFactory::new(&config, cluster_name).await?;
-    let stores = Arc::new(Stores::new(&factory)?);
+    let factory = Arc::new(SqlFactory::new(&config, cluster_name).await?);
+    let server = Arc::new(Server {
+        stores: Stores::new(&*factory)?,
+        managers: Managers::new(factory, cluster_name)?,
+    });
     let listener = UnixListener::bind(socket)?;
     // The client waits for this line.
     println!("ready");
     loop {
         let (stream, _) = listener.accept().await?;
-        let stores = stores.clone();
+        let server = server.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(stream, stores).await {
+            if let Err(e) = serve(stream, server).await {
                 eprintln!("connection failed: {e:#}");
             }
         });
