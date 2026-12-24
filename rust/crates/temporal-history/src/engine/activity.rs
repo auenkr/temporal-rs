@@ -1,0 +1,170 @@
+//! Embedded, unversioned activity tasks.
+use super::*;
+use crate::history_builder::factory;
+use crate::tasks::{Task, TaskKind};
+use crate::time::{Duration, from_proto_duration, to_proto_duration};
+use crate::workflow::event_loader::EventLoader;
+use crate::workflow::mutable_state::ActivityStart;
+use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
+use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
+use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
+use temporal_proto::temporal::api::history::v1::ActivityTaskCompletedEventAttributes;
+use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
+use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
+use temporal_proto::temporal::server::api::token::v1::Task as Token;
+
+pub(super) fn schedule(state: &mut MutableState, completed: i64, mut command: ScheduleActivityTaskCommandAttributes) -> Result<()> {
+    if command.activity_id.is_empty() || command.activity_type.as_ref().is_none_or(|t| t.name.is_empty()) {
+        return Err(Error::invalid_argument("Activity ID and type are required"));
+    }
+    if command.session_options.is_some() || command.use_workflow_build_id {
+        return Err(Error::NotPorted("versioned or session activity"));
+    }
+    let queue = command.task_queue.get_or_insert_default();
+    if queue.name.is_empty() {
+        queue.name.clone_from(&state.execution_info().task_queue);
+    }
+    queue.kind = TaskQueueKind::Normal as i32;
+    let run = from_proto_duration(state.execution_info().workflow_run_timeout.as_ref());
+    let total = from_proto_duration(command.schedule_to_close_timeout.as_ref());
+    let start = from_proto_duration(command.schedule_to_start_timeout.as_ref());
+    let execution = from_proto_duration(command.start_to_close_timeout.as_ref());
+    let heartbeat = from_proto_duration(command.heartbeat_timeout.as_ref());
+    if [total,start,execution,heartbeat].into_iter().any(|d| d < Duration::ZERO) || (total.is_zero() && execution.is_zero()) {
+        return Err(Error::invalid_argument("Invalid activity timeout"));
+    }
+    let bounded = |value: Duration, max: Duration| if value.is_zero() || (!max.is_zero() && value > max) { max } else { value };
+    let total = bounded(total,run);
+    let execution = bounded(execution,total);
+    command.schedule_to_close_timeout = Some(to_proto_duration(total));
+    command.schedule_to_start_timeout = Some(to_proto_duration(bounded(start,total)));
+    command.start_to_close_timeout = Some(to_proto_duration(execution));
+    command.heartbeat_timeout = Some(to_proto_duration(heartbeat.min(execution)));
+    let retry = command.retry_policy.get_or_insert_default();
+    if from_proto_duration(retry.initial_interval.as_ref()).is_zero() {
+        retry.initial_interval = Some(to_proto_duration(Duration::from_secs(1)));
+    }
+    if retry.backoff_coefficient == 0.0 {
+        retry.backoff_coefficient = 2.0;
+    }
+    if from_proto_duration(retry.maximum_interval.as_ref()).is_zero() {
+        let initial = from_proto_duration(retry.initial_interval.as_ref());
+        retry.maximum_interval = Some(to_proto_duration(initial * 100));
+    }
+    state.add_activity_task_scheduled(factory::activity_task_scheduled(completed, command), false)?;
+    Ok(())
+}
+
+impl WorkflowApi {
+    pub async fn prepare_activity_transfer(&self, task: &Task) -> Result<Option<AddActivityTaskRequest>> {
+        let TaskKind::Activity { task_queue, scheduled_event_id, version, stamp } = &task.kind else {
+            return Err(Error::invalid_argument("Expected an activity transfer"));
+        };
+        let shard = self.shard()?;
+        let key = &task.workflow_key;
+        let mut lease = self.running(&shard,key.clone(),None).await?;
+        let state = lease.state().expect("loaded");
+        if !state.namespace().is_active_in(shard.services().clusters.current_cluster_name()) {
+            return Err(Error::unavailable("standby activity transfer"));
+        }
+        let Some(ai) = state.pending().activity(*scheduled_event_id).filter(|ai| ai.version == *version && ai.stamp == *stamp && ai.started_event_id == EMPTY_EVENT_ID && !ai.paused) else {
+            lease.release()?;
+            return Ok(None);
+        };
+        if ai.session_state.is_some() || ai.build_id_info.is_some() || ai.use_compatible_version {
+            return Err(Error::NotPorted("versioned or session activity"));
+        }
+        let request = AddActivityTaskRequest {
+            namespace_id: key.namespace_id.clone(),
+            execution: Some(WorkflowExecution { workflow_id: key.workflow_id.clone(), run_id: key.run_id.clone() }),
+            task_queue: Some(TaskQueue { name: task_queue.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default() }),
+            scheduled_event_id: *scheduled_event_id,
+            schedule_to_start_timeout: ai.schedule_to_start_timeout,
+            clock: Some(VectorClock { clock: task.task_id, ..shard.current_vector_clock() }),
+            priority: ai.priority.clone().or_else(|| state.execution_info().priority.clone()),
+            stamp: *stamp,
+            ..Default::default()
+        };
+        lease.release()?;
+        Ok(Some(request))
+    }
+
+    pub async fn record_activity_task_started(&self, req: api::RecordActivityTaskStartedRequest) -> Result<api::RecordActivityTaskStartedResponse> {
+        let shard = self.shard()?;
+        let poll = req.poll_request.ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
+        if !req.limiters.is_empty() || poll.worker_version_capabilities.as_ref().is_some_and(|v| v.use_versioning) {
+            return Err(Error::NotPorted("limited or versioned activity poll"));
+        }
+        let mut lease = self.running(&shard,key(req.namespace_id,req.workflow_execution)?,req.clock).await?;
+        let state = lease.state().expect("loaded");
+        let id = req.scheduled_event_id;
+        let ai = state.pending().activity(id).ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let duplicate = ai.started_event_id != EMPTY_EVENT_ID;
+        if duplicate && ai.request_id != req.request_id {
+            return Err(ServiceError::task_already_started("Activity").into());
+        }
+        if !duplicate && ai.stamp != req.stamp {
+            return Err(ServiceError::new(ErrorKind::ObsoleteMatchingTask, "Activity stamp mismatch").into());
+        }
+        if !state.namespace().is_active_in(shard.services().clusters.current_cluster_name()) {
+            return Err(Error::unavailable("standby activity poll"));
+        }
+        let loader = EventLoader { cache: shard.event_cache().clone(), shard_id: shard.shard_id(), shard_uuid: shard.owner().to_owned() };
+        let event = loader.activity_scheduled_event(state,id).await?;
+        if !duplicate {
+            state.add_activity_task_started(ActivityStart {
+                scheduled_event_id: id, request_id: req.request_id, identity: poll.identity,
+                worker_control_task_queue: poll.worker_control_task_queue,
+                started_clock: Some(shard.new_vector_clock()?),
+                ..Default::default()
+            })?;
+        }
+        let ai = state.pending().activity(id).expect("activity started");
+        let response = api::RecordActivityTaskStartedResponse {
+            scheduled_event: Some((*event).clone()),
+            current_attempt_scheduled_time: ai.scheduled_time,
+            started_time: ai.started_time, attempt: ai.attempt, clock: ai.started_clock,
+            heartbeat_details: ai.last_heartbeat_details.clone(),
+            version: ai.version, start_version: ai.start_version,
+            workflow_type: Some(WorkflowType { name: state.execution_info().workflow_type_name.clone() }),
+            workflow_namespace: state.namespace().name().to_owned(),
+            priority: ai.priority.clone().or_else(|| state.execution_info().priority.clone()),
+            retry_policy: Some(RetryPolicy { initial_interval: ai.retry_initial_interval, backoff_coefficient: ai.retry_backoff_coefficient, maximum_interval: ai.retry_maximum_interval, maximum_attempts: ai.retry_maximum_attempts, non_retryable_error_types: ai.retry_non_retryable_error_types.clone() }),
+            nexus_serialization_context: state.execution_info().propagated_nexus_serialization_context.clone(),
+            ..Default::default()
+        };
+        if !duplicate {
+            lease = lease.persist(shard.as_ref(),Write::Update(UpdateWorkflowMode::UpdateCurrent),TransactionPolicy::Active,None,WriteEffects::default()).await?;
+        }
+        lease.release()?;
+        Ok(response)
+    }
+
+    pub async fn respond_activity_task_completed(&self, token: Token, req: api::RespondActivityTaskCompletedRequest) -> Result<api::RespondActivityTaskCompletedResponse> {
+        let request = req.complete_request.ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
+        if !token.component_ref.is_empty() || token.run_id.is_empty() || req.namespace_id != token.namespace_id {
+            return Err(Error::invalid_argument("Invalid activity token"));
+        }
+        let shard = self.shard()?;
+        let key = WorkflowKey::new(token.namespace_id,token.workflow_id,token.run_id);
+        let mut lease = self.running(&shard,key,token.clock).await?;
+        let state = lease.state().expect("loaded");
+        let ai = state.pending().activity(token.scheduled_event_id).filter(|ai|
+            ai.started_event_id != EMPTY_EVENT_ID && ai.attempt == token.attempt
+            && ai.activity_id == token.activity_id && (token.version == 0 || ai.version == token.version)
+            && (token.start_version == 0 || ai.start_version == token.start_version)
+        ).ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let attributes = ActivityTaskCompletedEventAttributes {
+            scheduled_event_id: token.scheduled_event_id, started_event_id: ai.started_event_id,
+            result: request.result, identity: request.identity, worker_version: request.worker_version.clone(),
+        };
+        state.add_activity_task_completed(attributes, request.worker_version)?;
+        if !state.has_pending_workflow_task() {
+            state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+        }
+        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active,None,WriteEffects::default()).await?.release()?;
+        Ok(api::RespondActivityTaskCompletedResponse::default())
+    }
+}

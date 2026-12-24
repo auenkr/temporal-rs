@@ -30,6 +30,7 @@ impl Transfer {
         if !matches!(
             task.kind,
             TaskKind::Workflow { .. }
+                | TaskKind::Activity { .. }
                 | TaskKind::CloseExecution {
                     delete_after_close: false,
                     ..
@@ -40,6 +41,12 @@ impl Transfer {
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
+        if matches!(task.kind, TaskKind::Activity { .. }) {
+            if let Some(request) = api.prepare_activity_transfer(task).await? {
+                self.matching.add_activity_task(tonic::Request::new(request)).await.map_err(ServiceError::from)?;
+            }
+            return Ok(());
+        }
         if let Some(request) = api.prepare_workflow_transfer(task).await? {
             self.matching
                 .add_workflow_task(tonic::Request::new(request))

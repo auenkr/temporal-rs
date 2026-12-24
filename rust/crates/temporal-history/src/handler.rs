@@ -105,6 +105,20 @@ macro_rules! workflow_methods {
                 api.get_workflow_execution_history(input).await.map(Response::new).map_err(|e| self.status(e))
             }
 
+            async fn respond_activity_task_completed(&self, request: Request<RespondActivityTaskCompletedRequest>) -> std::result::Result<Response<RespondActivityTaskCompletedResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let complete = input.complete_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing completion request."))?;
+                let token = Task::decode(&complete.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.respond_activity_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             async fn respond_workflow_task_completed(&self, request: Request<RespondWorkflowTaskCompletedRequest>) -> std::result::Result<Response<RespondWorkflowTaskCompletedResponse>, Status> {
                 use prost::Message;
                 use temporal_proto::temporal::server::api::token::v1::Task;
@@ -137,6 +151,7 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    record_activity_task_started RecordActivityTaskStartedRequest RecordActivityTaskStartedResponse workflow_execution[component_ref],
     start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
     record_workflow_task_started RecordWorkflowTaskStartedRequest RecordWorkflowTaskStartedResponse workflow_execution,
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,

@@ -608,3 +608,17 @@ It checks process identity, membership removal, the persisted shard range,
 node counts and direct paginated reads. A second workflow starts in Go on a
 fresh queue with no worker until takeover. Its persisted CHASM node count
 is measured, never normalized. The default production matrix remains full.
+
+### Embedded activities
+
+The focused workflow_activity scenario uses the production registry, Go
+Matching and the SDK worker. It checks the result, one scheduled, started
+and completed activity, and two completed workflow tasks. The transfer
+request clock uses the task ID. An activity start creates a fresh clock,
+records the request ID for redelivery and reads the scheduling event through
+EventLoader. Go Matching sets activity_attempt_stamp only for standalone
+component tokens. Embedded completions validate the activity ID, attempt
+and version. The mutable state builder postpones retryable started events
+until completion. The current command path handles a single unversioned
+activity without eager return. Failure, retry dispatch, heartbeat, sessions,
+multi-command batches and cancellation still need their own handlers.

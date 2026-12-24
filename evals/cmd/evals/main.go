@@ -156,7 +156,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
 	for _, scenario := range selected {
-		if os.Getenv("EVALS_SCENARIO") == "workflow_complete" && scenario.Name != "workflow_complete" {
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
 			continue
 		}
 		n := iterations

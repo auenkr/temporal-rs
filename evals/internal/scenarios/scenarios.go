@@ -188,7 +188,20 @@ func workflowActivity(ctx context.Context, e *Env) error {
 	if err := wantResult(ctx, run, "hello"); err != nil {
 		return err
 	}
-	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1)
+	for _, check := range []struct {
+		kind enumspb.EventType
+		count int
+	}{
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 1},
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, 1},
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1},
+		{enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 2},
+	} {
+		if err := e.wantEvents(ctx, run, check.kind, check.count); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func signal(ctx context.Context, e *Env) error {
