@@ -195,7 +195,8 @@ func TestScheduleTakeover(t *testing.T) {
 		value, err := cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
 		// A stopped sticky worker can consume the first query RPC deadline. Retry
 		// only that read, once, while the test context remains live.
-		if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "RST_STREAM with error code: CANCEL") {
+		if err != nil && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
+			err.Error() == context.DeadlineExceeded.Error() || strings.Contains(err.Error(), "RST_STREAM with error code: CANCEL")) {
 			t.Logf("retrying schedule description after worker handoff: %v", err)
 			value, err = cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
 		}
