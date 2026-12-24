@@ -2,7 +2,7 @@ use std::process::Command;
 
 #[test]
 fn start_exits_non_zero_with_reason() {
-    for service in ["frontend", "history", "matching", "worker"] {
+    for service in ["frontend", "history", "worker"] {
         let output = Command::new(env!("CARGO_BIN_EXE_temporal-server"))
             .env_clear()
             .envs([("DB", "postgres12"), ("POSTGRES_SEEDS", "db")])

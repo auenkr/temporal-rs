@@ -450,7 +450,7 @@ mod tests {
     fn starts_default_services() {
         assert_missing(
             &run_with(&["start"], &[]),
-            "frontend, history, matching, worker",
+            "frontend, history, worker",
         );
     }
 
@@ -474,14 +474,14 @@ mod tests {
                 ],
                 &[],
             ),
-            "history, worker, matching",
+            "history, worker",
         );
     }
 
     #[test]
     fn command_line_services_replace_environment() {
         let env = [("TEMPORAL_SERVICES", "history,matching")];
-        assert_missing(&run_with(&["start"], &env), "history, matching");
+        assert_missing(&run_with(&["start"], &env), "history");
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 

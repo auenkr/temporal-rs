@@ -318,3 +318,17 @@ membership scheduling and RPC dispatch still need to use this registry.
 After deployment routing, apply build_id_route for legacy task directives. Compatibility sets
 spool on the default queue. A build ID redirect changes only the dispatch queue. Forwarded
 requests take the source partition's destination and cannot spool again.
+
+### Production task dispatch candidate
+
+On worker/m4-production (fde652f plus the shared client and partition work), the
+Matching process uses Shared.matching() and Shared.clients.history(). The Go
+cluster checks temporal.api.workflowservice.v1.MatchingService for health.
+Register that alias as well as the actual server service name. The manual Evals
+selection matching_tasks compares workflow_complete and workflow_activity
+with fresh Go peers. The default remains all scenarios.
+
+The initial scope is unversioned workflow and activity queues. Session and
+versioned dispatch, deployment visibility counts, remote concurrency slots,
+autoscaling, query and Nexus still need integration. Treat this as a candidate
+until the Go-peer runs return evidence.
