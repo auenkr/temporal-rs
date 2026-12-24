@@ -303,6 +303,23 @@ async fn a_paused_workflow_gets_no_tasks() {
     let length = run.history().await.len();
     run.pause("p").await.unwrap();
     run.pause("p").await.unwrap();
+    let describe = async || {
+        let request = api::DescribeWorkflowExecutionRequest {
+            namespace_id: LOCAL_NS.into(),
+            request: Some(frontend::DescribeWorkflowExecutionRequest {
+                execution: Some(run.execution.clone()),
+                ..Default::default()
+            }),
+        };
+        Box::pin(run.api.describe_workflow_execution(request))
+            .await
+            .unwrap()
+            .workflow_extended_info
+            .unwrap()
+    };
+    let paused = describe().await.pause_info.unwrap();
+    assert_eq!(paused.reason, "test");
+    assert!(paused.paused_time.is_some());
     let error = run.pause("q").await.unwrap_err();
     let text = message(&error, Code::FailedPrecondition);
     assert_eq!(text, "workflow is already paused.");
@@ -310,6 +327,7 @@ async fn a_paused_workflow_gets_no_tasks() {
     assert!(dispatch.unwrap().is_none());
 
     run.unpause().await.unwrap();
+    assert!(describe().await.pause_info.is_none());
     assert_eq!(
         types(&run.history().await)[length..],
         [

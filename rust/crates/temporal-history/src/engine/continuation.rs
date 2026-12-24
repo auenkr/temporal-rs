@@ -9,11 +9,14 @@ use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes, Workflow
 use temporal_proto::temporal::api::enums::v1::{
     PendingActivityState, PendingWorkflowTaskState, TaskQueueKind,
 };
-use temporal_proto::temporal::api::history::v1::ActivityTaskScheduledEventAttributes;
+use temporal_proto::temporal::api::history::v1::{
+    ActivityTaskScheduledEventAttributes, WorkflowExecutionStartedEventAttributes,
+};
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflow::v1::{
-    PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo,
+    PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo, RequestIdInfo,
     WorkflowExecutionConfig, WorkflowExecutionExtendedInfo, WorkflowExecutionInfo,
+    WorkflowExecutionPauseInfo,
 };
 use uuid::Uuid;
 
@@ -153,6 +156,16 @@ impl WorkflowApi {
         } else {
             Some(events.close_time(state).await?)
         };
+        let attributes = WorkflowExecutionStartedEventAttributes::of(&start)?;
+        let requests = execution.request_ids.iter().map(|(id, request)| {
+            let buffered = request.event_id == crate::constants::BUFFERED_EVENT_ID;
+            let info = RequestIdInfo {
+                event_type: request.event_type,
+                event_id: if buffered { 0 } else { request.event_id },
+                buffered,
+            };
+            (id.clone(), info)
+        });
         let response = api::DescribeWorkflowExecutionResponse {
             pending_activities: pending_activities(&events, state).await?,
             pending_children: state
@@ -232,6 +245,11 @@ impl WorkflowApi {
                     indexed_fields: info.search_attributes.clone(),
                 }),
                 auto_reset_points: info.auto_reset_points.clone(),
+                most_recent_worker_version_stamp: info.most_recent_worker_version_stamp.clone(),
+                assigned_build_id: info.assigned_build_id.clone(),
+                inherited_build_id: info.inherited_build_id.clone(),
+                versioning_info: info.versioning_info.clone(),
+                worker_deployment_name: info.worker_deployment_name.clone(),
                 priority: info.priority.clone(),
                 ..Default::default()
             }),
@@ -240,6 +258,17 @@ impl WorkflowApi {
                 run_expiration_time: info.workflow_run_expiration_time,
                 original_start_time: start.event_time,
                 cancel_requested: info.cancel_requested,
+                propagated_nexus_serialization_context: attributes
+                    .propagated_nexus_serialization_context
+                    .clone(),
+                reset_run_id: info.reset_run_id.clone(),
+                last_reset_time: state.is_reset_run().then_some(execution.start_time).flatten(),
+                request_id_infos: requests.collect(),
+                pause_info: info.pause_info.as_ref().map(|pause| WorkflowExecutionPauseInfo {
+                    paused_time: pause.pause_time,
+                    identity: pause.identity.clone(),
+                    reason: pause.reason.clone(),
+                }),
                 ..Default::default()
             }),
             ..Default::default()
