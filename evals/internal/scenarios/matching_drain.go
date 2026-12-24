@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,18 +27,21 @@ type drainQueue struct {
 	runs []client.WorkflowRun
 	// Rows before the restart, after it, and at the end.
 	before, after, left int
+	// Those of the rows at the end that are up to the stored ack level.
+	acked int
 }
 
-// drainRows counts the stored workflow tasks of each queue.
-func drainRows(ctx context.Context, queues []*drainQueue) ([]int, error) {
+// drainRows counts the stored workflow tasks of each queue, and those of them that are up to the
+// stored ack level.
+func drainRows(ctx context.Context, queues []*drainQueue) (counts, acked []int, err error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"))
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader("SELECT encode(data,'hex') FROM tasks UNION ALL SELECT encode(data,'hex') FROM tasks_v2;")
+	cmd.Stdin = strings.NewReader("SELECT t.task_id, encode(t.data,'hex'), encode(q.data,'hex') FROM tasks t LEFT JOIN task_queues q USING (range_hash, task_queue_id);")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("read tasks: %w (%s)", err, out)
+		return nil, nil, fmt.Errorf("read tasks: %w (%s)", err, out)
 	}
 	owner := map[string]int{}
 	for i, q := range queues {
@@ -45,21 +49,40 @@ func drainRows(ctx context.Context, queues []*drainQueue) ([]int, error) {
 			owner[run.GetRunID()] = i
 		}
 	}
-	counts := make([]int, len(queues))
+	counts, acked = make([]int, len(queues)), make([]int, len(queues))
 	for _, row := range strings.Fields(string(out)) {
-		data, err := hex.DecodeString(row)
+		columns := strings.Split(row, "|")
+		if len(columns) != 3 {
+			return nil, nil, fmt.Errorf("unexpected row %q", row)
+		}
+		id, err := strconv.ParseInt(columns[0], 10, 64)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var task persistencespb.AllocatedTaskInfo
-		if err := proto.Unmarshal(data, &task); err != nil {
-			return nil, err
+		if err := decodeHex(columns[1], &task); err != nil {
+			return nil, nil, err
+		}
+		var queue persistencespb.TaskQueueInfo
+		if err := decodeHex(columns[2], &queue); err != nil {
+			return nil, nil, err
 		}
 		if i, ok := owner[task.GetData().GetRunId()]; ok {
 			counts[i]++
+			if id <= queue.GetAckLevel() {
+				acked[i]++
+			}
 		}
 	}
-	return counts, nil
+	return counts, acked, nil
+}
+
+func decodeHex(text string, message proto.Message) error {
+	data, err := hex.DecodeString(text)
+	if err != nil {
+		return err
+	}
+	return proto.Unmarshal(data, message)
 }
 
 // MatchingDrain measures how many rows of completed tasks stay in the backlog while the worker
@@ -82,7 +105,7 @@ func MatchingDrain(matching, history string) Scenario {
 			queues = append(queues, q)
 		}
 		if err := eventually(ctx, 20*time.Second, func() error {
-			counts, err := drainRows(ctx, queues)
+			counts, _, err := drainRows(ctx, queues)
 			if err != nil {
 				return err
 			}
@@ -104,7 +127,7 @@ func MatchingDrain(matching, history string) Scenario {
 		}
 		// Replayed transfer tasks arrive as soon as History has its shards again.
 		time.Sleep(5 * time.Second)
-		counts, err := drainRows(ctx, queues)
+		counts, acked, err := drainRows(ctx, queues)
 		if err != nil {
 			return err
 		}
@@ -125,14 +148,14 @@ func MatchingDrain(matching, history string) Scenario {
 			}
 		}
 		for deadline := time.Now().Add(drainWait); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
-			if counts, err = drainRows(ctx, queues); err != nil {
+			if counts, acked, err = drainRows(ctx, queues); err != nil {
 				return err
 			}
 		}
 		groups := map[string]int{}
 		for i, q := range queues {
-			q.left = counts[i]
-			groups[fmt.Sprintf("tasks=%d before=%d after_restart=%d left=%d", len(q.runs), q.before, q.after, q.left)]++
+			q.left, q.acked = counts[i], acked[i]
+			groups[fmt.Sprintf("tasks=%d before=%d after_restart=%d left=%d left_below_ack=%d", len(q.runs), q.before, q.after, q.left, q.acked)]++
 		}
 		for group, n := range groups {
 			fmt.Printf("drain matching=%s history=%s %s queues=%d\n", matching, history, group, n)

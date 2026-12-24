@@ -16,6 +16,10 @@ jobs:
   drain:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        impl: [go, rust]
     services:
       postgres:
         image: postgres:17.5
@@ -61,20 +65,29 @@ jobs:
         working-directory: evals
         run: go build -o ../bin/evals ./cmd/evals
       - name: Install the Rust toolchain
+        if: matrix.impl == 'rust'
         working-directory: rust
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.impl == 'rust'
         with:
           workspaces: rust
       - name: Build the Rust server
+        if: matrix.impl == 'rust'
         working-directory: rust
         run: cargo build --release -p temporal-server --locked
-      - name: Measure Go and Rust Matching
+      - name: Measure
         working-directory: evals
+        env:
+          MATCHING_IMPL: ${{ matrix.impl }}
+          DBNAME: temporal
+          VISIBILITY_DBNAME: temporal_visibility
         run: |
           mkdir -p "$RESULTS"
-          for impl in go rust; do
-            export DBNAME="temporal_$impl" VISIBILITY_DBNAME="temporal_visibility_$impl" MATCHING_IMPL="$impl"
-            scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-            ../bin/evals run -label "$impl" -iterations "$ITERATIONS" -out "$RESULTS/$impl.json" -logs "$RESULTS/$impl-logs"
-          done
+          scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          ../bin/evals run -label "$MATCHING_IMPL" -iterations "$ITERATIONS" -out "$RESULTS/$MATCHING_IMPL.json" -logs "$RESULTS/logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ${{ matrix.impl }}
+          path: results
