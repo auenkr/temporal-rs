@@ -6,10 +6,11 @@ use temporal_common::clock::RealTimeSource;
 use temporal_config::ARCHIVAL_ENABLED;
 use temporal_dynamicconfig::keys;
 use temporal_history::events::EventCache;
-use temporal_history::shard::{Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices};
+use temporal_history::shard::{
+    Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices,
+};
 use temporal_history::tasks::{Category, CategoryRegistry};
 use temporal_membership::{Monitor, ServiceName};
-
 
 pub type ShardController = Controller<ShardImplFactory>;
 
@@ -82,10 +83,10 @@ pub fn shard_controller(
     ))
 }
 mod transfer;
-use temporal_history::scheduler::Scheduler;
 use async_trait::async_trait;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
+use temporal_history::scheduler::Scheduler;
 use temporal_history::workflow::cache::Cache;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryServiceServer;
 use tonic::service::Routes;
@@ -154,7 +155,8 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }),
     };
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter).add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+    let routes = Routes::new(reporter)
+        .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
         readiness: Default::default(),
         workers,
@@ -182,7 +184,9 @@ impl Service for History {
             return Err(error.to_string());
         }
         self.health.set_not_serving::<Rpc>().await;
-        self.health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing).await;
+        self.health
+            .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
+            .await;
         // Membership joins after start returns. Awaiting acquisition here
         // would prevent the resolver from ever assigning us any shards.
         let controller = self.controller.clone();
@@ -190,7 +194,9 @@ impl Service for History {
         *self.readiness.lock().await = Some(tokio::spawn(async move {
             if controller.initial_shards_acquired().await.is_ok() {
                 health.set_serving::<Rpc>().await;
-                health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving).await;
+                health
+                    .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
+                    .await;
             }
         }));
         Ok(())
@@ -202,7 +208,9 @@ impl Service for History {
             let _ = task.await;
         }
         self.health.set_not_serving::<Rpc>().await;
-        self.health.set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing).await;
+        self.health
+            .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
+            .await;
         if let Err(error) = self.monitor.evict_self().await {
             tracing::warn!(%error, "history membership eviction failed");
         }

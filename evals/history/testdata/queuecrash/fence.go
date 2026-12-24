@@ -31,7 +31,7 @@ func main() {
 	}
 	cfg := config.SQL{
 		User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
-		ConnectAddr: net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT")),
+		ConnectAddr:     net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT")),
 		ConnectProtocol: "tcp", DatabaseName: os.Getenv("DBNAME"), PluginName: postgresql.PluginName,
 	}
 	codec := serialization.NewSerializer()
