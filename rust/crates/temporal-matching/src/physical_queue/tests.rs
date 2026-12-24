@@ -588,7 +588,16 @@ async fn drains_a_backlog(is_fair: bool) {
     let stats = f.queue.stats_by_priority(false);
     let counts = [2, 3].map(|priority| stats[&priority].approximate_backlog_count);
     assert_eq!(counts, [1, 1]);
-    let statuses = f.queue.internal_status();
+    let snapshot = PartitionStats::capture(&f.queue).unwrap();
+    let info = f.queue.describe(Some(&snapshot), false, true);
+    let total = info.task_queue_stats.unwrap();
+    assert_eq!(total.approximate_backlog_count, 2);
+    let buckets = info.task_queue_stats_by_priority_key;
+    assert_eq!(buckets[&2].approximate_backlog_count, 1);
+    assert_eq!(buckets[&3].approximate_backlog_count, 1);
+    let empty = f.queue.describe(None, false, false);
+    assert_eq!(empty, PhysicalTaskQueueInfo::default());
+    let statuses = info.internal_task_queue_status;
     let draining = statuses.iter().filter(|status| status.draining);
     let counts = draining.map(|status| status.approximate_backlog_count);
     assert_eq!(counts.sum::<i64>(), 1);

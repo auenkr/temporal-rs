@@ -34,7 +34,9 @@ use temporal_proto::temporal::server::api::matchingservice::v1::{
 use temporal_proto::temporal::server::api::persistence::v1::{
     AllocatedTaskInfo, DeploymentData, PartitionScaleState, TaskInfo,
 };
-use temporal_proto::temporal::server::api::taskqueue::v1::InternalTaskQueueStatus;
+use temporal_proto::temporal::server::api::taskqueue::v1::{
+    InternalTaskQueueStatus, PhysicalTaskQueueInfo,
+};
 use temporal_worker_versioning::{capabilities, deployment_data, version};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout};
@@ -60,7 +62,7 @@ use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
 use crate::scale_manager::merge_scale_states;
 use crate::services::Services;
-use crate::stats::merge_stats;
+use crate::stats::{adjusted_stats, aggregate_stats, merge_stats};
 use crate::task::{DropReason, Task, TaskResponse};
 use crate::task_tracker::TaskTracker as RateTracker;
 use crate::unload::UnloadCause;
@@ -105,6 +107,24 @@ pub trait QueueHost: Send + Sync {
 
     /// The statistics of the queue with its share of the tasks that wait in the unversioned queue.
     async fn adjusted_stats(&self, queue: &PhysicalQueue) -> TaskQueueStats;
+}
+
+/// Shared by all versions in one partition describe request.
+pub struct PartitionStats {
+    unversioned: BTreeMap<i32, TaskQueueStats>,
+    versions: deployment_data::VersioningInfo,
+}
+
+impl PartitionStats {
+    pub fn capture(default_queue: &PhysicalQueue) -> Result<Self> {
+        let unversioned = default_queue.stats_by_priority(true);
+        let versions =
+            default_queue.deployment_data(|data| deployment_data::VersioningInfo::new(Some(data)))?;
+        Ok(Self {
+            unversioned,
+            versions,
+        })
+    }
 }
 
 /// What a physical queue needs.
@@ -691,6 +711,33 @@ impl PhysicalQueue {
                 ..Default::default()
             }),
         }
+    }
+
+    /// The per-version portion of DescribeTaskQueuePartition.
+    pub fn describe(
+        &self,
+        stats: Option<&PartitionStats>,
+        report_pollers: bool,
+        internal_status: bool,
+    ) -> PhysicalTaskQueueInfo {
+        let mut info = PhysicalTaskQueueInfo::default();
+        if report_pollers {
+            info.pollers = self.pollers();
+        }
+        if let Some(stats) = stats {
+            let adjusted = adjusted_stats(
+                self.key(),
+                self.stats_by_priority(true),
+                &stats.unversioned,
+                &stats.versions,
+            );
+            info.task_queue_stats = Some(aggregate_stats(&adjusted));
+            info.task_queue_stats_by_priority_key = adjusted.into_iter().collect();
+        }
+        if internal_status {
+            info.internal_task_queue_status = self.internal_status();
+        }
+        info
     }
 
     pub fn stats_by_priority(&self, include_rates: bool) -> BTreeMap<i32, TaskQueueStats> {

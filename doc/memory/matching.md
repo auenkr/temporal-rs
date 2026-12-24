@@ -254,4 +254,5 @@ For DescribeTaskQueuePartition, call stats::adjusted_stats before aggregate_stat
 both shares up separately per priority and retains the oldest age for each nonempty share.
 A ramp to unversioned leaves its share on the default queue. The Matching reference job overlays
 evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
-The partition manager still needs to supply the default queue snapshot and versioning info.
+PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
+PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.
