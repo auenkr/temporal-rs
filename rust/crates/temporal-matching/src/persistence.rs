@@ -118,7 +118,10 @@ impl UserDataStore for TaskManager {
         namespace_id: &str,
         task_queue: &str,
     ) -> crate::error::Result<Option<VersionedTaskQueueUserData>> {
-        match self.get_task_queue_user_data(namespace_id, task_queue).await {
+        match self
+            .get_task_queue_user_data(namespace_id, task_queue)
+            .await
+        {
             Ok(row) => Ok(Some(VersionedTaskQueueUserData {
                 version: row.version,
                 data: Some(row.data.into_message()),

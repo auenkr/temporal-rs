@@ -48,10 +48,16 @@ struct SqlOptions {
 enum Request {
     Start,
     /// Encoded `TaskInfo`s, which are written at the same time.
-    Spool { tasks: Vec<String> },
+    Spool {
+        tasks: Vec<String>,
+    },
     /// Takes tasks from the matcher and completes them.
-    Finish { max: usize },
-    Assign { workflow_id: String },
+    Finish {
+        max: usize,
+    },
+    Assign {
+        workflow_id: String,
+    },
     Status,
     Stop,
 }
@@ -71,7 +77,9 @@ struct Response {
 }
 
 fn message<T>(result: Result<T>) -> String {
-    result.err().map_or_else(String::new, |error| error.to_string())
+    result
+        .err()
+        .map_or_else(String::new, |error| error.to_string())
 }
 
 struct Owner {
@@ -201,7 +209,10 @@ impl Owner {
 async fn node() {
     let node: Node = serde_json::from_str(&std::env::var("BACKLOG_NODE").unwrap()).unwrap();
     let owner = Owner::new(&node).await;
-    let (read, mut write) = UnixStream::connect(&node.socket).await.unwrap().into_split();
+    let (read, mut write) = UnixStream::connect(&node.socket)
+        .await
+        .unwrap()
+        .into_split();
     let mut requests = BufReader::new(read).lines();
     while let Some(request) = requests.next_line().await.unwrap() {
         let response = owner.answer(serde_json::from_str(&request).unwrap()).await;

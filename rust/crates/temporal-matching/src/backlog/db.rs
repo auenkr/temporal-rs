@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use prost_types::Timestamp;
 use temporal_common::go::Duration;
 use temporal_common::metrics::{Handler, defs, tags};
+use temporal_persistence::Stored;
 use temporal_proto::temporal::server::api::persistence::v1::{
     AllocatedTaskInfo, ExclusiveWorkerAssignment, FairnessKeyCount, PartitionScaleState,
     SubqueueInfo, SubqueueKey, TaskQueueInfo,
 };
-use temporal_persistence::Stored;
 use tokio::time::timeout;
 
 use super::store::{
