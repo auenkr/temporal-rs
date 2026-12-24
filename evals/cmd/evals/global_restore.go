@@ -148,12 +148,12 @@ func (c *restoreCluster) ready(ctx context.Context) error {
 	})
 }
 
-func (c *restoreCluster) swap(ctx context.Context) error {
+func (c *restoreCluster) swap(ctx context.Context, binary, label string) error {
 	if err := stopRestoreServer(c.frontend); err != nil {
 		return err
 	}
 	var err error
-	c.frontend, err = c.launch(ctx, os.Getenv("RUST_SERVER"), "rust", "frontend")
+	c.frontend, err = c.launch(ctx, binary, label, "frontend")
 	if err != nil {
 		return err
 	}
@@ -219,13 +219,14 @@ func globalRestore() (err error) {
 		return fmt.Errorf("restore: %w", err)
 	}
 	var want *op.DescribeNamespaceRestoreResponse
+	var previousRun string
 	check := func(c *restoreCluster) error {
 		return awaitRestore(ctx, c.name+" returned the completed restore job", func(ctx context.Context) error {
 			progress, err := c.operator.DescribeNamespaceRestore(ctx, &op.DescribeNamespaceRestoreRequest{Namespace: name})
 			if err != nil {
 				return err
 			}
-			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.HostCluster != active.name {
+			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.RunId == previousRun || progress.HostCluster != active.name {
 				return fmt.Errorf("missing host progress: %v", progress)
 			}
 			if want == nil {
@@ -244,13 +245,13 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
-	if err := standby.swap(ctx); err != nil {
+	if err := standby.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
 	if err := check(standby); err != nil {
 		return err
 	}
-	if err := active.swap(ctx); err != nil {
+	if err := active.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
 	if err := check(active); err != nil {
@@ -263,5 +264,34 @@ func globalRestore() (err error) {
 	if err != nil {
 		return fmt.Errorf("global update: %w", err)
 	}
-	return standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, "via-rust")
+	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, "via-rust"); err != nil {
+		return err
+	}
+	// A second restore runs through Rust on both clusters. Go still executes
+	// the job and must be able to close it through the Rust Admin service.
+	previousRun, want = want.RunId, nil
+	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("Rust soft delete: %w", err)
+	}
+	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_SOFT_DELETED, "via-rust"); err != nil {
+		return err
+	}
+	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("Rust restore: %w", err)
+	}
+	if err := check(active); err != nil {
+		return err
+	}
+	if err := check(standby); err != nil {
+		return err
+	}
+	for _, c := range []*restoreCluster{active, standby} {
+		if err := c.swap(ctx, os.Getenv("GO_SERVER"), "go-return"); err != nil {
+			return err
+		}
+		if err := check(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
