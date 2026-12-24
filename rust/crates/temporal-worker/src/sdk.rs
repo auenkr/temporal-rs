@@ -29,6 +29,9 @@ struct VersionActivities {
 }
 
 pub struct NamespaceMatching {
+    pub frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient<tonic::transport::Channel>,
+    pub batch_rps: f64,
+    pub batch_concurrency: usize,
     pub name: String,
     pub id: String,
     pub service: Arc<dyn MatchingService>,
@@ -132,6 +135,12 @@ fn drainage_result(count: usize) -> RawValue {
 
 #[activities]
 impl VersionActivities {
+    #[activity(name = "BatchActivityWithProtobuf")]
+    async fn batch_activity(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<crate::batch::Progress, ActivityError> {
+        let deps = &self.matching;
+        crate::batch::execute(ctx, decode(input)?, &deps.name, &deps.id, &deps.frontend, deps.batch_rps, deps.batch_concurrency).await
+    }
+
     #[activity(name = "CheckIfTaskQueuesHavePollers")]
     async fn check_pollers(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<bool, ActivityError> {
         Ok(self.matching.has_pollers(input).await?)

@@ -18,7 +18,7 @@ use temporalio_common::protos::{
 
 pub const NAMES: [&str; 2] = ["temporal-sys-batch-workflow", "temporal-sys-batch-workflow-protobuf"];
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Progress {
     pub page_token: Option<String>,
@@ -93,4 +93,104 @@ pub fn resolve(activity: ResolveActivity) -> anyhow::Result<Vec<Command>> {
         Status::Failed(error) => Ok(vec![Command::FailWorkflowExecution(FailWorkflowExecution {failure: error.failure})]),
         Status::Backoff(_) => bail!("unexpected local batch activity backoff"),
     }
+}
+
+use futures::{StreamExt, stream};
+use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
+use temporal_proto::temporal::api::{
+    common::v1::WorkflowExecution,
+    workflowservice::v1::{TerminateWorkflowExecutionRequest, start_batch_operation_request::Operation, workflow_service_client::WorkflowServiceClient},
+};
+use temporalio_common::error::ApplicationFailure;
+use temporalio_sdk::activities::{ActivityContext, ActivityError};
+use tonic::{Code, transport::Channel};
+
+fn reject(message: &'static str) -> ActivityError {
+    ActivityError::application(ApplicationFailure::non_retryable(message))
+}
+
+#[allow(deprecated)]
+pub async fn execute(
+    ctx: ActivityContext,
+    input: BatchOperationInput,
+    namespace: &str,
+    namespace_id: &str,
+    frontend: &WorkflowServiceClient<Channel>,
+    max_rps: f64,
+    default_concurrency: usize,
+) -> Result<Progress, ActivityError> {
+    if input.admin_request.is_some() {
+        return Err(reject("admin batches require the system namespace worker"));
+    }
+    let request = input.request.ok_or_else(|| reject("missing batch request"))?;
+    if input.namespace_id != namespace_id || request.namespace != namespace {
+        return Err(reject("namespace mismatch"));
+    }
+    if !request.visibility_query.is_empty() {
+        return Err(reject("expected explicit workflow targets"));
+    }
+    let Some(Operation::TerminationOperation(operation)) = request.operation else {
+        return Err(reject("unsupported workflow batch operation"));
+    };
+    let targets = if request.target_executions.is_empty() {
+        request.executions
+    } else {
+        request.target_executions.into_iter().map(|target| WorkflowExecution {
+            workflow_id: target.business_id, run_id: target.run_id,
+        }).collect()
+    };
+    let mut progress = ctx.heartbeat_details().deserialize::<Progress>().ok().flatten().unwrap_or_else(|| Progress {
+        total_estimate: targets.len() as i64,
+        ..Default::default()
+    });
+    let requested = f64::from(request.max_operations_per_second);
+    let limiter = DynamicRateLimiter::outgoing(move || if requested > 0.0 {max_rps.min(requested)} else {max_rps});
+    let concurrency = usize::try_from(input.concurrency).ok().filter(|v| *v > 0).unwrap_or(default_concurrency.max(1));
+    let template = TerminateWorkflowExecutionRequest {
+        namespace: namespace.to_owned(), reason: request.reason, identity: operation.identity,
+        details: operation.details, ..Default::default()
+    };
+    let mut pending = stream::iter(targets).map(|execution| {
+        let mut client = frontend.clone();
+        let limiter = &limiter;
+        let terminal = &input.non_retryable_errors;
+        let attempts = input.attempts_on_retryable_error;
+        let request = TerminateWorkflowExecutionRequest {workflow_execution: Some(execution), ..template.clone()};
+        async move {
+            for _ in 0..=attempts.max(0) {
+                let send = async {
+                    limiter.wait_n(1, None).await.map_err(|_| tonic::Status::resource_exhausted("batch rate limit"))?;
+                    client.terminate_workflow_execution(request.clone()).await
+                };
+                match tokio::time::timeout(Duration::from_secs(30), send).await {
+                    Ok(Ok(_)) => return true,
+                    Ok(Err(err)) if err.code() == Code::NotFound => return true,
+                    Ok(Err(err)) if err.code() == Code::InvalidArgument || terminal.iter().any(|s| s == err.message()) => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+    }).buffer_unordered(concurrency);
+    let interval = ctx.info().heartbeat_timeout.unwrap_or(Duration::from_secs(10)) / 4;
+    let mut heartbeat = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    heartbeat.tick().await;
+    // A heartbeat advances only once the entire page is complete. Retrying an
+    // interrupted page is safe because termination treats NotFound as success.
+    let checkpoint = progress.clone();
+    loop {
+        tokio::select! {
+            biased;
+            () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+            _ = heartbeat.tick() => ctx.record_heartbeat(checkpoint.clone()).await?,
+            result = pending.next() => match result {
+                Some(true) => progress.success_count += 1,
+                Some(false) => progress.error_count += 1,
+                None => break,
+            },
+        }
+    }
+    progress.current_page += 1;
+    progress.page_token = None;
+    Ok(progress)
 }
