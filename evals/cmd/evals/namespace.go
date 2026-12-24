@@ -56,6 +56,8 @@ func namespaceSmoke() (err error) {
 	var deployment deploymentState
 	var targets standaloneTargets
 	var goNexus []nexusHTTPResult
+	var pending []httpCompletion
+	var goCompletion []nexusHTTPResult
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
@@ -123,6 +125,14 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return err
 				}
+				pending, err = prepareHTTPCompletions(ctx, deploymentName)
+				if err != nil {
+					return fmt.Errorf("prepare HTTP callback: %w", err)
+				}
+				goCompletion, err = pending[0].complete(ctx, client, deploymentName, true)
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
@@ -136,6 +146,15 @@ func namespaceSmoke() (err error) {
 				for index, result := range got {
 					if result != goNexus[index] {
 						return fmt.Errorf("Nexus HTTP case %d Go %+v Rust %+v", index, goNexus[index], result)
+					}
+				}
+				completion, err := pending[1].complete(ctx, client, deploymentName, false)
+				if err != nil {
+					return err
+				}
+				for index, result := range completion {
+					if result != goCompletion[index] {
+						return fmt.Errorf("callback %d Go %+v Rust %+v", index, goCompletion[index], result)
 					}
 				}
 				deployment, err = deploymentSmoke(ctx, client, deploymentName)
@@ -184,7 +203,7 @@ func namespaceSmoke() (err error) {
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
-				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
+				_, err = client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
 				return err
 			}
 			if i == 2 {
