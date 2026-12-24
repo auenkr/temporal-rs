@@ -152,11 +152,29 @@ enum Finisher {
     Backlog(OnFinished),
 }
 
-/// Where a task is, for its backlog to take it back.
+#[derive(Default)]
 enum Placement {
+    #[default]
     New,
     Queued(Weak<MatcherData>, TaskKey),
     Evicted,
+}
+
+/// Where a task is, for its backlog to take it back. A backlog that adds a task again does so with
+/// a new [`Task`] in the same slot.
+#[derive(Default)]
+pub(crate) struct Slot(Mutex<Placement>);
+
+impl Slot {
+    /// Takes the task out of the matcher, if it is there, and keeps it from being added later.
+    pub(crate) fn evict(&self) {
+        let placement = std::mem::replace(&mut *lock(&self.0), Placement::Evicted);
+        if let Placement::Queued(matcher, key) = placement
+            && let Some(matcher) = matcher.upgrade()
+        {
+            matcher.remove_task(&key);
+        }
+    }
 }
 
 /// A task that is neither started nor finished.
@@ -174,7 +192,7 @@ pub struct Task {
     pub target_version: Option<WorkerDeploymentVersion>,
     is_sync: bool,
     finisher: Mutex<Option<Finisher>>,
-    placement: Mutex<Placement>,
+    slot: Arc<Slot>,
 }
 
 impl fmt::Debug for Task {
@@ -199,7 +217,7 @@ impl Task {
             target_version: None,
             is_sync: matches!(finisher, Finisher::Reply(_)),
             finisher: Mutex::new(Some(finisher)),
-            placement: Mutex::new(Placement::New),
+            slot: Arc::default(),
         };
         let key = task.priority().map_or(0, |priority| priority.priority_key);
         task.effective_priority = EFFECTIVE_PRIORITY_FACTOR.wrapping_mul(key);
@@ -245,6 +263,11 @@ impl Task {
         };
         let finisher = Finisher::Backlog(Box::new(on_finished));
         Self::new(payload, TaskSource::DbBacklog, finisher)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict(&self) {
+        self.slot.evict();
     }
 
     pub fn query(
@@ -368,8 +391,8 @@ impl Task {
         matcher: &Weak<MatcherData>,
         add: impl FnOnce() -> Result<TaskKey>,
     ) -> Result<bool> {
-        // `evict` waits for this lock, so it finds the task wherever `add` puts it.
-        let mut placement = lock(&self.placement);
+        // `Slot::evict` waits for this lock, so it finds the task wherever `add` puts it.
+        let mut placement = lock(&self.slot.0);
         if matches!(*placement, Placement::Evicted) {
             return Ok(false);
         }
@@ -377,14 +400,9 @@ impl Task {
         Ok(true)
     }
 
-    /// Takes the task out of the matcher, if it is there, and keeps it from being added later.
-    pub fn evict(&self) {
-        let placement = std::mem::replace(&mut *lock(&self.placement), Placement::Evicted);
-        if let Placement::Queued(matcher, key) = placement
-            && let Some(matcher) = matcher.upgrade()
-        {
-            matcher.remove_task(&key);
-        }
+    pub(crate) fn in_slot(mut self, slot: Arc<Slot>) -> Self {
+        self.slot = slot;
+        self
     }
 
     /// Reports what became of the task. Only the first call has an effect.

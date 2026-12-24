@@ -2,6 +2,7 @@
 //!
 //! The design, and the rules that keep tasks from getting lost, are in `doc/memory/matching.md`.
 
+pub mod backlog;
 pub mod backlog_age;
 pub mod bits;
 pub mod call;
@@ -28,6 +29,7 @@ pub mod queue_key;
 pub mod rate_limits;
 pub mod task;
 pub mod task_tracker;
+pub mod unload;
 pub mod user_data_merge;
 pub mod validator;
 pub mod version_rules;

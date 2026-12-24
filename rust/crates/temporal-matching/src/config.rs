@@ -12,6 +12,9 @@ use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 /// The most priority levels that can be configured.
 pub const MAX_PRIORITY_LEVELS: i32 = 60;
 
+/// How many task IDs a lease of a queue has. Nodes have to agree on it.
+const RANGE_SIZE: i64 = 100_000;
+
 macro_rules! task_queue_settings {
     ($($(#[$doc:meta])* $name:ident: $type:ty = $key:ident;)*) => {
         #[derive(Debug, Clone)]
@@ -41,6 +44,8 @@ pub struct QueueConfig {
     task_type: TaskQueueType,
     settings: Settings,
     query_poller_unavailable_window: Property<Duration, Global>,
+    /// Always [`RANGE_SIZE`], except in tests.
+    pub(crate) range_size: i64,
 }
 
 task_queue_settings! {
@@ -62,6 +67,25 @@ task_queue_settings! {
     session_worker_queue_drain_max_rate_per_second: f64 =
         MATCHING_SESSION_WORKER_QUEUE_DRAIN_MAX_RATE_PER_SECOND;
     configured_priority_levels: i64 = MATCHING_PRIORITY_LEVELS;
+    /// How many tasks of a subqueue to keep in memory.
+    get_tasks_batch_size: i64 = MATCHING_GET_TASKS_BATCH_SIZE;
+    /// Reads more tasks once this many are left in memory.
+    get_tasks_reload_at: i64 = MATCHING_GET_TASKS_RELOAD_AT;
+    /// The most tasks in one write.
+    max_task_batch_size: i64 = MATCHING_MAX_TASK_BATCH_SIZE;
+    max_task_delete_batch_size: i64 = MATCHING_MAX_TASK_DELETE_BATCH_SIZE;
+    task_delete_interval: Duration = MATCHING_TASK_DELETE_INTERVAL;
+    /// How often to write the metadata of a queue.
+    update_ack_interval: Duration = MATCHING_UPDATE_ACK_INTERVAL;
+    metadata_update_on_append_interval: Duration = MATCHING_METADATA_UPDATE_ON_APPEND_INTERVAL;
+    /// How many tasks may wait to be written.
+    outstanding_task_appends_threshold: i64 = MATCHING_OUTSTANDING_TASK_APPENDS_THRESHOLD;
+    fairness_pass_dither: bool = MATCHING_FAIRNESS_PASS_DITHER;
+    /// If not zero, backlog metrics are attributed to versions by the partition.
+    backlog_metrics_emit_interval: Duration = MATCHING_BACKLOG_METRICS_EMIT_INTERVAL;
+    breakdown_metrics_by_task_queue: bool = METRICS_BREAKDOWN_BY_TASK_QUEUE;
+    breakdown_metrics_by_partition: bool = METRICS_BREAKDOWN_BY_PARTITION;
+    breakdown_metrics_by_build_id: bool = METRICS_BREAKDOWN_BY_BUILD_ID;
 }
 
 impl QueueConfig {
@@ -73,6 +97,7 @@ impl QueueConfig {
                 .unwrap_or(TaskQueueType::Unspecified),
             settings: Settings::new(collection),
             query_poller_unavailable_window: keys::QUERY_POLLER_UNAVAILABLE_WINDOW.get(collection),
+            range_size: RANGE_SIZE,
         }
     }
 
