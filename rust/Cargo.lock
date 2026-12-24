@@ -3173,6 +3173,7 @@ dependencies = [
  "temporal-config",
  "temporal-dynamicconfig",
  "temporal-frontend",
+ "temporal-history",
  "temporal-membership",
  "temporal-namespace",
  "temporal-namespace-store",
