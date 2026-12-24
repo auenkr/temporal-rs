@@ -30,7 +30,10 @@ fn component(node: &mut ChasmNode) -> Option<&mut ChasmComponentAttributes> {
 }
 
 fn extract(tasks: &mut [Task]) -> Vec<i32> {
-    tasks.iter_mut().map(|t| std::mem::take(&mut t.physical_task_status)).collect()
+    tasks
+        .iter_mut()
+        .map(|t| std::mem::take(&mut t.physical_task_status))
+        .collect()
 }
 
 fn restore(tasks: &mut [Task], statuses: &[i32]) {
@@ -42,25 +45,41 @@ fn restore(tasks: &mut [Task], statuses: &[i32]) {
 impl NodesSnapshot {
     /// Select persisted nodes independently. A changed child can have an unchanged parent.
     pub fn snapshot(&self, exclusive_min: Option<&VersionedTransition>) -> Self {
-        let nodes = self.nodes.iter().filter(|(_, node)| {
-            let last = node.metadata.as_ref().and_then(|m| m.last_update_versioned_transition.as_ref());
-            compare(last, exclusive_min).is_gt()
-        }).map(|(path, node)| (path.clone(), node.clone())).collect();
+        let nodes = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                let last = node
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.last_update_versioned_transition.as_ref());
+                compare(last, exclusive_min).is_gt()
+            })
+            .map(|(path, node)| (path.clone(), node.clone()))
+            .collect();
         Self { nodes }
     }
 
-    pub fn partitioned_snapshot(&self, exclusive_min: Option<&VersionedTransition>) -> (Self, ChasmLocalState) {
+    pub fn partitioned_snapshot(
+        &self,
+        exclusive_min: Option<&VersionedTransition>,
+    ) -> (Self, ChasmLocalState) {
         let mut clean = self.snapshot(exclusive_min);
         let mut local = ChasmLocalState::default();
         for (path, node) in &mut clean.nodes {
-            let Some(attrs) = component(node) else { continue };
+            let Some(attrs) = component(node) else {
+                continue;
+            };
             if attrs.side_effect_tasks.is_empty() && attrs.pure_tasks.is_empty() {
                 continue;
             }
-            local.nodes.insert(path.clone(), ChasmNodeLocalState {
-                side_effect_task_statuses: extract(&mut attrs.side_effect_tasks),
-                pure_task_statuses: extract(&mut attrs.pure_tasks),
-            });
+            local.nodes.insert(
+                path.clone(),
+                ChasmNodeLocalState {
+                    side_effect_task_statuses: extract(&mut attrs.side_effect_tasks),
+                    pure_task_statuses: extract(&mut attrs.pure_tasks),
+                },
+            );
         }
         (clean, local)
     }
@@ -69,11 +88,16 @@ impl NodesSnapshot {
     pub fn merge_cluster_local_state(&mut self, local: &ChasmLocalState) -> MergeResult {
         let mut result = MergeResult::default();
         for (path, state) in &local.nodes {
-            let Some(attrs) = self.nodes.get_mut(path).and_then(component) else { continue };
+            let Some(attrs) = self.nodes.get_mut(path).and_then(component) else {
+                continue;
+            };
             let mut uncovered = false;
             let mut extra = false;
             for (tasks, statuses) in [
-                (&mut attrs.side_effect_tasks, &state.side_effect_task_statuses),
+                (
+                    &mut attrs.side_effect_tasks,
+                    &state.side_effect_task_statuses,
+                ),
                 (&mut attrs.pure_tasks, &state.pure_task_statuses),
             ] {
                 uncovered |= tasks.len() > statuses.len();
@@ -99,32 +123,48 @@ mod tests {
         let prefix = std::env::var("CHASM_IDS").unwrap();
         let read = |suffix: &str| std::fs::read(format!("{prefix}.{suffix}")).unwrap();
         let snapshot = |suffix| NodesSnapshot {
-            nodes: WorkflowMutableState::decode(read(suffix).as_slice()).unwrap().chasm_nodes,
+            nodes: WorkflowMutableState::decode(read(suffix).as_slice())
+                .unwrap()
+                .chasm_nodes,
         };
         let live = snapshot("live");
         let (mut clean, mut local) = live.partitioned_snapshot(None);
         assert_eq!(clean, snapshot("clean"));
-        assert_eq!(local, ChasmLocalState::decode(read("local").as_slice()).unwrap());
-        assert_eq!(clean.merge_cluster_local_state(&local), MergeResult::default());
+        assert_eq!(
+            local,
+            ChasmLocalState::decode(read("local").as_slice()).unwrap()
+        );
+        assert_eq!(
+            clean.merge_cluster_local_state(&local),
+            MergeResult::default()
+        );
         assert_eq!(clean, live);
         let mut replicated = live.clone();
-        replicated.apply_mutation(NodesMutation {
-            updated: snapshot("updates").nodes,
-            ..Default::default()
-        }).unwrap();
+        replicated
+            .apply_mutation(NodesMutation {
+                updated: snapshot("updates").nodes,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(replicated, snapshot("applied"));
         replicated.apply_snapshot(NodesSnapshot::default()).unwrap();
         assert_eq!(replicated.nodes.into_keys().collect::<Vec<_>>(), [""]);
-        let min = VersionedTransition { namespace_failover_version: 0, transition_count: 1 };
+        let min = VersionedTransition {
+            namespace_failover_version: 0,
+            transition_count: 1,
+        };
         assert!(live.snapshot(Some(&min)).nodes.is_empty());
 
         let statuses = local.nodes.get_mut("").unwrap();
         statuses.side_effect_task_statuses.pop();
         statuses.pure_task_statuses.push(9);
         local.nodes.insert("deleted".into(), Default::default());
-        assert_eq!(clean.merge_cluster_local_state(&local), MergeResult {
-            nodes_with_uncovered_tasks: 1,
-            nodes_with_extra_statuses: 1,
-        });
+        assert_eq!(
+            clean.merge_cluster_local_state(&local),
+            MergeResult {
+                nodes_with_uncovered_tasks: 1,
+                nodes_with_extra_statuses: 1,
+            }
+        );
     }
 }

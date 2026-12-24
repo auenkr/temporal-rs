@@ -16,12 +16,21 @@ pub struct NodesMutation {
 }
 
 fn last(node: &ChasmNode) -> Option<&VersionedTransition> {
-    node.metadata.as_ref()?.last_update_versioned_transition.as_ref()
+    node.metadata
+        .as_ref()?
+        .last_update_versioned_transition
+        .as_ref()
 }
 
 fn task_order(a: &Task, b: &Task) -> Ordering {
-    compare(a.versioned_transition.as_ref(), b.versioned_transition.as_ref())
-        .then_with(|| a.versioned_transition_offset.cmp(&b.versioned_transition_offset))
+    compare(
+        a.versioned_transition.as_ref(),
+        b.versioned_transition.as_ref(),
+    )
+    .then_with(|| {
+        a.versioned_transition_offset
+            .cmp(&b.versioned_transition_offset)
+    })
 }
 
 fn pure_order(a: &Task, b: &Task) -> Ordering {
@@ -51,8 +60,16 @@ fn carry_over(mut source: &[Task], target: &mut [Task], order: fn(&Task, &Task) 
 impl NodesSnapshot {
     /// Apply a full snapshot, retaining the root even if the source has CHASM disabled.
     pub fn apply_snapshot(&mut self, incoming: Self) -> Result<(), ServiceError> {
-        let deleted = self.nodes.keys().filter(|k| !incoming.nodes.contains_key(*k)).cloned().collect();
-        self.apply_mutation(NodesMutation { updated: incoming.nodes, deleted })
+        let deleted = self
+            .nodes
+            .keys()
+            .filter(|k| !incoming.nodes.contains_key(*k))
+            .cloned()
+            .collect();
+        self.apply_mutation(NodesMutation {
+            updated: incoming.nodes,
+            deleted,
+        })
     }
 
     /// Validate paths before mutating. Deleting a parent removes its entire persisted subtree.
@@ -60,11 +77,17 @@ impl NodesSnapshot {
         for key in mutation.updated.keys() {
             path::decode(key)?;
             if mutation.deleted.contains(key) {
-                return Err(ServiceError::internal(format!("conflicting updates for {key}")));
+                return Err(ServiceError::internal(format!(
+                    "conflicting updates for {key}"
+                )));
             }
         }
-        let deleted = mutation.deleted.iter().filter(|k| !k.is_empty())
-            .map(|k| path::decode(k)).collect::<Result<BTreeSet<_>, _>>()?;
+        let deleted = mutation
+            .deleted
+            .iter()
+            .filter(|k| !k.is_empty())
+            .map(|k| path::decode(k))
+            .collect::<Result<BTreeSet<_>, _>>()?;
         if !deleted.is_empty() {
             let mut remove = Vec::new();
             for key in self.nodes.keys() {
@@ -79,7 +102,10 @@ impl NodesSnapshot {
         }
         for (key, mut incoming) in mutation.updated {
             let current = self.nodes.get_mut(&key);
-            if current.as_deref().is_some_and(|n| compare(last(n), last(&incoming)).is_eq()) {
+            if current
+                .as_deref()
+                .is_some_and(|n| compare(last(n), last(&incoming)).is_eq())
+            {
                 continue;
             }
             if let Some(attrs) = component(&mut incoming) {
@@ -114,6 +140,9 @@ mod tests {
         assert_eq!(tree.nodes.len(), 6);
         delta.updated.clear();
         tree.apply_mutation(delta).unwrap();
-        assert_eq!(tree.nodes.into_keys().collect::<Vec<_>>(), ["", r"a\$other", "ab"]);
+        assert_eq!(
+            tree.nodes.into_keys().collect::<Vec<_>>(),
+            ["", r"a\$other", "ab"]
+        );
     }
 }
