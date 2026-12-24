@@ -108,9 +108,21 @@ impl TaskError {
         match self {
             Self::Terminal(_)
             | Self::History(
-                Error::Stale(StalenessError::StaleState(_)) | Error::Deserialization(_),
+                Error::Stale(StalenessError::StaleState(_))
+                | Error::Deserialization(_)
+                | Error::NotPorted(_),
             ) => true,
             Self::DestinationDown { source, .. } => source.has_terminal_type(),
+            _ => false,
+        }
+    }
+
+    /// Whether this server lacks the code for the task. A Go server may have it, so the task must
+    /// not get lost, even if the dead letter queue is off.
+    pub fn is_not_ported(&self) -> bool {
+        match self {
+            Self::History(Error::NotPorted(_)) => true,
+            Self::DestinationDown { source, .. } => source.is_not_ported(),
             _ => false,
         }
     }
@@ -214,6 +226,9 @@ mod tests {
         assert!(lost.is_terminal() && !lost.has_terminal_type() && !lost.is_internal());
         let stale: TaskError = Error::from(StalenessError::StaleState("x".into())).into();
         assert!(stale.is_terminal());
+        let missing: TaskError = Error::NotPorted("x").into();
+        assert!(missing.is_terminal() && missing.has_terminal_type() && missing.is_not_ported());
+        assert!(!stale.is_not_ported());
         let busy: TaskError = ServiceError::resource_exhausted(
             ResourceExhaustedCause::BusyWorkflow,
             ResourceExhaustedScope::Namespace,
