@@ -36,6 +36,7 @@ pub struct ServiceParts {
 
 /// A node shares one matching client across task forwarding and user data requests.
 pub struct NodeServices {
+    pub history: Arc<crate::client::HistoryRpc>,
     pub queues: Arc<Services>,
     pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
     pub user_data_client: Arc<dyn crate::client::UserDataClient>,
@@ -44,7 +45,9 @@ pub struct NodeServices {
 impl NodeServices {
     pub fn new(parts: ServiceParts) -> Self {
         let matching = Arc::new(crate::client::MatchingRpc(parts.matching));
+        let history = Arc::new(crate::client::HistoryRpc(parts.history));
         Self {
+            history: history.clone(),
             user_data_store: parts.tasks.clone(),
             user_data_client: matching.clone(),
             queues: Arc::new(Services {
@@ -53,7 +56,7 @@ impl NodeServices {
                 task_store: parts.tasks,
                 fair_task_store: parts.fair_tasks,
                 matching,
-                history: Arc::new(crate::client::HistoryRpc(parts.history)),
+                history,
                 deployments: parts.deployments,
                 metrics: parts.metrics,
                 time: Arc::new(crate::clock::RealTimeSource),

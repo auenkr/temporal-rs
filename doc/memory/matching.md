@@ -294,3 +294,14 @@ address to CreateMatchingGRPCConnection. This direct dial differs from the front
 membership target with an empty endpoint. Use the common transport fix tracked by M5 for
 empty authorities. Matching accepts gzip on the server and the startup test sends compressed
 metadata requests. A real Go caller against the Rust listener still needs a swap evaluation.
+
+## Activity starts
+
+HistoryRpc::record_activity_task_started maps task data, dispatch revision, limiter refs and poll
+identity to history. Generate the request ID once before invoking the retrying history client.
+Use a one-second cap for sync match and ten seconds for backlog tasks, bounded by the poll.
+The routed history client selects the workflow shard or decodes the CHASM component reference.
+client::activity::poll_response returns the Go token format, including the attempt stamp only on
+component tasks and a non-nil schedule-to-close timeout for older scheduled events. The reference
+job compares 2,000 encoded responses with Go's real matching builder. The inbound add and poll
+RPCs still need a partition manager and completion handling before a Rust matching swap.
