@@ -315,7 +315,7 @@ impl Engine {
             .wrapped_namespace(&r.namespace, &request.namespace_id, queues)
             .await?;
         let manager = self.load_owner(namespace.id(), &r.task_queue).await?;
-        let data = manager.user_data.user_data()?;
+        let data = manager.user_data.latest_user_data().await?;
         let none = TaskQueueUserData::default();
         let data = data.as_ref().and_then(|d| d.data.as_ref()).unwrap_or(&none);
         let rules = data.versioning_data.clone().unwrap_or_default();
@@ -443,7 +443,7 @@ impl Engine {
             }
             manager => manager?,
         };
-        let data = manager.user_data.user_data()?;
+        let data = manager.user_data.latest_user_data().await?;
         let data = data.as_ref().and_then(|d| d.data.as_ref());
         let sets = data.and_then(|d| d.versioning_data.clone());
         let response = version_sets::to_build_id_ordering_response(
@@ -568,7 +568,7 @@ impl Engine {
             request.task_queue_type(),
         )?;
         let (manager, _) = self.load(&partition).await?;
-        let data = manager.user_data.user_data()?;
+        let data = manager.user_data.latest_user_data().await?;
         let data = data.as_ref().and_then(|d| d.data.as_ref());
         let deployments = data
             .and_then(|d| d.per_type.get(&request.task_queue_type))

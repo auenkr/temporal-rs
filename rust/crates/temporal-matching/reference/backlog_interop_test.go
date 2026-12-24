@@ -161,6 +161,8 @@ type interopTask struct {
 	// written is false if the write failed. The task may exist nevertheless.
 	written  bool
 	finished bool
+	// finishedBy has the owners that delivered the task.
+	finishedBy []interopOwner
 }
 
 func newInteropQueue(t *testing.T, db interopDatabase, fair bool) *interopQueue {
@@ -276,7 +278,12 @@ func (q *interopQueue) finish(kind ownerKind, owner interopOwner, max int) (int,
 		if expected.finished {
 			q.repeated++
 		}
+		// The next owner may repeat a task whose ack was not persisted, but no owner repeats its own.
+		if slices.Contains(expected.finishedBy, owner) {
+			q.t.Errorf("one %s owner delivered %v twice", kind, task)
+		}
 		expected.finished = true
+		expected.finishedBy = append(expected.finishedBy, owner)
 	}
 	return len(tasks), nil
 }
@@ -541,6 +548,9 @@ func testDraining(q *interopQueue, writer, drainer ownerKind) {
 	q.False(q.status(draining).IsDrained)
 	q.finishDraining(drainer, draining)
 	q.checkEmpty()
+	// Only the drainer has delivered tasks, so there was no ack to lose.
+	q.Zero(q.repeated, "tasks that were delivered twice while draining")
+	q.Equal(250, q.delivered[drainer])
 }
 
 func (q *interopQueue) finishDraining(drainer ownerKind, draining interopOwner) {
