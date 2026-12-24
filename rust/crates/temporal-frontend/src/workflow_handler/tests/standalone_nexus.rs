@@ -144,6 +144,7 @@ async fn rejects_invalid_requests() {
         nexus_enabled(),
         vec![
             (keys::MAX_ID_LENGTH_LIMIT.key(), Value::from(20)),
+            (keys::callback::MAX_PER_EXECUTION.key(), Value::from(2)),
             (
                 keys::nexus_operation::MAX_SERVICE_NAME_LENGTH.key(),
                 Value::from(10),
@@ -207,8 +208,8 @@ async fn rejects_invalid_requests() {
             "on_conflict_options: attach_completion_callbacks requires attach_request_id to be set",
         ),
         (
-            |r| r.completion_callbacks = vec![Callback::default(); 100],
-            "cannot attach more than 32 callbacks to an execution",
+            |r| r.completion_callbacks = vec![Callback::default(); 3],
+            "cannot attach more than 2 callbacks to an execution",
         ),
     ];
     for (change, message) in cases {
