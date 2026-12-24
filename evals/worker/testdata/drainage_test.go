@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/protobuf/proto"
@@ -131,10 +133,23 @@ func TestDeploymentDrainage(t *testing.T) {
 		pinned.RegisterWorkflow(pinnedExecution)
 		if err := pinned.Start(); err != nil { t.Fatal(err) }
 		defer pinned.Stop()
-		target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:"pinned-execution", TaskQueue:queue, VersioningOverride:&client.PinnedVersioningOverride{Version:version},
-		}, pinnedExecution)
-		if err != nil { t.Fatal(err) }
+		// Worker.Start returns before matching processes its first versioned poll.
+		// Retry only that specific registration race, always with the same workflow ID.
+		startCtx, stopStart := context.WithTimeout(ctx,time.Minute)
+		defer stopStart()
+		var target client.WorkflowRun
+		for {
+			var startErr error
+			target, startErr = cli.ExecuteWorkflow(startCtx, client.StartWorkflowOptions{
+				ID:"pinned-execution", TaskQueue:queue, VersioningOverride:&client.PinnedVersioningOverride{Version:version},
+			}, pinnedExecution)
+			if startErr == nil { break }
+			if !strings.Contains(startErr.Error(),worker_versioning.ErrPinnedVersionNotInTaskQueueSubstring) { t.Fatal(startErr) }
+			select {
+			case <-startCtx.Done(): t.Fatalf("versioned worker did not register: %v",startErr)
+			case <-time.After(200*time.Millisecond):
+			}
+		}
 		awaitVisibleCount(t,ctx,cli,env.Namespace,1)
 		verifyDrainage(t,ctx,cli,"active","demo",enumspb.VERSION_DRAINAGE_STATUS_DRAINING)
 		verifyDrainage(t,ctx,cli,"absent","missing",enumspb.VERSION_DRAINAGE_STATUS_DRAINED)

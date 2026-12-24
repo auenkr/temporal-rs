@@ -81,6 +81,13 @@ insufficient evidence of replay compatibility. SDK Core exposes StartTimer.seq a
 Any alternative sequence allocation must be verified in both directions with the original
 histories before the system queue can be used.
 
+GitHub job 159192641268 confirmed that the high-level SDK implementation fails both
+directions. Go emitted timer ID 5. Its replayer rejected the Rust timer command. Rust
+replay encountered Go's TimerCanceled at event 10 where it expected workflow cancellation.
+Also, starting a pinned execution immediately after Worker.Start can race matching's
+first versioned poll. Retry only the missing-version-in-task-queue error for one minute
+using the same workflow ID. This does not skip or weaken the visibility assertions.
+
 The SDK Core experiment uses activation.history_length plus two for the reservation's
 first command. The intervening event is WorkflowTaskCompleted. It uses this sequence for
 both StartTimer and CancelTimer. The live poller and replayer share the same activation
