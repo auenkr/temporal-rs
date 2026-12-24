@@ -703,6 +703,10 @@ impl MutableState {
     }
 
     /// Records which event a client request led to, so that the request can be repeated.
+    pub fn has_request_id(&self, request_id: &str) -> bool {
+        self.execution_state.request_ids.contains_key(request_id)
+    }
+
     pub fn attach_request_id(&mut self, request_id: &str, event_type: EventType, event_id: i64) {
         let before = self.execution_state.encoded_len() as i64;
         let info = RequestIdInfo {

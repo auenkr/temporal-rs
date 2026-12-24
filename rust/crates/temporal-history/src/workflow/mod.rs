@@ -10,4 +10,5 @@ pub mod retry;
 pub mod state_status;
 pub mod storage_usage;
 pub mod timer_sequence;
+pub mod update;
 mod versioning_info;
