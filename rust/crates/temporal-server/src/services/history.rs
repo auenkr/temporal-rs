@@ -27,9 +27,18 @@ pub fn shard_controller(
     if persistence.num_history_shards <= 0 {
         return Err("history requires a positive number of shards".into());
     }
-    let resolver = shared.monitor.resolver(ServiceName::History).map_err(|e| e.to_string())?;
-    let shard_manager = shared.persistence.shard_manager().map_err(|e| e.to_string())?;
-    let execution_manager = shared.persistence.execution_manager().map_err(|e| e.to_string())?;
+    let resolver = shared
+        .monitor
+        .resolver(ServiceName::History)
+        .map_err(|e| e.to_string())?;
+    let shard_manager = shared
+        .persistence
+        .shard_manager()
+        .map_err(|e| e.to_string())?;
+    let execution_manager = shared
+        .persistence
+        .execution_manager()
+        .map_err(|e| e.to_string())?;
     let dc = &shared.dynamic_config;
     let config = Config::new(dc, persistence.num_history_shards);
     let time_source = Arc::new(RealTimeSource);
@@ -60,7 +69,9 @@ pub fn shard_controller(
         host_event_cache,
         engine_factory,
         host_identity: shared.host.address().to_owned(),
-        serialize_writes: persistence.data_stores.get(&persistence.default_store)
+        serialize_writes: persistence
+            .data_stores
+            .get(&persistence.default_store)
             .is_some_and(|store| store.cassandra.is_some()),
     };
     Ok(Controller::new(

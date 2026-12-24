@@ -93,9 +93,15 @@ async fn history_acquires_and_releases_sqlite_shards() {
     let controller = eventually("history starts", async || {
         assert!(!server.is_finished(), "history stopped during startup");
         services.controller.lock().unwrap().clone()
-    }).await;
-    tokio::time::timeout(Duration::from_secs(30), controller.initial_shards_acquired())
-        .await.unwrap().unwrap();
+    })
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        controller.initial_shards_acquired(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(services.engines.started.load(Ordering::SeqCst), 4);
     let first = controller.shard(1).unwrap();
     for id in 1..=4 {
