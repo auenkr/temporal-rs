@@ -47,6 +47,8 @@ struct RunningHistory(Arc<ShardController>);
 #[async_trait]
 impl Services for History {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        let matching = shared.matching().unwrap();
+        assert!(Arc::ptr_eq(&matching, &shared.matching().unwrap()));
         let controller = shard_controller(shared, self.engines.clone())?;
         *self.controller.lock().unwrap() = Some(controller.clone());
         Ok(Box::new(RunningHistory(controller)))
@@ -143,9 +145,7 @@ async fn round_trip_tasks(controller: &ShardController, managers: &ManagerFactor
 
 #[tokio::test(flavor = "multi_thread")]
 async fn history_acquires_and_releases_sqlite_shards() {
-    let mut config = config("history-shards");
-    let section = config.services.remove("matching").unwrap();
-    config.services.insert("history".into(), section);
+    let config = config("history-shards");
     let managers = managers(&config).await;
     let store = managers.shard_manager().unwrap();
     let services = Arc::new(History::default());
