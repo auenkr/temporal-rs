@@ -185,6 +185,7 @@ impl Setup {
             deployments: self.deployments.clone(),
             metrics: node_metrics.handler(),
             time: self.time.clone(),
+            lease_turns: Arc::default(),
         };
         let host = Arc::new(TestHost::default());
         let weak_host = Arc::downgrade(&host);
