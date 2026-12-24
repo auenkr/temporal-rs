@@ -54,7 +54,10 @@ mod tests {
     #[test]
     fn expiration_is_strict_and_duplicate_is_atomic() {
         let mut ids = ChasmRequestIDs::default();
-        let mut now = Timestamp { seconds: 5, nanos: 1 };
+        let mut now = Timestamp {
+            seconds: 5,
+            nanos: 1,
+        };
         attach(&mut ids, "x".into(), now, 1, 0).unwrap();
         assert_eq!(ids.request_ids["x"].nanos, 0);
         let before = ids.clone();
@@ -71,7 +74,10 @@ mod tests {
     fn go_request_ids() {
         let mut ids = ChasmRequestIDs::default();
         for (id, seconds) in [("b", 10), ("d", 10), ("c", 10), ("e", 9), ("a", 10)] {
-            let now = Timestamp { seconds, nanos: 123 };
+            let now = Timestamp {
+                seconds,
+                nanos: 123,
+            };
             attach(&mut ids, id.into(), now, 4, 0).unwrap();
         }
         let data = std::fs::read(std::env::var_os("CHASM_IDS").unwrap()).unwrap();
