@@ -173,7 +173,10 @@ mod tests {
         let remaining = adjusted_stats(&default, source.clone(), &source, &info);
         assert_eq!(aggregate_stats(&remaining), stats(0, 0, 0.0, 0.0));
         let sticky = QueueKey::unversioned(queue.sticky_partition("sticky"));
-        assert_eq!(adjusted_stats(&sticky, source.clone(), &source, &info), source);
+        assert_eq!(
+            adjusted_stats(&sticky, source.clone(), &source, &info),
+            source
+        );
     }
 
     #[test]
