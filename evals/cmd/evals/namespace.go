@@ -51,6 +51,9 @@ func namespaceSmoke() (err error) {
 				return err
 			}
 		}
+		if err := checkAuthorities(implementation); err != nil {
+			return err
+		}
 		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			return err

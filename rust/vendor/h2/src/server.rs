@@ -1704,20 +1704,28 @@ impl proto::Peer for Peer {
         // Convert the URI
         let mut parts = uri::Parts::default();
 
-        // A request translated from HTTP/1 must not include the :authority
-        // header
-        // grpc-go sends an empty authority for Temporal membership targets.
-        // Handle it like an omitted authority only for ordinary gRPC requests.
-        let grpc = fields.get("content-type").is_some_and(|v| v == "application/grpc");
-        if let Some(authority) = pseudo.authority.filter(|a| is_connect || !grpc || !a.is_empty()) {
+        if let Some(authority) = pseudo.authority {
             let maybe_authority = uri::Authority::from_maybe_shared(authority.clone().into_inner());
-            parts.authority = Some(maybe_authority.or_else(|why| {
-                malformed!(
+            parts.authority = match maybe_authority {
+                Ok(parsed) => Some(parsed),
+                // grpc-go's membership resolver has an empty endpoint. Do not
+                // reinterpret Host, accept invalid nonempty values or change CONNECT.
+                Err(why) if authority.is_empty()
+                    && b.method_ref() == Some(&Method::POST)
+                    && fields.get("content-type").is_some_and(|v| v == "application/grpc")
+                    && !fields.contains_key("host") => {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| {
+                        tracing::warn!(%why, "h2 decoded empty :authority on gRPC POST; treating it as absent");
+                    });
+                    None
+                }
+                Err(why) => malformed!(
                     "malformed headers: malformed authority ({:?}): {}",
                     authority,
                     why,
-                )
-            })?);
+                ),
+            };
         }
 
         // A :scheme is required, except CONNECT.

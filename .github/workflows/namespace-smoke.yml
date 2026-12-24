@@ -6,6 +6,8 @@ on:
     paths:
       - .github/workflows/namespace-smoke.yml
       - evals/cmd/evals/namespace.go
+      - evals/cmd/evals/authority.go
+      - rust/vendor/h2/**
       - evals/cmd/evals/workflow_smoke.go
       - rust/crates/temporal-server/src/services/frontend/**
       - rust/crates/temporal-frontend/src/workflow_handler/**
