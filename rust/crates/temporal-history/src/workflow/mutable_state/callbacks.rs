@@ -46,7 +46,10 @@ impl MutableState {
         if attrs.type_id != generate_type_id("callback.callback") {
             return Err(Error::NotPorted("unknown callback component"));
         }
-        let data = node.data.as_ref().ok_or_else(|| invalid("missing callback data"))?;
+        let data = node
+            .data
+            .as_ref()
+            .ok_or_else(|| invalid("missing callback data"))?;
         Stored::from_blob(data).map(Some).map_err(invalid)
     }
 
@@ -65,8 +68,12 @@ impl MutableState {
         let Some(node) = self.chasm_nodes.get(&path) else {
             return Ok(Validation::Missing);
         };
-        if !compare(info.component_initial_versioned_transition.as_ref(),
-                    node.metadata.initial_versioned_transition.as_ref()).is_eq() {
+        if !compare(
+            info.component_initial_versioned_transition.as_ref(),
+            node.metadata.initial_versioned_transition.as_ref(),
+        )
+        .is_eq()
+        {
             return Ok(Validation::Missing);
         }
         let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
@@ -88,12 +95,16 @@ impl MutableState {
             info.data.as_ref()
         };
         let task: InvocationTask = decode(&task_blob(data)?).map_err(invalid)?;
-        let state = self.workflow_callback(key)?.ok_or_else(|| invalid("missing callback"))?;
-        Ok(if state.status == CallbackStatus::Scheduled as i32 && state.attempt == task.attempt {
-            Validation::Current
-        } else {
-            Validation::InvalidAttempt
-        })
+        let state = self
+            .workflow_callback(key)?
+            .ok_or_else(|| invalid("missing callback"))?;
+        Ok(
+            if state.status == CallbackStatus::Scheduled as i32 && state.attempt == task.attempt {
+                Validation::Current
+            } else {
+                Validation::InvalidAttempt
+            },
+        )
     }
 
     pub fn validate_callback_backoff(&self, key: &str, task: &BackoffTask) -> Result<bool> {
