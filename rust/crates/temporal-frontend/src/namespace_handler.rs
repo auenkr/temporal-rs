@@ -4,6 +4,8 @@
 //! Go reports the changes as wide events too, which are not ported.
 
 mod transport;
+mod update;
+pub(crate) use update::ALLOCATED;
 
 use std::sync::Arc;
 
@@ -71,6 +73,7 @@ pub struct NamespaceHandler {
 }
 
 struct Settings {
+    max_bad_binaries: Property<i64, Namespace>,
     min_retention_global: Property<Duration, Global>,
     min_retention_local: Property<Duration, Global>,
     transport_mode: Property<String, Global>,
@@ -107,6 +110,7 @@ impl Settings {
         use keys::{activity, nexus_operation};
 
         Self {
+            max_bad_binaries: keys::FRONTEND_MAX_BAD_BINARIES.get(config),
             min_retention_global: keys::NAMESPACE_MIN_RETENTION_GLOBAL.get(config),
             min_retention_local: keys::NAMESPACE_MIN_RETENTION_LOCAL.get(config),
             transport_mode: keys::NAMESPACE_REPLICATION_TRANSPORT_MODE.get(config),

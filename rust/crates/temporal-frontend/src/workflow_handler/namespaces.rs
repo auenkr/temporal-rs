@@ -42,6 +42,10 @@ impl WorkflowHandler {
         Ok(self.namespaces()?.describe(request).await?)
     }
 
+    pub(super) async fn update_namespace(&self, _: Context, request: UpdateNamespaceRequest) -> Result<UpdateNamespaceResponse, Status> {
+        Ok(self.namespaces()?.update(request).await?)
+    }
+
     pub(super) async fn deprecate_namespace(
         &self,
         _: Context,

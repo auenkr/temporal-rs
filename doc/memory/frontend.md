@@ -162,7 +162,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | RegisterNamespace | partial | POST `/cluster/namespaces` |
 | DescribeNamespace | partial | GET `/cluster/namespaces/{namespace}` |
 | ListNamespaces | partial | GET `/cluster/namespaces` |
-| UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
+| UpdateNamespace | partial | POST `/cluster/namespaces/{namespace}/update` |
 | DeprecateNamespace | partial |  |
 | StartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
 | ExecuteMultiOperation | yes |  |
@@ -287,9 +287,9 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 
 | RPC | Status | HTTP |
 |---|---|---|
-| AddSearchAttributes | no |  |
-| RemoveSearchAttributes | no |  |
-| ListSearchAttributes | no | GET `/cluster/namespaces/{namespace}/search-attributes` |
+| AddSearchAttributes | partial |  |
+| RemoveSearchAttributes | partial |  |
+| ListSearchAttributes | partial | GET `/cluster/namespaces/{namespace}/search-attributes` |
 | DeleteNamespace | no |  |
 | SoftDeleteNamespace | no |  |
 | RestoreNamespace | no |  |
@@ -410,12 +410,12 @@ still require a backend that is unavailable in this binary.
 
 - AdminService exposes DescribeCluster through the same authorization chain,
   using the live membership monitor and persisted cluster metadata. Other
-  admin methods use generated UNIMPLEMENTED defaults. OperatorService,
-  reflection, HTTP and internal-frontend are not registered.
+  admin methods use generated UNIMPLEMENTED defaults. OperatorService serves SQL search attribute add, remove and list.
+  Reflection, HTTP and internal-frontend are not registered.
 - Global namespace replication is rejected at startup. Archive destinations
   have no provider, and archived history cannot be read. CHASM worker state
   calls, including the heartbeat path, have no backend.
-- UpdateNamespace, schedules, worker deployment administration and other
+- Global namespace updates, schedules, worker deployment administration and other
   workflow rows marked no remain unimplemented. The fixture is retained for
   its Go → Rust → Go checks independently of production evals.
 
@@ -474,3 +474,18 @@ unregistered (15 methods). Missing groups include namespace updates,
 archived listing, schedules, deployments, workflow rules, standalone
 activities and standalone Nexus operations. Only DescribeCluster is
 explicit on Admin. See the per-method tables above for details.
+
+The operator branch adds local UpdateNamespace and SQL AddSearchAttributes,
+RemoveSearchAttributes and ListSearchAttributes. This brings dispatch to
+71/123 Workflow, 3/15 Operator and 1/52 Admin. These RPCs share Intercepted
+and the configured authorizer. Namespace admin is required for updates,
+adds and removals. Listing requires reader access. Batch mutations require
+writer access, and batch reads require reader access.
+
+Updates read the metadata version before reading the namespace, preserve
+unknown fields and use the expected version on write. SQL aliases map
+preallocated fields from refreshed cluster metadata to names in the
+namespace config. The eval compares persisted updates, rejected retention,
+reserved names and idempotent alias add/list/remove with Go. Global
+promotion, cross-cluster writes and Elasticsearch mapping are out of scope
+for the registered single-cluster SQL server.

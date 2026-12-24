@@ -179,6 +179,8 @@ impl Context {
 }
 
 impl WorkflowHandler {
+    pub(crate) fn attribute_sources(&self) -> &Translator { &self.search_attributes }
+
     pub fn stores(&self) -> &Stores {
         &self.stores
     }
@@ -343,6 +345,7 @@ handlers! {
     describe_batch_operation: DescribeBatchOperationRequest => DescribeBatchOperationResponse,
     list_batch_operations: ListBatchOperationsRequest => ListBatchOperationsResponse,
     start_batch_operation: StartBatchOperationRequest => StartBatchOperationResponse,
+    update_namespace: UpdateNamespaceRequest => UpdateNamespaceResponse,
     register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,
     list_namespaces: ListNamespacesRequest => ListNamespacesResponse,
     describe_namespace: DescribeNamespaceRequest => DescribeNamespaceResponse,

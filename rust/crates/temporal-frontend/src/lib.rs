@@ -6,6 +6,7 @@ mod durations;
 mod errors;
 mod field_mask;
 pub mod namespace_handler;
+pub mod operator;
 pub mod namespace_rules;
 pub mod redirection;
 pub mod request;
