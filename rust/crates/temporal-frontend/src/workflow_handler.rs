@@ -217,15 +217,19 @@ impl WorkflowHandler {
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
-                batch_targets: keys::FRONTEND_MAX_EXECUTION_COUNT_BATCH_OPERATION_PER_NAMESPACE.get(config),
+                batch_targets: keys::FRONTEND_MAX_EXECUTION_COUNT_BATCH_OPERATION_PER_NAMESPACE
+                    .get(config),
                 batch_memo_limit: keys::MEMO_SIZE_LIMIT_ERROR.get(config),
                 omit_targets: keys::FRONTEND_OMIT_BATCH_OPERATION_EXECUTIONS_IN_MEMO.get(config),
-                batch_activity: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_ACTIVITIES.get(config),
-                batch_nexus: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_NEXUS_OPERATIONS.get(config),
+                batch_activity: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_ACTIVITIES
+                    .get(config),
+                batch_nexus: keys::FRONTEND_ENABLE_BATCH_OPERATIONS_FOR_STANDALONE_NEXUS_OPERATIONS
+                    .get(config),
                 chasm: keys::ENABLE_CHASM.get(config),
                 standalone_nexus: keys::nexus_operation::ENABLED.get(config),
                 batch_enabled: keys::FRONTEND_ENABLE_BATCHER.get(config),
-                max_batches: keys::FRONTEND_MAX_CONCURRENT_BATCH_OPERATION_PER_NAMESPACE.get(config),
+                max_batches: keys::FRONTEND_MAX_CONCURRENT_BATCH_OPERATION_PER_NAMESPACE
+                    .get(config),
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
