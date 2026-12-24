@@ -25,9 +25,7 @@ use super::{
 };
 use crate::{
     query::{QueryConverter, Value},
-    store::{
-        Closed, Count, ExecutionInfo, Page, Query, Record, SearchAttributeSources, Store,
-    },
+    store::{Closed, Count, ExecutionInfo, Page, Query, Record, SearchAttributeSources, Store},
 };
 
 #[derive(Clone)]
@@ -88,9 +86,8 @@ impl PageToken {
             search_after: Some(search_after),
             query_time: Some(time::to_rfc3339_nano(query_time)),
         };
-        serde_json::to_vec(&token).map_err(|e| {
-            PersistenceError::Internal(format!("unable to serialize page token: {e}"))
-        })
+        serde_json::to_vec(&token)
+            .map_err(|e| PersistenceError::Internal(format!("unable to serialize page token: {e}")))
     }
 }
 
@@ -161,10 +158,7 @@ struct Params {
     group_by: Option<String>,
 }
 
-fn convert(
-    query: &Query,
-    converter: &mut QueryConverter<'_, EsQueryConverter>,
-) -> Result<Params> {
+fn convert(query: &Query, converter: &mut QueryConverter<'_, EsQueryConverter>) -> Result<Params> {
     let params = converter.convert(&query.query)?;
     let namespace = (!query.namespace_id.is_empty()).then(|| {
         let id = Value::String(query.namespace_id.clone());
@@ -173,7 +167,9 @@ fn convert(
     let query = match (namespace, params.filter) {
         (None, None) => None,
         (None, Some(EsQuery::Bool(query))) => Some(query),
-        (namespace, filter) => Some(BoolQuery::all(namespace.into_iter().chain(filter).collect())),
+        (namespace, filter) => Some(BoolQuery::all(
+            namespace.into_iter().chain(filter).collect(),
+        )),
     };
     let sort = params.order_by.iter().map(|(column, descending)| {
         let order = if *descending { "desc" } else { "asc" };
@@ -616,8 +612,16 @@ mod tests {
     async fn rejects_requests() {
         let store = store(true, true);
         for (query, last, expected) in [
-            ("GROUP BY ExecutionStatus", vec![], "GROUP BY clause is not supported"),
-            ("ORDER BY WorkflowId", vec![], "ORDER BY clause is not supported"),
+            (
+                "GROUP BY ExecutionStatus",
+                vec![],
+                "GROUP BY clause is not supported",
+            ),
+            (
+                "ORDER BY WorkflowId",
+                vec![],
+                "ORDER BY clause is not supported",
+            ),
             (
                 "",
                 vec![json!(1)],

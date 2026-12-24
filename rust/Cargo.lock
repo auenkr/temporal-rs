@@ -3023,8 +3023,14 @@ name = "temporal-persistence-visibility"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "flate2",
  "prost",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "temporal-common",
