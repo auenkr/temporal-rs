@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
-
-use crate::farm::fingerprint32;
+use temporal_common::farm::fingerprint32;
 
 pub type Labels = BTreeMap<String, String>;
 

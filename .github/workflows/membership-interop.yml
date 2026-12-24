@@ -9,6 +9,7 @@ on:
       - rust/Cargo.toml
       - rust/Cargo.lock
       - rust/rust-toolchain.toml
+      - rust/crates/temporal-common/src/farm.rs
       - rust/crates/temporal-membership/**
       - rust/crates/temporal-tchannel/**
   workflow_dispatch:
