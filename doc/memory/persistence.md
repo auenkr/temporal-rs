@@ -197,7 +197,8 @@ Go's test helpers from `go/schema`.
   times: all calls to Rust; writes to Go and reads to Rust; the reverse; a random side for every call.
 - `TestRustContention` lets four Go and four Rust writers compete for a shard range ID, a task queue lease
   (v1 and v2), the creation of a workflow and the update of a workflow. Each of 50 rounds must have exactly
-  one winner, and both sides must win some rounds.
+  one winner and seven accepted conflicts. For creation, check each winner separately on a fresh key.
+  The other tests still require both sides to win races.
 - `TestRustNamespaceRegistry` and `TestRustClusterMetadata` compare the caches of `temporal-namespace` with
   Go's after writes by Go. `TestRustSearchAttributes` does so for custom search attributes, in both directions.
 - When two writers create the same workflow and neither saw a current execution, the loser gets
@@ -228,3 +229,11 @@ cycle the other 25 through one to five milliseconds of delay shared by all
 four Go writers. Log Rust wins for both groups separately. This exercises
 both winner paths and is not a throughput benchmark. Keep the one-winner,
 expected loser errors and positive win count checks on each backend.
+
+### CreateWorkflow contention timing
+
+The MySQL job 159668373342 on 7ce4c79b reported 50 Go wins, no Rust wins and no per-round error. The isolated probe af814302 ran three repetitions per store in Actions 51659300794. Each repetition ran 25 simultaneous and 25 staggered races plus two ordered controls. The controls passed on MySQL, PostgreSQL and SQLite. The probe is separate from the shared harness.
+
+In MySQL job 159684390388, Rust won 6/75 simultaneous races and 15/75 staggered races. The backend that first called the current-row lock won 145/150 races. Across the three simultaneous sets, median client start to store entry was 7.23–7.32 ms for Rust and 6.29–6.49 ms for Go. Rust socket write through read took 0.21–0.27 ms and parsing about 0.10 ms. Median history append was 8.01–8.59 ms for Rust and 3.15–4.02 ms for Go. Transaction begin through shard locking took 1.18–2.00 ms and 0.46–0.53 ms respectively. Median difference between the first lock calls in each race was 4.51–8.13 ms, Rust later. These are runner observations, not thresholds. They explain why the 1–5 ms stagger cannot guarantee winner distribution.
+
+Keep the fifty races, winner counts and accepted conflict checks. For creation only, independently verify each backend can commit first and reject all seven remaining writers. Each control has its own workflow ID. Its outcome is excluded from race counts.

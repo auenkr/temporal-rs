@@ -230,9 +230,18 @@ const (
 	writersPerBackend = 4
 )
 
-// contend runs attempt concurrently from Go and Rust. In every round exactly one attempt must
-// succeed and the others must fail with an error that lost accepts.
-func contend(t *testing.T, round func(round int) (attempt func(useGo bool, writer int) error), lost func(error) bool) {
+type contentionRound func(round int) (attempt func(useGo bool, writer int) error)
+
+func contend(t *testing.T, round contentionRound, lost func(error) bool) {
+	t.Helper()
+	wins := raceWriters(t, round, lost)
+	require.Positive(t, wins[true])
+	require.Positive(t, wins[false])
+}
+
+// In every race exactly one attempt must succeed and each loser must return an accepted error.
+func raceWriters(t *testing.T, round contentionRound, lost func(error) bool) map[bool]int {
+	t.Helper()
 	wins := map[bool]int{}
 	var simultaneous int
 	for i := range contentionRounds {
@@ -275,8 +284,7 @@ func contend(t *testing.T, round func(round int) (attempt func(useGo bool, write
 	}
 	t.Logf("%d rounds: Go won %d, Rust won %d", contentionRounds, wins[true], wins[false])
 	t.Logf("Rust wins by start: simultaneous=%d staggered=%d", simultaneous, wins[false]-simultaneous)
-	require.Positive(t, wins[true])
-	require.Positive(t, wins[false])
+	return wins
 }
 
 func isError[T error](err error) bool {
@@ -375,19 +383,42 @@ func TestRustContention(t *testing.T) {
 	}
 
 	t.Run("CreateWorkflow", func(t *testing.T) {
-		contend(t, func(int) func(bool, int) error {
+		fresh := func(int) func(bool, int) error {
 			workflowID := uuid.NewString()
 			return func(useGo bool, _ int) error {
 				return create(executions[useGo], workflowID, uuid.NewString())
 			}
-		}, func(err error) bool {
+		}
+		lost := func(err error) bool {
 			// A writer that finds no current execution, and then loses the race to insert it, gets the
 			// database's duplicate key error as Unavailable. Go's store does not translate it.
 			return isError[*p.CurrentWorkflowConditionFailedError](err) ||
 				isError[*serviceerror.Unavailable](err) &&
 					strings.Contains(err.Error(), "Failed to insert into current_executions table") &&
 					strings.Contains(strings.ToLower(err.Error()), "duplicate")
-		})
+		}
+		raceWriters(t, fresh, lost)
+
+		// Appending history can take longer than the stagger. Exercise each winner
+		// on a fresh key without depending on which backend reaches the row first.
+		for leader, name := range []string{"GoFirst", "RustFirst"} {
+			t.Run(name, func(t *testing.T) {
+				attempt := fresh(contentionRounds + leader)
+				require.NoError(t, attempt(leader == 0, leader))
+				var wg sync.WaitGroup
+				for writer := range 2 * writersPerBackend {
+					if writer == leader {
+						continue
+					}
+					wg.Go(func() {
+						if err := attempt(writer%2 == 0, writer); err == nil || !lost(err) {
+							t.Errorf("writer %d: expected a create conflict, got %T: %v", writer, err, err)
+						}
+					})
+				}
+				wg.Wait()
+			})
+		}
 	})
 
 	t.Run("UpdateWorkflow", func(t *testing.T) {
