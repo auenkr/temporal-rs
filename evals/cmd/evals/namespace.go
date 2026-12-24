@@ -216,8 +216,10 @@ func namespaceSmoke() (err error) {
 				}
 				// The transfer and visibility tasks of the workflow change its state after it is closed.
 				time.Sleep(2 * time.Second)
-				// Go History also updates the approximate CHASM state size after termination.
-				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
+				rustAnswers, err = targets.standaloneAnswers(ctx, client, goName, goID)
+				if err != nil {
+					return err
+				}
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
@@ -241,7 +243,11 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				// Two activities and one Nexus operation are described and polled.
-				if err := compareAnswers("standalone", 8, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+				goAnswers, err := targets.standaloneAnswers(ctx, client, goName, goID)
+				if err != nil {
+					return err
+				}
+				if err := compareAnswers("standalone", 8, goAnswers, rustAnswers); err != nil {
 					return err
 				}
 				goHistory, err := smokeHistory(ctx, client, rustName, execution, 7243)

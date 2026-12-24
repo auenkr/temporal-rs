@@ -2,7 +2,9 @@
 use super::*;
 use temporal_nexus::url::Url;
 use temporal_persistence::serialization::json as protojson;
-use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
+use temporal_proto::temporal::api::failure::v1::{
+    ApplicationFailureInfo, CanceledFailureInfo, Failure, failure::FailureInfo,
+};
 
 fn with_links(mut response: Response, links: Vec<nx::Link>) -> Response {
     for link in links {
@@ -54,6 +56,15 @@ fn worker_error(
             .insert("nexus-operation-state", value);
     }
     response
+}
+
+fn handler_failure(kind: &str, retry: i32, message: &str) -> NexusFailure {
+    let retry = match retry {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    };
+    NexusFailure::handler_error(kind, retry, message, None)
 }
 
 fn handler_status(kind: &str) -> StatusCode {
@@ -116,7 +127,7 @@ pub(super) fn dispatch_response(
                     0,
                 )?
             } else {
-                NexusFailure::default()
+                handler_failure(&error.error_type, error.retry_behavior, "")
             };
             return Ok(worker_error(
                 handler_status(&error.error_type),
@@ -131,10 +142,12 @@ pub(super) fn dispatch_response(
             };
             let body = match failure.cause {
                 Some(cause) => temporal_failure(*cause, 0)?,
-                None => NexusFailure {
-                    message: failure.message,
-                    ..Default::default()
-                },
+                None => {
+                    let mut body =
+                        handler_failure(&info.r#type, info.retry_behavior, &failure.message);
+                    body.stack_trace = failure.stack_trace;
+                    body
+                }
             };
             return Ok(worker_error(
                 handler_status(&info.r#type),
@@ -187,6 +200,33 @@ pub(super) fn dispatch_response(
                     )
                         .into_response(),
                     success.links,
+                ))
+            }
+            Some(Start::OperationError(error)) => {
+                let cause = from_wire(error.failure.unwrap_or_default(), 0)?
+                    .to_temporal()
+                    .map_err(|_| internal())?;
+                let canceled = error.operation_state == "canceled";
+                let info = if canceled {
+                    FailureInfo::CanceledFailureInfo(CanceledFailureInfo::default())
+                } else {
+                    FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
+                        r#type: "OperationError".into(),
+                        non_retryable: true,
+                        ..Default::default()
+                    })
+                };
+                let failure = Failure {
+                    message: cause.message.clone(),
+                    cause: Some(Box::new(cause)),
+                    failure_info: Some(info),
+                    ..Default::default()
+                };
+                Ok(worker_error(
+                    StatusCode::FAILED_DEPENDENCY,
+                    temporal_failure(failure, 0)?,
+                    0,
+                    Some(if canceled { "canceled" } else { "failed" }),
                 ))
             }
             Some(Start::Failure(failure)) => {
