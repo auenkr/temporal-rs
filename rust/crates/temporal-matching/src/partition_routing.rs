@@ -6,8 +6,11 @@ use temporal_proto::temporal::server::api::taskqueue::v1::{
     TaskForwardInfo, task_version_directive::BuildId,
 };
 
+use crate::engine::Manager;
 use crate::error::{Error, Result};
+use crate::poll::PollMetadata;
 use crate::queue_key::QueueVersion;
+use crate::task::Task;
 use crate::{version_rules, version_sets};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -308,5 +311,3 @@ mod tests {
         assert_eq!(unversioned.dispatch, QueueVersion::Unversioned);
     }
 }
-
-use crate::{engine::Manager, poll::PollMetadata, task::Task};
