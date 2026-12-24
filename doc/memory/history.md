@@ -737,3 +737,13 @@ parent initiation version. The focused child_workflow comparison validates
 both histories and links the exact child run to its parent. This slice handles
 ordinary same-namespace children. Outstanding parent-close policies, cron
 and deployment inheritance need separate implementations.
+
+Go's recordchildworkflowcompleted.recordStartedEventIfMissing handles a close
+that arrives before the start acknowledgement. After matching the initiation
+version and child workflow ID, recover the start from the initiation attributes
+and the child's first run ID, then append completion for the final run in the
+same transaction. Check the active namespace again after cross-shard calls.
+For child initiation, cap run timeout by execution timeout and task timeout by
+run timeout before recording the event. The Rust default is 10 seconds as in
+engine/start.rs. Namespace-specific default overrides and reset-chain redirects
+are still outside this path.
