@@ -12,7 +12,10 @@ use temporal_frontend::{
 use temporal_membership::ServiceName;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
 use tonic::service::Routes;
-use tonic_health::{ServingStatus, server::{HealthReporter, health_reporter}};
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
 
 use crate::startup::{Listener, Service, Shared};
 
@@ -36,7 +39,12 @@ pub async fn workflow_service(
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted));
-    let service = Frontend { shared: shared.clone(), chain, routes, health };
+    let service = Frontend {
+        shared: shared.clone(),
+        chain,
+        routes,
+        health,
+    };
     service.set_status(ServingStatus::NotServing).await;
     Box::new(service)
 }
@@ -73,7 +81,8 @@ impl Service for Frontend {
         if let Err(error) = self.shared.monitor.set_draining(true) {
             tracing::warn!(%error, "failed to mark frontend as draining");
         }
-        let delay = keys::FRONTEND_SHUTDOWN_FAIL_HEALTH_CHECK_DURATION.get(&self.shared.dynamic_config);
+        let delay =
+            keys::FRONTEND_SHUTDOWN_FAIL_HEALTH_CHECK_DURATION.get(&self.shared.dynamic_config);
         tokio::time::sleep(delay.get().to_std()).await;
         self.chain.set_healthy(false);
     }
