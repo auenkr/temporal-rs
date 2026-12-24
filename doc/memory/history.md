@@ -637,3 +637,23 @@ even when the workflow worker is unversioned. Check actual workflow
 versioning and session placement, allow the compatibility bit on that
 queue, and reject a different queue as Go does. The persisted activity
 can therefore have use_compatible_version even without a versioned worker.
+
+### Signals, cancellation and activity routing
+
+Go checks UseWorkflowBuildId across queues only when the workflow has no
+assigned build ID, even if it has a legacy worker stamp. Same or omitted
+queue is valid. Assignment rules apply to independent activities, whereas
+compatible ones route to the assigned build ID, then the legacy stamp, or
+unversioned. Deployment behavior overrides these choices. Polling an
+actual versioned worker still requires version and redirect handling.
+
+Signal deduplication uses pending signal request IDs before the closed-state
+check. Cancellation of a closed run succeeds. first_execution_run_id selects
+the current run and verifies the chain. Both methods schedule only when a
+task is needed, preserving first-task backoff for signals. The Go signal
+scenario races the first task, so empty task completions must schedule
+another task when the signal was buffered. The cancellation workflow starts
+a long timer, cancels it, schedules a disconnected cleanup activity and
+ends with CancelWorkflowExecution. The signal_cancel focused eval exercises
+both through the production binaries. Timer firing and failed workflow task
+recovery remain separate.

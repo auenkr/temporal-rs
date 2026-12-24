@@ -94,7 +94,7 @@ impl HistoryHandler {
 // Expand before async_trait so that the generated methods share the same
 // lifetime transformation as the generated HistoryService trait.
 macro_rules! workflow_methods {
-    ($($method:ident $request:ident $response:ident $execution:ident $([$component:ident])?),+ $(,)?) => {
+    ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)? $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
@@ -141,7 +141,7 @@ macro_rules! workflow_methods {
                 $(if !input.$component.is_empty() {
                     return Err(Status::unimplemented("standalone activity component validation"));
                 })?
-                let execution = input.$execution.as_ref().ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))?.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                 let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
                 api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
@@ -151,6 +151,8 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    signal_workflow_execution SignalWorkflowExecutionRequest SignalWorkflowExecutionResponse signal_request.workflow_execution,
+    request_cancel_workflow_execution RequestCancelWorkflowExecutionRequest RequestCancelWorkflowExecutionResponse cancel_request.workflow_execution,
     get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,
     record_activity_task_started RecordActivityTaskStartedRequest RecordActivityTaskStartedResponse workflow_execution[component_ref],
     start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
