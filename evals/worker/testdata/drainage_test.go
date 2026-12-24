@@ -13,6 +13,7 @@ import (
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -23,11 +24,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	batchspb "go.temporal.io/server/api/batch/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/worker/batcher"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
@@ -154,6 +157,10 @@ func TestDeploymentDrainage(t *testing.T) {
 		w.RegisterWorkflow(compareDrainage)
 		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 		w.RegisterWorkflow(compareMatching)
+		for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+			w.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: name})
+		}
+		w.RegisterActivity(batcher.BatchForEval(env.Namespace, ns.NamespaceInfo.Id, cli).BatchActivityWithProtobuf)
 		w.RegisterActivity(versions.GetVersionDrainageStatus)
 		w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
 		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
@@ -246,6 +253,13 @@ func TestDeploymentDrainage(t *testing.T) {
 		awaitVisibleCount(t, ctx, cli, env.Namespace, 0)
 		verifyDrainage(t, ctx, cli, "closed", "demo", enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
 	})
+	for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+		for _, queue := range []string{goQueue, rustQueue} {
+			t.Run(name+"-"+queue,func(t *testing.T) {
+				verifyBatch(t,ctx,cli,env.Namespace, ns.NamespaceInfo.Id,queue,name)
+			})
+		}
+	}
 	for _, suffix := range []string{"", "-restart", "-retry"} {
 		timers := make(map[string]timerEvents)
 		for _, queue := range []string{goQueue, rustQueue} {
@@ -408,11 +422,19 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, nam
 	if len(full.Events) == 0 || full.Events[len(full.Events)-1].GetWorkflowExecutionCanceledEventAttributes() == nil {
 		t.Fatal("expected complete, canceled workflow history")
 	}
+	replayHistory(t, ctx, full, queue)
+	return timers
+}
+
+func replayHistory(t *testing.T, ctx context.Context, full *historypb.History, queue string) {
 	encoded, err := proto.Marshal(full)
 	if err != nil {
 		t.Fatal(err)
 	}
 	replayer := worker.NewWorkflowReplayer()
+	for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+		replayer.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: name})
+	}
 	replayer.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 	if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), full); err != nil {
 		t.Errorf("Go replay: %v", err)
@@ -426,5 +448,56 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, nam
 	} else {
 		t.Logf("Rust replayed %d events from %s", len(full.Events), queue)
 	}
-	return timers
+}
+
+func verifyBatch(t *testing.T, ctx context.Context, cli client.Client, namespace,id,queue,name string) {
+	ctx,cancel:=context.WithTimeout(ctx,time.Minute)
+	defer cancel()
+	job:="eval-"+queue+"-"+name
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:"batch-target"},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	req:=&workflowservice.StartBatchOperationRequest{
+		Namespace:namespace,JobId:job,Reason:"verify batch termination",
+		Operation:&workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation:&batchpb.BatchOperationTermination{Identity:identity},
+		},
+	}
+	if name==batcher.BatchWFTypeName {
+		req.Executions=[]*commonpb.WorkflowExecution{{WorkflowId:target.GetID(),RunId:target.GetRunID()},{WorkflowId:job+"-absent"}}
+	} else {
+		req.TargetExecutions=[]*commonpb.Execution{{BusinessId:target.GetID(),RunId:target.GetRunID(),Type:enumspb.EXECUTION_TYPE_WORKFLOW},{BusinessId:job+"-absent",Type:enumspb.EXECUTION_TYPE_WORKFLOW}}
+	}
+	input:=&batchspb.BatchOperationInput{NamespaceId:id,Request:req,BatchType:enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW}
+	run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job,TaskQueue:queue},name,input)
+	if err!=nil {t.Fatal(err)}
+	var result batcher.HeartBeatDetails
+	if err:=run.Get(ctx,&result);err!=nil {t.Fatal(err)}
+	if result.SuccessCount!=2 || result.ErrorCount!=0 || result.CurrentPage!=1 || result.TotalEstimate!=2 || result.PageToken!=nil { t.Fatalf("batch result: %+v",result) }
+	if err:=target.Get(ctx,nil);!temporal.IsTerminatedError(err) { t.Fatalf("expected terminated target: %v",err) }
+	full:=&historypb.History{}
+	events:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var scheduled,memos int
+	for events.HasNext(){
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		full.Events=append(full.Events,event)
+		if a:=event.GetActivityTaskScheduledEventAttributes();a!=nil {
+			scheduled++
+			var actual batchspb.BatchOperationInput
+			if err:=sdk.PreferProtoDataConverter.FromPayloads(a.Input,&actual);err!=nil {t.Fatal(err)}
+			if actual.AttemptsOnRetryableError!=50 || actual.ActivityHeartbeatTimeout.AsDuration()!=10*time.Second || !proto.Equal(actual.Request,req) ||
+				a.ActivityType.Name!="BatchActivityWithProtobuf" || a.ActivityId!=strconv.FormatInt(event.EventId,10) || a.TaskQueue.Name!=queue ||
+				a.HeartbeatTimeout.AsDuration()!=10*time.Second || a.ScheduleToStartTimeout.AsDuration()!=5*time.Minute ||
+				a.RetryPolicy.GetBackoffCoefficient()!=1.7 || a.RetryPolicy.GetInitialInterval().AsDuration()!=10*time.Second || a.RetryPolicy.GetMaximumInterval().AsDuration()!=5*time.Minute {
+				t.Fatalf("scheduled activity: %v, input: %v",a,&actual)
+			}
+		}
+		if attrs:=event.GetWorkflowPropertiesModifiedEventAttributes();attrs!=nil {
+			memos++
+			var stats batcher.BatchOperationStats
+			if err:=sdk.PreferProtoDataConverter.FromPayload(attrs.UpsertedMemo.Fields[batcher.BatchOperationStatsMemo],&stats);err!=nil || stats.NumSuccess!=2 || stats.NumFailure!=0 {t.Fatalf("batch memo: %v %v",stats,err)}
+		}
+	}
+	if scheduled!=1 || memos!=1 {t.Fatalf("scheduled %d activities and wrote %d memos",scheduled,memos)}
+	replayHistory(t,ctx,full,queue)
 }
