@@ -620,3 +620,8 @@ cases. This verifies an empty page and validation/missing deployment errors,
 not populated deployment state. Deployment updates use one UUID per logical
 update including across retries. SetManagerIdentity returns a conflict token
 from application failure details on errNoChange.
+
+Compute config updates use "_update_compute_config_" plus the caller's
+request ID (or one generated UUID). Missing workflows must identify both
+the build ID and deployment name. The comparison only targets absent
+deployments to avoid mutating state between the frontend swaps.

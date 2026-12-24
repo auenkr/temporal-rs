@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -127,6 +128,10 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	var answers []standaloneAnswer
 	add := func(name string, resp proto.Message, err error) {
 		answers = append(answers, standaloneAnswer{name, resp, err})
+	}
+	for _, version := range []*deploymentpb.WorkerDeploymentVersion{nil, {DeploymentName: "missing"}, {DeploymentName: "missing", BuildId: "v1"}} {
+		compute, err := svc.UpdateWorkerDeploymentVersionComputeConfig(ctx, &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, RequestId: "missing-config"})
+		add("update compute config "+version.GetDeploymentName()+":"+version.GetBuildId(), compute, err)
 	}
 	metadata, err := svc.UpdateWorkerDeploymentVersionMetadata(ctx, &workflowservice.UpdateWorkerDeploymentVersionMetadataRequest{Namespace: ns})
 	add("empty deployment metadata update", metadata, err)

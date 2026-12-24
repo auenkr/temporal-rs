@@ -412,6 +412,7 @@ handlers! {
     describe_worker_deployment: DescribeWorkerDeploymentRequest => DescribeWorkerDeploymentResponse,
     set_worker_deployment_manager: SetWorkerDeploymentManagerRequest => SetWorkerDeploymentManagerResponse,
     update_worker_deployment_version_metadata: UpdateWorkerDeploymentVersionMetadataRequest => UpdateWorkerDeploymentVersionMetadataResponse,
+    update_worker_deployment_version_compute_config: UpdateWorkerDeploymentVersionComputeConfigRequest => UpdateWorkerDeploymentVersionComputeConfigResponse,
     describe_schedule: DescribeScheduleRequest => DescribeScheduleResponse,
     get_current_deployment: GetCurrentDeploymentRequest => GetCurrentDeploymentResponse,
     get_deployment_reachability: GetDeploymentReachabilityRequest => GetDeploymentReachabilityResponse,

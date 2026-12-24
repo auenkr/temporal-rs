@@ -32,7 +32,7 @@ fn retryable(error: &ServiceError) -> bool {
     }
 }
 
-fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&str>) -> Result<Payloads, ServiceError> {
+fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&str>, compute: bool) -> Result<Payloads, ServiceError> {
     let response = response.ok_or_else(|| ServiceError::internal("failed to update deployment workflow"))?;
     if response.stage() != Stage::Completed {
         return Err(ServiceError::workflow_not_ready("deployment update in progress"));
@@ -42,14 +42,17 @@ fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&s
         Some(Value::Failure(failure)) => failure,
         None => return Err(ServiceError::internal("outcome missing success and failure")),
     };
+    let internal = |message: String| if compute { ServiceError::internal(format!("update version compute config failed: {message}")) } else { ServiceError::internal(message) };
     let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info else {
-        return Err(ServiceError::internal(failure.message));
+        return Err(internal(failure.message));
     };
     Err(match info.r#type.as_str() {
         "errLongHistory" => ServiceError::workflow_not_ready(failure.message),
         "worker deployment version deleted" => ServiceError::not_found("Worker Deployment Version not found"),
         "worker deployment deleted" => ServiceError::not_found("Worker Deployment not found"),
         "FailedPrecondition" => ServiceError::failed_precondition(failure.message),
+        "errInvalidComputeConfig" if compute => ServiceError::invalid_argument(failure.message),
+        "errWCILimitExceeded" if compute => ServiceError::resource_exhausted(ResourceExhaustedCause::WorkerDeploymentLimits, temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace, failure.message),
         "errNoChange" if manager.is_some() => {
             let result = deployment::SetManagerIdentityResponse {
                 previous_manager_identity: manager.unwrap_or_default().into(),
@@ -57,7 +60,7 @@ fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&s
             };
             return Ok(value::single(value::message(&result)));
         }
-        _ => ServiceError::internal(failure.message),
+        _ => internal(failure.message),
     })
 }
 
@@ -79,6 +82,7 @@ fn input(name: &str, args: &(impl prost::Message + prost::Name), identity: Strin
 impl WorkflowHandler {
     async fn deployment_update(&self, context: Context, namespace: String, namespace_id: String,
         workflow_id: String, update: update::Request, manager: Option<&str>) -> Result<Payloads, ServiceError> {
+        let compute = update.input.as_ref().is_some_and(|input| input.name == "update-version-compute-config");
         let request = history::UpdateWorkflowExecutionRequest {
             namespace_id,
             request: Some(UpdateWorkflowExecutionRequest {
@@ -91,7 +95,7 @@ impl WorkflowHandler {
         };
         backoff::retry(Exponential::new(Duration::from_millis(100)), retryable, context.deadline(), || async {
             let response = self.history.update_workflow_execution(context.call(request.clone())).await?;
-            outcome(response.into_inner().response, manager)
+            outcome(response.into_inner().response, manager, compute)
         }).await
     }
 
@@ -145,5 +149,45 @@ impl WorkflowHandler {
             previous_manager_identity: response.previous_manager_identity,
             conflict_token: response.conflict_token,
         })
+    }
+}
+
+impl WorkflowHandler {
+    pub(super) async fn update_worker_deployment_version_compute_config(&self, context: Context,
+        request: UpdateWorkerDeploymentVersionComputeConfigRequest) -> Result<UpdateWorkerDeploymentVersionComputeConfigResponse, Status> {
+        if request.namespace.is_empty() {
+            return Err(crate::errors::namespace_not_set().into());
+        }
+        let version = request.deployment_version.unwrap_or_default();
+        if version.deployment_name.is_empty() {
+            return Err(ServiceError::invalid_argument("deployment name cannot be empty").into());
+        }
+        if version.build_id.is_empty() {
+            return Err(ServiceError::invalid_argument("build ID cannot be empty").into());
+        }
+        self.check_deployments(&request.namespace)?;
+        let id = self.namespace_id(&request.namespace).await?;
+        let request_id = if request.request_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            request.request_id
+        };
+        let args = deployment::UpdateComputeConfigArgs {
+            identity: request.identity.clone(),
+            request_id,
+            upsert_scaling_groups: request.compute_config_scaling_groups,
+            remove_scaling_groups: request.remove_compute_config_scaling_groups,
+        };
+        let version_id = version::external_to_string(Some(&version));
+        let workflow = format!("{WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX}:{version_id}");
+        let mut update = input("update-version-compute-config", &args, request.identity);
+        update.meta.get_or_insert_default().update_id = format!("_update_compute_config_{}", args.request_id);
+        if let Err(error) = self.deployment_update(context, request.namespace, id, workflow, update, None).await {
+            if matches!(error.kind(), ErrorKind::NotFound(_)) {
+                return Err(ServiceError::not_found(format!("build ID '{}' not found in Worker Deployment '{}'", version.build_id, version.deployment_name)).into());
+            }
+            return Err(error.into());
+        }
+        Ok(UpdateWorkerDeploymentVersionComputeConfigResponse {})
     }
 }

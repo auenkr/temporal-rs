@@ -156,7 +156,7 @@ fn overlapping_runs_keep_the_newest_in_the_first_slot() {
 }
 
 impl WorkflowHandler {
-    fn check_deployments(&self, namespace: &str) -> Result<(), ServiceError> {
+    pub(super) fn check_deployments(&self, namespace: &str) -> Result<(), ServiceError> {
         if namespace.is_empty() {
             return Err(crate::errors::namespace_not_set());
         }
