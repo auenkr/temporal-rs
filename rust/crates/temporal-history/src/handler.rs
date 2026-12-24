@@ -1,6 +1,7 @@
 //! History RPC dispatch. The shard owns one workflow cache and one queue
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
+mod nexus;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -200,6 +201,11 @@ macro_rules! workflow_methods {
                     workflow_status: response.workflow_status,
                     first_execution_run_id: response.first_execution_run_id,
                 }))
+            }
+
+            async fn complete_nexus_operation(&self, request: Request<CompleteNexusOperationRequest>) -> std::result::Result<Response<CompleteNexusOperationResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, self.complete_operation(input)).await
             }
 
             async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
