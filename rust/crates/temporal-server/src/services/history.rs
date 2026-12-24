@@ -158,6 +158,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
     let handler = HistoryHandler {
+        matching: shared.matching().map_err(|e| e.to_string())?,
+        dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
         current_host: shared.host.address().to_owned(),
         owner: Box::new(move |id| {

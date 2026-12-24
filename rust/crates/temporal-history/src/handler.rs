@@ -52,6 +52,8 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
+    pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
     pub current_host: String,
     pub owner: Box<dyn Fn(i32) -> Option<String> + Send + Sync>,
@@ -97,6 +99,16 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)* $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
+                let (headers,_,input)=request.into_parts();
+                temporal_common::headers::scope::scope(headers,async {
+                    let execution=input.request.as_ref().and_then(|r|r.execution.as_ref()).ok_or_else(||Status::invalid_argument("WorkflowExecution not set on request."))?;
+                    let engine=self.engine(&input.namespace_id,&execution.workflow_id).await.map_err(|e|self.status(e))?;
+                    let api=engine.workflows().ok_or_else(||Status::unimplemented("workflow engine not configured"))?;
+                    api.query_workflow(input,self.matching.as_ref(),&self.dynamic_config).await.map(Response::new).map_err(|e|self.status(e))
+                }).await
+            }
+
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
                 let input = request.into_inner();
                 let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;

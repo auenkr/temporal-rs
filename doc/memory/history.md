@@ -742,3 +742,15 @@ through write effects. Completion removes the live registry entry. Poll
 and duplicate calls must load the stored outcome from history. The focused
 update scenario checks duplicate IDs, validator rejection, accepted and
 completed event counts and polling the original update after closure.
+### Workflow query path
+
+History QueryWorkflow on be6c276 buffers under the workflow lease when a
+workflow task must apply earlier events. RecordWorkflowTaskStarted already
+attaches the registry contents. Publish worker answers only after the
+workflow task update commits. Keep unanswered entries for the next scheduled
+task or unblock them to retry from current state. Direct queries release
+the lease before calling Matching because non-sticky polls read History
+again. Closed executions still support queries unless rejected by the
+caller's condition. Session-bound queries remain unsupported. The query
+selection in Evals runs the existing open-query, signal, result and
+closed-query assertions from the full comparison.

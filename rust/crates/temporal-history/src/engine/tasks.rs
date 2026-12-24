@@ -173,11 +173,8 @@ impl WorkflowApi {
         {
             return Err(Error::invalid_argument("invalid task token"));
         }
-        if !request.query_results.is_empty()
-            || request.force_create_new_workflow_task
-        {
-            return Err(Error::NotPorted(
-                "workflow task queries or heartbeat",
+        if request.force_create_new_workflow_task {
+            return Err(Error::NotPorted("workflow task heartbeat",
             ));
         }
         let shard = self.shard()?;
@@ -256,7 +253,7 @@ impl WorkflowApi {
         if state.is_running() && (buffered || updates.has_outgoing_messages(false)) && !state.has_pending_workflow_task() {
             state.add_workflow_task_scheduled(false, temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal)?;
         }
-        lease
+        let mut committed=lease
             .persist(
                 shard.as_ref(),
                 write,
@@ -264,8 +261,10 @@ impl WorkflowApi {
                 None,
                 effects,
             )
-            .await?
-            .release()?;
+            .await?;
+        let state=committed.state().expect("persisted workflow task");
+        super::query::complete(state.query_registry(),request.query_results,state.has_pending_workflow_task());
+        committed.release()?;
         Ok(api::RespondWorkflowTaskCompletedResponse::default())
     }
 }
