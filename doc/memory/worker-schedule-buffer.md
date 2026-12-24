@@ -78,3 +78,7 @@ Focused Actions run 51530766989 passed Go capture, registration and
 placement, then failed compiling the library tests because the runtime's
 paused Tokio clock needs the test-util feature. Declare it directly as a dev
 dependency. Workspace tests can otherwise mask this via feature unification.
+The SDK build in the same run exposed another boundary. The generated server
+Payload uses Bytes for both data and metadata values, whereas SDK Core's
+Payload uses Vec. Borrow Bytes with as_ref and convert owned marker bytes
+when constructing native RecordMarker commands.

@@ -40,16 +40,16 @@ fn argument<T: Name + Default>(input: Option<&Payloads>) -> anyhow::Result<T> {
         anyhow::bail!("expected one argument")
     };
     let wire = p.metadata.get(ENCODING).context("no argument encoding")?;
-    if wire.as_slice() == encoding::PROTO_JSON.as_bytes() {
+    if wire.as_ref() == encoding::PROTO_JSON.as_bytes() {
         return Ok(temporal_persistence::serialization::json::decode(
             &p.data, false,
         )?);
     }
     ensure!(
-        wire.as_slice() == encoding::PROTO.as_bytes(),
+        wire.as_ref() == encoding::PROTO.as_bytes(),
         "expected protobuf"
     );
-    Ok(T::decode(p.data.as_slice())?)
+    Ok(T::decode(p.data.as_ref())?)
 }
 
 fn marker(name: &str, details: [(&str, Payload); 2]) -> Command {
@@ -147,7 +147,7 @@ pub async fn manual_trigger(
                         .get("ScheduleInfo")
                         .context("missing ScheduleInfo")?
                         .data
-                        .as_slice(),
+                        .as_ref(),
                 )?);
             }
             Event::WorkflowExecutionSignaledEventAttributes(signal) => {
@@ -233,14 +233,14 @@ pub async fn manual_trigger(
     }))?;
     let response = Payload {
         metadata: [
-            (ENCODING.into(), encoding::PROTO.as_bytes().to_vec()),
+            (ENCODING.into(), encoding::PROTO.as_bytes().into()),
             (
                 MESSAGE_TYPE.into(),
-                StartWorkflowResponse::full_name().into_bytes(),
+                StartWorkflowResponse::full_name().into_bytes().into(),
             ),
         ]
         .into(),
-        data: result.encode_to_vec(),
+        data: result.encode_to_vec().into(),
         ..Default::default()
     };
     let local = marker("LocalActivity", [("data", data), ("result", response)]);

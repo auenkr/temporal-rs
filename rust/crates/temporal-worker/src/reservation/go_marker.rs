@@ -42,7 +42,7 @@ impl<'a> LocalActivity<'a> {
             anyhow::bail!("expected one marker data payload");
         };
         ensure!(
-            metadata.metadata.get(ENCODING).map(Vec::as_slice) == Some(encoding::JSON.as_bytes()),
+            metadata.metadata.get(ENCODING).map(AsRef::as_ref) == Some(encoding::JSON.as_bytes()),
             "expected JSON marker metadata"
         );
         let metadata: Metadata = serde_json::from_slice(&metadata.data)?;
@@ -77,7 +77,7 @@ impl<'a> LocalActivity<'a> {
         };
         if let Some(name) = result.metadata.get(temporal_common::payload::MESSAGE_TYPE) {
             ensure!(
-                name.as_slice() == StartWorkflowResponse::full_name().as_bytes(),
+                name.as_ref() == StartWorkflowResponse::full_name().as_bytes(),
                 "wrong response type"
             );
         }
@@ -85,17 +85,17 @@ impl<'a> LocalActivity<'a> {
             .metadata
             .get(ENCODING)
             .context("missing result encoding")?;
-        if wire.as_slice() == encoding::PROTO_JSON.as_bytes() {
+        if wire.as_ref() == encoding::PROTO_JSON.as_bytes() {
             return Ok(temporal_persistence::serialization::json::decode(
                 &result.data,
                 false,
             )?);
         }
         ensure!(
-            wire.as_slice() == encoding::PROTO.as_bytes(),
+            wire.as_ref() == encoding::PROTO.as_bytes(),
             "expected protobuf result"
         );
-        Ok(StartWorkflowResponse::decode(result.data.as_slice())?)
+        Ok(StartWorkflowResponse::decode(result.data.as_ref())?)
     }
 }
 
