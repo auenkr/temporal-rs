@@ -29,7 +29,7 @@ use temporal_searchattribute::sadefs as attributes;
 
 use super::versioning::decode_keyword_list;
 use super::*;
-use crate::tasks::TaskKind;
+use crate::tasks::{TaskKind, WorkflowTaskTimeout};
 
 const NOW: Time = match Time::from_timestamp(1_700_000_000, 0) {
     Some(time) => time,

@@ -27,7 +27,7 @@ use temporal_proto::temporal::server::api::token::v1::Task as TaskToken;
 use super::{MutableState, StickyClearReason, WorkflowTask, WorkflowTaskFailure, invalid_action};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::EventAttributes;
-use crate::tasks::{DeleteStage, TaskKind};
+use crate::tasks::{DeleteStage, Task, TaskKind};
 use crate::time::{self, Duration, Time, time_value};
 
 const COMPLETED: &str = "add-workflow-completed--event";

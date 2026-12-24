@@ -8,6 +8,9 @@ use crate::shard::{AddTasksRequest, DeleteWorkflowExecution};
 use crate::tasks::{Category, DeleteStage, Task, TaskKind};
 use crate::time::{EPOCH, time_value};
 use crate::workflow::event_loader::is_not_found;
+use temporal_dynamicconfig::keys::{
+    TRANSFER_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE, VISIBILITY_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE,
+};
 use temporal_persistence::manager::history::DeleteHistoryBranchRequest;
 use temporal_persistence_visibility_manager::{DeleteWorkflowExecutionRequest, VisibilityManager};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
@@ -94,7 +97,8 @@ impl WorkflowApi {
     }
 
     /// A client asked to delete the run. `after_close_task` makes sure that the parent hears of the
-    /// end of the run first. The close task itself and standby clusters do not wait.
+    /// end of the run first, unless the configuration turns this off. The close task itself and
+    /// standby clusters do not wait.
     pub async fn delete_execution(
         &self,
         task: &Task,
@@ -114,7 +118,11 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(());
         }
-        if after_close_task {
+        if after_close_task
+            && TRANSFER_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE
+                .get(&self.dynamic)
+                .get()
+        {
             let kind = TaskKind::CloseExecution {
                 version: EMPTY_VERSION,
                 skip_parent_verification: false,
@@ -181,8 +189,6 @@ impl WorkflowApi {
         task: &Task,
         manager: &dyn VisibilityManager,
     ) -> std::result::Result<(), TaskError> {
-        use temporal_dynamicconfig::keys::VISIBILITY_PROCESSOR_ENSURE_CLOSE_BEFORE_DELETE;
-
         let TaskKind::DeleteVisibility {
             close_execution_visibility_task_id,
             close_time,
