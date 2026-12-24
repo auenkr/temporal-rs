@@ -33,6 +33,17 @@ fn merge(
         if !["versioningOverride", "priority", "timeSkippingConfig"].contains(&root) {
             return Err(invalid(&format!("invalid path {path:?}")));
         }
+        if root == "priority"
+            && !matches!(
+                path,
+                "priority"
+                    | "priority.priorityKey"
+                    | "priority.fairnessKey"
+                    | "priority.fairnessWeight"
+            )
+        {
+            return Err(invalid(&format!("invalid path {path:?}")));
+        }
         if root == "timeSkippingConfig" {
             return Err(Error::NotPorted("time skipping"));
         }
@@ -91,6 +102,44 @@ fn check_session(state: &MutableState, new: Option<&VersioningOverride>) -> Resu
     Ok(())
 }
 
+pub(super) fn validate(options: &WorkflowExecutionOptions) -> Result<()> {
+    if let Some(new) = &options.versioning_override {
+        overrides::validate_structure(new)?;
+        if overrides::is_pinned(new) || overrides::target_version(new).is_some() {
+            return Err(Error::NotPorted("the check of a version with Matching"));
+        }
+    }
+    Ok(())
+}
+
+/// Go's MergeAndApply. Persistence and scheduling belong to the calling transaction.
+pub(super) fn merge_and_apply(
+    state: &mut MutableState,
+    requested: &WorkflowExecutionOptions,
+    mask: &prost_types::FieldMask,
+    identity: String,
+) -> Result<(WorkflowExecutionOptions, bool)> {
+    let before = current(state);
+    let mut options = before.clone();
+    merge(&mut options, requested, &Fields::new(mask))?;
+    if options == before {
+        return Ok((options, false));
+    }
+    let versioning_override = options.versioning_override.clone();
+    check_session(state, versioning_override.as_ref())?;
+    state.add_workflow_execution_options_updated(
+        WorkflowExecutionOptionsUpdatedEventAttributes {
+            unset_versioning_override: versioning_override.is_none(),
+            versioning_override,
+            identity,
+            priority: options.priority.clone(),
+            ..Default::default()
+        },
+        Vec::new(),
+    )?;
+    Ok((options, true))
+}
+
 impl WorkflowApi {
     pub async fn update_workflow_execution_options(
         &self,
@@ -100,38 +149,23 @@ impl WorkflowApi {
         Self::active_namespace(&shard, &req.namespace_id).await?;
         let request = req.update_request.unwrap_or_default();
         let requested = request.workflow_execution_options.unwrap_or_default();
-        if let Some(new) = &requested.versioning_override {
-            overrides::validate_structure(new)?;
-            if overrides::is_pinned(new) || overrides::target_version(new).is_some() {
-                return Err(Error::NotPorted("the check of a version with Matching"));
-            }
-        }
-        let fields = Fields::new(&request.update_mask.unwrap_or_default());
+        validate(&requested)?;
         let key = key(req.namespace_id, request.workflow_execution)?;
         let mut lease = self.running(&shard, key, None).await?;
         let state = lease.state().expect("loaded");
-        let before = current(state);
-        let mut options = before.clone();
-        merge(&mut options, &requested, &fields)?;
-        if options == before {
+        let (options, changed) = merge_and_apply(
+            state,
+            &requested,
+            &request.update_mask.unwrap_or_default(),
+            request.identity,
+        )?;
+        if !changed {
             lease.release()?;
             return Ok(api::UpdateWorkflowExecutionOptionsResponse {
                 workflow_execution_options: Some(options),
                 update_time: None,
             });
         }
-        let versioning_override = options.versioning_override.clone();
-        check_session(state, versioning_override.as_ref())?;
-        state.add_workflow_execution_options_updated(
-            WorkflowExecutionOptionsUpdatedEventAttributes {
-                unset_versioning_override: versioning_override.is_none(),
-                versioning_override,
-                identity: request.identity,
-                priority: options.priority.clone(),
-                ..Default::default()
-            },
-            Vec::new(),
-        )?;
         let update_time = Some(to_proto_timestamp(state.now()));
         // Only a workflow task can bind the workflow to a worker again.
         let schedule =

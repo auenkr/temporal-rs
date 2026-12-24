@@ -773,7 +773,10 @@ impl Random {
     }
 }
 
-struct Namespaces;
+#[derive(Default)]
+struct Namespaces {
+    bad_binary: Mutex<Option<String>>,
+}
 
 #[async_trait]
 impl NamespacePersistence for Namespaces {
@@ -793,6 +796,8 @@ impl NamespacePersistence for Namespaces {
         } else {
             &[ACTIVE]
         };
+        let checksum = lock(&self.bad_binary).clone();
+        let notification_version = if checksum.is_some() { 2 } else { 1 };
         Ok(NamespaceRecord {
             namespace: pb::NamespaceDetail {
                 info: Some(pb::NamespaceInfo {
@@ -800,7 +805,21 @@ impl NamespacePersistence for Namespaces {
                     name: name.into(),
                     ..Default::default()
                 }),
-                config: Some(pb::NamespaceConfig::default()),
+                config: Some(pb::NamespaceConfig {
+                    bad_binaries: checksum.map(|checksum| {
+                        use temporal_proto::temporal::api::namespace::v1::{
+                            BadBinaries, BadBinaryInfo,
+                        };
+                        let info = BadBinaryInfo {
+                            reason: "quarantined".into(),
+                            ..Default::default()
+                        };
+                        BadBinaries {
+                            binaries: [(checksum, info)].into(),
+                        }
+                    }),
+                    ..Default::default()
+                }),
                 replication_config: Some(pb::NamespaceReplicationConfig {
                     active_cluster_name: active_cluster.into(),
                     clusters: clusters.iter().map(ToString::to_string).collect(),
@@ -809,7 +828,7 @@ impl NamespacePersistence for Namespaces {
                 ..Default::default()
             },
             is_global,
-            notification_version: 1,
+            notification_version,
         })
     }
 
@@ -929,6 +948,7 @@ impl EngineFactory for Engines {
 }
 
 struct Host {
+    namespace_store: Arc<Namespaces>,
     store: Arc<FakeStore>,
     time: Arc<EventTimeSource>,
     engines: Arc<Engines>,
@@ -948,8 +968,9 @@ impl Host {
         time.update(start_time());
         let engines = Arc::new(Engines::default());
         let calls = Calls::new(RetryPolicy::NEVER, None);
+        let namespace_store = Arc::new(Namespaces::default());
         let namespaces = Registry::new(
-            Arc::new(Namespaces),
+            namespace_store.clone(),
             ACTIVE,
             Property::fixed(Duration::HOUR),
             Property::fixed(false),
@@ -975,6 +996,7 @@ impl Host {
         };
         change(&mut services);
         Self {
+            namespace_store,
             store,
             time,
             engines,

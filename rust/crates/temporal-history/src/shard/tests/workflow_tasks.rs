@@ -176,7 +176,7 @@ impl Run {
         (task, token)
     }
 
-    async fn complete(
+    pub(super) async fn complete(
         &self,
         token: &Token,
         request: frontend::RespondWorkflowTaskCompletedRequest,

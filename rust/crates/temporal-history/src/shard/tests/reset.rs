@@ -301,11 +301,189 @@ async fn reject_resets() {
         message(&error, Code::InvalidArgument),
         "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_"
     );
-    let options = post_reset_operation::Variant::UpdateWorkflowOptions(Default::default());
-    let error = run.reset(operation(options)).await.unwrap_err();
-    assert!(matches!(error, Error::NotPorted(_)), "{error:?}");
+    let mut invalid = run.reset_request(4);
+    invalid.post_reset_operations = vec![
+        priority_update("priority", 2),
+        priority_update("unknown", 3),
+    ];
+    let error = run.reset(invalid).await.unwrap_err();
+    assert!(message(&error, Code::InvalidArgument).contains("invalid path"));
 
     // The run goes on.
     assert_eq!(run.types().await.len(), 7);
     run.close().await;
+}
+
+fn priority_update(path: &str, priority_key: i32) -> PostResetOperation {
+    use temporal_proto::temporal::api::common::v1::Priority;
+    use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionOptions;
+    let update = post_reset_operation::UpdateWorkflowOptions {
+        workflow_execution_options: Some(WorkflowExecutionOptions {
+            priority: Some(Priority {
+                priority_key,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        update_mask: Some(prost_types::FieldMask {
+            paths: vec![path.into()],
+        }),
+    };
+    PostResetOperation {
+        variant: Some(post_reset_operation::Variant::UpdateWorkflowOptions(update)),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_options_follow_reapplied_signals_and_precede_scheduling() {
+    let mut run = Run::start(None).await;
+    run.complete_empty_task().await;
+    run.signal("before").await;
+    let mut request = run.reset_request(4);
+    request.post_reset_operations = vec![
+        priority_update("priority", 2),
+        priority_update("priority.priority_key", 2),
+        priority_update("priority.priority_key", 3),
+    ];
+    run.execution.run_id = run.reset(request).await.unwrap();
+    let updated = EventType::WorkflowExecutionOptionsUpdated;
+    assert_eq!(
+        run.types().await,
+        [
+            Started,
+            TaskScheduled,
+            TaskStarted,
+            TaskFailed,
+            Signaled,
+            updated,
+            updated,
+            TaskScheduled
+        ]
+    );
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert_eq!(info.priority.unwrap().priority_key, 3);
+    run.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_reset_replays_the_first_bad_task_once() {
+    let mut run = Run::start(None).await;
+    let first = run.execution.run_id.clone();
+    let (_, token) = run.poll().await;
+    run.complete(
+        &token,
+        frontend::RespondWorkflowTaskCompletedRequest {
+            binary_checksum: "bad-v1".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    run.signal("before").await;
+    run.complete_empty_task().await;
+
+    *lock(&run.host.namespace_store.bad_binary) = Some("bad-v1".into());
+    run.host
+        .services
+        .namespaces
+        .refresh_by_id(LOCAL_NS)
+        .await
+        .unwrap();
+    run.signal("after").await;
+    let task = run
+        .host
+        .store
+        .tasks(Category::TRANSFER)
+        .into_iter()
+        .find(|task| matches!(task.kind, TaskKind::ResetWorkflow { .. }))
+        .expect("the next transaction must enqueue a reset");
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert!(info.workflow_was_reset);
+    assert_ne!(info.reset_run_id, first);
+    assert!(!info.reset_run_id.is_empty());
+    // A redelivery after persistence must not fork a second replacement.
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    assert_eq!(
+        run.stored_state()
+            .await
+            .execution_info
+            .unwrap()
+            .reset_run_id,
+        info.reset_run_id
+    );
+    run.execution.run_id = info.reset_run_id;
+    assert_eq!(run.signals().await, ["before", "after"]);
+    let events = run.history().await;
+    let Some(EventAttributes::WorkflowTaskFailedEventAttributes(failed)) = &events[3].attributes
+    else {
+        panic!("{:?}", events[3])
+    };
+    assert_eq!(failed.base_run_id, first);
+    assert_eq!(failed.new_run_id, run.execution.run_id);
+    assert_eq!(failed.failure.as_ref().unwrap().message, "quarantined");
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_reset_uses_an_inherited_point_and_terminates_the_successor() {
+    let mut run = Run::start(None).await;
+    let first = run.execution.run_id.clone();
+    let (_, token) = run.poll().await;
+    let next = ContinueAsNewWorkflowExecutionCommandAttributes {
+        workflow_type: Some(WorkflowType {
+            name: "type".into(),
+        }),
+        task_queue: Some(queue()),
+        ..Default::default()
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(next);
+    run.complete(
+        &token,
+        frontend::RespondWorkflowTaskCompletedRequest {
+            binary_checksum: "bad-parent".into(),
+            commands: vec![command(CommandType::ContinueAsNewWorkflowExecution, next)],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let last = run.history().await.pop().unwrap();
+    let Some(EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(next)) =
+        last.attributes
+    else {
+        panic!("{last:?}")
+    };
+    run.execution.run_id = next.new_execution_run_id;
+    *lock(&run.host.namespace_store.bad_binary) = Some("bad-parent".into());
+    run.host
+        .services
+        .namespaces
+        .refresh_by_id(LOCAL_NS)
+        .await
+        .unwrap();
+    run.signal("successor").await;
+    let task = run
+        .host
+        .store
+        .tasks(Category::TRANSFER)
+        .into_iter()
+        .find(|task| matches!(task.kind, TaskKind::ResetWorkflow { .. }))
+        .expect("inherited bad binary");
+    assert_eq!(task.workflow_key.run_id, run.execution.run_id);
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    assert_eq!(run.host.store.count("conflict_resolve"), 1);
+    assert_eq!(
+        run.types().await.last(),
+        Some(&EventType::WorkflowExecutionTerminated)
+    );
+    run.execution.run_id = first.clone();
+    run.execution.run_id = run
+        .stored_state()
+        .await
+        .execution_info
+        .unwrap()
+        .reset_run_id;
+    assert_eq!(run.signals().await, ["successor"]);
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert_eq!(info.base_execution_info.unwrap().run_id, first);
 }

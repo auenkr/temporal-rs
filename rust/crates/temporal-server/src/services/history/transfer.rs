@@ -26,6 +26,20 @@ struct Transfer {
 impl Transfer {
     async fn dispatch(&self, executable: &dyn Executable) -> Result<(), TaskError> {
         let task = executable.task();
+        if let TaskKind::ReleaseLimiter { limiters } = &task.kind {
+            return temporal_history::queues::release_limiters(
+                &task.workflow_key.namespace_id,
+                limiters,
+                |request| async {
+                    self.history
+                        .batch(tonic::Request::new(request))
+                        .await
+                        .map(drop)
+                        .map_err(ServiceError::from)
+                },
+            )
+            .await;
+        }
         if !matches!(
             task.kind,
             TaskKind::Workflow { .. }
@@ -35,12 +49,16 @@ impl Transfer {
                 | TaskKind::CancelExecution { .. }
                 | TaskKind::SignalExecution { .. }
                 | TaskKind::DeleteExecution { .. }
+                | TaskKind::ResetWorkflow { .. }
         ) {
             return Err(Error::NotPorted("transfer task kind").into());
         }
         let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
+        if matches!(task.kind, TaskKind::ResetWorkflow { .. }) {
+            return api.auto_reset(task).await;
+        }
         if matches!(task.kind, TaskKind::StartChildExecution { .. }) {
             let next = match api.prepare_child_transfer(task).await? {
                 None => return Ok(()),

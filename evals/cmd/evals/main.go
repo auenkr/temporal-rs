@@ -155,6 +155,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "concurrency_slots" {
+		selected = []scenarios.Scenario{scenarios.ConcurrencySlots(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
 	}
@@ -186,8 +189,20 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "dlq_handoff" {
 		selected = []scenarios.Scenario{scenarios.DLQHandoff(impl["history"])}
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "limiter_dispatch" || focus == "limiter_redrive" {
+		selected = []scenarios.Scenario{scenarios.LimiterDispatch(impl["frontend"], impl["history"], focus == "limiter_redrive")}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_nexus" {
+		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_options" {
+		selected = []scenarios.Scenario{scenarios.ResetOptions(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "auto_reset" {
+		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
 		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
