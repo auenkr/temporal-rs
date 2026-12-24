@@ -1,7 +1,7 @@
 //! Single-lane HistoryV2 replication. A reader position always denotes the first
 //! task still needed, while GetReplicationStatus reports the last one applied.
 use super::*;
-use crate::queues::{Range, ShardTaskSource, TaskSource};
+use crate::queues::{Range, ShardTaskSource, Iterator as TaskIterator};
 use crate::shard::{replication_reader_id, to_persistence_task_key};
 use crate::tasks::{Category, Key, Task, TaskKind};
 use crate::time::{time_value, to_proto_timestamp};
@@ -166,50 +166,69 @@ impl Sender {
                 return Ok(None);
             }
             tokio::select! {
-                message=self.incoming.message()=>{
-                    let Some(message)=message.map_err(|e|Error::unavailable(e.to_string()))? else {return Ok(None)};
-                    let Some(SyncReplicationState(ack))=message.attributes else {return Err(Error::invalid_argument("missing reader state"));};
-                    let id=ack.inclusive_low_watermark;
-                    if id<self.acked || id>self.cursor || ack.high_priority_state.is_some() || ack.low_priority_state.is_some(){
-                        return Err(Error::invalid_argument("invalid replication acknowledgement"));
-                    }
-                    if reader_position(self.shard.as_ref(),self.reader)?.is_some_and(|prior|prior>id){return Ok(None);}
-                    self.shard.update_replication_queue_reader_state(self.reader,checkpoint(id)).await?;
-                    self.shard.update_remote_reader_info(self.reader,id-1,time_value(ack.inclusive_low_watermark_time.as_ref()))?;
-                    self.acked=id;
-                }
-                _=self.tick.tick()=>{
-                    let high=end(self.shard.as_ref());
-                    if high==self.cursor && self.last.is_some_and(|t|t.elapsed()<Duration::from_secs(3)){continue;}
-                    if high<self.cursor{return Err(Error::unavailable("replication queue watermark regressed"));}
-                    let mut tasks=Vec::new();
-                    if high>self.cursor {
-                        let source=ShardTaskSource{shard:self.shard.clone(),category:Category::REPLICATION,batch_size:1};
-                        let range=Range::new(Key::immediate(self.cursor),Key::immediate(high));
-                        let mut token=Vec::new();
-                        loop {
-                            let page=source.page(range,token).await?;
-                            if let Some(task)=page.tasks.into_iter().next(){
-                                let next=task.task_id+1;
-                                tasks.extend(self.convert(task).await?);
-                                self.cursor=next;
-                                break;
-                            }
-                            token=page.next_token;
-                            if token.is_empty(){self.cursor=high;break;}
-                        }
-                    }
-                    self.last=Some(tokio::time::Instant::now());
-                    let frame=WorkflowReplicationMessages{
-                        replication_tasks:tasks,
-                        exclusive_high_watermark:self.cursor,
-                        exclusive_high_watermark_time:Some(to_proto_timestamp(self.shard.services().time_source.now())),
-                        ..Default::default()
+                message = self.incoming.message() => {
+                    let Some(message) = message.map_err(|e| Error::unavailable(e.to_string()))? else {
+                        return Ok(None);
                     };
-                    return Ok(Some(StreamWorkflowReplicationMessagesResponse{attributes:Some(Messages(frame))}));
+                    self.acknowledge(message).await?;
+                }
+                _ = self.tick.tick() => {
+                    if let Some(frame) = self.read_frame().await? {
+                        return Ok(Some(frame));
+                    }
                 }
             }
         }
+    }
+
+    async fn acknowledge(&mut self, message: StreamWorkflowReplicationMessagesRequest) -> Result<()> {
+        let Some(SyncReplicationState(ack)) = message.attributes else {
+            return Err(Error::invalid_argument("missing reader state"));
+        };
+        let id = ack.inclusive_low_watermark;
+        if ack.high_priority_state.is_some() || ack.low_priority_state.is_some() || !ack.isolated_lane_states.is_empty() {
+            return Err(Error::NotPorted("tiered or isolated reader acknowledgement"));
+        }
+        let prior = reader_position(self.shard.as_ref(),self.reader)?;
+        validate_ack(self.acked.max(prior.unwrap_or(self.acked)), self.cursor, id)?;
+        if Some(id) != prior {
+            self.shard.update_replication_queue_reader_state(self.reader,checkpoint(id)).await?;
+        }
+        self.shard.update_remote_reader_info(self.reader,id-1,time_value(ack.inclusive_low_watermark_time.as_ref()))?;
+        self.acked=id;
+        Ok(())
+    }
+
+    async fn read_frame(&mut self) -> Result<Option<StreamWorkflowReplicationMessagesResponse>> {
+        let high = end(self.shard.as_ref());
+        if high == self.cursor && self.last.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return Ok(None);
+        }
+        if high < self.cursor {
+            return Err(Error::unavailable("replication queue watermark regressed"));
+        }
+        let mut tasks = Vec::new();
+        if high > self.cursor {
+            let source = ShardTaskSource {shard: self.shard.clone(), category: Category::REPLICATION, batch_size: 1};
+            let range = Range::new(Key::immediate(self.cursor), Key::immediate(high));
+            if let Some(task) = TaskIterator::new(range).next(&source).await? {
+                let next = task.task_id + 1;
+                tasks.extend(self.convert(task).await?);
+                self.cursor = next;
+                // Drain backlog without imposing the idle polling delay on each task.
+                if next < high { self.tick.reset_immediately(); }
+            } else {
+                self.cursor = high;
+            }
+        }
+        self.last = Some(tokio::time::Instant::now());
+        let frame = WorkflowReplicationMessages {
+            replication_tasks: tasks,
+            exclusive_high_watermark: self.cursor,
+            exclusive_high_watermark_time: Some(to_proto_timestamp(self.shard.services().time_source.now())),
+            ..Default::default()
+        };
+        Ok(Some(StreamWorkflowReplicationMessagesResponse { attributes: Some(Messages(frame)) }))
     }
 
     async fn convert(&self, task: Task) -> Result<Option<ReplicationTask>> {
@@ -264,18 +283,29 @@ impl Sender {
             next_page_token: Vec::new(),
         };
         let mut batches = Vec::new();
+        let mut expected = history.first_event_id;
         loop {
             let page = services
                 .execution_manager
                 .read_raw_history_branch(&read)
                 .await?;
-            batches.extend(page.history_event_blobs.into_iter().map(Into::into));
+            for blob in page.history_event_blobs {
+                let events = temporal_persistence::serialization::deserialize_stored_events(&blob)?;
+                if events.is_empty() {return Err(Error::unavailable("empty replication batch"));}
+                for event in events {
+                    if event.event_id != expected || event.version != history.version || expected >= history.next_event_id {
+                        return Err(Error::unavailable("replication history does not match task range"));
+                    }
+                    expected += 1;
+                }
+                batches.push(blob.into());
+            }
             read.next_page_token = page.next_page_token;
             if read.next_page_token.is_empty() {
                 break;
             }
         }
-        if batches.is_empty() {
+        if expected != history.next_event_id {
             return Err(Error::unavailable("missing replication events"));
         }
         let attributes = HistoryTaskAttributes {
@@ -298,5 +328,30 @@ impl Sender {
             attributes: Some(Attributes::HistoryTaskAttributes(attributes)),
             ..Default::default()
         }))
+    }
+}
+
+fn validate_ack(prior:i64, sent:i64, id:i64)->Result<()> {
+    if id < 0 || id < prior || id > sent {
+        return Err(Error::invalid_argument("invalid replication acknowledgement"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acknowledgements_cannot_rewind_or_skip_unsent_tasks() {
+        assert!(validate_ack(5, 10, 4).is_err());
+        assert!(validate_ack(5, 10, 11).is_err());
+        assert!(validate_ack(5, 10, 5).is_ok());
+        assert!(validate_ack(5, 10, 10).is_ok());
+        let reader = checkpoint(10);
+        let range = reader.scopes[0].range.as_ref().unwrap();
+        assert_eq!(range.inclusive_min.as_ref().unwrap().task_id, 10);
+        assert_eq!(range.exclusive_max.as_ref().unwrap().task_id, i64::MAX);
+        assert_eq!(reader.scopes[0].predicate.as_ref().unwrap().predicate_type(), PredicateType::Universal);
     }
 }
