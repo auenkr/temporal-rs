@@ -105,7 +105,16 @@ func (c *Cluster) startAll(ctx context.Context) error {
 			return err
 		}
 	}
-	return c.waitFor(ctx, c.probe)
+	if err := c.waitFor(ctx, c.probe); err != nil {
+		return err
+	}
+	// Go services call each other with an empty authority, which every implementation must accept.
+	for _, service := range Services {
+		if err := CheckAuthorities(health[service].address, c.cfg.Impl[service]); err != nil {
+			return fmt.Errorf("%s: %w", service, err)
+		}
+	}
+	return nil
 }
 
 // PIDs returns the process ID of each running service.
