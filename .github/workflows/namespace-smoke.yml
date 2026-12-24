@@ -8,6 +8,7 @@ on:
       - evals/cmd/evals/namespace.go
       - evals/internal/cluster/authority.go
       - rust/vendor/h2/**
+      - evals/scripts/verify-h2.sh
       - evals/cmd/evals/workflow_smoke.go
       - rust/crates/temporal-server/src/services/frontend/**
       - rust/crates/temporal-frontend/src/workflow_handler/**
@@ -53,6 +54,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Reconstruct pinned h2 and compare library, manifest and license
+        run: bash evals/scripts/verify-h2.sh
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
