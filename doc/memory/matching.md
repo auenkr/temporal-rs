@@ -332,3 +332,12 @@ The initial scope is unversioned workflow and activity queues. Session and
 versioned dispatch, deployment visibility counts, remote concurrency slots,
 autoscaling, query and Nexus still need integration. Treat this as a candidate
 until the Go-peer runs return evidence.
+
+### Matching restart probe
+
+Use the matching_handoff Evals selection on PostgreSQL. Start a workflow on
+a unique queue with no poller. Observe exactly one allocated task in tasks
+or tasks_v2 and compare its decoded contents after changing the Matching
+binary. A real SDK worker then receives a token for that run and completes it.
+Check the scheduled and started event IDs, attempt, and single completion in
+Go History. Run both directions, and use two Go restarts for the baseline.

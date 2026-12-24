@@ -1,0 +1,150 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+// A single workflow on a fresh queue has exactly one pending task before its
+// first worker starts. Check the allocated ID and payload on both sides.
+func pendingTask(ctx context.Context, run client.WorkflowRun) (*persistencespb.AllocatedTaskInfo, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
+		"-d", os.Getenv("DBNAME"), "-v", "rid="+run.GetRunID())
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM
+(SELECT data FROM tasks UNION ALL SELECT data FROM tasks_v2) AS backlog
+WHERE position(convert_to(:'rid','UTF8') in data)>0;`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("read pending tasks: %w (%s)", err, out)
+	}
+	rows := strings.Fields(string(out))
+	if len(rows) != 1 {
+		return nil, fmt.Errorf("expected one pending task, got %d", len(rows))
+	}
+	data, err := hex.DecodeString(rows[0])
+	if err != nil {
+		return nil, err
+	}
+	var task persistencespb.AllocatedTaskInfo
+	if err := proto.Unmarshal(data, &task); err != nil {
+		return nil, err
+	}
+	info := task.GetData()
+	if task.GetTaskId() <= 0 || info.GetWorkflowId() != run.GetID() || info.GetRunId() != run.GetRunID() || info.GetScheduledEventId() != 2 {
+		return nil, fmt.Errorf("unexpected pending task %v", &task)
+	}
+	return &task, nil
+}
+
+func MatchingHandoff(candidate string) Scenario {
+	return Scenario{Name: "matching_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+		if candidate != cluster.Go {
+			if err := env.Cluster.SwapMatching(ctx, cluster.Go); err != nil {
+				return err
+			}
+		}
+		for _, next := range []string{candidate, cluster.Go} {
+			if err := handoffTask(ctx, env, next); err != nil {
+				return fmt.Errorf("handoff to %s: %w", next, err)
+			}
+		}
+		return nil
+	}}
+}
+
+func handoffTask(ctx context.Context, env *Env, next string) error {
+	queue := "handoff-" + uuid.NewString()
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 5 * time.Minute,
+	}, completeWorkflow, queue)
+	if err != nil {
+		return err
+	}
+	var before *persistencespb.AllocatedTaskInfo
+	if err := eventually(ctx, 20*time.Second, func() error {
+		var err error
+		before, err = pendingTask(ctx, run)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := env.Cluster.SwapMatching(ctx, next); err != nil {
+		return err
+	}
+	after, err := pendingTask(ctx, run)
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(before, after) {
+		return fmt.Errorf("pending task changed across restart: %v -> %v", before, after)
+	}
+
+	// Observe the worker's actual poll response, leaving the SDK in charge of
+	// executing and completing the task through Go frontend and history.
+	observed := make(chan []byte, 1)
+	capture := func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if r, ok := reply.(*workflowservice.PollWorkflowTaskQueueResponse); ok && err == nil && r.GetWorkflowExecution().GetRunId() == run.GetRunID() {
+			select {
+			case observed <- append([]byte(nil), r.GetTaskToken()...):
+			default:
+			}
+		}
+		return err
+	}
+	sdk, err := client.DialContext(ctx, client.Options{
+		HostPort: cluster.FrontendAddress, Namespace: env.Namespace,
+		ConnectionOptions: client.ConnectionOptions{DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(capture)}},
+	})
+	if err != nil {
+		return err
+	}
+	defer sdk.Close()
+	w := worker.New(sdk, queue, worker.Options{})
+	w.RegisterWorkflow(completeWorkflow)
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	if err := wantResult(ctx, run, "completed:"+queue); err != nil {
+		return err
+	}
+	var token tokenspb.Task
+	select {
+	case raw := <-observed:
+		if err := proto.Unmarshal(raw, &token); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("worker completion without observed poll token")
+	}
+	if token.GetNamespaceId() != before.GetData().GetNamespaceId() || token.GetWorkflowId() != run.GetID() || token.GetRunId() != run.GetRunID() || token.GetScheduledEventId() != 2 || token.GetStartedEventId() != 3 || token.GetAttempt() != 1 || token.GetStartedTime() == nil {
+		return fmt.Errorf("poll token does not match persisted workflow task for %s", run.GetRunID())
+	}
+	fmt.Printf("matching=%s pending_task=%d run=%s scheduled=2 started=3 attempt=1\n", next, before.GetTaskId(), run.GetRunID())
+	for _, kind := range []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED} {
+		if err := env.wantEvents(ctx, run, kind, 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}

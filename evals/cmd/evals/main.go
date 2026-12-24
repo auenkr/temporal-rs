@@ -151,7 +151,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return fmt.Errorf("set up scenarios: %w", err)
 	}
 	defer env.Close()
-	for _, scenario := range scenarios.All {
+	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "matching_handoff" {
+		selected = []scenarios.Scenario{scenarios.MatchingHandoff(impl["matching"])}
+	}
+	for _, scenario := range selected {
 		focus := os.Getenv("EVALS_SCENARIO")
 		if focus == "matching_tasks" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" {
 			continue

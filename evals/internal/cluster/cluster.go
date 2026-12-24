@@ -337,3 +337,42 @@ func (c *Cluster) SwapNamespaceFrontend(ctx context.Context, impl string) error 
 		return nil
 	})
 }
+func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
+	if err := c.StopService("matching"); err != nil {
+		return err
+	}
+	if err := c.waitFor(ctx, func(ctx context.Context) error {
+		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
+			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+			if err != nil {
+				return err
+			}
+			for _, ring := range response.GetMembershipInfo().GetRings() {
+				if ring.GetRole() == "matching" && ring.GetMemberCount() != 0 {
+					return fmt.Errorf("previous matching host still registered")
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	c.cfg.Impl["matching"] = impl
+	if err := c.StartService(ctx, "matching"); err != nil {
+		return err
+	}
+	pid := c.PIDs()["matching"]
+	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return err
+	}
+	expected, err := os.Stat(c.cfg.Binaries[impl])
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(actual, expected) {
+		return fmt.Errorf("unexpected matching binary at pid %d", pid)
+	}
+	fmt.Printf("matching takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
+	return nil
+}
