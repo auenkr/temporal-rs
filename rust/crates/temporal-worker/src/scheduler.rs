@@ -3,9 +3,64 @@
 use std::collections::BTreeMap;
 
 use temporal_proto::temporal::{
-    api::{enums::v1::ScheduleOverlapPolicy as Policy, schedule::v1::ScheduleState},
+    api::{
+        enums::v1::ScheduleOverlapPolicy as Policy,
+        schedule::v1::{ScheduleActionResult, ScheduleInfo, ScheduleState},
+    },
     server::api::schedule::v1::{BufferedStart, InternalState},
 };
+
+const DONT_TRACK_OVERLAPPING: i64 = 3;
+const LATEST_VERSION: i64 = 14;
+
+/// Capture the raw ceiling even if a previous iteration already exceeded it.
+pub fn determine_version_transition(
+    default: i64,
+    recorded: i64,
+    ceiling: i64,
+    version_override: i64,
+) -> (i64, i64) {
+    let mut version = default;
+    if (default..=LATEST_VERSION).contains(&version_override) {
+        version = version_override;
+    }
+    if ceiling >= 0 {
+        version = version.min(ceiling);
+    }
+    (version.max(recorded), ceiling)
+}
+
+pub fn add_start(
+    internal: &mut InternalState,
+    info: &mut ScheduleInfo,
+    start: BufferedStart,
+    max_buffer_size: usize,
+) {
+    if max_buffer_size > 0 && internal.buffered_starts.len() >= max_buffer_size {
+        info.buffer_dropped = info.buffer_dropped.wrapping_add(1);
+        return;
+    }
+    internal.buffered_starts.push(start);
+    internal.need_refresh = true;
+}
+
+pub fn record_action(
+    info: &mut ScheduleInfo,
+    result: ScheduleActionResult,
+    non_overlapping: bool,
+    version: i64,
+    recent_limit: usize,
+) {
+    info.action_count = info.action_count.wrapping_add(1);
+    if (non_overlapping || version < DONT_TRACK_OVERLAPPING)
+        && let Some(execution) = &result.start_workflow_result
+    {
+        info.running_workflows.push(execution.clone());
+    }
+    info.recent_actions.push(result);
+    let extra = info.recent_actions.len().saturating_sub(recent_limit);
+    info.recent_actions.drain(..extra);
+}
 
 #[derive(Debug, Default)]
 pub struct BufferAction {
@@ -83,6 +138,20 @@ pub fn can_take_scheduled_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_start_does_not_request_another_refresh() {
+        let mut state = InternalState::default();
+        let mut info = ScheduleInfo::default();
+        add_start(&mut state, &mut info, BufferedStart::default(), 1);
+        assert!(state.need_refresh);
+        state.need_refresh = false;
+        add_start(&mut state, &mut info, BufferedStart::default(), 1);
+        assert!(!state.need_refresh);
+        assert_eq!(info.buffer_dropped, 1);
+        add_start(&mut state, &mut info, BufferedStart::default(), 0);
+        assert_eq!(state.buffered_starts.len(), 2);
+    }
 
     #[test]
     fn manual_and_preview_leave_budget_unchanged() {

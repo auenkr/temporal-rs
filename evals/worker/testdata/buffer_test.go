@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
@@ -51,6 +52,50 @@ func TestRustScheduleBuffer(t *testing.T) {
 			}
 		}
 		visit(nil, "-")
+	}
+	if err := out.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	writeScheduleDecisions(t)
+}
+
+func writeScheduleDecisions(t *testing.T) {
+	file, err := os.Create(os.Getenv("WORKER_BUFFER") + ".decisions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	out := bufio.NewWriter(file)
+	for _, base := range []SchedulerWorkflowVersion{0, 3, 13, 14} {
+		for recorded := SchedulerWorkflowVersion(0); recorded <= 14; recorded++ {
+			for ceiling := -1; ceiling <= 15; ceiling++ {
+				for override := -1; override <= 15; override++ {
+					version, raw := determineVersionTransition(base, recorded, ceiling, override)
+					fmt.Fprintln(out, int(base), int(recorded), ceiling, override, int(version), raw)
+				}
+			}
+		}
+	}
+	for _, version := range []SchedulerWorkflowVersion{0, 2, 3, 14} {
+		for limit := 0; limit <= 5; limit++ {
+			s := &scheduler{StartScheduleArgs: &schedulespb.StartScheduleArgs{Info: &schedulepb.ScheduleInfo{}}}
+			s.tweakables.Version, s.tweakables.RecentActionCount = version, limit
+			for i := 1; i <= 5; i++ {
+				result := &schedulepb.ScheduleActionResult{}
+				if i != 3 {
+					result.StartWorkflowResult = &commonpb.WorkflowExecution{WorkflowId: strconv.Itoa(i)}
+				}
+				s.recordAction(result, i%2 == 0)
+			}
+			recent, running := "-", "-"
+			for _, result := range s.Info.RecentActions {
+				recent += "." + result.GetStartWorkflowResult().GetWorkflowId()
+			}
+			for _, execution := range s.Info.RunningWorkflows {
+				running += execution.WorkflowId
+			}
+			fmt.Fprintln(out, int(version), limit, s.Info.ActionCount, recent, running)
+		}
 	}
 	if err := out.Flush(); err != nil {
 		t.Fatal(err)

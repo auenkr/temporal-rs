@@ -79,7 +79,7 @@ jobs:
           set -o pipefail
           cargo test -p temporal-worker --test go_allocation --locked -- --ignored | tee "$RUNNER_TEMP/allocation.log"
           grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/allocation.log"
-      - name: Compare 39,214 schedule overlap decisions
+      - name: Compare schedule overlap, replay versions and action history
         working-directory: rust
         run: |
           set -o pipefail

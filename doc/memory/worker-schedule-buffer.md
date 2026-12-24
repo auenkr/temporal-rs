@@ -15,3 +15,10 @@ both flags and skip counters. Rust also checks manual and preview behavior for
 limited actions. Consuming a limited scheduled action increments the internal
 conflict token. This port covers deterministic decisions only. Workflow task
 handling and CHASM persistence still require integration.
+
+Version selection accepts an override between the default and version 14,
+applies a nonnegative ceiling, and retains any higher previously recorded
+version. Preserve the raw ceiling even when it has no effect. Version 3
+stopped tracking overlapping starts as running, but kept them in recent
+actions. The overlay also compares 17,340 transitions and 24 combinations
+of tracking version and recent-action retention using Go's recordAction.

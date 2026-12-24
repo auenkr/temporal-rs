@@ -1,7 +1,12 @@
 use temporal_proto::temporal::{
-    api::enums::v1::ScheduleOverlapPolicy as Policy, server::api::schedule::v1::BufferedStart,
+    api::{
+        common::v1::WorkflowExecution,
+        enums::v1::ScheduleOverlapPolicy as Policy,
+        schedule::v1::{ScheduleActionResult, ScheduleInfo},
+    },
+    server::api::schedule::v1::BufferedStart,
 };
-use temporal_worker::scheduler::process_buffer;
+use temporal_worker::scheduler::{determine_version_transition, process_buffer, record_action};
 
 fn ids<'a>(starts: impl IntoIterator<Item = &'a BufferedStart>) -> String {
     let mut ids = String::from("-");
@@ -49,6 +54,56 @@ fn compare_go_schedule_buffer() {
             count(Policy::Skip),
             count(Policy::BufferOne),
         );
+        assert_eq!(actual, fields.next().unwrap(), "{line}");
+    }
+    compare_decisions();
+}
+
+fn compare_decisions() {
+    let path = std::env::var("WORKER_BUFFER").unwrap() + ".decisions";
+    let cases = std::fs::read_to_string(path).unwrap();
+    let mut lines = cases.lines();
+    for line in lines.by_ref().take(17_340) {
+        let [base, recorded, ceiling, version_override, version, raw]: [i64; 6] = line
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            determine_version_transition(base, recorded, ceiling, version_override),
+            (version, raw),
+            "{line}"
+        );
+    }
+    assert_eq!(lines.clone().count(), 24);
+    for line in lines {
+        let mut fields = line.splitn(3, ' ');
+        let version = fields.next().unwrap().parse().unwrap();
+        let limit = fields.next().unwrap().parse().unwrap();
+        let mut info = ScheduleInfo::default();
+        for i in 1..=5 {
+            let result = ScheduleActionResult {
+                start_workflow_result: (i != 3).then(|| WorkflowExecution {
+                    workflow_id: i.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            record_action(&mut info, result, i % 2 == 0, version, limit);
+        }
+        let mut recent = String::from("-");
+        for result in info.recent_actions {
+            recent.push('.');
+            if let Some(execution) = result.start_workflow_result {
+                recent.push_str(&execution.workflow_id);
+            }
+        }
+        let mut running = String::from("-");
+        for execution in info.running_workflows {
+            running.push_str(&execution.workflow_id);
+        }
+        let actual = format!("{} {recent} {running}", info.action_count);
         assert_eq!(actual, fields.next().unwrap(), "{line}");
     }
 }
