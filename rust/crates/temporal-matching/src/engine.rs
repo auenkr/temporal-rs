@@ -664,6 +664,10 @@ impl ManagedPartition for Manager {
 
 #[async_trait]
 impl QueueHost for Manager {
+    async fn wait_for_user_data_write(&self) -> Result<()> {
+        self.user_data.latest_user_data().await.map(|_| ())
+    }
+
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause) {
         if Arc::ptr_eq(self.queue(), &queue) {
             self.unload(cause);
@@ -693,7 +697,8 @@ impl QueueHost for Manager {
         let info = task
             .event_data()
             .ok_or_else(|| Error::internal("missing task event"))?;
-        let route = self.route(&info_in_backlog(info, backlog), None)?;
+        let info_in_backlog = info_in_backlog(info, backlog);
+        let route = self.route(&info_in_backlog, None).await?;
         if let Some(spool) = &route.queues.spool
             && spool.to_deployment() != backlog.to_deployment()
         {
