@@ -351,3 +351,12 @@ The matching_history selection retains the individual and joint matrix,
 restarts both processes on a pending task, checks executable identity,
 the shard range increase, allocated task contents and worker token, then
 rereads all five ordered events and the completion payload through History.
+
+Actions 51514350580 job 159203032601 at bb48a34 verified both directions
+twice. PostgreSQL retained one identical AllocatedTaskInfo in each takeover.
+The SDK intercepted a workflow poll token whose namespace and execution
+matched the stored task, scheduled event 2, started event 3 and attempt 1.
+Rust PIDs 18460 and 18922 were checked against the release executable.
+The handoff uses a new queue for each direction so a previous poller cannot
+consume the task before its replacement starts. The all-Go control restarts
+Matching twice. This probe covers unversioned workflow tasks.
