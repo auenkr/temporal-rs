@@ -75,6 +75,22 @@ impl Constraints {
 }
 
 impl ConstraintsRef<'_> {
+    /// Unsets everything but these [`field`] bits.
+    pub(crate) fn only(self, fields: u8) -> Self {
+        let text = |field, value| if fields & field != 0 { value } else { "" };
+        let number = |field, value| if fields & field != 0 { value } else { 0 };
+        Self {
+            namespace: text(field::NAMESPACE, self.namespace),
+            namespace_id: text(field::NAMESPACE_ID, self.namespace_id),
+            task_queue_name: text(field::TASK_QUEUE_NAME, self.task_queue_name),
+            destination: text(field::DESTINATION, self.destination),
+            chasm_task_type: text(field::CHASM_TASK_TYPE, self.chasm_task_type),
+            task_queue_type: number(field::TASK_QUEUE_TYPE, self.task_queue_type),
+            shard_id: number(field::SHARD_ID, self.shard_id),
+            task_type: number(field::TASK_TYPE, self.task_type),
+        }
+    }
+
     pub fn into_owned(self) -> Constraints {
         Constraints {
             namespace: self.namespace.to_owned(),
@@ -191,5 +207,37 @@ precedences! {
     ChasmTaskType<'a>(kind => &'a str) [field::CHASM_TASK_TYPE, 0] {
         [chasm_task_type: kind]
         []
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The comparison with Go uses `GenericSetting::lookup`, which relies on this.
+    #[test]
+    fn combinations_describe_the_constraints() {
+        fn check<'a, P: Precedence>(args: P::Args<'a>, all: ConstraintsRef<'a>) {
+            let expected: Vec<_> = P::COMBINATIONS.iter().map(|f| all.only(*f)).collect();
+            assert_eq!(P::constraints(args).as_ref(), expected, "{}", P::NAME);
+        }
+        let all = ConstraintsRef {
+            namespace: "namespace",
+            namespace_id: "id",
+            task_queue_name: "queue",
+            destination: "destination",
+            chasm_task_type: "chasm",
+            task_queue_type: TaskQueueType::Activity as i32,
+            shard_id: 5,
+            task_type: TaskType::TransferWorkflowTask as i32,
+        };
+        check::<Global>((), all);
+        check::<Namespace>("namespace", all);
+        check::<NamespaceId>("id", all);
+        check::<TaskQueue>(("namespace", "queue", TaskQueueType::Activity), all);
+        check::<ShardId>(5, all);
+        check::<HistoryTaskType>(TaskType::TransferWorkflowTask, all);
+        check::<Destination>(("namespace", "destination"), all);
+        check::<ChasmTaskType>("chasm", all);
     }
 }

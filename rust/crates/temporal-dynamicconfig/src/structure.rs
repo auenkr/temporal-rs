@@ -198,7 +198,8 @@ pub fn lookup<'a>(value: &'a Value, name: &str) -> Option<(&'a str, &'a Value)> 
 /// Reports whether `value` can fill a struct, recording an error if not.
 pub fn expect_map(value: &Value, path: &str, errors: &mut Vec<String>) -> bool {
     match value {
-        Value::Null => false,
+        // To Go a timestamp is a struct without any field that is known here.
+        Value::Null | Value::Time(_) => false,
         Value::Map(_) => true,
         _ => {
             errors.push(format!("'{path}' expected a map, got '{}'", kind(value)));

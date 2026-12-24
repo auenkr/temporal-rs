@@ -4,6 +4,7 @@
 pub mod api;
 pub mod authorization;
 pub mod backoff;
+pub mod baggage;
 pub mod cache;
 pub mod clock;
 pub mod enums;

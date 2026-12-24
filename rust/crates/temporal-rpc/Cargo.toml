@@ -1,0 +1,43 @@
+[package]
+name = "temporal-rpc"
+description = "gRPC listeners and connections between services, with TLS from the server configuration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+h2 = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+md-5 = "0.10"
+prost = { workspace = true }
+rand = "0.9"
+rustls-native-certs = "0.8"
+socket2 = { version = "0.6", features = ["all"] }
+temporal-common = { path = "../temporal-common" }
+temporal-config = { path = "../temporal-config" }
+temporal-proto = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-stream = "0.1"
+tonic = { workspace = true }
+tower-service = "0.3"
+tower = { version = "0.5", features = ["util"] }
+tracing = { workspace = true }
+x509-parser = "0.18"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tonic-health = "0.14"
+
+[lints]
+workspace = true
