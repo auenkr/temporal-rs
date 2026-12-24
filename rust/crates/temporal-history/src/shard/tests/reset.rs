@@ -301,12 +301,50 @@ async fn reject_resets() {
         message(&error, Code::InvalidArgument),
         "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_"
     );
-    let options = post_reset_operation::Variant::UpdateWorkflowOptions(Default::default());
-    let error = run.reset(operation(options)).await.unwrap_err();
-    assert!(matches!(error, Error::NotPorted(_)), "{error:?}");
+    let mut invalid = run.reset_request(4);
+    invalid.post_reset_operations = vec![priority_update("priority", 2), priority_update("unknown", 3)];
+    let error = run.reset(invalid).await.unwrap_err();
+    assert!(message(&error, Code::InvalidArgument).contains("invalid path"));
 
     // The run goes on.
     assert_eq!(run.types().await.len(), 7);
+    run.close().await;
+}
+
+fn priority_update(path: &str, priority_key: i32) -> PostResetOperation {
+    use temporal_proto::temporal::api::common::v1::Priority;
+    use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionOptions;
+    let update = post_reset_operation::UpdateWorkflowOptions {
+        workflow_execution_options: Some(WorkflowExecutionOptions {
+            priority: Some(Priority {
+                priority_key,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        update_mask: Some(prost_types::FieldMask { paths: vec![path.into()] }),
+    };
+    PostResetOperation {
+        variant: Some(post_reset_operation::Variant::UpdateWorkflowOptions(update)),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_options_follow_reapplied_signals_and_precede_scheduling() {
+    let mut run = Run::start(None).await;
+    run.complete_empty_task().await;
+    run.signal("before").await;
+    let mut request = run.reset_request(4);
+    request.post_reset_operations = vec![
+        priority_update("priority", 2),
+        priority_update("priority.priority_key", 2),
+        priority_update("priority.priority_key", 3),
+    ];
+    run.execution.run_id = run.reset(request).await.unwrap();
+    let updated = EventType::WorkflowExecutionOptionsUpdated;
+    assert_eq!(run.types().await, [Started, TaskScheduled, TaskStarted, TaskFailed, Signaled, updated, updated, TaskScheduled]);
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert_eq!(info.priority.unwrap().priority_key, 3);
     run.close().await;
 }
 

@@ -30,7 +30,7 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
-use temporal_proto::temporal::api::workflow::v1::PostResetOperation;
+use temporal_proto::temporal::api::workflow::v1::{PostResetOperation, WorkflowExecutionOptions};
 use temporal_proto::temporal::api::workflow::v1::post_reset_operation::Variant;
 use temporal_proto::temporal::api::workflowservice::v1::ResetWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
@@ -128,6 +128,7 @@ struct Reset {
     request_id: String,
     /// `ResetReapplyExcludeType`s.
     excluded: BTreeSet<i32>,
+    updates: Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>,
 }
 
 /// What the end of the current run writes.
@@ -141,21 +142,25 @@ fn close_as_mutation(lease: &mut Lease) -> Result<Closed> {
     loaded(lease).close_transaction_as_mutation(TransactionPolicy::Active, None)
 }
 
-/// Go checks the versioning override with matching first.
-fn check_post_reset_operations(operations: &[PostResetOperation]) -> Result<()> {
-    let Some(operation) = operations.first() else {
-        return Ok(());
-    };
-    let name = match operation.variant {
-        Some(Variant::UpdateWorkflowOptions(_)) => {
-            return Err(Error::NotPorted("post reset workflow options"));
-        }
-        Some(Variant::SignalWorkflow(_)) => "*workflow.PostResetOperation_SignalWorkflow_",
-        None => "<nil>",
-    };
-    Err(Error::invalid_argument(format!(
-        "unsupported post reset operation: {name}"
-    )))
+/// Validate every operation before taking the current lease or forking history.
+fn post_reset_updates(operations: Vec<PostResetOperation>) -> Result<Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>> {
+    let mut updates = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let name = match operation.variant {
+            Some(Variant::UpdateWorkflowOptions(update)) => {
+                let options = update.workflow_execution_options.unwrap_or_default();
+                workflow_options::validate(&options)?;
+                updates.push((options, update.update_mask.unwrap_or_default()));
+                continue;
+            }
+            Some(Variant::SignalWorkflow(_)) => "*workflow.PostResetOperation_SignalWorkflow_",
+            None => "<nil>",
+        };
+        return Err(Error::invalid_argument(format!(
+            "unsupported post reset operation: {name}"
+        )));
+    }
+    Ok(updates)
 }
 
 /// `GetResetReapplyExcludeTypes`.
@@ -237,7 +242,8 @@ impl WorkflowApi {
                 "Workflow task finish ID must be > 1 && <= workflow last event ID.",
             ));
         }
-        check_post_reset_operations(&request.post_reset_operations)?;
+        let excluded = excluded_types(&request);
+        let updates = post_reset_updates(request.post_reset_operations)?;
         let mut runs = self.lock_current(&shard, base, key).await?;
         if let Some(lease) = runs.current() {
             let execution = loaded(lease).execution_state();
@@ -279,7 +285,8 @@ impl WorkflowApi {
             } else {
                 start_request_id(state)
             },
-            excluded: excluded_types(&request),
+            excluded,
+            updates,
         };
         defs::WORKFLOW_RESET_COUNT
             .with(&shard.services().metrics)
@@ -360,6 +367,9 @@ impl WorkflowApi {
             for event in batches.iter().flat_map(|batch| &batch.events) {
                 run.reapply_event(event, &reset.excluded)?;
             }
+        }
+        for (options, mask) in reset.updates {
+            workflow_options::merge_and_apply(&mut run, &options, &mask, String::new())?;
         }
         run.schedule_workflow_task()?;
         self.persist_reset(shard, runs, closed, run).await
@@ -694,6 +704,7 @@ impl WorkflowApi {
             },
             request_id,
             excluded: BTreeSet::new(),
+            updates: Vec::new(),
         };
         Box::pin(self.reset(&shard, &namespace, runs, reset)).await?;
         Ok(())
