@@ -1165,7 +1165,7 @@ status and version history.
 
 Scope is contiguous HistoryV2 batches on the active version. Unsupported frames
 stop the stream without acknowledging the failed batch. State-based replication,
-new runs, reset bases, divergent branches, partial batch overlaps, backfill,
+new runs, reset bases, general branch reconciliation, partial overlaps, backfill,
 isolated lanes and unequal shard counts remain open.
 A blocked frame can delay later workflows on its shard. Namespace replication
 still needs the Go Worker.
@@ -1225,3 +1225,37 @@ Frontend still returned NamespaceNotActive for the next forwarded start.
 Probe the same nonexistent run through the old Frontend with redirection enabled
 and wait for the new owner's NotFound before issuing the start. Keep checking
 the actual five events at the expected failover version.
+
+### Immediate failback and higher-version branch recovery
+
+Both attempts of 51663090849 stalled after failback, on shard 1 then shard 2.
+Artifact review 51666017122 found the first conflicts before the Frontend
+replacement. Immediate failback alone is timing-sensitive. The paired probe
+51665945427 passed eight times per implementation. Waiting for the termination
+to arrive before failback can mask a different execution's competing history.
+
+In 51667069231 the reverse Go Frontend was paused for five seconds while
+History remained available. All-Go converged in three trials. Rust stopped at
+ack 1048666 on shard 1 (target 1048689) for 180 seconds. Both cells contained
+the original termination but the unrelated workflow never arrived. Pinning
+the competing workflow to shard 1 in 51668582122 identified the fork. Both
+copies shared events 1–3 through WorkflowTaskStarted at version 2. Rust had
+WorkflowTaskCompleted and WorkflowExecutionCompleted at version 2. Go emitted
+WorkflowTaskFailed (FailoverCloseCommand) and WorkflowTaskScheduled at version
+11. Go ndc/conflict_resolver.go rebuilds the higher-version branch.
+
+The receiver now checks the common ancestor, the displaced suffix and the
+stored prefix. It forks the existing tree at the first incoming node, rebuilds
+from the shared events, retains the old version history, and applies the
+winning events in a passive conditional conflict-resolution write. Reader
+progress still waits for the write. This handles task outcomes and workflow
+closes with no inputs to reapply. Conflicts with buffered events, signals,
+updates or other reapplication needs, missing ancestors, reset bases and
+state-based histories still stop the stream without advancing the reader.
+
+The fork-go and fork-receiver jobs pin both sides at the started task before
+suspending the reverse Frontend. They compare all pages of the winning history,
+the original termination and unrelated same-shard work, check both reader
+positions and read the retained five-event completion directly from PostgreSQL.
+A fork may return an ancestor alone on the first page even for a short run.
+The ordinary receiver case still fails back immediately without a drain barrier.
