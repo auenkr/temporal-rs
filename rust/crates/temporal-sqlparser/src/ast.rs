@@ -64,9 +64,7 @@ impl Expr {
     fn add_columns<'a>(&'a self, columns: &mut Vec<&'a ColName>) {
         match self {
             Self::Column(column) => columns.push(column),
-            Self::And(left, right)
-            | Self::Or(left, right)
-            | Self::Binary { left, right, .. } => {
+            Self::And(left, right) | Self::Or(left, right) | Self::Binary { left, right, .. } => {
                 left.add_columns(columns);
                 right.add_columns(columns);
             }
@@ -108,11 +106,8 @@ impl Expr {
                     order.expr.add_columns(columns);
                 }
             }
-            Self::Literal(_)
-            | Self::Null
-            | Self::Bool(_)
-            | Self::ListArg(_)
-            | Self::Default(_) => {}
+            Self::Literal(_) | Self::Null | Self::Bool(_) | Self::ListArg(_) | Self::Default(_) => {
+            }
         }
     }
 }

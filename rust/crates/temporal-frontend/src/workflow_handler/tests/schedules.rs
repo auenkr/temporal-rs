@@ -151,7 +151,11 @@ fn v1() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn with(settings: Vec<(&'static str, Value)>, key: &'static str, value: Value) -> Vec<(&'static str, Value)> {
+fn with(
+    settings: Vec<(&'static str, Value)>,
+    key: &'static str,
+    value: Value,
+) -> Vec<(&'static str, Value)> {
     [settings, vec![(key, value)]].concat()
 }
 
@@ -878,7 +882,10 @@ async fn finds_existing_schedules() {
     let registered = |result: Result<Response<CreateScheduleResponse>, Status>| {
         let error = ServiceError::from(result.unwrap_err());
         let kind = error.kind();
-        assert!(matches!(kind, ErrorKind::WorkflowExecutionAlreadyStarted(_)));
+        assert!(matches!(
+            kind,
+            ErrorKind::WorkflowExecutionAlreadyStarted(_)
+        ));
         error.message().to_owned()
     };
     let start = "start_workflow_execution";

@@ -110,11 +110,7 @@ struct Requests {
 }
 
 impl History {
-    async fn answer<T: 'static>(
-        &self,
-        method: &str,
-        response: T,
-    ) -> Result<Response<T>, Status> {
+    async fn answer<T: 'static>(&self, method: &str, response: T) -> Result<Response<T>, Status> {
         if let Some(answer) = self.answers.take(method) {
             return answer.map(Response::new);
         }
@@ -256,11 +252,7 @@ struct SchedulerRequests {
 }
 
 impl Scheduler {
-    async fn answer<T: 'static>(
-        &self,
-        method: &str,
-        response: T,
-    ) -> Result<Response<T>, Status> {
+    async fn answer<T: 'static>(&self, method: &str, response: T) -> Result<Response<T>, Status> {
         self.answers
             .take(method)
             .unwrap_or(Ok(response))
