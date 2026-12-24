@@ -105,7 +105,10 @@ pub(super) fn activity(
     let retry = command.retry_policy.get_or_insert_default();
     retry_policy::ensure_defaults(retry, &limits.activity_retry);
     check(cause, retry_policy::validate(Some(retry)))?;
-    for (field, value) in [("activityId", command.activity_id.as_str()), ("activityType", kind)] {
+    for (field, value) in [
+        ("activityId", command.activity_id.as_str()),
+        ("activityType", kind),
+    ] {
         if value.len() as i64 > limits.max_id {
             return Err(fail(
                 cause,
@@ -119,7 +122,10 @@ pub(super) fn activity(
     }
     priorities::validate(command.priority.as_ref())
         .map_err(|error| fail(cause, format!("invalid priorities: {}", error.message())))?;
-    activity_timeouts(command, from_proto_duration(info.workflow_run_timeout.as_ref()))?;
+    activity_timeouts(
+        command,
+        from_proto_duration(info.workflow_run_timeout.as_ref()),
+    )?;
 
     let queue = command.task_queue.as_ref().map_or("", |q| &q.name);
     let same_queue = queue == info.task_queue;
@@ -155,8 +161,14 @@ pub(super) fn activity(
 fn activity_timeouts(command: &mut ScheduleActivityTaskCommandAttributes, run: Duration) -> Step {
     let cause = Cause::BadScheduleActivityAttributes;
     for (name, timeout) in [
-        ("ScheduleToCloseTimeout", &mut command.schedule_to_close_timeout),
-        ("ScheduleToStartTimeout", &mut command.schedule_to_start_timeout),
+        (
+            "ScheduleToCloseTimeout",
+            &mut command.schedule_to_close_timeout,
+        ),
+        (
+            "ScheduleToStartTimeout",
+            &mut command.schedule_to_start_timeout,
+        ),
         ("StartToCloseTimeout", &mut command.start_to_close_timeout),
         ("HeartbeatTimeout", &mut command.heartbeat_timeout),
     ] {
@@ -241,13 +253,17 @@ pub(super) fn child(
     if id.is_empty() {
         return Err(fail(
             cause,
-            format!("Required field WorkflowId is not set on {COMMAND}. WorkflowType={kind} Namespace={namespace}"),
+            format!(
+                "Required field WorkflowId is not set on {COMMAND}. WorkflowType={kind} Namespace={namespace}"
+            ),
         ));
     }
     if kind.is_empty() {
         return Err(fail(
             cause,
-            format!("Required field WorkflowType is not set on {COMMAND}. WorkflowId={id} Namespace={namespace}"),
+            format!(
+                "Required field WorkflowType is not set on {COMMAND}. WorkflowId={id} Namespace={namespace}"
+            ),
         ));
     }
     if namespace.len() as i64 > max {
@@ -279,12 +295,18 @@ pub(super) fn child(
     }
     let place = format!("WorkflowId={id} WorkflowType={kind} Namespace={namespace}");
     for (name, timeout) in [
-        ("WorkflowExecutionTimeout", &mut command.workflow_execution_timeout),
+        (
+            "WorkflowExecutionTimeout",
+            &mut command.workflow_execution_timeout,
+        ),
         ("WorkflowRunTimeout", &mut command.workflow_run_timeout),
         ("WorkflowTaskTimeout", &mut command.workflow_task_timeout),
     ] {
         validate_and_cap(timeout.as_mut()).map_err(|error| {
-            fail(cause, format!("Invalid {name} on {COMMAND}: {error}. {place}"))
+            fail(
+                cause,
+                format!("Invalid {name} on {COMMAND}: {error}. {place}"),
+            )
         })?;
     }
     if let Some(retry) = &mut command.retry_policy {
@@ -367,14 +389,19 @@ pub(super) fn continue_as_new(
     }
     let queue = command.task_queue.get_or_insert_with(normal_queue);
     let given = queue.name.clone();
-    tqid::normalize_and_validate_user_defined(Some(&mut *queue), &info.task_queue, &info.task_queue, max)
-        .map_err(|error| {
-            explain(cause, error, |e| {
-                format!(
-                    "error validating {COMMAND} TaskQueue: {e}. WorkflowType={kind} TaskQueue={given}"
-                )
-            })
-        })?;
+    tqid::normalize_and_validate_user_defined(
+        Some(&mut *queue),
+        &info.task_queue,
+        &info.task_queue,
+        max,
+    )
+    .map_err(|error| {
+        explain(cause, error, |e| {
+            format!(
+                "error validating {COMMAND} TaskQueue: {e}. WorkflowType={kind} TaskQueue={given}"
+            )
+        })
+    })?;
     let place = format!("WorkflowType={kind} TaskQueue={}", queue.name);
     for (name, timeout) in [
         ("WorkflowRunTimeout", &mut command.workflow_run_timeout),
@@ -382,7 +409,10 @@ pub(super) fn continue_as_new(
         ("BackoffStartInterval", &mut command.backoff_start_interval),
     ] {
         validate_and_cap(timeout.as_mut()).map_err(|error| {
-            fail(cause, format!("Invalid {name} on {COMMAND}: {error}. {place}"))
+            fail(
+                cause,
+                format!("Invalid {name} on {COMMAND}: {error}. {place}"),
+            )
         })?;
     }
     let execution = from_proto_duration(info.workflow_execution_timeout.as_ref());
@@ -518,7 +548,11 @@ mod tests {
             fairness_from_activity_id("x-temporal-internal-fairness-key[tenant:2.5]activity"),
             Some(("tenant".to_owned(), 2.5))
         );
-        for id in ["activity", "x-temporal-internal-fairness-key[tenant", "x-temporal-internal-fairness-key[a:b]"] {
+        for id in [
+            "activity",
+            "x-temporal-internal-fairness-key[tenant",
+            "x-temporal-internal-fairness-key[a:b]",
+        ] {
             assert_eq!(fairness_from_activity_id(id), None, "{id}");
         }
     }

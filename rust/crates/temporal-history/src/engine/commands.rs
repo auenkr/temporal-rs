@@ -97,10 +97,7 @@ fn terminate(cause: Cause, error: &str) -> Stop {
 }
 
 /// An invalid argument is a mistake of the worker.
-pub(super) fn check<T>(
-    cause: Cause,
-    result: std::result::Result<T, impl Into<Error>>,
-) -> Step<T> {
+pub(super) fn check<T>(cause: Cause, result: std::result::Result<T, impl Into<Error>>) -> Step<T> {
     result.map_err(|error| match error.into() {
         Error::Service(error) if matches!(error.kind(), ErrorKind::InvalidArgument) => {
             fail(cause, error.message())
@@ -320,7 +317,10 @@ impl Commands<'_> {
         }
     }
 
-    fn schedule_activity(&mut self, mut command: ScheduleActivityTaskCommandAttributes) -> Step<i64> {
+    fn schedule_activity(
+        &mut self,
+        mut command: ScheduleActivityTaskCommandAttributes,
+    ) -> Step<i64> {
         let cause = Cause::BadScheduleActivityAttributes;
         attributes::activity(self.state, &mut command, self.limits)?;
         self.limits.payload(
@@ -341,7 +341,10 @@ impl Commands<'_> {
         Ok(check(Cause::ScheduleActivityDuplicateId, event)?.event_id)
     }
 
-    fn cancel_activity(&mut self, command: &RequestCancelActivityTaskCommandAttributes) -> Step<i64> {
+    fn cancel_activity(
+        &mut self,
+        command: &RequestCancelActivityTaskCommandAttributes,
+    ) -> Step<i64> {
         let cause = Cause::BadRequestCancelActivityAttributes;
         if command.scheduled_event_id <= 0 {
             return Err(fail(
@@ -415,7 +418,10 @@ impl Commands<'_> {
         Ok(event.event_id)
     }
 
-    fn modify_properties(&mut self, command: ModifyWorkflowPropertiesCommandAttributes) -> Step<i64> {
+    fn modify_properties(
+        &mut self,
+        command: ModifyWorkflowPropertiesCommandAttributes,
+    ) -> Step<i64> {
         let cause = Cause::BadModifyWorkflowPropertiesAttributes;
         let Some(memo) = &command.upserted_memo else {
             return Err(fail(
@@ -432,7 +438,9 @@ impl Commands<'_> {
         let fields = memo.fields.iter();
         self.limits.payload(
             cause,
-            fields.map(|(key, value)| key.len() + value.data.len()).sum(),
+            fields
+                .map(|(key, value)| key.len() + value.data.len())
+                .sum(),
             "ModifyWorkflowPropertiesCommandAttributes exceeds size limit.",
         )?;
         let mut merged = self.state.execution_info().memo.clone();
@@ -448,7 +456,10 @@ impl Commands<'_> {
         Ok(event.event_id)
     }
 
-    fn start_child(&mut self, mut command: StartChildWorkflowExecutionCommandAttributes) -> Step<i64> {
+    fn start_child(
+        &mut self,
+        mut command: StartChildWorkflowExecutionCommandAttributes,
+    ) -> Step<i64> {
         let cause = Cause::BadStartChildExecutionAttributes;
         attributes::child(self.state, &mut command, self.limits)?;
         self.limits.payload(
@@ -493,13 +504,13 @@ impl Commands<'_> {
         }
         let backoff = self.cron_backoff();
         let run_id = backoff.map(|_| Uuid::new_v4().to_string());
-        let event =
-            self.state
-                .add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
-                    result: command.result.clone(),
-                    workflow_task_completed_event_id: self.completed,
-                    new_execution_run_id: run_id.clone().unwrap_or_default(),
-                })?;
+        let event = self.state.add_workflow_execution_completed(
+            WorkflowExecutionCompletedEventAttributes {
+                result: command.result.clone(),
+                workflow_task_completed_event_id: self.completed,
+                new_execution_run_id: run_id.clone().unwrap_or_default(),
+            },
+        )?;
         if let (Some(backoff), Some(run_id)) = (backoff, run_id) {
             self.start_cron(backoff, &run_id, command.result, None)
                 .await?;
@@ -572,12 +583,12 @@ impl Commands<'_> {
         if !self.state.is_running() {
             return Ok(None);
         }
-        let event =
-            self.state
-                .add_workflow_execution_canceled(WorkflowExecutionCanceledEventAttributes {
-                    workflow_task_completed_event_id: self.completed,
-                    details,
-                })?;
+        let event = self.state.add_workflow_execution_canceled(
+            WorkflowExecutionCanceledEventAttributes {
+                workflow_task_completed_event_id: self.completed,
+                details,
+            },
+        )?;
         Ok(Some(event.event_id))
     }
 
@@ -685,7 +696,10 @@ impl Commands<'_> {
         let cause = Cause::BadUpdateWorkflowExecutionMessage;
         let id = &command.message_id;
         if id.is_empty() {
-            return Err(fail(cause, "MessageID is not set on ProtocolMessageCommand."));
+            return Err(fail(
+                cause,
+                "MessageID is not set on ProtocolMessageCommand.",
+            ));
         }
         let Some(index) = self.messages.iter().position(|m| m.id == *id) else {
             return Err(fail(

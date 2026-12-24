@@ -211,9 +211,12 @@ impl Run {
                 ..Default::default()
             }),
         };
-        Box::pin(self.api.respond_workflow_task_failed(token.clone(), request))
-            .await
-            .map(|_| ())
+        Box::pin(
+            self.api
+                .respond_workflow_task_failed(token.clone(), request),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn start_activity(&self) -> Token {
@@ -258,9 +261,12 @@ impl Run {
                 ..Default::default()
             }),
         };
-        Box::pin(self.api.respond_activity_task_failed(token.clone(), request))
-            .await
-            .map(|_| ())
+        Box::pin(
+            self.api
+                .respond_activity_task_failed(token.clone(), request),
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn history(&self) -> Vec<HistoryEvent> {
@@ -436,10 +442,11 @@ async fn failed_workflow_is_retried() {
     let mut run = Run::start(Some(policy)).await;
     let (_, token) = run.poll().await;
     let failure = temporal_common::failure::server("workflow error", false);
-    let attributes =
-        Attributes::FailWorkflowExecutionCommandAttributes(FailWorkflowExecutionCommandAttributes {
+    let attributes = Attributes::FailWorkflowExecutionCommandAttributes(
+        FailWorkflowExecutionCommandAttributes {
             failure: Some(failure),
-        });
+        },
+    );
     let fail = command(CommandType::FailWorkflowExecution, attributes);
     run.commands(&token, vec![fail]).await.unwrap();
     let events = run.history().await;

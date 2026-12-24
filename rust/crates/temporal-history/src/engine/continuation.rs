@@ -1,9 +1,7 @@
 //! Close the previous run and create its successor through one fenced shard update.
 use super::*;
 use crate::history_builder::EventAttributes;
-use crate::time::{
-    Duration, sub, time_value, to_proto_duration, to_proto_timestamp,
-};
+use crate::time::{Duration, sub, time_value, to_proto_duration, to_proto_timestamp};
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ContinueAsNew;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;

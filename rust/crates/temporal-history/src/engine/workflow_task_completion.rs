@@ -457,7 +457,11 @@ impl WorkflowApi {
         self.persist_update(shard, lease).await
     }
 
-    pub(super) async fn persist_update(&self, shard: &Arc<dyn ShardContext>, lease: Lease) -> Result<()> {
+    pub(super) async fn persist_update(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        lease: Lease,
+    ) -> Result<()> {
         lease
             .persist(
                 shard.as_ref(),
@@ -499,13 +503,7 @@ impl WorkflowApi {
         }
         let cause = request.cause();
         if cause == Cause::GrpcMessageTooLarge {
-            state.terminate_workflow(
-                &cause.go_name(),
-                None,
-                HISTORY_SERVICE,
-                false,
-                Vec::new(),
-            )?;
+            state.terminate_workflow(&cause.go_name(), None, HISTORY_SERVICE, false, Vec::new())?;
         } else {
             let assigned = !state.execution_info().assigned_build_id.is_empty();
             let failure = WorkflowTaskFailure {
