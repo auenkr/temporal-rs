@@ -1513,6 +1513,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "ordered-float"
+version = "2.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1757,10 +1766,13 @@ version = "0.16.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
 dependencies = [
+ "base64 0.22.1",
  "logos",
  "miette",
  "prost",
  "prost-types",
+ "serde",
+ "serde-value",
 ]
 
 [[package]]
@@ -2288,6 +2300,16 @@ checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde-value"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
+dependencies = [
+ "ordered-float",
+ "serde",
 ]
 
 [[package]]
@@ -2955,14 +2977,19 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "prost",
+ "prost-reflect",
  "prost-types",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-proto",
  "thiserror",
  "tokio",
  "tracing",
@@ -2981,7 +3008,18 @@ dependencies = [
  "temporal-common",
  "temporal-config",
  "temporal-persistence",
+ "temporal-proto",
  "tokio",
+]
+
+[[package]]
+name = "temporal-persistence-visibility-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "temporal-persistence",
+ "temporal-proto",
 ]
 
 [[package]]
@@ -3037,6 +3075,13 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "temporal-config",
+]
+
+[[package]]
+name = "temporal-sqlparser"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

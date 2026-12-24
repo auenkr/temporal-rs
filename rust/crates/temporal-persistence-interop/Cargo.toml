@@ -16,6 +16,7 @@ serde_json = "1"
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-proto.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
 
 [lints]
