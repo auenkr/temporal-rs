@@ -26,6 +26,15 @@ struct Transfer {
 impl Transfer {
     async fn dispatch(&self, executable: &dyn Executable) -> Result<(), TaskError> {
         let task = executable.task();
+        if let TaskKind::ReleaseLimiter { limiters } = &task.kind {
+            return temporal_history::queues::release_limiters(
+                &task.workflow_key.namespace_id,
+                limiters,
+                |request| async {
+                    self.history.batch(tonic::Request::new(request)).await.map(drop).map_err(ServiceError::from)
+                },
+            ).await;
+        }
         if !matches!(
             task.kind,
             TaskKind::Workflow { .. }
