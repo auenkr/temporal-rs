@@ -86,7 +86,7 @@ func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.Work
 			},
 		},
 	}
-	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: namespace, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*commandpb.Command{command},
 	})
 	if err != nil {
