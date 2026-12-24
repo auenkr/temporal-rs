@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use temporal_persistence::Stored;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use temporal_proto::temporal::server::api::persistence::v1::{AllocatedTaskInfo, TaskQueueInfo};
 use tokio::sync::RwLock;
@@ -31,7 +32,7 @@ pub enum Fault {
 pub struct Queue {
     /// 0 if the queue does not exist.
     pub range_id: i64,
-    pub info: TaskQueueInfo,
+    pub info: Stored<TaskQueueInfo>,
     pub tasks: BTreeMap<(usize, FairLevel), AllocatedTaskInfo>,
     pub created_tasks: usize,
     pub created_batches: usize,

@@ -23,6 +23,7 @@ pub mod liveness;
 pub mod matcher;
 pub mod matcher_data;
 pub mod partition_scaler;
+pub mod persistence;
 pub mod poll;
 pub mod poller_history;
 pub mod queue_key;

@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use temporal_common::backoff::Throttled;
+use temporal_persistence::manager::task::PersistedTaskQueueInfo;
 use temporal_proto::temporal::api::enums::v1::ResourceExhaustedCause;
-use temporal_proto::temporal::server::api::persistence::v1::{AllocatedTaskInfo, TaskQueueInfo};
+use temporal_proto::temporal::server::api::persistence::v1::AllocatedTaskInfo;
 
 use crate::error::{Error, ErrorKind};
 use crate::fair_level::FairLevel;
@@ -27,7 +28,7 @@ impl StoreError {
         Self::ConditionFailed("task queue shutting down".to_owned())
     }
 
-    pub(super) fn canceled() -> Self {
+    pub(crate) fn canceled() -> Self {
         Self::Other(crate::call::canceled())
     }
 
@@ -98,12 +99,8 @@ pub struct QueueId {
     pub task_type: i32,
 }
 
-/// The metadata of a queue and the lease it was written with.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredQueue {
-    pub range_id: i64,
-    pub info: TaskQueueInfo,
-}
+/// The metadata of a queue and the lease it was written with. It keeps the fields of newer servers.
+pub type StoredQueue = PersistedTaskQueueInfo;
 
 #[derive(Debug, Clone)]
 pub struct NewTask {

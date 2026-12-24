@@ -15,6 +15,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     AllocatedTaskInfo, ExclusiveWorkerAssignment, FairnessKeyCount, PartitionScaleState,
     SubqueueInfo, SubqueueKey, TaskQueueInfo,
 };
+use temporal_persistence::Stored;
 use tokio::time::timeout;
 
 use super::store::{
@@ -90,7 +91,7 @@ struct Extra {
 struct State {
     /// 0 without a lease.
     range_id: i64,
-    info: TaskQueueInfo,
+    info: Stored<TaskQueueInfo>,
     /// As many as there are subqueues.
     extras: Vec<Extra>,
     /// Counts changes in memory.
@@ -192,7 +193,7 @@ impl Db {
     }
 
     /// Completes the metadata before it is written.
-    fn prepare(&self, mut info: TaskQueueInfo) -> TaskQueueInfo {
+    fn prepare(&self, mut info: Stored<TaskQueueInfo>) -> Stored<TaskQueueInfo> {
         let ttl = self.queue.partition.persistence_ttl();
         info.namespace_id.clone_from(&self.id.namespace_id);
         info.name.clone_from(&self.id.name);
@@ -272,7 +273,7 @@ impl Db {
                 self.ensure_default_subqueue(&mut info, INITIAL_RANGE_ID);
                 let queue = StoredQueue {
                     range_id: INITIAL_RANGE_ID,
-                    info,
+                    info: info.into(),
                 };
                 (queue, None)
             }

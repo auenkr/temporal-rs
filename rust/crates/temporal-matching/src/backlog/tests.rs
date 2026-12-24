@@ -1,6 +1,7 @@
 //! Ported from `backlog_manager_test.go` and `fair_task_reader_test.go`, with tests of what they
 //! leave out at the end.
 
+mod interop;
 mod standing;
 mod store;
 
@@ -13,6 +14,7 @@ use temporal_common::headers::caller_type;
 use temporal_common::metrics::{Capture, RecordedValue};
 use temporal_common::tqid::{Partition, TaskQueueFamily};
 use temporal_dynamicconfig::{Collection, MemoryClient, Setting, TaskQueue, keys};
+use temporal_persistence::Stored;
 use temporal_proto::temporal::api::common::v1::Priority;
 use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, TaskQueueType};
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -289,12 +291,12 @@ impl Setup {
     async fn create_queue(&self, tasks: Vec<TaskInfo>) {
         let queue = StoredQueue {
             range_id: 1,
-            info: TaskQueueInfo {
+            info: Stored::new(TaskQueueInfo {
                 namespace_id: "nsid".to_owned(),
                 name: self.name.clone(),
                 task_type: TaskQueueType::Workflow.into(),
                 ..Default::default()
-            },
+            }),
         };
         self.store.create_task_queue(&queue).await.unwrap();
         let tasks: Vec<_> = (1..)
@@ -992,7 +994,10 @@ async fn metadata_of_exclusive_workers() {
             exclusive_worker_assignment: assignment.clone(),
             ..Default::default()
         };
-        let queue = StoredQueue { range_id: 1, info };
+        let queue = StoredQueue {
+            range_id: 1,
+            info: info.into(),
+        };
         store.create_task_queue(&queue).await.unwrap();
         for ack_level in 1..=3 {
             let db = sticky_db(&store, &time);
@@ -1026,7 +1031,7 @@ async fn assignment_of_exclusive_worker_persists() {
 
     db.assign_exclusive_worker("workflow").await.unwrap();
     let stored = store.queue(&name);
-    let assignment = stored.info.exclusive_worker_assignment.unwrap();
+    let assignment = stored.info.exclusive_worker_assignment.as_ref().unwrap();
     assert_eq!(assignment.workflow_id, "workflow");
     assert_eq!(stored.info.expiry_time, None);
     // The writer still has its task IDs.
@@ -1104,7 +1109,7 @@ async fn subqueues_for_priorities(is_fair: bool) {
     assert_eq!(results, (Ok(()), Ok(()), Ok(()), Ok(()), Ok(())));
     setup.wait_for_tasks(5).await;
 
-    let subqueues = setup.stored().info.subqueues;
+    let subqueues = setup.stored().info.into_message().subqueues;
     let mut keys: Vec<_> = subqueues.iter().map(|s| s.key.unwrap().priority).collect();
     assert_eq!(keys[0], 3);
     keys.sort_unstable();
