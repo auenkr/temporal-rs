@@ -196,6 +196,47 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_counts_once_per_tag_set() {
+        let flavor = Flavor::Tally {
+            sanitizer: Sanitizer::new(None).unwrap(),
+            timer_bounds: Arc::default(),
+        };
+        let bounds = boundaries(&Config::default());
+        let recorder = Arc::new(Prometheus::new(flavor, "", bounds, TagSet::new()));
+        let handler = Handler::new(recorder.clone(), &BTreeMap::new(), &BTreeMap::new());
+        let counter = handler.counter(COUNTER);
+        counter.record(1);
+        for value in ["a", "a", "b", "a"] {
+            counter.record_with(1, &[Tag::new("kind", value)]);
+        }
+        let text = recorder.render();
+        for line in [
+            "my_requests 1",
+            "prometheus_metric_definition_conflicts 2",
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn opentelemetry_labels_that_become_equal() {
+        let flavor = Flavor::OpenTelemetry {
+            without_units: false,
+            without_counter_suffix: false,
+            timers_in_seconds: false,
+        };
+        let bounds = boundaries(&Config::default());
+        let recorder = Arc::new(Prometheus::new(flavor, "", bounds, TagSet::new()));
+        let handler = Handler::new(recorder.clone(), &BTreeMap::new(), &BTreeMap::new());
+        let tags = [Tag::new("a_b", "1"), Tag::new("a-b", "2")];
+        handler.counter(COUNTER).record_with(1, &tags);
+        let line = "my_requests_total{a_b=\"2\",a_b=\"1\",otel_scope_name=\"temporal\",\
+                    otel_scope_version=\"\"} 1";
+        let text = recorder.render();
+        assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
+    }
+
+    #[test]
     fn opentelemetry() {
         let flavor = Flavor::OpenTelemetry {
             without_units: false,

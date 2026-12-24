@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,11 @@ var (
 	logTime  = regexp.MustCompile(`^(\{"level":"\w+","ts":")?[-0-9T:.+Z]+`)
 	logPlace = regexp.MustCompile(`("logging-call-at": ?)"[^"]*"`)
 	logStack = regexp.MustCompile(`,"stacktrace":"(?:[^"\\]|\\.)*"`)
+
+	// The numbers of Tally about itself. They are random where it sanitizes tags.
+	internal = regexp.MustCompile(`(?m)^(tally_internal_\w+\{.*\}) \S+$`)
+	// The bucket of a histogram in StatsD follows the tags.
+	bucket = regexp.MustCompile(`\.(-infinity|-?\d+\.\d{6})-(infinity|-?\d+\.\d{6})$`)
 )
 
 func (c *cases) logText() string {
@@ -308,6 +314,9 @@ func (c *cases) metrics() {
 	}
 
 	check(os.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "1000"))
+	// Tally makes a shard per processor, and the shard of a tag set is random. With more than one
+	// it can count a conflict several times.
+	runtime.GOMAXPROCS(1)
 	for batch := range slices.Chunk(runs, 50) {
 		emits := make([]func(), len(batch))
 		var wait sync.WaitGroup
@@ -348,7 +357,8 @@ func runPrometheus(record func(string) metrics.Handler, path string) any {
 			lines = append(lines, line)
 		}
 	}
-	return []any{response.StatusCode, response.Header.Get("Content-Type"), strings.Join(lines, "")}
+	text := internal.ReplaceAllString(strings.Join(lines, ""), "$1 NUMBER")
+	return []any{response.StatusCode, response.Header.Get("Content-Type"), text}
 }
 
 // runStatsd returns the last value of every gauge, the sum of every counter and all timers. For
@@ -380,9 +390,10 @@ func runStatsd(record func(string) metrics.Handler, framework, separator string)
 		name, value, kind := packet[:colon], packet[colon+1:bar], packet[bar+1:]
 		if separator != "" {
 			// Go writes tags in random order.
-			parts := strings.Split(name, separator)
+			suffix := bucket.FindString(name)
+			parts := strings.Split(strings.TrimSuffix(name, suffix), separator)
 			slices.Sort(parts[1:])
-			name = strings.Join(parts, separator)
+			name = strings.Join(parts, separator) + suffix
 		}
 		key := name + "|" + kind
 		if kind == "ms" {
@@ -393,6 +404,9 @@ func runStatsd(record func(string) metrics.Handler, framework, separator string)
 		var n int64
 		_, err := fmt.Sscan(value, &n)
 		check(err)
+		if strings.Contains(name, "tally.internal.") {
+			n = 0
+		}
 		if total, ok := out[key].(int64); ok && kind == "c" && framework != "opentelemetry" {
 			n += total
 		}

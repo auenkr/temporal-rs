@@ -81,6 +81,16 @@ order than prost, which has no meaning.
 real time. There Go's error texts also differ (`rate: Wait(n=1) would exceed context deadline`); Rust has the
 texts of the single limiter everywhere.
 
+**Not compared:** the values of Tally's four gauges about itself (`tally_internal_*`, only their names
+and labels are). Go keeps tag sets in one shard per processor under a random seed and counts them once per
+shard and spelling, so for tags that need sanitizing two runs of Go already differ. Rust counts each
+sanitized tag set once. For the same reason the generator runs with `GOMAXPROCS(1)`: otherwise the number of
+`prometheus_metric_definition_conflicts` is random too. Tags in StatsD names are sorted before
+comparing, because Go writes them in random order if there is a `tagSeparator`.
+
+With OpenTelemetry two tags such as `a-b` and `a_b` become two labels with the same name in a scrape, which
+Prometheus rejects. That is Go's behaviour, and Rust does the same.
+
 The evals compare rendered configurations (`evals/scripts/compare-render-config.sh`): every file in
 `go/config`, byte for byte.
 

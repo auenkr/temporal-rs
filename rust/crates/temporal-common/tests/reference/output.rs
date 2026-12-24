@@ -184,8 +184,14 @@ pub fn prometheus(input: &Json) -> Json {
         .split_inclusive('\n')
         .filter(|line| !line.starts_with("target_info{"))
         .collect();
+    // Go's numbers are random where it sanitizes tags.
+    let internal = Regex::new(r"(?m)^(tally_internal_\w+\{.*\}) \S+$").unwrap();
+    let body = internal.replace_all(&body, "$1 NUMBER");
     json!([status, content_type, body])
 }
+
+/// Follows the tags.
+const BUCKET: &str = r"\.(-infinity|-?\d+\.\d{6})-(infinity|-?\d+\.\d{6})$";
 
 pub fn statsd(input: &Json) -> Json {
     let (config, recordings): (String, Vec<Recording>) = parse(input);
@@ -208,6 +214,7 @@ pub fn statsd(input: &Json) -> Json {
         let interval = if opentelemetry { 60 } else { 1 };
         tokio::time::sleep(StdDuration::from_millis(interval * 1000 + 500)).await;
     });
+    let bucket = Regex::new(BUCKET).unwrap();
     let mut out = Map::new();
     let mut buffer = [0; 65536];
     while let Ok(length) = socket.recv(&mut buffer) {
@@ -216,9 +223,10 @@ pub fn statsd(input: &Json) -> Json {
         let (name, value) = rest.rsplit_once(':').unwrap();
         let mut name = name.to_owned();
         if !separator.is_empty() {
-            let mut parts: Vec<_> = name.split(separator).collect();
+            let end = bucket.find(&name).map_or(name.len(), |m| m.start());
+            let mut parts: Vec<_> = name[..end].split(separator).collect();
             parts[1..].sort_unstable();
-            name = parts.join(separator);
+            name = parts.join(separator) + &name[end..];
         }
         let entry = out.entry(format!("{name}|{kind}"));
         if kind == "ms" {
@@ -226,7 +234,11 @@ pub fn statsd(input: &Json) -> Json {
             list.as_array_mut().unwrap().push(value.into());
             continue;
         }
-        let value: i64 = value.parse().unwrap();
+        let mut value: i64 = value.parse().unwrap();
+        if name.contains("tally.internal.") {
+            // Go's numbers count more, see `Registry::cardinality`.
+            value = 0;
+        }
         let total = entry.or_insert_with(|| json!(0));
         let sum = kind == "c" && !opentelemetry;
         *total = json!(value + if sum { total.as_i64().unwrap() } else { 0 });

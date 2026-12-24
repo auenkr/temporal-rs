@@ -213,7 +213,7 @@ impl Recorder for Statsd {
     fn timer(&self, metric: Definition, tags: &TagSet, value: Duration) {
         if self.opentelemetry {
             let value = value.as_millis() as f64;
-            self.series(metric, Kind::Histogram, Unit::Milliseconds, tags, |s| {
+            self.series(metric, Kind::Timer, Unit::Milliseconds, tags, |s| {
                 if let Some(h) = s.histogram() {
                     h.observe(value, |_| value);
                 }
