@@ -83,8 +83,9 @@ impl Background {
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
             TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => {
-                api.process_workflow_task_timeout(task).await?
+                api.process_timer(task).await?
             }
+            TaskKind::UserTimer { .. } => api.process_timer(task).await?,
             TaskKind::StartVisibility { .. }
             | TaskKind::UpsertVisibility
             | TaskKind::CloseVisibility { .. } => {

@@ -44,10 +44,7 @@ pub(crate) fn apply_timeout(state: &mut MutableState, timer: &WorkflowTaskTimeou
 }
 
 impl WorkflowApi {
-    pub async fn process_workflow_task_timeout(&self, task: &Task) -> Result<()> {
-        let TaskKind::WorkflowTaskTimeout(timer) = &task.kind else {
-            return Err(Error::NotPorted("timer task kind"));
-        };
+    pub async fn process_timer(&self, task: &Task) -> Result<()> {
         let shard = self.shard()?;
         let mut lease = self
             .running(&shard, task.workflow_key.clone(), None)
@@ -57,9 +54,20 @@ impl WorkflowApi {
             .namespace()
             .is_active_in(shard.services().clusters.current_cluster_name())
         {
-            return Err(Error::unavailable("standby workflow task timer"));
+            return Err(Error::unavailable("standby workflow timer"));
         }
-        if !apply_timeout(state, timer)? {
+        let changed = match &task.kind {
+            TaskKind::WorkflowTaskTimeout(timer) => apply_timeout(state, timer)?,
+            TaskKind::UserTimer { .. } => {
+                let fired = state.fire_due_user_timers(task.visibility_time)?;
+                if fired && !state.has_pending_workflow_task() {
+                    state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+                }
+                fired
+            }
+            _ => return Err(Error::NotPorted("timer task kind")),
+        };
+        if !changed {
             return lease.release();
         }
         lease
