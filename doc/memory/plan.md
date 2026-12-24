@@ -68,7 +68,8 @@ main, use a small private stand-in marked `TODO(shared)` with the name of its re
 | `common/worker_versioning` | M4 | `temporal-worker-versioning` |
 | `common/streambatcher` | M4 | `temporal-streambatcher` |
 | `common/searchattribute` with `sadefs` | M1, after membership | `temporal-searchattribute` |
-| `chasm` framework, `common/persistence/transitionhistory` | M6 | `temporal-chasm` |
+| `chasm` framework, `service/history/hsm` | M1, after `temporal-client` | `temporal-chasm` |
+| `common/persistence/transitionhistory` | M6 | `temporal-chasm` |
 | `common/checksum` | M6 | `temporal-history` |
 | `common/{links,callbacks,priorities}`, defaults of `common/enums`, request and time-skipping validation of `chasm/lib/workflow` | M5 | `temporal-validation` |
 | `common/nexus` with `nexusrpc` | M5 | `temporal-nexus` |
@@ -83,8 +84,13 @@ keep a smaller trait of its own, with one adapter from the generated trait.
 Six workers run in parallel. The orchestrator checks a finished worker's CI logs, then assigns the
 first item whose dependencies are met. If none is ready, split a running milestone by crate.
 
-1. History: shard controller, engine and API handlers (after the M6 core and M3 PostgreSQL)
-2. History: queue processing and the transfer, timer, visibility, outbound and archival executors
+1. History, split between workers (see "Before the engine can start" in history.md):
+   - workflow context, workflow cache, update and query registries, then engine and API handlers: M6
+   - shard context and controller (`service/history/shard`), after SQL visibility: M3
+   - CHASM framework (`go/chasm/*.go`) and HSM (`service/history/hsm`), after `temporal-client`: M1.
+     Until this is on main, Rust cannot load runs that Go created, so nothing can be interchanged.
+   - queue processing (`service/history/queues`) and the executors, after the shared startup: M2
+2. History: compare mutable state with Go on generated event sequences: M6, before the engine
 3. CHASM component libraries (`go/chasm/lib`), after the CHASM framework in M6
 4. M7 worker: evaluate the Rust SDK for system workflows and replay of Go histories, then port them
 5. M8 tools: schema tools and `tdbg`
