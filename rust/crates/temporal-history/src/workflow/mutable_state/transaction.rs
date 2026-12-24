@@ -4,6 +4,7 @@
 
 use temporal_proto::temporal::api::common::v1::Principal;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
+use temporal_proto::temporal::api::workflow::v1::ResetPointInfo;
 use temporal_proto::temporal::server::api::persistence::v1::state_machine_tombstone::StateMachineKey;
 use temporal_proto::temporal::server::api::persistence::v1::{
     StateMachineTombstone, StateMachineTombstoneBatch, StorageUsage,
@@ -159,7 +160,7 @@ impl MutableState {
             upsert_chasm_nodes: if self.new_chasm_root.is_some() {
                 self.chasm_nodes.clone()
             } else {
-                self.callback_updates
+                self.chasm_updates
                     .iter()
                     .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
                     .collect()
@@ -219,7 +220,7 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        if self.callback_updates.is_empty() && !self.callback_workflow_task {
+        if self.chasm_updates.is_empty() && !self.callback_workflow_task {
             self.check_chasm_write()?;
         }
         self.persist_new_chasm_root();
@@ -584,7 +585,7 @@ impl MutableState {
     /// Makes the state equal to one that was loaded after the transaction.
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
-        self.callback_updates.clear();
+        self.chasm_updates.clear();
         self.callback_workflow_task = false;
         self.callback_regeneration = false;
         self.pending.clear_changes();
@@ -613,16 +614,22 @@ impl MutableState {
     }
 
     /// The first auto-reset point whose worker binary is now marked as bad.
-    pub(super) fn has_auto_reset_point(&self, namespace: &Namespace) -> bool {
+    pub(crate) fn auto_reset_point<'a>(
+        &'a self,
+        namespace: &'a Namespace,
+    ) -> Option<(&'a ResetPointInfo, &'a str)> {
         let now = self.now();
         let points = self.execution_info.auto_reset_points.iter();
-        points.flat_map(|points| &points.points).any(|point| {
+        points.flat_map(|points| &points.points).find_map(|point| {
             let expire_time = time_value(point.expire_time.as_ref());
             // The history before an expired point may be deleted.
             let is_expired = !time::is_zero(expire_time) && now > expire_time;
-            point.resettable
-                && !is_expired
-                && namespace.bad_binary(&point.binary_checksum).is_some()
+            if !point.resettable || is_expired {
+                return None;
+            }
+            namespace
+                .bad_binary(&point.binary_checksum)
+                .map(|info| (point, info.reason.as_str()))
         })
     }
 }

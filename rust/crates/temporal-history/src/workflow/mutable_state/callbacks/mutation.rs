@@ -133,7 +133,7 @@ impl MutableState {
     ) -> Result<bool> {
         if (!workflow_task && (self.is_dirty() || self.is_state_dirty()))
             || self.new_chasm_root.is_some()
-            || !self.callback_updates.is_empty()
+            || !self.chasm_updates.is_empty()
         {
             return Err(invalid("callback transaction must start clean"));
         }
@@ -312,7 +312,7 @@ impl MutableState {
                 CallbackStatus::Scheduled | CallbackStatus::BackingOff
             ) {
                 let mut task = logical(&state, vt)?;
-                task.versioned_transition_offset = self.callback_updates.len() as i64 + 1;
+                task.versioned_transition_offset = self.chasm_updates.len() as i64 + 1;
                 if state.status() == CallbackStatus::Scheduled {
                     attrs.side_effect_tasks.push(task);
                 } else {
@@ -344,7 +344,7 @@ impl MutableState {
         }
         node.metadata.last_update_versioned_transition = last;
         self.chasm_nodes.insert(path.clone(), node);
-        self.callback_updates.insert(path);
+        self.chasm_updates.insert(path);
         self.callback_regeneration = regenerate;
         Ok(true)
     }
@@ -381,7 +381,7 @@ impl MutableState {
         let task = &mut attrs.pure_tasks[0];
         if task.physical_task_status == 0 {
             task.physical_task_status = 1;
-            self.callback_updates.insert(path);
+            self.chasm_updates.insert(path);
             self.add_task(self.new_task(
                 when,
                 TaskKind::ChasmPure {
@@ -398,7 +398,7 @@ impl MutableState {
         }
         let callbacks = self.checked_callbacks()?;
         if self.new_chasm_root.is_some()
-            || !self.callback_updates.is_empty()
+            || !self.chasm_updates.is_empty()
             || callbacks
                 .values()
                 .any(|cb| cb.status() != CallbackStatus::Standby)
@@ -417,7 +417,7 @@ impl MutableState {
         if self.is_dirty()
             || self.is_state_dirty()
             || self.new_chasm_root.is_some()
-            || !self.callback_updates.is_empty()
+            || !self.chasm_updates.is_empty()
         {
             return Err(invalid("callback transaction must start clean"));
         }
@@ -452,6 +452,6 @@ impl MutableState {
             self.apply_callback_event(&key, path, event, false, cb, node)?;
         }
         self.arm_callback_timer()?;
-        Ok(!self.callback_updates.is_empty())
+        Ok(!self.chasm_updates.is_empty())
     }
 }

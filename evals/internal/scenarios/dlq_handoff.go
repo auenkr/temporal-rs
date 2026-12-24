@@ -104,7 +104,7 @@ func startUnfinishedOperation(ctx context.Context, env *Env) (client.WorkflowRun
 				Worker: &nexuspb.EndpointTarget_Worker{Namespace: env.Namespace, TaskQueue: queue},
 			}},
 		},
-	})
+	}, grpc.WaitForReady(true))
 	if err != nil {
 		return nil, nil, fmt.Errorf("create endpoint: %w", err)
 	}

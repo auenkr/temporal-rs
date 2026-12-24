@@ -186,13 +186,12 @@ impl WorkflowApi {
         let poll = req
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
-        if !req.limiters.is_empty()
-            || poll
-                .worker_version_capabilities
-                .as_ref()
-                .is_some_and(|v| v.use_versioning)
+        if poll
+            .worker_version_capabilities
+            .as_ref()
+            .is_some_and(|v| v.use_versioning)
         {
-            return Err(Error::NotPorted("limited or versioned activity poll"));
+            return Err(Error::NotPorted("versioned activity poll"));
         }
         let mut lease = self
             .running(
@@ -249,6 +248,8 @@ impl WorkflowApi {
         };
         let event = loader.activity_scheduled_event(state, id).await?;
         if !duplicate {
+            // Keep the original slots when Matching redelivers a start request.
+            state.update_activity(id, |ai| ai.limiters = req.limiters)?;
             state.add_activity_task_started(ActivityStart {
                 scheduled_event_id: id,
                 request_id: req.request_id,

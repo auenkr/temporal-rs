@@ -3,6 +3,8 @@
 use super::signal_with_start::is_not_found;
 use super::updates::loader;
 use super::*;
+use crate::queues::TaskError;
+use crate::tasks::{Task, TaskKind};
 use crate::workflow::external_payloads::ExternalPayloads;
 use crate::workflow::mutable_state::{
     Namespace, NewRun, ResetPoint, Stored, WorkflowEvents, WorkflowMutation,
@@ -20,6 +22,7 @@ use temporal_persistence::manager::history::{
     ForkHistoryBranchRequest, ReadHistoryBranchByBatchResponse, ReadHistoryBranchRequest,
 };
 use temporal_persistence::manager::history_branch::build_garbage_cleanup_info;
+use temporal_persistence::types::WorkflowKeyRequest;
 use temporal_persistence::types::{ConflictResolveWorkflowMode, CreateWorkflowMode};
 use temporal_proto::temporal::api::enums::v1::{
     EventType, ResetReapplyExcludeType as Exclude, ResetReapplyType, ResourceExhaustedCause,
@@ -27,8 +30,8 @@ use temporal_proto::temporal::api::enums::v1::{
 };
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
-use temporal_proto::temporal::api::workflow::v1::PostResetOperation;
 use temporal_proto::temporal::api::workflow::v1::post_reset_operation::Variant;
+use temporal_proto::temporal::api::workflow::v1::{PostResetOperation, WorkflowExecutionOptions};
 use temporal_proto::temporal::api::workflowservice::v1::ResetWorkflowExecutionRequest;
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use uuid::Uuid;
@@ -125,6 +128,7 @@ struct Reset {
     request_id: String,
     /// `ResetReapplyExcludeType`s.
     excluded: BTreeSet<i32>,
+    updates: Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>,
 }
 
 /// What the end of the current run writes.
@@ -138,21 +142,27 @@ fn close_as_mutation(lease: &mut Lease) -> Result<Closed> {
     loaded(lease).close_transaction_as_mutation(TransactionPolicy::Active, None)
 }
 
-/// Go checks the versioning override with matching first.
-fn check_post_reset_operations(operations: &[PostResetOperation]) -> Result<()> {
-    let Some(operation) = operations.first() else {
-        return Ok(());
-    };
-    let name = match operation.variant {
-        Some(Variant::UpdateWorkflowOptions(_)) => {
-            return Err(Error::NotPorted("post reset workflow options"));
-        }
-        Some(Variant::SignalWorkflow(_)) => "*workflow.PostResetOperation_SignalWorkflow_",
-        None => "<nil>",
-    };
-    Err(Error::invalid_argument(format!(
-        "unsupported post reset operation: {name}"
-    )))
+/// Validate every operation before taking the current lease or forking history.
+fn post_reset_updates(
+    operations: Vec<PostResetOperation>,
+) -> Result<Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>> {
+    let mut updates = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let name = match operation.variant {
+            Some(Variant::UpdateWorkflowOptions(update)) => {
+                let options = update.workflow_execution_options.unwrap_or_default();
+                workflow_options::validate(&options)?;
+                updates.push((options, update.update_mask.unwrap_or_default()));
+                continue;
+            }
+            Some(Variant::SignalWorkflow(_)) => "*workflow.PostResetOperation_SignalWorkflow_",
+            None => "<nil>",
+        };
+        return Err(Error::invalid_argument(format!(
+            "unsupported post reset operation: {name}"
+        )));
+    }
+    Ok(updates)
 }
 
 /// `GetResetReapplyExcludeTypes`.
@@ -234,7 +244,8 @@ impl WorkflowApi {
                 "Workflow task finish ID must be > 1 && <= workflow last event ID.",
             ));
         }
-        check_post_reset_operations(&request.post_reset_operations)?;
+        let excluded = excluded_types(&request);
+        let updates = post_reset_updates(request.post_reset_operations)?;
         let mut runs = self.lock_current(&shard, base, key).await?;
         if let Some(lease) = runs.current() {
             let execution = loaded(lease).execution_state();
@@ -276,7 +287,8 @@ impl WorkflowApi {
             } else {
                 start_request_id(state)
             },
-            excluded: excluded_types(&request),
+            excluded,
+            updates,
         };
         defs::WORKFLOW_RESET_COUNT
             .with(&shard.services().metrics)
@@ -357,6 +369,9 @@ impl WorkflowApi {
             for event in batches.iter().flat_map(|batch| &batch.events) {
                 run.reapply_event(event, &reset.excluded)?;
             }
+        }
+        for (options, mask) in reset.updates {
+            workflow_options::merge_and_apply(&mut run, &options, &mask, String::new())?;
         }
         run.schedule_workflow_task()?;
         self.persist_reset(shard, runs, closed, run).await
@@ -580,4 +595,120 @@ async fn reapply_branch(
         }
     }
     Ok(next)
+}
+
+impl WorkflowApi {
+    /// The namespace's bad binaries can change between enqueue and execution.
+    /// Keep the current lease across validation, replay and persistence.
+    pub async fn auto_reset(&self, task: &Task) -> Result<(), TaskError> {
+        let TaskKind::ResetWorkflow { version } = task.kind else {
+            return Err(Error::NotPorted("not an auto-reset task").into());
+        };
+        let shard = self.shard()?;
+        let key = &task.workflow_key;
+        let archetype_id = workflow_archetype_id();
+        let mut lease = self.any_run(&shard, key, archetype_id).await?;
+        let state = lease.state().expect("loaded");
+        if !state.is_running() {
+            // Read the pointer directly while holding the run lock. Taking the
+            // current-execution lock here would reverse the starting lock order.
+            let current = shard
+                .get_current_execution(WorkflowKeyRequest {
+                    shard_id: shard.shard_id(),
+                    namespace_id: key.namespace_id.clone(),
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: String::new(),
+                    archetype_id,
+                })
+                .await?;
+            if current.run_id != key.run_id {
+                lease.release()?;
+                return Ok(());
+            }
+        }
+        if !state.pending().children().items().is_empty() {
+            lease.release()?;
+            return Ok(());
+        }
+        let start_version = state.start_version()?;
+        if shard.services().clusters.is_global_namespace_enabled()
+            && state.namespace().is_global()
+            && version != start_version
+        {
+            lease.release()?;
+            return Err(TaskError::VersionMismatch);
+        }
+        let namespace = Self::active_namespace(&shard, &key.namespace_id).await?;
+        let Some((point, reason)) = state.auto_reset_point(&namespace) else {
+            lease.release()?;
+            return Ok(());
+        };
+        let base_run_id = point.run_id.clone();
+        let reason = reason.to_owned();
+        let finish = point.first_workflow_task_completed_id;
+        if base_run_id.is_empty() || finish <= 1 {
+            return Err(Error::NotPorted("invalid auto-reset point").into());
+        }
+        // An inherited point can name a predecessor in a continue-as-new chain.
+        // Manual reset takes the base first. Bound this acquisition as Go does
+        // so concurrent resets cannot wait on each other's leases indefinitely.
+        let (base, other) = if base_run_id == key.run_id {
+            (lease, None)
+        } else {
+            let base_key = WorkflowKey {
+                run_id: base_run_id.clone(),
+                ..key.clone()
+            };
+            let base = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                self.any_run(&shard, &base_key, archetype_id),
+            )
+            .await
+            .map_err(|_| ServiceError::deadline_exceeded("auto-reset base lock"))??;
+            (base, Some(lease))
+        };
+        let mut runs = Runs {
+            base,
+            other,
+            current_is_missing: false,
+        };
+        let base = loaded(&mut runs.base);
+        if finish >= base.next_event_id() {
+            return Err(Error::NotPorted("auto-reset point outside base history").into());
+        }
+        let name = namespace.name();
+        let request_id = if keys::ENABLE_RESET_WORKFLOW_REQUEST_ID_DEDUPLICATION
+            .get(&self.dynamic)
+            .value(name)
+        {
+            Uuid::new_v4().to_string()
+        } else {
+            start_request_id(base)
+        };
+        let last = finish - 1;
+        let reset = Reset {
+            point: ResetPoint {
+                base_run_id,
+                last: VersionHistoryItem {
+                    event_id: last,
+                    version: base.event_version(last)?,
+                },
+                version: namespace.failover_version(),
+                allow_pending_children: keys::ALLOW_RESET_WITH_PENDING_CHILDREN
+                    .get(&self.dynamic)
+                    .value(name),
+                reason,
+            },
+            base: Branch::of(base)?,
+            workflow: WorkflowKey {
+                run_id: Uuid::new_v4().to_string(),
+                ..key.clone()
+            },
+            request_id,
+            excluded: BTreeSet::new(),
+            updates: Vec::new(),
+        };
+        Box::pin(self.reset(&shard, &namespace, runs, reset)).await?;
+        Ok(())
+    }
 }
