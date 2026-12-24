@@ -205,9 +205,10 @@ impl Db {
         let expires = info.exclusive_worker_assignment.is_none() && !ttl.is_zero();
         info.expiry_time = expires.then(|| self.timestamp(ttl));
         // For nodes that do not know subqueues.
-        if let Some(first) = info.subqueues.first() {
-            info.ack_level = first.ack_level;
-            info.approximate_backlog_count = first.approximate_backlog_count;
+        let fields = &mut *info;
+        if let Some(first) = fields.subqueues.first() {
+            fields.ack_level = first.ack_level;
+            fields.approximate_backlog_count = first.approximate_backlog_count;
         }
         info
     }
