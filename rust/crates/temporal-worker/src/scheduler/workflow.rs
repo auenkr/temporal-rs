@@ -267,6 +267,7 @@ impl Core {
         }
     }
 
+    #[allow(deprecated)] // The server still fills in the error of the spec.
     fn compile(&mut self, specs: &SpecBuilder) -> Result<(), String> {
         self.next_times = NextTimes::default();
         let result = specs.compile(&self.spec).map_err(|error| error.to_string());
@@ -386,6 +387,7 @@ impl Core {
         }
     }
 
+    #[allow(deprecated)]
     fn list_matching_times(
         &self,
         request: &ListScheduleMatchingTimesRequest,
@@ -1832,6 +1834,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn matching_times_are_checked() {
         let mut core = core();
         let mut request = ListScheduleMatchingTimesRequest {
