@@ -826,3 +826,35 @@ next_run_in_chain copies the namespace lookups of the previous run. Without
 them, inherited auto-reset points made close_transaction_as_snapshot fail with
 NamespaceNotLoaded, which the Go frontend shows as "something went wrong,
 please retry" (run 51524767544).
+
+### Unimplemented History surface (worker/m6-matrix 5cf6ca3f)
+
+Compared service.proto with handler.rs: 21 of 79 RPCs exist. Everything else
+returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
+
+1. Task failure: respond_workflow_task_failed (39), respond_activity_task_failed (147),
+   respond_activity_task_canceled (38). Retry policies on activities depend on them.
+2. Commands: RecordMarker, RequestCancelActivityTask, UpsertWorkflowSearchAttributes,
+   SignalExternalWorkflowExecution, RequestCancelExternalWorkflowExecution. The last
+   two also need their transfer tasks (M2 side).
+3. Close paths in respond_workflow_task_completed: workflow retry policy, cron,
+   force_create_new_workflow_task (heartbeat, 32), eager activities and returned
+   new workflow task.
+4. Start: signal_with_start_workflow_execution (99), terminate existing on conflict
+   (21), execute_multi_operation (40), eager start, completion callbacks.
+5. reset_workflow_execution (158), delete_workflow_execution (53), force_delete,
+   describe_mutable_state (216), get_workflow_execution_history_reverse, raw history.
+6. Versioned workflow and activity polls, versioned transfers, sessions,
+   update_workflow_execution_options (74), unbind_session.
+7. pause/unpause/reset_activity, update_activity_options, pause/unpause_workflow_execution.
+8. verify_first_workflow_task_scheduled, verify_child_execution_completion_recorded,
+   refresh_workflow_tasks, rebuild_mutable_state, poll_mutable_state.
+9. Nexus operations and invoke_state_machine_method (HSM and CHASM runtime), time skipping.
+10. Admin: describe_history_host, close_shard, get_shard, add_tasks, list_tasks,
+    remove_task, list_queues, DLQ methods, deep_health_check.
+11. Replication: replicate_events_v2, replicate_workflow_state, sync_*, reapply_events,
+    import_workflow_execution, stream_workflow_replication_messages, get_*replication*.
+
+Existing methods still refuse: standalone activities, limited polls, speculative task
+timers, cross-namespace, versioned or cron children, continue-as-new of a versioned run
+to another task queue, update completion callbacks.
