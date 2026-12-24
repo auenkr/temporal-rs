@@ -381,3 +381,11 @@ original allocation must remain byte-equivalent after decoding. Keep the SDK
 worker polling and require zero rows for this run in tasks and tasks_v2
 within 110s, then check one delivery and one history start and completion.
 The default Matching ack interval is 60s and deletion interval is 15s.
+
+### Repeat and reference results
+
+Actions 51516255438 job 159209175639 on bc5a415 ran workflow_complete and
+workflow_activity ten times each on Go and twice with only Matching in Rust.
+All passed. The Rust Matching runs used separate databases. They do not
+establish interoperability with Rust History. In 51511613739 job 159210967078
+activity_poll compared 2,000 Go and Rust poll responses with zero differences.
