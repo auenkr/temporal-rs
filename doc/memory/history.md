@@ -905,7 +905,7 @@ buffered signals, repeated request.
 - A field mask may use snake or camel case. A heartbeat timeout is cut to the
   start-to-close timeout, as for a new activity.
 - A workflow task that no worker has started fails when the workflow is paused
-  (event WorkflowTaskFailed after WorkflowExecutionPaused). The unpause schedules a new one.
+  (WorkflowTaskFailed precedes the buffered WorkflowExecutionPaused in persisted history). The unpause schedules a new one.
 - The frontend refuses workflow pauses unless `frontend.WorkflowPauseEnabled` is set
   (`evals/config/pause.yaml`).
 
