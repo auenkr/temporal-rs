@@ -455,3 +455,21 @@ M6 connects both when they are on main; the refusals are the uses of `Error::Not
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
 - With the CHASM registry: compare the type IDs of all registered components and tasks between Go and
   Rust.
+
+### M6 resume — comparison and workflow cache
+
+Run 51485047814 exposed Go map iteration in SyncActivity tasks, worker cancellation
+commands and tombstones. Compare the contents with multiplicity, retaining task key
+positions and tombstone batch boundaries. Go's UnpauseActivityWithReset clears
+heartbeats after nested retry regeneration. Clearing them first can change the
+nested size delta when ResetHeartbeats was already set. The Go overlay now lives
+under evals/history/testdata so go mod tidy skips the overlay packages. The
+history compatibility action builds them against the pinned server.
+
+Create one workflow::cache::Cache per shard acquisition. An empty run locks the
+current pointer. acquire_run releases that lock before locking the concrete run.
+A Lease owns the context until release. Drop it on any error or cancellation.
+load uses ExecutionManager and preserves the DB record version. FlushBeforeUse
+requires writing the failover mutation and starting another transaction. The
+caller still needs the shard write path to assign keys, fence writes and notify
+queues. Capacity is currently in entries, with no byte limit or pagination buffer.

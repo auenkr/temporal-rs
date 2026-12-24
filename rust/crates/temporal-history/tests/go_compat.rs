@@ -622,33 +622,14 @@ impl Replay {
         // The shard assigns keys.
         let count = tasks.values().map(Vec::len).sum::<usize>();
         out.compare("number of tasks", &go.tasks.len(), &count);
-        // SyncActivity is produced from a Go map and a Rust BTreeSet. Keep
-        // assignment keys positional and order only the corresponding payloads.
-        let mut sync = BTreeMap::new();
-        for (index, task) in go.tasks.iter().enumerate() {
-            if task.category == categories::CATEGORY_ID_REPLICATION {
-                let info = task.blob.decode::<pb::ReplicationTaskInfo>();
-                if info.scheduled_event_id != 0 {
-                    sync.insert(index, (info.scheduled_event_id, &task.blob));
-                }
-            }
-        }
-        let mut blobs: Vec<_> = sync.values().copied().collect();
-        blobs.sort_by_key(|entry| entry.0);
-        let mut blobs = blobs.into_iter();
-        let mut go_tasks = go.tasks.iter().enumerate();
+        let mut go_tasks = go.tasks.iter();
         let mut assigned = Vec::new();
         for (category, tasks) in tasks {
             for mut task in tasks {
-                let Some((index, go)) = go_tasks.next() else {
+                let Some(go) = go_tasks.next() else {
                     break;
                 };
-                let blob = if sync.contains_key(&index) {
-                    blobs.next().unwrap().1
-                } else {
-                    &go.blob
-                };
-                out.task(go.category, blob, category, &task);
+                out.task(go.category, &go.blob, category, &task);
                 task.task_id = self.shard.generate_task_ids(1)?[0];
                 if category.category_type == CategoryType::Immediate {
                     task.visibility_time = self.shard.now();
