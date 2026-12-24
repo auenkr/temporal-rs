@@ -86,10 +86,10 @@ func authorityProbe(authorities []string, contentType string, host bool) (bool, 
 
 func checkAuthorities(impl string) error {
 	for _, test := range []struct {
-		name string
-		values []string
+		name        string
+		values      []string
 		contentType string
-		host, want bool
+		host, want  bool
 	}{
 		{"ordinary", []string{"localhost:7233"}, "application/grpc", false, true},
 		{"membership", []string{""}, "application/grpc", false, true},
