@@ -94,6 +94,7 @@ impl WorkflowApi {
                     && state.event_version(next - 1)?
                         != version_history::event_version(&history, next - 1)?
                 {
+                    tracing::warn!(run=%key.run_id, next, incoming=first.event_id, local=?state.event_version(next - 1), remote=?history.items, "branch divergence");
                     return Err(Error::NotPorted("replication branch conflict"));
                 }
                 for event in batches
@@ -102,7 +103,8 @@ impl WorkflowApi {
                     .take_while(|event| event.event_id < next)
                 {
                     if state.event_version(event.event_id)? != event.version {
-                        return Err(Error::NotPorted("replication branch conflict"));
+                        tracing::warn!(run=%key.run_id, next, incoming=first.event_id, local=?state.event_version(next - 1), remote=?history.items, "branch divergence");
+                    return Err(Error::NotPorted("replication branch conflict"));
                     }
                 }
                 batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);

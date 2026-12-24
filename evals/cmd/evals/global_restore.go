@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -295,6 +296,15 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		for i := 0; i < 8; i++ {
+			fmt.Printf("immediate failback trial %d\n", i+1)
+			if err := compareFailover(ctx, active, standby); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if err := compareFailover(ctx, active, standby); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
@@ -430,6 +440,8 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		return fmt.Errorf("promote: %w", err)
 	}
 	var takeover *commonpb.WorkflowExecution
+	var namespaceID string
+	var terminatedAt time.Time
 	mode := os.Getenv("RESTORE_RUST_PEERS")
 	sourceIndex := 0
 	if mode == "receiver-reverse" {
@@ -442,6 +454,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	for i, version := range versions {
 		target := []*restoreCluster{active, standby, active}[i]
 		if i > 0 {
+			if i == 2 && !terminatedAt.IsZero() {
+				fmt.Printf("failback after %s run=%s ns=%s\n", time.Since(terminatedAt), takeover.RunId, namespaceID)
+			}
 			if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
 				Namespace: name, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: target.name},
 			}); err != nil {
@@ -454,6 +469,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				if err != nil {
 					return err
 				}
+				namespaceID = ns.NamespaceInfo.Id
 				if !ns.IsGlobalNamespace || ns.FailoverVersion != version || ns.GetReplicationConfig().GetActiveClusterName() != target.name ||
 					len(ns.FailoverHistory) != i+1 || ns.FailoverHistory[i].FailoverVersion != version {
 					return fmt.Errorf("unexpected failover state %v", ns)
@@ -475,6 +491,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				}); err != nil {
 					return fmt.Errorf("terminate original run after takeover: %w", err)
 				}
+				terminatedAt = time.Now()
 				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
 				if err != nil {
 					return err
@@ -489,6 +506,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
+			if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+				request.WorkflowId = shardOneWorkflow(namespaceID)
+			}
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
 				started, err := target.workflow.StartWorkflowExecution(ctx, request)
 				if err != nil {
@@ -518,6 +538,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
+	}
+	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
+		return observeFailback(ctx, active, standby, name, namespaceID, takeover, terminatedAt)
 	}
 	return nil
 }
@@ -714,4 +737,86 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}
 	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
 	return nil
+}
+
+// Match Go common.WorkflowIDToHistoryShard for four shards.
+func shardOneWorkflow(ns string) string {
+	for {
+		id := uuid.NewString()
+		if farm.Fingerprint32([]byte(ns+"_"+id))%4 == 0 {
+			return id
+		}
+	}
+}
+
+func observeFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, original *commonpb.WorkflowExecution, terminated time.Time) error {
+	request := smokeStartRequest(name)
+	request.WorkflowId = shardOneWorkflow(ns)
+	start, err := active.workflow.StartWorkflowExecution(ctx, request)
+	if err != nil {
+		return err
+	}
+	canary := &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: start.RunId}
+	fmt.Printf("shard 1 original=%s canary=%s\n", original.RunId, canary.RunId)
+	var peers []historyservice.HistoryServiceClient
+	for _, address := range []string{"127.0.0.1:7234", "127.0.0.1:8234"} {
+		conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		peers = append(peers, historyservice.NewHistoryServiceClient(conn))
+	}
+	var targets [2]int64
+	for {
+		converged := true
+		for i, c := range []*restoreCluster{active, standby} {
+			attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
+			local := metadata.AppendToOutgoingContext(attempt, "xdc-redirection", "false")
+			remote := []*restoreCluster{standby, active}[i].name
+			statuses, err := peers[i].GetReplicationStatus(local, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
+			acked := false
+			for _, shard := range statuses.GetShards() {
+				if shard.ShardId == 1 {
+					ack := shard.RemoteClusters[remote].GetAckedTaskId()
+					if targets[i] == 0 {
+						targets[i] = shard.MaxReplicationTaskId
+					}
+					acked = ack >= targets[i]
+					fmt.Printf("age=%s owner=%s shard=1 ack=%d target=%d max=%d\n", time.Since(terminated), c.name, ack, targets[i], shard.MaxReplicationTaskId)
+				}
+			}
+			if err != nil || !acked {
+				converged = false
+			}
+			for j, run := range []*commonpb.WorkflowExecution{original, canary} {
+				h, err := c.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: run})
+				events := h.GetHistory().GetEvents()
+				fmt.Printf("cell=%s run=%s error=%v history=", c.name, run.RunId, err)
+				for _, e := range events {
+					fmt.Printf("%d@%d:%s ", e.EventId, e.Version, e.EventType)
+				}
+				fmt.Println()
+				if j == 0 && (len(events) != 3 || events[2].Version != 2 || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED) {
+					converged = false
+				}
+				if j == 1 && (len(events) != 2 || events[1].Version != 11) {
+					converged = false
+				}
+			}
+			cancel()
+		}
+		if converged {
+			fmt.Println("shard 1 recovered with termination and canary on both cells")
+			return nil
+		}
+		if time.Since(terminated) > 180*time.Second {
+			return fmt.Errorf("shard 1 failed to converge after immediate failback")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5*time.Second):
+		}
+	}
 }
