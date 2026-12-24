@@ -17,6 +17,7 @@ mod pause;
 mod rebuild;
 mod refresh;
 mod replication;
+mod reset;
 mod start;
 mod state_sync;
 mod sticky;
@@ -39,6 +40,7 @@ use temporal_persistence::version_history;
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::api::sdk::v1::{EventGroupMarker, UserMetadata};
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
@@ -52,10 +54,12 @@ pub use temporal_persistence::Stored;
 pub use temporal_persistence::manager::execution::{WorkflowEvents, WorkflowMutableState};
 
 pub use self::activities::ActivityStart;
+pub(crate) use self::activities::activity_not_found;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
+pub use self::reset::ResetPoint;
 pub use self::sticky::StickyClearReason;
 pub(crate) use self::sticky::is_session_activity;
 pub use self::transaction::TransactionPolicy;
@@ -561,6 +565,23 @@ impl MutableState {
         update_pending_event_ids(&mut self.pending, &mut self.execution_state, ids);
     }
 
+    /// Copies what is attached to a command to the event that it created.
+    pub fn annotate_event(
+        &mut self,
+        event_id: i64,
+        metadata: Option<&UserMetadata>,
+        markers: &[EventGroupMarker],
+    ) {
+        if metadata.is_none() && markers.is_empty() {
+            return;
+        }
+        let key = self.workflow_key();
+        if let Some(event) = self.history.annotate(event_id, metadata, markers) {
+            // Some events are already in the cache.
+            self.shard.cache_event(&key, event);
+        }
+    }
+
     fn cache_event(&self, event: &HistoryEvent) {
         self.shard.cache_event(&self.workflow_key(), event);
     }
@@ -610,7 +631,7 @@ impl MutableState {
     }
 
     /// The version of the cluster that wrote an event of this run.
-    pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
+    pub(crate) fn event_version(&self, event_id: i64) -> Result<i64> {
         let history = self.current_version_history()?;
         Ok(version_history::event_version(history, event_id)?)
     }

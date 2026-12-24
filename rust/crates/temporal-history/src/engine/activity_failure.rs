@@ -1,0 +1,182 @@
+//! Activities that end without a result: failure, retry and cancellation.
+use super::*;
+use crate::time::to_proto_timestamp;
+use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_proto::temporal::api::enums::v1::RetryState;
+use temporal_proto::temporal::api::history::v1::ActivityTaskFailedEventAttributes;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
+use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
+use temporal_proto::temporal::server::api::token::v1::Task as Token;
+
+const NOT_STARTED: &str = "ACTIVITY_ID_NOT_STARTED";
+
+/// The pending activity of a token. The `ById` methods of the frontend send a token without a
+/// scheduled event ID, and possibly without a run ID.
+pub(super) fn find(state: &MutableState, token: &Token) -> Result<ActivityInfo> {
+    let mut id = token.scheduled_event_id;
+    if id == EMPTY_EVENT_ID {
+        if token.activity_id.is_empty() {
+            return Err(Error::invalid_argument("activityID cannot be empty"));
+        }
+        let ai = state.pending().activity_by_id(&token.activity_id);
+        id = ai
+            .ok_or_else(|| {
+                Error::not_found(format!(
+                    "cannot find pending activity with ActivityID {}, check workflow execution history for more details",
+                    token.activity_id
+                ))
+            })?
+            .scheduled_event_id;
+    }
+    match state.pending().activity(id) {
+        Some(ai) if super::activity::valid_attempt(token, ai) => Ok(ai.clone()),
+        // The caller drops the lease, so that a retry reads the state from the database.
+        None if id >= state.next_event_id() => Err(Error::unavailable("stale state")),
+        _ => Err(Error::not_found(
+            "invalid activityID or activity already timed out or invoking workflow is completed",
+        )),
+    }
+}
+
+/// Handles RequestCancelActivityTask. Returns the event of the request, and whether the activity
+/// ended at once because no worker has started it, in which case the workflow needs another
+/// workflow task.
+pub(super) fn request_cancel(
+    state: &mut MutableState,
+    completed: i64,
+    scheduled_event_id: i64,
+    identity: &str,
+) -> Result<(i64, bool)> {
+    let event = state.add_activity_task_cancel_requested(completed, scheduled_event_id)?;
+    let Some(ai) = state.pending().activity(scheduled_event_id) else {
+        return Ok((event.event_id, false));
+    };
+    if ai.started_event_id != EMPTY_EVENT_ID {
+        // Workers without a control queue learn of the request from their next heartbeat.
+        if !ai.worker_control_task_queue.is_empty() && ai.started_clock.is_some() {
+            return Err(Error::NotPorted(
+                "cancel command for a worker control queue",
+            ));
+        }
+        return Ok((event.event_id, false));
+    }
+    let details = temporal_common::payload::encode(NOT_STARTED)
+        .map_err(|error| Error::internal(error.to_string()))?;
+    let details = Payloads {
+        payloads: vec![details],
+    };
+    state.add_activity_task_canceled(
+        scheduled_event_id,
+        EMPTY_EVENT_ID,
+        event.event_id,
+        Some(details),
+        identity.to_owned(),
+    )?;
+    Ok((event.event_id, true))
+}
+
+impl WorkflowApi {
+    pub(super) async fn activity_lease(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        token: &mut Token,
+        namespace_id: &str,
+    ) -> Result<Lease> {
+        if !token.component_ref.is_empty() {
+            return Err(Error::NotPorted("standalone activity completion"));
+        }
+        if token.namespace_id != namespace_id {
+            return Err(Error::invalid_argument("invalid task token"));
+        }
+        let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
+        self.running(shard, key, token.clock.take()).await
+    }
+
+    pub(super) async fn persist_activity(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        mut lease: Lease,
+        needs_workflow_task: bool,
+    ) -> Result<()> {
+        let state = lease.state().expect("loaded");
+        if needs_workflow_task && !state.has_pending_workflow_task() && !state.is_paused() {
+            state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+        }
+        self.persist_update(shard, lease).await
+    }
+
+    pub async fn respond_activity_task_failed(
+        &self,
+        mut token: Token,
+        req: api::RespondActivityTaskFailedRequest,
+    ) -> Result<api::RespondActivityTaskFailedResponse> {
+        let request = req
+            .failed_request
+            .ok_or_else(|| Error::invalid_argument("Missing activity failure"))?;
+        let shard = self.shard()?;
+        let mut lease = self
+            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .await?;
+        let state = lease.state().expect("loaded");
+        let ai = find(state, &token)?;
+        let id = ai.scheduled_event_id;
+        let version = state.current_version();
+        let now = to_proto_timestamp(state.now());
+        state.update_activity(id, |ai| {
+            if let Some(details) = request.last_heartbeat_details {
+                ai.version = version;
+                ai.last_heartbeat_details = Some(details);
+                ai.last_heartbeat_update_time = Some(now);
+                if !request.identity.is_empty() {
+                    ai.retry_last_worker_identity.clone_from(&request.identity);
+                }
+            }
+            ai.last_attempt_complete_time = Some(now);
+        })?;
+        let retry_state = state.retry_activity(id, request.failure.as_ref())?;
+        let ended = retry_state != RetryState::InProgress;
+        if ended {
+            let attributes = ActivityTaskFailedEventAttributes {
+                failure: request.failure,
+                scheduled_event_id: id,
+                started_event_id: ai.started_event_id,
+                identity: request.identity,
+                retry_state: retry_state as i32,
+                ..Default::default()
+            };
+            state.add_activity_task_failed(attributes, request.worker_version)?;
+        }
+        self.persist_activity(&shard, lease, ended).await?;
+        Ok(api::RespondActivityTaskFailedResponse::default())
+    }
+
+    pub async fn respond_activity_task_canceled(
+        &self,
+        mut token: Token,
+        req: api::RespondActivityTaskCanceledRequest,
+    ) -> Result<api::RespondActivityTaskCanceledResponse> {
+        let request = req
+            .cancel_request
+            .ok_or_else(|| Error::invalid_argument("Missing activity cancellation"))?;
+        let shard = self.shard()?;
+        let mut lease = self
+            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .await?;
+        let state = lease.state().expect("loaded");
+        let ai = find(state, &token)?;
+        if !ai.cancel_requested {
+            return Err(Error::invalid_argument(
+                "unable to mark activity as canceled without activity being request canceled first",
+            ));
+        }
+        state.add_activity_task_canceled(
+            ai.scheduled_event_id,
+            ai.started_event_id,
+            ai.cancel_request_id,
+            request.details,
+            request.identity,
+        )?;
+        self.persist_activity(&shard, lease, true).await?;
+        Ok(api::RespondActivityTaskCanceledResponse::default())
+    }
+}

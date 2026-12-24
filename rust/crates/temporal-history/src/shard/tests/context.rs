@@ -1593,7 +1593,7 @@ async fn run_workflow(with_activity: bool) {
         clock: start.clock,
         poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
             identity: "test-worker".into(),
-            task_queue: Some(queue),
+            task_queue: Some(queue.clone()),
             ..Default::default()
         }),
         ..Default::default()
@@ -1634,6 +1634,7 @@ async fn run_workflow(with_activity: bool) {
         let schedule = ScheduleActivityTaskCommandAttributes {
             use_workflow_build_id: true,
             activity_id: "echo-1".into(),
+            task_queue: Some(queue),
             activity_type: Some(ActivityType {
                 name: "echo".into(),
             }),

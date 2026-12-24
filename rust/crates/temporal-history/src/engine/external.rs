@@ -93,7 +93,7 @@ pub(super) async fn validate_cancel(
     state: &MutableState,
     namespaces: &Registry,
     limits: &Limits,
-    children: &HashSet<&str>,
+    children: &HashSet<String>,
     command: &RequestCancelExternalWorkflowExecutionCommandAttributes,
 ) -> Result<String> {
     const NAME: &str = "RequestCancelExternalWorkflowExecutionCommand";
