@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	"go.temporal.io/sdk/client"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
@@ -18,7 +19,7 @@ import (
 
 // Inspect the physical task while the HTTP receiver has not acknowledged
 // delivery yet. Success removes the logical task from the callback node.
-func inspectInvocation(ctx context.Context, ns string, run client.WorkflowRun, destination string) error {
+func inspectInvocation(ctx context.Context, ns string, run client.WorkflowRun, destination string, attempt int32) error {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
@@ -82,7 +83,7 @@ AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_i
 			if err := proto.Unmarshal(logical.Data.GetData(), &task); err != nil {
 				return err
 			}
-			if task.Attempt != 0 {
+			if task.Attempt != attempt {
 				return fmt.Errorf("unexpected invocation attempt %d", task.Attempt)
 			}
 			fmt.Printf("verified callback.invoke task %d transition %v offset %d before HTTP acknowledgement\n", physical.TaskId, info.TaskVersionedTransition, info.TaskVersionedTransitionOffset)
@@ -90,4 +91,31 @@ AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_i
 		}
 	}
 	return fmt.Errorf("no matching logical and physical callback invocation for %s", run.GetRunID())
+}
+
+func inspectBackoff(ctx context.Context, ns string, run client.WorkflowRun) (time.Time, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
+		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT encode(data,'hex') FROM chasm_node_maps
+WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid)
+AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("inspect callback: %w (%s)", err, out)
+	}
+	raw, err := hex.DecodeString(strings.TrimSpace(string(out)))
+	if err != nil {
+		return time.Time{}, err
+	}
+	var state callbackpb.CallbackState
+	if err := proto.Unmarshal(raw, &state); err != nil {
+		return time.Time{}, err
+	}
+	if state.Status != callbackpb.CALLBACK_STATUS_BACKING_OFF || state.Attempt != 1 ||
+		state.LastAttemptFailure == nil || state.NextAttemptScheduleTime == nil {
+		return time.Time{}, fmt.Errorf("callback status %v attempt %d, expected durable first backoff", state.Status, state.Attempt)
+	}
+	return state.NextAttemptScheduleTime.AsTime(), nil
 }

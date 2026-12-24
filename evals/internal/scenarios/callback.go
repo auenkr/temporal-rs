@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,7 +30,15 @@ import (
 // Go owns callback delivery. Rust may read this execution but must refuse
 // mutations that require running the callback state machine.
 func CallbackHandoff(original string) Scenario {
-	return Scenario{Name: "callback_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return callbackScenario("callback_handoff", original, false)
+}
+
+func CallbackRetry(original string) Scenario {
+	return callbackScenario("callback_retry", original, true)
+}
+
+func callbackScenario(name, original string, retry bool) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if original != cluster.Go {
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
@@ -45,8 +54,10 @@ func CallbackHandoff(original string) Scenario {
 		path := "/" + uuid.NewString()
 		delivered := make(chan error, 2)
 		ready := make(chan struct{})
-		var verifyInvocation func() error
+		var attempts atomic.Int32
+		var verifyInvocation func(int32) error
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempt := attempts.Add(1)
 			var got string
 			err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&got)
 			if err == nil && (r.URL.Path != path || r.Method != http.MethodPost || r.Header.Get("Nexus-Operation-State") != "succeeded" || got != want) {
@@ -55,7 +66,7 @@ func CallbackHandoff(original string) Scenario {
 			if err == nil {
 				select {
 				case <-ready:
-					err = verifyInvocation()
+					err = verifyInvocation(attempt-1)
 				case <-r.Context().Done():
 					err = r.Context().Err()
 				}
@@ -63,6 +74,11 @@ func CallbackHandoff(original string) Scenario {
 			select {
 			case delivered <- err:
 			default:
+			}
+			if retry && attempt == 1 {
+				w.Header().Set("Nexus-Request-Retryable", "true")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -89,7 +105,7 @@ func CallbackHandoff(original string) Scenario {
 			return err
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
-		verifyInvocation = func() error { return inspectInvocation(ctx, id, run, server.URL) }
+		verifyInvocation = func(attempt int32) error { return inspectInvocation(ctx, id, run, server.URL, attempt) }
 		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
 		open, err := inspectNodes(ctx, id, run, true)
@@ -143,8 +159,10 @@ func CallbackHandoff(original string) Scenario {
 		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != 3 || guarded.next != 3 || open.nodeBytes != guarded.nodeBytes {
 			return fmt.Errorf("callback handoff failed ownership or persisted state check for %s", start.RunId)
 		}
-		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
-			return err
+		if !retry {
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
 		}
 		w := worker.New(env.Client, queue, worker.Options{})
 		w.RegisterWorkflow(completeWorkflow)
@@ -162,6 +180,31 @@ func CallbackHandoff(original string) Scenario {
 			}
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		if retry {
+			var due time.Time
+			if err := eventually(ctx, 20*time.Second, func() error {
+				var err error
+				due, err = inspectBackoff(ctx, id, run)
+				return err
+			}); err != nil {
+				return err
+			}
+			fmt.Printf("%s stored callback backoff for run %s due %s\n", original, start.RunId, due)
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			if time.Now().After(due) || attempts.Load() != 1 {
+				return fmt.Errorf("Go did not take ownership before retry")
+			}
+			select {
+			case err := <-delivered:
+				if err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		if err := eventually(ctx, 30*time.Second, func() error {
 			d, err := env.Client.DescribeWorkflowExecution(ctx, workflowID, start.RunId)
@@ -192,7 +235,7 @@ func CallbackHandoff(original string) Scenario {
 		select {
 		case <-delivered:
 			return fmt.Errorf("duplicate callback after takeover")
-		default:
+		case <-time.After(3 * time.Second):
 			return nil
 		}
 	}}
