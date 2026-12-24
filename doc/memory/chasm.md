@@ -189,9 +189,9 @@ uses the live tree.
 `invoke` and `backoff` tasks, API conversions, attaching callbacks to a component, and
 scheduling them when it closes. A component that owns callbacks implements `Holder`.
 Executing `callback.invoke` (HTTP, internal and Nexus handler deliveries), request links,
-`ToAPICallbackInfo` and metrics are not ported. History still delivers workflow callbacks
-with the older code in `temporal-history/src/workflow/mutable_state/callbacks`, which
-changes persisted nodes directly and refuses every tree shape it does not know.
+`ToAPICallbackInfo` and metrics are not ported. No service uses the live tree yet. The
+callback delivery of History on `worker/m6-callback-delivery` is older code that changes
+persisted nodes directly and refuses every tree shape it does not know.
 
 ### Nexus operation library
 
