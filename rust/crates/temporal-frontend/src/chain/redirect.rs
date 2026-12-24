@@ -20,9 +20,7 @@ use temporal_common::{
 use temporal_dynamicconfig::{Collection, Namespace as PerNamespace, Property, keys};
 use temporal_namespace::Namespace;
 use temporal_rpc::client::Connection;
-use tonic::{
-    metadata::{AsciiMetadataValue, MetadataMap},
-};
+use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 
 use super::{Call, Chain, Invoke, Reply};
 use crate::{

@@ -12,13 +12,13 @@ use temporal_proto::temporal::{
     server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
     server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService,
 };
+use temporal_rpc::client::Connection;
 use temporal_server::{
     services::frontend::{
         interceptor_chain, namespace_handler, workflow_handler, workflow_service,
     },
     startup::{self, Service, Services, Shared},
 };
-use temporal_rpc::client::Connection;
 
 struct Local;
 impl RemoteFrontends for Local {

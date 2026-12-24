@@ -158,7 +158,11 @@ async fn serve(answer: Answer) -> (Arc<Connections>, Arc<Mutex<Vec<MetadataMap>>
             .add_service(WorkflowServiceServer::new(service))
             .serve_with_incoming(TcpIncoming::from(listener)),
     );
-    let channel = Connection::new(temporal_rpc::client::Target::Host(address.to_string()), temporal_rpc::client::Options::default()).unwrap();
+    let channel = Connection::new(
+        temporal_rpc::client::Target::Host(address.to_string()),
+        temporal_rpc::client::Options::default(),
+    )
+    .unwrap();
     (Arc::new(Connections(channel)), received)
 }
 

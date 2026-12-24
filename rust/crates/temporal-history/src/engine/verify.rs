@@ -2,11 +2,11 @@
 //! of runs that lost their tasks (`refreshworkflow`).
 use super::updates::loader;
 use super::*;
-use temporal_common::error::ErrorKind;
 use temporal_common::enums::GoEnum;
-use temporal_proto::temporal::api::enums::v1::NamespaceState;
+use temporal_common::error::ErrorKind;
 use temporal_dynamicconfig::keys;
 use temporal_persistence::version_history;
+use temporal_proto::temporal::api::enums::v1::NamespaceState;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 
 fn not_ready() -> Error {
@@ -134,7 +134,12 @@ impl WorkflowApi {
                 return Err(ServiceError::unavailable(format!("namespace {} is at config version {version} on this host, below the required {minimum}", ns.name())).into());
             }
             if ns.state() != NamespaceState::Registered {
-                return Err(ServiceError::failed_precondition(format!("namespace {} is in state {} at config version {version}", ns.name(), ns.state().go_name())).into());
+                return Err(ServiceError::failed_precondition(format!(
+                    "namespace {} is in state {} at config version {version}",
+                    ns.name(),
+                    ns.state().go_name()
+                ))
+                .into());
             }
         }
         let key = key(req.namespace_id, request.execution)?;
