@@ -68,3 +68,23 @@ Run the workflow_timeout_visibility Evals scenario with history=rust and the oth
 three Go services. An isolated queue ensures the first poll goes unanswered. The
 scenario checks running visibility, a second delivery at attempt two, a single timeout,
 then close time and eight history events in the visibility row.
+
+## Restart and continuation comparisons
+
+Run 51519111797 on e8804b9 passed workflow_timeout_restart once for Go and
+twice for Rust History. Each new owner recovered the absent visibility row
+after a forced process exit. Replaying the original request returned start
+event 3. A competing request returned TaskAlreadyStarted. Attempt two
+succeeded after the expired completion was rejected. Closed visibility showed
+eight events. The Go-created execution had one CHASM node, while Rust created
+zero in this comparison. That discrepancy was unchanged across restart.
+
+The continuation branch uses M6 be6c276. Write::ContinueAsNew submits both
+event batches, the closed predecessor mutation and the successor snapshot in
+one UpdateCurrent. The new run is loaded from storage under its own lease.
+The focused Actions comparison observes transaction IDs on executions and
+current_executions in fresh PostgreSQL databases. Each of two pointer changes
+must share a transaction with the corresponding update and insert. The
+original SDK assertions still check result, latest run and first-run status.
+DescribeWorkflowExecution covers core run fields. Pending work, callbacks,
+search attribute aliases and versioned queue transitions need separate coverage.

@@ -135,6 +135,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
     let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
     let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
+    let update_config = shared.dynamic_config.clone();
     let factory = WorkflowEngineFactory {
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -152,7 +153,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let on_start = on_start.clone();
             let initial = initial.clone();
             let maximum = maximum.clone();
-            WorkflowApi::new(shard, cache, move |id| {
+            WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
                 temporal_history::workflow::mutable_state::Settings {
@@ -166,6 +167,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
     let handler = HistoryHandler {
+        matching: shared.matching().map_err(|e| e.to_string())?,
+        dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
         current_host: shared.host.address().to_owned(),
         owner: Box::new(move |id| {

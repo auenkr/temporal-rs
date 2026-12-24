@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
 	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -245,8 +248,9 @@ func update(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	add := func(n int) (int, error) {
+	add := func(id string, n int) (int, error) {
 		handle, err := e.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+			UpdateID:     id,
 			WorkflowID:   run.GetID(),
 			RunID:        run.GetRunID(),
 			UpdateName:   addUpdate,
@@ -260,8 +264,10 @@ func update(ctx context.Context, e *Env) error {
 		err = handle.Get(ctx, &total)
 		return total, err
 	}
-	for i, want := range []int{2, 4} {
-		total, err := add(2)
+	first := uuid.NewString()
+	for i, id := range []string{first, first, uuid.NewString()} {
+		want := []int{2, 2, 4}[i]
+		total, err := add(id, 2)
 		if err != nil {
 			return err
 		}
@@ -270,13 +276,35 @@ func update(ctx context.Context, e *Env) error {
 		}
 	}
 	var rejected *temporal.ApplicationError
-	if _, err := add(-1); !errors.As(err, &rejected) || rejected.Message() != "negative" {
+	if _, err := add(uuid.NewString(), -1); !errors.As(err, &rejected) || rejected.Message() != "negative" {
 		return fmt.Errorf("invalid update returned %v, want the validator's error", err)
 	}
 	if err := e.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), finishSignal, nil); err != nil {
 		return err
 	}
-	return wantResult(ctx, run, 4)
+	if err := wantResult(ctx, run, 4); err != nil {
+		return err
+	}
+	for _, kind := range []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED} {
+		if err := e.wantEvents(ctx, run, kind, 2); err != nil {
+			return err
+		}
+	}
+	poll, err := e.Client.WorkflowService().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace: e.Namespace,
+		UpdateRef: &updatepb.UpdateRef{UpdateId: first, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}},
+	})
+	if err != nil {
+		return err
+	}
+	if poll.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || poll.GetUpdateRef().GetWorkflowExecution().GetRunId() != run.GetRunID() {
+		return fmt.Errorf("closed workflow returned unexpected update stage or run: %v", poll)
+	}
+	var value int
+	if err := converter.GetDefaultDataConverter().FromPayloads(poll.GetOutcome().GetSuccess(), &value); err != nil {
+		return err
+	}
+	return equal("stored first update outcome", value, 2)
 }
 
 func timer(ctx context.Context, e *Env) error {
@@ -306,10 +334,19 @@ func childWorkflow(ctx context.Context, e *Env) error {
 	if err := wantResult(ctx, run, "child:hello"); err != nil {
 		return err
 	}
-	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED, 1)
+	if err := verifyChildHistory(ctx, e, run); err != nil {
+		return err
+	}
+	return verifyChildPolicies(ctx, e)
 }
 
 func continueAsNew(ctx context.Context, e *Env) error {
+	observe := os.Getenv("EVALS_SCENARIO") == "continue_as_new" && os.Getenv("GITHUB_ACTIONS") == "true"
+	if observe {
+		if _, err := chainSQL(ctx, "", observeChain); err != nil {
+			return err
+		}
+	}
 	run, err := e.start(ctx, continueWorkflow, 2, 0)
 	if err != nil {
 		return err
@@ -324,6 +361,11 @@ func continueAsNew(ctx context.Context, e *Env) error {
 	}
 	if latest.GetWorkflowExecutionInfo().GetExecution().GetRunId() == firstRunID {
 		return errors.New("latest run is still the first run")
+	}
+	if observe {
+		if err := checkChain(ctx, run.GetID(), firstRunID, latest.GetWorkflowExecutionInfo().GetExecution().GetRunId()); err != nil {
+			return err
+		}
 	}
 	first, err := e.Client.DescribeWorkflowExecution(ctx, run.GetID(), firstRunID)
 	if err != nil {

@@ -178,10 +178,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
 	for _, scenario := range selected {
+		if os.Getenv("EVALS_SCENARIO") == "restarts" && !strings.HasPrefix(scenario.Name, "restart_") {
+			continue
+		}
 		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
 			continue
 		}
-		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity" || focus == "child_workflow" || focus == "query" || focus == "update" || focus == "continue_as_new") && scenario.Name != focus {
 			continue
 		}
 		n := iterations

@@ -1470,6 +1470,9 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
                 WorkflowApi::new(
                     shard,
                     Cache::new(shard.shard_id(), 8, Duration::HOUR),
+                    temporal_dynamicconfig::Collection::new(Arc::new(
+                        temporal_dynamicconfig::StaticClient::default(),
+                    )),
                     |_| Default::default(),
                 )
             },
@@ -1536,9 +1539,14 @@ async fn run_workflow(with_activity: bool) {
 
     let host = Host::new().await;
     let shard: Arc<dyn ShardContext> = host.shard().await;
-    let api = WorkflowApi::new(&shard, Cache::new(SHARD, 8, Duration::HOUR), |_| {
-        Default::default()
-    });
+    let api = WorkflowApi::new(
+        &shard,
+        Cache::new(SHARD, 8, Duration::HOUR),
+        temporal_dynamicconfig::Collection::new(Arc::new(
+            temporal_dynamicconfig::StaticClient::default(),
+        )),
+        |_| Default::default(),
+    );
     let queue = TaskQueue {
         name: "task-queue".into(),
         kind: 1,

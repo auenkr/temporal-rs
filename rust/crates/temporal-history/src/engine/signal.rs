@@ -24,7 +24,7 @@ fn verify_parent(
 }
 
 impl WorkflowApi {
-    async fn request_lease(
+    pub(super) async fn request_lease(
         &self,
         shard: &Arc<dyn ShardContext>,
         key: WorkflowKey,

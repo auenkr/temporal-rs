@@ -40,7 +40,8 @@ impl WorkflowApi {
             )
             .into());
         }
-        let task = if task.started_event_id != EMPTY_EVENT_ID {
+        let replay = task.started_event_id != EMPTY_EVENT_ID;
+        let task = if replay {
             if task.request_id != req.request_id {
                 return Err(ServiceError::task_already_started("Workflow").into());
             }
@@ -126,6 +127,9 @@ impl WorkflowApi {
             response.transient_workflow_task =
                 Some(state.transient_workflow_task_info(&task, &poll.identity));
         }
+        let events = super::updates::loader(shard.as_ref());
+        let (_, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        response.messages = updates.send(replay || task.attempt > 1, task.started_event_id);
         lease.release()?;
         let mut read = ReadHistoryBranchRequest {
             shard_id: shard.shard_id(),
@@ -170,13 +174,8 @@ impl WorkflowApi {
         {
             return Err(Error::invalid_argument("invalid task token"));
         }
-        if !request.messages.is_empty()
-            || !request.query_results.is_empty()
-            || request.force_create_new_workflow_task
-        {
-            return Err(Error::NotPorted(
-                "workflow task protocol messages, queries or heartbeat",
-            ));
+        if request.force_create_new_workflow_task {
+            return Err(Error::NotPorted("workflow task heartbeat"));
         }
         let shard = self.shard()?;
         let key = WorkflowKey::new(token.namespace_id, token.workflow_id, token.run_id);
@@ -204,10 +203,46 @@ impl WorkflowApi {
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
-        for command in &request.commands {
+        let events = super::updates::loader(shard.as_ref());
+        let (state, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let mut effects = WriteEffects::default();
+        let mut messages = request.messages;
+        let mut write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
+        for (index, command) in request.commands.iter().enumerate() {
             match &command.attributes {
+                Some(Attributes::ProtocolMessageCommandAttributes(protocol)) => {
+                    let index = messages
+                        .iter()
+                        .position(|m| m.id == protocol.message_id)
+                        .ok_or_else(|| Error::invalid_argument("missing protocol message"))?;
+                    let message = messages.remove(index);
+                    super::updates::process(state, updates, &events, &mut effects, &message)
+                        .await?;
+                }
+                Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(command))
+                    if !buffered =>
+                {
+                    if index + 1 != request.commands.len() {
+                        return Err(Error::invalid_argument(
+                            "ContinueAsNew must be the last command",
+                        ));
+                    }
+                    write = super::continuation::prepare(
+                        shard.as_ref(),
+                        state,
+                        event.event_id,
+                        command.clone(),
+                    )
+                    .await?;
+                }
+                Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)) => {
+                    super::child::initiate(state, event.event_id, command.clone())?;
+                }
                 Some(Attributes::StartTimerCommandAttributes(timer)) => {
                     state.add_timer_started(event.event_id, timer.clone())?;
+                }
+                Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(properties)) => {
+                    state.add_workflow_properties_modified(event.event_id, properties.clone())?;
                 }
                 Some(Attributes::CancelTimerCommandAttributes(timer)) => {
                     state.add_timer_canceled(
@@ -225,6 +260,17 @@ impl WorkflowApi {
                 Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
                     super::activity::schedule(state, event.event_id, activity.clone())?;
                 }
+                Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) if !buffered => {
+                    if state.execution_info().has_retry_policy {
+                        return Err(Error::NotPorted("workflow failure with retry policy"));
+                    }
+                    state.add_workflow_execution_failed(temporal_proto::temporal::api::history::v1::WorkflowExecutionFailedEventAttributes {
+                workflow_task_completed_event_id: event.event_id,
+                failure: fail.failure.clone(),
+                retry_state: temporal_proto::temporal::api::enums::v1::RetryState::RetryPolicyNotSet as i32,
+                ..Default::default()
+            })?;
+                }
                 Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete))
                     if !buffered =>
                 {
@@ -239,23 +285,52 @@ impl WorkflowApi {
                 _ => return Err(Error::NotPorted("workflow task command")),
             }
         }
-        if buffered && !state.has_pending_workflow_task() {
+        for message in &messages {
+            super::updates::process(state, updates, &events, &mut effects, message).await?;
+        }
+        updates.reject_unprocessed(&mut effects.0);
+        use crate::workflow::update::AbortReason;
+        let closing = if state.is_running() {
+            None
+        } else {
+            // Accepted updates always belong to this run, even on continuation.
+            updates.abort_accepted(AbortReason::WorkflowCompleted, &mut effects.0);
+            Some(if matches!(&write, Write::ContinueAsNew(_)) {
+                AbortReason::WorkflowContinuing
+            } else {
+                AbortReason::WorkflowCompleted
+            })
+        };
+        if state.is_running()
+            && (buffered || updates.has_outgoing_messages(false))
+            && !state.has_pending_workflow_task()
+        {
             state.add_workflow_task_scheduled(
                 false,
                 temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal,
             )?;
         }
         state.prepare_callback_workflow_task()?;
-        lease
+        let mut committed = lease
             .persist(
                 shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                write,
                 TransactionPolicy::Active,
                 None,
-                WriteEffects::default(),
+                effects,
             )
-            .await?
-            .release()?;
+            .await?;
+        if let Some(reason) = closing {
+            let (_, updates) = self.update_registry(&mut committed, shard.as_ref(), &events);
+            updates.abort(reason);
+        }
+        let state = committed.state().expect("persisted workflow task");
+        super::query::complete(
+            state.query_registry(),
+            request.query_results,
+            state.has_pending_workflow_task(),
+        );
+        committed.release()?;
         Ok(api::RespondWorkflowTaskCompletedResponse::default())
     }
 }

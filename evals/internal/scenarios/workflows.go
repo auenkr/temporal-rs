@@ -26,6 +26,8 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(updateWorkflow)
 	w.RegisterWorkflow(timerWorkflow)
 	w.RegisterWorkflow(parentWorkflow)
+	w.RegisterWorkflow(policyParent)
+	w.RegisterWorkflow(policyChild)
 	w.RegisterWorkflow(continueWorkflow)
 	w.RegisterWorkflow(cancelWorkflow)
 	w.RegisterWorkflow(phasedWorkflow)

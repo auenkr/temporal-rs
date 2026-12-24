@@ -57,6 +57,15 @@ impl WorkflowApi {
             return Err(Error::unavailable("standby workflow timer"));
         }
         let changed = match &task.kind {
+            TaskKind::WorkflowBackoff { version, .. } => {
+                if state.had_or_has_workflow_task()
+                    || (state.namespace().is_global() && state.start_version()? != *version)
+                {
+                    return lease.release();
+                }
+                state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
+                true
+            }
             TaskKind::WorkflowTaskTimeout(timer) => apply_timeout(state, timer)?,
             TaskKind::UserTimer { .. } => {
                 let fired = state.fire_due_user_timers(task.visibility_time)?;

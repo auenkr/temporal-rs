@@ -52,6 +52,8 @@ impl Engine for WorkflowEngine {
 }
 
 pub struct HistoryHandler {
+    pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
+    pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
     pub current_host: String,
     pub owner: Box<dyn Fn(i32) -> Option<String> + Send + Sync>,
@@ -94,15 +96,40 @@ impl HistoryHandler {
 // Expand before async_trait so that the generated methods share the same
 // lifetime transformation as the generated HistoryService trait.
 macro_rules! workflow_methods {
-    ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)? $([$component:ident])?),+ $(,)?) => {
+    ($($method:ident $request:ident $response:ident $execution:ident $(.$nested:ident)* $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn query_workflow(&self, request: Request<QueryWorkflowRequest>) -> std::result::Result<Response<QueryWorkflowResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                let deadline = crate::engine::query_deadline::deadline(&headers, chrono::Utc::now());
+                temporal_common::headers::scope::scope(headers,async {
+                    let execution=input.request.as_ref().and_then(|r|r.execution.as_ref()).ok_or_else(||Status::invalid_argument("WorkflowExecution not set on request."))?;
+                    let engine=self.engine(&input.namespace_id,&execution.workflow_id).await.map_err(|e|self.status(e))?;
+                    let api=engine.workflows().ok_or_else(||Status::unimplemented("workflow engine not configured"))?;
+                    api.query_workflow(input, self.matching.as_ref(), &self.dynamic_config, deadline).await.map(Response::new).map_err(|e|self.status(e))
+                }).await
+            }
+
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
                 let input = request.into_inner();
                 let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                 let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
                 api.get_workflow_execution_history(input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn record_activity_task_heartbeat(&self, request: Request<RecordActivityTaskHeartbeatRequest>) -> std::result::Result<Response<RecordActivityTaskHeartbeatResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let heartbeat = input.heartbeat_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing heartbeat request."))?;
+                let token = Task::decode(&heartbeat.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.record_activity_task_heartbeat(token, input).await.map(Response::new).map_err(|e| self.status(e))
             }
 
             async fn respond_activity_task_completed(&self, request: Request<RespondActivityTaskCompletedRequest>) -> std::result::Result<Response<RespondActivityTaskCompletedResponse>, Status> {
@@ -141,7 +168,7 @@ macro_rules! workflow_methods {
                 $(if !input.$component.is_empty() {
                     return Err(Status::unimplemented("standalone activity component validation"));
                 })?
-                let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))?.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                let execution = input.$execution.as_ref()$(.and_then(|req| req.$nested.as_ref()))*.ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                 let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
                 api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
@@ -151,6 +178,12 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    terminate_workflow_execution TerminateWorkflowExecutionRequest TerminateWorkflowExecutionResponse terminate_request.workflow_execution,
+    update_workflow_execution UpdateWorkflowExecutionRequest UpdateWorkflowExecutionResponse request.workflow_execution,
+    poll_workflow_execution_update PollWorkflowExecutionUpdateRequest PollWorkflowExecutionUpdateResponse request.update_ref.workflow_execution,
+    describe_workflow_execution DescribeWorkflowExecutionRequest DescribeWorkflowExecutionResponse request.execution,
+    schedule_workflow_task ScheduleWorkflowTaskRequest ScheduleWorkflowTaskResponse workflow_execution,
+    record_child_execution_completed RecordChildExecutionCompletedRequest RecordChildExecutionCompletedResponse parent_execution,
     signal_workflow_execution SignalWorkflowExecutionRequest SignalWorkflowExecutionResponse signal_request.workflow_execution,
     request_cancel_workflow_execution RequestCancelWorkflowExecutionRequest RequestCancelWorkflowExecutionResponse cancel_request.workflow_execution,
     get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,

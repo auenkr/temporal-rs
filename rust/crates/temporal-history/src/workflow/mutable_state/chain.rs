@@ -84,6 +84,9 @@ impl MutableState {
         to.workflow_execution_timer_task_status = from.workflow_execution_timer_task_status;
         to.children_initialized_post_reset_point =
             from.children_initialized_post_reset_point.clone();
+        // Inherited auto-reset points need the namespace when the first transaction of the new run
+        // closes, which happens without `start_transaction`.
+        next.namespaces = self.namespaces.clone();
         next
     }
 
