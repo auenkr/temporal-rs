@@ -876,3 +876,30 @@ cases confirmed fresh acknowledgements for all four shards via direct
 History GetReplicationStatus before both writes, plus identical five-event
 standby histories. The Rust code matches 93755746, which passed the check
 job of 51624852736.
+
+### Worker integration and failover routing
+
+CI 51624852736 passed before the Worker merge. The follow-up
+wip/m5-restore-worker merged aeb05f86 at ad14473a. All four restore
+cases passed in 51627902943. Worker compatibility 51627948730 passed
+on retry after a stream cancellation during the Go schedule takeover.
+The restore matrix continues to use Go Worker for namespace replication.
+
+On wip/m5-failover-routing the ownership probe signals a nonexistent
+execution with forwarding disabled. Expect typed NamespaceNotActive on
+the former owner and NotFound on the new owner. In 51628295503 Rust
+History returned NotFound on both. Go signal and cancellation check
+GetActiveNamespace before resolving the execution. Preserve this order
+and still check ownership on the loaded lease.
+
+After the probe, start through the former owner and poll, complete and
+read from the new one. Assert versions 2 and 11 on all five events.
+HTTP must follow the current owner too. A fixed 7243 accidentally tests
+standby replication when 8243 is active. A Matching poll that starts
+before its namespace cache catches up can be query-only and expire
+empty. Repoll within the same deadline and keep all task assertions.
+
+Actions 51632167692 at 61d1b263 passed all four configurations with
+the ownership probes, both failover directions, five versioned events
+per workflow and HTTP reads on the current owner, in addition to the
+restore and stream checks above.
