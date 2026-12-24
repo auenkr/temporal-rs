@@ -3187,6 +3187,7 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "temporal-client",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
@@ -3195,9 +3196,12 @@ dependencies = [
  "temporal-namespace",
  "temporal-namespace-store",
  "temporal-persistence",
+ "temporal-persistence-visibility",
  "temporal-proto",
  "temporal-rpc",
+ "temporal-searchattribute",
  "temporal-tchannel",
+ "temporal-validation",
  "tokio",
  "tokio-stream",
  "tokio-util",

@@ -42,13 +42,21 @@ pub async fn workflow_handler(
     };
     let registry = shared.namespaces.clone();
     let names = move |id: &str| {
-        registry.cached(Lookup::Id(id))
+        registry
+            .cached(Lookup::Id(id))
             .map(|ns| ns.name().to_owned())
             .ok_or_else(|| ServiceError::namespace_not_found(id))
     };
-    let history = factory.history(Timeouts::HISTORY).map_err(|e| e.to_string())?;
-    let matching = factory.matching(Arc::new(names), Timeouts::MATCHING).map_err(|e| e.to_string())?;
-    let metadata = shared.persistence.cluster_metadata_manager().map_err(|e| e.to_string())?;
+    let history = factory
+        .history(Timeouts::HISTORY)
+        .map_err(|e| e.to_string())?;
+    let matching = factory
+        .matching(Arc::new(names), Timeouts::MATCHING)
+        .map_err(|e| e.to_string())?;
+    let metadata = shared
+        .persistence
+        .cluster_metadata_manager()
+        .map_err(|e| e.to_string())?;
     let cluster_metadata = Arc::new(SearchAttributes(metadata));
     let provider = Arc::new(CachedManager::new(
         Arc::new(RealTimeSource),
@@ -56,10 +64,16 @@ pub async fn workflow_handler(
         keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(config),
     ));
     let mappers = Arc::new(NamespaceMapperProvider::new(
-        None, shared.namespaces.clone(), provider.clone(), "",
+        None,
+        shared.namespaces.clone(),
+        provider.clone(),
+        "",
     ));
     let params = ManagerParams {
-        attributes: SearchAttributeSources { types: provider.clone(), mappers: mappers.clone() },
+        attributes: SearchAttributeSources {
+            types: provider.clone(),
+            mappers: mappers.clone(),
+        },
         namespaces: shared.namespaces.clone(),
         chasm,
         custom_store: None,
@@ -74,17 +88,39 @@ pub async fn workflow_handler(
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    let visibility = new_manager(persistence, &params, &limits).await.map_err(|e| e.to_string())?;
-    let translator = Translator { provider, mappers, visibility: visibility.clone() };
-    let execution_store_name = persistence.data_stores.get(&persistence.default_store)
-        .and_then(|store| store.sql.as_ref()).ok_or("frontend requires a SQL execution store")?.plugin_name.clone();
+    let visibility = new_manager(persistence, &params, &limits)
+        .await
+        .map_err(|e| e.to_string())?;
+    let translator = Translator {
+        provider,
+        mappers,
+        visibility: visibility.clone(),
+    };
+    let execution_store_name = persistence
+        .data_stores
+        .get(&persistence.default_store)
+        .and_then(|store| store.sql.as_ref())
+        .ok_or("frontend requires a SQL execution store")?
+        .plugin_name
+        .clone();
     let services = Services {
         history,
         matching_routes: Some(Arc::new(Routes(matching.clone()))),
         matching,
         worker_states,
-        stores: Stores { visibility, cluster_metadata, execution_store_name },
+        stores: Stores {
+            visibility,
+            cluster_metadata,
+            execution_store_name,
+        },
     };
-    Ok(WorkflowHandler::new(config, shared.namespaces.clone(), shared.cluster.current_cluster_name(),
-        services, http_enabled, translator, shared.metrics.clone()))
+    Ok(WorkflowHandler::new(
+        config,
+        shared.namespaces.clone(),
+        shared.cluster.current_cluster_name(),
+        services,
+        http_enabled,
+        translator,
+        shared.metrics.clone(),
+    ))
 }

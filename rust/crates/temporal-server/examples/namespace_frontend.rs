@@ -5,21 +5,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use temporal_common::error::ServiceError;
 use temporal_config::{Source, load};
-use temporal_frontend::{
-    chain::RemoteFrontends,
-    namespace_handler::ArchivalUris,
-};
+use temporal_frontend::{chain::RemoteFrontends, namespace_handler::ArchivalUris};
 use temporal_membership::ServiceName;
+use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
 use temporal_proto::temporal::{
-    server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService,
     server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
+    server::chasm::lib::worker::proto::v1::worker_service_server::WorkerService,
 };
 use temporal_server::{
-    services::frontend::{interceptor_chain, namespace_handler, workflow_handler, workflow_service},
+    services::frontend::{
+        interceptor_chain, namespace_handler, workflow_handler, workflow_service,
+    },
     startup::{self, Service, Services, Shared},
 };
 use tonic::transport::Channel;
-use temporal_persistence_visibility::{query::ChasmMapper, store::ChasmRegistry};
 
 struct Local;
 impl RemoteFrontends for Local {
@@ -43,7 +42,9 @@ impl NamespaceReplicationService for Local {}
 impl WorkerService for Local {}
 
 impl ChasmRegistry for Local {
-    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> { None }
+    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
+        None
+    }
 }
 
 #[async_trait]
