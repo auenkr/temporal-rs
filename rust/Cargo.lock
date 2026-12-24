@@ -3965,6 +3965,7 @@ dependencies = [
  "temporalio-protos",
  "temporalio-sdk",
  "temporalio-sdk-core",
+ "temporalio-workflow",
  "thiserror",
  "tokio",
  "tokio-util",
