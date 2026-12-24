@@ -45,7 +45,7 @@ func completionCaller(ctx workflow.Context, endpoint string) (string, error) {
 	return result, err
 }
 
-// StartNexusCompletion uses Go History and Frontend to issue a real HSM callback token.
+// StartNexusCompletion uses Go History and Frontend to issue a real callback token.
 // Stop the SDK worker before returning so terminal history stays available for inspection.
 func StartNexusCompletion(ctx context.Context, c client.Client, namespace string, early bool) (client.WorkflowRun, string, *tokenpb.NexusOperationCompletion, error) {
 	id := uuid.NewString()
@@ -93,8 +93,9 @@ func StartNexusCompletion(ctx context.Context, c client.Client, namespace string
 	if err != nil {
 		return nil, "", nil, err
 	}
-	if completion.GetWorkflowId() != id || completion.GetRunId() != run.GetRunID() || completion.GetRef() == nil {
-		return nil, "", nil, fmt.Errorf("unexpected HSM token for %s", id)
+	_, workflowID, runID, err := commonnexus.CompletionTarget(completion)
+	if err != nil || workflowID != id || runID != run.GetRunID() {
+		return nil, "", nil, fmt.Errorf("unexpected callback token for %s", id)
 	}
 	if !early {
 		env := &Env{Client: c, Namespace: namespace}

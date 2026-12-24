@@ -197,6 +197,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "nexus_chasm" {
+		selected = []scenarios.Scenario{scenarios.NexusChasm(impl["frontend"], impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_completion" {
 		selected = []scenarios.Scenario{scenarios.NexusCompletion(impl["frontend"], impl["history"])}
 	}
@@ -260,6 +263,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "nexus_chasm" {
+		dynamicConfig, err = filepath.Abs("config/nexus-chasm.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
 		dynamicConfig, err = filepath.Abs("config/callback-timer.yaml")
 	}

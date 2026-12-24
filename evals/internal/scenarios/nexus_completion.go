@@ -6,9 +6,11 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/historyservice/v1"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -25,7 +27,15 @@ type completionCase struct {
 }
 
 func NexusCompletion(frontend, history string) Scenario {
-	return Scenario{Name: "nexus_completion", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return nexusCompletion("nexus_completion", frontend, history)
+}
+
+func NexusChasm(frontend, history string) Scenario {
+	return nexusCompletion("nexus_chasm", frontend, history)
+}
+
+func nexusCompletion(name, frontend, history string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
 		}
@@ -83,6 +93,12 @@ func NexusCompletion(frontend, history string) Scenario {
 		h := historyservice.NewHistoryServiceClient(conn)
 		for _, test := range cases {
 			req := test.request
+			if name == "nexus_chasm" {
+				if err := test.completeChasm(ctx, h); err != nil {
+					return err
+				}
+				continue
+			}
 			malformed := proto.Clone(req).(*historyservice.CompleteNexusOperationRequest)
 			malformed.State = "failed"
 			malformed.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{
@@ -120,7 +136,11 @@ func NexusCompletion(frontend, history string) Scenario {
 func (test completionCase) verify(ctx context.Context, env *Env) error {
 	req := test.request
 	token := req.Completion
-	events, err := (resetWorkflow{env: env, id: token.WorkflowId}).history(ctx, token.RunId)
+	_, workflowID, runID, err := commonnexus.CompletionTarget(token)
+	if err != nil {
+		return err
+	}
+	events, err := (resetWorkflow{env: env, id: workflowID}).history(ctx, runID)
 	if err != nil {
 		return err
 	}
@@ -166,5 +186,44 @@ func (test completionCase) verify(ctx context.Context, env *Env) error {
 		return fmt.Errorf("%s after reload: started=%d terminal=%d", req.State, started, terminal)
 	}
 	fmt.Printf("verified %s and duplicate rejection after Go reload\n", req.State)
+	return nil
+}
+
+func (test completionCase) completeChasm(ctx context.Context, h historyservice.HistoryServiceClient) error {
+	req := test.request
+	if len(req.Completion.ComponentRef) == 0 {
+		return fmt.Errorf("expected CHASM token for %s", req.State)
+	}
+	in := &historyservice.CompleteNexusOperationChasmRequest{
+		Completion: req.Completion, StartTime: req.StartTime, CloseTime: timestamppb.Now(),
+		OperationToken: req.OperationToken, Links: req.Links,
+	}
+	if _, err := h.CompleteNexusOperationChasm(ctx, in); status.Code(err) != codes.Unimplemented {
+		return fmt.Errorf("absent outcome: %v", err)
+	}
+	if req.State == "succeeded" {
+		in.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Success{Success: req.GetSuccess()}
+	} else {
+		failure := &failurepb.Failure{Message: "operation " + req.State}
+		if req.State == "canceled" {
+			failure.FailureInfo = &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}}
+		}
+		in.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Failure{Failure: failure}
+	}
+	for _, id := range []string{"", "wrong-request"} {
+		bad := proto.Clone(in).(*historyservice.CompleteNexusOperationChasmRequest)
+		bad.Completion.RequestId = id
+		if _, err := h.CompleteNexusOperationChasm(ctx, bad); status.Code(err) != codes.NotFound {
+			return fmt.Errorf("%s request ID %q: want NotFound, got %v", req.State, id, err)
+		}
+	}
+	if _, err := h.CompleteNexusOperationChasm(ctx, in); err != nil {
+		return fmt.Errorf("%s CHASM completion: %w", req.State, err)
+	}
+	if _, err := h.CompleteNexusOperationChasm(ctx, in); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("%s duplicate: want NotFound, got %v", req.State, err)
+	} else {
+		fmt.Printf("CHASM %s duplicate: %s\n", req.State, status.Convert(err).Message())
+	}
 	return nil
 }
