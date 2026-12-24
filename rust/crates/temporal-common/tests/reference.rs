@@ -4,10 +4,14 @@
 mod authorization;
 #[path = "reference/cases.rs"]
 mod cases;
+#[path = "reference/limiters.rs"]
+mod limiters;
 #[path = "reference/messages.rs"]
 mod messages;
 #[path = "reference/numbers.rs"]
 mod numbers;
+#[path = "reference/output.rs"]
+mod output;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -16,7 +20,6 @@ use serde_json::{Value as Json, json};
 use temporal_common::error::ServiceError;
 use temporal_common::tqid::{self, Partition, TaskQueueFamily};
 use temporal_common::{farm, shard};
-use temporal_membership::farm as ring;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue as TaskQueueProto;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueuePartition;
 use temporal_proto::temporal::server::api::taskqueue::v1::task_queue_partition::PartitionId;
@@ -40,9 +43,6 @@ fn routing_matches_go() {
     cases::check("ROUTING_CASES", &expected, |kind, input| match kind {
         "farm" => {
             let bytes = BASE64_STANDARD.decode(input.as_str().unwrap()).unwrap();
-            // Membership has a copy for the ring.
-            assert_eq!(ring::fingerprint32(&bytes), farm::fingerprint32(&bytes));
-            assert_eq!(ring::fingerprint64(&bytes), farm::fingerprint64(&bytes));
             json!([
                 farm::fingerprint32(&bytes),
                 farm::fingerprint64(&bytes).to_string(),
@@ -112,6 +112,9 @@ fn messages_match_go() {
         ("truncate", 5_000),
         ("task_token", 5_000),
         ("token_bucket", 5_000),
+        ("quota", 5_000),
+        ("limiter_tree", 5_000),
+        ("limiter_wait", 5_000),
         ("authorize", 3_000),
         ("claims", 6_000),
         ("claims_text", 300),
@@ -119,9 +122,34 @@ fn messages_match_go() {
     let run = |kind: &str, input: &Json| match kind {
         "authorize" => authorization::authorize(input),
         "claims" | "claims_text" => authorization::claims(input),
+        "quota" => limiters::quota(input),
+        "limiter_tree" => limiters::tree(input),
+        "limiter_wait" => limiters::wait(input),
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);
+}
+
+#[test]
+#[ignore = "needs cases from the Go server"]
+fn output_matches_go() {
+    let expected = [("log", 5_000), ("prometheus", 300), ("statsd", 100)];
+    let normalize = |kind: &str, out: &mut Json| {
+        if kind == "prometheus" {
+            output::order_ties(out);
+        }
+    };
+    cases::check_with(
+        "OUTPUT_CASES",
+        &expected,
+        normalize,
+        |kind, input| match kind {
+            "log" => output::log(input),
+            "prometheus" => output::prometheus(input),
+            "statsd" => output::statsd(input),
+            _ => panic!("unknown kind {kind}"),
+        },
+    );
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

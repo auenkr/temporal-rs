@@ -8,7 +8,6 @@
 //!   startup. The persistence layer implements it.
 //! - [`swim`] is the gossip protocol, [`hashring`] the consistent hash ring.
 
-pub mod farm;
 #[cfg(test)]
 mod golden;
 mod gradual;
@@ -28,3 +27,5 @@ pub use store::{
     ClusterMember, ClusterMembershipStore, GetClusterMembersRequest, GetClusterMembersResponse,
     PruneClusterMembershipRequest, StoreError, UpsertClusterMembershipRequest,
 };
+/// Every host of a cluster has to compute the same values.
+pub use temporal_common::farm;

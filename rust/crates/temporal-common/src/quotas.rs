@@ -159,6 +159,18 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
+/// The limiters that combine others refuse a request whose deadline has passed, a single one does not.
+fn check_deadline(
+    now: DateTime<Utc>,
+    tokens: i64,
+    deadline: Option<DateTime<Utc>>,
+) -> Result<(), WaitError> {
+    if deadline.is_some_and(|deadline| deadline <= now) {
+        return Err(WaitError::WouldExceedDeadline(tokens));
+    }
+    Ok(())
+}
+
 async fn wait_for(
     reservation: Reservation,
     now: DateTime<Utc>,
@@ -171,12 +183,13 @@ async fn wait_for(
         return Err(WaitError::InsufficientQuota(tokens));
     }
     let delay = reservation.delay_from(now);
-    if deadline.is_some_and(|deadline| deadline <= now || clock::sub(deadline, now) < delay) {
-        reservation.cancel_at(now);
-        return Err(WaitError::WouldExceedDeadline(tokens));
-    }
+    // Tokens that are available now are granted even if the deadline has passed, as in Go.
     if delay <= Duration::ZERO {
         return Ok(());
+    }
+    if deadline.is_some_and(|deadline| clock::sub(deadline, now) < delay) {
+        reservation.cancel_at(now);
+        return Err(WaitError::WouldExceedDeadline(tokens));
     }
     let mut guard = CancelOnDrop {
         reservation: Some(reservation),
@@ -491,6 +504,7 @@ impl RateLimiter for MultiRateLimiter {
 
     async fn wait_n(&self, tokens: i64, deadline: Option<DateTime<Utc>>) -> Result<(), WaitError> {
         let now = Utc::now();
+        check_deadline(now, tokens, deadline)?;
         let reservation = self.reserve_n(now, tokens);
         let recycler = Some(&self.recycler);
         wait_for(
