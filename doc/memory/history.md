@@ -1098,3 +1098,30 @@ runs passed on that exact merge: callback_handoff 51595137451, callback_retry
 reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
 suite timing note in chasm.md. The additional RPCs and search upsert command
 stay on wip/m6-live-followup for separate integration.
+
+### HistoryV2 stream receiver and takeover fixture
+
+The receiver opens a remote Admin stream for each owned shard and enabled peer
+with the same shard count. Client metadata identifies the receiving cluster
+and server metadata identifies the sender. Go starts a new reader at the queue
+end. Wait for a fresh acknowledgement from all four shards before starting a
+workflow, including after changing frontends. The receiver advertises the next
+task ID only after all events in the frame commit through passive transactions.
+Tiered streams require both lane positions and advertise their minimum.
+
+In namespace-smoke global_restore, receiver uses Go History on active and Rust
+History on standby. receiver-reverse swaps those roles and tests failback from
+version 2 to 11. Both use Go as the stream sender and disable transition history
+for the event-based path. The Go control keeps default settings. Check local
+reads with xdc-redirection disabled. A successful forwarded request alone does
+not establish replication. Compare open histories before promotion and close the
+same run on the new owner. The forward case also compares five completed events
+and directly checks the standby History service's execution, next event ID,
+status and version history.
+
+Scope is contiguous HistoryV2 batches on the active version. Unsupported frames
+stop the stream without acknowledging the failed batch. State-based replication,
+new runs, reset bases, divergent branches, partial batch overlaps, backfill,
+isolated lanes, unequal shard counts and a Rust outbound sender remain open.
+A blocked frame can delay later workflows on its shard. Namespace replication
+still needs the Go Worker.
