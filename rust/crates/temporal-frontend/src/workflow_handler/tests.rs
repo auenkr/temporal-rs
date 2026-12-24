@@ -38,7 +38,7 @@ mod start;
 mod task_queues;
 mod tasks;
 mod updates;
-mod visibility;
+pub(crate) mod visibility;
 mod workers;
 
 use super::{

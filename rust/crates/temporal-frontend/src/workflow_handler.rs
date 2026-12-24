@@ -21,7 +21,7 @@ mod start;
 mod task_queues;
 mod tasks;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod updates;
 mod versioning;
 mod visibility;
@@ -329,7 +329,7 @@ impl WorkflowHandler {
 }
 
 /// `validateExecution`.
-fn validate_execution(
+pub(crate) fn validate_execution(
     execution: Option<&WorkflowExecution>,
 ) -> Result<&WorkflowExecution, ServiceError> {
     let execution = execution.ok_or_else(errors::execution_not_set)?;

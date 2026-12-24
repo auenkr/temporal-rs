@@ -307,58 +307,73 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 
 | RPC | Status |
 |---|---|
-| RebuildMutableState | no |
+| RebuildMutableState | yes |
 | ImportWorkflowExecution | no |
-| DescribeMutableState | no |
-| DescribeHistoryHost | no |
-| GetShard | no |
-| CloseShard | no |
-| ListHistoryTasks | no |
-| RemoveTask | no |
-| GetWorkflowExecutionRawHistoryV2 | no |
-| GetWorkflowExecutionRawHistory | no |
+| DescribeMutableState | yes |
+| DescribeHistoryHost | yes |
+| GetShard | yes |
+| CloseShard | yes |
+| ListHistoryTasks | yes |
+| RemoveTask | yes |
+| GetWorkflowExecutionRawHistoryV2 | yes |
+| GetWorkflowExecutionRawHistory | yes |
 | GetReplicationMessages | no |
 | GetNamespaceReplicationMessages | no |
 | ApplyNamespaceMutation | no |
-| GetDLQReplicationMessages | no |
-| ReapplyEvents | no |
-| AddSearchAttributes | no |
-| RemoveSearchAttributes | no |
-| GetSearchAttributes | no |
-| DescribeCluster | partial |
-| ListClusters | no |
-| ListClusterMembers | no |
+| GetDLQReplicationMessages | yes |
+| ReapplyEvents | yes |
+| AddSearchAttributes | yes |
+| RemoveSearchAttributes | yes |
+| GetSearchAttributes | yes |
+| DescribeCluster | yes |
+| ListClusters | yes |
+| ListClusterMembers | yes |
 | AddOrUpdateRemoteCluster | no |
 | RemoveRemoteCluster | no |
 | GetDLQMessages | no |
 | PurgeDLQMessages | no |
 | MergeDLQMessages | no |
-| RefreshWorkflowTasks | no |
+| RefreshWorkflowTasks | yes |
 | StartAdminBatchOperation | no |
 | ResendReplicationTasks | no |
-| GetTaskQueueTasks | no |
-| DeleteWorkflowExecution | no |
+| GetTaskQueueTasks | yes |
+| DeleteWorkflowExecution | yes |
 | StreamWorkflowReplicationMessages | no |
-| GetNamespace | no |
+| GetNamespace | yes |
 | GetRemoteClusterNamespace | no |
 | ApplyRemoteClusterNamespaceRepair | no |
-| GetDLQTasks | no |
+| GetDLQTasks | yes |
 | PurgeDLQTasks | no |
 | MergeDLQTasks | no |
 | DescribeDLQJob | no |
 | CancelDLQJob | no |
-| AddTasks | no |
-| ListQueues | no |
+| AddTasks | yes |
+| ListQueues | yes |
 | DeepHealthCheck | no |
 | SyncWorkflowState | no |
-| GenerateLastHistoryReplicationTasks | no |
-| DescribeTaskQueuePartition | no |
-| ForceUnloadTaskQueuePartition | no |
-| GetTaskQueueUserData | no |
+| GenerateLastHistoryReplicationTasks | yes |
+| DescribeTaskQueuePartition | yes |
+| ForceUnloadTaskQueuePartition | yes |
+| GetTaskQueueUserData | yes |
 | MigrateSchedule | no |
-| ListExecutions | no |
-| CountExecutions | no |
+| ListExecutions | yes |
+| CountExecutions | yes |
 | CloseNamespaceRestore | no |
+
+The handlers are in `temporal-frontend/src/admin_handler.rs`. They get the hosts and the tables through the
+traits `Hosts` and `Database`, which `temporal-server/src/services/frontend/admin.rs` implements. What is not
+obvious from Go:
+
+- Search attribute methods call OperatorService of this cluster through its frontend, as Go does. So
+  they are authorized and limited twice.
+- An archetype is checked against the components that Go's frontend registers. The Rust list is
+  `COMPONENTS` in `temporal-chasm/src/type_id.rs`. Extend it when Go registers a new library.
+- GetTaskQueueTasks reads the table for fairness if `min_pass` is set, and then ignores `max_task_id`.
+- DeleteWorkflowExecution accepts a namespace ID without a name, because the namespace may be gone.
+
+`evals/cmd/evals/admin_reads.go` asks both frontends of the namespace swap fixture the same. It does not
+send CloseShard, RemoveTask, AddTasks or changes of search attributes that would succeed; only unit tests
+and the errors cover those.
 
 ### M5 integration on M3
 
@@ -408,9 +423,8 @@ selects the Rust server in production evals and does not assert interchangeabili
 The workflow table describes handler implementations. A handler marked yes can
 still require a backend that is unavailable in this binary.
 
-- AdminService exposes DescribeCluster through the same authorization chain,
-  using the live membership monitor and persisted cluster metadata. Other
-  admin methods use generated UNIMPLEMENTED defaults. OperatorService serves SQL search attribute add, remove and list.
+- AdminService has 30 of 52 methods behind the same authorization chain. The
+  others use generated UNIMPLEMENTED defaults. OperatorService serves SQL search attribute add, remove and list.
   Reflection, HTTP and internal-frontend are not registered.
 - Global namespace replication is rejected at startup. Archive destinations
   have no provider, and archived history cannot be read. CHASM worker state
@@ -437,7 +451,7 @@ and exposed the need to accept gzip on the gRPC services. The Go peer
 configuration is unchanged. The h2 override is experimental.
 
 The production path exposes Health Check/Watch, WorkflowService handlers
-listed above, and AdminService DescribeCluster. Registered handlers forward
+listed above, and part of AdminService. Registered handlers forward
 workflow start, poll, completion and history reads to the shared history
 and matching clients. Run 51504179892 exercised these methods through the
 fixture, including a Go read of the same five events after the swap. This
@@ -528,7 +542,7 @@ when the complete explicit execution list could not fit in memo.
 ### Standalone batch targets
 
 The follow-up branch wires ten more WorkflowService RPCs (81/123 explicit
-handlers). SQL count/list use FarmHash Fingerprint32 of activity.activity
+handlers); the nine after it make 90/123. Admin has 30/52. SQL count/list use FarmHash Fingerprint32 of activity.activity
 or nexusoperation.operation, with namespace-scoped CHASM queries. Map
 ActivityId and OperationId to WorkflowId, and ExecutionStatus to
 TemporalLowCardinalityKeyword01. The Go libraries use TemporalKeyword01

@@ -2894,6 +2894,7 @@ dependencies = [
  "prost-types",
  "serde",
  "serde_json",
+ "temporal-chasm",
  "temporal-common",
  "temporal-dynamicconfig",
  "temporal-namespace",

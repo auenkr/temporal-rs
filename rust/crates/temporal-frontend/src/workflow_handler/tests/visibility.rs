@@ -191,7 +191,7 @@ fn stores_with(visibility: Arc<Visibility>) -> Stores {
     }
 }
 
-pub(super) fn stores() -> Stores {
+pub(crate) fn stores() -> Stores {
     stores_with(Arc::default())
 }
 

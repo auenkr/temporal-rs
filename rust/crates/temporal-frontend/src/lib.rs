@@ -1,5 +1,6 @@
 //! The frontend service (`service/frontend`). See `doc/memory/frontend.md` for what is ported.
 
+pub mod admin_handler;
 pub mod chain;
 pub mod configs;
 mod durations;

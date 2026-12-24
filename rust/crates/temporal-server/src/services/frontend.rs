@@ -41,13 +41,10 @@ pub async fn workflow_service(
     chain: Arc<Chain>,
     workflow: WorkflowHandler,
     namespaces: Arc<NamespaceHandler>,
-) -> Box<dyn Service> {
+) -> Result<Box<dyn Service>, String> {
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
-    let admin = Arc::new(admin::Admin {
-        shared: shared.clone(),
-        stores: stores.clone(),
-    });
+    let admin = Arc::new(admin::handler(shared, stores.clone())?);
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(
         chain.clone(),
@@ -77,7 +74,7 @@ pub async fn workflow_service(
         stores,
     };
     service.set_status(ServingStatus::NotServing).await;
-    Box::new(service)
+    Ok(Box::new(service))
 }
 
 impl Frontend {

@@ -14,6 +14,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -46,7 +47,8 @@ func namespaceSmoke() (err error) {
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
 	var targets standaloneTargets
-	var rustAnswers []standaloneAnswer
+	var rustAnswers, rustAdmin []standaloneAnswer
+	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
 			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
@@ -131,11 +133,19 @@ func namespaceSmoke() (err error) {
 				if !seen[goID] || !seen[rustID] {
 					return fmt.Errorf("missing namespace in list: %v", seen)
 				}
+				// The transfer and visibility tasks of the workflow change its state after it is closed.
+				time.Sleep(2 * time.Second)
+				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
+				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
 				return err
 			}
 			if i == 2 {
-				if err := compareStandalone(targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
+					return err
+				}
+				// Two activities and one Nexus operation are described and polled.
+				if err := compareAnswers("standalone", 6, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
 					return err
 				}
 				goHistory, err := smokeHistory(ctx, client, rustName, execution)

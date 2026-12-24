@@ -15,6 +15,7 @@ prost-reflect = "0.16.5"
 prost-types = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
+temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }

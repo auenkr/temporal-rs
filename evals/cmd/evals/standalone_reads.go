@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -155,33 +156,38 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	return answers
 }
 
-func compareStandalone(goAnswers, rustAnswers []standaloneAnswer) error {
+// compareAnswers also requires that enough requests succeeded.
+func compareAnswers(kind string, minimum int, goAnswers, rustAnswers []standaloneAnswer) error {
 	byName := map[string]standaloneAnswer{}
 	for _, answer := range rustAnswers {
 		byName[answer.name] = answer
 	}
 	succeeded := 0
+	var different []error
 	for _, want := range goAnswers {
 		got, ok := byName[want.name]
 		if !ok {
 			return fmt.Errorf("%s: Rust was not asked", want.name)
 		}
 		if !proto.Equal(status.Convert(want.err).Proto(), status.Convert(got.err).Proto()) {
-			return fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.err, got.err)
+			different = append(different, fmt.Errorf("%s: Go returned error %v, Rust %v", want.name, want.err, got.err))
+			continue
 		}
 		if want.err == nil {
 			succeeded++
 			if !proto.Equal(want.resp, got.resp) {
-				return fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.resp, got.resp)
+				different = append(different, fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.resp, got.resp))
 			}
 		} else if code := status.Code(want.err); code == codes.Unavailable || code == codes.DeadlineExceeded {
 			return fmt.Errorf("%s: no real answer: %v", want.name, want.err)
 		}
 	}
-	// Two activities and one Nexus operation are described and polled.
-	if succeeded < 6 {
-		return fmt.Errorf("only %d requests succeeded", succeeded)
+	if len(different) > 0 {
+		return errors.Join(different...)
 	}
-	fmt.Printf("Go and Rust frontends answered %d standalone requests alike, %d of them without an error\n", len(goAnswers), succeeded)
+	if succeeded < minimum {
+		return fmt.Errorf("only %d %s requests succeeded", succeeded, kind)
+	}
+	fmt.Printf("Go and Rust frontends answered %d %s requests alike, %d of them without an error\n", len(goAnswers), kind, succeeded)
 	return nil
 }
