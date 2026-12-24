@@ -14,7 +14,7 @@ Strategy: replace one service at a time and test it against the remaining Go ser
 | M3 | Persistence and serialization | Each side reads what the other wrote, on every supported store | in progress: SQL stores, managers and SQL visibility done; Elasticsearch and Cassandra missing, see [persistence.md](persistence.md) |
 | M4 | Matching | Go cluster with Rust matching passes evals and Go functional tests | todo |
 | M5 | Frontend | Same, with Rust frontend | todo |
-| M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | todo |
+| M6 | History, including CHASM, HSM, queues, NDC, replication | Same, with Rust history | in progress: `temporal-server` runs History alone and with Frontend and Matching for the workflows of the eval matrix; most RPCs, commands and queues are open, see [history.md](history.md) |
 | M7 | Worker (system workflows) | Same, plus cross-replay of Go and Rust histories | todo |
 | M8 | Tools (`tdbg`, schema tools) and full matrix | All 16 Go/Rust service combinations and mixed-version multi-cluster pass; performance compared | todo |
 
