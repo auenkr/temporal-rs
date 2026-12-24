@@ -546,3 +546,21 @@ CI 51571913679 passed both `restart_matching_with_backlog` and
 Matching 51571992099 attempt 2 passed the reference comparison, Rust tests and backlog
 interop on SQLite, PostgreSQL and MySQL. The first attempt was cancelled.
 These checks do not exercise the deployment version change during continue-as-new.
+
+## Poll registration during a deployment rollback
+
+The deployment poll path in partition_routing.rs returns a queue before the build-ID
+lookup. It therefore bypassed the wait added for other user data reads. In parallel with
+a rollback write, a poll for the old version could see it as absent and register it with
+the deployment workflow. That registration can resynchronize the newer routing config.
+GetTaskQueueUserData now waits for writes and saw b_1 instead of the requested b_0.
+Go reads under the user data lock both before and after taking the registration turn.
+Rust now waits for the owner at both checks. It releases the write lock before calling
+the deployment workflow, which itself can write user data.
+
+On GitHub Actions, TestAutoUpgradeWorkflows_NoBouncingBetweenVersions passed 5/5 on
+both sides before fixes-4 (51583883258), then failed 5/5 only on Rust (51583056475).
+With the registration wait, both this test and the stale-Matching PinnedCaN test passed
+5/5 each on both sides (51584862979). The physical queue regression test publishes the
+version during a pending write and requires zero unnecessary registration calls.
+Go and Rust also passed the separate drain comparison 51571922127 attempt 2.
