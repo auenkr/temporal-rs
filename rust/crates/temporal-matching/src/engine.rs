@@ -303,7 +303,10 @@ impl Manager {
             if this.initialized().await.is_err() {
                 return;
             }
-            let scaled = this.user_data.partition_scale().map_or(0, |scale| scale.read);
+            let scaled = this
+                .user_data
+                .partition_scale()
+                .map_or(0, |scale| scale.read);
             let partitions = match scaled {
                 0 => this.config.num_read_partitions() as i32,
                 read => read,
