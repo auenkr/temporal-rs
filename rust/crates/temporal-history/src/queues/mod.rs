@@ -6,23 +6,31 @@
 //! [`convert`].
 
 pub mod convert;
+mod error;
 mod executable;
 mod grouper;
 mod iterator;
 mod monitor;
+mod rescheduler;
+mod scheduler;
 mod scope;
 mod slice;
 #[cfg(test)]
 pub(crate) mod testing;
+mod throttle;
 
 use std::sync::Arc;
 
+pub use error::TaskError;
 pub use executable::{Executable, ExecutableFactory};
 pub use grouper::{GroupKey, Grouper};
 pub use iterator::{Iterator, Page, TaskSource};
 pub use monitor::{Alert, AlertType, Monitor, MonitorOptions, WATERMARK_PRECISION};
+pub use rescheduler::Rescheduler;
+pub use scheduler::{ChannelKey, QueueScheduler};
 pub use scope::{Range, Scope};
 pub use slice::{Slice, SliceContext, SliceId};
+pub use throttle::{Admission, ThrottleKey, ThrottleState, is_controller_input};
 
 /// A dynamic configuration value, read each time it is needed.
 pub type Property<T> = Arc<dyn Fn() -> T + Send + Sync>;

@@ -1,6 +1,7 @@
 //! Helpers for the tests of this module.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -9,12 +10,13 @@ use temporal_common::metrics::Handler;
 use temporal_proto::temporal::server::api::persistence::v1::StateMachineTaskInfo;
 
 use super::{
-    Executable, ExecutableFactory, Grouper, Monitor, MonitorOptions, Page, Property, Range,
-    SliceContext, TaskSource,
+    Executable, ExecutableFactory, Grouper, Monitor, MonitorOptions, Page, Property,
+    QueueScheduler, Range, SliceContext, TaskError, TaskSource,
 };
 use crate::error::Result;
+use crate::scheduler::{self, Priority, Scheduler};
 use crate::tasks::{CategoryType, Key, Task, TaskKind, TaskState, WorkflowKey};
-use crate::time::EPOCH;
+use crate::time::{EPOCH, Time};
 
 pub fn key(id: i64) -> Key {
     Key::immediate(id)
@@ -80,20 +82,62 @@ impl TaskSource for Pages {
 
 pub struct TestExecutable {
     task: Task,
+    priority: Priority,
     state: Mutex<TaskState>,
+    scheduled_time: Mutex<Time>,
+    throttle_admitted: AtomicBool,
 }
 
 impl TestExecutable {
     pub fn new(task: Task) -> Arc<Self> {
+        Self::with_priority(task, Priority::High)
+    }
+
+    pub fn with_priority(task: Task, priority: Priority) -> Arc<Self> {
         Arc::new(Self {
             task,
+            priority,
             state: Mutex::new(TaskState::Pending),
+            scheduled_time: Mutex::new(EPOCH),
+            throttle_admitted: AtomicBool::new(false),
         })
     }
 
     pub fn set_state(&self, state: TaskState) {
         *self.state.lock().unwrap() = state;
     }
+
+    pub fn throttle_admitted(&self) -> bool {
+        self.throttle_admitted.load(Ordering::SeqCst)
+    }
+}
+
+/// Always succeeds.
+#[async_trait]
+impl scheduler::Task for TestExecutable {
+    type Error = TaskError;
+
+    async fn execute(&self) -> Result<(), TaskError> {
+        Ok(())
+    }
+
+    fn handle_error(&self, err: TaskError) -> Result<(), TaskError> {
+        Err(err)
+    }
+
+    fn abort(&self) {
+        self.set_state(TaskState::Aborted);
+    }
+
+    fn ack(&self) {
+        self.set_state(TaskState::Acked);
+    }
+
+    fn nack(&self, _: TaskError) {
+        self.set_state(TaskState::Nacked);
+    }
+
+    fn reschedule(&self) {}
 }
 
 impl Executable for TestExecutable {
@@ -108,7 +152,74 @@ impl Executable for TestExecutable {
     fn cancel(&self) {
         self.set_state(TaskState::Cancelled);
     }
+
+    fn attempt(&self) -> i64 {
+        1
+    }
+
+    fn priority(&self) -> Priority {
+        self.priority
+    }
+
+    fn scheduled_time(&self) -> Time {
+        *self.scheduled_time.lock().unwrap()
+    }
+
+    fn set_scheduled_time(&self, time: Time) {
+        *self.scheduled_time.lock().unwrap() = time;
+    }
+
+    fn set_throttle_admitted(&self, admitted: bool) {
+        self.throttle_admitted.store(admitted, Ordering::SeqCst);
+    }
 }
+
+/// Keeps the tasks it accepts.
+pub struct TestQueueScheduler {
+    submitted: Mutex<Vec<Arc<dyn Executable>>>,
+    room: Mutex<usize>,
+}
+
+impl TestQueueScheduler {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            submitted: Mutex::default(),
+            room: Mutex::new(usize::MAX),
+        })
+    }
+
+    /// Accepts this many more tasks.
+    pub fn accept(&self, count: usize) {
+        *self.room.lock().unwrap() = count;
+    }
+
+    pub fn submitted(&self) -> Vec<Arc<dyn Executable>> {
+        self.submitted.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Scheduler<dyn Executable> for TestQueueScheduler {
+    fn start(&self) {}
+
+    async fn stop(&self) {}
+
+    async fn submit(&self, task: Arc<dyn Executable>) {
+        self.submitted.lock().unwrap().push(task);
+    }
+
+    fn try_submit(&self, task: Arc<dyn Executable>) -> bool {
+        let mut room = self.room.lock().unwrap();
+        if *room == 0 {
+            return false;
+        }
+        *room -= 1;
+        self.submitted.lock().unwrap().push(task);
+        true
+    }
+}
+
+impl QueueScheduler for TestQueueScheduler {}
 
 struct TestFactory;
 

@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use temporal_common::metrics::{CounterDef, Handler, defs};
+use temporal_common::metrics::{CounterDef, GaugeDef, Handler, defs};
 use temporal_common::quotas::RateLimiter;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -133,7 +133,7 @@ impl Pool {
                 let state = lock(&self.state);
                 (state.buffer.len(), state.workers)
             };
-            let record = |metric, value| self.metrics.gauge(metric).record(value);
+            let record = |metric: GaugeDef, value| metric.with(&self.metrics).record(value);
             record(
                 defs::DYNAMIC_WORKER_POOL_SCHEDULER_BUFFER_SIZE,
                 buffered as f64,
@@ -146,7 +146,7 @@ impl Pool {
     }
 
     fn count(&self, metric: CounterDef) {
-        self.metrics.counter(metric).record(1);
+        metric.with(&self.metrics).record(1);
     }
 }
 
@@ -171,8 +171,8 @@ impl<T: Task + ?Sized> Runnable for RateLimitedTask<T> {
             task.abort();
             return;
         }
-        self.metrics
-            .timer(defs::RATE_LIMITED_TASK_RUNNABLE_WAIT_TIME)
+        defs::RATE_LIMITED_TASK_RUNNABLE_WAIT_TIME
+            .with(&self.metrics)
             .record(start.elapsed().into());
         let result = match task.execute().await {
             Ok(()) => Ok(()),

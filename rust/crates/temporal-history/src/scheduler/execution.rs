@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use temporal_common::clock::TimeSource;
-use temporal_common::metrics::{Handler, defs};
+use temporal_common::metrics::{CounterDef, Handler, TimerDef, defs};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -145,9 +145,9 @@ where
     /// Runs the tasks of one queue until it is empty.
     async fn work(self: Arc<Self>, key: K) {
         while let Some((task, submitted)) = self.pop(&key) {
-            let record = |metric| {
+            let record = |metric: TimerDef| {
                 let elapsed = sub(self.time.now(), submitted);
-                self.metrics.timer(metric).record(elapsed);
+                metric.with(&self.metrics).record(elapsed);
             };
             record(defs::EXECUTION_QUEUE_SCHEDULER_QUEUE_WAIT_TIME);
             match run(&*task, &self.stopped).await {
@@ -199,13 +199,13 @@ where
         state.sweeping
     }
 
-    fn count(&self, metric: temporal_common::metrics::CounterDef) {
-        self.metrics.counter(metric).record(1);
+    fn count(&self, metric: CounterDef) {
+        metric.with(&self.metrics).record(1);
     }
 
     fn record_queue_count(&self, state: &State<T, K>) {
-        self.metrics
-            .gauge(defs::EXECUTION_QUEUE_SCHEDULER_QUEUE_COUNT)
+        defs::EXECUTION_QUEUE_SCHEDULER_QUEUE_COUNT
+            .with(&self.metrics)
             .record(state.by_key.len() as f64);
     }
 }

@@ -1,0 +1,169 @@
+//! Errors of task executors.
+
+use temporal_chasm::transition_history::StalenessError;
+use temporal_common::error::{ErrorKind, ServiceError};
+use temporal_proto::temporal::api::errordetails::v1::ResourceExhaustedFailure;
+use thiserror::Error;
+
+use crate::error::Error;
+
+/// What an executor returns for a task that is not done. How the queue goes on depends on it: some
+/// errors end the task, others delay the next attempt or put it into the dead letter queue.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum TaskError {
+    #[error(transparent)]
+    History(#[from] Error),
+    /// A standby task waited too long. This ends it (`consts.ErrTaskDiscarded`).
+    #[error("passive task pending for too long")]
+    Discarded,
+    /// The task belongs to an old version of the workflow. This ends it.
+    #[error("task discarded due to version mismatch")]
+    VersionMismatch,
+    /// A standby task has to wait until the active cluster did its work (`consts.ErrTaskRetry`).
+    #[error("passive task should retry due to condition in mutable state is not met")]
+    Retry,
+    #[error("a task which this task depends on has not been completed yet")]
+    DependencyNotCompleted,
+    /// Retrying does not help (`MaybeTerminalTaskError`).
+    #[error("{0}")]
+    Terminal(String),
+    /// The circuit breaker of the destination counts this. The rest of the queue sees the source.
+    #[error("destination down: {message}\n{source}")]
+    DestinationDown {
+        message: String,
+        source: Box<TaskError>,
+    },
+    /// The next attempt writes the task to the dead letter queue (`ErrTerminalTaskFailure`).
+    #[error("original task failed and this task is now to send the original to the DLQ: {0}")]
+    GivenUp(String),
+    /// Writing to the dead letter queue failed.
+    #[error("{0}")]
+    DeadLetter(String),
+}
+
+impl From<ServiceError> for TaskError {
+    fn from(err: ServiceError) -> Self {
+        Self::History(err.into())
+    }
+}
+
+impl TaskError {
+    pub fn destination_down(message: impl Into<String>, source: impl Into<Self>) -> Self {
+        Self::DestinationDown {
+            message: message.into(),
+            source: Box::new(source.into()),
+        }
+    }
+
+    pub fn service(&self) -> Option<&ServiceError> {
+        match self {
+            Self::History(Error::Service(err)) => Some(err),
+            Self::DestinationDown { source, .. } => source.service(),
+            _ => None,
+        }
+    }
+
+    pub fn resource_exhausted(&self) -> Option<&ResourceExhaustedFailure> {
+        match self.service()?.kind() {
+            ErrorKind::ResourceExhausted(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    pub fn is_busy_workflow(&self) -> bool {
+        use temporal_proto::temporal::api::enums::v1::ResourceExhaustedCause as Cause;
+        self.resource_exhausted()
+            .is_some_and(|detail| detail.cause() == Cause::BusyWorkflow)
+    }
+
+    pub fn is_internal(&self) -> bool {
+        match self {
+            Self::History(Error::Stale(StalenessError::EmptyHistory)) => true,
+            _ => matches!(self.service().map(ServiceError::kind), Some(ErrorKind::Internal)),
+        }
+    }
+
+    pub fn is_namespace_handover(&self) -> bool {
+        self.service()
+            .is_some_and(ServiceError::is_namespace_handover)
+    }
+
+    /// Whether another attempt cannot succeed. Internal errors are not included.
+    pub fn is_terminal(&self) -> bool {
+        match self {
+            Self::Terminal(_)
+            | Self::History(Error::Stale(StalenessError::StaleState(_)) | Error::Deserialization(_)) => {
+                true
+            }
+            Self::DestinationDown { source, .. } => source.is_terminal(),
+            _ => matches!(self.service().map(ServiceError::kind), Some(ErrorKind::DataLoss)),
+        }
+    }
+
+    /// The type of the error in Go, for metrics and logs.
+    pub fn go_type_name(&self) -> String {
+        let name = match self {
+            Self::History(Error::Service(err)) => {
+                let kind = format!("{:?}", err.kind());
+                let name = kind.split('(').next().unwrap_or_default();
+                match err.kind() {
+                    ErrorKind::Unknown => "errors.errorString",
+                    ErrorKind::Grpc(_) => "status.Error",
+                    _ => return format!("serviceerror.{name}"),
+                }
+            }
+            Self::History(Error::Stale(StalenessError::EmptyHistory)) => "serviceerror.Internal",
+            Self::History(Error::Stale(StalenessError::StaleState(_))) => "consts.staleStateError",
+            Self::History(Error::Stale(StalenessError::StaleReference(_))) => {
+                "serviceerror.NotFound"
+            }
+            Self::History(Error::Deserialization(_)) => "serialization.DeserializationError",
+            Self::History(Error::ObsoleteDispatchBuildId(_)) => {
+                "serviceerror.ObsoleteDispatchBuildId"
+            }
+            // Go has no such errors.
+            Self::History(Error::NamespaceNotLoaded(_)) => "NamespaceNotLoaded",
+            Self::History(Error::NotPorted(_)) => "NotPorted",
+            Self::Terminal(_) => "queues.terminalTaskError",
+            Self::DestinationDown { .. } => "errors.DestinationDownError",
+            Self::Discarded
+            | Self::VersionMismatch
+            | Self::Retry
+            | Self::DependencyNotCompleted => "errors.errorString",
+            Self::GivenUp(_) | Self::DeadLetter(_) => "fmt.wrapError",
+        };
+        name.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use temporal_proto::temporal::api::enums::v1::{
+        ResourceExhaustedCause, ResourceExhaustedScope,
+    };
+
+    use super::*;
+
+    #[test]
+    fn classification() {
+        let internal: TaskError = ServiceError::internal("x").into();
+        assert!(internal.is_internal() && !internal.is_terminal());
+        assert_eq!(internal.go_type_name(), "serviceerror.Internal");
+        let lost: TaskError = ServiceError::data_loss("x").into();
+        assert!(lost.is_terminal() && !lost.is_internal());
+        let stale: TaskError = Error::from(StalenessError::StaleState("x".into())).into();
+        assert!(stale.is_terminal());
+        let busy: TaskError = ServiceError::resource_exhausted(
+            ResourceExhaustedCause::BusyWorkflow,
+            ResourceExhaustedScope::Namespace,
+            "x",
+        )
+        .into();
+        assert!(busy.is_busy_workflow());
+        assert_eq!(busy.go_type_name(), "serviceerror.ResourceExhausted");
+        let down = TaskError::destination_down("down", busy);
+        assert!(down.is_busy_workflow());
+        assert_eq!(down.to_string(), "destination down: down\nx");
+        assert!(TaskError::from(ServiceError::namespace_handover()).is_namespace_handover());
+    }
+}

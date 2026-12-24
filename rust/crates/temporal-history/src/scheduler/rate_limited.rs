@@ -46,7 +46,7 @@ impl<T: Task + ?Sized> RateLimitedScheduler<T> {
             request: Box::new(request),
             tags: Box::new(tags),
             options,
-            throttled: metrics.counter(defs::TASK_SCHEDULER_THROTTLED),
+            throttled: defs::TASK_SCHEDULER_THROTTLED.with(metrics),
         }
     }
 
