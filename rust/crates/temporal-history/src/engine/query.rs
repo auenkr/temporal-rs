@@ -41,7 +41,7 @@ fn response(namespace:String,key:&WorkflowKey,result:matching::QueryWorkflowResp
     api::QueryWorkflowResponse {response:Some(workflow::QueryWorkflowResponse{
         query_result:result.query_result,query_rejected:result.query_rejected,
         link:Some(Link{variant:Some(link::Variant::Workflow(link::Workflow{
-            namespace,workflow_id:key.workflow_id.clone(),run_id:key.run_id.clone(),reason:reason.into(),..Default::default()
+            namespace,workflow_id:key.workflow_id.clone(),run_id:key.run_id.clone(),reason:reason.into()
         }))}),
     })}
 }
@@ -131,7 +131,7 @@ impl WorkflowApi {
                     Err(e)=>return Err(e.into()),
                 }
                 if running {
-                    let reset=api::ResetStickyTaskQueueRequest{namespace_id:key.namespace_id.clone(),execution:dispatch_request.query_request.as_ref().and_then(|r|r.execution.clone()),..Default::default()};
+                    let reset=api::ResetStickyTaskQueueRequest{namespace_id:key.namespace_id.clone(),execution:dispatch_request.query_request.as_ref().and_then(|r|r.execution.clone())};
                     if let Err(e)=self.reset_sticky_task_queue(reset).await && !matches!(&e,Error::Service(s) if s.code()==Code::NotFound) {return Err(e);}
                 }
             }

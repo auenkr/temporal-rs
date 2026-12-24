@@ -127,7 +127,7 @@ impl WorkflowApi {
                 Some(state.transient_workflow_task_info(&task, &poll.identity));
         }
         let events = super::updates::loader(shard.as_ref());
-        let (_, updates) = super::updates::registry(&mut lease, shard.as_ref(), &events);
+        let (_, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
         response.messages = updates.send(replay || task.attempt > 1, task.started_event_id);
         lease.release()?;
         let mut read = ReadHistoryBranchRequest {
@@ -203,7 +203,7 @@ impl WorkflowApi {
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
         let events = super::updates::loader(shard.as_ref());
-        let (state, updates) = super::updates::registry(&mut lease, shard.as_ref(), &events);
+        let (state, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
         let mut effects = WriteEffects::default();
         let mut messages = request.messages;
         let mut write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
@@ -267,6 +267,18 @@ impl WorkflowApi {
             super::updates::process(state, updates, &events, &mut effects, message).await?;
         }
         updates.reject_unprocessed(&mut effects.0);
+        use crate::workflow::update::AbortReason;
+        let closing = if state.is_running() {
+            None
+        } else {
+            // Accepted updates always belong to this run, even on continuation.
+            updates.abort_accepted(AbortReason::WorkflowCompleted, &mut effects.0);
+            Some(if matches!(&write, Write::ContinueAsNew(_)) {
+                AbortReason::WorkflowContinuing
+            } else {
+                AbortReason::WorkflowCompleted
+            })
+        };
         if state.is_running() && (buffered || updates.has_outgoing_messages(false)) && !state.has_pending_workflow_task() {
             state.add_workflow_task_scheduled(false, temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal)?;
         }
@@ -279,6 +291,10 @@ impl WorkflowApi {
                 effects,
             )
             .await?;
+        if let Some(reason) = closing {
+            let (_, updates) = self.update_registry(&mut committed, shard.as_ref(), &events);
+            updates.abort(reason);
+        }
         let state=committed.state().expect("persisted workflow task");
         super::query::complete(state.query_registry(),request.query_results,state.has_pending_workflow_task());
         committed.release()?;

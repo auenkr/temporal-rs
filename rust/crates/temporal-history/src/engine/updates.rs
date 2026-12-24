@@ -9,14 +9,10 @@ use temporal_proto::temporal::api::update::v1::UpdateRef;
 use temporal_proto::temporal::api::workflowservice::v1 as public;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 
-const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+use temporal_dynamicconfig::keys;
 
 pub(super) fn loader(shard: &dyn ShardContext) -> EventLoader {
     EventLoader { cache: shard.event_cache().clone(), shard_id: shard.shard_id(), shard_uuid: shard.owner().to_owned() }
-}
-
-pub(super) fn registry<'a>(lease: &'a mut Lease, shard: &dyn ShardContext, events: &EventLoader) -> (&'a mut MutableState, &'a Registry) {
-    lease.with_updates(events, shard.services().metrics.clone(), Box::new(Limits::default)).expect("loaded")
 }
 
 pub(super) async fn process(state: &mut MutableState, registry: &Registry, events: &EventLoader, effects: &mut WriteEffects, message: &Message) -> Result<()> {
@@ -28,6 +24,17 @@ pub(super) async fn process(state: &mut MutableState, registry: &Registry, event
 }
 
 impl WorkflowApi {
+    pub(super) fn update_registry<'a>(&self, lease: &'a mut Lease, shard: &dyn ShardContext, events: &EventLoader) -> (&'a mut MutableState, &'a Registry) {
+        let namespace = lease.state().expect("loaded").namespace().name().to_owned();
+        let config = self.dynamic.clone();
+        lease.with_updates(events, shard.services().metrics.clone(), Box::new(move || Limits {
+            total: keys::WORKFLOW_EXECUTION_MAX_TOTAL_UPDATES.get(&config).value(&namespace),
+            in_flight: keys::WORKFLOW_EXECUTION_MAX_IN_FLIGHT_UPDATES.get(&config).value(&namespace),
+            in_flight_size: keys::WORKFLOW_EXECUTION_MAX_IN_FLIGHT_UPDATE_PAYLOADS.get(&config).value(&namespace),
+            suggest_continue_as_new: keys::WORKFLOW_EXECUTION_MAX_TOTAL_UPDATES_SUGGEST_CONTINUE_AS_NEW_THRESHOLD.get(&config).value(&namespace),
+        })).expect("loaded")
+    }
+
     pub async fn update_workflow_execution(&self, req: api::UpdateWorkflowExecutionRequest) -> Result<api::UpdateWorkflowExecutionResponse> {
         let input = req.request.ok_or_else(|| Error::invalid_argument("missing update request"))?;
         let key = key(req.namespace_id, input.workflow_execution)?;
@@ -40,7 +47,8 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.request_lease(&shard, key).await?;
         let events = loader(shard.as_ref());
-        let (state, registry) = registry(&mut lease, shard.as_ref(), &events);
+        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL.get(&self.dynamic).value(state.namespace().name()).to_std();
         if !input.first_execution_run_id.is_empty() && input.first_execution_run_id != state.execution_info().first_execution_run_id {
             return Err(Error::not_found("Workflow execution not found"));
         }
@@ -61,7 +69,7 @@ impl WorkflowApi {
             }
         }
         lease.release()?;
-        let status = update.wait_lifecycle_stage(stage, WAIT, None).await?;
+        let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
         Ok(api::UpdateWorkflowExecutionResponse {
             response: Some(public::UpdateWorkflowExecutionResponse {
                 update_ref: Some(reference), stage: status.stage as i32, outcome: status.outcome,
@@ -79,13 +87,14 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.request_lease(&shard, key).await?;
         let events = loader(shard.as_ref());
-        let (state, registry) = registry(&mut lease, shard.as_ref(), &events);
+        let (state, registry) = self.update_registry(&mut lease, shard.as_ref(), &events);
+        let timeout = keys::HISTORY_LONG_POLL_EXPIRATION_INTERVAL.get(&self.dynamic).value(state.namespace().name()).to_std();
         let run = state.workflow_key();
         reference.workflow_execution = Some(WorkflowExecution { workflow_id: run.workflow_id, run_id: run.run_id });
         let update = registry.find(&StoredUpdates { state, events: &events }, &reference.update_id).await;
         lease.release()?;
         let update = update.ok_or_else(|| Error::not_found("Update not found"))?;
-        let status = update.wait_lifecycle_stage(stage, WAIT, None).await?;
+        let status = update.wait_lifecycle_stage(stage, timeout, None).await?;
         Ok(api::PollWorkflowExecutionUpdateResponse {
             response: Some(public::PollWorkflowExecutionUpdateResponse {
                 update_ref: Some(reference), stage: status.stage as i32, outcome: status.outcome,

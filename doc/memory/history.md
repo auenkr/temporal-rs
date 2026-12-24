@@ -805,3 +805,11 @@ offset 1 verified at delivery, and five ordered events reread after Go close.
 The fake shard store must apply row mutations on writes. Otherwise a duplicate
 activity completion evicts the lease and the next transfer reads the initial
 snapshot, as seen in job 159225559310.
+
+Update comparison 51524800306 job 159236845147 on 2091d9f3 passed three
+iterations in each selection. Duplicate ID returned 2, a distinct ID
+returned 4, the validator rejected negative input, and closed-run polling
+returned 2. Each history contained two acceptance/completion pairs.
+Go reads history.longPollExpirationInterval and the four update limits by
+namespace. Abort accepted updates through transaction effects on close,
+then notify remaining waiters after commit, distinguishing continuation.

@@ -32,6 +32,7 @@ use crate::workflow::mutable_state::{
 pub struct WorkflowApi {
     shard: Weak<dyn ShardContext>,
     cache: Cache,
+    dynamic: Arc<temporal_dynamicconfig::Collection>,
     settings: Box<dyn Fn(&str) -> Settings + Send + Sync>,
 }
 
@@ -63,11 +64,13 @@ impl WorkflowApi {
     pub fn new(
         shard: &Arc<dyn ShardContext>,
         cache: Cache,
+        dynamic: Arc<temporal_dynamicconfig::Collection>,
         settings: impl Fn(&str) -> Settings + Send + Sync + 'static,
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
             cache,
+            dynamic,
             settings: Box::new(settings),
         }
     }

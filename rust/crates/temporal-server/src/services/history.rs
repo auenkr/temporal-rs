@@ -131,6 +131,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let (workers, queues) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
+    let update_config = shared.dynamic_config.clone();
     let factory = WorkflowEngineFactory {
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -146,7 +147,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
             let on_start = on_start.clone();
-            WorkflowApi::new(shard, cache, move |id| {
+            WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
                 temporal_history::workflow::mutable_state::Settings {
