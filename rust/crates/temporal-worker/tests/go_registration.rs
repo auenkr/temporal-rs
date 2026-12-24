@@ -48,7 +48,7 @@ fn compare_go_registration() {
             .as_ref()
             .unwrap()
             .payloads[0];
-        let args = WorkerDeploymentVersionWorkflowArgs::decode(payload.data.as_slice()).unwrap();
+        let args = WorkerDeploymentVersionWorkflowArgs::decode(&payload.data[..]).unwrap();
         let created = args
             .version_state
             .unwrap()

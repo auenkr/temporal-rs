@@ -75,17 +75,20 @@ pub async fn manual_trigger(
         queue.starts_with("eval-schedule-handoff-"),
         "requires dedicated evaluation queue"
     );
-    let task = client
-        .poll_workflow_task_queue(PollWorkflowTaskQueueRequest {
-            namespace: namespace.clone(),
-            identity: IDENTITY.into(),
-            task_queue: Some(TaskQueue {
-                name: queue,
-                kind: TaskQueueKind::Normal as i32,
-                ..Default::default()
-            }),
+    let mut poll = tonic::Request::new(PollWorkflowTaskQueueRequest {
+        namespace: namespace.clone(),
+        identity: IDENTITY.into(),
+        task_queue: Some(TaskQueue {
+            name: queue,
+            kind: TaskQueueKind::Normal as i32,
             ..Default::default()
-        })
+        }),
+        ..Default::default()
+    });
+    // The frontend refuses a long poll without a deadline.
+    poll.set_timeout(std::time::Duration::from_secs(70));
+    let task = client
+        .poll_workflow_task_queue(poll)
         .await?
         .into_inner();
     ensure!(
