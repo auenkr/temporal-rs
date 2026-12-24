@@ -191,27 +191,11 @@ pub fn interceptor_chain(
     remote: Arc<dyn RemoteFrontends>,
 ) -> Result<Arc<Chain>, String> {
     let config = &shared.dynamic_config;
-    let auth = &shared.config.global.authorization;
-    let expose = keys::EXPOSE_AUTHORIZER_ERRORS.get(config);
-    let cross = keys::ENABLE_CROSS_NAMESPACE_COMMANDS.get(config);
-    let principal = keys::ENABLE_PRINCIPAL_HEADER.get(config);
-    let registry = shared.namespaces.clone();
     let resolver = shared
         .monitor
         .resolver(shared.name)
         .map_err(|e| e.to_string())?;
-    let gate = Gate {
-        claim_mapper: shared.claim_mapper.clone(),
-        authorizer: shared.authorizer.clone(),
-        metrics: shared.metrics.clone(),
-        namespace_exists: Arc::new(move |name| registry.cached(Lookup::Name(name)).is_some()),
-        audience: auth.audience.clone(),
-        auth_header: auth.auth_header_name.clone(),
-        auth_extra_header: auth.auth_extra_header_name.clone(),
-        expose_authorizer_errors: Arc::new(move || expose.get()),
-        enable_cross_namespace_commands: Arc::new(move || cross.get()),
-        enable_principal_header: Arc::new(move |name| principal.value(name)),
-    };
+    let gate = authorization_gate(shared);
     Chain::new(Options {
         config: config.clone(),
         registry: shared.namespaces.clone(),
@@ -269,3 +253,23 @@ mod production;
 pub use production::build;
 mod workflows;
 pub use workflows::workflow_handler;
+fn authorization_gate(shared: &Shared) -> Gate {
+    let config = &shared.dynamic_config;
+    let auth = &shared.config.global.authorization;
+    let expose = keys::EXPOSE_AUTHORIZER_ERRORS.get(config);
+    let cross = keys::ENABLE_CROSS_NAMESPACE_COMMANDS.get(config);
+    let principal = keys::ENABLE_PRINCIPAL_HEADER.get(config);
+    let registry = shared.namespaces.clone();
+    Gate {
+        claim_mapper: shared.claim_mapper.clone(),
+        authorizer: shared.authorizer.clone(),
+        metrics: shared.metrics.clone(),
+        namespace_exists: Arc::new(move |name| registry.cached(Lookup::Name(name)).is_some()),
+        audience: auth.audience.clone(),
+        auth_header: auth.auth_header_name.clone(),
+        auth_extra_header: auth.auth_extra_header_name.clone(),
+        expose_authorizer_errors: Arc::new(move || expose.get()),
+        enable_cross_namespace_commands: Arc::new(move || cross.get()),
+        enable_principal_header: Arc::new(move |name| principal.value(name)),
+    }
+}
