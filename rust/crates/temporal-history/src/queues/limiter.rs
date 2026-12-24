@@ -51,7 +51,12 @@ where
     };
     // Rust History cannot yet host the CHASM concurrency service. Preserve
     // the task for redrive even when ordinary terminal errors are dropped.
-    if errors.iter().any(|error| matches!(error.service().map(ServiceError::kind), Some(ErrorKind::Unimplemented))) {
+    if errors.iter().any(|error| {
+        matches!(
+            error.service().map(ServiceError::kind),
+            Some(ErrorKind::Unimplemented)
+        )
+    }) {
         return Err(crate::error::Error::NotPorted("ConcurrencyService.Batch").into());
     }
     if errors.len() == 1 {
@@ -113,7 +118,9 @@ mod tests {
         };
         let error = release_limiters("ns", &[limiter], |_| async {
             Err(ServiceError::unimplemented("unknown service"))
-        }).await.unwrap_err();
+        })
+        .await
+        .unwrap_err();
         assert!(error.is_not_ported());
     }
 }
