@@ -393,6 +393,40 @@ task into the backlog. After any other error the caller gets that error, and His
 Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
 stored without trying pollers.
 
+## Settings that change while a partition is loaded
+
+Like Go, a loaded partition subscribes to the two admin dispatch rates and the number of read partitions
+(`RateLimits::follow`) and to `matching.enableFairness` (`Manager::follow_settings`). When its fairness
+changes, it is unloaded, so that the next load uses the other tables and drains the old ones. Rust used to
+read these values only when it loaded the partition. Go's functional tests found it
+(`TestFairnessSuite/TestMigration_*`).
+
+## Found by Go's functional tests
+
+Differences from Go that no unit test, reference case or eval had shown:
+
+- Poller IDs are not unique. The sticky poll of a single-session worker is forwarded to the normal queue
+  with its poller ID, so one host can have two polls with the same ID. Go's map then keeps the later one.
+  Rust refused the second as a duplicate, so no single-session worker could be acquired.
+  `OutstandingPolls` now holds all of them, and a cancellation ends all.
+- A Nexus task is routed with the directive `UseAssignmentRules`. Without a directive it only reached
+  unversioned workers.
+- A task in the backlog of a build ID (assignment rules) is assigned to that build ID, whatever its stored
+  directive says (`info_in_backlog`). Otherwise it is assigned again and may go to a newer build.
+- A pinned activity can wait in the unversioned backlog because no worker of its version had polled for
+  activities. Once one has, the task moves to the backlog of the version (`Manager::add_spooled_task`).
+- Queries of workflows pinned to a drained version without pollers fail at once on the root partition
+  (`check_query_answerable`).
+
+## Requests end with their client
+
+tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the
+request, unlike Go, where the context of the request is canceled. After a Frontend stopped, a poll that had
+been forwarded to the root stayed there until its deadline and swallowed the next task: the workflow only
+went on after the workflow task timeout of 10 s. `restart_history` in the evals took 15.4 s instead of 5.4 s
+in about half of the runs, right after `restart_frontend`. `Incoming` in `handler.rs` now cancels the
+`CallContext` when the handler ends or is dropped. Other services need the same for work they spawn.
+
 ## The way of requests to the handler
 
 `temporal_rpc::inbound` does what Go's unary interceptors do for History and Matching, in the same

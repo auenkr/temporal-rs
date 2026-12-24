@@ -62,6 +62,7 @@ impl Engine {
         loop {
             // A forwarded query waits longer than other tasks, so a version chosen from old user
             // data would hold it up. Each partition chooses again.
+            manager.check_query_answerable(&info)?;
             let route = manager.route(&info, None)?;
             let queue = manager.physical(route.queues.dispatch).await?;
             let (mut task, reply) = Task::query(wait.id(), r.clone(), created);
