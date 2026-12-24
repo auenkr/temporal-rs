@@ -372,37 +372,61 @@ async fn reset_refreshes_name_only_transfers_with_the_resolved_namespace() {
     let (mut original, _) = run_after_first_task();
     let (_, mut batches) = write(&mut original);
     batches.push(vec![
-        event(5, StartChildWorkflowExecutionInitiatedEventAttributes {
-            namespace: "target".into(),
-            workflow_id: "child".into(),
-            ..Default::default()
-        }),
-        event(6, RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
-            namespace: "target".into(),
-            workflow_execution: Some(execution()),
-            ..Default::default()
-        }),
-        event(7, SignalExternalWorkflowExecutionInitiatedEventAttributes {
-            namespace: "target".into(),
-            workflow_execution: Some(execution()),
-            ..Default::default()
-        }),
+        event(
+            5,
+            StartChildWorkflowExecutionInitiatedEventAttributes {
+                namespace: "target".into(),
+                workflow_id: "child".into(),
+                ..Default::default()
+            },
+        ),
+        event(
+            6,
+            RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                namespace: "target".into(),
+                workflow_execution: Some(execution()),
+                ..Default::default()
+            },
+        ),
+        event(
+            7,
+            SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                namespace: "target".into(),
+                workflow_execution: Some(execution()),
+                ..Default::default()
+            },
+        ),
     ]);
     let mut detail = namespace_detail();
     let info = detail.info.as_mut().unwrap();
     info.id = "target-id".into();
     info.name = "target".into();
     let mut state = empty_run();
-    state.provide_namespace(NamespaceKey::Name("target".into()), Ok(Arc::new(Namespace::new(detail, false, 0)))).unwrap();
+    state
+        .provide_namespace(
+            NamespaceKey::Name("target".into()),
+            Ok(Arc::new(Namespace::new(detail, false, 0))),
+        )
+        .unwrap();
     let events = loader(batches.clone(), Vec::new());
-    state.apply_events("request", batches, NewRun::default()).unwrap();
-    state.finish_replay(vec![1], version_history::item(7, 0), 1, &events).await.unwrap();
+    state
+        .apply_events("request", batches, NewRun::default())
+        .unwrap();
+    state
+        .finish_replay(vec![1], version_history::item(7, 0), 1, &events)
+        .await
+        .unwrap();
     let transfer = kinds(state.insert_tasks(), Category::TRANSFER);
     let mut ids = Vec::new();
     for task in transfer {
         match task {
-            TaskKind::StartChildExecution { target_namespace_id, .. } => ids.push(target_namespace_id),
-            TaskKind::CancelExecution { target, .. } | TaskKind::SignalExecution { target, .. } => ids.push(target.namespace_id),
+            TaskKind::StartChildExecution {
+                target_namespace_id,
+                ..
+            } => ids.push(target_namespace_id),
+            TaskKind::CancelExecution { target, .. } | TaskKind::SignalExecution { target, .. } => {
+                ids.push(target.namespace_id)
+            }
             _ => {}
         }
     }

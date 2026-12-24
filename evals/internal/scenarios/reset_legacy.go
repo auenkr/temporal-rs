@@ -65,7 +65,7 @@ func legacyResetBatch(ctx context.Context, run string, node int64, namespace str
 	if err != nil {
 		return err
 	}
-	updated, err := query("UPDATE history_node SET data=decode(:'new','hex')" + where +
+	updated, err := query("UPDATE history_node SET data=decode(:'new','hex')"+where+
 		" AND data=decode(:'old','hex') RETURNING node_id", "-v", "old="+old, "-v", "new="+hex.EncodeToString(data))
 	if err != nil {
 		return err
