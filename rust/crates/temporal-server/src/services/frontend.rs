@@ -14,6 +14,8 @@ use temporal_membership::ServiceName;
 use temporal_namespace::{Lookup, archival::ArchivalMetadata};
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
+use temporal_frontend::operator::Operator;
+use temporal_proto::temporal::api::operatorservice::v1::operator_service_server::OperatorServiceServer;
 use tonic::codec::CompressionEncoding;
 use tonic::service::Routes;
 use tonic_health::{
@@ -40,18 +42,29 @@ pub async fn workflow_service(
     workflow: WorkflowHandler,
     namespaces: Arc<NamespaceHandler>,
 ) -> Box<dyn Service> {
-    let workflow = Arc::new(workflow.with_namespaces(namespaces));
+    let workflow = Arc::new(workflow.with_namespaces(namespaces.clone()));
     let stores = workflow.stores().clone();
     let admin = Arc::new(admin::Admin {
         shared: shared.clone(),
         stores: stores.clone(),
     });
     let admin = Intercepted::new(chain.clone(), admin);
+    let operator = Intercepted::new(
+        chain.clone(),
+        Arc::new(Operator {
+            workflow: workflow.clone(),
+            namespaces,
+            current_cluster: shared.cluster.current_cluster_name().to_owned(),
+        }),
+    );
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter.accept_compressed(CompressionEncoding::Gzip))
         .add_service(
             WorkflowServiceServer::new(intercepted).accept_compressed(CompressionEncoding::Gzip),
+        )
+        .add_service(
+            OperatorServiceServer::new(operator).accept_compressed(CompressionEncoding::Gzip),
         )
         .add_service(
             admin::AdminServiceServer::new(admin).accept_compressed(CompressionEncoding::Gzip),
@@ -69,7 +82,12 @@ pub async fn workflow_service(
 
 impl Frontend {
     async fn set_status(&self, status: ServingStatus) {
-        for name in ["", WORKFLOW, "temporal.api.adminservice.v1.AdminService"] {
+        for name in [
+            "",
+            WORKFLOW,
+            "temporal.api.operatorservice.v1.OperatorService",
+            "temporal.api.adminservice.v1.AdminService",
+        ] {
             self.health.set_service_status(name, status).await;
         }
     }

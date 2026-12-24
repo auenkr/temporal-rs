@@ -11,6 +11,8 @@ import (
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	namespacepb "go.temporal.io/api/namespace/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -176,6 +178,66 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	var exists *serviceerror.NamespaceAlreadyExists
 	if err := e.registerNamespace(ctx, name); !errors.As(err, &exists) {
 		return fmt.Errorf("second registration returned %v, want NamespaceAlreadyExists", err)
+	}
+	svc := e.Client.WorkflowService()
+	_, err = svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
+		Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "updated", OwnerEmail: "evals@example.org", Data: map[string]string{"source": "evals"}},
+		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(48 * time.Hour)},
+	})
+	if err != nil {
+		return fmt.Errorf("update namespace: %w", err)
+	}
+	var invalid *serviceerror.InvalidArgument
+	_, err = svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
+		Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "must not persist"},
+		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(-time.Hour)},
+	})
+	if !errors.As(err, &invalid) {
+		return fmt.Errorf("invalid retention returned %v", err)
+	}
+	response, err = svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	info := response.GetNamespaceInfo()
+	if info.GetDescription() != "updated" || info.GetOwnerEmail() != "evals@example.org" || info.GetData()["source"] != "evals" || response.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 48*time.Hour {
+		return fmt.Errorf("unexpected persisted namespace: %v", response)
+	}
+	operator := e.Client.OperatorService()
+	const alias = "EvalsKeyword"
+	kind := enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	add := func(key string) error {
+		_, err := operator.AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{Namespace: name, SearchAttributes: map[string]enumspb.IndexedValueType{key: kind}})
+		return err
+	}
+	if err := add("WorkflowId"); !errors.As(err, &invalid) {
+		return fmt.Errorf("reserved search attribute returned %v", err)
+	}
+	for range 2 {
+		if err := add(alias); err != nil {
+			return fmt.Errorf("add search attribute: %w", err)
+		}
+	}
+	list := &operatorservice.ListSearchAttributesRequest{Namespace: name}
+	before, err := operator.ListSearchAttributes(ctx, list)
+	if err != nil {
+		return err
+	}
+	if before.CustomAttributes[alias] != kind || before.SystemAttributes["WorkflowId"] != kind {
+		return fmt.Errorf("missing search attribute: %v", before)
+	}
+	for range 2 {
+		_, err = operator.RemoveSearchAttributes(ctx, &operatorservice.RemoveSearchAttributesRequest{Namespace: name, SearchAttributes: []string{alias}})
+		if err != nil {
+			return fmt.Errorf("remove search attribute: %w", err)
+		}
+	}
+	after, err := operator.ListSearchAttributes(ctx, list)
+	if err != nil {
+		return err
+	}
+	if _, ok := after.CustomAttributes[alias]; ok {
+		return fmt.Errorf("removed search attribute still present: %v", after)
 	}
 	return nil
 }

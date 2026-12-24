@@ -217,3 +217,69 @@ async fn commands_for_other_namespaces() {
     enabled.store(false, Ordering::Relaxed);
     assert!(complete("stranger").await);
 }
+
+#[test]
+fn namespace_batch_and_operator_permissions() {
+    for (service, method, minimum) in [
+        (
+            "workflowservice.v1.WorkflowService",
+            "UpdateNamespace",
+            Role::ADMIN,
+        ),
+        (
+            "workflowservice.v1.WorkflowService",
+            "StartBatchOperation",
+            Role::WRITER,
+        ),
+        (
+            "workflowservice.v1.WorkflowService",
+            "StopBatchOperation",
+            Role::WRITER,
+        ),
+        (
+            "workflowservice.v1.WorkflowService",
+            "ListBatchOperations",
+            Role::READER,
+        ),
+        (
+            "workflowservice.v1.WorkflowService",
+            "DescribeBatchOperation",
+            Role::READER,
+        ),
+        (
+            "operatorservice.v1.OperatorService",
+            "AddSearchAttributes",
+            Role::ADMIN,
+        ),
+        (
+            "operatorservice.v1.OperatorService",
+            "RemoveSearchAttributes",
+            Role::ADMIN,
+        ),
+        (
+            "operatorservice.v1.OperatorService",
+            "ListSearchAttributes",
+            Role::READER,
+        ),
+    ] {
+        let api = format!("/temporal.api.{service}/{method}");
+        for role in [Role::READER, Role::WRITER, Role::ADMIN] {
+            let claims = Claims {
+                namespaces: [("ns".to_owned(), role)].into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                matches!(
+                    decide(Some(&claims), &target(&api, "ns")),
+                    Decision::Allow(_)
+                ),
+                role >= minimum,
+                "{method}: {role:?}"
+            );
+            assert!(matches!(
+                decide(Some(&claims), &target(&api, "other")),
+                Decision::Deny(_)
+            ));
+        }
+    }
+}

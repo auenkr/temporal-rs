@@ -7,6 +7,7 @@ mod errors;
 mod field_mask;
 pub mod namespace_handler;
 pub mod namespace_rules;
+pub mod operator;
 pub mod redirection;
 pub mod request;
 pub mod routing;
