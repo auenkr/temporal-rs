@@ -630,6 +630,17 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
+	// History and Frontend refresh independently. Require the old Frontend
+	// to reach the new owner before sending the actual workflow start.
+	if err := awaitRestore(ctx, "Frontend forwarded signal to "+target.name, func(ctx context.Context) error {
+		_, err := previous.workflow.SignalWorkflowExecution(ctx, probe)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected forwarded missing execution, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
