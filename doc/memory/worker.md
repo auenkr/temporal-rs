@@ -202,14 +202,25 @@ The SQLite startup test uses a recording runtime to check real ownership
 of the system namespace. The CLI stays disabled until the global and shared
 queue components can handle every registered task.
 
-### Dedicated batch namespace CLI
+### Worker service for one namespace
 
-The worker-batch feature requires TEMPORAL_WORKER_BATCH_NAMESPACE and
-TEMPORAL_WORKER_FRONTEND_URL. Use only a dedicated batch namespace. No
-wildcards or system namespaces are registered. The regular server continues
-to reject worker startup. The default page size is 1000. For the recovery
-eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 15
-targets. The CLI identity contains the PID of the actual Rust server.
+`components.rs` is the worker of a namespace on the own runtime (`workflow-runtime.md`): scheduler,
+batcher and the dummy workflow. The component for worker deployments is missing, and matching does
+not look at workflow types, so such a worker would fail deployment tasks. That is why the service
+starts only with the feature `worker-batch` and TEMPORAL_WORKER_BATCH_NAMESPACE, which must not be a
+system namespace. The regular server continues to reject worker startup. The feature needs no SDK Core.
+TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 (default 1000) makes the cursor visible with 15 targets in the
+recovery eval. The CLI identity contains the PID of the actual Rust server.
+
+- `batcher.rs` has all operations of Go, including standalone activities, Nexus operations and admin
+  batches. Admin batches run only in `temporal-system`, so the service does not reach them yet; only
+  tests in the crate do.
+- A migration of a schedule to CHASM fails: nothing implements `MigrationTarget` in the server.
+- All workers of the process share one sticky cache, one spec builder and one limit for admin batches.
+- The limit for starts of a scheduler follows the dynamic configuration while the worker runs. It is
+  the share of this host: rate * local / total.
+- `sdk.rs`, `batch*`, `reservation*` still use SDK Core, only for the example `drainage`. They go when
+  the deployment activities are on the own runtime.
 
 TestWorkerCLI uses distinct clusters for the Go and Rust services with a Rust
 frontend and no SDK poller on the targets. It checks the worker executable,
@@ -276,3 +287,35 @@ was stopped. After restart, termination and completion counts matched.
 Both replayers accepted the 12 original system-queue events. The same job
 passed the isolated live worker suite in 10.14 seconds. This evidence is
 for edf99e3, before transplanting the worker files onto 55053f0.
+
+### Deployment manager handoff
+
+The isolated takeover queue registers the deployment workflow alongside the scheduler.
+The eval fixes the workflow version to VersionDataRevisionNumber (2). Creation with
+the original request ID returns the existing token. Manager changes replace it with
+workflow time encoded by Go time.Time.MarshalBinary. Manager identity is absent from
+the memo. Accepted changes continue as new, while validation failures leave state
+unchanged. Save the first run ID before waiting for the final result because the Go
+client follows continuations.
+
+Keep this off the shared namespace worker. Version creation and registration,
+routing, version summaries, asynchronous propagation and the version workflow
+are still missing. The isolated eval exercises an empty deployment only.
+
+The four-run manager handoff passed in Actions 51581273578. The extended case
+starts on Rust, decodes the initial memo with Go and sends force-continue-as-new
+with a manager override. Go must see that state before the original update sequence.
+
+The five-run handoff and service schedule swap passed on the History integration
+in Actions 51587548500. The standard cluster comparison still runs the Go worker.
+The deployment handoff uses an isolated queue and the service schedule swap
+requires the worker-batch feature.
+
+For the remaining deployment workflows use the 12 run directories under
+go/service/worker/workerdeployment/replaytester/testdata/v{0,1,2}. The two JSON
+files directly under workerdeployment/testdata are memo fixtures. Go's
+replaytester/replay_test.go runs each implementation version against its own and
+older histories, with both values of the demotion signal setting, a 100-version
+limit, five-minute refresh and three-minute grace. The version workflow receives
+no live version getter on replay. Read the recorded value. Keep the update
+context on commands inside handlers so they retain the update event group.

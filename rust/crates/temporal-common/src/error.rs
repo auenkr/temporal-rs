@@ -815,5 +815,13 @@ mod tests {
         assert!(ServiceError::unavailable("x").is_client_transient());
         assert!(!ServiceError::cancelled("x").is_service_transient());
         assert!(ServiceError::shard_ownership_lost("", "").is_client_transient());
+        for (error, name) in [
+            (ServiceError::unknown("x"), "errors.errorString"),
+            (ServiceError::cancelled("x"), "serviceerror.Canceled"),
+            (ServiceError::not_found("x"), "serviceerror.NotFound"),
+            (ServiceError::unavailable("x"), "serviceerror.Unavailable"),
+        ] {
+            assert_eq!(error.type_name(), name);
+        }
     }
 }
