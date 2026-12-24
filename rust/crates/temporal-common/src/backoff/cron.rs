@@ -289,8 +289,15 @@ impl Fields {
                     advanced = true;
                     local = self.local(self.at(local.date().and_time(Default::default())));
                 }
-                t = self.at(local + TimeDelta::days(1));
+                let previous = local;
+                t = self.at(previous + TimeDelta::days(1));
                 local = self.local(t);
+                // Apia skipped 2011-12-30. Go's time.Date maps that midnight
+                // back to the 29th, so the day search would repeat forever.
+                if local.date() <= previous.date() && local.hour() == 0 {
+                    t = self.at(previous + TimeDelta::days(2));
+                    local = self.local(t);
+                }
                 // Midnight may not exist, or exist twice.
                 let hour = i64::from(local.hour());
                 if hour != 0 {
@@ -385,6 +392,16 @@ mod tests {
         for (spec, from, expected) in [
             ("* * * * *", "2024-01-01T00:00:00Z", "2024-01-01T00:01:00Z"),
             ("0 12 * * *", "2024-01-31T12:00:00Z", "2024-02-01T12:00:00Z"),
+            (
+                "TZ=Pacific/Apia 0 0 31 12 *",
+                "2011-12-29T10:00:00Z",
+                "2011-12-30T10:00:00Z",
+            ),
+            (
+                "TZ=Pacific/Apia 0 0 30 12 *",
+                "2011-12-29T10:00:00Z",
+                "2012-12-29T10:00:00Z",
+            ),
             (
                 "0 0 29 feb ?",
                 "2024-03-01T00:00:00Z",
