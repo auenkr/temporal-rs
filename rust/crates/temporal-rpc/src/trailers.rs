@@ -34,8 +34,8 @@ fn is_streaming(path: &str) -> bool {
         || path.starts_with("/grpc.reflection.")
 }
 
-fn insert_binary(trailers: &mut HeaderMap, name: &'static str, message: &impl Message) {
-    let value = BinaryMetadataValue::from_bytes(&message.encode_to_vec());
+fn insert_binary(trailers: &mut HeaderMap, name: &'static str, value: &[u8]) {
+    let value = BinaryMetadataValue::from_bytes(value);
     if let Ok(value) = HeaderValue::from_bytes(value.as_encoded_bytes()) {
         trailers.insert(HeaderName::from_static(name), value);
     }
@@ -45,7 +45,10 @@ pub(crate) fn write(baggage: &Baggage, trailers: &mut HeaderMap) {
     let counters = Counters {
         counters_int: baggage.counters().into_iter().collect(),
     };
-    insert_binary(trailers, COUNTERS, &counters);
+    insert_binary(trailers, COUNTERS, &counters.encode_to_vec());
+    for (name, value) in baggage.trailers() {
+        insert_binary(trailers, name, &value);
+    }
 
     let entries = baggage.all_metadata();
     if entries.is_empty() {
@@ -66,7 +69,7 @@ pub(crate) fn write(baggage: &Baggage, trailers: &mut HeaderMap) {
     let all = ContextMetadata {
         entries: entries.into_iter().collect(),
     };
-    insert_binary(trailers, METADATA, &all);
+    insert_binary(trailers, METADATA, &all.encode_to_vec());
 }
 
 fn decode<T: Message + Default>(trailers: &MetadataMap, name: &'static str) -> Vec<T> {
@@ -242,5 +245,20 @@ mod tests {
         }
         // Without entries there is no metadata at all.
         assert_eq!(sent(&[]).len(), 1);
+    }
+
+    #[test]
+    fn sends_other_trailers() {
+        let baggage = Arc::new(Baggage::default());
+        sync_scope(baggage.clone(), || {
+            temporal_common::baggage::set_trailer("some-bin", vec![1, 2]);
+            temporal_common::baggage::set_trailer("empty-bin", vec![]);
+        });
+        let mut trailers = HeaderMap::new();
+        write(&baggage, &mut trailers);
+        let trailers = MetadataMap::from_headers(trailers);
+        for (name, want) in [("some-bin", &[1, 2][..]), ("empty-bin", &[])] {
+            assert_eq!(trailers.get_bin(name).unwrap().to_bytes().unwrap(), want);
+        }
     }
 }

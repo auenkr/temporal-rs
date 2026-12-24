@@ -61,6 +61,11 @@ impl<P: ManagedPartition> PartitionEngine<P> {
         (local * (self.member_count)()) as i64
     }
 
+    /// Clone handles before consulting membership so routing cannot block publication.
+    pub fn loaded(&self) -> Vec<Arc<P>> {
+        lock(&self.state).partitions.values().cloned().collect()
+    }
+
     pub fn lookup(&self, partition: &Partition) -> Option<Arc<P>> {
         lock(&self.state).partitions.get(&partition.key()).cloned()
     }
@@ -249,6 +254,8 @@ mod tests {
         assert_eq!(*lock(&owner.stops), [UnloadCause::Membership]);
         assert_eq!(engine.estimated_sessions("active"), 0);
         let (replacement, _) = load().await.unwrap();
+        assert_eq!(engine.loaded().len(), 1);
+        assert!(!engine.reconcile(&owner, "local", |_| Ok("remote".into())));
         assert!(!engine.unload(&p, Some(&owner), UnloadCause::Conflict));
         engine.shutdown();
         assert_eq!(*lock(&replacement.stops), [UnloadCause::ShuttingDown]);

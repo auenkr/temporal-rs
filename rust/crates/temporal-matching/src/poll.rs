@@ -5,6 +5,7 @@ use std::sync::Arc;
 use temporal_proto::temporal::api::common::v1::WorkerVersionCapabilities;
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentOptions;
 use temporal_proto::temporal::api::session::v1::WorkerSessionOptions;
+use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueueMetadata;
 use temporal_proto::temporal::api::workflowservice::v1::poll_workflow_task_queue_request::Capabilities;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
@@ -31,6 +32,15 @@ pub struct PollMetadata {
     pub worker_instance_key: String,
     pub worker_control_task_queue: String,
     pub workflow_task_capabilities: Option<Capabilities>,
+}
+
+impl PollMetadata {
+    /// Whether the poller is an exclusive worker, which serves one session.
+    pub fn is_single_session(&self) -> bool {
+        let options = self.session_options.as_ref();
+        let admission = options.and_then(|options| options.admission.as_ref());
+        matches!(admission, Some(Admission::SingleSession(_)))
+    }
 }
 
 /// Who polls. Those that come first here are matched first.
