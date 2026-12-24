@@ -42,7 +42,7 @@ fn expired(slot: &Slot, seconds: i64) -> bool {
     !slot.committed && slot.expires.is_some_and(|t| t.seconds < seconds)
 }
 
-fn available(state: &State) -> i32 {
+pub fn available(state: &State) -> i32 {
     (capacity(state) - state.slots.len() as i32).max(0)
 }
 
@@ -76,7 +76,6 @@ pub fn apply(
     now: DateTime<Utc>,
     timeout: Duration,
 ) -> Response {
-    let before = available(state);
     state.slots.retain(|slot| !expired(slot, now.timestamp()));
     let effective = available(state);
     configure(state, request);
@@ -123,12 +122,47 @@ pub fn apply(
         state.wake_all = false;
         state.wake_stage = 0;
     }
-    if free > before {
-        state.wake_all = true;
-    }
     response.generation = state.generation;
     response.available_slots_hint = free;
     response
+}
+
+/// The Go task has an empty struct as data and is a singleton on the root.
+pub fn wake_task_id() -> u32 {
+    crate::type_id::generate_type_id("flowcontrol.concurrency_staged_wake")
+}
+
+pub fn advance_stage(state: &mut State, now: DateTime<Utc>) {
+    state.slots.retain(|slot| !expired(slot, now.timestamp()));
+    state.wake_stage += 1;
+}
+
+/// Returns true if a later stage is needed. Equal priorities form one
+/// indivisible group. Each stage doubles the number of requested tokens.
+pub fn wake(
+    state: &mut State,
+    max_stage: i32,
+    waiters: impl IntoIterator<Item = (i64, i64)>,
+) -> bool {
+    if state.wake_stage >= max_stage.min(10) {
+        state.wake_all = true;
+        state.wake_up_to = 0;
+        return false;
+    }
+    if state.wake_all || available(state) == 0 {
+        return false;
+    }
+    let mut tokens = i64::from(available(state).min(1_000_000)) << state.wake_stage.max(0);
+    let mut priorities = waiters.into_iter().peekable();
+    while let Some((priority, count)) = priorities.next() {
+        tokens -= count;
+        if tokens <= 0 && priorities.peek().is_some() {
+            state.wake_up_to = state.wake_up_to.max(priority);
+            return true;
+        }
+    }
+    state.wake_all = true;
+    false
 }
 
 #[cfg(test)]
@@ -165,5 +199,27 @@ mod tests {
         );
         assert_eq!(poll(&state, 4, 1, 1, 1), None);
         assert!(state.slots[0].committed);
+    }
+
+    #[test]
+    fn staged_wakes_keep_ties_and_grow_monotonically() {
+        let mut state = State {
+            config: Some(ConcurrencyLimit {
+                concurrent_tasks: 1,
+            }),
+            ..Default::default()
+        };
+        let priorities = [(7, 2), (15, 1), (99, 1)];
+        assert!(wake(&mut state, 8, priorities));
+        assert_eq!(poll(&state, 0, 0, 7, 2), Some(1));
+        assert_eq!(poll(&state, 0, 0, 15, 1), None);
+        advance_stage(&mut state, DateTime::UNIX_EPOCH);
+        assert!(wake(&mut state, 8, priorities));
+        assert_eq!(state.wake_up_to, 7);
+        advance_stage(&mut state, DateTime::UNIX_EPOCH);
+        assert!(!wake(&mut state, 8, priorities));
+        assert!(state.wake_all);
+        assert_eq!(poll(&state, 0, 0, 99, 1), Some(1));
+        assert_eq!(poll(&state, 0, 1, 99, 1), None);
     }
 }
