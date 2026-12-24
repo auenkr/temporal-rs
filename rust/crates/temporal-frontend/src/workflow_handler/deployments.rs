@@ -147,6 +147,7 @@ impl WorkflowHandler {
     ) -> Result<DescribeWorkerDeploymentResponse, Status> {
         let namespace = request.namespace;
         self.check_deployments(&namespace)?;
+        self.check_deployment_read(&namespace, "DescribeWorkerDeployment")?;
         let namespace_id = self.namespace_id(&namespace).await?;
         let name = request.deployment_name;
         version::validate_field(version::DEPLOYMENT_NAME_FIELD, &name, self.limits.max_id_length.get())?;

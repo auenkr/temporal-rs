@@ -604,3 +604,12 @@ before closing. Translate that case and a missing workflow to the same
 deployment-specific NotFound. Compare empty, oversized and missing names
 in standalone_reads.go. Dedicated deployment read limits and retry policy
 still need verification against the Go client.
+
+The deployment describe budget uses per-namespace RPS divided by the number
+of available frontend members. The burst ratio applies after division. List
+does not consume describe tokens. The limiter test uses two members and two
+namespaces to check both sharing and isolation.
+
+Frontend swap run 51575565627 passed at 57c019f6. The two implementations
+matched 131 Admin, 75 Nexus endpoint and 57 standalone answers. This run
+predates the worker deployment checks.

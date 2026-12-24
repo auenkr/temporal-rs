@@ -13,6 +13,7 @@ use temporal_proto::temporal::server::chasm::lib::{
     scheduler::proto::v1::scheduler_service_server::SchedulerService,
 };
 mod build_ids;
+mod deployment_limits;
 mod deployments;
 mod executions;
 mod histories;
@@ -139,6 +140,7 @@ pub struct WorkflowHandler {
     nexus_operations: standalone_nexus::Settings,
     build_ids: build_ids::Settings,
     reachability: reachability::Settings,
+    deployment_reads: temporal_common::quotas::MapRequestRateLimiter<String>,
     schedules: schedules::Settings,
     visibility: visibility::Settings,
     task_queues: task_queues::Settings,
@@ -268,6 +270,7 @@ impl WorkflowHandler {
             activities: standalone_activities::Settings::new(config),
             build_ids: build_ids::Settings::new(config),
             reachability: reachability::Settings::new(config),
+            deployment_reads: deployment_limits::limiter(config, Arc::new(|| 1)),
             schedules: schedules::Settings::new(config),
             visibility: visibility::Settings::new(config),
             task_queues: task_queues::Settings::new(config),

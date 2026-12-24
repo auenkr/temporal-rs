@@ -106,6 +106,7 @@ pub async fn workflow_handler(
             execution_store_name,
         },
     };
+    let resolver = shared.monitor.resolver(shared.name).map_err(|e| e.to_string())?;
     Ok(WorkflowHandler::new(
         config,
         shared.namespaces.clone(),
@@ -115,6 +116,7 @@ pub async fn workflow_handler(
         translator,
         shared.metrics.clone(),
     )
+    .with_deployment_members(config, Arc::new(move || resolver.available_member_count()))
     .with_standalone(history.clone(), history.clone())
     .with_scheduler(history, scheduler_fields)
     .with_endpoint_registry(endpoints))
