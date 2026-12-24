@@ -3,10 +3,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use temporal_common::farm::{fingerprint32, fingerprint64};
 
 use crate::{
     HostInfo,
-    farm::{fingerprint32, fingerprint64},
     gradual::{Nanos, SECOND, filter_by_time},
     hashring::{HashRing, Server},
     host_info::labels_checksum,

@@ -203,7 +203,7 @@ async fn requires_time_to_poll() {
     ];
     for error in errors {
         let error = ServiceError::from(error);
-        assert!(matches!(error.kind(), ErrorKind::FailedPrecondition { .. }));
+        assert!(matches!(error.kind(), ErrorKind::FailedPrecondition));
         assert_eq!(error.message(), "Context timeout is too short.");
     }
     assert!(lock(&setup.matching.requests).metadata.is_empty());
@@ -421,7 +421,7 @@ async fn polls_with_sessions() {
         };
         for error in [workflow_error, activity_error] {
             let error = ServiceError::from(error.unwrap());
-            assert!(matches!(error.kind(), ErrorKind::FailedPrecondition { .. }));
+            assert!(matches!(error.kind(), ErrorKind::FailedPrecondition));
             assert_eq!(error.message(), message);
         }
         assert!(requests.metadata.is_empty());

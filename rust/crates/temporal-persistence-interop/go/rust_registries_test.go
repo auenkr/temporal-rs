@@ -324,7 +324,7 @@ func TestRustClusterMetadata(t *testing.T) {
 
 	requireSame := func(names ...string) {
 		t.Helper()
-		config := map[string]cluster.ClusterInformation{rustTestCluster: {Enabled: true, InitialFailoverVersion: 1}}
+		config := map[string]cluster.ClusterInformation{rustTestCluster: {Enabled: true, InitialFailoverVersion: 1, RPCAddress: "127.0.0.1:1"}}
 		metadata := cluster.NewMetadata(true, rustVersionIncrement, rustTestCluster, rustTestCluster, config, manager, dynamicconfig.GetDurationPropertyFn(time.Hour), env.logger)
 		metadata.Start()
 		defer metadata.Stop()

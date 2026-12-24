@@ -91,7 +91,7 @@ jobs:
         run: |
           rust/crates/temporal-common/reference/build.sh "$RUNNER_TEMP/rustref"
           seed=${{ github.run_id }}${{ github.run_attempt }}
-          for kind in routing numbers messages settings; do
+          for kind in routing numbers messages settings output; do
             "$RUNNER_TEMP/rustref" "$kind" "$seed" > "$RUNNER_TEMP/$kind.jsonl"
           done
           wc "$RUNNER_TEMP"/*.jsonl
@@ -103,5 +103,6 @@ jobs:
           export NUMBERS_CASES="$RUNNER_TEMP/numbers.jsonl"
           export MESSAGES_CASES="$RUNNER_TEMP/messages.jsonl"
           export SETTINGS_CASES="$RUNNER_TEMP/settings.jsonl"
+          export OUTPUT_CASES="$RUNNER_TEMP/output.jsonl"
           cargo test --locked --no-fail-fast --package temporal-common --package temporal-dynamicconfig \
             --test reference -- --ignored --nocapture
