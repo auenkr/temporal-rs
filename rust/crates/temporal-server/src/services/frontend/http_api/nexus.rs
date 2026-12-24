@@ -195,7 +195,10 @@ impl Call<'_> {
         let failure = match state {
             "succeeded" => None,
             "failed" | "canceled" if !content::is_json(self.header("content-type")) => {
-                return Err(bad(format!("invalid request content type: {:?}", self.header("content-type"))));
+                return Err(bad(format!(
+                    "invalid request content type: {:?}",
+                    self.header("content-type")
+                )));
             }
             "failed" | "canceled" => Some(
                 NexusFailure::from_json(self.body).map_err(|_| bad("invalid failure content"))?,
@@ -337,7 +340,10 @@ impl Call<'_> {
             _ => return Err(missing("not found")),
         };
         if self.method != Method::POST {
-            return Err(bad(format!("invalid request method: expected POST, got {:?}", self.method.as_str())));
+            return Err(bad(format!(
+                "invalid request method: expected POST, got {:?}",
+                self.method.as_str()
+            )));
         }
         let ns = shared
             .namespaces
