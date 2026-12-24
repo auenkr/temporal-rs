@@ -57,14 +57,13 @@ func NexusCompletion(frontend, history string) Scenario {
 					return err
 				}
 				req.Outcome = &historyservice.CompleteNexusOperationRequest_Success{Success: result}
-			} else {
-				req.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{Message: "operation " + state}}
-			if state == "canceled" {
+			} else if state == "canceled" {
 				req.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{
 					Message: "wrapper", Metadata: map[string]string{"type": "nexus.OperationError", "unwrap-error": "true"},
 					Details: []byte(`{"state":"canceled"}`), Cause: &nexuspb.Failure{Message: "operation canceled"},
 				}}
-			}
+			} else {
+				req.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{Message: "operation failed"}}
 			}
 			cases = append(cases, completionCase{req, early})
 		}
