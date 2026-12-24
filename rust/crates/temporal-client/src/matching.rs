@@ -263,7 +263,7 @@ fn is_stale<R>(result: &Result<Response<R>, Status>) -> bool {
 impl Routing for RoutedMatchingClient {
     fn route(&self, partition: &Partition) -> Result<String, ServiceError> {
         let key = partition.gradual_change_key();
-        let spread = self.spread.get().value(key.as_bytes(), Utc::now());
+        let spread = self.spread.get().value(key.as_bytes(), Utc::now().into());
         let (key, index) = partition.routing_key(spread);
         // The number of partitions in a batch may be larger than the number of hosts.
         let index = usize::try_from(index).unwrap_or_default();
@@ -278,10 +278,10 @@ impl Routing for RoutedMatchingClient {
         let now = Utc::now();
         let change = self.spread.get();
         let change_key = partition.gradual_change_key();
-        let (key, index) = partition.routing_key(change.value(change_key.as_bytes(), now));
+        let (key, index) = partition.routing_key(change.value(change_key.as_bytes(), now.into()));
         let index = usize::try_from(index).unwrap_or_default();
         let hosts_change = self.resolver.next_lookup_change(&key, index + 1);
-        let spread_change = change.when(change_key.as_bytes());
+        let spread_change = change.when(change_key.as_bytes()).to_utc();
         hosts_change
             .map(DateTime::from)
             .into_iter()

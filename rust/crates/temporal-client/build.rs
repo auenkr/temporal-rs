@@ -262,7 +262,7 @@ fn metered(method: &Method) -> Result<String> {
 fn retryable(method: &Method) -> Result<String> {
     if method.streaming {
         // The messages can only be read once, and so the client cannot try again.
-        return Ok(method.forward_stream());
+        return Ok(format!("{}.await", method.call_inner()));
     }
     if (method.prefix, method.name.as_str()) == ("MatchingClient", "GrantEagerDispatch") {
         // Grants consume tokens, so failures after admission must not be retried.

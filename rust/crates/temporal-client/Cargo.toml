@@ -27,8 +27,11 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+prost-types.workspace = true
 temporal-config = { path = "../temporal-config" }
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "test-util"] }
+temporal-persistence = { path = "../temporal-persistence" }
+temporal-tchannel = { path = "../temporal-tchannel" }
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "test-util"] }
 
 [build-dependencies]
 heck.workspace = true

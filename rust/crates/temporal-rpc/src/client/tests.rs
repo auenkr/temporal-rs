@@ -2,6 +2,7 @@ use temporal_common::baggage::Baggage;
 use temporal_common::headers::scope::with_caller;
 use temporal_common::headers::{CALLER_NAME, CallerInfo};
 use temporal_common::metrics::Capture;
+use tokio::time::Instant;
 use tonic::service::interceptor::InterceptorLayer;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 
