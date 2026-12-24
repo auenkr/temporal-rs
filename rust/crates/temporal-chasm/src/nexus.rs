@@ -57,7 +57,10 @@ pub fn generate_callback(
 /// empty for tokens of the old form.
 pub fn unpack_callback_token(token: &str) -> Result<(Bytes, String), base64::DecodeError> {
     // Go skips line breaks.
-    let token: String = token.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+    let token: String = token
+        .chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect();
     let raw = Bytes::from(BASE64.decode(token)?);
     if let Ok(completion) = NexusOperationCompletion::decode(raw.clone())
         && !completion.component_ref.is_empty()

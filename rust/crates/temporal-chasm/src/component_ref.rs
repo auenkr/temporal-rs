@@ -166,7 +166,10 @@ mod tests {
         assert_eq!(message(b"\xff"), "malformed component ref");
         let mut no_business_id = reference(7);
         no_business_id.key.business_id.clear();
-        assert_eq!(message(&no_business_id.serialize()), "invalid component ref");
+        assert_eq!(
+            message(&no_business_id.serialize()),
+            "invalid component ref"
+        );
     }
 
     #[test]
