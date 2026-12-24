@@ -11,8 +11,7 @@ use temporal_persistence_visibility_manager::{
     CountWorkflowExecutionsResponse as CountResponse, DeleteWorkflowExecutionRequest,
     GetWorkflowExecutionRequest, ListWorkflowExecutionsRequest as ListRequest,
     ListWorkflowExecutionsResponse as ListResponse, RecordWorkflowExecutionClosedRequest,
-    RecordWorkflowExecutionStartedRequest, SearchAttributeValue, UpsertWorkflowExecutionRequest,
-    VisibilityManager,
+    RecordWorkflowExecutionStartedRequest, UpsertWorkflowExecutionRequest, VisibilityManager,
 };
 use temporal_proto::temporal::{
     api::{
@@ -53,6 +52,19 @@ fn workflows() -> Vec<WorkflowExecutionInfo> {
     }]
 }
 
+impl temporal_searchattribute::VisibilityStore for Visibility {
+    fn index_name(&self) -> &str {
+        ""
+    }
+
+    fn validate_custom_search_attributes(
+        &self,
+        _: &BTreeMap<String, Option<temporal_searchattribute::Value>>,
+    ) -> Result<(), ServiceError> {
+        unreachable!()
+    }
+}
+
 #[tonic::async_trait]
 impl VisibilityManager for Visibility {
     fn read_store_name(&self, _: &str) -> String {
@@ -61,10 +73,6 @@ impl VisibilityManager for Visibility {
 
     fn store_names(&self) -> Vec<String> {
         vec!["first".into(), "second".into()]
-    }
-
-    fn index_name(&self) -> String {
-        String::new()
     }
 
     async fn list_workflow_executions(&self, request: &ListRequest) -> StoreResult<ListResponse> {
@@ -84,13 +92,6 @@ impl VisibilityManager for Visibility {
             count: 5,
             groups: vec![Default::default()],
         })
-    }
-
-    fn validate_custom_search_attributes(
-        &self,
-        _: BTreeMap<String, SearchAttributeValue>,
-    ) -> StoreResult<BTreeMap<String, SearchAttributeValue>> {
-        unreachable!()
     }
 
     async fn record_workflow_execution_started(

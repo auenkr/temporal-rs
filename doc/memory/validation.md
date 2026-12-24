@@ -22,3 +22,8 @@ Not ported, or different:
 - `callbacks/chasm.rs` stands in for the token functions of the CHASM framework.
 - Conversion of links to and from Nexus links (`common/nexus/link_converter.go`).
 - The JSON keys of callback tokens are case-sensitive. In Go they are not.
+
+Go skips known protobuf tags carrying an unexpected wire type. For internal
+Nexus callbacks this can leave an incomplete CHASM reference, which is a
+different InvalidArgument message from corrupt wire data. Keep truncated
+fields as errors and check both the envelope and legacy reference formats.
