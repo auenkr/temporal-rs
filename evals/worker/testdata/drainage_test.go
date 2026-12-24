@@ -13,10 +13,12 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/workerdeployment"
 )
 
@@ -72,6 +74,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	defer cli.Close()
 	w := worker.New(cli, goQueue, worker.Options{})
 	w.RegisterWorkflow(compareDrainage)
+	w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name:dummy.DummyWFTypeName})
 	w.RegisterActivity(workerdeployment.DrainageForEval(env.Namespace, cli).GetVersionDrainageStatus)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
@@ -108,4 +111,35 @@ func TestDeploymentDrainage(t *testing.T) {
 			t.Fatalf("result %d: %v", i, info)
 		}
 	}
+	for _, queue := range []string{goQueue, rustQueue} {
+		t.Run(queue, func(t *testing.T) {
+			verifyReservation(t, ctx, cli, queue)
+		})
+	}
+}
+
+// Observe the timer in real server history. Cancel after it is committed so we can
+// compare the full cancellation path without sleeping for the reservation interval.
+func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, queue string) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: "reservation-" + queue, TaskQueue: queue,
+	}, dummy.DummyWFTypeName)
+	if err != nil { t.Fatal(err) }
+	history := cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),true,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	started := false
+	for history.HasNext() {
+		event, err := history.Next()
+		if err != nil { t.Fatal(err) }
+		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			if timer.StartToFireTimeout.AsDuration() != 15*time.Minute { t.Fatalf("timer: %v",timer) }
+			started = true
+			break
+		}
+		if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil { t.Fatalf("workflow task failed: %v",failed) }
+	}
+	if !started { t.Fatal("missing schedule reservation timer") }
+	if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil { t.Fatal(err) }
+	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) { t.Fatalf("expected cancellation, got %v",err) }
 }

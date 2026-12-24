@@ -12,9 +12,9 @@ use temporal_proto::temporal::api::{
 use temporal_worker_versioning::{Version, version};
 use temporalio_client::Client;
 use temporalio_common::data_converters::RawValue;
-use temporalio_macros::activities;
+use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    Runtime, Worker, WorkerOptions,
+    Runtime, Worker, WorkerOptions, WorkflowContext, WorkflowResult, WorkflowTermination, TimerResult,
     activities::{ActivityContext, ActivityError},
 };
 
@@ -86,13 +86,31 @@ impl VersionActivities {
     }
 }
 
-/// Use a namespace-bound SDK client. The SDK derives activity-only polling from registration.
+/// Reserves the V1 schedule workflow ID while the CHASM schedule becomes visible.
+/// This must be a durable timer, with the same duration as service/worker/dummy/workflow.go.
+#[workflow]
+#[derive(Default)]
+struct ScheduleReservation;
+
+#[workflow_methods]
+impl ScheduleReservation {
+    #[run(name = "temporal-sys-dummy-workflow")]
+    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        match ctx.timer(std::time::Duration::from_secs(15 * 60)).await {
+            TimerResult::Fired => Ok(()),
+            TimerResult::Cancelled => Err(WorkflowTermination::cancelled()),
+        }
+    }
+}
+
+/// Use a namespace-bound SDK client. Register workflow and activity polling together.
 pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow::Result<Worker> {
     ensure!(
         !queue.starts_with("temporal-sys-") && !queue.is_empty(),
         "use an isolated queue"
     );
     let options = WorkerOptions::new(queue)
+        .register_workflow::<ScheduleReservation>()?
         .register_activities(VersionActivities {
             client: client.clone(),
         })
