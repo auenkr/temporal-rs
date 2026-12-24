@@ -108,3 +108,9 @@ The idle b_0 poll starts concurrently with the rollback. Check registration read
 in physical_queue.rs before changing routing itself. The isolated repeat branch
 uses the test binary exit code because compare.py indexes by name and repeated
 attempts with the same name overwrite earlier results.
+
+Pre-fixes-4 control 51583883258 passed all five rollback trials on Go and Rust.
+After both registration reads waited for the pending owner write, run 51584862979
+passed five rollback and five stale-Matching PinnedCaN trials per implementation.
+This explains the extra failure behind the rollback hook. The full seven-group
+comparison has not been repeated with all of the above changes together.

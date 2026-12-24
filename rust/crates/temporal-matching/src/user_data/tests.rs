@@ -791,7 +791,9 @@ async fn requests_wait_for_an_update() {
     let updating = manager.clone();
     let update = tokio::spawn(async move {
         let update = |_: &TaskQueueUserData| change(user_data(1), false);
-        updating.update(UpdateOptions::default(), None, update).await
+        updating
+            .update(UpdateOptions::default(), None, update)
+            .await
     });
     let second = std::time::Duration::from_secs(1);
     let mut latest = Box::pin(manager.latest_user_data());

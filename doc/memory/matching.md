@@ -538,3 +538,11 @@ is taken, and after a rename the old name stays taken until the table is loaded 
 
 Different from Go: if a request ends during a write, the table is loaded again before the next use,
 because the outcome of the write is unknown. Go finds out with the next refresh.
+
+## Matching regression checks at faa0fe20
+
+CI 51571913679 passed both `restart_matching_with_backlog` and
+`lose_frontend_while_polling` with all Go, Rust Matching, and Rust Frontend plus Matching.
+Matching 51571992099 attempt 2 passed the reference comparison, Rust tests and backlog
+interop on SQLite, PostgreSQL and MySQL. The first attempt was cancelled.
+These checks do not exercise the deployment version change during continue-as-new.
