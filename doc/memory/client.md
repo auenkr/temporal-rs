@@ -55,3 +55,9 @@ method it cannot route, so an update of the protos cannot leave one out.
   matching hosts written in Go, and a Rust process that joins their ring and has to find the owners by
   itself. It covers all 64 shards, 120 partitions, workflow tasks, replication streams, and a history host
   that shuts down, comes back and crashes.
+
+In Actions run 51484919954 the crash phase finished with 88 completed calls
+and no errors. In-flight retries can stall the eight traffic generators until
+ownership converges. Allow up to 120 seconds to complete the >500 request
+sample before stopping them. The separate five-second post-recovery check
+still requires zero failures.

@@ -321,6 +321,16 @@ impl Traffic {
 
     /// Returns the requests that have failed.
     async fn finish(mut self) -> Vec<String> {
+        // Recovery can finish before the load sample is complete.
+        wait("traffic sample", async || {
+            let sent = self.sent.load(Ordering::Relaxed);
+            if sent > 500 {
+                Ok(())
+            } else {
+                Err(format!("only {sent} requests completed"))
+            }
+        })
+        .await;
         self.stop.store(true, Ordering::Relaxed);
         while let Some(result) = self.tasks.join_next().await {
             result.unwrap();
