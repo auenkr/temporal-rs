@@ -26,13 +26,13 @@ func BatchForEval(name, id string, cli client.Client) *activities {
 	return &activities{
 		activityDeps: activityDeps{
 			MetricsHandler: metrics.NoopMetricsHandler,
-			Logger: log.NewNoopLogger(),
-			ClientFactory: evalFactory{base: cli},
+			Logger:         log.NewNoopLogger(),
+			ClientFactory:  evalFactory{base: cli},
 			FrontendClient: cli.WorkflowService(),
 		},
-		namespace: namespace.Name(name),
+		namespace:   namespace.Name(name),
 		namespaceID: namespace.ID(id),
-		rps: func(string) int { return 50 },
+		rps:         func(string) int { return 50 },
 		concurrency: func(string) int { return 5 },
 	}
 }

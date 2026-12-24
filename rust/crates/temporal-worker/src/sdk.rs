@@ -5,14 +5,23 @@ use std::{sync::Arc, time::SystemTime};
 
 use anyhow::{Context, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
-use temporal_proto::temporal::{
-    api::{enums::v1::{DescribeTaskQueueMode, TaskQueueKind, TaskQueueType}, taskqueue::v1::{TaskQueue, TaskQueueVersionSelection}, workflowservice::v1::DescribeTaskQueueRequest},
-    server::api::{deployment::v1::{CheckTaskQueuesHavePollersActivityArgs, CheckWorkerDeploymentUserDataPropagationRequest}, matchingservice::v1::{self as matching, matching_service_server::MatchingService}},
-};
 use prost::{Message, Name};
 use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::api::{
     deployment::v1::VersionDrainageInfo, enums::v1::VersionDrainageStatus,
+};
+use temporal_proto::temporal::{
+    api::{
+        enums::v1::{DescribeTaskQueueMode, TaskQueueKind, TaskQueueType},
+        taskqueue::v1::{TaskQueue, TaskQueueVersionSelection},
+        workflowservice::v1::DescribeTaskQueueRequest,
+    },
+    server::api::{
+        deployment::v1::{
+            CheckTaskQueuesHavePollersActivityArgs, CheckWorkerDeploymentUserDataPropagationRequest,
+        },
+        matchingservice::v1::{self as matching, matching_service_server::MatchingService},
+    },
 };
 use temporal_worker_versioning::{Version, version};
 use temporalio_client::Client;
@@ -44,11 +53,16 @@ impl NamespaceMatching {
         let args = decode::<CheckWorkerDeploymentUserDataPropagationRequest>(input)?;
         let mut checks = FuturesUnordered::new();
         for (task_queue, version) in args.task_queue_max_versions {
-            checks.push(self.service.check_task_queue_user_data_propagation(tonic::Request::new(
-                matching::CheckTaskQueueUserDataPropagationRequest {
-                    namespace_id: self.id.clone(), task_queue, version,
-                }
-            )));
+            checks.push(
+                self.service
+                    .check_task_queue_user_data_propagation(tonic::Request::new(
+                        matching::CheckTaskQueueUserDataPropagationRequest {
+                            namespace_id: self.id.clone(),
+                            task_queue,
+                            version,
+                        },
+                    )),
+            );
         }
         let mut first = None;
         while let Some(result) = checks.next().await {
@@ -71,9 +85,16 @@ impl NamespaceMatching {
                 namespace_id: self.id.clone(),
                 desc_request: Some(DescribeTaskQueueRequest {
                     namespace: self.name.clone(),
-                    task_queue: Some(TaskQueue {name: name.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default()}),
+                    task_queue: Some(TaskQueue {
+                        name: name.clone(),
+                        kind: TaskQueueKind::Normal as i32,
+                        ..Default::default()
+                    }),
                     api_mode: DescribeTaskQueueMode::Enhanced as i32,
-                    versions: Some(TaskQueueVersionSelection {build_ids: vec![id.clone()], ..Default::default()}),
+                    versions: Some(TaskQueueVersionSelection {
+                        build_ids: vec![id.clone()],
+                        ..Default::default()
+                    }),
                     report_pollers: true,
                     task_queue_type: TaskQueueType::Workflow as i32,
                     task_queue_types: types.types,
@@ -81,11 +102,28 @@ impl NamespaceMatching {
                 }),
                 ..Default::default()
             };
-            let response = self.service.describe_task_queue(tonic::Request::new(request)).await
-                .with_context(|| format!("error describing task queue with name {name}"))?.into_inner();
-            if let Some(info) = response.desc_response.as_ref().and_then(|r| r.versions_info.get(&id))
-                && [TaskQueueType::Workflow, TaskQueueType::Activity, TaskQueueType::Nexus].iter()
-                    .any(|kind| info.types_info.get(&(*kind as i32)).is_some_and(|v| !v.pollers.is_empty())) {
+            let response = self
+                .service
+                .describe_task_queue(tonic::Request::new(request))
+                .await
+                .with_context(|| format!("error describing task queue with name {name}"))?
+                .into_inner();
+            if let Some(info) = response
+                .desc_response
+                .as_ref()
+                .and_then(|r| r.versions_info.get(&id))
+                && [
+                    TaskQueueType::Workflow,
+                    TaskQueueType::Activity,
+                    TaskQueueType::Nexus,
+                ]
+                .iter()
+                .any(|kind| {
+                    info.types_info
+                        .get(&(*kind as i32))
+                        .is_some_and(|v| !v.pollers.is_empty())
+                })
+            {
                 return Ok(true);
             }
         }
@@ -137,29 +175,58 @@ fn drainage_result(count: usize) -> RawValue {
 #[activities]
 impl VersionActivities {
     #[activity(name = "BatchActivityWithProtobuf")]
-    async fn batch_activity(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<crate::batch::Progress, ActivityError> {
+    async fn batch_activity(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<crate::batch::Progress, ActivityError> {
         let deps = &self.matching;
-        crate::batch::execute(ctx, decode(input)?, &deps.name, &deps.id, &deps.frontend, deps.batch_rps, deps.batch_concurrency, deps.page_size).await
+        crate::batch::execute(
+            ctx,
+            decode(input)?,
+            &deps.name,
+            &deps.id,
+            &deps.frontend,
+            deps.batch_rps,
+            deps.batch_concurrency,
+            deps.page_size,
+        )
+        .await
     }
 
     #[activity(name = "CheckIfTaskQueuesHavePollers")]
-    async fn check_pollers(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<bool, ActivityError> {
+    async fn check_pollers(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<bool, ActivityError> {
         Ok(self.matching.has_pollers(input).await?)
     }
 
     #[activity(name = "CheckWorkerDeploymentUserDataPropagation")]
-    async fn check_propagation(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<(), ActivityError> {
+    async fn check_propagation(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
         let result = self.matching.propagate(input).await;
         if let Some(duration) = ctx.info().scheduled_time.and_then(|t| t.elapsed().ok())
-            && duration > std::time::Duration::from_secs(10) {
+            && duration > std::time::Duration::from_secs(10)
+        {
             tracing::warn!(namespace = %self.matching.name, ?duration, "slow deployment user data propagation");
-            temporal_common::metrics::defs::SLOW_VERSIONING_DATA_PROPAGATION_COUNTER.with(&self.matching.metrics).record(1);
+            temporal_common::metrics::defs::SLOW_VERSIONING_DATA_PROPAGATION_COUNTER
+                .with(&self.matching.metrics)
+                .record(1);
         }
         Ok(result?)
     }
 
     #[activity(name = "CheckUnversionedRampUserDataPropagation")]
-    async fn check_ramp_propagation(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<(), ActivityError> {
+    async fn check_ramp_propagation(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
         Ok(self.matching.propagate(input).await?)
     }
 
@@ -185,15 +252,25 @@ impl VersionActivities {
 }
 
 /// Use a namespace-bound SDK client for activity-only polling.
-pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str, matching: NamespaceMatching) -> anyhow::Result<Worker> {
+pub fn drainage_worker(
+    runtime: &Runtime,
+    client: Client,
+    queue: &str,
+    matching: NamespaceMatching,
+) -> anyhow::Result<Worker> {
     ensure!(
         !queue.starts_with("temporal-sys-") && !queue.is_empty(),
         "use an isolated queue"
     );
-    activity_worker(runtime,client,queue,matching)
+    activity_worker(runtime, client, queue, matching)
 }
 
-fn activity_worker(runtime: &Runtime,client:Client,queue:&str,matching:NamespaceMatching)->anyhow::Result<Worker> {
+fn activity_worker(
+    runtime: &Runtime,
+    client: Client,
+    queue: &str,
+    matching: NamespaceMatching,
+) -> anyhow::Result<Worker> {
     let options = WorkerOptions::new(queue)
         .register_activities(VersionActivities {
             client: client.clone(),
@@ -213,24 +290,42 @@ pub struct BatchRuntime {
     pub metrics: temporal_common::metrics::Handler,
 }
 
-use crate::{per_namespace::WorkerPlan, runtime::{NamespaceRuntime, RuntimeError}};
+use crate::{
+    per_namespace::WorkerPlan,
+    runtime::{NamespaceRuntime, RuntimeError},
+};
 use temporal_dynamicconfig::keys;
 use temporal_namespace::Namespace;
 use tokio_util::sync::CancellationToken;
 
 #[async_trait::async_trait]
 impl NamespaceRuntime for BatchRuntime {
-    fn components(&self, ns:&Namespace)->Vec<&'static str>{
-        if ns.name()==self.namespace && keys::ENABLE_BATCHER_NAMESPACE.get(&self.config).value(ns.name()){
+    fn components(&self, ns: &Namespace) -> Vec<&'static str> {
+        if ns.name() == self.namespace
+            && keys::ENABLE_BATCHER_NAMESPACE
+                .get(&self.config)
+                .value(ns.name())
+        {
             vec!["batcher"]
         } else {
             vec![]
         }
     }
 
-    async fn run(&self,ns:Arc<Namespace>,components:Vec<&'static str>,plan:WorkerPlan,stop:CancellationToken)->Result<(),RuntimeError>{
-        if ns.name()!=self.namespace || plan.namespace!=self.namespace || components!=["batcher"] {
-            return Err(RuntimeError::Fatal("batch worker namespace mismatch".into()));
+    async fn run(
+        &self,
+        ns: Arc<Namespace>,
+        components: Vec<&'static str>,
+        plan: WorkerPlan,
+        stop: CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        if ns.name() != self.namespace
+            || plan.namespace != self.namespace
+            || components != ["batcher"]
+        {
+            return Err(RuntimeError::Fatal(
+                "batch worker namespace mismatch".into(),
+            ));
         }
         // The SDK runs a Tokio LocalSet even for an activity-only worker.
         // Construct it and drive it on one thread, joining it on shutdown.
@@ -239,37 +334,61 @@ impl NamespaceRuntime for BatchRuntime {
         let child = stop.child_token();
         let _cancel = child.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
-            handle.block_on(runtime.serve(ns.id().to_owned(),plan,child))
-        }).await.map_err(|e|RuntimeError::Fatal(e.to_string()))?
-            .map_err(|e|RuntimeError::Start(e.to_string()))
+            handle.block_on(runtime.serve(ns.id().to_owned(), plan, child))
+        })
+        .await
+        .map_err(|e| RuntimeError::Fatal(e.to_string()))?
+        .map_err(|e| RuntimeError::Start(e.to_string()))
     }
 }
 
 impl BatchRuntime {
-    async fn serve(&self,id:String,plan:WorkerPlan,stop:CancellationToken)->anyhow::Result<()> {
-        use temporalio_client::{ConnectionOptions,Connection,Url,ClientOptions};
+    async fn serve(
+        &self,
+        id: String,
+        plan: WorkerPlan,
+        stop: CancellationToken,
+    ) -> anyhow::Result<()> {
         use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
+        use temporalio_client::{ClientOptions, Connection, ConnectionOptions, Url};
         let runtime = Runtime::from_current_tokio(Default::default())?;
         let url = Url::parse(&self.frontend)?;
-        let options = ConnectionOptions::new(url).identity(plan.options.identity.clone()).build();
+        let options = ConnectionOptions::new(url)
+            .identity(plan.options.identity.clone())
+            .build();
         let connection = Connection::connect(options).await?;
-        let client = Client::new(connection.clone(),ClientOptions::new(self.namespace.clone()).build())?;
+        let client = Client::new(
+            connection.clone(),
+            ClientOptions::new(self.namespace.clone()).build(),
+        )?;
         let deps = NamespaceMatching {
-            frontend:WorkflowServiceClient::connect(self.frontend.clone()).await?,
-            batch_rps:keys::BATCHER_RPS.get(&self.config).value(&self.namespace) as f64,
-            batch_concurrency:usize::try_from(keys::BATCHER_CONCURRENCY.get(&self.config).value(&self.namespace))?,
-            page_size:self.page_size,
-            id,name:self.namespace.clone(),metrics:self.metrics.clone(),service:self.matching.clone(),
+            frontend: WorkflowServiceClient::connect(self.frontend.clone()).await?,
+            batch_rps: keys::BATCHER_RPS.get(&self.config).value(&self.namespace) as f64,
+            batch_concurrency: usize::try_from(
+                keys::BATCHER_CONCURRENCY
+                    .get(&self.config)
+                    .value(&self.namespace),
+            )?,
+            page_size: self.page_size,
+            id,
+            name: self.namespace.clone(),
+            metrics: self.metrics.clone(),
+            service: self.matching.clone(),
         };
-        let activities = activity_worker(&runtime,client,plan.task_queue,deps)?;
-        let child=stop.child_token();
-        let _cancel=child.clone().drop_guard();
-        let workflow = crate::reservation::run_registered(connection,&self.namespace,plan.task_queue,child.clone());
+        let activities = activity_worker(&runtime, client, plan.task_queue, deps)?;
+        let child = stop.child_token();
+        let _cancel = child.clone().drop_guard();
+        let workflow = crate::reservation::run_registered(
+            connection,
+            &self.namespace,
+            plan.task_queue,
+            child.clone(),
+        );
         let activity = async {
             activities.run_until(child.cancelled()).await?;
-            Ok::<_,anyhow::Error>(())
+            Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(workflow,activity)?;
+        tokio::try_join!(workflow, activity)?;
         Ok(())
     }
 }
