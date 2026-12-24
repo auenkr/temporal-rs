@@ -29,7 +29,7 @@ fn end(shard: &dyn ShardContext) -> i64 {
 }
 
 impl HistoryHandler {
-    pub(super) fn replication_status(
+    pub(super) async fn replication_status(
         &self,
         input: GetReplicationStatusRequest,
     ) -> Result<GetReplicationStatusResponse> {
@@ -41,14 +41,16 @@ impl HistoryHandler {
             }
             let (remote_clusters, handover_namespaces) =
                 shard.replication_status(&input.remote_clusters);
-            let now = to_proto_timestamp(shard.services().time_source.now());
+            let engine = shard.engine().await?;
+            let now = shard.services().time_source.now();
+            let (max_id, max_time) = engine.max_replication_task().unwrap_or_else(|| (end(shard.as_ref()) - 1, now));
             shards.push(ShardReplicationStatus {
                 shard_id: id,
-                max_replication_task_id: end(shard.as_ref()) - 1,
-                shard_local_time: Some(now),
-                remote_clusters,
-                handover_namespaces,
-                max_replication_task_visibility_time: Some(now),
+                max_replication_task_id: max_id,
+                shard_local_time: Some(to_proto_timestamp(now)),
+                remote_clusters: remote_clusters.into_iter().collect(),
+                handover_namespaces: handover_namespaces.into_iter().collect(),
+                max_replication_task_visibility_time: Some(to_proto_timestamp(max_time)),
             });
         }
         Ok(GetReplicationStatusResponse { shards })
@@ -199,11 +201,10 @@ impl Sender {
         }
         let prior = reader_position(self.shard.as_ref(), self.reader)?;
         validate_ack(self.acked.max(prior.unwrap_or(self.acked)), self.cursor, id)?;
-        if Some(id) != prior {
+        // Repeated acknowledgements allow the shard to flush throttled updates.
             self.shard
                 .update_replication_queue_reader_state(self.reader, checkpoint(id))
                 .await?;
-        }
         self.shard.update_remote_reader_info(
             self.reader,
             id - 1,

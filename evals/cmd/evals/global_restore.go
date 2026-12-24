@@ -634,6 +634,7 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 	}
 	defer conn.Close()
 	client := historyservice.NewHistoryServiceClient(conn)
+	required := make(map[int32]int64)
 	return awaitRestore(ctx, "all active shards received fresh standby acknowledgements", func(ctx context.Context) error {
 		resp, err := client.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{RemoteClusters: []string{remote}})
 		if err != nil {
@@ -643,6 +644,12 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 			return fmt.Errorf("expected four active shards, got %d", len(resp.Shards))
 		}
 		for _, shard := range resp.Shards {
+			if _, seen := required[shard.ShardId]; !seen {
+				required[shard.ShardId] = shard.MaxReplicationTaskId
+			}
+			if id := shard.RemoteClusters[remote].GetAckedTaskId(); id < required[shard.ShardId] {
+				return fmt.Errorf("waiting for %s shard %d ack %d, have %d", remote, shard.ShardId, required[shard.ShardId], id)
+			}
 			ack := shard.RemoteClusters[remote].GetAckedTaskVisibilityTime()
 			if ack == nil || ack.AsTime().Before(since) {
 				return fmt.Errorf("waiting for %s ack on shard %d, last %v", remote, shard.ShardId, ack)
