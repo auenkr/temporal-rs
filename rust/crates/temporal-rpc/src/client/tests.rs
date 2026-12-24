@@ -249,7 +249,10 @@ async fn closed_dispatch_is_unavailable_but_rpc_cancellation_is_preserved() {
             .await
             .unwrap();
     drop(connection);
-    let error = sender.send_request(Request::new(Body::empty())).await.unwrap_err();
+    let error = sender
+        .send_request(Request::new(Body::empty()))
+        .await
+        .unwrap_err();
     assert!(error.is_canceled() || error.is_closed());
     assert_eq!(to_status(Box::new(error)).code(), Code::Unavailable);
     let cancelled = Status::cancelled("operation was canceled");
