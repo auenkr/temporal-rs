@@ -39,6 +39,10 @@ func queueExecutors(ctx context.Context, e *Env) error {
 		{"delete running", func(ctx context.Context, e *Env) error { return deleteWorkflow(ctx, e, true) }},
 		{"speculative timeout", speculativeTimeout},
 	}
+	// Diagnostic branch only. Sample multiple runs across the four shards.
+	for range 16 {
+		cases = append(cases, cases[5])
+	}
 	results := make(chan error, len(cases))
 	for _, c := range cases {
 		go func() {
@@ -392,7 +396,17 @@ func deleteWorkflow(ctx context.Context, e *Env, running bool) error {
 	if err != nil {
 		return err
 	}
-	return e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
+	started := time.Now()
+	err = e.wantDeleted(ctx, e.Namespace, run.GetID(), run.GetRunID())
+	fmt.Printf("delete run=%s elapsed=%v result=%v\n", run.GetRunID(), time.Since(started), err)
+	if err != nil {
+		// Keep the original failure. Observe the run once more after the next retry.
+		time.Sleep(20 * time.Second)
+		_, describeErr := e.Client.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+		count, countErr := e.countVisible(ctx, e.Namespace, run.GetID())
+		fmt.Printf("post-failure run=%s describe=%v visible=%d countErr=%v\n", run.GetRunID(), describeErr, count, countErr)
+	}
+	return err
 }
 
 // speculativeTimeout does not answer the workflow task of an update. That task is only in memory

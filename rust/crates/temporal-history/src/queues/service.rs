@@ -332,6 +332,7 @@ async fn process(
                 next_checkpoint += retry;
                 retry = (retry * 2).min(MAX_CHECKPOINT_RETRY);
             } else {
+                tracing::debug!(shard_id = shard.shard_id(), ?category, "History queue checkpoint completed");
                 next_checkpoint += until_checkpoint();
                 retry = CHECKPOINT_RETRY;
             }

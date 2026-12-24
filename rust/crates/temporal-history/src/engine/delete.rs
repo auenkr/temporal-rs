@@ -36,6 +36,7 @@ fn is_pending(shard: &dyn ShardContext, task: &Task) -> Result<bool> {
     if is_pending {
         tracing::debug!(
             task_id = task.task_id,
+            shard_id = shard.shard_id(),
             run_id = task.workflow_key.run_id,
             ?state,
             "Deletion waits for the checkpoint of the close task"
@@ -218,6 +219,7 @@ impl WorkflowApi {
         }
         self.delete_run(&shard, lease, &task.workflow_key, archetype_id, false)
             .await?;
+        tracing::debug!(run_id = task.workflow_key.run_id, "Transfer deletion completed");
         Ok(())
     }
 
