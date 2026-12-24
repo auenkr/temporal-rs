@@ -2937,6 +2937,7 @@ dependencies = [
  "temporal-persistence-visibility-manager",
  "temporal-proto",
  "temporal-searchattribute",
+ "temporal-validation",
  "temporal-worker-versioning",
  "thiserror",
  "tokio",

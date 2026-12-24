@@ -207,6 +207,7 @@ impl WorkflowApi {
         let mut effects = WriteEffects::default();
         let mut messages = request.messages;
         let mut write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
+        let mut children = std::collections::HashSet::new();
         for (index, command) in request.commands.iter().enumerate() {
             match &command.attributes {
                 Some(Attributes::ProtocolMessageCommandAttributes(protocol)) => {
@@ -235,7 +236,39 @@ impl WorkflowApi {
                     .await?;
                 }
                 Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)) => {
+                    children.insert(command.workflow_id.as_str());
                     super::child::initiate(state, event.event_id, command.clone())?;
+                }
+                Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
+                    command,
+                )) => {
+                    let namespaces = &shard.services().namespaces;
+                    let limits = super::external::Limits::new(&self.dynamic);
+                    let target = super::external::validate_cancel(
+                        state, namespaces, &limits, &children, command,
+                    )
+                    .await?;
+                    let request_id = uuid::Uuid::new_v4().to_string();
+                    state.add_request_cancel_external_initiated(
+                        event.event_id,
+                        request_id,
+                        command.clone(),
+                        target,
+                    )?;
+                }
+                Some(Attributes::SignalExternalWorkflowExecutionCommandAttributes(command)) => {
+                    let namespaces = &shard.services().namespaces;
+                    let limits = super::external::Limits::new(&self.dynamic);
+                    let target =
+                        super::external::validate_signal(state, namespaces, &limits, command)
+                            .await?;
+                    let request_id = uuid::Uuid::new_v4().to_string();
+                    state.add_signal_external_initiated(
+                        event.event_id,
+                        request_id,
+                        command.clone(),
+                        target,
+                    )?;
                 }
                 Some(Attributes::StartTimerCommandAttributes(timer)) => {
                     state.add_timer_started(event.event_id, timer.clone())?;

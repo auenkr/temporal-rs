@@ -260,7 +260,8 @@ impl MutableState {
                 let delay = self.full_jitter(self.settings.archival_processor_archive_delay);
                 archival_time = Some(time::add(close_time, delay.min(retention)));
             } else {
-                self.generate_delete_history_event_task(close_time, retention)?;
+                let task = self.delete_history_event_task(close_time, retention)?;
+                self.add_task(task);
             }
         }
         let kind = TaskKind::CloseExecution {
@@ -280,11 +281,11 @@ impl MutableState {
         Ok(())
     }
 
-    fn generate_delete_history_event_task(
-        &mut self,
+    pub(crate) fn delete_history_event_task(
+        &self,
         close_time: Time,
         retention: Duration,
-    ) -> Result<()> {
+    ) -> Result<Task> {
         let jitter = self.full_jitter(self.settings.retention_timer_jitter_duration);
         let delete_time = time::add(time::add(close_time, retention), jitter);
         let kind = TaskKind::DeleteHistoryEvent {
@@ -293,19 +294,18 @@ impl MutableState {
             archetype_id: workflow_archetype_id(),
             stage: DeleteStage::default(),
         };
-        self.add_task(self.new_task(delete_time, kind));
-        Ok(())
+        Ok(self.new_task(delete_time, kind))
     }
 
     /// How long to keep the closed run. The default is only for a namespace that certainly does not
     /// exist: with a wrong retention, history would be deleted too early.
-    fn retention(&self) -> Result<Duration> {
+    pub(crate) fn retention(&self) -> Result<Duration> {
         let key = NamespaceKey::Id(self.execution_info.namespace_id.clone());
         let namespace = self.look_up_namespace(key)?;
         Ok(namespace.map_or(DEFAULT_RETENTION, |namespace| namespace.retention()))
     }
 
-    fn is_archival_enabled(&self) -> bool {
+    pub(crate) fn is_archival_enabled(&self) -> bool {
         let namespace = &self.namespace;
         let settings = &self.settings;
         (settings.history_archival_configured

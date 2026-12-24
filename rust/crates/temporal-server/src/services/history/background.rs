@@ -1,14 +1,15 @@
-//! Timer and visibility executors share the host scheduler, never their shard state.
+//! Timers, visibility, archival and the outbound queue. A kind without code here ends in the dead
+//! letter queue.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
+use temporal_client::MatchingClient;
 use temporal_common::clock::RealTimeSource;
+use temporal_common::error::ServiceError;
 use temporal_dynamicconfig::keys;
-use temporal_history::queues::{
-    DlqOptions, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions, PriorityAssigner,
-    QueueContext, QueueOptions, Rescheduler, TaskError,
-};
+use temporal_history::error::Error;
+use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptions, TaskError};
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, TaskKind};
 use temporal_persistence_visibility::{
@@ -19,6 +20,7 @@ use temporal_persistence_visibility::{
 use temporal_persistence_visibility_manager::{ClusterMetadataAdapter, VisibilityManager};
 use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
 
+use super::queues::Host;
 use crate::startup::Shared;
 
 struct Workflows;
@@ -72,6 +74,7 @@ pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityMana
 
 struct Background {
     shard: Weak<dyn ShardContext>,
+    matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
 }
 
@@ -82,11 +85,25 @@ impl Background {
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
-            TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => {
-                api.process_timer(task).await?
+            TaskKind::WorkflowTaskTimeout(_)
+            | TaskKind::ActivityTimeout { .. }
+            | TaskKind::UserTimer { .. }
+            | TaskKind::WorkflowBackoff { .. } => api.process_timer(task).await?,
+            TaskKind::ActivityRetry { .. } => {
+                if let Some(request) = api.prepare_activity_retry(task).await? {
+                    self.matching
+                        .add_activity_task(tonic::Request::new(request))
+                        .await
+                        .map_err(ServiceError::from)?;
+                }
             }
-            TaskKind::UserTimer { .. } | TaskKind::WorkflowBackoff { .. } => {
-                api.process_timer(task).await?
+            TaskKind::WorkflowRunTimeout { .. } => api.time_out_run(task).await?,
+            TaskKind::WorkflowExecutionTimeout { .. } => api.time_out_execution(task).await?,
+            TaskKind::DeleteHistoryEvent { .. } => api.delete_after_retention(task).await?,
+            TaskKind::ArchiveExecution { .. } => api.archive_execution(task).await?,
+            TaskKind::DeleteVisibility { .. } => {
+                api.delete_visibility(task, self.visibility.as_ref())
+                    .await?
             }
             TaskKind::StartVisibility { .. }
             | TaskKind::UpsertVisibility
@@ -94,7 +111,7 @@ impl Background {
                 api.process_visibility(task, self.visibility.as_ref())
                     .await?
             }
-            _ => return Err(TaskError::DependencyNotCompleted),
+            _ => return Err(Error::NotPorted("background task kind").into()),
         }
         Ok(())
     }
@@ -111,68 +128,34 @@ impl Executor for Background {
     }
 }
 
+/// All queues of the shard. Each category that the shard persists needs one, even if it has no
+/// executor yet: a task without a queue would be lost without a word.
 pub(super) fn queues(
+    host: &Host,
     shard: &Arc<dyn ShardContext>,
-    transfer: QueueOptions,
+    transfer: Arc<dyn Executor>,
+    matching: Arc<dyn MatchingClient>,
     visibility: Arc<dyn VisibilityManager>,
 ) -> BTreeMap<Category, QueueOptions> {
-    let executor = Arc::new(Background {
+    let background: Arc<dyn Executor> = Arc::new(Background {
         shard: Arc::downgrade(shard),
+        matching,
         visibility,
     });
-    let mut queues = BTreeMap::new();
-    for category in [Category::TIMER, Category::VISIBILITY] {
-        let base = &transfer.context;
-        let (monitor, _) = Monitor::new(
-            category.category_type,
-            base.time.clone(),
-            base.metrics.clone(),
-            MonitorOptions {
-                pending_tasks_critical_count: Arc::new(|| 0),
-                reader_stuck_critical_attempts: Arc::new(|| 0),
-                reader_stuck_shadow_mode: Arc::new(|| false),
-                slice_count_critical_threshold: Arc::new(|| 0),
-            },
-        );
-        let context = Arc::new(QueueContext {
-            executor: executor.clone(),
-            scheduler: base.scheduler.clone(),
-            rescheduler: Arc::new(Rescheduler::new(
-                base.scheduler.clone(),
-                base.time.clone(),
-                base.metrics.clone(),
-                base.throttle.clone(),
-            )),
-            priorities: PriorityAssigner::ByTask {
-                namespaces: base.namespaces.clone(),
-                current_cluster: base.clusters.current_cluster_name().to_owned(),
-            },
-            time: base.time.clone(),
-            metrics: base.metrics.clone(),
-            namespaces: base.namespaces.clone(),
-            clusters: base.clusters.clone(),
-            names: base.names.clone(),
-            throttle: base.throttle.clone(),
-            dlq: DlqOptions {
-                writer: base.dlq.writer.clone(),
-                enabled: base.dlq.enabled.clone(),
-                max_unexpected_attempts: base.dlq.max_unexpected_attempts.clone(),
-                internal_errors: base.dlq.internal_errors.clone(),
-                rules: base.dlq.rules.clone(),
-            },
-        });
-        queues.insert(
-            category,
-            QueueOptions {
-                context,
-                monitor: Arc::new(monitor),
-                batch_size: transfer.batch_size,
-                max_pending: transfer.max_pending,
-                poll_interval: transfer.poll_interval,
-                compact: transfer.compact,
-            },
-        );
+    let timer = host.by_active_cluster(shard, background.clone());
+    let mut executors = vec![
+        (Category::TRANSFER, host.by_active_cluster(shard, transfer)),
+        (Category::TIMER, timer.clone()),
+        (Category::MEMORY_TIMER, timer.clone()),
+        (Category::OUTBOUND, timer),
+        (Category::VISIBILITY, background.clone()),
+    ];
+    let categories = &shard.services().categories;
+    if categories.get(Category::ARCHIVAL.id).is_some() {
+        executors.push((Category::ARCHIVAL, background));
     }
-    queues.insert(Category::TRANSFER, transfer);
-    queues
+    executors
+        .into_iter()
+        .map(|(category, executor)| (category, host.options(shard, category, executor)))
+        .collect()
 }

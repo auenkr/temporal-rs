@@ -594,16 +594,23 @@ fn persisted_workflow_timeout_redelivers_once() {
             .iter()
             .rev()
             .find_map(|t| match &t.kind {
-                TaskKind::WorkflowTaskTimeout(timer) => Some(timer.clone()),
+                TaskKind::WorkflowTaskTimeout(timer) => Some((t.clone(), timer.clone())),
                 _ => None,
             })
             .unwrap();
+        let (timer, info) = timer;
         let before = state.insert_tasks()[&Category::TRANSFER].len();
-        let mut stale = timer.clone();
-        stale.schedule_attempt += 1;
+        let with = |change: fn(&mut WorkflowTaskTimeout)| {
+            let mut info = info.clone();
+            change(&mut info);
+            Task {
+                kind: TaskKind::WorkflowTaskTimeout(info),
+                ..timer.clone()
+            }
+        };
+        let stale = with(|info| info.schedule_attempt += 1);
         assert!(!apply_timeout(&mut state, &stale).unwrap());
-        stale = timer.clone();
-        stale.stamp += 1;
+        let stale = with(|info| info.stamp += 1);
         assert!(!apply_timeout(&mut state, &stale).unwrap());
         assert!(apply_timeout(&mut state, &timer).unwrap());
         assert!(!apply_timeout(&mut state, &timer).unwrap());

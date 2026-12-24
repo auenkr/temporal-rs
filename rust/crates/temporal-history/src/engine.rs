@@ -4,12 +4,16 @@ mod activity;
 pub(crate) mod background;
 pub mod child;
 mod continuation;
+mod delete;
+pub mod external;
 mod history;
 mod query;
 pub(crate) mod query_deadline;
 mod signal;
+mod standby;
 mod start;
 mod tasks;
+mod timers;
 mod updates;
 
 use std::sync::{Arc, Weak};

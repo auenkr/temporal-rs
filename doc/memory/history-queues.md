@@ -42,10 +42,9 @@ checkpoint encodings. This is not a cross-language persisted-store round trip. T
 retry test uses an in-memory store and an executor that fails once. The history-compat
 workflow compares mutable-state traces. The default service eval compares two Go servers.
 
-Remaining work includes concrete category executors, host construction in the service
-binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
+Remaining work includes persistence range deletion, scheduled lookahead, reader rate limits, slice
 mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
-after each batch. Replication and in-memory timers need their own paths.
+after each batch. Replication needs its own path.
 
 ## Timer and visibility execution
 
@@ -59,10 +58,7 @@ Shared.matching(). An obsolete timeout completes without another dispatch.
 History opens the configured SQL visibility manager with the cluster metadata and
 namespace search attribute mappers. Start, upsert and close copy the workflow fields
 under the lease and release it before the visibility RPC. The task ID orders writes.
-Unsupported timer and visibility kinds remain pending via DependencyNotCompleted.
-This includes retention deletes and activity, user and run timers. Missing category
-support can eventually consume pending capacity. Speculative timers, CHASM, time
-skipping, external payload indexing and standby redelivery remain out of scope here.
+See "Queue executors" for the kinds that are ported.
 
 Run the workflow_timeout_visibility Evals scenario with history=rust and the other
 three Go services. An isolated queue ensures the first poll goes unanswered. The
@@ -100,3 +96,57 @@ callbacks, Nexus operations, request ID infos, versioning and build ID fields,
 workflow and activity pause info, reset run ID and last reset time, external
 payload sizes, time skipping info and the propagated Nexus context. Memo and
 search attributes come from mutable state only. Go falls back to visibility.
+
+## Queue executors
+
+Every category that a shard persists has a queue: transfer, timer, visibility,
+outbound, and archival if the static configuration enables it. Before, outbound
+and archival tasks had no reader and stayed in the table without a word.
+services/history/queues.rs builds them: one FIFO scheduler per category, with
+worker counts, batch sizes, pending limits and DLQ settings from dynamic
+configuration. Go also has weights per namespace, rate limits, a queue per
+workflow and, for outbound, workers per destination. Rust has none of these.
+
+A kind without code fails with Error::NotPorted. That is a terminal error: the
+first attempt goes to the dead letter queue, so it neither holds a pending slot
+nor stops the checkpoint. A Go server or tdbg can merge it back. Go does the
+same for unknown timer and outbound kinds. For unknown transfer and visibility
+kinds Go returns an internal error, which reaches the DLQ after 70 attempts.
+Go drops terminal tasks if history.TaskDLQEnabled is off. Rust still writes
+unported ones then, because dropping them would lose work a Go server can do.
+Never return DependencyNotCompleted or Retry for a kind without code: those are
+retried for ever and fill the pending limit.
+
+Ported: workflow, activity, start child, close (with deletion), cancel, signal
+and delete transfers; workflow task, activity, run and execution timeouts, workflow
+backoff, activity retry, user timers and retention; all visibility kinds; the
+retention step of archival; speculative workflow task timeouts.
+
+Not ported, so they go to the DLQ:
+- ResetWorkflow and ReleaseLimiter transfers (no-ops in a standby cluster).
+- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer,
+  TimeSkippingFastForward and CHASM tasks. M1 adds callbacks.
+- WorkerCommands. Go sends them to the worker as a Nexus task. Rust History does
+  not create them, but a Go server that ran before may have.
+- ArchiveExecution, if the namespace really archives: Rust has no archivers. The
+  run then stays, instead of being deleted without an archive.
+- Retry of an activity when the namespace has workflow rules, and activities
+  that belong to a session worker.
+
+Other differences from Go:
+- Memory timers sleep in a task of the shard, then run once in their own scheduler.
+  They are not written to the DLQ or retried, as in Go.
+- A failed activity retry dispatch is retried. Go ignores that error.
+- Standby clusters check only whether the state still lacks the result, wait for
+  history.standbyTaskMissingEventsDiscardDelay, then discard. Go also asks the
+  source cluster or the parent, and hands activities and workflow tasks to
+  Matching at the end.
+- Deletion begins again from the first stage after an error. Every stage can run
+  twice.
+- Commands for external signals and cancels do not check the limits on pending
+  requests or on the size of the signal.
+- Close visibility does not clear memo and search attributes from the mutable
+  state (visibilityProcessorEnableCloseWorkflowCleanup, off by default).
+- Metric tags of executors are empty, and the failure metrics of external
+  signals are missing.
+- Deletion uses the start time as create time, which is wrong with time skipping.

@@ -15,8 +15,10 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
+use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskVersionDirective;
+use temporal_validation::priorities;
 use temporal_worker_versioning::{capabilities, version};
 
 fn compatible_queue(
@@ -119,6 +121,67 @@ pub(super) fn schedule(
     Ok(())
 }
 
+/// The task for Matching. Its clock tells which shard owner sent it.
+fn dispatch(
+    shard: &dyn ShardContext,
+    state: &MutableState,
+    ai: &ActivityInfo,
+    task_queue: &str,
+    task: &Task,
+) -> Result<AddActivityTaskRequest> {
+    if ai.session_state.is_some() {
+        return Err(Error::NotPorted("session activity"));
+    }
+    let key = &task.workflow_key;
+    let info = state.execution_info();
+    let behavior = state.effective_versioning_behavior();
+    let version_directive = if behavior as i32 != 0 {
+        Some(TaskVersionDirective {
+            behavior: behavior as i32,
+            deployment_version: state
+                .effective_deployment()
+                .as_ref()
+                .map(version::from_deployment),
+            revision_number: state.versioning_revision_number(),
+            ..Default::default()
+        })
+    } else {
+        build_directive(
+            ai.use_compatible_version
+                || matches!(
+                    ai.build_id_info,
+                    Some(BuildIdInfo::UseWorkflowBuildIdInfo(_))
+                ),
+            &info.assigned_build_id,
+            capabilities::build_id_if_using_versioning(
+                info.most_recent_worker_version_stamp.as_ref(),
+            ),
+        )
+    };
+    Ok(AddActivityTaskRequest {
+        version_directive,
+        namespace_id: key.namespace_id.clone(),
+        execution: Some(WorkflowExecution {
+            workflow_id: key.workflow_id.clone(),
+            run_id: key.run_id.clone(),
+        }),
+        task_queue: Some(TaskQueue {
+            name: task_queue.to_owned(),
+            kind: TaskQueueKind::Normal as i32,
+            ..Default::default()
+        }),
+        scheduled_event_id: ai.scheduled_event_id,
+        schedule_to_start_timeout: ai.schedule_to_start_timeout,
+        clock: Some(VectorClock {
+            clock: task.task_id,
+            ..shard.current_vector_clock()
+        }),
+        priority: priorities::merge(info.priority.as_ref(), ai.priority.as_ref()),
+        stamp: ai.stamp,
+        ..Default::default()
+    })
+}
+
 impl WorkflowApi {
     pub async fn prepare_activity_transfer(
         &self,
@@ -152,59 +215,46 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(None);
         };
-        if ai.session_state.is_some() {
-            return Err(Error::NotPorted("session activity"));
+        let request = dispatch(shard.as_ref(), state, ai, task_queue, task)?;
+        lease.release()?;
+        Ok(Some(request))
+    }
+
+    /// The next attempt of an activity, after its backoff.
+    pub async fn prepare_activity_retry(
+        &self,
+        task: &Task,
+    ) -> Result<Option<AddActivityTaskRequest>> {
+        let TaskKind::ActivityRetry {
+            event_id,
+            version,
+            attempt,
+            stamp,
+        } = task.kind
+        else {
+            return Err(Error::invalid_argument("Expected an activity retry"));
+        };
+        let shard = self.shard()?;
+        let mut lease = self
+            .running(&shard, task.workflow_key.clone(), None)
+            .await?;
+        let state = lease.state().expect("loaded");
+        super::child::require_active(state, shard.as_ref())?;
+        let is_global = state.namespace().is_global();
+        let Some(ai) = state.pending().activity(event_id).filter(|ai| {
+            ai.stamp == stamp
+                && !ai.paused
+                && ai.attempt <= attempt
+                && ai.started_event_id == EMPTY_EVENT_ID
+                && (!is_global || ai.version == version)
+        }) else {
+            lease.release()?;
+            return Ok(None);
+        };
+        if state.namespace().workflow_rules().next().is_some() {
+            return Err(Error::NotPorted("workflow rules that pause activities"));
         }
-        let info = state.execution_info();
-        let behavior = state.effective_versioning_behavior();
-        let version_directive = if behavior as i32 != 0 {
-            Some(TaskVersionDirective {
-                behavior: behavior as i32,
-                deployment_version: state
-                    .effective_deployment()
-                    .as_ref()
-                    .map(version::from_deployment),
-                revision_number: state.versioning_revision_number(),
-                ..Default::default()
-            })
-        } else {
-            build_directive(
-                ai.use_compatible_version
-                    || matches!(
-                        ai.build_id_info,
-                        Some(BuildIdInfo::UseWorkflowBuildIdInfo(_))
-                    ),
-                &info.assigned_build_id,
-                capabilities::build_id_if_using_versioning(
-                    info.most_recent_worker_version_stamp.as_ref(),
-                ),
-            )
-        };
-        let request = AddActivityTaskRequest {
-            version_directive,
-            namespace_id: key.namespace_id.clone(),
-            execution: Some(WorkflowExecution {
-                workflow_id: key.workflow_id.clone(),
-                run_id: key.run_id.clone(),
-            }),
-            task_queue: Some(TaskQueue {
-                name: task_queue.clone(),
-                kind: TaskQueueKind::Normal as i32,
-                ..Default::default()
-            }),
-            scheduled_event_id: *scheduled_event_id,
-            schedule_to_start_timeout: ai.schedule_to_start_timeout,
-            clock: Some(VectorClock {
-                clock: task.task_id,
-                ..shard.current_vector_clock()
-            }),
-            priority: ai
-                .priority
-                .clone()
-                .or_else(|| state.execution_info().priority.clone()),
-            stamp: *stamp,
-            ..Default::default()
-        };
+        let request = dispatch(shard.as_ref(), state, ai, &ai.task_queue, task)?;
         lease.release()?;
         Ok(Some(request))
     }

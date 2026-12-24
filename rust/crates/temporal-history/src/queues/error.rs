@@ -148,6 +148,11 @@ impl TaskError {
         }
     }
 
+    /// Whether there is nothing left to do for the task.
+    pub fn ends_task(&self) -> bool {
+        matches!(self, Self::Discarded | Self::VersionMismatch) || self.is_not_found()
+    }
+
     pub fn is_not_active(&self) -> bool {
         matches!(
             self.service().map(ServiceError::kind),
