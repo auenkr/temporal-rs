@@ -1,6 +1,5 @@
 //! What the queues of all categories share: schedulers of the host, limits and the dead letter
 //! queue.
-use std::collections::BTreeMap;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -8,83 +7,30 @@ use std::time::Duration;
 use async_trait::async_trait;
 use temporal_common::clock::RealTimeSource;
 use temporal_common::error::ServiceError;
-use temporal_dynamicconfig::{Collection, Global, Property, SettingType, keys};
+use temporal_dynamicconfig::{Collection, keys};
 use temporal_history::error::Error;
 use temporal_history::queues::{
     ActiveCluster, ActiveStandbyExecutor, DlqErrorRules, DlqOptions, DlqWriter, Executable,
     ExecuteResponse, Executor, Monitor, MonitorOptions, PriorityAssigner, QueueContext,
     QueueOptions, Rescheduler, TaskError, ThrottleState,
 };
-use temporal_history::scheduler::{FifoScheduler, Scheduler};
+use temporal_history::scheduler::Priority;
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, TaskKind};
 use temporal_history::time::add;
 use temporal_namespace::Registry;
 use temporal_proto::temporal::api::enums::v1::ReplicationState;
 
+use super::schedulers::{Schedulers, read};
 use crate::startup::Shared;
-
-type Fifo = FifoScheduler<dyn Executable>;
-
-/// Go has no such setting: there each destination has its own workers.
-const OUTBOUND_WORKERS: i64 = 100;
-
-/// One scheduler per category, so that a slow category does not hold up the others.
-pub struct Workers(BTreeMap<Category, Arc<Fifo>>);
-
-impl Workers {
-    fn new(config: &Arc<Collection>) -> Self {
-        let counts: [(Category, Property<i64, Global>); 6] = [
-            (
-                Category::TRANSFER,
-                keys::TRANSFER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(config),
-            ),
-            (
-                Category::TIMER,
-                keys::TIMER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(config),
-            ),
-            (
-                Category::VISIBILITY,
-                keys::VISIBILITY_PROCESSOR_SCHEDULER_WORKER_COUNT.get(config),
-            ),
-            (
-                Category::ARCHIVAL,
-                keys::ARCHIVAL_PROCESSOR_SCHEDULER_WORKER_COUNT.get(config),
-            ),
-            (
-                Category::MEMORY_TIMER,
-                keys::MEMORY_TIMER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(config),
-            ),
-            (Category::OUTBOUND, Property::fixed(OUTBOUND_WORKERS)),
-        ];
-        let scheduler = |(category, count)| (category, Arc::new(Fifo::new(1024, count)));
-        Self(counts.into_iter().map(scheduler).collect())
-    }
-
-    pub fn start(&self) {
-        for scheduler in self.0.values() {
-            scheduler.start();
-        }
-    }
-
-    pub async fn stop(&self) {
-        for scheduler in self.0.values() {
-            scheduler.stop().await;
-        }
-    }
-}
 
 /// What the shards of this host share.
 pub struct Host {
-    pub workers: Arc<Workers>,
+    pub schedulers: Arc<Schedulers>,
     pub(super) config: Arc<Collection>,
     throttle: Arc<ThrottleState>,
     writer: Arc<DlqWriter>,
     rules: Arc<DlqErrorRules>,
-}
-
-fn read<T: SettingType>(property: Property<T, Global>) -> temporal_history::queues::Property<T> {
-    Arc::new(move || property.get())
 }
 
 impl Host {
@@ -105,7 +51,7 @@ impl Host {
             shared.metrics.clone(),
         ));
         Ok(Self {
-            workers: Arc::new(Workers::new(&config)),
+            schedulers: Arc::new(Schedulers::new(shared)?),
             rules: Arc::new(DlqErrorRules::new(&config)),
             config,
             throttle,
@@ -162,7 +108,7 @@ impl Host {
                 slice_count_critical_threshold: Arc::new(|| 0),
             },
         );
-        let scheduler = self.workers.0[&category].clone();
+        let scheduler = self.schedulers.for_queue(category, services);
         let config = &self.config;
         let context = Arc::new(QueueContext {
             executor,
@@ -173,9 +119,14 @@ impl Host {
                 metrics.clone(),
                 self.throttle.clone(),
             )),
-            priorities: PriorityAssigner::ByTask {
-                namespaces: services.namespaces.clone(),
-                current_cluster: services.clusters.current_cluster_name().to_owned(),
+            // Destinations have their own workers, so there is nothing to prefer.
+            priorities: if category == Category::OUTBOUND {
+                PriorityAssigner::Fixed(Priority::High)
+            } else {
+                PriorityAssigner::ByTask {
+                    namespaces: services.namespaces.clone(),
+                    current_cluster: services.clusters.current_cluster_name().to_owned(),
+                }
             },
             time,
             metrics,

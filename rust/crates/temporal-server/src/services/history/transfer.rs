@@ -14,7 +14,8 @@ use temporal_history::shard::{EngineFactory, ShardContext};
 use temporal_history::tasks::TaskKind;
 
 use super::dispatch;
-use super::queues::{Host, Workers};
+use super::queues::Host;
+use super::schedulers::Schedulers;
 
 struct Transfer {
     shard: Weak<dyn ShardContext>,
@@ -154,15 +155,15 @@ impl Executor for Transfer {
     }
 }
 
-/// Creates the queues of each shard. The caller starts and stops the workers.
+/// Creates the queues of each shard. The caller starts and stops the schedulers.
 pub fn build(
     shared: &Shared,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
-) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
+) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let history = shared.clients.history();
     let host = Host::new(shared)?;
-    let workers = host.workers.clone();
+    let schedulers = host.schedulers.clone();
     let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
         let transfer = Arc::new(Transfer {
             shard: Arc::downgrade(shard),
@@ -171,5 +172,5 @@ pub fn build(
         });
         super::background::queues(&host, shard, transfer, matching.clone(), visibility.clone())
     });
-    Ok((workers, Arc::new(factory)))
+    Ok((schedulers, Arc::new(factory)))
 }

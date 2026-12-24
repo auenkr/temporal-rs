@@ -6,6 +6,7 @@
 //! [`convert`].
 
 mod assigner;
+mod breaker;
 pub mod convert;
 mod dlq_rules;
 mod dlq_writer;
@@ -31,19 +32,20 @@ mod throttle;
 use std::sync::Arc;
 
 pub use assigner::PriorityAssigner;
+pub use breaker::BreakerTask;
 pub use dlq_rules::DlqErrorRules;
 pub use dlq_writer::DlqWriter;
 pub use error::TaskError;
 pub use executable::{Executable, ExecutableFactory};
 pub use executor::{ActiveStandbyExecutor, ExecuteResponse, Executor};
-pub use grouper::{GroupKey, Grouper};
+pub use grouper::{GroupKey, Grouper, outbound_group};
 pub use iterator::{Iterator, Page, TaskSource};
 pub use monitor::{Alert, AlertType, Monitor, MonitorOptions, WATERMARK_PRECISION};
 pub use queued_task::{DlqOptions, QueueContext, QueuedTask};
 pub use reader::{Reader, ShardTaskSource};
 pub use rescheduler::Rescheduler;
 pub use routing::{ActiveCluster, ClusterLookup, NamespaceStateGate, StateLookup, task_priority};
-pub use scheduler::{ChannelKey, QueueScheduler};
+pub use scheduler::{ChannelKey, FairScheduler, LimitedScheduler, QueueScheduler, TaskLabels};
 pub use scope::{Range, Scope};
 pub use service::{QueueEngineFactory, QueueOptions};
 pub use slice::{Slice, SliceContext, SliceId};

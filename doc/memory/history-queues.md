@@ -102,10 +102,13 @@ search attributes come from mutable state only. Go falls back to visibility.
 Every category that a shard persists has a queue: transfer, timer, visibility,
 outbound, and archival if the static configuration enables it. Before, outbound
 and archival tasks had no reader and stayed in the table without a word.
-services/history/queues.rs builds them: one FIFO scheduler per category, with
-worker counts, batch sizes, pending limits and DLQ settings from dynamic
-configuration. Go also has weights per namespace, rate limits, a queue per
-workflow and, for outbound, workers per destination. Rust has none of these.
+services/history/queues.rs builds them, and services/history/schedulers.rs the schedulers
+of the host. As in Go, namespaces and priorities share the workers of a category by weight,
+a contended workflow can get its own queue, and each shard has a rate limit (both off by
+default) in front. Tasks of deleted namespaces are dropped there for transfer, timer and
+outbound. Outbound has workers, a rate limit and a circuit breaker per task group, namespace
+and destination. An executor reports TaskError::DestinationDown to count against the breaker;
+the rest of the queue only sees its source.
 
 A kind without code fails with Error::NotPorted. That is a terminal error: the
 first attempt goes to the dead letter queue, so it neither holds a pending slot
@@ -147,6 +150,12 @@ start and before each retry of an activity. `LastFailure contains` is a syntax e
 too, because its parser does not know the operator.
 
 Other differences from Go:
+- An empty map of round robin weights means the defaults. In Go it gives every priority the
+  weight one.
+- The readers have no rate limits (`*MaxPollRPS`, `*MaxPollHostRPS`), the thresholds of the
+  monitor are off, predicates have no maximum size and the poll interval is fixed.
+- The limits of History for persistence do not follow the number of shards of the host, only
+  the number of hosts. Those of the task scheduler do.
 - A bad command fails the request with InvalidArgument. Go fails the workflow task with a
   cause such as BAD_SCHEDULE_ACTIVITY_ATTRIBUTES.
 - Build IDs that Matching assigns to a run or an activity (deprecated versioning) are not

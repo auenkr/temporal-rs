@@ -85,6 +85,7 @@ pub fn shard_controller(
     ))
 }
 mod queues;
+mod schedulers;
 mod transfer;
 mod worker_commands;
 use async_trait::async_trait;
@@ -102,7 +103,7 @@ const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
 
 struct History {
     readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    workers: Arc<queues::Workers>,
+    schedulers: Arc<schedulers::Schedulers>,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
     monitor: Arc<dyn Monitor>,
     controller: Arc<Controller<ShardImplFactory>>,
@@ -132,7 +133,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
     let visibility = background::visibility(shared).await?;
-    let (workers, engines) = transfer::build(shared, visibility.clone())?;
+    let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
@@ -179,6 +180,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
+    schedulers.follow_shards(controller.shard_count(), count)?;
     let handler = HistoryHandler {
         matching: shared.matching().map_err(|e| e.to_string())?,
         dynamic_config: shared.dynamic_config.clone(),
@@ -196,7 +198,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
         readiness: Default::default(),
-        workers,
+        schedulers,
         visibility,
         monitor: shared.monitor.clone(),
         controller,
@@ -216,9 +218,9 @@ impl Service for History {
     }
 
     async fn start(&self) -> Result<(), String> {
-        self.workers.start();
+        self.schedulers.start();
         if let Err(error) = self.controller.start() {
-            self.workers.stop().await;
+            self.schedulers.stop().await;
             self.visibility.close().await;
             return Err(error.to_string());
         }
@@ -257,7 +259,7 @@ impl Service for History {
 
     async fn stop(&self) {
         self.controller.stop().await;
-        self.workers.stop().await;
+        self.schedulers.stop().await;
         self.visibility.close().await;
     }
 }
