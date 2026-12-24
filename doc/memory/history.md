@@ -308,12 +308,10 @@ and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common
 
 | File in `temporal-history/src` | Replacement | Owner |
 |---|---|---|
-| `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
-| `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
-| `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
-| `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
-| `shared/search_attributes.rs` | `temporal-searchattribute` | M1 |
-| `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
+| `shared/persistence.rs`: what a transaction writes, with typed tasks | `temporal_persistence::manager::execution`, once its tasks are generic (branch `wip/m3-shard`) | M3 |
+
+`tasks/serialization.rs` is the only serializer of history tasks; `temporal-persistence` stores the blobs
+as they are. The shard assigns the task keys and then serializes, never before.
 
 ## Hashes
 
@@ -335,7 +333,6 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 | `workflow` | partial: all events of a run except the ones below, transactions, continue-as-new, retry and cron, rebuild from events, task refresh, event loading, applying replicated mutations, snapshots and activities. Missing: see "Before the engine can start" |
 | everything else | missing |
 
-- Task blobs with JSON encoding are refused. Only Go test servers write them.
 - Workflow rules are not ported: an activity retry in a namespace that has any fails with
   `Error::NotPorted`.
 - Metrics are missing: activity payload size, notifier, everything in mutable state.

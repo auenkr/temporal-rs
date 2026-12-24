@@ -4,6 +4,7 @@ use std::fmt;
 
 use temporal_chasm::transition_history::StalenessError;
 use temporal_common::error::ServiceError;
+use temporal_persistence::PersistenceError;
 use thiserror::Error;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -15,6 +16,8 @@ pub enum Error {
     Service(#[from] ServiceError),
     #[error(transparent)]
     Stale(#[from] StalenessError),
+    #[error(transparent)]
+    Persistence(#[from] PersistenceError),
     /// Mutable state needs a namespace that the caller did not provide. It is not known whether it
     /// exists. Load it with the registry, provide it and repeat the operation from clean state.
     #[error("namespace {0} has to be loaded before this operation")]

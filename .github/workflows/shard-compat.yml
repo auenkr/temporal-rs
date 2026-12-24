@@ -1,0 +1,54 @@
+name: Shard compatibility
+
+on:
+  push:
+    branches: [main, "worker/m3-shard*"]
+    paths:
+      - go
+      - evals/shard/**
+      - rust/crates/temporal-history/src/shard/**
+      - rust/crates/temporal-history/src/tasks/**
+      - rust/crates/temporal-persistence/src/tasks.rs
+      - .github/workflows/shard-compat.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shard-compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SHARD_VECTORS: ${{ github.workspace }}/task-keys.jsonl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Generate task keys and queue watermarks with Go
+        working-directory: go
+        run: |
+          source="$GITHUB_WORKSPACE/evals/shard/testdata/task_keys_test.go"
+          target="$PWD/service/history/shard/rust_task_keys_test.go"
+          printf '{"Replace":{"%s":"%s"}}' "$target" "$source" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay "$RUNNER_TEMP/overlay.json" -count=1 -run '^TestRustShardTaskKeys$' ./service/history/shard
+          test "$(wc -l < "$SHARD_VECTORS")" -eq 10000
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Compare all 10,000 keys and watermarks
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          set -o pipefail
+          cargo test --locked -p temporal-history --lib compare_go_task_keys -- --ignored | tee "$RUNNER_TEMP/shard.log"
+          grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/shard.log"

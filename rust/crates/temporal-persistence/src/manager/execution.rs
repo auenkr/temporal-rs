@@ -28,7 +28,7 @@ use crate::types::{
     self, AddHistoryTasksRequest, ArchetypeId, CompleteHistoryTaskRequest,
     ConflictResolveWorkflowMode, CreateWorkflowMode, DeleteReplicationTaskFromDlqRequest,
     GetHistoryTasksRequest, GetHistoryTasksResponse, GetReplicationTasksFromDlqRequest,
-    HistoryTasks, PageRequest, RangeCompleteHistoryTasksRequest,
+    HistoryTask, HistoryTasks, PageRequest, RangeCompleteHistoryTasksRequest,
     RangeDeleteReplicationTaskFromDlqRequest, UNSPECIFIED_ARCHETYPE_ID, UpdateWorkflowMode,
     WorkflowKeyRequest, workflow_archetype_id,
 };
@@ -54,7 +54,7 @@ impl Default for ExecutionOptions {
 }
 
 /// Events that are written together with mutable state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowEvents {
     pub namespace_id: String,
     pub workflow_id: String,
@@ -72,9 +72,34 @@ pub struct ChasmNode {
     pub data: Option<DataBlob>,
 }
 
+/// A task of the history service as part of a write. The default is a task that is serialized
+/// already; the history service passes its own type, whose keys are complete at this point.
+pub trait ToHistoryTask: Send + Sync {
+    fn to_history_task(&self) -> Result<HistoryTask>;
+}
+
+impl ToHistoryTask for HistoryTask {
+    fn to_history_task(&self) -> Result<HistoryTask> {
+        Ok(self.clone())
+    }
+}
+
+pub fn history_tasks<T: ToHistoryTask>(tasks: &BTreeMap<Category, Vec<T>>) -> Result<HistoryTasks> {
+    tasks
+        .iter()
+        .map(|(category, tasks)| {
+            let tasks = tasks
+                .iter()
+                .map(T::to_history_task)
+                .collect::<Result<_>>()?;
+            Ok((*category, tasks))
+        })
+        .collect()
+}
+
 /// Changes to a run.
-#[derive(Clone, Debug, Default)]
-pub struct WorkflowMutation {
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowMutation<T = HistoryTask> {
     pub execution_info: Stored<pb::WorkflowExecutionInfo>,
     pub execution_state: Stored<pb::WorkflowExecutionState>,
     pub next_event_id: i64,
@@ -96,7 +121,7 @@ pub struct WorkflowMutation {
     pub new_buffered_events: Vec<Stored<HistoryEvent>>,
     pub clear_buffered_events: bool,
 
-    pub tasks: HistoryTasks,
+    pub tasks: BTreeMap<Category, Vec<T>>,
     /// Deleted after a successful update if the option for it is on.
     pub best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
 
@@ -107,8 +132,8 @@ pub struct WorkflowMutation {
 }
 
 /// The whole state of a run.
-#[derive(Clone, Debug, Default)]
-pub struct WorkflowSnapshot {
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowSnapshot<T = HistoryTask> {
     pub execution_info: Stored<pb::WorkflowExecutionInfo>,
     pub execution_state: Stored<pb::WorkflowExecutionState>,
     pub next_event_id: i64,
@@ -121,7 +146,7 @@ pub struct WorkflowSnapshot {
     pub chasm_nodes: BTreeMap<String, ChasmNode>,
     pub signal_requested_ids: BTreeSet<String>,
 
-    pub tasks: HistoryTasks,
+    pub tasks: BTreeMap<Category, Vec<T>>,
 
     /// Expected next event ID, used only when `db_record_version` is 0.
     pub condition: i64,
@@ -148,8 +173,8 @@ pub struct WorkflowMutableState {
 
 /// Successful writes add the size of the new events to `execution_stats.history_size` of each
 /// execution info in the request. Failed ones leave it unchanged.
-#[derive(Clone, Debug)]
-pub struct CreateWorkflowExecutionRequest {
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateWorkflowExecutionRequest<T = HistoryTask> {
     pub shard_id: i32,
     pub range_id: i64,
     pub archetype_id: ArchetypeId,
@@ -159,22 +184,22 @@ pub struct CreateWorkflowExecutionRequest {
     pub previous_last_write_version: i64,
     /// Fail with `WorkflowRunAlreadyExists` if the run exists.
     pub check_run_already_exists: bool,
-    pub new_workflow_snapshot: WorkflowSnapshot,
+    pub new_workflow_snapshot: WorkflowSnapshot<T>,
     pub new_workflow_events: Vec<WorkflowEvents>,
 }
 
 /// See [`CreateWorkflowExecutionRequest`] for the history size.
-#[derive(Clone, Debug)]
-pub struct UpdateWorkflowExecutionRequest {
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateWorkflowExecutionRequest<T = HistoryTask> {
     pub shard_id: i32,
     pub range_id: i64,
     pub archetype_id: ArchetypeId,
     pub mode: UpdateWorkflowMode,
     /// Fail with `WorkflowRunAlreadyExists` if the new run exists.
     pub check_run_already_exists: bool,
-    pub update_workflow_mutation: WorkflowMutation,
+    pub update_workflow_mutation: WorkflowMutation<T>,
     pub update_workflow_events: Vec<WorkflowEvents>,
-    pub new_workflow_snapshot: Option<WorkflowSnapshot>,
+    pub new_workflow_snapshot: Option<WorkflowSnapshot<T>>,
     pub new_workflow_events: Vec<WorkflowEvents>,
 }
 
@@ -185,17 +210,17 @@ pub struct UpdateWorkflowExecutionResponse {
 }
 
 /// See [`CreateWorkflowExecutionRequest`] for the history size.
-#[derive(Clone, Debug)]
-pub struct ConflictResolveWorkflowExecutionRequest {
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConflictResolveWorkflowExecutionRequest<T = HistoryTask> {
     pub shard_id: i32,
     pub range_id: i64,
     pub archetype_id: ArchetypeId,
     pub mode: ConflictResolveWorkflowMode,
-    pub reset_workflow_snapshot: WorkflowSnapshot,
+    pub reset_workflow_snapshot: WorkflowSnapshot<T>,
     pub reset_workflow_events: Vec<WorkflowEvents>,
-    pub new_workflow_snapshot: Option<WorkflowSnapshot>,
+    pub new_workflow_snapshot: Option<WorkflowSnapshot<T>>,
     pub new_workflow_events: Vec<WorkflowEvents>,
-    pub current_workflow_mutation: Option<WorkflowMutation>,
+    pub current_workflow_mutation: Option<WorkflowMutation<T>>,
     pub current_workflow_events: Vec<WorkflowEvents>,
 }
 
@@ -206,12 +231,12 @@ pub struct ConflictResolveWorkflowExecutionResponse {
     pub current_stats: Option<MutableStateStatistics>,
 }
 
-#[derive(Clone, Debug)]
-pub struct SetWorkflowExecutionRequest {
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetWorkflowExecutionRequest<T = HistoryTask> {
     pub shard_id: i32,
     pub range_id: i64,
     pub archetype_id: ArchetypeId,
-    pub set_workflow_snapshot: WorkflowSnapshot,
+    pub set_workflow_snapshot: WorkflowSnapshot<T>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -370,7 +395,7 @@ fn add_history_size(info: &mut pb::WorkflowExecutionInfo, diff: i64) {
         .history_size += diff;
 }
 
-impl WorkflowMutation {
+impl<T: ToHistoryTask> WorkflowMutation<T> {
     /// Serializes with the history size after the write, but does not change it here.
     fn serialize_with(
         &mut self,
@@ -418,14 +443,14 @@ impl WorkflowMutation {
             delete_signal_requested_ids: self.delete_signal_requested_ids.clone(),
             new_buffered_events,
             clear_buffered_events: self.clear_buffered_events,
-            tasks: self.tasks.clone(),
+            tasks: history_tasks(&self.tasks)?,
             condition: self.condition,
             checksum: checksum_to_blob(self.checksum.as_ref()),
         })
     }
 }
 
-impl WorkflowSnapshot {
+impl<T: ToHistoryTask> WorkflowSnapshot<T> {
     /// Serializes with the history size after the write, but does not change it here.
     fn serialize_with(
         &mut self,
@@ -458,7 +483,7 @@ impl WorkflowSnapshot {
             signal_infos: to_blobs(&self.signal_infos)?,
             chasm_nodes: chasm_to_blobs(&self.chasm_nodes)?,
             signal_requested_ids: self.signal_requested_ids.clone(),
-            tasks: self.tasks.clone(),
+            tasks: history_tasks(&self.tasks)?,
             condition: self.condition,
             checksum: checksum_to_blob(self.checksum.as_ref()),
         })
@@ -510,9 +535,9 @@ impl ExecutionManager {
         self.store.name()
     }
 
-    pub async fn create_workflow_execution(
+    pub async fn create_workflow_execution<T: ToHistoryTask>(
         &self,
-        request: &mut CreateWorkflowExecutionRequest,
+        request: &mut CreateWorkflowExecutionRequest<T>,
     ) -> Result<MutableStateStatistics> {
         const OPERATION: &str = "CreateWorkflowExecution";
         let snapshot = &mut request.new_workflow_snapshot;
@@ -565,9 +590,9 @@ impl ExecutionManager {
         Ok(stats)
     }
 
-    pub async fn update_workflow_execution(
+    pub async fn update_workflow_execution<T: ToHistoryTask>(
         &self,
-        request: &mut UpdateWorkflowExecutionRequest,
+        request: &mut UpdateWorkflowExecutionRequest<T>,
     ) -> Result<UpdateWorkflowExecutionResponse> {
         const OPERATION: &str = "UpdateWorkflowExecution";
         let shard_id = request.shard_id;
@@ -648,9 +673,9 @@ impl ExecutionManager {
         })
     }
 
-    pub async fn conflict_resolve_workflow_execution(
+    pub async fn conflict_resolve_workflow_execution<T: ToHistoryTask>(
         &self,
-        request: &mut ConflictResolveWorkflowExecutionRequest,
+        request: &mut ConflictResolveWorkflowExecutionRequest<T>,
     ) -> Result<ConflictResolveWorkflowExecutionResponse> {
         const OPERATION: &str = "ConflictResolveWorkflowExecution";
         let shard_id = request.shard_id;
@@ -747,9 +772,9 @@ impl ExecutionManager {
     }
 
     /// Overwrites a run without looking at its current record.
-    pub async fn set_workflow_execution(
+    pub async fn set_workflow_execution<T: ToHistoryTask>(
         &self,
-        request: &SetWorkflowExecutionRequest,
+        request: &SetWorkflowExecutionRequest<T>,
     ) -> Result<()> {
         const OPERATION: &str = "SetWorkflowExecution";
         let store_request = types::SetWorkflowExecutionRequest {
@@ -1099,7 +1124,7 @@ impl ExecutionManager {
         })
     }
 
-    async fn delete_history_tasks(&self, shard_id: i32, mutation: &WorkflowMutation) {
+    async fn delete_history_tasks<T: Sync>(&self, shard_id: i32, mutation: &WorkflowMutation<T>) {
         if mutation.best_effort_delete_tasks.is_empty()
             || !(self.options.best_effort_delete_tasks)()
         {
@@ -1192,6 +1217,6 @@ impl ExecutionManager {
     }
 }
 
-fn state_of(snapshot: &Option<WorkflowSnapshot>) -> Option<i32> {
+fn state_of<T>(snapshot: &Option<WorkflowSnapshot<T>>) -> Option<i32> {
     snapshot.as_ref().map(|s| s.execution_state.state)
 }
