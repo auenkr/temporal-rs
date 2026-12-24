@@ -183,6 +183,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
+		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
+		selected = []scenarios.Scenario{scenarios.PauseHandoff(impl["history"])}
+	}
 	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "restarts" && !strings.HasPrefix(scenario.Name, "restart_") {
 			continue
@@ -232,6 +238,9 @@ func serverEnvironment() ([]string, error) {
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "pause_handoff" {
+		dynamicConfig, err = filepath.Abs("config/pause.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "retention" {
 		dynamicConfig, err = filepath.Abs("config/retention.yaml")

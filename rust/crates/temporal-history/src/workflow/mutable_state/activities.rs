@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use temporal_proto::temporal::api::activity::v1::ActivityOptions;
 use temporal_proto::temporal::api::common::v1::{Payloads, RetryPolicy, WorkerVersionStamp};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::api::enums::v1::{PendingActivityState, RetryState, TimeoutType};
@@ -67,7 +68,7 @@ pub struct ActivityStart {
     pub started_clock: Option<VectorClock>,
 }
 
-fn activity_not_found() -> Error {
+pub(crate) fn activity_not_found() -> Error {
     Error::not_found(
         "Can't find pending activity with such ID. Invalid activityID or activity already completed",
     )
@@ -716,6 +717,32 @@ impl MutableState {
             }
             Reschedule::Now(jitter)
         })
+    }
+
+    /// Replaces all options of the activity. An attempt that waits is scheduled again with them.
+    pub fn change_activity_options(
+        &mut self,
+        scheduled_event_id: i64,
+        options: &ActivityOptions,
+    ) -> Result<()> {
+        self.update_activity(scheduled_event_id, |ai| {
+            let queue = options.task_queue.as_ref();
+            ai.task_queue = queue.map_or_else(String::new, |queue| queue.name.clone());
+            ai.schedule_to_close_timeout = options.schedule_to_close_timeout;
+            ai.schedule_to_start_timeout = options.schedule_to_start_timeout;
+            ai.start_to_close_timeout = options.start_to_close_timeout;
+            ai.heartbeat_timeout = options.heartbeat_timeout;
+            ai.priority.clone_from(&options.priority);
+            set_retry_policy(ai, &options.retry_policy.clone().unwrap_or_default());
+            // Tasks with the old stamp have no effect.
+            ai.stamp += 1;
+            ai.timer_task_status = timer_task_status::NONE;
+        })?;
+        let ai = self.pending_activity(scheduled_event_id)?;
+        if state(ai) == PendingActivityState::Scheduled {
+            self.regenerate_activity_retry_task(scheduled_event_id, None)?;
+        }
+        Ok(())
     }
 
     pub fn unpause_activity(
