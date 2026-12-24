@@ -6,12 +6,14 @@ use async_trait::async_trait;
 use temporal_common::clock::RealTimeSource;
 use temporal_dynamicconfig::keys;
 use temporal_history::queues::{
-    DlqOptions, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions, PriorityAssigner, QueueContext, QueueOptions, Rescheduler, TaskError,
+    DlqOptions, Executable, ExecuteResponse, Executor, Monitor, MonitorOptions, PriorityAssigner,
+    QueueContext, QueueOptions, Rescheduler, TaskError,
 };
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, TaskKind};
 use temporal_persistence_visibility::{
-    ManagerConfig, ManagerParams, new_manager, query::ChasmMapper,
+    ManagerConfig, ManagerParams, new_manager,
+    query::ChasmMapper,
     store::{ChasmRegistry, SearchAttributeSources},
 };
 use temporal_persistence_visibility_manager::{ClusterMetadataAdapter, VisibilityManager};
@@ -22,19 +24,33 @@ use crate::startup::Shared;
 struct Workflows;
 
 impl ChasmRegistry for Workflows {
-    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> { None }
+    fn mapper(&self, _: u32) -> Option<Arc<dyn ChasmMapper>> {
+        None
+    }
 }
 
 pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, String> {
     let config = &shared.dynamic_config;
-    let metadata = shared.persistence.cluster_metadata_manager().map_err(|e| e.to_string())?;
+    let metadata = shared
+        .persistence
+        .cluster_metadata_manager()
+        .map_err(|e| e.to_string())?;
     let provider = Arc::new(CachedManager::new(
-        Arc::new(RealTimeSource), Arc::new(ClusterMetadataAdapter(metadata)),
+        Arc::new(RealTimeSource),
+        Arc::new(ClusterMetadataAdapter(metadata)),
         keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(config),
     ));
-    let mappers = Arc::new(NamespaceMapperProvider::new(None, shared.namespaces.clone(), provider.clone(), ""));
+    let mappers = Arc::new(NamespaceMapperProvider::new(
+        None,
+        shared.namespaces.clone(),
+        provider.clone(),
+        "",
+    ));
     let params = ManagerParams {
-        attributes: SearchAttributeSources { types: provider, mappers },
+        attributes: SearchAttributeSources {
+            types: provider,
+            mappers,
+        },
         namespaces: shared.namespaces.clone(),
         chasm: Arc::new(Workflows),
         custom_store: None,
@@ -49,7 +65,9 @@ pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityMana
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    new_manager(&shared.config.persistence, &params, &limits).await.map_err(|e| e.to_string())
+    new_manager(&shared.config.persistence, &params, &limits)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 struct Background {
@@ -64,8 +82,15 @@ impl Background {
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
-            TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => api.process_workflow_task_timeout(task).await?,
-            TaskKind::StartVisibility { .. } | TaskKind::UpsertVisibility | TaskKind::CloseVisibility { .. } => api.process_visibility(task, self.visibility.as_ref()).await?,
+            TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => {
+                api.process_workflow_task_timeout(task).await?
+            }
+            TaskKind::StartVisibility { .. }
+            | TaskKind::UpsertVisibility
+            | TaskKind::CloseVisibility { .. } => {
+                api.process_visibility(task, self.visibility.as_ref())
+                    .await?
+            }
             _ => return Err(TaskError::DependencyNotCompleted),
         }
         Ok(())
@@ -75,26 +100,50 @@ impl Background {
 #[async_trait]
 impl Executor for Background {
     async fn execute(&self, executable: &dyn Executable) -> ExecuteResponse {
-        ExecuteResponse { metric_tags: vec![], executed_as_active: true, result: self.process(executable).await }
+        ExecuteResponse {
+            metric_tags: vec![],
+            executed_as_active: true,
+            result: self.process(executable).await,
+        }
     }
 }
 
-pub(super) fn queues(shard: &Arc<dyn ShardContext>, transfer: QueueOptions, visibility: Arc<dyn VisibilityManager>) -> BTreeMap<Category, QueueOptions> {
-    let executor = Arc::new(Background { shard: Arc::downgrade(shard), visibility });
+pub(super) fn queues(
+    shard: &Arc<dyn ShardContext>,
+    transfer: QueueOptions,
+    visibility: Arc<dyn VisibilityManager>,
+) -> BTreeMap<Category, QueueOptions> {
+    let executor = Arc::new(Background {
+        shard: Arc::downgrade(shard),
+        visibility,
+    });
     let mut queues = BTreeMap::new();
     for category in [Category::TIMER, Category::VISIBILITY] {
         let base = &transfer.context;
-        let (monitor, _) = Monitor::new(category.category_type, base.time.clone(), base.metrics.clone(), MonitorOptions {
-            pending_tasks_critical_count: Arc::new(|| 0),
-            reader_stuck_critical_attempts: Arc::new(|| 0),
-            reader_stuck_shadow_mode: Arc::new(|| false),
-            slice_count_critical_threshold: Arc::new(|| 0),
-        });
+        let (monitor, _) = Monitor::new(
+            category.category_type,
+            base.time.clone(),
+            base.metrics.clone(),
+            MonitorOptions {
+                pending_tasks_critical_count: Arc::new(|| 0),
+                reader_stuck_critical_attempts: Arc::new(|| 0),
+                reader_stuck_shadow_mode: Arc::new(|| false),
+                slice_count_critical_threshold: Arc::new(|| 0),
+            },
+        );
         let context = Arc::new(QueueContext {
             executor: executor.clone(),
             scheduler: base.scheduler.clone(),
-            rescheduler: Arc::new(Rescheduler::new(base.scheduler.clone(), base.time.clone(), base.metrics.clone(), base.throttle.clone())),
-            priorities: PriorityAssigner::ByTask { namespaces: base.namespaces.clone(), current_cluster: base.clusters.current_cluster_name().to_owned() },
+            rescheduler: Arc::new(Rescheduler::new(
+                base.scheduler.clone(),
+                base.time.clone(),
+                base.metrics.clone(),
+                base.throttle.clone(),
+            )),
+            priorities: PriorityAssigner::ByTask {
+                namespaces: base.namespaces.clone(),
+                current_cluster: base.clusters.current_cluster_name().to_owned(),
+            },
             time: base.time.clone(),
             metrics: base.metrics.clone(),
             namespaces: base.namespaces.clone(),
@@ -109,10 +158,17 @@ pub(super) fn queues(shard: &Arc<dyn ShardContext>, transfer: QueueOptions, visi
                 rules: base.dlq.rules.clone(),
             },
         });
-        queues.insert(category, QueueOptions {
-            context, monitor: Arc::new(monitor), batch_size: transfer.batch_size,
-            max_pending: transfer.max_pending, poll_interval: transfer.poll_interval, compact: transfer.compact,
-        });
+        queues.insert(
+            category,
+            QueueOptions {
+                context,
+                monitor: Arc::new(monitor),
+                batch_size: transfer.batch_size,
+                max_pending: transfer.max_pending,
+                poll_interval: transfer.poll_interval,
+                compact: transfer.compact,
+            },
+        );
     }
     queues.insert(Category::TRANSFER, transfer);
     queues

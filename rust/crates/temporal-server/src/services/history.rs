@@ -138,6 +138,7 @@ impl Service for History {
         self.workers.start();
         if let Err(error) = self.controller.start() {
             self.workers.stop().await;
+            self.visibility.close().await;
             return Err(error.to_string());
         }
         self.health.set_not_serving::<Rpc>().await;
