@@ -41,6 +41,10 @@ struct Shared {
 }
 
 impl Notifier {
+    pub(crate) fn has_subscribers(&self, workflow: &WorkflowKey) -> bool {
+        self.lock().workflows.contains_key(workflow)
+    }
+
     /// Subscribes to a workflow until the subscription is dropped.
     pub fn watch(&self, workflow: WorkflowKey) -> Subscription {
         let (sender, receiver) = mpsc::channel(1);

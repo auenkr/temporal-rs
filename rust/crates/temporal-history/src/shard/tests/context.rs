@@ -1454,3 +1454,298 @@ async fn cache_round_trip_preserves_future_fields() {
     assert!(fresh.state().is_none());
     fresh.release().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
+    use crate::engine::WorkflowApi;
+    use crate::handler::WorkflowEngineFactory;
+    use crate::workflow::cache::Cache;
+    use temporal_proto::temporal::api::common::v1::WorkflowExecution;
+    use temporal_proto::temporal::server::api::historyservice::v1::IsWorkflowTaskValidRequest;
+
+    let host = Host::with(FakeStore::new(), |services| {
+        services.engine_factory = Arc::new(WorkflowEngineFactory {
+            queues: services.engine_factory.clone(),
+            workflows: |shard: &Arc<dyn ShardContext>| {
+                WorkflowApi::new(
+                    shard,
+                    Cache::new(shard.shard_id(), 8, Duration::HOUR),
+                    |_| Default::default(),
+                )
+            },
+        });
+    })
+    .await;
+    let shard = host.shard().await;
+    let engine = shard.engine().await.unwrap();
+    let api = engine.workflows().unwrap();
+    let run = key(LOCAL_NS);
+    let mut clock = shard.current_vector_clock();
+    clock.clock += 1;
+    let mut request = IsWorkflowTaskValidRequest {
+        namespace_id: run.namespace_id,
+        execution: Some(WorkflowExecution {
+            workflow_id: run.workflow_id,
+            run_id: run.run_id,
+        }),
+        clock: Some(clock),
+        scheduled_event_id: 5,
+        stamp: 0,
+    };
+    let result = api.is_workflow_task_valid(request.clone()).await;
+    assert_eq!(result, Err(Error::invalid_argument("invalid task token")));
+    assert_eq!(host.store.count("assert_shard_ownership"), 1);
+
+    clock.cluster_id += 1;
+    request.clock = Some(clock);
+    let result = api.is_workflow_task_valid(request).await;
+    assert!(matches!(
+        result,
+        Err(Error::Persistence(PersistenceError::NotFound(_)))
+    ));
+    assert_eq!(host.store.count("assert_shard_ownership"), 1);
+    shard
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap();
+    assert_eq!(host.engines.last().take().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_poll_complete_with_a_real_shard() {
+    run_workflow(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn activity_round_trip_with_a_real_shard() {
+    run_workflow(true).await;
+}
+
+async fn run_workflow(with_activity: bool) {
+    use crate::engine::WorkflowApi;
+    use crate::workflow::cache::Cache;
+    use temporal_proto::temporal::api::command::v1::{
+        Command, CompleteWorkflowExecutionCommandAttributes, command::Attributes,
+    };
+    use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};
+    use temporal_proto::temporal::api::enums::v1::{CommandType, WorkflowExecutionStatus};
+    use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+    use temporal_proto::temporal::api::workflowservice::v1 as frontend;
+    use temporal_proto::temporal::server::api::historyservice::v1 as api;
+    use temporal_proto::temporal::server::api::token::v1::Task as Token;
+
+    let host = Host::new().await;
+    let shard: Arc<dyn ShardContext> = host.shard().await;
+    let api = WorkflowApi::new(&shard, Cache::new(SHARD, 8, Duration::HOUR), |_| {
+        Default::default()
+    });
+    let queue = TaskQueue {
+        name: "task-queue".into(),
+        kind: 1,
+        ..Default::default()
+    };
+    let start = api
+        .start_workflow_execution(api::StartWorkflowExecutionRequest {
+            namespace_id: LOCAL_NS.into(),
+            attempt: 1,
+            start_request: Some(frontend::StartWorkflowExecutionRequest {
+                workflow_id: "wf".into(),
+                request_id: "start".into(),
+                task_queue: Some(queue.clone()),
+                workflow_type: Some(WorkflowType {
+                    name: "type".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(start.started);
+    assert_eq!(host.store.keys(Category::TRANSFER).len(), 1);
+    let execution = WorkflowExecution {
+        workflow_id: "wf".into(),
+        run_id: start.run_id.clone(),
+    };
+    let transfer = host.store.tasks(Category::TRANSFER).pop().unwrap();
+    let dispatch = api
+        .prepare_workflow_transfer(&transfer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dispatch.execution.as_ref(), Some(&execution));
+    assert_eq!(dispatch.task_queue.as_ref(), Some(&queue));
+    assert_eq!(dispatch.clock.unwrap().clock, transfer.task_id);
+    let request = api::RecordWorkflowTaskStartedRequest {
+        namespace_id: LOCAL_NS.into(),
+        workflow_execution: Some(execution.clone()),
+        scheduled_event_id: dispatch.scheduled_event_id,
+        stamp: dispatch.stamp,
+        request_id: "poll".into(),
+        clock: start.clock,
+        poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
+            identity: "test-worker".into(),
+            task_queue: Some(queue),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let task = api
+        .record_workflow_task_started(request.clone())
+        .await
+        .unwrap();
+    assert_eq!(task.started_event_id, 3);
+    assert!(
+        api.prepare_workflow_transfer(&transfer)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(task.history.as_ref().unwrap().events.len(), 3);
+    assert_eq!(
+        api.record_workflow_task_started(request.clone()).await.unwrap(),
+        task
+    );
+    assert_eq!(host.store.count("update"), 1);
+    let mut token = Token {
+        namespace_id: LOCAL_NS.into(),
+        workflow_id: "wf".into(),
+        run_id: start.run_id,
+        scheduled_event_id: task.scheduled_event_id,
+        started_event_id: task.started_event_id,
+        attempt: task.attempt,
+        version: task.version,
+        clock: task.clock,
+        ..Default::default()
+    };
+    if with_activity {
+        use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
+        use temporal_proto::temporal::api::common::v1::ActivityType;
+        let schedule = ScheduleActivityTaskCommandAttributes {
+            use_workflow_build_id: true,
+            activity_id: "echo-1".into(),
+            activity_type: Some(ActivityType { name: "echo".into() }),
+            start_to_close_timeout: Some(crate::time::to_proto_duration(Duration::from_secs(10))),
+            ..Default::default()
+        };
+        let command = Command {
+            command_type: CommandType::ScheduleActivityTask as i32,
+            attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(schedule)),
+            ..Default::default()
+        };
+        api.respond_workflow_task_completed(token.clone(), api::RespondWorkflowTaskCompletedRequest {
+            namespace_id: LOCAL_NS.into(),
+            complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
+                commands: vec![command],
+                ..Default::default()
+            }),
+        }).await.unwrap();
+        let activity = host.store.tasks(Category::TRANSFER).pop().unwrap();
+        let dispatch = api.prepare_activity_transfer(&activity).await.unwrap().unwrap();
+        assert_eq!(dispatch.scheduled_event_id, 5);
+        assert_eq!(dispatch.clock.unwrap().clock, activity.task_id);
+        let poll = api::RecordActivityTaskStartedRequest {
+            namespace_id: LOCAL_NS.into(),
+            workflow_execution: Some(execution.clone()),
+            scheduled_event_id: dispatch.scheduled_event_id,
+            request_id: "activity-poll".into(),
+            stamp: dispatch.stamp,
+            clock: dispatch.clock,
+            poll_request: Some(frontend::PollActivityTaskQueueRequest {
+                task_queue: dispatch.task_queue,
+                identity: "echo-worker".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let started = api.record_activity_task_started(poll.clone()).await.unwrap();
+        assert_eq!(started.scheduled_event.as_ref().unwrap().event_id, 5);
+        assert_eq!(api.record_activity_task_started(poll).await.unwrap(), started);
+        assert!(api.prepare_activity_transfer(&activity).await.unwrap().is_none());
+        let complete = api::RespondActivityTaskCompletedRequest {
+            namespace_id: LOCAL_NS.into(),
+            complete_request: Some(frontend::RespondActivityTaskCompletedRequest {
+                identity: "echo-worker".into(),
+                ..Default::default()
+            }),
+        };
+        let activity_token = Token {
+            namespace_id: LOCAL_NS.into(),
+            workflow_id: execution.workflow_id.clone(),
+            run_id: execution.run_id.clone(),
+            scheduled_event_id: 5,
+            activity_id: "echo-1".into(),
+            attempt: started.attempt,
+            clock: started.clock,
+            version: started.version,
+            start_version: started.start_version,
+            ..Default::default()
+        };
+        api.respond_activity_task_completed(activity_token.clone(), complete.clone()).await.unwrap();
+        assert!(api.respond_activity_task_completed(activity_token, complete).await.is_err());
+        let next = host.store.tasks(Category::TRANSFER).pop().unwrap();
+        let dispatch = api.prepare_workflow_transfer(&next).await.unwrap().unwrap();
+        assert_eq!(dispatch.scheduled_event_id, 8);
+        let next = api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
+            scheduled_event_id: dispatch.scheduled_event_id,
+            stamp: dispatch.stamp,
+            clock: dispatch.clock,
+            request_id: "poll-2".into(),
+            ..request
+        }).await.unwrap();
+        assert_eq!(next.previous_started_event_id, 3);
+        assert_eq!(next.started_event_id, 9);
+        token.scheduled_event_id = next.scheduled_event_id;
+        token.started_event_id = next.started_event_id;
+        token.attempt = next.attempt;
+        token.clock = next.clock;
+        token.version = next.version;
+    }
+    let command = Command {
+        command_type: CommandType::CompleteWorkflowExecution as i32,
+        attributes: Some(Attributes::CompleteWorkflowExecutionCommandAttributes(
+            CompleteWorkflowExecutionCommandAttributes::default(),
+        )),
+        ..Default::default()
+    };
+    let wait = api.get_mutable_state(api::GetMutableStateRequest {
+        namespace_id: LOCAL_NS.into(),
+        execution: Some(execution.clone()),
+        expected_next_event_id: token.started_event_id + 1,
+        ..Default::default()
+    });
+    let finish = api.respond_workflow_task_completed(
+        token,
+        api::RespondWorkflowTaskCompletedRequest {
+            namespace_id: LOCAL_NS.into(),
+            complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
+                commands: vec![command],
+                identity: "test-worker".into(),
+                ..Default::default()
+            }),
+        },
+    );
+    let (snapshot, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        async { tokio::try_join!(biased; wait, finish) },
+    ).await.unwrap().unwrap();
+    assert_eq!(snapshot.workflow_status, WorkflowExecutionStatus::Completed as i32);
+    let response = api
+        .get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
+            namespace_id: LOCAL_NS.into(),
+            request: Some(frontend::GetWorkflowExecutionHistoryRequest {
+                execution: Some(execution),
+                maximum_page_size: 100,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    let count = if with_activity { 11 } else { 5 };
+    assert_eq!(response.history.unwrap().events.len(), count);
+    let rows = host.store.rows();
+    let mutation = rows.mutation.as_ref().unwrap();
+    let state = Stored::<pb::WorkflowExecutionState>::from_blob(&mutation.execution_state).unwrap();
+    assert_eq!(state.status(), WorkflowExecutionStatus::Completed);
+    assert_eq!(mutation.next_event_id, count as i64 + 1);
+}

@@ -341,3 +341,13 @@ or tasks_v2 and compare its decoded contents after changing the Matching
 binary. A real SDK worker then receives a token for that run and completes it.
 Check the scheduled and started event IDs, attempt, and single completion in
 Go History. Run both directions, and use two Go restarts for the baseline.
+
+### First mixed production evidence and paired restart
+
+Actions 51513518923 at 2752f0b passed workflow_complete and workflow_activity
+on Go and in both Rust Matching runs (one iteration each). No h2 override
+was needed. A separate wip/m4-history branch includes cef0027 from History.
+The matching_history selection retains the individual and joint matrix,
+restarts both processes on a pending task, checks executable identity,
+the shard range increase, allocated task contents and worker token, then
+rereads all five ordered events and the completion payload through History.

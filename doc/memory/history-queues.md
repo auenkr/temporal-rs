@@ -46,3 +46,25 @@ Remaining work includes concrete category executors, host construction in the se
 binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
 mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
 after each batch. Replication and in-memory timers need their own paths.
+
+## Timer and visibility execution
+
+The production branch worker/m2-history-background is based on M6 3e11968 and includes
+the b47d766 startup fixture. Retire the earlier worker/m2-timer-visibility experiment
+which includes an unrelated HTTP/2 override. M6 owns all Matching dispatch. The timer
+executor checks event, stamp, attempt, version and start state under the run lease. A
+timeout and the next transfer task are persisted together. M6 then submits it through
+Shared.matching(). An obsolete timeout completes without another dispatch.
+
+History opens the configured SQL visibility manager with the cluster metadata and
+namespace search attribute mappers. Start, upsert and close copy the workflow fields
+under the lease and release it before the visibility RPC. The task ID orders writes.
+Unsupported timer and visibility kinds remain pending via DependencyNotCompleted.
+This includes retention deletes and activity, user and run timers. Missing category
+support can eventually consume pending capacity. Speculative timers, CHASM, time
+skipping, external payload indexing and standby redelivery remain out of scope here.
+
+Run the workflow_timeout_visibility Evals scenario with history=rust and the other
+three Go services. An isolated queue ensures the first poll goes unanswered. The
+scenario checks running visibility, a second delivery at attempt two, a single timeout,
+then close time and eight history events in the visibility row.

@@ -376,3 +376,44 @@ func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
 	fmt.Printf("matching takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
 	return nil
 }
+
+// SwapHistory waits for exit and ring removal before reusing the same listen address.
+func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
+	if err := c.StopService("history"); err != nil {
+		return err
+	}
+	if err := c.waitFor(ctx, func(ctx context.Context) error {
+		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
+			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+			if err != nil {
+				return err
+			}
+			for _, ring := range response.GetMembershipInfo().GetRings() {
+				if ring.GetRole() == "history" && ring.GetMemberCount() != 0 {
+					return fmt.Errorf("previous history host still registered")
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	c.cfg.Impl["history"] = impl
+	if err := c.StartService(ctx, "history"); err != nil {
+		return err
+	}
+	pid := c.PIDs()["history"]
+	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return err
+	}
+	expected, err := os.Stat(c.cfg.Binaries[impl])
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(actual, expected) {
+		return fmt.Errorf("unexpected history binary at pid %d", pid)
+	}
+	fmt.Printf("history takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
+	return nil
+}

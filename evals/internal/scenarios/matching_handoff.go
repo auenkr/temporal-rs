@@ -63,7 +63,7 @@ func MatchingHandoff(candidate string) Scenario {
 			}
 		}
 		for _, next := range []string{candidate, cluster.Go} {
-			if err := handoffTask(ctx, env, next); err != nil {
+			if err := handoffTask(ctx, env, next, ""); err != nil {
 				return fmt.Errorf("handoff to %s: %w", next, err)
 			}
 		}
@@ -71,7 +71,14 @@ func MatchingHandoff(candidate string) Scenario {
 	}}
 }
 
-func handoffTask(ctx context.Context, env *Env, next string) error {
+// Restart both owning processes while a real SDK workflow is waiting for its first poll.
+func MatchingHistoryRestart(matching, history string) Scenario {
+	return Scenario{Name: "matching_history_restart", Once: true, Run: func(ctx context.Context, env *Env) error {
+		return handoffTask(ctx, env, matching, history)
+	}}
+}
+
+func handoffTask(ctx context.Context, env *Env, next, history string) error {
 	queue := "handoff-" + uuid.NewString()
 	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 5 * time.Minute,
@@ -86,6 +93,28 @@ func handoffTask(ctx context.Context, env *Env, next string) error {
 		return err
 	}); err != nil {
 		return err
+	}
+	ns := before.GetData().GetNamespaceId()
+	if history != "" {
+		old, err := inspectRun(ctx, ns, run)
+		if err != nil {
+			return err
+		}
+		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
+			return err
+		}
+		if err := eventually(ctx, 20*time.Second, func() error {
+			row, err := inspectRun(ctx, ns, run)
+			if err != nil {
+				return err
+			}
+			if row.shard != old.shard || row.epoch <= old.epoch || row.nodes != old.nodes {
+				return fmt.Errorf("unexpected shard ownership after restart: %+v -> %+v", old, row)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	if err := env.Cluster.SwapMatching(ctx, next); err != nil {
 		return err
@@ -145,6 +174,13 @@ func handoffTask(ctx context.Context, env *Env, next string) error {
 		if err := env.wantEvents(ctx, run, kind, 1); err != nil {
 			return err
 		}
+	}
+	if history != "" {
+		row, err := inspectRun(ctx, ns, run)
+		if err != nil {
+			return err
+		}
+		return reread(ctx, env.Namespace, ns, run, history, row, "completed:"+queue)
 	}
 	return nil
 }
