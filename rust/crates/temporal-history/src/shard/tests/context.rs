@@ -1559,7 +1559,11 @@ async fn start_poll_complete_with_a_real_shard() {
         run_id: start.run_id.clone(),
     };
     let transfer = host.store.tasks(Category::TRANSFER).pop().unwrap();
-    let dispatch = api.prepare_workflow_transfer(&transfer).await.unwrap().unwrap();
+    let dispatch = api
+        .prepare_workflow_transfer(&transfer)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(dispatch.execution.as_ref(), Some(&execution));
     assert_eq!(dispatch.task_queue.as_ref(), Some(&queue));
     assert_eq!(dispatch.clock.unwrap().clock, transfer.task_id);
@@ -1582,7 +1586,12 @@ async fn start_poll_complete_with_a_real_shard() {
         .await
         .unwrap();
     assert_eq!(task.started_event_id, 3);
-    assert!(api.prepare_workflow_transfer(&transfer).await.unwrap().is_none());
+    assert!(
+        api.prepare_workflow_transfer(&transfer)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(task.history.as_ref().unwrap().events.len(), 3);
     assert_eq!(
         api.record_workflow_task_started(request).await.unwrap(),
@@ -1620,21 +1629,30 @@ async fn start_poll_complete_with_a_real_shard() {
     )
     .await
     .unwrap();
-    let snapshot = api.get_mutable_state(api::GetMutableStateRequest {
-        namespace_id: LOCAL_NS.into(),
-        execution: Some(execution.clone()),
-        ..Default::default()
-    }).await.unwrap();
-    assert_eq!(snapshot.workflow_status, WorkflowExecutionStatus::Completed as i32);
-    assert_eq!(snapshot.next_event_id, 6);
-    let response = api.get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
-        namespace_id: LOCAL_NS.into(),
-        request: Some(frontend::GetWorkflowExecutionHistoryRequest {
-            execution: Some(execution),
-            maximum_page_size: 100,
+    let snapshot = api
+        .get_mutable_state(api::GetMutableStateRequest {
+            namespace_id: LOCAL_NS.into(),
+            execution: Some(execution.clone()),
             ..Default::default()
-        }),
-    }).await.unwrap();
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot.workflow_status,
+        WorkflowExecutionStatus::Completed as i32
+    );
+    assert_eq!(snapshot.next_event_id, 6);
+    let response = api
+        .get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
+            namespace_id: LOCAL_NS.into(),
+            request: Some(frontend::GetWorkflowExecutionHistoryRequest {
+                execution: Some(execution),
+                maximum_page_size: 100,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
     assert_eq!(response.history.unwrap().events.len(), 5);
     let rows = host.store.rows();
     let mutation = rows.mutation.as_ref().unwrap();

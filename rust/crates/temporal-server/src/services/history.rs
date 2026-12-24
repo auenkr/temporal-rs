@@ -1,17 +1,15 @@
 //! The History service lifecycle. The queue implementation is injected so
 //! this builder cannot silently accept workflow writes without dispatch.
 mod transfer;
-use temporal_history::scheduler::Scheduler;
 use std::sync::Arc;
+use temporal_history::scheduler::Scheduler;
 
 use async_trait::async_trait;
 use temporal_common::clock::RealTimeSource;
 use temporal_dynamicconfig::keys;
 use temporal_history::engine::WorkflowApi;
 use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
-use temporal_history::shard::{
-    Config, Controller, ShardContext, ShardImplFactory, ShardServices,
-};
+use temporal_history::shard::{Config, Controller, ShardContext, ShardImplFactory, ShardServices};
 use temporal_history::tasks::CategoryRegistry;
 use temporal_history::workflow::cache::Cache;
 use temporal_membership::{Monitor, ServiceName};
@@ -107,7 +105,8 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }),
     };
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter).add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+    let routes = Routes::new(reporter)
+        .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
         workers,
         monitor: shared.monitor.clone(),
@@ -131,13 +130,23 @@ impl Service for History {
         self.workers.start();
         self.controller.start().map_err(|e| e.to_string())?;
         self.health.set_serving::<Rpc>().await;
-        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::Serving).await;
+        self.health
+            .set_service_status(
+                "temporal.api.workflowservice.v1.HistoryService",
+                tonic_health::ServingStatus::Serving,
+            )
+            .await;
         Ok(())
     }
 
     async fn drain(&self) {
         self.health.set_not_serving::<Rpc>().await;
-        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::NotServing).await;
+        self.health
+            .set_service_status(
+                "temporal.api.workflowservice.v1.HistoryService",
+                tonic_health::ServingStatus::NotServing,
+            )
+            .await;
         if let Err(error) = self.monitor.evict_self().await {
             tracing::warn!(%error, "history membership eviction failed");
         }

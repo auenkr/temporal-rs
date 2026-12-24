@@ -448,10 +448,7 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(
-            &run_with(&["start"], &[]),
-            "frontend, matching, worker",
-        );
+        assert_missing(&run_with(&["start"], &[]), "frontend, matching, worker");
     }
 
     #[test]
