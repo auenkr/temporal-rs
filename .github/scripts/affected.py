@@ -133,6 +133,10 @@ def component_changed(base, head, reasons):
     if not set(os.environ.get("COMPONENT_CRATES", "").split()).isdisjoint(reasons):
         return True
     workflow = os.environ.get("COMPONENT_WORKFLOW", "").partition("@")[0]
+    if workflow.endswith("/persistence.yml") and git(
+        "diff", "--name-only", f"{base}...{head}", "--", "evals/scripts/compare-persistence.sh"
+    ):
+        return True
     paths = git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines()
     return AFFECTED in paths or any(workflow.endswith(f"/{path}") for path in paths)
 

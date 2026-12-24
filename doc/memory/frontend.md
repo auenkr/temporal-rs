@@ -359,3 +359,13 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | ListExecutions | no |
 | CountExecutions | no |
 | CloseNamespaceRestore | no |
+
+### M5 integration on M3
+
+The persistence interop server shares the SQL factory between managers and
+registries. Keep the visibility dispatch before the raw store fallback.
+The persistence workflow discovers namespace-store changes through the interop
+crate dependency. Its eval wrapper requires the Go registry, cluster metadata
+and search attribute comparisons to pass on each database.
+The uncommitted namespace RPC work from the m5-namespaces checkout is preserved
+separately on worker/m5-namespaces-snapshot for follow-up.

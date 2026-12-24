@@ -42,6 +42,7 @@ impl Server {
         if let Some(result) = self.registries.call(method, args).await {
             return result;
         }
+        match self.visibility.call(method, args).await {
             Some(result) => result,
             None => self.stores.call(method, args).await,
         }
