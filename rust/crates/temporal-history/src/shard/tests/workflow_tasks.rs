@@ -507,7 +507,9 @@ async fn upsert_stores_sql_fields_and_replays_aliases() {
         )
     };
     let (_, token) = run.poll().await;
-    run.commands(&token, vec![upsert("AliasForKeyword01")]).await.unwrap();
+    run.commands(&token, vec![upsert("AliasForKeyword01")])
+        .await
+        .unwrap();
     let stored = run.describe(false, &run.execution.run_id).await.unwrap();
     let state = stored.database_mutable_state.unwrap();
     let fields = state.execution_info.unwrap().search_attributes;
@@ -521,9 +523,13 @@ async fn upsert_stores_sql_fields_and_replays_aliases() {
             ..Default::default()
         }),
     };
-    let page = Box::pin(run.api.get_workflow_execution_history_reverse(request)).await.unwrap();
+    let page = Box::pin(run.api.get_workflow_execution_history_reverse(request))
+        .await
+        .unwrap();
     let events = page.response.unwrap().history.unwrap().events;
-    let Some(EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(attr)) = &events[0].attributes else {
+    let Some(EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(attr)) =
+        &events[0].attributes
+    else {
         panic!("missing upsert")
     };
     let fields = &attr.search_attributes.as_ref().unwrap().indexed_fields;
@@ -543,6 +549,8 @@ async fn mutable_state_poll_reserves_the_callers_last_second() {
     let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(500);
     let poll = run.api.get_mutable_state(request, Some(deadline));
     let state = tokio::time::timeout(std::time::Duration::from_millis(100), poll)
-        .await.unwrap().unwrap();
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(state.next_event_id, 3);
 }
