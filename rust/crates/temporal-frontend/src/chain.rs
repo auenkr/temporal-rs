@@ -45,9 +45,10 @@ use temporal_common::{
 };
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
 use temporal_namespace::Registry;
+use temporal_rpc::client::Connection;
 use tonic::{
     Code, Extensions, Request, Response, Status, client::Grpc, codegen::http::uri::PathAndQuery,
-    metadata::MetadataMap, transport::Channel,
+    metadata::MetadataMap,
 };
 use tonic_prost::ProstCodec;
 
@@ -135,7 +136,7 @@ trait Invoke: Send + Sync {
 
     async fn remote(
         &self,
-        channel: Channel,
+        channel: Connection,
         method: &'static str,
         request: &dyn ApiRequest,
         metadata: MetadataMap,
@@ -714,7 +715,7 @@ where
 
     async fn remote(
         &self,
-        channel: Channel,
+        channel: Connection,
         method: &'static str,
         request: &dyn ApiRequest,
         metadata: MetadataMap,

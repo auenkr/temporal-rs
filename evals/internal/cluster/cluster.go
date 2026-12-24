@@ -265,10 +265,20 @@ func (c *Cluster) StopService(service string) error {
 	if p == nil {
 		return fmt.Errorf("%s is not running", service)
 	}
-	delete(c.processes, service)
+	// Check only this shutdown. Earlier scenarios may have stopped Matching.
+	checkPolls := service == "frontend" && os.Getenv("EVALS_SCENARIO") == "restart_frontend"
+	var offset int64
+	if checkPolls {
+		info, err := os.Stat(p.logPath)
+		if err != nil {
+			return err
+		}
+		offset = info.Size()
+	}
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		return err
 	}
+	delete(c.processes, service)
 	select {
 	case <-p.done:
 	case <-time.After(stopTimeout):
@@ -279,6 +289,20 @@ func (c *Cluster) StopService(service string) error {
 	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
 		output, _ := os.ReadFile(p.logPath)
 		return &ExitError{Service: service, Impl: c.cfg.Impl[service], ExitCode: code, Output: string(output)}
+	}
+	if checkPolls {
+		output, err := os.ReadFile(p.logPath)
+		if err != nil {
+			return err
+		}
+		if int64(len(output)) < offset {
+			return fmt.Errorf("frontend log truncated during shutdown: %s", p.logPath)
+		}
+		for _, message := range []string{"Failed to cancel outstanding poller.", "Stopped before all outstanding polls were canceled."} {
+			if count := strings.Count(string(output[offset:]), message); count > 0 {
+				return fmt.Errorf("%s frontend shutdown: %d occurrences of %q in %s", c.cfg.Impl[service], count, message, p.logPath)
+			}
+		}
 	}
 	return nil
 }

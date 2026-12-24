@@ -1,34 +1,46 @@
-//! The cluster description used by operators and membership probes.
-use temporal_common::{error::ServiceError, headers};
-use temporal_frontend::workflow_handler::Stores;
-use temporal_membership::ServiceName;
-use temporal_proto::temporal::server::api::{
-    adminservice::v1::{
-        DescribeClusterRequest, DescribeClusterResponse, admin_service_server::AdminService,
-    },
-    cluster::v1::{HostInfo, MembershipInfo, RingInfo},
+//! What AdminService needs from the membership and the database.
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use temporal_common::error::ServiceError;
+use temporal_frontend::{
+    admin_handler::{AdminHandler, Database, Hosts, Parts},
+    workflow_handler::Stores,
 };
-use tonic::{Request, Response, Status};
+use temporal_membership::{Monitor, ServiceName};
+use temporal_persistence::{
+    PersistenceError,
+    manager::{
+        ClusterMetadataManager, MetadataManager, TaskManager, metadata::Namespace,
+        task::GetTasksResponse,
+    },
+    types::{
+        GetClusterMembersRequest, GetClusterMembersResponse, GetNamespaceRequest, GetTasksRequest,
+        PageRequest,
+    },
+};
+use temporal_proto::temporal::server::api::{
+    cluster::v1::{HostInfo, MembershipInfo, RingInfo},
+    persistence::v1::ClusterMetadata,
+};
 
 use crate::startup::Shared;
 
 pub(super) use temporal_proto::temporal::server::api::adminservice::v1::admin_service_server::AdminServiceServer;
 
-pub(super) struct Admin {
-    pub shared: Shared,
-    pub stores: Stores,
+struct Members {
+    monitor: Arc<dyn Monitor>,
+    /// The address of this host.
+    current: String,
 }
 
-#[tonic::async_trait]
-impl AdminService for Admin {
-    async fn describe_cluster(
-        &self,
-        request: Request<DescribeClusterRequest>,
-    ) -> Result<Response<DescribeClusterResponse>, Status> {
-        let monitor = &self.shared.monitor;
-        let reachable_members = monitor
-            .reachable_members()
-            .map_err(|e| Status::unavailable(e.to_string()))?;
+fn unavailable(error: impl ToString) -> ServiceError {
+    ServiceError::unavailable(error.to_string())
+}
+
+impl Hosts for Members {
+    fn membership(&self) -> Result<MembershipInfo, ServiceError> {
+        let reachable_members = self.monitor.reachable_members().map_err(unavailable)?;
         let mut rings = Vec::new();
         for role in [
             ServiceName::Frontend,
@@ -37,66 +49,129 @@ impl AdminService for Admin {
             ServiceName::Matching,
             ServiceName::Worker,
         ] {
-            let resolver = match monitor.resolver(role) {
+            let resolver = match self.monitor.resolver(role) {
                 Ok(resolver) => resolver,
                 Err(_) if role == ServiceName::InternalFrontend => continue,
-                Err(e) => return Err(Status::unavailable(e.to_string())),
+                Err(e) => return Err(unavailable(e)),
             };
-            let members = resolver
-                .members()
-                .into_iter()
-                .map(|host| HostInfo {
-                    identity: host.address().to_owned(),
-                })
-                .collect();
+            let members = resolver.members().into_iter();
+            let members = members.map(|host| HostInfo {
+                identity: host.address().to_owned(),
+            });
             rings.push(RingInfo {
                 role: role.as_str().into(),
                 member_count: resolver.member_count() as i32,
-                members,
+                members: members.collect(),
             });
         }
-        let membership_info = MembershipInfo {
+        Ok(MembershipInfo {
             current_host: Some(HostInfo {
-                identity: self.shared.host.address().to_owned(),
+                identity: self.current.clone(),
             }),
             reachable_members,
             rings,
-        };
-        let request = request.into_inner();
-        let name = if request.cluster_name.is_empty() {
-            self.shared.cluster.current_cluster_name()
-        } else {
-            &request.cluster_name
-        };
-        let manager = self
-            .shared
-            .persistence
-            .cluster_metadata_manager()
-            .map_err(ServiceError::from)?;
-        let cluster = manager
-            .get_cluster_metadata(name)
-            .await
-            .map_err(ServiceError::from)?
-            .metadata
-            .into_message();
-        Ok(Response::new(DescribeClusterResponse {
-            supported_clients: headers::SUPPORTED_CLIENTS
-                .iter()
-                .map(|(name, versions)| ((*name).into(), (*versions).into()))
-                .collect(),
-            server_version: headers::SERVER_VERSION.into(),
-            membership_info: Some(membership_info),
-            cluster_id: cluster.cluster_id,
-            cluster_name: cluster.cluster_name,
-            history_shard_count: cluster.history_shard_count,
-            persistence_store: self.stores.execution_store_name.clone(),
-            visibility_store: self.stores.visibility.store_names().join(","),
-            version_info: cluster.version_info,
-            failover_version_increment: cluster.failover_version_increment,
-            initial_failover_version: cluster.initial_failover_version,
-            is_global_namespace_enabled: cluster.is_global_namespace_enabled,
-            tags: cluster.tags,
-            http_address: cluster.http_address,
-        }))
+        })
     }
+
+    fn history(&self, shard: i32) -> Result<String, ServiceError> {
+        let resolver = self.monitor.resolver(ServiceName::History);
+        let resolver = resolver.map_err(unavailable)?;
+        let host = resolver.lookup(&shard.to_string()).map_err(unavailable)?;
+        Ok(host.address().to_owned())
+    }
+}
+
+struct Tables {
+    namespaces: MetadataManager,
+    clusters: ClusterMetadataManager,
+    tasks: TaskManager,
+    /// `None` if the database has no table for fairness.
+    fair_tasks: Option<TaskManager>,
+}
+
+#[async_trait]
+impl Database for Tables {
+    async fn delete_cluster(&self, name: &str) -> Result<(), ServiceError> {
+        Ok(self.clusters.delete_cluster_metadata(name).await?)
+    }
+
+    async fn namespace(&self, key: &GetNamespaceRequest) -> Result<Namespace, ServiceError> {
+        Ok(self.namespaces.get_namespace(key).await?)
+    }
+
+    async fn cluster(&self, name: &str) -> Result<ClusterMetadata, ServiceError> {
+        let cluster = self.clusters.get_cluster_metadata(name).await?;
+        Ok(cluster.metadata.into_message())
+    }
+
+    async fn clusters(
+        &self,
+        page_size: i32,
+        next_page_token: Vec<u8>,
+    ) -> Result<(Vec<ClusterMetadata>, Vec<u8>), ServiceError> {
+        let page = PageRequest {
+            page_size,
+            next_page_token,
+        };
+        let page = self.clusters.list_cluster_metadata(&page).await?;
+        let clusters = page.cluster_metadata.into_iter();
+        let clusters = clusters.map(|cluster| cluster.metadata.into_message());
+        // All three pinned Go SQL plugins omit cluster_name from the SELECT.
+        // At the RPC boundary they therefore return a gob empty string for a full page.
+        let token = if page.next_page_token.is_empty() {
+            Vec::new()
+        } else {
+            temporal_persistence::token::gob::encode_string("")
+        };
+        Ok((clusters.collect(), token))
+    }
+
+    async fn cluster_members(
+        &self,
+        request: &GetClusterMembersRequest,
+    ) -> Result<GetClusterMembersResponse, ServiceError> {
+        Ok(self.clusters.get_cluster_members(request).await?)
+    }
+
+    async fn tasks(
+        &self,
+        fair: bool,
+        request: &GetTasksRequest,
+    ) -> Result<GetTasksResponse, ServiceError> {
+        let tasks = if fair {
+            self.fair_tasks.as_ref().ok_or_else(|| {
+                ServiceError::invalid_argument("Fairness table is not available on this cluster")
+            })?
+        } else {
+            &self.tasks
+        };
+        Ok(tasks.get_tasks(request).await?)
+    }
+}
+
+pub(super) fn handler(shared: &Shared, stores: Stores) -> Result<AdminHandler, String> {
+    let error = |e: PersistenceError| e.to_string();
+    let persistence = &shared.persistence;
+    let database = Tables {
+        namespaces: persistence.metadata_manager().map_err(error)?,
+        clusters: persistence.cluster_metadata_manager().map_err(error)?,
+        tasks: persistence.task_manager().map_err(error)?,
+        fair_tasks: persistence.fair_task_manager().ok(),
+    };
+    let parts = Parts {
+        registry: shared.namespaces.clone(),
+        current_cluster: shared.cluster.current_cluster_name().to_owned(),
+        shard_count: shared.config.persistence.num_history_shards,
+        history: shared.clients.history(),
+        matching: shared.matching().map_err(|e| e.to_string())?,
+        scheduler: shared.clients.history(),
+        operator: shared.clients.operator(),
+        stores,
+        hosts: Arc::new(Members {
+            monitor: shared.monitor.clone(),
+            current: shared.host.address().to_owned(),
+        }),
+        database: Arc::new(database),
+    };
+    Ok(AdminHandler::new(&shared.dynamic_config, parts))
 }

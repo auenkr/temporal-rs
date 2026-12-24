@@ -8,13 +8,26 @@ use std::{env, fs};
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use prost_reflect::{
-    DescriptorPool, ExtensionDescriptor, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor,
+    DescriptorPool, DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind, MessageDescriptor,
+    MethodDescriptor,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The prefix of operation names in metrics, and the service.
-const SERVICES: [(&str, &str); 5] = [
+const SERVICES: [(&str, &str); 8] = [
+    (
+        "ActivityClient",
+        "temporal.server.chasm.lib.activity.proto.v1.ActivityService",
+    ),
+    (
+        "NexusOperationClient",
+        "temporal.server.chasm.lib.nexusoperation.proto.v1.NexusOperationService",
+    ),
+    (
+        "SchedulerClient",
+        "temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService",
+    ),
     (
         "HistoryClient",
         "temporal.server.api.historyservice.v1.HistoryService",
@@ -94,6 +107,9 @@ fn main() -> Result<()> {
     let routing = pool
         .get_extension_by_name("temporal.server.api.historyservice.v1.routing")
         .ok_or("no routing extension")?;
+    let chasm_routing = pool
+        .get_extension_by_name("temporal.server.api.routing.v1.routing")
+        .ok_or("no routing extension of CHASM")?;
     let mut out = String::new();
     for (prefix, name) in SERVICES {
         let service = pool
@@ -110,7 +126,9 @@ fn main() -> Result<()> {
             .map(|method| Method::new(method, prefix, &path))
             .collect();
         let client = match prefix {
-            "HistoryClient" => "RoutedHistoryClient",
+            "HistoryClient" | "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
+                "RoutedHistoryClient"
+            }
             "MatchingClient" => "RoutedMatchingClient",
             _ => "DirectClient",
         };
@@ -119,6 +137,10 @@ fn main() -> Result<()> {
                 return Ok(method.forward_stream());
             }
             Ok(match prefix {
+                "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
+                    chasm(method, &chasm_routing)
+                        .map_err(|error| format!("{}: {error}", method.name))?
+                }
                 "HistoryClient" => history(method, &routing)
                     .map_err(|error| format!("{}: {error}", method.name))?,
                 "MatchingClient" => {
@@ -157,6 +179,7 @@ struct Method {
     limit: &'static str,
     streaming: bool,
     service: String,
+    options: DynamicMessage,
 }
 
 impl Method {
@@ -168,6 +191,7 @@ impl Method {
             request: message_type(&method.input()),
             response: message_type(&method.output()),
             input: method.input(),
+            options: method.options(),
             limit: limit(prefix, &name),
             streaming: method.is_client_streaming(),
             service: service.to_owned(),
@@ -349,6 +373,32 @@ fn history(method: &Method, routing: &ExtensionDescriptor) -> Result<String> {
         "{message}let shard = {shard};\n        \
          self.unary(\"{}\", shard, request, Limit::{}).await",
         method.path, method.limit
+    ))
+}
+
+/// The shard comes from the first business ID that is set.
+fn chasm(method: &Method, routing: &ExtensionDescriptor) -> Result<String> {
+    let options = method.options.get_extension(routing);
+    let options = options.as_message().ok_or("the option is not a message")?;
+    let paths = options.get_field_by_name("business_id");
+    let paths = paths.as_deref().and_then(|paths| paths.as_list());
+    let ids = paths
+        .unwrap_or_default()
+        .iter()
+        .map(|path| access(&method.input, path.as_str().unwrap_or_default()).text())
+        .collect::<Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Err("no business ID to route by".into());
+    }
+    Ok(format!(
+        "let m = request.get_ref();\n        \
+         let id = [{}].into_iter().find(|id| !id.is_empty()).unwrap_or_default();\n        \
+         let shard = self.workflow_shard({}, id);\n        \
+         self.unary(\"{}\", shard, request, Limit::{}).await",
+        ids.join(", "),
+        access(&method.input, "namespace_id").text()?,
+        method.path,
+        method.limit
     ))
 }
 

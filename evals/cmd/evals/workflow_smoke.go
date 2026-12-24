@@ -21,15 +21,24 @@ import (
 // Start on the Rust frontend, poll Go matching, then send the token back to
 // Go history via the Rust frontend. Use a private queue with no SDK worker.
 func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
+	return workflowSmokeFrom(ctx, client, client, namespace, 7243)
+}
+
+func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecutionRequest {
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: "smoke-" + id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	req := &workflowservice.StartWorkflowExecutionRequest{
+	return &workflowservice.StartWorkflowExecutionRequest{
 		Namespace: namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &commonpb.WorkflowType{Name: "SmokeWorkflow"}, TaskQueue: queue,
 		WorkflowExecutionTimeout: durationpb.New(2 * time.Minute),
 		WorkflowTaskTimeout:      durationpb.New(20 * time.Second),
 		Identity:                 "mixed-frontend-smoke",
 	}
+}
+
+func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string, httpPort int) (*commonpb.WorkflowExecution, *historypb.History, error) {
+	req := smokeStartRequest(namespace)
+	id, queue := req.WorkflowId, req.TaskQueue
 	// Let the Go peers learn the new namespace and the new frontend join
 	// membership. Keep the same request ID across transient startup failures.
 	startCtx, cancelStart := context.WithTimeout(ctx, 45*time.Second)
@@ -37,7 +46,7 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	var started *workflowservice.StartWorkflowExecutionResponse
 	for {
 		var err error
-		started, err = client.StartWorkflowExecution(startCtx, req)
+		started, err = starter.StartWorkflowExecution(startCtx, req)
 		if err == nil {
 			break
 		}
@@ -49,11 +58,20 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	execution := &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.GetRunId()}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, 65*time.Second)
 	defer cancelPoll()
-	task, err := client.PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
-		Namespace: namespace, TaskQueue: queue, Identity: req.Identity,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("poll workflow task: %w", err)
+	// A long poll that began while Matching still saw the old owner can
+	// expire empty. Poll again within the same deadline, as an SDK does.
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for {
+		var err error
+		task, err = client.PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: namespace, TaskQueue: queue, Identity: req.Identity,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("poll workflow task: %w", err)
+		}
+		if len(task.TaskToken) != 0 || task.WorkflowExecution != nil || task.History != nil {
+			break
+		}
 	}
 	if execution.RunId == "" || !proto.Equal(task.GetWorkflowExecution(), execution) || len(task.GetTaskToken()) == 0 || len(task.GetHistory().GetEvents()) == 0 {
 		return nil, nil, fmt.Errorf("expected a task with history for %v, received %v", execution, task.GetWorkflowExecution())
@@ -61,20 +79,24 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	command := &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
-			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+				Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{{
+					Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`{"answer":42}`),
+				}}},
+			},
 		},
 	}
-	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: namespace, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*commandpb.Command{command},
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("complete workflow task: %w", err)
 	}
-	history, err := smokeHistory(ctx, client, namespace, execution)
+	history, err := smokeHistory(ctx, client, namespace, execution, httpPort)
 	return execution, history, err
 }
 
-func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string, execution *commonpb.WorkflowExecution) (*historypb.History, error) {
+func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string, execution *commonpb.WorkflowExecution, httpPort int) (*historypb.History, error) {
 	resp, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: namespace, Execution: execution,
 	})
@@ -94,6 +116,9 @@ func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceCli
 		if event.GetEventType() != want[i] || event.GetEventId() != int64(i+1) {
 			return nil, fmt.Errorf("unexpected event at index %d: %v", i, event)
 		}
+	}
+	if err := checkHTTPResult(ctx, namespace, execution, httpPort); err != nil {
+		return nil, err
 	}
 	return resp.History, nil
 }

@@ -143,14 +143,17 @@ Routes outside the protos, tried before the proto routes:
 ## RPCs and HTTP routes
 
 From the `service.proto` files at the pinned API version. The status is that of the gRPC handler. HTTP is
-not ported at all. RPCs with status `no` answer `UNIMPLEMENTED`.
+partially implemented for public unary methods on the plaintext frontend. RPCs with status `no` answer `UNIMPLEMENTED`.
 
 Handlers call the other services through `workflow_handler::Services`: the generated server traits as
 `Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. They read
 visibility and the metadata of the cluster through `workflow_handler::Stores`. What differs from Go:
 
-- Archived histories are not read, and ListArchivedWorkflowExecutions is not ported.
+- Archived histories are not read. ListArchivedWorkflowExecutions checks configuration but lacks an archiver.
 - An abandoned poll is cancelled in the background, not before the method returns.
+- When the service stops, it waits up to one second for these cancels before it closes its clients
+  (`WorkflowHandler::poll_tasks`). Without the wait every restart logged "Failed to cancel outstanding
+  poller", and matching kept polls that nobody read.
 - Sizes of failures are those of prost. The warning about large payloads is not rate limited.
 - When the time for a query is over, tonic answers `CANCELLED`, which the handler turns into Go's
   `DEADLINE_EXCEEDED`.
@@ -162,7 +165,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | RegisterNamespace | partial | POST `/cluster/namespaces` |
 | DescribeNamespace | partial | GET `/cluster/namespaces/{namespace}` |
 | ListNamespaces | partial | GET `/cluster/namespaces` |
-| UpdateNamespace | no | POST `/cluster/namespaces/{namespace}/update` |
+| UpdateNamespace | partial | POST `/cluster/namespaces/{namespace}/update` |
 | DeprecateNamespace | partial |  |
 | StartWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}` |
 | ExecuteMultiOperation | yes |  |
@@ -189,7 +192,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | ListOpenWorkflowExecutions | yes |  |
 | ListClosedWorkflowExecutions | yes |  |
 | ListWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflows` |
-| ListArchivedWorkflowExecutions | no | GET `/namespaces/{namespace}/archived-workflows` |
+| ListArchivedWorkflowExecutions | partial | GET `/namespaces/{namespace}/archived-workflows` |
 | ScanWorkflowExecutions | yes |  |
 | CountWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflow-count` |
 | GetSearchAttributes | yes |  |
@@ -202,37 +205,37 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | GetClusterInfo | yes | GET `/cluster` |
 | GetSystemInfo | yes | GET `/system-info` |
 | ListTaskQueuePartitions | yes |  |
-| CreateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
-| DescribeSchedule | no | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
-| UpdateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
-| PatchSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/patch` |
-| ListScheduleMatchingTimes | no | GET `/namespaces/{namespace}/schedules/{schedule_id}/matching-times` |
-| DeleteSchedule | no | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
-| ListSchedules | no | GET `/namespaces/{namespace}/schedules` |
-| CountSchedules | no | GET `/namespaces/{namespace}/schedule-count` |
+| CreateSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
+| DescribeSchedule | partial | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
+| UpdateSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
+| PatchSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}/patch` |
+| ListScheduleMatchingTimes | partial | GET `/namespaces/{namespace}/schedules/{schedule_id}/matching-times` |
+| DeleteSchedule | partial | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
+| ListSchedules | partial | GET `/namespaces/{namespace}/schedules` |
+| CountSchedules | partial | GET `/namespaces/{namespace}/schedule-count` |
 | UpdateWorkerBuildIdCompatibility | yes |  |
 | GetWorkerBuildIdCompatibility | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
 | UpdateWorkerVersioningRules | yes |  |
 | GetWorkerVersioningRules | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
 | GetWorkerTaskReachability | yes | GET `/namespaces/{namespace}/worker-task-reachability` |
-| DescribeDeployment | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
-| DescribeWorkerDeploymentVersion | no | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
-| ListDeployments | no | GET `/namespaces/{namespace}/deployments` |
-| GetDeploymentReachability | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}/reachability` |
-| GetCurrentDeployment | no | GET `/namespaces/{namespace}/current-deployment/{series_name}` |
-| SetCurrentDeployment | no | POST `/namespaces/{namespace}/current-deployment/{deployment.series_name}` |
-| SetWorkerDeploymentCurrentVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-current-version` |
-| DescribeWorkerDeployment | no | GET `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| DeleteWorkerDeployment | no | DELETE `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| DeleteWorkerDeploymentVersion | no | DELETE `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
-| SetWorkerDeploymentRampingVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-ramping-version` |
-| ListWorkerDeployments | no | GET `/namespaces/{namespace}/worker-deployments` |
-| CreateWorkerDeployment | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| CreateWorkerDeploymentVersion | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}` |
-| UpdateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-compute-config` |
-| ValidateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
-| UpdateWorkerDeploymentVersionMetadata | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
-| SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
+| DescribeDeployment | unsupported in Go | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
+| DescribeWorkerDeploymentVersion | partial | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| ListDeployments | unsupported in Go | GET `/namespaces/{namespace}/deployments` |
+| GetDeploymentReachability | unsupported in Go | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}/reachability` |
+| GetCurrentDeployment | unsupported in Go | GET `/namespaces/{namespace}/current-deployment/{series_name}` |
+| SetCurrentDeployment | unsupported in Go | POST `/namespaces/{namespace}/current-deployment/{deployment.series_name}` |
+| SetWorkerDeploymentCurrentVersion | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-current-version` |
+| DescribeWorkerDeployment | partial | GET `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeployment | partial | DELETE `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeploymentVersion | partial | DELETE `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| SetWorkerDeploymentRampingVersion | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-ramping-version` |
+| ListWorkerDeployments | partial | GET `/namespaces/{namespace}/worker-deployments` |
+| CreateWorkerDeployment | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| CreateWorkerDeploymentVersion | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}` |
+| UpdateWorkerDeploymentVersionComputeConfig | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-compute-config` |
+| ValidateWorkerDeploymentVersionComputeConfig | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
+| UpdateWorkerDeploymentVersionMetadata | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
+| SetWorkerDeploymentManager | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
 | UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
 | PollWorkflowExecutionUpdate | yes |  |
 | StartBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
@@ -247,11 +250,11 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | PauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/pause` |
 | UnpauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/unpause` |
 | ResetActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/reset` |
-| CreateWorkflowRule | no | POST `/namespaces/{namespace}/workflow-rules` |
-| DescribeWorkflowRule | no | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
-| DeleteWorkflowRule | no | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
-| ListWorkflowRules | no | GET `/namespaces/{namespace}/workflow-rules` |
-| TriggerWorkflowRule | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
+| CreateWorkflowRule | partial | POST `/namespaces/{namespace}/workflow-rules` |
+| DescribeWorkflowRule | partial | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| DeleteWorkflowRule | partial | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| ListWorkflowRules | partial | GET `/namespaces/{namespace}/workflow-rules` |
+| TriggerWorkflowRule | unsupported in Go | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
 | RecordWorkerHeartbeat | yes | POST `/namespaces/{namespace}/workers/heartbeat` |
 | ListWorkers | yes | GET `/namespaces/{namespace}/workers` |
 | CountWorkers | yes | GET `/namespaces/{namespace}/worker-count` |
@@ -261,104 +264,119 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | DescribeWorker | yes | GET `/namespaces/{namespace}/workers/describe/{worker_instance_key}` |
 | PauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
 | UnpauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
-| StartActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}` |
-| StartNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
-| DescribeActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}` |
-| DescribeNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
-| PollActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
-| PollNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
-| ListActivityExecutions | no | GET `/namespaces/{namespace}/activities` |
-| ListNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operations` |
-| CountActivityExecutions | no | GET `/namespaces/{namespace}/activity-count` |
-| CountNexusOperationExecutions | no | GET `/namespaces/{namespace}/nexus-operation-count` |
-| RequestCancelActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/cancel` |
-| RequestCancelNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
-| TerminateActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
-| DeleteActivityExecution | no |  |
-| PauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
-| ResetActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
-| UnpauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
-| UpdateActivityExecutionOptions | no | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
-| TerminateNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
-| DeleteNexusOperationExecution | no |  |
+| StartActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}` |
+| StartNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| DescribeActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}` |
+| DescribeNexusOperationExecution | partial | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| PollActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
+| PollNexusOperationExecution | partial | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
+| ListActivityExecutions | partial | GET `/namespaces/{namespace}/activities` |
+| ListNexusOperationExecutions | partial | GET `/namespaces/{namespace}/nexus-operations` |
+| CountActivityExecutions | partial | GET `/namespaces/{namespace}/activity-count` |
+| CountNexusOperationExecutions | partial | GET `/namespaces/{namespace}/nexus-operation-count` |
+| RequestCancelActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/cancel` |
+| RequestCancelNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
+| TerminateActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
+| DeleteActivityExecution | partial |  |
+| PauseActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
+| ResetActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
+| UnpauseActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
+| UpdateActivityExecutionOptions | partial | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
+| TerminateNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
+| DeleteNexusOperationExecution | partial |  |
 | PollWorkflowExecutionTimeSkipping | yes | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
 
 ### OperatorService (15 RPCs, 12 HTTP bindings)
 
 | RPC | Status | HTTP |
 |---|---|---|
-| AddSearchAttributes | no |  |
-| RemoveSearchAttributes | no |  |
-| ListSearchAttributes | no | GET `/cluster/namespaces/{namespace}/search-attributes` |
+| AddSearchAttributes | partial |  |
+| RemoveSearchAttributes | partial |  |
+| ListSearchAttributes | partial | GET `/cluster/namespaces/{namespace}/search-attributes` |
 | DeleteNamespace | no |  |
 | SoftDeleteNamespace | no |  |
 | RestoreNamespace | no |  |
-| DescribeNamespaceRestore | no |  |
+| DescribeNamespaceRestore | partial |  |
 | AddOrUpdateRemoteCluster | no |  |
-| RemoveRemoteCluster | no |  |
-| ListClusters | no |  |
-| GetNexusEndpoint | no | GET `/cluster/nexus/endpoints/{id}` |
-| CreateNexusEndpoint | no | POST `/cluster/nexus/endpoints` |
-| UpdateNexusEndpoint | no | POST `/cluster/nexus/endpoints/{id}/update` |
-| DeleteNexusEndpoint | no | DELETE `/cluster/nexus/endpoints/{id}` |
-| ListNexusEndpoints | no | GET `/cluster/nexus/endpoints` |
+| RemoveRemoteCluster | yes |  |
+| ListClusters | yes |  |
+| GetNexusEndpoint | yes | GET `/cluster/nexus/endpoints/{id}` |
+| CreateNexusEndpoint | yes | POST `/cluster/nexus/endpoints` |
+| UpdateNexusEndpoint | yes | POST `/cluster/nexus/endpoints/{id}/update` |
+| DeleteNexusEndpoint | yes | DELETE `/cluster/nexus/endpoints/{id}` |
+| ListNexusEndpoints | yes | GET `/cluster/nexus/endpoints` |
 
 ### AdminService (52 RPCs, 0 HTTP bindings)
 
 | RPC | Status |
 |---|---|
-| RebuildMutableState | no |
+| RebuildMutableState | yes |
 | ImportWorkflowExecution | no |
-| DescribeMutableState | no |
-| DescribeHistoryHost | no |
-| GetShard | no |
-| CloseShard | no |
-| ListHistoryTasks | no |
-| RemoveTask | no |
-| GetWorkflowExecutionRawHistoryV2 | no |
-| GetWorkflowExecutionRawHistory | no |
-| GetReplicationMessages | no |
-| GetNamespaceReplicationMessages | no |
+| DescribeMutableState | yes |
+| DescribeHistoryHost | yes |
+| GetShard | yes |
+| CloseShard | yes |
+| ListHistoryTasks | yes |
+| RemoveTask | yes |
+| GetWorkflowExecutionRawHistoryV2 | yes |
+| GetWorkflowExecutionRawHistory | yes |
+| GetReplicationMessages | yes |
+| GetNamespaceReplicationMessages | yes |
 | ApplyNamespaceMutation | no |
-| GetDLQReplicationMessages | no |
-| ReapplyEvents | no |
-| AddSearchAttributes | no |
-| RemoveSearchAttributes | no |
-| GetSearchAttributes | no |
-| DescribeCluster | partial |
-| ListClusters | no |
-| ListClusterMembers | no |
+| GetDLQReplicationMessages | yes |
+| ReapplyEvents | yes |
+| AddSearchAttributes | yes |
+| RemoveSearchAttributes | yes |
+| GetSearchAttributes | yes |
+| DescribeCluster | yes |
+| ListClusters | yes |
+| ListClusterMembers | yes |
 | AddOrUpdateRemoteCluster | no |
-| RemoveRemoteCluster | no |
-| GetDLQMessages | no |
-| PurgeDLQMessages | no |
-| MergeDLQMessages | no |
-| RefreshWorkflowTasks | no |
-| StartAdminBatchOperation | no |
+| RemoveRemoteCluster | yes |
+| GetDLQMessages | yes |
+| PurgeDLQMessages | yes |
+| MergeDLQMessages | partial |
+| RefreshWorkflowTasks | yes |
+| StartAdminBatchOperation | partial |
 | ResendReplicationTasks | no |
-| GetTaskQueueTasks | no |
-| DeleteWorkflowExecution | no |
+| GetTaskQueueTasks | yes |
+| DeleteWorkflowExecution | yes |
 | StreamWorkflowReplicationMessages | no |
-| GetNamespace | no |
+| GetNamespace | yes |
 | GetRemoteClusterNamespace | no |
 | ApplyRemoteClusterNamespaceRepair | no |
-| GetDLQTasks | no |
+| GetDLQTasks | yes |
 | PurgeDLQTasks | no |
 | MergeDLQTasks | no |
 | DescribeDLQJob | no |
 | CancelDLQJob | no |
-| AddTasks | no |
-| ListQueues | no |
+| AddTasks | yes |
+| ListQueues | yes |
 | DeepHealthCheck | no |
-| SyncWorkflowState | no |
-| GenerateLastHistoryReplicationTasks | no |
-| DescribeTaskQueuePartition | no |
-| ForceUnloadTaskQueuePartition | no |
-| GetTaskQueueUserData | no |
-| MigrateSchedule | no |
-| ListExecutions | no |
-| CountExecutions | no |
+| SyncWorkflowState | yes |
+| GenerateLastHistoryReplicationTasks | yes |
+| DescribeTaskQueuePartition | yes |
+| ForceUnloadTaskQueuePartition | yes |
+| GetTaskQueueUserData | yes |
+| MigrateSchedule | partial |
+| ListExecutions | yes |
+| CountExecutions | yes |
 | CloseNamespaceRestore | no |
+
+The handlers are in `temporal-frontend/src/admin_handler.rs`. They get the hosts and the tables through the
+traits `Hosts` and `Database`, which `temporal-server/src/services/frontend/admin.rs` implements. What is not
+obvious from Go:
+
+- Search attribute methods call OperatorService of this cluster through its frontend, as Go does. So
+  they are authorized and limited twice.
+- An archetype is checked against the components that Go's frontend registers. The Rust list is
+  `COMPONENTS` in `temporal-chasm/src/type_id.rs`. Extend it when Go registers a new library.
+- GetTaskQueueTasks reads the table for fairness if `min_pass` is set, and then ignores `max_task_id`.
+- DeleteWorkflowExecution accepts a namespace ID without a name, because the namespace may be gone.
+
+`evals/cmd/evals/admin_reads.go` asks both frontends of the namespace swap fixture the same. It does not
+send CloseShard, RemoveTask, AddTasks or changes of search attributes that would succeed; only unit tests
+and the errors cover those.
 
 ### M5 integration on M3
 
@@ -389,6 +407,11 @@ namespace handler. Only local namespace operations are exposed. The fixture
 checks all four health services during the Rust phase and Go AdminService
 membership before and after it. It does not establish full frontend support.
 
+A renamed Nexus endpoint keeps its first name reserved in the memory of matching, even after it is
+deleted (`nexusEndpointClient.UpdateNexusEndpoint` only adds the new name; Rust does the same). The fixture
+asks both frontends in front of one matching service, so each pass uses its own endpoint names. The first run
+without this failed with AlreadyExists (51571897214), which was no difference between the frontends.
+
 ### Workflow round trip
 
 On worker/m5-workflow the frontend fixture uses WorkflowHandler, with M1
@@ -408,14 +431,15 @@ selects the Rust server in production evals and does not assert interchangeabili
 The workflow table describes handler implementations. A handler marked yes can
 still require a backend that is unavailable in this binary.
 
-- AdminService exposes DescribeCluster through the same authorization chain,
-  using the live membership monitor and persisted cluster metadata. Other
-  admin methods use generated UNIMPLEMENTED defaults. OperatorService,
-  reflection, HTTP and internal-frontend are not registered.
+- AdminService has 30 of 52 methods behind the same authorization chain. The
+  others use generated UNIMPLEMENTED defaults. OperatorService has 8 of 15: SQL search attribute add,
+  remove and list, and the five Nexus endpoint methods. Those write through matching and read the
+  database (`nexus_endpoints.rs`); `endpoint_answers.go` in the evals compares them with Go.
+  Reflection, HTTP and internal-frontend are not registered.
 - Global namespace replication is rejected at startup. Archive destinations
   have no provider, and archived history cannot be read. CHASM worker state
   calls, including the heartbeat path, have no backend.
-- UpdateNamespace, schedules, worker deployment administration and other
+- Global namespace updates, schedules, worker deployment administration and other
   workflow rows marked no remain unimplemented. The fixture is retained for
   its Go → Rust → Go checks independently of production evals.
 
@@ -437,7 +461,7 @@ and exposed the need to accept gzip on the gRPC services. The Go peer
 configuration is unchanged. The h2 override is experimental.
 
 The production path exposes Health Check/Watch, WorkflowService handlers
-listed above, and AdminService DescribeCluster. Registered handlers forward
+listed above, and part of AdminService. Registered handlers forward
 workflow start, poll, completion and history reads to the shared history
 and matching clients. Run 51504179892 exercised these methods through the
 fixture, including a Go read of the same five events after the swap. This
@@ -475,6 +499,36 @@ archived listing, schedules, deployments, workflow rules, standalone
 activities and standalone Nexus operations. Only DescribeCluster is
 explicit on Admin. See the per-method tables above for details.
 
+The operator branch adds local UpdateNamespace and SQL AddSearchAttributes,
+RemoveSearchAttributes and ListSearchAttributes. This brings dispatch to
+71/123 Workflow, 3/15 Operator and 1/52 Admin. These RPCs share Intercepted
+and the configured authorizer. Namespace admin is required for updates,
+adds and removals. Listing requires reader access. Batch mutations require
+writer access, and batch reads require reader access.
+
+Updates read the metadata version before reading the namespace, preserve
+unknown fields and use the expected version on write. SQL aliases map
+preallocated fields from refreshed cluster metadata to names in the
+namespace config. The eval compares persisted updates, rejected retention,
+reserved names and idempotent alias add/list/remove with Go. Global
+promotion, cross-cluster writes and Elasticsearch mapping are out of scope
+for the registered single-cluster SQL server.
+
+Search attribute RPCs read and change the namespace with requests to the cluster's own frontend, as
+`updateNamespaceAliases` in `operator_handler.go` does. So each change takes a token from the
+limit for RPCs that can cause namespace replication (20 per second and host, burst 40) and passes the
+authorizer again. Rust first called the namespace handler directly, which skipped both.
+
+The all-Go baseline in run 51520024863 hit that limit: with the update and alias checks inside
+`namespace_registration`, an iteration of 16 ms took six tokens, so the eighth one failed. The checks
+now are scenarios of their own that pause between iterations. The limit itself is checked by
+`namespace_rate_limit`: the size of the burst, cause, scope and message, and that adding a search
+attribute counts. Run 51533643304 showed that Go hides a single rejection there: the innermost
+interceptor repeats the handler after 200 ms if it returns Unavailable, and by then there are new
+tokens. So the scenario keeps taking the tokens while it adds the attribute. Those requests need a new
+namespace each: one namespace has its own limit (10 per second, burst 100), which comes first and also
+counts what the host's limit rejects. With one name the requests stopped there (run 51537867754).
+
 ### Production frontend integration on fde652f
 
 Evals 51515064957 verified f7c400d against Go peers, including the offline
@@ -486,3 +540,370 @@ unrelated CHASM changes inherited by the prototype. The follow-up Operator
 and local UpdateNamespace changes are separate. Evals 51515880627 passed
 all 14 scenarios for that follow-up on e94569a, including the additional
 metadata and alias checks. Neither result establishes a pass for a new SHA.
+
+### Worker payload contract
+
+CheckBatchWire reads history from the service, requires json/protobuf on
+WorkflowExecutionStarted and binary/protobuf on ActivityTaskScheduled,
+decodes both with the pinned Go SDK and compares namespace ID, operation
+type and request. The worker supplies retry and heartbeat defaults on the
+outer input. The upserted batch_operation_stats memo must be json/plain
+and contain both NumSuccess and NumFailure even when failure count is zero.
+Use scenarios.CheckBatchWire(ctx, cli, job, count) after completion in
+the worker CLI eval. The frontend fallback reads the first start payload
+when the complete explicit execution list could not fit in memo.
+
+### Standalone batch targets
+
+The follow-up branch wires ten more WorkflowService RPCs (81/123 explicit
+handlers); the nine after it make 90/123. Admin has 30/52. SQL count/list use FarmHash Fingerprint32 of activity.activity
+or nexusoperation.operation, with namespace-scoped CHASM queries. Map
+ActivityId and OperationId to WorkflowId, and ExecutionStatus to
+TemporalLowCardinalityKeyword01. The Go libraries use TemporalKeyword01
+for ActivityType or Endpoint, then 02 through 04 for Service, Operation
+and RequestId. Activity also overrides TaskQueue and ExecutionTime.
+
+RequestCancel, Terminate and Delete send the frontend request and namespace
+ID to the CHASM services on the owning History shard. They reuse the same
+routing, connection pool, retry and metrics layers as workflow operations.
+The Activity gate and Nexus gate (also requires CHASM) are independent.
+The namespace swap fixture creates targets on Go before checking filtered,
+paginated reads and mutations through Rust.
+
+Start, describe, poll, pause, unpause, reset and update options of standalone
+activities are in `workflow_handler/standalone_activities.rs`. Describe and
+poll of standalone Nexus operations are in `standalone.rs`; starting one is in
+`standalone_nexus.rs`. A start looks up the endpoint in
+`temporal_nexus::endpoint_registry`, which the frontend service starts and stops.
+The registry has no lookup by ID yet: the HTTP handlers for Nexus need it.
+Things to know:
+
+- Search attributes of a start are only checked. History gets the aliases.
+- Operator commands without a workflow ID are off by default
+  (`history.enableStandaloneActivityOperatorCommands`). With a workflow ID
+  they are always sent on.
+- The mask of an option update is compared in camel case, so both
+  `retry_policy` and `retryPolicy` are accepted.
+- `standalone_reads.go` sends the same requests to both frontends and
+  compares responses and errors, including error details.
+
+ListWorkerDeployments uses the same visibility query as matching's registration
+limit. During continue-as-new, retain the newest raw start time per deployment
+within each page, preserving first occurrence order and the store token. A
+missing memo is a startup race. A malformed memo skips that row. The other
+worker deployment RPCs still need the worker deployment client.
+
+Keep a separate namespace for the deprecation check. The second Go frontend
+reloads namespace state on startup. If the standalone namespace is deprecated
+between passes, its start RPCs fail before request validation on Go.
+The poll shutdown test needs the concrete Setup handler for its task tracker.
+
+DescribeWorkerDeployment queries the deployment workflow through History with
+query type describe-deployment. A deleted workflow can return QueryFailed
+before closing. Translate that case and a missing workflow to the same
+deployment-specific NotFound. Compare empty, oversized and missing names
+in standalone_reads.go. Dedicated deployment read limits and retry policy
+still need verification against the Go client.
+
+The deployment describe budget uses per-namespace RPS divided by the number
+of available frontend members. The burst ratio applies after division. List
+does not consume describe tokens. The limiter test uses two members and two
+namespaces to check both sharing and isolation.
+
+Frontend swap run 51575565627 passed at 57c019f6. The two implementations
+matched 131 Admin, 75 Nexus endpoint and 57 standalone answers. This run
+predates the worker deployment checks.
+
+Run 51576968761 passed on d36009ac. The standalone comparison increased to
+61 answers including ListWorkerDeployments and three DescribeWorkerDeployment
+cases. This verifies an empty page and validation/missing deployment errors,
+not populated deployment state. Deployment updates use one UUID per logical
+update including across retries. SetManagerIdentity returns a conflict token
+from application failure details on errNoChange.
+
+Compute config updates use "_update_compute_config_" plus the caller's
+request ID (or one generated UUID). Missing workflows must identify both
+the build ID and deployment name. The comparison only targets absent
+deployments to avoid mutating state between the frontend swaps.
+
+Both delete RPCs target the parent deployment workflow. DeleteWorkerDeployment
+absorbs History NotFound. DeleteWorkerDeploymentVersion absorbs only the
+workflow's "Version not found in deployment" application failure. An absent
+parent stays an error on that RPC. The version delete uses the same UUID for
+identity and update ID when the caller omitted identity.
+
+Evals 51576169225 passed at 57c019f6 including namespace_rate_limit against
+the Go baseline. Creation first queries create-request-id to avoid adding
+history on duplicate calls, then checks visibility before starting with an
+atomic update. The creation comparison covers invalid names only. A positive
+create needs a running per-namespace worker.
+
+CreateWorkerDeploymentVersion targets the deployment workflow, using the v3.1
+version string inside CreateWorkerDeploymentVersionArgs and "_create_version_"
+plus the request ID for the update. A missing parent is reported with the
+same message as DescribeWorkerDeployment. The SDK payload helper takes
+prost::Name, which already implies Message.
+
+SetWorkerDeploymentCurrentVersion and SetWorkerDeploymentRampingVersion
+can start the deployment only with allow_no_pollers. Check that the
+deployment workflow is running before deciding whether to charge the
+visibility limit. The SDK sends __unversioned__ with zero percent to unset a
+ramp. A positive percentage and empty build ID ramps to unversioned.
+
+Run 51580424216 passed on 23be48d3 with 83 standalone answers including
+the version routing and creation errors. Run 51579745063 passed the check
+job on 173966dd, prior to the routing changes. Describe version queries
+describe-version and then describe-wci. The controller module is
+temporalio/temporal-auto-scaled-workers at 782664acf475. Controller query
+responses use Go JSON structs under spec.scaling_group_specs. Stats requests
+route by the first sorted (queue, type) and must have a reply for every pair.
+
+Worker controller validation first updates the existing instance with
+validate-spec. On NotFound (or no version), removals and empty changes are
+invalid. New groups require workercontroller.enabled. The pinned controller
+starts a 30-second validation workflow on temporal-sys-per-ns-tq and polls
+close events for up to 35 seconds. Its scaling group updates are JSON with
+snake_case keys. Compare empty, removal, missing version and disabled cases.
+The success path on an enabled controller still needs integration coverage.
+
+Workflow rules use namespace metadata, not the cached registry. Read the
+notification version before the namespace, then write config_version + 1.
+At capacity Go evicts at most one rule with the earliest expiration strictly
+before now. TriggerWorkflowRule is unconditionally unsupported in the pin.
+The other four methods default to disabled. Go records force_scan and the
+request ID only in its wide event, which the Rust namespace handler lacks.
+The swap comparison checks the default gate. Enabled CRUD still needs an
+integration fixture. ListArchivedWorkflowExecutions needs the archiver.
+
+Frontend swap 51581884291 passed on 8920aca6 (90 standalone answers).
+Operator.ListClusters shares the Admin database page reader and its default
+of 100 entries. Map cluster_address to address. Archived workflow listing
+now checks page size and both archival gates before namespace state. It
+returns Unimplemented for enabled archives until a visibility archiver exists.
+
+Run 51582807210 caught a full-page token mismatch. The pinned PostgreSQL,
+MySQL and SQLite cluster queries select data, data_encoding and version but
+omit cluster_name. Admin and Operator therefore emit a gob empty string on
+full pages and a request with this token repeats page one. Match that at
+the SQL frontend adapter only. Keep the persistence manager's advancing
+token for internal users. The comparison follows one token, never loops.
+
+DescribeNamespaceRestore reads the registry by ID before name and looks up
+temporal-sys-restore-namespace/{namespaceID}/{restoreID} in temporal-system.
+RefreshExecutions heartbeat and RestoreStats memo use Go PascalCase JSON.
+Remote host forwarding is pending. Only the stored record is returned there.
+
+History main 322ae5ed merged cleanly in fddd7e73. Run 51583537714 passed
+the SQL cluster continuation and restore status comparison on 4b2d529c.
+The HTTP gateway derives routes only from public Workflow and Operator
+google.api.http options, forwarding through tonic Routes for interception.
+The external listener uses the same bind IP and httpPort, with zero disabling
+it. TLS listeners are currently skipped to avoid a plaintext downgrade.
+The namespace swap checks both DescribeNamespace aliases on port 7243.
+Missing HTTP features include payload shorthand, richer query decoding,
+status details, streaming, OpenAPI, Nexus and TLS.
+
+Admin GetReplicationMessages delegates shard fanout to the History client
+after checking cluster name. SyncWorkflowState validates the execution but
+forwards the supplied namespace ID, target cluster ID and archetype verbatim.
+Compare empty tokens and absent execution without mutating peer state.
+
+GetNamespaceReplicationMessages reads 100 entries and falls back to the
+cluster acknowledgement for last_retrieved_message_id = -1. Use -1 for
+last_processed_message_id to avoid advancing it in read comparisons.
+GetDLQMessages defaults to 1000, MergeDLQMessages does not. Replication
+merges return the input token in this pin. Namespace DLQ merge still needs
+the namespace replication task executor. Never purge or merge valid tasks
+as part of a read comparison.
+
+Admin and Operator RemoveRemoteCluster both check references from replicated
+namespaces participating on the current host. Operator also requires a cached
+cluster and wraps persistence failures as Internal. Admin directly propagates
+the storage error. The comparison asks Operator for a nonexistent cluster.
+
+Run 51585138986 reached the Rust standalone Nexus scenario after both HTTP
+aliases passed. Returning 404 for a missing Nexus dispatch handler permanently
+closed the operation. Until dispatch is wired, return 503 on both Nexus
+dispatch routes so History can retry instead. Keep the explicit termination
+assertion in the comparison. In-process tonic Routes readiness is infallible.
+
+### Frontend restart cancellation
+
+Actions 51569441020 (Matching drop guard enabled) logged 1,119 missing-host
+and 43 closing-connection poll cancellation failures. Control 51572951115
+(guard disabled) logged 1,456 and 44 respectively. Both predate e3a3b52d.
+The guard belongs to Matching and cancels its local request on disconnect.
+It can mask delayed delivery to abandoned pollers, but does not fix the frontend
+race. Keep it enabled. The frontend starts CancelOutstandingPoll from Guard
+drop when tonic drops the handler. Before e3a3b52d shared shutdown could
+remove membership and close clients before those spawned requests ran.
+Track open guards and their cancellation tasks together and drain them
+before shared shutdown. Run 51576169225 had zero such warnings.
+
+Run evals with scenario restart_frontend to check the SIGTERM-to-exit log
+for each Go and Rust frontend and complete the interrupted workflow.
+Do not count failures from a separate Matching outage against this check.
+
+### Integrated Matching and frontend follow-up
+
+Restart run 51593290488 passed 10 iterations in each of eight configurations.
+Go p95 was 5113.62 ms and Rust frontend p95 was 5103.22 ms, with no
+poll cancellation warnings. The next integration includes 96d0d3cd.
+
+The worker deployment client retries History queries for describe-deployment,
+create-request-id and describe-version, starting at 100 ms with a one-minute
+expiration bounded by the RPC deadline. Internal and namespace handover errors
+are terminal. The controller describe-wci is a separate query. Charge the
+namespace read budget once. Populated deployments and enabled controllers
+still need live coverage.
+
+The namespace_rate_limit comparison now checks that Operator reads remain
+available while namespace replication writes are throttled and that rejected
+aliases are absent. HTTP namespace swaps check a typed NamespaceNotFoundFailure
+alongside the successful aliases. Unknown Any types are skipped in the gateway.
+Other remaining gaps include HTTP shorthand, TLS, Nexus, OpenAPI, remote
+namespace restore, replication streams and namespace DLQ execution.
+
+Run 51597880163 verified Rust deployment creation and Go replay including
+the conflict token and typed HTTP error. In 51598608624 both the version
+and parent state matched, but replay caused the deployment to continue as
+new, changing Admin visibility from four executions to five. Use a separate
+deployment namespace so exact Admin list and count comparisons remain valid.
+
+Run 51599330980 passed the populated deployment and version replay with the
+isolated namespace. Run 51601482619 also started workflows with shorthand
+HTTP inputs on both frontends, read the input via gRPC, and compared JSON
+and protobuf JSON completion results with matching Content-Type. The
+gateway converts JSON Payloads in ordinary and repeated message fields.
+Map entries, individual Payloads, non-JSON codecs and mixed codec lists
+still need dedicated parity checks.
+
+DescribeNamespaceRestore forwards by namespace ID using the remote frontend
+connection. Presence of temporal-namespace-restore-forwarded suppresses
+another hop. Failure falls back to the persisted record.
+
+### Global namespace and restore interoperability
+
+The follow-up branch wip/m5-global-restore combines the unchanged M5
+candidate 1f79374f with 20650370. At that revision startup permitted
+global namespace replication with the legacy queue and noop DC redirection.
+CHASM/shadow namespace transmission and cross-cluster request redirection
+lacked production adapters. The original tests used Go
+History, Matching and Worker, including the namespace replication consumer,
+and Go Operator for the initial cluster connections. That revision lacked
+AddOrUpdateRemoteCluster or bidirectional workflow replication streams here.
+
+Run namespace-smoke.yml with global_restore=true. The extra step uses two
+separate PostgreSQL database pairs and two sets of membership and RPC ports.
+The Go standby needs the master in its initial static cluster map even
+before connecting the clusters through AddOrUpdateRemoteCluster. Without it
+Go panics at startup (51613286382). Use a short cluster metadata refresh
+interval and allow the namespace state and version to converge before
+starting a restore. No SQL fixture writes are needed.
+
+* 51614363501 confirmed restore progress from both Go and Rust on the host
+  and the standby, then delivery of a Rust namespace update to the standby.
+* 51615191841 added the second restore initiated by Rust. A Go system worker
+  closes it via Rust Admin.CloseNamespaceRestore. Require a new job run ID
+  and the same completed response on both Go frontends after swapping back.
+* 51616010385 repeated the swaps with one completed workflow. Both restore
+  jobs reported one execution processed out of one. Both frontend languages
+  promoted a local namespace and replicated failover versions 1, 2 and 11
+  with matching history lengths on both sides.
+
+In the write path read the notification version before the namespace.
+Only a configuration change increments ConfigVersion. A promotion or
+active-cluster update advances FailoverVersion and records the notification
+version. Retain the ten most recent failover transitions. A retry can
+republish an unchanged restore record without a second mutation. Restore
+workflows run on default-worker-tq in temporal-system and take NamespaceID,
+RestoreID and RestoreVersion in one JSON payload. A remote status check
+must return the run ID because the persisted record alone cannot supply it.
+
+Coverage still needed includes interrupted restores, in-flight heartbeat
+and ETA comparisons, peer outages during convergence, and dynamic transport
+changes. Startup support for the legacy queue does not establish parity
+for all multi-cluster operations.
+
+Run 51617187602 at 95c7b812 also matched all three rejection statuses
+including details and confirmed the job was unchanged after a restore
+on the standby, a stale close, and an invalid close state. CI 51614466339
+passed at b5e2bfba with the same Rust tree. All later changes were to
+the live comparison and these notes.
+
+### Restore with interchangeable History and Matching
+
+Branch wip/m5-restore-peers integrates c1b0bf9e with f85d3a81. Dispatch
+namespace-smoke.yml with global_restore=true. RESTORE_RUST_PEERS selects
+go, history, matching or both for the two clusters together. Go Worker
+consumes the namespace queue in every case. Go Operator connects the peers.
+The first matrix (51621610709 at b006ac72) passed both restore cycles,
+the rejection and status comparisons and failover in all four cases.
+
+A completed restore can count a missing workflow as processed. Check the
+standby directly with xdc-redirection disabled before inferring workflow
+replication. In 51623266104 the Go baseline wrote before the first sender
+started. Both Go History cases missed the workflow. In Go StreamSender,
+catchupBeginWatermark defaults to the current queue end for a new reader.
+Require an acknowledgement on every shard before writing. After swapping
+frontends require fresh acknowledgements again to exercise SyncReplicationState
+as well as delivery of the five events. The fixture shortens empty stream
+heartbeats to five seconds.
+
+Rust Frontend uses the shared remote client for redirection. The Admin
+stream forwards shard IDs and bridges the two message types. On unavailable
+or lost ownership a two-second DescribeHistoryHost probe refreshes routing.
+Rust History still lacks the workflow stream consumer. Its cases check
+namespace convergence, start forwarding, active execution and restore
+without claiming standby workflow replication. Other gaps include CHASM
+namespace transport, Rust Operator cluster setup and restore refresh
+admission against the History scheduler quota.
+
+Run 51624498455 at 4efd1637 passed all four cases with a sender startup
+barrier. Both Go and Rust Frontends returned FailedPrecondition and the
+expected NamespaceNotActiveFailure namespace, current cluster and active
+cluster on opt-out. Both Go History cases returned identical five-event
+histories from standby before and after the swap.
+
+Run 51625211011 found two fixture hazards. PostgreSQL could run out of
+connections during replacement. Bound each process to six primary and
+three visibility connections. An idle shard can retain the timestamp
+from its first acknowledgement, so compare against the launch epoch
+of the active Frontend, not the later time of the first status query.
+
+Run 51626409007 at d3093d3b passed all four combinations. Both Go History
+cases confirmed fresh acknowledgements for all four shards via direct
+History GetReplicationStatus before both writes, plus identical five-event
+standby histories. The Rust code matches 93755746, which passed the check
+job of 51624852736.
+
+### Worker integration and failover routing
+
+CI 51624852736 passed before the Worker merge. The follow-up
+wip/m5-restore-worker merged aeb05f86 at ad14473a. All four restore
+cases passed in 51627902943. Worker compatibility 51627948730 passed
+on retry after a stream cancellation during the Go schedule takeover.
+The restore matrix continues to use Go Worker for namespace replication.
+
+On wip/m5-failover-routing the ownership probe signals a nonexistent
+execution with forwarding disabled. Expect typed NamespaceNotActive on
+the former owner and NotFound on the new owner. In 51628295503 Rust
+History returned NotFound on both. Go signal and cancellation check
+GetActiveNamespace before resolving the execution. Preserve this order
+and still check ownership on the loaded lease.
+
+After the probe, start through the former owner and poll, complete and
+read from the new one. Assert versions 2 and 11 on all five events.
+HTTP must follow the current owner too. A fixed 7243 accidentally tests
+standby replication when 8243 is active. A Matching poll that starts
+before its namespace cache catches up can be query-only and expire
+empty. Repoll within the same deadline and keep all task assertions.
+
+Actions 51632167692 at 61d1b263 passed all four configurations with
+the ownership probes, both failover directions, five versioned events
+per workflow and HTTP reads on the current owner, in addition to the
+restore and stream checks above.
+
+Full CI passed at ad14473a in 51627923741 and at 6e49be0b in 51629743608.
+The latter has the same Rust code as the final four-way namespace run.
+Only the comparison harness and these notes changed afterward.

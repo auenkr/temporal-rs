@@ -60,6 +60,88 @@ pub enum Expr {
     Default(String),
 }
 
+impl Expr {
+    fn add_columns<'a>(&'a self, columns: &mut Vec<&'a ColName>) {
+        match self {
+            Self::Column(column) => columns.push(column),
+            Self::And(left, right) | Self::Or(left, right) | Self::Binary { left, right, .. } => {
+                left.add_columns(columns);
+                right.add_columns(columns);
+            }
+            Self::Comparison {
+                left,
+                right,
+                escape,
+                ..
+            } => {
+                left.add_columns(columns);
+                right.add_columns(columns);
+                if let Some(escape) = escape {
+                    escape.add_columns(columns);
+                }
+            }
+            Self::Range { left, from, to, .. } => {
+                for expr in [left, from, to] {
+                    expr.add_columns(columns);
+                }
+            }
+            Self::Not(expr)
+            | Self::Paren(expr)
+            | Self::Is { expr, .. }
+            | Self::Unary { expr, .. }
+            | Self::Interval { expr, .. }
+            | Self::Collate { expr, .. } => expr.add_columns(columns),
+            Self::Exists(select) | Self::Subquery(select) => select.add_columns(columns),
+            Self::Tuple(exprs) => {
+                for expr in exprs {
+                    expr.add_columns(columns);
+                }
+            }
+            Self::Func(func) => add_selected(&func.exprs, columns),
+            Self::GroupConcat {
+                exprs, order_by, ..
+            } => {
+                add_selected(exprs, columns);
+                for order in order_by {
+                    order.expr.add_columns(columns);
+                }
+            }
+            Self::Literal(_) | Self::Null | Self::Bool(_) | Self::ListArg(_) | Self::Default(_) => {
+            }
+        }
+    }
+}
+
+fn add_selected<'a>(exprs: &'a [SelectExpr], columns: &mut Vec<&'a ColName>) {
+    for expr in exprs {
+        if let SelectExpr::Aliased { expr, .. } = expr {
+            expr.add_columns(columns);
+        }
+    }
+}
+
+impl Select {
+    /// All columns that the statement mentions, in the order in which Go's `Walk` visits them.
+    pub fn columns(&self) -> Vec<&ColName> {
+        let mut columns = Vec::new();
+        self.add_columns(&mut columns);
+        columns
+    }
+
+    fn add_columns<'a>(&'a self, columns: &mut Vec<&'a ColName>) {
+        add_selected(&self.exprs, columns);
+        let exprs = self.filter.iter().chain(&self.group_by).chain(&self.having);
+        for expr in exprs.chain(self.order_by.iter().map(|order| &order.expr)) {
+            expr.add_columns(columns);
+        }
+        if let Some(limit) = &self.limit {
+            for expr in limit.offset.iter().chain([&limit.row_count]) {
+                expr.add_columns(columns);
+            }
+        }
+    }
+}
+
 /// `SQLVal`. Numbers keep their text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Literal {

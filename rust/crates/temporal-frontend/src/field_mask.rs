@@ -35,9 +35,44 @@ pub fn validate(mask: &FieldMask, message: &str) -> Result<(), String> {
     }
 }
 
+/// `ConvertPathToCamel`, with the parts of the path joined again.
+pub fn to_camel_case(path: &str) -> String {
+    let word = |(i, word): (usize, &str)| {
+        let mut chars = word.chars();
+        let Some(first) = chars.next() else {
+            return String::new();
+        };
+        if i == 0 {
+            format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+        } else {
+            let rest = chars.as_str().to_lowercase();
+            format!("{}{rest}", first.to_uppercase())
+        }
+    };
+    let part = |part: &str| part.split('_').enumerate().map(word).collect::<String>();
+    path.split('.').map(part).collect::<Vec<_>>().join(".")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_paths_to_camel_case() {
+        for (path, expected) in [
+            ("", ""),
+            ("priority", "priority"),
+            ("task_queue.name", "taskQueue.name"),
+            (
+                "retry_policy.maximum_attempts",
+                "retryPolicy.maximumAttempts",
+            ),
+            ("retryPolicy.maximumAttempts", "retryPolicy.maximumAttempts"),
+            ("Start_DELAY", "startDelay"),
+        ] {
+            assert_eq!(to_camel_case(path), expected);
+        }
+    }
 
     #[test]
     fn finds_invalid_paths() {

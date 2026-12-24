@@ -3,7 +3,11 @@
 //!
 //! Go reports the changes as wide events too, which are not ported.
 
+mod lifecycle;
+pub(crate) mod rules;
 mod transport;
+mod update;
+pub(crate) use update::ALLOCATED;
 
 use std::sync::Arc;
 
@@ -71,6 +75,9 @@ pub struct NamespaceHandler {
 }
 
 struct Settings {
+    soft_delete: Property<bool, Global>,
+    convergence: Property<Duration, Global>,
+    max_bad_binaries: Property<i64, Namespace>,
     min_retention_global: Property<Duration, Global>,
     min_retention_local: Property<Duration, Global>,
     transport_mode: Property<String, Global>,
@@ -107,6 +114,9 @@ impl Settings {
         use keys::{activity, nexus_operation};
 
         Self {
+            soft_delete: keys::ENABLE_NAMESPACE_SOFT_DELETE.get(config),
+            convergence: keys::NAMESPACE_RESTORE_CONVERGENCE_WAIT.get(config),
+            max_bad_binaries: keys::FRONTEND_MAX_BAD_BINARIES.get(config),
             min_retention_global: keys::NAMESPACE_MIN_RETENTION_GLOBAL.get(config),
             min_retention_local: keys::NAMESPACE_MIN_RETENTION_LOCAL.get(config),
             transport_mode: keys::NAMESPACE_REPLICATION_TRANSPORT_MODE.get(config),
@@ -210,6 +220,25 @@ fn by_name(name: &str) -> GetNamespaceRequest {
 }
 
 impl NamespaceHandler {
+    pub fn replication_queue(&self) -> NamespaceReplicationQueue {
+        self.parts.queue.clone()
+    }
+
+    pub(crate) fn check_visibility_archival(&self) -> Result<(), ServiceError> {
+        let config = &self.parts.archival.visibility;
+        if !config.is_enabled() {
+            return Err(ServiceError::invalid_argument(
+                "Cluster is not configured for visibility archival.",
+            ));
+        }
+        if !config.is_read_enabled() {
+            return Err(ServiceError::invalid_argument(
+                "Cluster is not configured for reading archived visibility records.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(config: &Arc<Collection>, parts: Parts) -> Self {
         Self {
             parts,

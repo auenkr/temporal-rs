@@ -115,6 +115,13 @@ async fn tasks_are_generated_again() {
         }),
         ..Default::default()
     };
+    let mut stale = request.clone();
+    stale.request.as_mut().unwrap().min_namespace_config_version = i64::MAX;
+    let error = Box::pin(run.api.refresh_workflow_tasks(stale))
+        .await
+        .unwrap_err();
+    assert!(message(&error, Code::Unavailable).contains("below the required"));
+    assert_eq!(run.host.store.tasks(Category::TRANSFER).len(), old);
     let events = run.history().await.len();
     Box::pin(run.api.refresh_workflow_tasks(request))
         .await

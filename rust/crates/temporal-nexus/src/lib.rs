@@ -3,7 +3,9 @@
 pub mod callback_token;
 pub mod client;
 pub mod content;
+pub mod endpoint_registry;
 pub mod failure;
+pub mod header_prefixes;
 pub mod link;
 pub mod url;
 

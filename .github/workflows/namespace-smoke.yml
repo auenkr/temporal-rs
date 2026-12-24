@@ -1,6 +1,11 @@
 name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
+    inputs:
+      global_restore:
+        description: Run live two-cluster restore and replication swaps
+        type: boolean
+        default: false
   push:
     branches: [main, "worker/**"]
     paths:
@@ -8,6 +13,7 @@ on:
       - evals/cmd/evals/namespace.go
       - evals/internal/cluster/authority.go
       - rust/vendor/h2/**
+      - evals/scripts/verify-h2.sh
       - evals/cmd/evals/workflow_smoke.go
       - rust/crates/temporal-server/src/services/frontend/**
       - rust/crates/temporal-frontend/src/workflow_handler/**
@@ -26,6 +32,10 @@ concurrency:
 
 jobs:
   namespace-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -53,6 +63,8 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Reconstruct pinned h2 and compare library, manifest and license
+        run: bash evals/scripts/verify-h2.sh
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
@@ -76,19 +88,39 @@ jobs:
         with:
           workspaces: rust
       - name: Build the single-cluster Rust frontend
+        if: matrix.peers == 'go'
         working-directory: rust
         run: cargo build --locked -p temporal-server --example namespace_frontend
       - name: Install the schema
+        if: matrix.peers == 'go'
         run: evals/scripts/setup-postgres.sh temporal_namespace temporal_visibility_namespace
       - name: Swap the frontend from Go to Rust and back
+        if: matrix.peers == 'go'
         working-directory: evals
         env:
           DBNAME: temporal_namespace
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
         run: ../bin/evals namespace-smoke
+      - name: Build production frontend for multi-cluster verification
+        if: inputs.global_restore
+        working-directory: rust
+        run: cargo build --locked -p temporal-server --bin temporal-server
+      - name: Install separate active and standby databases
+        if: inputs.global_restore
+        run: |
+          evals/scripts/setup-postgres.sh global_active visibility_active
+          evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - name: Compare global namespace restore through Go and Rust frontends
+        if: inputs.global_restore
+        working-directory: evals
+        env:
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          DYNAMIC_CONFIG: config/global-restore.yaml
+          RESTORE_RUST_PEERS: ${{ matrix.peers }}
+        run: ../bin/evals global-restore
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: namespace-frontend-logs
+          name: namespace-frontend-logs${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}
           path: results/namespace-logs

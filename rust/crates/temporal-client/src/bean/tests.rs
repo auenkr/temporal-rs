@@ -120,7 +120,7 @@ async fn shares_clients() {
     });
     let bean = ClientBean::new(factory.clone(), clusters()).unwrap();
     let created = || factory.created.load(Ordering::Relaxed);
-    assert_eq!(created(), 2);
+    assert_eq!(created(), 3);
     let names: NamespaceNames = Arc::new(|_: &str| Ok(String::new()));
     let first = bean.matching(names.clone()).unwrap();
     assert!(Arc::ptr_eq(&first, &bean.matching(names).unwrap()));
@@ -128,13 +128,13 @@ async fn shares_clients() {
     // The current cluster needs no other clients.
     bean.admin("a").unwrap();
     bean.remote_frontend("a").unwrap();
-    assert_eq!(created(), 2);
+    assert_eq!(created(), 3);
     let admin = bean.admin("b").unwrap();
     assert!(Arc::ptr_eq(&admin, &bean.admin("b").unwrap()));
     let frontend = bean.remote_frontend("b").unwrap();
     let again = bean.remote_frontend("b").unwrap();
     assert!(Arc::ptr_eq(&frontend.client, &again.client));
-    assert_eq!(created(), 4);
+    assert_eq!(created(), 5);
 
     let error = bean.admin("c").err().unwrap();
     assert_eq!(*error.kind(), ErrorKind::Internal);

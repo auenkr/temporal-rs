@@ -94,9 +94,18 @@ type HistoryStreamResponse = historyservice::v1::StreamWorkflowReplicationMessag
 type AdminStreamRequest = adminservice::v1::StreamWorkflowReplicationMessagesRequest;
 type AdminStreamResponse = adminservice::v1::StreamWorkflowReplicationMessagesResponse;
 
+use temporal_proto::temporal::server::chasm::lib::{
+    activity::proto::v1::activity_service_server::ActivityService,
+    nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
+    scheduler::proto::v1::scheduler_service_server::SchedulerService,
+};
+
 /// Everything that a client of the history hosts can do.
 pub trait HistoryClient:
     HistoryService
+    + ActivityService
+    + NexusOperationService
+    + SchedulerService
     + ConcurrencyService
     + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
     + Close
@@ -105,6 +114,9 @@ pub trait HistoryClient:
 
 impl<T> HistoryClient for T where
     T: HistoryService
+        + ActivityService
+        + NexusOperationService
+        + SchedulerService
         + ConcurrencyService
         + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
         + Close
