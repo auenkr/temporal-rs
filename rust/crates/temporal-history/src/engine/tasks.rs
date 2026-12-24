@@ -202,8 +202,15 @@ impl WorkflowApi {
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
-        for command in &request.commands {
+        let mut write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
+        for (index, command) in request.commands.iter().enumerate() {
         match &command.attributes {
+        Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(command)) if !buffered => {
+            if index + 1 != request.commands.len() {
+                return Err(Error::invalid_argument("ContinueAsNew must be the last command"));
+            }
+            write = super::continuation::prepare(shard.as_ref(), state, event.event_id, command.clone()).await?;
+        }
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
         }
@@ -235,7 +242,7 @@ impl WorkflowApi {
         lease
             .persist(
                 shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                write,
                 TransactionPolicy::Active,
                 None,
                 WriteEffects::default(),
