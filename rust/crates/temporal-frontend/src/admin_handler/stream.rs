@@ -76,7 +76,10 @@ impl AdminHandler {
 async fn refresh_owner(client: &dyn HistoryClient, shard_id: i32, status: Status) {
     use temporal_common::error::ErrorKind;
     if status.code() != tonic::Code::Unavailable
-        && !matches!(ServiceError::from(status).kind(), ErrorKind::ShardOwnershipLost(_))
+        && !matches!(
+            ServiceError::from(status).kind(),
+            ErrorKind::ShardOwnershipLost(_)
+        )
     {
         return;
     }
