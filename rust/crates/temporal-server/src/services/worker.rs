@@ -9,7 +9,10 @@ use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tonic::service::Routes;
-use tonic_health::{ServingStatus, server::{HealthReporter, health_reporter}};
+use tonic_health::{
+    ServingStatus,
+    server::{HealthReporter, health_reporter},
+};
 
 use crate::startup::{Listener, Service, Shared};
 
@@ -34,7 +37,10 @@ pub async fn namespace_service(
     }
     let manager = NamespaceManager {
         registry: shared.namespaces.clone(),
-        resolver: shared.monitor.resolver(ServiceName::Worker).map_err(|e| e.to_string())?,
+        resolver: shared
+            .monitor
+            .resolver(ServiceName::Worker)
+            .map_err(|e| e.to_string())?,
         host: shared.host.clone(),
         hostname,
         cluster: shared.cluster.current_cluster_name().to_owned(),
@@ -87,9 +93,12 @@ impl Service for Worker {
         let stop = self.stop.clone();
         let (ready, started) = oneshot::channel();
         let handle = tokio::spawn(async move {
-            manager.run_with_ready(stop, move || {
-                let _ = ready.send(());
-            }).await.map_err(|e| e.to_string())
+            manager
+                .run_with_ready(stop, move || {
+                    let _ = ready.send(());
+                })
+                .await
+                .map_err(|e| e.to_string())
         });
         if started.await.is_err() {
             handle.await.map_err(|e| e.to_string())??;
@@ -111,7 +120,8 @@ impl Service for Worker {
     async fn stop(&self) {
         self.stop.cancel();
         if let Some(task) = self.task.lock().await.take()
-            && let Err(error) = task.await.map_err(|e| e.to_string()).and_then(|out| out) {
+            && let Err(error) = task.await.map_err(|e| e.to_string()).and_then(|out| out)
+        {
             tracing::error!(%error, "namespace worker failed");
         }
     }
