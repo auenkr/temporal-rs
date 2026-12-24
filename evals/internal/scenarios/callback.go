@@ -66,7 +66,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			if err == nil {
 				select {
 				case <-ready:
-					err = verifyInvocation(attempt-1)
+					err = verifyInvocation(attempt - 1)
 				case <-r.Context().Done():
 					err = r.Context().Err()
 				}
@@ -98,7 +98,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		start, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: uuid.NewString(),
 			WorkflowType: &commonpb.WorkflowType{Name: "completeWorkflow"},
-			TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
 			CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: server.URL + path}}}},
 		})
 		if err != nil {

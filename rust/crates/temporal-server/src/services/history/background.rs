@@ -85,7 +85,11 @@ impl Background {
         match &task.kind {
             TaskKind::Chasm(t) if t.category == Category::OUTBOUND => {
                 if let Some(invocation) = api.prepare_callback_invocation(task).await? {
-                    let ns = shard.services().namespaces.by_id(&task.workflow_key.namespace_id).await?;
+                    let ns = shard
+                        .services()
+                        .namespaces
+                        .by_id(&task.workflow_key.namespace_id)
+                        .await?;
                     let outcome = self.callbacks.invoke(ns.name(), task, invocation).await?;
                     api.apply_callback_outcome(task, outcome).await?;
                 }
