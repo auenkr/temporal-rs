@@ -25,16 +25,27 @@ import (
 
 func TestWorkerCLI(t *testing.T) {
 	// Separate clusters. No Go SDK worker polls any queue in this test.
-	want := runBatchCLI(t, cluster.Go)
-	got := runBatchCLI(t, cluster.Rust)
+	want := runBatchCLI(t, cluster.Go, cluster.Go)
+	got := runBatchCLI(t, cluster.Rust, cluster.Go)
 	if !slices.Equal(got, want) {
 		t.Fatalf("per-target signal counts: Go %v Rust %v", want, got)
 	}
+	t.Run("rust-matching", func(t *testing.T) {
+		got := runBatchCLI(t, cluster.Rust, cluster.Rust)
+		if !slices.Equal(got, want) {
+			t.Fatalf("per-target signal counts with Rust Matching: Go %v Rust %v", want, got)
+		}
+	})
 }
 
 func workerProcess(t *testing.T, c *cluster.Cluster, binary string) int {
 	t.Helper()
-	pid := c.PIDs()["worker"]
+	return serviceProcess(t, c, "worker", binary)
+}
+
+func serviceProcess(t *testing.T, c *cluster.Cluster, service, binary string) int {
+	t.Helper()
+	pid := c.PIDs()[service]
 	exe, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		t.Fatal(err)
@@ -50,14 +61,14 @@ func workerProcess(t *testing.T, c *cluster.Cluster, binary string) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cmd), "start\x00--service\x00worker\x00") {
-		t.Fatalf("unexpected worker command %q", cmd)
+	if !strings.Contains(string(cmd), "start\x00--service\x00"+service+"\x00") {
+		t.Fatalf("unexpected %s command %q", service, cmd)
 	}
-	t.Logf("worker PID %d runs %q", pid, cmd)
+	t.Logf("%s PID %d runs %q", service, pid, cmd)
 	return pid
 }
 
-func runBatchCLI(t *testing.T, impl string) []int {
+func runBatchCLI(t *testing.T, impl, matching string) []int {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -68,12 +79,15 @@ func runBatchCLI(t *testing.T, impl string) []int {
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
-	services := map[string]string{"frontend": cluster.Rust, "history": cluster.Go, "matching": cluster.Go, "worker": impl}
+	services := map[string]string{"frontend": cluster.Rust, "history": cluster.Go, "matching": matching, "worker": impl}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Kill()
+	for _, service := range []string{"frontend", "matching", "history"} {
+		serviceProcess(t, c, service, binaries[services[service]])
+	}
 	pid := workerProcess(t, c, binaries[impl])
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
 	if err != nil {
