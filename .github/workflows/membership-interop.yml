@@ -3,14 +3,7 @@ name: Membership interop
 on:
   push:
     branches: [main, "worker/**"]
-    paths:
-      - .github/workflows/membership-interop.yml
-      - go
-      - rust/Cargo.toml
-      - rust/Cargo.lock
-      - rust/rust-toolchain.toml
-      - rust/crates/temporal-membership/**
-      - rust/crates/temporal-tchannel/**
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -24,7 +17,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  affected:
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-membership temporal-tchannel
+
   interop:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
