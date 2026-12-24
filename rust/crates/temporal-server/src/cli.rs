@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(&run_with(&["start"], &[]), "frontend, history, worker");
+        assert_missing(&run_with(&["start"], &[]), "history, worker");
     }
 
     #[test]
@@ -499,7 +499,7 @@ mod tests {
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "frontend, history");
+        assert_missing(&outcome, "history");
     }
 
     #[test]

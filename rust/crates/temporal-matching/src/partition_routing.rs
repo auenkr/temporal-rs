@@ -6,8 +6,11 @@ use temporal_proto::temporal::server::api::taskqueue::v1::{
     TaskForwardInfo, task_version_directive::BuildId,
 };
 
+use crate::engine::Manager;
 use crate::error::{Error, Result};
+use crate::poll::PollMetadata;
 use crate::queue_key::QueueVersion;
+use crate::task::Task;
 use crate::{version_rules, version_sets};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +87,6 @@ pub fn build_id_route(
     })
 }
 
-use crate::{engine::Manager, poll::PollMetadata, task::Task};
 use temporal_proto::temporal::api::enums::v1::{TaskQueueType, VersioningBehavior};
 use temporal_proto::temporal::server::api::{
     deployment::v1::WorkerDeploymentVersion, persistence::v1::TaskInfo,
