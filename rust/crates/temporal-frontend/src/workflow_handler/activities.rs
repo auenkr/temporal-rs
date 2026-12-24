@@ -465,7 +465,8 @@ mod tests {
 
     fn failure(delay: Option<(i64, i32)>, cause: Option<Failure>) -> Failure {
         let info = ApplicationFailureInfo {
-            next_retry_delay: delay.map(|(seconds, nanos)| prost_types::Duration { seconds, nanos }),
+            next_retry_delay: delay
+                .map(|(seconds, nanos)| prost_types::Duration { seconds, nanos }),
             ..Default::default()
         };
         Failure {
@@ -486,7 +487,9 @@ mod tests {
             validate_next_retry_delays(Some(&failure(Some(delay), None))).unwrap();
         }
         let timeout = Failure {
-            failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo::default())),
+            failure_info: Some(FailureInfo::TimeoutFailureInfo(
+                TimeoutFailureInfo::default(),
+            )),
             cause: Some(Box::new(failure(Some((1, -1)), None))),
             ..Default::default()
         };

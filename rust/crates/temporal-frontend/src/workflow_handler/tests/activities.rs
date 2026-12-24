@@ -147,7 +147,10 @@ async fn makes_tokens_from_ids() {
         attempt: 1,
         ..task()
     };
-    assert_eq!(decode(&sent.heartbeat_request.unwrap().task_token), expected);
+    assert_eq!(
+        decode(&sent.heartbeat_request.unwrap().task_token),
+        expected
+    );
 
     let request = RespondActivityTaskCompletedByIdRequest {
         namespace: NAMESPACE.into(),
