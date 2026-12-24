@@ -3077,6 +3077,7 @@ dependencies = [
  "h2",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "md-5",
  "prost",

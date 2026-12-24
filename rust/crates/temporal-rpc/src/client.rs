@@ -326,6 +326,11 @@ fn to_status(error: BoxError) -> Status {
         if error.is::<TimeoutExpired>() {
             return Status::deadline_exceeded("context deadline exceeded");
         }
+        // Hyper cancels queued requests when the transport closes before dispatch.
+        // A gRPC cancellation from the peer has no such source.
+        if let Some(transport) = error.downcast_ref::<hyper::Error>() {
+            lost |= transport.is_canceled() || transport.is_closed();
+        }
         if let Some(h2) = error.downcast_ref::<h2::Error>() {
             lost |= h2.is_go_away() || h2.is_io();
         }
