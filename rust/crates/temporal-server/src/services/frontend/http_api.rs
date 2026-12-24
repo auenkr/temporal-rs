@@ -1,6 +1,6 @@
 //! In-process HTTP bindings for public protobuf methods. All requests pass through the gRPC chain.
-mod payloads;
 mod nexus;
+mod payloads;
 use crate::startup::Shared;
 use axum::{
     Router,
@@ -356,8 +356,15 @@ async fn handle(
     bytes: Bytes,
 ) -> Response {
     use tonic::Code;
-    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    let result = if !keys::FRONTEND_HTTP_ALLOWED_HOSTS.get(&gateway.shared.dynamic_config).get().is_match(host) {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let result = if !keys::FRONTEND_HTTP_ALLOWED_HOSTS
+        .get(&gateway.shared.dynamic_config)
+        .get()
+        .is_match(host)
+    {
         Err(Status::permission_denied("Host not allowed"))
     } else if let Some(response) = nexus::handle(&gateway, &method, &uri, &headers, &bytes).await {
         return response;

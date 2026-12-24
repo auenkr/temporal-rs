@@ -29,9 +29,9 @@ func nexusHTTP(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
 	for _, tc := range []struct{ method, path, state, content string }{
 		{"POST", "/nexus/endpoints/d2595cb3-3b21-4026-a3e8-17bc32fb2a2b/services/svc/op", "", ""},
 		{"POST", "/namespaces/missing/task-queues/q/nexus-services/svc/op", "", ""},
-		{"POST", q+"svc", "", ""},
-		{"GET", q+"svc/op", "", ""},
-		{"POST", q+"svc/op", "", "application/x-temporal-payload"},
+		{"POST", q + "svc", "", ""},
+		{"GET", q + "svc/op", "", ""},
+		{"POST", q + "svc/op", "", "application/x-temporal-payload"},
 		{"POST", cb, "", ""},
 		{"POST", cb, "running", ""},
 		{"POST", cb, "succeeded", ""},
