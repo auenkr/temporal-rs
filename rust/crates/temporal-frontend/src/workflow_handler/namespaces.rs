@@ -14,7 +14,7 @@ impl WorkflowHandler {
             .ok_or_else(|| Status::unimplemented("namespace handler unavailable"))
     }
 
-    async fn register_namespace(
+    pub(super) async fn register_namespace(
         &self,
         _: Context,
         request: RegisterNamespaceRequest,
@@ -26,7 +26,7 @@ impl WorkflowHandler {
         Ok(RegisterNamespaceResponse::default())
     }
 
-    async fn list_namespaces(
+    pub(super) async fn list_namespaces(
         &self,
         _: Context,
         request: ListNamespacesRequest,
@@ -34,7 +34,7 @@ impl WorkflowHandler {
         Ok(self.namespaces()?.list(request).await?)
     }
 
-    async fn describe_namespace(
+    pub(super) async fn describe_namespace(
         &self,
         _: Context,
         request: DescribeNamespaceRequest,
@@ -42,7 +42,7 @@ impl WorkflowHandler {
         Ok(self.namespaces()?.describe(request).await?)
     }
 
-    async fn deprecate_namespace(
+    pub(super) async fn deprecate_namespace(
         &self,
         _: Context,
         request: DeprecateNamespaceRequest,

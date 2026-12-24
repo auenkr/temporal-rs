@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use temporal_common::{
-    enums::GoEnum,
     error::ServiceError,
     headers::{CallerInfo, caller_type, scope},
     log::tags as log_tags,
@@ -157,7 +156,7 @@ impl NamespaceHandler {
                     { log_tags::WORKFLOW_NAMESPACE_ID } = info.id,
                     { log_tags::WORKFLOW_NAMESPACE } = info.name,
                     business_id,
-                    { log_tags::OPERATION } = change.operation.go_name(),
+                    { log_tags::OPERATION } = operation_tag(change.operation),
                     { log_tags::ERROR } = %error,
                     "namespace replication authoritative trigger returned an error"
                 );
