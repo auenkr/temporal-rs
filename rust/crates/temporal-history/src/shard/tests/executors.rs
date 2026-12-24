@@ -568,7 +568,7 @@ impl MatchingService for Matching {
 }
 
 fn update_request(run: &Run) -> api::UpdateWorkflowExecutionRequest {
-    use temporal_proto::temporal::api::update::v1::{Meta, Request};
+    use temporal_proto::temporal::api::update::v1::{Input, Meta, Request};
     api::UpdateWorkflowExecutionRequest {
         namespace_id: LOCAL_NS.into(),
         request: Some(frontend::UpdateWorkflowExecutionRequest {
@@ -578,7 +578,10 @@ fn update_request(run: &Run) -> api::UpdateWorkflowExecutionRequest {
                     update_id: "u".into(),
                     identity: "caller".into(),
                 }),
-                input: Some(Default::default()),
+                input: Some(Input {
+                    name: "handler".into(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -642,11 +645,15 @@ async fn a_rejected_update_leaves_no_trace() {
         };
         run.respond(&task, request).await.unwrap()
     };
-    let (updated, answer) = tokio::join!(
-        Box::pin(run.api.update_workflow_execution(update, &matching)),
-        Box::pin(worker)
-    );
-    let outcome = updated.unwrap().response.unwrap().outcome.unwrap();
+    // Takes `matching` along, so that the worker does not wait for a task after an error.
+    let api = &run.api;
+    let caller = async move {
+        api.update_workflow_execution(update, &matching)
+            .await
+            .unwrap()
+    };
+    let (updated, answer) = tokio::join!(Box::pin(caller), Box::pin(worker));
+    let outcome = updated.response.unwrap().outcome.unwrap();
     assert!(matches!(outcome.value, Some(Value::Failure(_))));
     assert_eq!(answer.reset_history_event_id, first.started_event_id);
     assert_eq!(run.events().await, events);

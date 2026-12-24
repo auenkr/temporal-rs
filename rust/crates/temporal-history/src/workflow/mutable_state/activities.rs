@@ -3,6 +3,8 @@
 //! The started event of an activity with a retry policy is written only when the activity ends,
 //! so that attempts do not fill the history. Until then its ID is `TRANSIENT_EVENT_ID`.
 
+use std::sync::Arc;
+
 use temporal_proto::temporal::api::common::v1::{Payloads, RetryPolicy, WorkerVersionStamp};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::api::enums::v1::{PendingActivityState, RetryState, TimeoutType};
@@ -637,8 +639,8 @@ impl MutableState {
         if ai.paused {
             return Ok(false);
         }
-        let candidates = self.namespace.workflow_rules();
-        let mut specs = candidates.filter_map(|rule| rule.spec.as_ref());
+        let namespace = Arc::clone(&self.namespace);
+        let mut specs = namespace.workflow_rules().filter_map(|rule| rule.spec.as_ref());
         let rule = specs.find(|rule| {
             let expiration = rule.expiration_time.as_ref();
             if expiration.is_some_and(|time| from_proto_timestamp(Some(time)) < now) {
