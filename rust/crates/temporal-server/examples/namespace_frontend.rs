@@ -53,7 +53,7 @@ impl Services for Local {
         let chain = interceptor_chain(shared, Arc::new(Local))?;
         let handler = namespace_handler(shared, Arc::new(Local), Arc::new(Local)).await?;
         let workflow = workflow_handler(shared, Arc::new(Local), Arc::new(Local), false).await?;
-        Ok(workflow_service(shared, chain, workflow, handler).await)
+        workflow_service(shared, chain, workflow, handler).await
     }
 }
 
