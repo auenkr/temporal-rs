@@ -267,7 +267,6 @@ async fn completes_queries() {
         namespace_id: namespace_id(),
         task_queue: "queue".into(),
         task_id: "task-id".into(),
-        ..Default::default()
     };
     let request = |size| RespondQueryTaskCompletedRequest {
         namespace: NAMESPACE.into(),

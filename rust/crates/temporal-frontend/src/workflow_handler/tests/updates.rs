@@ -400,7 +400,6 @@ async fn checks_time_skipping_of_both_operations() {
 fn batch_link(job_id: &str) -> Link {
     let job = link::BatchJob {
         job_id: job_id.into(),
-        ..Default::default()
     };
     Link {
         variant: Some(link::Variant::BatchJob(job)),
