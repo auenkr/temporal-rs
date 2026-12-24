@@ -3,13 +3,16 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+use temporal_common::authorization::Gate;
 use temporal_dynamicconfig::keys;
 use temporal_frontend::{
-    chain::{Chain, Intercepted},
-    namespace_handler::NamespaceHandler,
+    chain::{Chain, Intercepted, Options, RemoteFrontends},
+    namespace_handler::{ArchivalUris, NamespaceHandler, Parts},
     workflow_handler::WorkflowHandler,
 };
 use temporal_membership::ServiceName;
+use temporal_namespace::{Lookup, archival::ArchivalMetadata};
+use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
 use tonic::service::Routes;
 use tonic_health::{
@@ -95,4 +98,65 @@ impl Service for Frontend {
         let delay = keys::FRONTEND_SHUTDOWN_DRAIN_DURATION.get(&self.shared.dynamic_config);
         delay.get().to_std().max(Duration::from_secs(1))
     }
+}
+
+/// Build the interceptor chain from the same authorization and membership settings
+/// as the rest of this service. Both frontends share the public API.
+pub fn interceptor_chain(shared: &Shared, remote: Arc<dyn RemoteFrontends>) -> Result<Arc<Chain>, String> {
+    let config = &shared.dynamic_config;
+    let auth = &shared.config.global.authorization;
+    let expose = keys::EXPOSE_AUTHORIZER_ERRORS.get(config);
+    let cross = keys::ENABLE_CROSS_NAMESPACE_COMMANDS.get(config);
+    let principal = keys::ENABLE_PRINCIPAL_HEADER.get(config);
+    let registry = shared.namespaces.clone();
+    let resolver = shared.monitor.resolver(shared.name).map_err(|e| e.to_string())?;
+    let gate = Gate {
+        claim_mapper: shared.claim_mapper.clone(),
+        authorizer: shared.authorizer.clone(),
+        metrics: shared.metrics.clone(),
+        namespace_exists: Arc::new(move |name| registry.cached(Lookup::Name(name)).is_some()),
+        audience: auth.audience.clone(),
+        auth_header: auth.auth_header_name.clone(),
+        auth_extra_header: auth.auth_extra_header_name.clone(),
+        expose_authorizer_errors: Arc::new(move || expose.get()),
+        enable_cross_namespace_commands: Arc::new(move || cross.get()),
+        enable_principal_header: Arc::new(move |name| principal.value(name)),
+    };
+    Chain::new(Options {
+        config: config.clone(),
+        registry: shared.namespaces.clone(),
+        current_cluster: shared.cluster.current_cluster_name().to_owned(),
+        redirection_policy: shared.config.dc_redirection_policy.policy.clone(),
+        remote,
+        gate,
+        members: Arc::new(move || resolver.available_member_count()),
+        internal: shared.name == ServiceName::InternalFrontend,
+        metrics: shared.metrics.clone(),
+    }).map(Arc::new)
+}
+
+/// Use this service's rate-limited persistence managers for namespace RPCs.
+pub async fn namespace_handler(
+    shared: &Shared,
+    archival_uris: Arc<dyn ArchivalUris>,
+    replication: Arc<dyn NamespaceReplicationService>,
+) -> Result<Arc<NamespaceHandler>, String> {
+    let archival = ArchivalMetadata::new(
+        &shared.dynamic_config,
+        &shared.config.archival,
+        &shared.config.namespace_defaults.archival,
+    )?;
+    let metadata = shared.persistence.metadata_manager().map_err(|e| e.to_string())?;
+    let queue = shared.persistence.namespace_replication_queue().await.map_err(|e| e.to_string())?;
+    let parts = Parts {
+        metadata,
+        registry: shared.namespaces.clone(),
+        clusters: shared.cluster.clone(),
+        queue,
+        archival,
+        archival_uris,
+        replication,
+        metrics: shared.metrics.clone(),
+    };
+    Ok(Arc::new(NamespaceHandler::new(&shared.dynamic_config, parts)))
 }

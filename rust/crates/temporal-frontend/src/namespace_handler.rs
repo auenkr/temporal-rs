@@ -8,7 +8,7 @@ mod transport;
 use std::sync::Arc;
 
 use temporal_common::{
-    clock::TimeSource, error::ServiceError, go::Duration, log::tags as log_tags, metrics::Handler,
+    error::ServiceError, go::Duration, log::tags as log_tags, metrics::Handler,
     timestamp,
 };
 use temporal_dynamicconfig::{
@@ -25,7 +25,6 @@ use temporal_persistence::{
     serialization::Stored,
     types::{GetNamespaceRequest, PageRequest},
 };
-use temporal_persistence_visibility_manager::VisibilityManager;
 use temporal_proto::temporal::{
     api::{
         enums::v1::{ArchivalState, NamespaceState, ReplicationState},
@@ -43,7 +42,6 @@ use temporal_proto::temporal::{
         chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
     },
 };
-use temporal_searchattribute::Provider;
 
 use self::transport::Change;
 
@@ -63,11 +61,8 @@ pub struct Parts {
     pub queue: NamespaceReplicationQueue,
     pub archival: ArchivalMetadata,
     pub archival_uris: Arc<dyn ArchivalUris>,
-    pub visibility: Arc<dyn VisibilityManager>,
-    pub search_attributes: Arc<dyn Provider>,
     /// The state machines in the history service that apply changes in all clusters.
     pub replication: Arc<dyn NamespaceReplicationService>,
-    pub time_source: Arc<dyn TimeSource>,
     pub metrics: Handler,
 }
 
