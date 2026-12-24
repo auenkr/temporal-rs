@@ -54,10 +54,7 @@ impl Endpoints for NoDatabase {
     }
 }
 
-pub(super) fn registry(
-    config: &Arc<Collection>,
-    matching: Arc<Matching>,
-) -> Arc<EndpointRegistry> {
+pub(super) fn registry(config: &Arc<Collection>, matching: Arc<Matching>) -> Arc<EndpointRegistry> {
     let registry = EndpointRegistry::new(config, matching, Arc::new(NoDatabase));
     registry.start();
     registry

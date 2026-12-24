@@ -82,7 +82,12 @@ pub(super) fn len(size: usize) -> i64 {
     i64::try_from(size).unwrap_or(i64::MAX)
 }
 
-pub(super) fn check_size(what: &str, limit_of: &str, size: usize, max: i64) -> Result<(), ServiceError> {
+pub(super) fn check_size(
+    what: &str,
+    limit_of: &str,
+    size: usize,
+    max: i64,
+) -> Result<(), ServiceError> {
     let size = len(size);
     if size > max {
         return Err(invalid(format!(

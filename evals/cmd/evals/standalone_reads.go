@@ -176,16 +176,24 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	}
 
 	for name, change := range map[string]func(*workflowservice.StartNexusOperationExecutionRequest){
-		"no ID":             func(r *workflowservice.StartNexusOperationExecutionRequest) { r.OperationId = "" },
-		"long request ID":   func(r *workflowservice.StartNexusOperationExecutionRequest) { r.RequestId = strings.Repeat("a", 1001) },
-		"no endpoint":       func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "" },
-		"unknown endpoint":  func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "missing" },
-		"no service":        func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Service = "" },
-		"no operation":      func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Operation = "" },
-		"negative timeout":  func(r *workflowservice.StartNexusOperationExecutionRequest) { r.StartToCloseTimeout = durationpb.New(-1) },
-		"disallowed header": func(r *workflowservice.StartNexusOperationExecutionRequest) { r.NexusHeader = map[string]string{"Request-Timeout": "1s"} },
-		"large header":      func(r *workflowservice.StartNexusOperationExecutionRequest) { r.NexusHeader = map[string]string{"a": strings.Repeat("a", 8192)} },
-		"callbacks":         func(r *workflowservice.StartNexusOperationExecutionRequest) { r.CompletionCallbacks = []*commonpb.Callback{{}} },
+		"no ID":            func(r *workflowservice.StartNexusOperationExecutionRequest) { r.OperationId = "" },
+		"long request ID":  func(r *workflowservice.StartNexusOperationExecutionRequest) { r.RequestId = strings.Repeat("a", 1001) },
+		"no endpoint":      func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "" },
+		"unknown endpoint": func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Endpoint = "missing" },
+		"no service":       func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Service = "" },
+		"no operation":     func(r *workflowservice.StartNexusOperationExecutionRequest) { r.Operation = "" },
+		"negative timeout": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.StartToCloseTimeout = durationpb.New(-1)
+		},
+		"disallowed header": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.NexusHeader = map[string]string{"Request-Timeout": "1s"}
+		},
+		"large header": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.NexusHeader = map[string]string{"a": strings.Repeat("a", 8192)}
+		},
+		"callbacks": func(r *workflowservice.StartNexusOperationExecutionRequest) {
+			r.CompletionCallbacks = []*commonpb.Callback{{}}
+		},
 		"search attribute": func(r *workflowservice.StartNexusOperationExecutionRequest) {
 			r.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"Unknown": {}}}
 		},

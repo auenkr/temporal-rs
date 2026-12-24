@@ -27,7 +27,7 @@ use tonic::Status;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Activity,
     Nexus,
 }
@@ -40,7 +40,7 @@ impl Kind {
         })
     }
 
-    fn validate(
+    pub(super) fn validate(
         self,
         id: &str,
         run: &str,
@@ -210,7 +210,7 @@ impl WorkflowHandler {
         self
     }
 
-    fn check_standalone(&self, kind: Kind, ns: &str) -> Result<(), ServiceError> {
+    pub(super) fn check_standalone(&self, kind: Kind, ns: &str) -> Result<(), ServiceError> {
         match kind {
             Kind::Activity if !self.limits.standalone_activities.value(ns) => {
                 Err(errors::standalone_activities_disabled())

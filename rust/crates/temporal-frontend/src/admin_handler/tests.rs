@@ -562,10 +562,7 @@ async fn lists_history_tasks_if_allowed() {
     };
     let (allowed, peers) = handler();
     let response = allowed.list_history_tasks(Request::new(request.clone()));
-    assert_eq!(
-        response.await.unwrap().into_inner().next_page_token,
-        "next"
-    );
+    assert_eq!(response.await.unwrap().into_inner().next_page_token, "next");
     let sent = peers.sent::<history::ListTasksRequest>();
     assert_eq!(sent.request.as_ref(), Some(&request));
     let result = allowed

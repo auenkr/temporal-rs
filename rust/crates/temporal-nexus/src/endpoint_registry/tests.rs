@@ -35,10 +35,16 @@ impl Cluster {
         if !request.wait && known != 0 && known != version {
             return Err(PersistenceError::nexus_table_version_conflict());
         }
-        let index = request.next_page_token.first().map_or(0, |i| usize::from(*i));
+        let index = request
+            .next_page_token
+            .first()
+            .map_or(0, |i| usize::from(*i));
         let next = index + 1;
         Ok(ListNexusEndpointsResponse {
-            next_page_token: (next < names.len()).then_some(next as u8).into_iter().collect(),
+            next_page_token: (next < names.len())
+                .then_some(next as u8)
+                .into_iter()
+                .collect(),
             table_version: version,
             entries: names[index..next.min(names.len())]
                 .iter()
@@ -101,7 +107,10 @@ async fn follows_changes() {
     assert_eq!(error.message(), "nexus is disabled");
     registry.start();
     for name in ["a", "b", "c"] {
-        assert_eq!(registry.by_name(name).await.unwrap().id, format!("{name}-id"));
+        assert_eq!(
+            registry.by_name(name).await.unwrap().id,
+            format!("{name}-id")
+        );
     }
     let error = registry.by_name("d").await.unwrap_err();
     assert_eq!(error.code(), Code::NotFound);

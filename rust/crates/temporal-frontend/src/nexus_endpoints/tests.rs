@@ -145,7 +145,10 @@ async fn creates() {
     };
     let endpoint = client.create(Request::new(request)).await.unwrap().endpoint;
     let endpoint = endpoint.unwrap();
-    assert_eq!(endpoint.url_prefix, format!("/nexus/endpoints/{ID}/services"));
+    assert_eq!(
+        endpoint.url_prefix,
+        format!("/nexus/endpoints/{ID}/services")
+    );
     assert_eq!(endpoint.last_modified_time, None);
     let name = format!("name-{ID}");
     assert_eq!(endpoint.spec, Some(spec(&name, worker(NAMESPACE, "queue"))));
@@ -159,12 +162,18 @@ async fn rejects_invalid_specifications() {
     let valid = || worker(NAMESPACE, "queue");
     let long = "a".repeat(300);
     for (spec, message) in [
-        (spec("", None), "endpoint name not set, empty target variant"),
+        (
+            spec("", None),
+            "endpoint name not set, empty target variant",
+        ),
         (spec("a", valid()), pattern),
         (spec("a_b", valid()), pattern),
         (spec("a-", valid()), pattern),
         (spec("1a", valid()), pattern),
-        (spec(&long, valid()), "endpoint name exceeds length limit of 200"),
+        (
+            spec(&long, valid()),
+            "endpoint name exceeds length limit of 200",
+        ),
         (
             spec("ab", worker("", "")),
             r#"target namespace not set, invalid target task queue: "taskQueue is not set""#,
@@ -183,7 +192,9 @@ async fn rejects_invalid_specifications() {
         assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(error.message(), message);
     }
-    let missing = client.validate(&spec("ab", worker("missing", "queue"))).await;
+    let missing = client
+        .validate(&spec("ab", worker("missing", "queue")))
+        .await;
     let missing = missing.unwrap_err();
     assert_eq!(missing.code(), tonic::Code::FailedPrecondition);
     let described = EndpointSpec {
@@ -194,7 +205,11 @@ async fn rejects_invalid_specifications() {
         ..spec("ab", external("https://host/path"))
     };
     let error = client.validate(&described).await.unwrap_err();
-    assert!(error.message().starts_with("description size exceeds limit of "));
+    assert!(
+        error
+            .message()
+            .starts_with("description size exceeds limit of ")
+    );
 }
 
 #[tokio::test]
@@ -227,7 +242,10 @@ async fn gets() {
     assert_eq!(endpoint.last_modified_time.unwrap().seconds, 5);
     let other = ID.replace('d', "e");
     let error = client.get(request(&other)).await.unwrap_err();
-    assert_eq!((error.code(), error.message()), (tonic::Code::NotFound, "missing"));
+    assert_eq!(
+        (error.code(), error.message()),
+        (tonic::Code::NotFound, "missing")
+    );
 
     let (client, _) = client_of(Table {
         fails: true,
@@ -239,7 +257,10 @@ async fn gets() {
     assert_eq!(error.message(), message);
     let error = client.list(Request::new(Default::default())).await;
     let error = error.unwrap_err();
-    assert_eq!((error.code(), error.message()), (tonic::Code::Internal, LIST_ERROR));
+    assert_eq!(
+        (error.code(), error.message()),
+        (tonic::Code::Internal, LIST_ERROR)
+    );
 }
 
 #[tokio::test]
@@ -253,7 +274,10 @@ async fn lists() {
         }))
     };
     let page = list("", 7, "b").await.unwrap();
-    assert_eq!((&*page.endpoints[0].id, &*page.next_page_token), ("b", &b"c"[..]));
+    assert_eq!(
+        (&*page.endpoints[0].id, &*page.next_page_token),
+        ("b", &b"c"[..])
+    );
     assert_eq!(table.pages.lock().unwrap().pop().unwrap().page_size, 7);
     let page = list("name-c", -1, "ignored").await.unwrap();
     assert_eq!(page.endpoints[0].id, "c");

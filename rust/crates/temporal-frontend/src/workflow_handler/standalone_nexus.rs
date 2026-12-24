@@ -27,9 +27,7 @@ use uuid::Uuid;
 use super::{
     Context, WorkflowHandler, log_tags,
     standalone::Kind,
-    standalone_activities::{
-        check_length, check_on_conflict_options, check_size, invalid, len,
-    },
+    standalone_activities::{check_length, check_on_conflict_options, check_size, invalid, len},
 };
 
 pub(super) struct Settings {
@@ -86,9 +84,18 @@ impl Settings {
         request: &mut StartNexusOperationExecutionRequest,
     ) -> Result<(), ServiceError> {
         for (what, timeout) in [
-            ("schedule_to_close_timeout", &mut request.schedule_to_close_timeout),
-            ("schedule_to_start_timeout", &mut request.schedule_to_start_timeout),
-            ("start_to_close_timeout", &mut request.start_to_close_timeout),
+            (
+                "schedule_to_close_timeout",
+                &mut request.schedule_to_close_timeout,
+            ),
+            (
+                "schedule_to_start_timeout",
+                &mut request.schedule_to_start_timeout,
+            ),
+            (
+                "start_to_close_timeout",
+                &mut request.start_to_close_timeout,
+            ),
         ] {
             validate_and_cap(timeout.as_mut())
                 .map_err(|error| invalid(format!("{what} is invalid: {error}")))?;

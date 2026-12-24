@@ -62,7 +62,9 @@ fn matches_pattern(name: &str) -> bool {
     };
     first.is_ascii_alphabetic()
         && last.is_ascii_alphanumeric()
-        && middle.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+        && middle
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
 }
 
 /// `rpc.RequestIssues`

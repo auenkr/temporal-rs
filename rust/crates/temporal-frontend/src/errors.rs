@@ -139,7 +139,10 @@ mod tests {
         for (id, error) in [
             (String::new(), "invalid UUID length: 0"),
             ("x".repeat(36), "invalid UUID format"),
-            (format!("urn:uuix:{id}"), r#"invalid urn prefix: "urn:uuix:""#),
+            (
+                format!("urn:uuix:{id}"),
+                r#"invalid urn prefix: "urn:uuix:""#,
+            ),
         ] {
             assert_eq!(parse_uuid(&id).unwrap_err(), error);
         }
