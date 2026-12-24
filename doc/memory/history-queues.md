@@ -267,3 +267,26 @@ or a merge sets it again, so the generator always follows a checkpoint with a ra
 
 Go's first reader keeps a slice without tasks until the next checkpoint, and reading that slice
 uses up one read. Rust does the same, or the two would read different tasks after a restart.
+
+## Landing of Rust History
+
+`worker/m6-matrix` carries it. The evals run Frontend, History and Matching in all eight combinations:
+baseline, three single swaps, three pairs and `rust_together`. The matrix stops at the first combination
+that fails, so later ones have no result.
+
+To look for a failure that depends on timing, start `evals.yml` by hand with a single scenario, more
+`iterations` and `log_level=debug`. `restart_frontend` repeats when it is chosen alone. Runs by hand on the
+same branch cancel each other, so a second one needs its own branch.
+
+Open, neither cause is proven:
+
+- `restart_frontend` failed once with all three services in Rust (CI 51540685604, b0c81916): an activity
+  was scheduled after the restart and never completed. Two fixes since then could explain it: Matching
+  kept polls of the stopped Frontend, which swallow a task ("Requests end with their client" in
+  [matching.md](matching.md)), and History did not send a task to the normal queue when Matching answered
+  that the sticky worker is gone (`services/history/dispatch.rs`).
+- `queue_executors` failed once with Rust History (CI 51560252264, 20887cda): a deleted closed run was
+  still there after 45 s. The deletion waits for the checkpoint that covers the close task, at most 34.5 s
+  after the close, and tries again after 3 s times 1.5 per attempt, less up to 20 %. Go has the same
+  delays, which rarely add up to 45 s, so the limit stays. At debug level, "Deletion waits for the
+  checkpoint of the close task" shows the queue state that it saw.
