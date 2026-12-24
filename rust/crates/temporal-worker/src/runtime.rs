@@ -21,6 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::per_namespace::{Allocation, AllocationError, WorkerPlan, eligible};
 
+#[cfg(test)]
+mod tests;
+
 /// The SDK boundary. Registration, polling, draining and cleanup all belong to one invocation.
 /// Returning before cancellation is a fatal worker error and schedules another attempt.
 #[async_trait]
@@ -47,10 +50,20 @@ pub struct NamespaceManager {
     pub runtime: Arc<dyn NamespaceRuntime>,
 }
 
-#[derive(PartialEq, Clone)]
+#[derive(Clone)]
 struct Desired {
     components: Vec<&'static str>,
     plan: WorkerPlan,
+}
+
+impl PartialEq for Desired {
+    fn eq(&self, other: &Self) -> bool {
+        // Go's restart key includes local multiplicity, not the global worker count.
+        self.components == other.components
+            && self.plan.namespace == other.plan.namespace
+            && self.plan.allocation.local == other.plan.allocation.local
+            && self.plan.options == other.plan.options
+    }
 }
 
 struct Slot {
@@ -67,6 +80,8 @@ type Active = (
 impl NamespaceManager {
     /// The registry and dynamic configuration must already be running.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> Result<(), ResolverError> {
+        let stop = stop.child_token();
+        let _cancel_on_drop = stop.clone().drop_guard();
         let listener = format!("PerNamespaceWorkerManager-{:p}", Arc::as_ptr(&self));
         let (events, mut membership) = mpsc::channel(1);
         self.resolver.add_listener(&listener, events)?;
@@ -159,10 +174,7 @@ impl NamespaceManager {
         let mut subscriptions = None;
         let mut subscribed_name = String::new();
         let mut active: Option<Active> = None;
-        loop {
-            let Some(ns) = self.registry.cached(Lookup::Id(id)) else {
-                break;
-            };
+        while let Some(ns) = self.registry.cached(Lookup::Id(id)) {
             if stop.is_cancelled() {
                 break;
             }
