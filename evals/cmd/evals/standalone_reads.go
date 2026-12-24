@@ -224,6 +224,12 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 	return answers
 }
 
+// isMissingQueue recognizes the one answer of a healthy cluster that is Unavailable: history wraps every error of
+// reading a DLQ in it, also that there is no such queue.
+func isMissingQueue(err error) bool {
+	return strings.HasPrefix(status.Convert(err).Message(), "GetDLQTasks failed. Error: queue not found: ")
+}
+
 // compareAnswers also requires that enough requests succeeded.
 func compareAnswers(kind string, minimum int, goAnswers, rustAnswers []standaloneAnswer) error {
 	byName := map[string]standaloneAnswer{}
@@ -246,8 +252,8 @@ func compareAnswers(kind string, minimum int, goAnswers, rustAnswers []standalon
 			if !proto.Equal(want.resp, got.resp) {
 				different = append(different, fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.resp, got.resp))
 			}
-		} else if code := status.Code(want.err); code == codes.Unavailable || code == codes.DeadlineExceeded {
-			return fmt.Errorf("%s: no real answer: %v", want.name, want.err)
+		} else if code := status.Code(want.err); code == codes.DeadlineExceeded || code == codes.Unavailable && !isMissingQueue(want.err) {
+			different = append(different, fmt.Errorf("%s: no real answer: %v", want.name, want.err))
 		}
 	}
 	if len(different) > 0 {
