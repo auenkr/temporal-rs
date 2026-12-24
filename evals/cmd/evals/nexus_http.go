@@ -18,8 +18,16 @@ import (
 )
 
 type nexusHTTPResult struct {
-	Status                   int
-	Type, Retry, State, Body string
+	Status int
+	Type, Retry, State, Source, Body string
+}
+
+func recordNexusHTTP(resp *http.Response, body []byte) nexusHTTPResult {
+	return nexusHTTPResult{
+		Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"),
+		Retry: resp.Header.Get("Nexus-Request-Retryable"), State: resp.Header.Get("Nexus-Operation-State"),
+		Source: resp.Header.Get("Temporal-Nexus-Failure-Source"), Body: string(body),
+	}
 }
 
 func nexusHTTP(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
@@ -63,7 +71,7 @@ func nexusHTTP(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
 			return nil, err
 		}
 		fmt.Printf("Nexus HTTP %s %s %s %d %v %q\n", tc.method, tc.path, tc.state, resp.StatusCode, resp.Header, body)
-		results = append(results, nexusHTTPResult{resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Nexus-Request-Retryable"), resp.Header.Get("Nexus-Operation-State"), string(body)})
+		results = append(results, recordNexusHTTP(resp, body))
 	}
 	return results, nil
 }
@@ -154,7 +162,7 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 			return nil, err
 		}
 		fmt.Printf("Nexus callback %s %d %q\n", trial.path, resp.StatusCode, body)
-		results = append(results, nexusHTTPResult{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Retry: resp.Header.Get("Nexus-Request-Retryable"), Body: string(body)})
+		results = append(results, recordNexusHTTP(resp, body))
 	}
 	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status != 200 || results[3].Status != 404 {
 		return nil, fmt.Errorf("Nexus callback statuses %+v", results)

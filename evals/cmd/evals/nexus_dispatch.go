@@ -123,7 +123,7 @@ func dispatchHTTP(ctx context.Context, wf workflowservice.WorkflowServiceClient,
 		if trial.kind == "echo" && (resp.StatusCode != 200 || string(body) != trial.body) {
 			return nil, fmt.Errorf("echo response %d %q", resp.StatusCode, body)
 		}
-		results = append(results, nexusHTTPResult{resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Nexus-Request-Retryable"), resp.Header.Get("Nexus-Operation-State"), string(body)})
+		results = append(results, recordNexusHTTP(resp, body))
 	}
 	_, err = op.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{Id: ep.Id, Version: ep.Version})
 	return results, err
