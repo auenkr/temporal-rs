@@ -5,7 +5,12 @@ use temporal_proto::temporal::api::command::v1::{
     SignalExternalWorkflowExecutionCommandAttributes,
 };
 use temporal_proto::temporal::api::common::v1::{ActivityType, WorkflowExecution, WorkflowType};
-use temporal_proto::temporal::api::enums::v1::{EventType, TimeoutType};
+use temporal_proto::temporal::api::enums::v1::{EventType, TaskQueueKind, TimeoutType};
+use temporal_proto::temporal::api::session::v1::activity_session_options::Placement;
+use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
+use temporal_proto::temporal::api::session::v1::{
+    ActivitySessionOptions, MultiSessionOptions, SingleSessionOptions, WorkerSessionOptions,
+};
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflowservice::v1 as frontend;
 use temporal_proto::temporal::server::api::historyservice::v1 as api;
@@ -76,27 +81,55 @@ impl Run {
 
     /// Finishes the first workflow task with one command.
     async fn complete_task(&self, attributes: Attributes) {
-        let transfer = self.host.store.tasks(Category::TRANSFER).pop().unwrap();
+        let task = self.start_task(Default::default()).await.unwrap();
+        self.complete_started(task, vec![attributes]).await;
+    }
+
+    /// Starts the last workflow task that was scheduled.
+    async fn start_task(
+        &self,
+        worker: frontend::PollWorkflowTaskQueueRequest,
+    ) -> crate::error::Result<api::RecordWorkflowTaskStartedResponse> {
+        let mut transfers = self.host.store.tasks(Category::TRANSFER);
+        transfers.retain(|task| matches!(task.kind, TaskKind::Workflow { .. }));
         let api = &self.api;
-        let dispatch = api.prepare_workflow_transfer(&transfer).await.unwrap();
+        let dispatch = api.prepare_workflow_transfer(transfers.last().unwrap()).await?;
         let dispatch = dispatch.unwrap();
-        let task = api
-            .record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
-                namespace_id: LOCAL_NS.into(),
-                workflow_execution: Some(self.execution.clone()),
-                scheduled_event_id: dispatch.scheduled_event_id,
-                stamp: dispatch.stamp,
-                request_id: "poll".into(),
-                clock: dispatch.clock,
-                poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
-                    identity: "worker".into(),
-                    task_queue: dispatch.task_queue,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
+            namespace_id: LOCAL_NS.into(),
+            workflow_execution: Some(self.execution.clone()),
+            scheduled_event_id: dispatch.scheduled_event_id,
+            stamp: dispatch.stamp,
+            request_id: "poll".into(),
+            clock: dispatch.clock,
+            poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
+                identity: "worker".into(),
+                task_queue: dispatch.task_queue,
+                ..worker
+            }),
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn complete_started(
+        &self,
+        task: api::RecordWorkflowTaskStartedResponse,
+        commands: Vec<Attributes>,
+    ) {
+        self.try_complete(task, commands).await.unwrap();
+    }
+
+    async fn try_complete(
+        &self,
+        task: api::RecordWorkflowTaskStartedResponse,
+        commands: Vec<Attributes>,
+    ) -> crate::error::Result<()> {
+        let api = &self.api;
+        let commands = commands.into_iter().map(|attributes| Command {
+            attributes: Some(attributes),
+            ..Default::default()
+        });
         let token = Token {
             namespace_id: LOCAL_NS.into(),
             workflow_id: "wf".into(),
@@ -111,16 +144,12 @@ impl Run {
         let request = api::RespondWorkflowTaskCompletedRequest {
             namespace_id: LOCAL_NS.into(),
             complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
-                commands: vec![Command {
-                    attributes: Some(attributes),
-                    ..Default::default()
-                }],
+                commands: commands.collect(),
                 ..Default::default()
             }),
         };
-        Box::pin(api.respond_workflow_task_completed(token, request))
-            .await
-            .unwrap();
+        let completed = Box::pin(api.respond_workflow_task_completed(token, request));
+        completed.await.map(drop)
     }
 
     fn task(&self, category: Category, matches: impl Fn(&TaskKind) -> bool) -> Task {
@@ -391,4 +420,111 @@ async fn a_running_workflow_is_terminated_and_then_deleted() {
     run.task(Category::TRANSFER, |kind| {
         matches!(kind, TaskKind::DeleteExecution { .. })
     });
+}
+
+fn session_worker(key: &str) -> frontend::PollWorkflowTaskQueueRequest {
+    let admission = Admission::MultiSession(MultiSessionOptions {});
+    frontend::PollWorkflowTaskQueueRequest {
+        worker_instance_key: key.into(),
+        session_options: Some(WorkerSessionOptions {
+            admission: Some(admission),
+        }),
+        ..Default::default()
+    }
+}
+
+fn session_activity() -> Attributes {
+    Attributes::ScheduleActivityTaskCommandAttributes(
+        ScheduleActivityTaskCommandAttributes {
+            activity_id: "a".into(),
+            activity_type: Some(ActivityType {
+                name: "echo".into(),
+            }),
+            start_to_close_timeout: seconds(10),
+            session_options: Some(ActivitySessionOptions {
+                placement: Some(Placement::WorkflowSession(())),
+            }),
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_activities_follow_the_worker() {
+    let run = Run::start(|_| {}).await;
+    let task = run.start_task(session_worker("w1")).await.unwrap();
+    run.complete_started(task, vec![session_activity()]).await;
+
+    let is_activity = |task: &Task| matches!(task.kind, TaskKind::Activity { .. });
+    let last_activity = || {
+        let tasks = run.host.store.tasks(Category::TRANSFER);
+        tasks.into_iter().rfind(is_activity).unwrap()
+    };
+    let first = last_activity();
+    let request = run.api.prepare_activity_transfer(&first).await.unwrap();
+    let request = request.unwrap();
+    let sticky = |name: &str| {
+        Some(TaskQueue {
+            name: name.into(),
+            kind: TaskQueueKind::Sticky as i32,
+            normal_name: "task-queue".into(),
+        })
+    };
+    assert_eq!(request.task_queue, sticky("w1"));
+    let directive = request.session_directive.unwrap();
+    assert!(!directive.is_exclusive_worker_assigned);
+
+    // Another queue's worker went away: nothing changes.
+    let unbind = async |queue: &str| {
+        let execution = Some(run.execution.clone());
+        let done = run.api.unbind_from_dead_worker(LOCAL_NS, execution, queue);
+        done.await.unwrap();
+    };
+    unbind("w2").await;
+    let again = run.api.prepare_activity_transfer(&first).await.unwrap();
+    assert!(again.is_some());
+
+    // Without the worker, the activity waits for a workflow task on another one.
+    unbind("w1").await;
+    let events = run.events().await;
+    assert_eq!(events.last(), Some(&EventType::WorkflowTaskScheduled));
+    let waiting = run.api.prepare_activity_transfer(&first).await.unwrap();
+    assert!(waiting.is_none());
+    let refused = run.start_task(Default::default()).await.unwrap_err();
+    assert!(refused.to_string().contains("session activities are waiting"));
+    assert_eq!(run.events().await, events);
+
+    run.start_task(session_worker("w2")).await.unwrap();
+    let request = run.api.prepare_activity_transfer(&last_activity()).await;
+    assert_eq!(request.unwrap().unwrap().task_queue, sticky("w2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_activities_need_a_bound_worker() {
+    let run = Run::start(|_| {}).await;
+    let task = run.start_task(Default::default()).await.unwrap();
+    let refused = run.try_complete(task, vec![session_activity()]).await;
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("it is not bound now"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_session_worker_is_named_by_its_identity() {
+    let run = Run::start(|_| {}).await;
+    let mut worker = session_worker("w1");
+    worker.session_options = Some(WorkerSessionOptions {
+        admission: Some(Admission::SingleSession(SingleSessionOptions {
+            stable_identity: "box".into(),
+        })),
+    });
+    let task = run.start_task(worker).await.unwrap();
+    run.complete_started(task, vec![session_activity()]).await;
+    let transfer = run.task(Category::TRANSFER, |kind| {
+        matches!(kind, TaskKind::Activity { .. })
+    });
+    let request = run.api.prepare_activity_transfer(&transfer).await.unwrap();
+    let request = request.unwrap();
+    assert_eq!(request.task_queue.unwrap().name, "box");
+    let directive = request.session_directive.unwrap();
+    assert!(directive.is_exclusive_worker_assigned);
 }

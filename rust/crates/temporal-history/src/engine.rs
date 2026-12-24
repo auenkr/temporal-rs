@@ -9,6 +9,7 @@ pub mod external;
 mod history;
 mod query;
 pub(crate) mod query_deadline;
+mod session;
 mod signal;
 mod standby;
 mod start;

@@ -130,10 +130,24 @@ Not ported, so they go to the DLQ:
   not create them, but a Go server that ran before may have.
 - ArchiveExecution, if the namespace really archives: Rust has no archivers. The
   run then stays, instead of being deleted without an archive.
-- Retry of an activity when the namespace has workflow rules, and activities
-  that belong to a session worker.
+
+Sessions: engine/session.rs binds a run to the worker that starts a workflow task.
+Matching answers StickyWorkerUnavailable when the worker of a sticky queue is gone.
+services/history/dispatch.rs then sends the task to the normal queue, or ends the binding
+of a multi-session worker; its activities wait until a workflow task binds the run again.
+Without sticky attributes in a completed workflow task, the run now leaves its sticky queue.
+
+Workflow rules: workflow/rules.rs evaluates the rules of the namespace before the first
+start and before each retry of an activity. `LastFailure contains` is a syntax error in Go
+too, because its parser does not know the operator.
 
 Other differences from Go:
+- A bad command fails the request with InvalidArgument. Go fails the workflow task with a
+  cause such as BAD_SCHEDULE_ACTIVITY_ATTRIBUTES.
+- Build IDs that Matching assigns to a run or an activity (deprecated versioning) are not
+  written back to the mutable state.
+- Speculative workflow tasks of updates and GetWorkflowExecutionHistory: Go appends the
+  events of an unsaved workflow task to the history it returns. Rust does not.
 - Memory timers sleep in a task of the shard, then run once in their own scheduler.
   They are not written to the DLQ or retried, as in Go.
 - A failed activity retry dispatch is retried. Go ignores that error.

@@ -2,6 +2,11 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::event_loader::is_not_found;
+use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
+
+fn can_start(state: &MutableState, ai: &ActivityInfo) -> bool {
+    ai.started_event_id == EMPTY_EVENT_ID && !ai.paused && !state.waits_for_session_binding(ai)
+}
 
 /// Whether the state still lacks the change that running the task brings about.
 fn is_open(state: &MutableState, task: &Task) -> bool {
@@ -32,14 +37,14 @@ fn is_open(state: &MutableState, task: &Task) -> bool {
             ..
         } => pending
             .activity(*scheduled_event_id)
-            .is_some_and(|ai| ai.stamp == *stamp && ai.started_event_id == EMPTY_EVENT_ID),
+            .is_some_and(|ai| ai.stamp == *stamp && can_start(state, ai)),
         TaskKind::ActivityRetry {
             event_id,
             attempt,
             stamp,
             ..
         } => pending.activity(*event_id).is_some_and(|ai| {
-            ai.stamp == *stamp && ai.attempt <= *attempt && ai.started_event_id == EMPTY_EVENT_ID
+            ai.stamp == *stamp && ai.attempt <= *attempt && can_start(state, ai)
         }),
         TaskKind::ActivityTimeout {
             event_id,

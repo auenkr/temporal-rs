@@ -1,5 +1,6 @@
 //! History service and shared shard controller wiring.
 mod background;
+mod dispatch;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;

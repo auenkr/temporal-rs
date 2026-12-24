@@ -9,6 +9,7 @@ use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
 use temporal_proto::temporal::api::history::v1::{
     History, WorkflowExecutionCompletedEventAttributes,
 };
+use temporal_proto::temporal::api::session::v1::SessionInfo;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
@@ -40,6 +41,7 @@ impl WorkflowApi {
             )
             .into());
         }
+        super::session::check_worker(state, &poll)?;
         let replay = task.started_event_id != EMPTY_EVENT_ID;
         let task = if replay {
             if task.request_id != req.request_id {
@@ -59,25 +61,26 @@ impl WorkflowApi {
             {
                 return Err(Error::NotPorted("versioned or limited workflow dispatch"));
             }
-            if state.is_sticky_task_queue_set()
-                && poll
-                    .task_queue
-                    .as_ref()
-                    .is_none_or(|queue| queue.name != state.execution_info().sticky_task_queue)
-            {
-                state.clear_sticky_task_queue(StickyClearReason::StartedOffStickyQueue);
-            }
+            super::session::check_queue(state, &poll)?;
+            let session_info = super::session::worker_queue(&poll)
+                .filter(|(queue, _)| !queue.is_empty())
+                .map(|(queue, exclusive_worker)| SessionInfo {
+                    exclusive_worker,
+                    worker_queue: queue.to_owned(),
+                });
             let (_, task) = state.add_workflow_task_started(WorkflowTaskStart {
                 scheduled_event_id: req.scheduled_event_id,
                 request_id: req.request_id,
-                task_queue: poll.task_queue,
+                task_queue: poll.task_queue.clone(),
+                session_info,
                 identity: poll.identity.clone(),
                 redirect_info: req.build_id_redirect_info,
                 target_deployment_version: req.target_deployment_version,
                 target_revision_number: req.task_dispatch_revision_number,
-                worker_control_queue: poll.worker_control_task_queue,
+                worker_control_queue: poll.worker_control_task_queue.clone(),
                 ..Default::default()
             })?;
+            super::session::bind(state, &poll)?;
             lease = lease
                 .persist(
                     shard.as_ref(),
@@ -93,6 +96,7 @@ impl WorkflowApi {
         let info = state.execution_info();
         let previous = info.last_completed_workflow_task_started_event_id;
         let sticky = state.is_sticky_task_queue_set();
+        let is_partial = sticky && !super::session::has_no_cache(state, &poll);
         let token = state.current_branch_token()?.to_vec();
         let mut response = api::RecordWorkflowTaskStartedResponse {
             workflow_type: Some(WorkflowType {
@@ -133,7 +137,7 @@ impl WorkflowApi {
         let mut read = ReadHistoryBranchRequest {
             shard_id: shard.shard_id(),
             branch_token: token,
-            min_event_id: if sticky { previous + 1 } else { 1 },
+            min_event_id: if is_partial { previous + 1 } else { 1 },
             max_event_id: response.next_event_id,
             page_size: 256,
             next_page_token: Vec::new(),
@@ -193,15 +197,23 @@ impl WorkflowApi {
             return Err(Error::NotPorted("cron continuation"));
         }
         let buffered = state.has_buffered_events();
-        if let Some(sticky) = &request.sticky_attributes
-            && let Some(queue) = &sticky.worker_task_queue
-            && !queue.name.is_empty()
-        {
-            state.set_sticky_task_queue(&queue.name, sticky.schedule_to_start_timeout)?;
+        let sticky = request.sticky_attributes.as_ref();
+        let sticky_queue = sticky.and_then(|sticky| sticky.worker_task_queue.as_ref());
+        let bound = state.session_worker_queue();
+        if !bound.is_empty() && sticky_queue.is_some_and(|queue| queue.name != bound) {
+            return Err(Error::invalid_argument(
+                "workflow is bound to another session worker",
+            ));
         }
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
+        if let Some(queue) = sticky_queue {
+            let timeout = sticky.and_then(|sticky| sticky.schedule_to_start_timeout);
+            state.set_sticky_task_queue(&queue.name, timeout)?;
+        } else {
+            state.clear_sticky_task_queue(StickyClearReason::CacheDisabled);
+        }
         let events = super::updates::loader(shard.as_ref());
         let (state, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
         let mut effects = WriteEffects::default();
@@ -333,8 +345,12 @@ impl WorkflowApi {
                 AbortReason::WorkflowCompleted
             })
         };
+        // Only a new workflow task can bind the run to a worker.
+        let waits_for_binding =
+            state.session_worker_queue().is_empty() && state.has_pending_session_activities();
         if state.is_running()
-            && (buffered || updates.has_outgoing_messages(false))
+            && !state.is_paused()
+            && (buffered || waits_for_binding || updates.has_outgoing_messages(false))
             && !state.has_pending_workflow_task()
         {
             state.add_workflow_task_scheduled(
@@ -434,11 +450,10 @@ impl WorkflowApi {
             return Ok(None);
         }
         let info = state.execution_info();
-        if state.session_info().is_some()
-            || !info.assigned_build_id.is_empty()
+        if !info.assigned_build_id.is_empty()
             || state.effective_versioning_behavior() as i32 != 0
         {
-            return Err(Error::NotPorted("session or versioned transfer"));
+            return Err(Error::NotPorted("versioned transfer"));
         }
         let (queue, timeout) = state.task_queue_schedule_to_start_timeout(task_queue);
         let request = AddWorkflowTaskRequest {
@@ -447,6 +462,7 @@ impl WorkflowApi {
                 workflow_id: key.workflow_id.clone(),
                 run_id: key.run_id.clone(),
             }),
+            session_directive: state.session_directive(&queue),
             task_queue: Some(queue),
             scheduled_event_id: *scheduled_event_id,
             schedule_to_start_timeout: timeout,

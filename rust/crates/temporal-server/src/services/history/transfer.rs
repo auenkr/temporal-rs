@@ -13,6 +13,7 @@ use temporal_history::queues::{
 use temporal_history::shard::{EngineFactory, ShardContext};
 use temporal_history::tasks::TaskKind;
 
+use super::dispatch;
 use super::queues::{Host, Workers};
 
 struct Transfer {
@@ -131,18 +132,12 @@ impl Transfer {
         }
         if matches!(task.kind, TaskKind::Activity { .. }) {
             if let Some(request) = api.prepare_activity_transfer(task).await? {
-                self.matching
-                    .add_activity_task(tonic::Request::new(request))
-                    .await
-                    .map_err(ServiceError::from)?;
+                dispatch::activity_task(api, self.matching.as_ref(), request).await?;
             }
             return Ok(());
         }
         if let Some(request) = api.prepare_workflow_transfer(task).await? {
-            self.matching
-                .add_workflow_task(tonic::Request::new(request))
-                .await
-                .map_err(ServiceError::from)?;
+            dispatch::workflow_task(api, self.matching.as_ref(), request).await?;
         }
         Ok(())
     }

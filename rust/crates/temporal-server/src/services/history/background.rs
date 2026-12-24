@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use temporal_client::MatchingClient;
 use temporal_common::clock::RealTimeSource;
-use temporal_common::error::ServiceError;
 use temporal_dynamicconfig::keys;
 use temporal_history::error::Error;
 use temporal_history::queues::{Executable, ExecuteResponse, Executor, QueueOptions, TaskError};
@@ -20,6 +19,7 @@ use temporal_persistence_visibility::{
 use temporal_persistence_visibility_manager::{ClusterMetadataAdapter, VisibilityManager};
 use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
 
+use super::dispatch;
 use super::queues::Host;
 use crate::startup::Shared;
 
@@ -91,10 +91,7 @@ impl Background {
             | TaskKind::WorkflowBackoff { .. } => api.process_timer(task).await?,
             TaskKind::ActivityRetry { .. } => {
                 if let Some(request) = api.prepare_activity_retry(task).await? {
-                    self.matching
-                        .add_activity_task(tonic::Request::new(request))
-                        .await
-                        .map_err(ServiceError::from)?;
+                    dispatch::activity_task(api, self.matching.as_ref(), request).await?;
                 }
             }
             TaskKind::WorkflowRunTimeout { .. } => api.time_out_run(task).await?,
