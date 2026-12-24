@@ -721,7 +721,8 @@ impl MutableState {
 
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
-        (self.callback_update.is_some() && !self.callback_regeneration) || self.history.is_dirty()
+        (self.callback_update.is_some() && !self.callback_regeneration)
+            || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated
             || self.execution_state_updated
