@@ -58,11 +58,20 @@ func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.Work
 	execution := &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.GetRunId()}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, 65*time.Second)
 	defer cancelPoll()
-	task, err := client.PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
-		Namespace: namespace, TaskQueue: queue, Identity: req.Identity,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("poll workflow task: %w", err)
+	// A long poll that began while Matching still saw the old owner can
+	// expire empty. Poll again within the same deadline, as an SDK does.
+	var task *workflowservice.PollWorkflowTaskQueueResponse
+	for {
+		var err error
+		task, err = client.PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: namespace, TaskQueue: queue, Identity: req.Identity,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("poll workflow task: %w", err)
+		}
+		if len(task.TaskToken) != 0 || task.WorkflowExecution != nil || task.History != nil {
+			break
+		}
 	}
 	if execution.RunId == "" || !proto.Equal(task.GetWorkflowExecution(), execution) || len(task.GetTaskToken()) == 0 || len(task.GetHistory().GetEvents()) == 0 {
 		return nil, nil, fmt.Errorf("expected a task with history for %v, received %v", execution, task.GetWorkflowExecution())
