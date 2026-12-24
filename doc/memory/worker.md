@@ -58,6 +58,13 @@ both results. The test expects drained, a fresh check timestamp and no changed t
 The nonzero branch has separate Rust coverage. This does not create pinned workflows or
 test lag after a visibility update. Rust accepts binary protobuf input, not legacy JSON.
 
+The same worker registers the schedule ID reservation workflow, named
+`temporal-sys-dummy-workflow` in Go. CHASM uses this to reserve the V1 schedule ID during
+a rollout. It must create a durable 15 minute timer. The Go driver starts it on both
+queues, reads each TimerStarted event, checks StartToFireTimeout, requests cancellation
+and requires Canceled from both runs. This exercises actual workflow polling without
+waiting for the timer to fire. It does not prove that a migrated open history will replay.
+
 The manager registers membership and namespace listeners, refreshes every ten minutes,
 subscribes to namespace worker count and options, rate limits starts and drains the old
 worker before replacement. It takes a NamespaceRuntime implementation. The SDK experiment

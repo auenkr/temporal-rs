@@ -57,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Build SDK activity worker
+      - name: Build the SDK workflow and activity worker
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -77,7 +77,7 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - name: Compare Go and Rust activity completions from the same Go workflow
+      - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:
           CGO_ENABLED: "0"
@@ -87,6 +87,8 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestDeploymentDrainage$' ./cmd/evals | tee "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-go-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
 
   compare:
     runs-on: ubuntu-24.04
