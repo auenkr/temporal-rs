@@ -14,7 +14,7 @@ def inventory():
     startup = SERVER.read_text()
     for service, proto, source in [
         ("Workflow", API / "workflowservice/v1/service.proto", FRONTEND / "workflow_handler.rs"),
-        ("Admin", ADMIN, SERVER.parent / "frontend/admin.rs"),
+        ("Admin", ADMIN, FRONTEND / "admin_handler.rs"),
         ("Operator", API / "operatorservice/v1/service.proto", FRONTEND / "operator.rs"),
     ]:
         methods = re.findall(r"^\s*rpc\s+(\w+)", proto.read_text(), re.M)
@@ -22,8 +22,8 @@ def inventory():
             raise ValueError(f"invalid RPC declarations in {proto}")
         registered = f"{service}ServiceServer::new(" in startup
         code = source.read_text() if source.exists() else ""
-        if service == "Workflow":
-            block = code.split("handlers! {", 1)[1].split("}", 1)[0]
+        if service != "Operator":
+            block = code.rsplit("handlers! {", 1)[1].split("}", 1)[0]
             handlers = re.findall(r":\s*(\w+)Request\s*=>", block)
         else:
             # Count explicit trait methods only. Generated interceptors implement
