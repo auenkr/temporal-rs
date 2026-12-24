@@ -120,18 +120,19 @@ async fn replays_do_not_depend_on_the_limits() {
 #[tokio::test]
 async fn changed_histories_do_not_replay() {
     for (name, mut history) in histories() {
-        let marker = history
-            .events
-            .iter_mut()
-            .rev()
-            .find_map(|event| match &mut event.attributes {
-                Some(Attributes::MarkerRecordedEventAttributes(marker))
-                    if marker.marker_name == "SideEffect" =>
-                {
-                    Some(marker)
-                }
-                _ => None,
-            });
+        let marker =
+            history
+                .events
+                .iter_mut()
+                .rev()
+                .find_map(|event| match &mut event.attributes {
+                    Some(Attributes::MarkerRecordedEventAttributes(marker))
+                        if marker.marker_name == "SideEffect" =>
+                    {
+                        Some(marker)
+                    }
+                    _ => None,
+                });
         let Some(marker) = marker else { continue };
         marker.marker_name = "Version".to_owned();
         assert!(replay_with(0, history).await.is_err(), "{name}");

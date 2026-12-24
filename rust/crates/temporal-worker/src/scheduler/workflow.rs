@@ -24,9 +24,7 @@ use temporal_common::{
 use temporal_dynamicconfig::{Collection, gradual, keys};
 use temporal_proto::temporal::{
     api::{
-        common::v1::{
-            Memo, Payload, Payloads, RetryPolicy, SearchAttributes, WorkflowExecution,
-        },
+        common::v1::{Memo, Payload, Payloads, RetryPolicy, SearchAttributes, WorkflowExecution},
         enums::v1::{
             ScheduleOverlapPolicy as Policy, WorkflowExecutionStatus as Status,
             WorkflowIdReusePolicy,
@@ -50,7 +48,7 @@ use temporal_proto::temporal::{
 use temporal_schedule::{CompiledSpec, SPEC_LIMIT_HIT, SpecBuilder};
 use temporal_searchattribute::sadefs;
 use temporal_workflow::{
-    ActivityOptions, ContinueAsNew, Context, Error, Exit, Future, LocalActivityOptions, Registry,
+    ActivityOptions, Context, ContinueAsNew, Error, Exit, Future, LocalActivityOptions, Registry,
     Selector, WorkflowResult,
     value::{self, DecodeError},
 };
@@ -273,7 +271,9 @@ impl Core {
         self.next_times = NextTimes::default();
         let result = specs.compile(&self.spec).map_err(|error| error.to_string());
         self.info.invalid_schedule_error = result.as_ref().err().cloned().unwrap_or_default();
-        result.map(|spec| self.compiled = Some(spec)).inspect_err(|_| self.compiled = None)
+        result
+            .map(|spec| self.compiled = Some(spec))
+            .inspect_err(|_| self.compiled = None)
     }
 
     fn has(&self, version: i64) -> bool {
@@ -336,7 +336,10 @@ impl Core {
     }
 
     /// When a schedule ends that has nothing left to do.
-    fn retention_expiration(&mut self, next_wakeup: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    fn retention_expiration(
+        &mut self,
+        next_wakeup: Option<DateTime<Utc>>,
+    ) -> Option<DateTime<Utc>> {
         let retention = self.tweakables.retention_time;
         let needed = retention.is_zero()
             || self.schedule_state.paused
@@ -526,9 +529,8 @@ fn watch_request(execution: &WorkflowExecution, long_poll: bool) -> WatchWorkflo
 /// Whether the next start had to wait for a workflow that closed at `closed`. A refresh can find
 /// that out long after, when a later start is there that was not due yet.
 fn has_waited(next: &BufferedStart, closed: Option<Timestamp>) -> bool {
-    let after = |time: Timestamp| {
-        from_proto_timestamp(closed.as_ref()) > from_proto_timestamp(Some(&time))
-    };
+    let after =
+        |time: Timestamp| from_proto_timestamp(closed.as_ref()) > from_proto_timestamp(Some(&time));
     closed.is_some()
         && after(next.actual_time.unwrap_or_default())
         && next.desired_time.is_none_or(after)
@@ -1029,7 +1031,8 @@ impl Scheduler {
             self.update_custom_search_attributes(attributes.indexed_fields);
         }
         self.record_action_payload_size();
-        if self.core.has(version::UPDATE_FROM_PREVIOUS) && !self.core.has(version::USE_LAST_ACTION) {
+        if self.core.has(version::UPDATE_FROM_PREVIOUS) && !self.core.has(version::USE_LAST_ACTION)
+        {
             // Goes through the times since the last action again. With jitter, some of them may be
             // after now although their nominal time is not. Later versions always do that.
             self.core.state.last_processed_time = Some(to_proto_timestamp(self.core.last_event()));
@@ -1239,7 +1242,10 @@ impl Scheduler {
 
     fn identity(&self) -> String {
         let state = &self.core.state;
-        format!("temporal-scheduler-{}-{}", state.namespace, state.schedule_id)
+        format!(
+            "temporal-scheduler-{}-{}",
+            state.namespace, state.schedule_id
+        )
     }
 
     fn new_uuid(&mut self) -> String {
@@ -1500,7 +1506,12 @@ impl Scheduler {
         let status = response.status();
         if status == Status::Running {
             if long_poll {
-                log!(self, warn, workflow_id, "watcher returned for running workflow");
+                log!(
+                    self,
+                    warn,
+                    workflow_id,
+                    "watcher returned for running workflow"
+                );
             }
             return;
         }
@@ -1552,7 +1563,14 @@ impl Scheduler {
                 .record(size as i64);
         }
         self.update_desired_time(long_poll, response.close_time);
-        log!(self, debug, workflow_id, ?status, long_poll, "started workflow finished");
+        log!(
+            self,
+            debug,
+            workflow_id,
+            ?status,
+            long_poll,
+            "started workflow finished"
+        );
     }
 
     fn pause_on_failure(&mut self, id: &str, status: Status, response: &WatchWorkflowResponse) {
@@ -1702,9 +1720,12 @@ impl Scheduler {
         let ceiling = self.settings.version_ceiling();
         let version_override = self.settings.version_override();
         let supported = (new.version..=version::LATEST).contains(&version_override);
-        let recorded = if supported { version_override } else { new.version };
-        if ceiling > recorded
-            && !(before.version_ceiling_set && before.version_ceiling == ceiling)
+        let recorded = if supported {
+            version_override
+        } else {
+            new.version
+        };
+        if ceiling > recorded && !(before.version_ceiling_set && before.version_ceiling == ceiling)
         {
             tracing::warn!(
                 ceiling,
@@ -1860,9 +1881,7 @@ mod tests {
     #[test]
     fn search_attributes_lose_their_type() {
         let mut number = value::json(&5);
-        number
-            .metadata
-            .insert("type".to_owned(), b"Int"[..].into());
+        number.metadata.insert("type".to_owned(), b"Int"[..].into());
         let again = encode_again(&number).unwrap();
         assert_eq!(&again.data[..], b"5");
         assert_eq!(again.metadata.len(), 1);

@@ -89,11 +89,10 @@ pub(super) fn request(
     });
     let (result, failure) = (&state.last_completion_result, &state.continued_failure);
     // A Nexus callback carries only one payload.
-    let last_completion =
-        (result.is_some() || failure.is_some()).then(|| LastCompletionResult {
-            success: result.as_ref().and_then(|r| r.payloads.first().cloned()),
-            failure: failure.clone(),
-        });
+    let last_completion = (result.is_some() || failure.is_some()).then(|| LastCompletionResult {
+        success: result.as_ref().and_then(|r| r.payloads.first().cloned()),
+        failure: failure.clone(),
+    });
     let mut memo = memo.clone();
     memo.remove(MEMO_INFO);
     let mut search_attributes = search_attributes.clone();
@@ -180,11 +179,7 @@ fn running(ids: &Ids<'_>, info: &ScheduleInfo, now: DateTime<Utc>) -> Vec<Buffer
             start_time: action.and_then(|a| a.actual_time).or(now_proto),
             workflow_id: workflow.workflow_id.clone(),
             run_id: workflow.run_id.clone(),
-            request_id: ids.request_id(
-                &format!("migrated-running-{}", workflow.run_id),
-                now,
-                now,
-            ),
+            request_id: ids.request_id(&format!("migrated-running-{}", workflow.run_id), now, now),
             attempt: 1,
             ..Default::default()
         }
@@ -262,11 +257,7 @@ mod tests {
         };
         let info = ScheduleInfo {
             running_workflows: vec![execution("r1"), execution("r2")],
-            recent_actions: vec![
-                action("r1"),
-                action("r3"),
-                ScheduleActionResult::default(),
-            ],
+            recent_actions: vec![action("r1"), action("r3"), ScheduleActionResult::default()],
             ..Default::default()
         };
         let start = BufferedStart {
@@ -315,10 +306,7 @@ mod tests {
         let starts = state.invoker_state.unwrap().buffered_starts;
         let ids: Vec<_> = starts.iter().map(|s| s.workflow_id.as_str()).collect();
         let first = "base-1970-01-01T00:00:20Z";
-        assert_eq!(
-            ids,
-            [first, &format!("{first}-1"), "named", "w", "w", "w"]
-        );
+        assert_eq!(ids, [first, &format!("{first}-1"), "named", "w", "w", "w"]);
         assert_eq!(starts[0].attempt, 0);
         assert_eq!(starts[0].overlap_policy(), Policy::Skip);
         assert_eq!(starts[2].overlap_policy(), Policy::AllowAll);

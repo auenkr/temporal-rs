@@ -142,9 +142,11 @@ impl NextTimes {
         if search.version >= version::BATCH_AND_CACHE_TIME_QUERIES {
             return self.next_v1(context, search, after);
         }
-        let result =
-            context.side_effect(|| value::single(value::json(&search.next(after))));
-        recorded(value::from_json::<RecordedTime>(value::first(Some(&result)))).time()
+        let result = context.side_effect(|| value::single(value::json(&search.next(after))));
+        recorded(value::from_json::<RecordedTime>(value::first(Some(
+            &result,
+        ))))
+        .time()
     }
 
     fn next_v1(

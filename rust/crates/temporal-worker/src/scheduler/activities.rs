@@ -185,7 +185,11 @@ fn closed(status: Status, event: HistoryEvent, limit: i64) -> Result<Seen, Servi
         }
         fits
     };
-    let no_attributes = || Err(ServiceError::unknown("last event did not have correct attrs"));
+    let no_attributes = || {
+        Err(ServiceError::unknown(
+            "last event did not have correct attrs",
+        ))
+    };
     let mut result_failure = None;
     let next_run = match (status, event.attributes) {
         (Status::Canceled | Status::Terminated, _) => String::new(),
@@ -205,17 +209,17 @@ fn closed(status: Status, event: HistoryEvent, limit: i64) -> Result<Seen, Servi
                 .map(ResultFailure::Failure);
             failed.new_execution_run_id
         }
-        (Status::TimedOut, Some(Attributes::WorkflowExecutionTimedOutEventAttributes(timed_out))) => {
-            timed_out.new_execution_run_id
-        }
+        (
+            Status::TimedOut,
+            Some(Attributes::WorkflowExecutionTimedOutEventAttributes(timed_out)),
+        ) => timed_out.new_execution_run_id,
         (
             Status::ContinuedAsNew,
             Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(continued)),
         ) => return Ok(Seen::Follow(continued.new_execution_run_id)),
-        (
-            Status::Completed | Status::Failed | Status::TimedOut | Status::ContinuedAsNew,
-            _,
-        ) => return no_attributes(),
+        (Status::Completed | Status::Failed | Status::TimedOut | Status::ContinuedAsNew, _) => {
+            return no_attributes();
+        }
         _ => return Err(ServiceError::unknown("unknown workflow status")),
     };
     if !next_run.is_empty() {
@@ -271,11 +275,13 @@ impl Activities {
         })
         .await
         .map_err(|error| translate(error, "StartWorkflowExecution"))?;
-        Ok(Some(value::single(value::message(&StartWorkflowResponse {
-            run_id: started.run_id,
-            // Not that of the event, but only people read it.
-            real_start_time: Some(to_proto_timestamp(Utc::now())),
-        }))))
+        Ok(Some(value::single(value::message(
+            &StartWorkflowResponse {
+                run_id: started.run_id,
+                // Not that of the event, but only people read it.
+                real_start_time: Some(to_proto_timestamp(Utc::now())),
+            },
+        ))))
     }
 
     async fn try_watch(
@@ -345,7 +351,11 @@ impl Activities {
         let event = (response.history)
             .and_then(|history| history.events.into_iter().next())
             .ok_or_else(|| ServiceError::unknown("GetEvents didn't return any events"))?;
-        closed(status, event, self.settings.blob_size_limit() - RECORD_OVERHEAD)
+        closed(
+            status,
+            event,
+            self.settings.blob_size_limit() - RECORD_OVERHEAD,
+        )
     }
 
     async fn watch_workflow(
@@ -378,7 +388,8 @@ impl Activities {
                 Ok(Seen::Follow(run)) => request.execution.get_or_insert_default().run_id = run,
                 Ok(Seen::StillRunning) => {}
                 Err(error)
-                    if request.long_poll && matches!(error.kind(), ErrorKind::DeadlineExceeded) => {
+                    if request.long_poll && matches!(error.kind(), ErrorKind::DeadlineExceeded) =>
+                {
                     // A server that answers so at once must not be asked without a pause.
                     tokio::time::sleep(StdDuration::from_millis(10)).await;
                 }
@@ -505,7 +516,11 @@ fn migration_blocked(
         && has_running_workflows(state)
     {
         let message = "MigrateScheduleToChasm: deferred while scheduled workflows are running";
-        return Some(Error::application(message, DEFERRED_RUNNING_WORKFLOWS, true));
+        return Some(Error::application(
+            message,
+            DEFERRED_RUNNING_WORKFLOWS,
+            true,
+        ));
     }
     None
 }
@@ -554,10 +569,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        assert_eq!(
-            closed(Status::ContinuedAsNew, continued.clone(), 0),
-            follow
-        );
+        assert_eq!(closed(Status::ContinuedAsNew, continued.clone(), 0), follow);
         assert!(closed(Status::Failed, continued, 0).is_err());
         assert!(closed(Status::Terminated, HistoryEvent::default(), 0).is_ok());
     }
