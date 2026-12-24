@@ -1,7 +1,6 @@
 //! Shards on a store in memory that can fail, lose answers and apply writes late.
 
 mod context;
-mod controller;
 mod race;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

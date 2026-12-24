@@ -226,10 +226,12 @@ impl ShardImpl {
     }
 
     async fn validate_events(&self, events: &[&[WorkflowEvents]]) -> Result<()> {
-        for batch in events.iter().copied().flatten() {
-            if !batch.events.is_empty() {
-                self.validate_transaction_ids(batch.prev_transaction_id, batch.transaction_id)
-                    .await?;
+        for &batches in events {
+            for batch in batches {
+                if !batch.events.is_empty() {
+                    self.validate_transaction_ids(batch.prev_transaction_id, batch.transaction_id)
+                        .await?;
+                }
             }
         }
         Ok(())

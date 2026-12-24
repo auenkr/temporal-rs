@@ -726,6 +726,7 @@ fn from_outbound(info: pb::OutboundTaskInfo) -> Result<Task> {
 
 #[cfg(test)]
 mod tests {
+    use temporal_persistence::EncodingType;
     use super::*;
     use crate::time::{EPOCH, ZERO};
     use bytes::Bytes;
