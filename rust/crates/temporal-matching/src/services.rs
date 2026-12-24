@@ -32,10 +32,13 @@ pub struct ServiceParts {
     pub history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
     pub deployments: Arc<dyn DeploymentClient>,
     pub metrics: Handler,
+    /// Tells the clocks of this cluster from those of others.
+    pub cluster_id: i64,
 }
 
 /// A node shares one matching client across task forwarding and user data requests.
 pub struct NodeServices {
+    pub cluster_id: i64,
     pub history: Arc<crate::client::HistoryRpc>,
     pub queues: Arc<Services>,
     pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
@@ -47,6 +50,7 @@ impl NodeServices {
         let matching = Arc::new(crate::client::MatchingRpc(parts.matching));
         let history = Arc::new(crate::client::HistoryRpc(parts.history));
         Self {
+            cluster_id: parts.cluster_id,
             history: history.clone(),
             user_data_store: parts.tasks.clone(),
             user_data_client: matching.clone(),

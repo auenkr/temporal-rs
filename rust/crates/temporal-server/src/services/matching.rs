@@ -68,6 +68,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         history,
         deployments,
         metrics: shared.metrics.clone(),
+        cluster_id: shared.cluster.cluster_id(),
     });
     let engine = Engine::new(services, shared.dynamic_config.clone(), resolver.clone());
     Ok((

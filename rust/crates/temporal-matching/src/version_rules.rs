@@ -307,13 +307,7 @@ pub fn commit_build_id(
 
 /// The active rules, with `clock` as the conflict token.
 pub fn timestamped_rules(data: &VersioningData, clock: &Clock) -> GetWorkerVersioningRulesResponse {
-    let create_time = |clock: Option<&Clock>| {
-        let millis = clock?.wall_clock;
-        Some(prost_types::Timestamp {
-            seconds: millis.div_euclid(1000),
-            nanos: millis.rem_euclid(1000) as i32 * 1_000_000,
-        })
-    };
+    let create_time = |clock: Option<&Clock>| clock.map(hlc::timestamp);
     let assignment_rules = data.assignment_rules.iter();
     let redirect_rules = data.redirect_rules.iter();
     GetWorkerVersioningRulesResponse {

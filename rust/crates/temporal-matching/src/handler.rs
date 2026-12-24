@@ -479,6 +479,113 @@ impl MatchingService for Handler {
         .await
     }
 
+    async fn update_worker_versioning_rules(
+        &self,
+        request: Request<UpdateWorkerVersioningRulesRequest>,
+    ) -> Result<Response<UpdateWorkerVersioningRulesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.update_versioning_rules(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn get_worker_versioning_rules(
+        &self,
+        request: Request<GetWorkerVersioningRulesRequest>,
+    ) -> Result<Response<GetWorkerVersioningRulesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.versioning_rules(r).await?))
+        })
+        .await
+    }
+
+    async fn update_worker_build_id_compatibility(
+        &self,
+        request: Request<UpdateWorkerBuildIdCompatibilityRequest>,
+    ) -> Result<Response<UpdateWorkerBuildIdCompatibilityResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.update_build_ids(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn get_worker_build_id_compatibility(
+        &self,
+        request: Request<GetWorkerBuildIdCompatibilityRequest>,
+    ) -> Result<Response<GetWorkerBuildIdCompatibilityResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.build_ids(r).await?))
+        })
+        .await
+    }
+
+    async fn sync_deployment_user_data(
+        &self,
+        request: Request<SyncDeploymentUserDataRequest>,
+    ) -> Result<Response<SyncDeploymentUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.sync_deployment(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn update_task_queue_user_data(
+        &self,
+        request: Request<UpdateTaskQueueUserDataRequest>,
+    ) -> Result<Response<UpdateTaskQueueUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.write_user_data(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn check_task_queue_user_data_propagation(
+        &self,
+        request: Request<CheckTaskQueueUserDataPropagationRequest>,
+    ) -> Result<Response<CheckTaskQueueUserDataPropagationResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.check_user_data_propagation(r, context()).await?))
+        })
+        .await
+    }
+
+    async fn check_task_queue_version_membership(
+        &self,
+        request: Request<CheckTaskQueueVersionMembershipRequest>,
+    ) -> Result<Response<CheckTaskQueueVersionMembershipResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.check_version_membership(r).await?))
+        })
+        .await
+    }
+
+    async fn update_task_queue_config(
+        &self,
+        request: Request<UpdateTaskQueueConfigRequest>,
+    ) -> Result<Response<UpdateTaskQueueConfigResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.update_queue_config(r, context()).await?))
+        })
+        .await
+    }
+
+    /// Has no effect in Go either.
+    async fn update_fairness_state(
+        &self,
+        _: Request<UpdateFairnessStateRequest>,
+    ) -> Result<Response<UpdateFairnessStateResponse>, Status> {
+        Ok(Response::new(UpdateFairnessStateResponse {}))
+    }
+
     async fn get_task_queue_user_data(
         &self,
         request: Request<GetTaskQueueUserDataRequest>,
@@ -490,7 +597,7 @@ impl MatchingService for Handler {
                 self.engine
                     .partitions
                     .lookup(&p)
-                    .ok_or_else(|| Status::not_found("partition not loaded"))?
+                    .ok_or_else(|| Status::failed_precondition("partition was not loaded"))?
             } else {
                 self.engine.load(&p).await?.0
             };

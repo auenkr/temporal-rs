@@ -60,6 +60,7 @@ pub struct Engine {
     >,
     loaded: AtomicI64,
     pub published: tokio::sync::Notify,
+    pub(crate) user_data_writer: crate::user_data_rpc::UserDataWriter,
 }
 
 impl Engine {
@@ -79,7 +80,10 @@ impl Engine {
             Arc::new(RemoteSlots),
             fc::Config::new(&config),
         );
+        let user_data_writer =
+            crate::user_data_rpc::user_data_writer(services.user_data_store.clone());
         Arc::new(Self {
+            user_data_writer,
             services,
             partitions,
             config,
@@ -220,6 +224,16 @@ impl Manager {
     pub(crate) fn active_versions(&self) -> Vec<QueueVersion> {
         lock(&self.versions).keys().cloned().collect()
     }
+    /// Whether the default queue, or the one of a build ID, has had a poller since `earliest`.
+    pub(crate) fn has_poller_after(&self, build_id: &str, earliest: i64) -> bool {
+        if build_id.is_empty() {
+            return self.queue().has_poller_after(earliest);
+        }
+        let queue = lock(&self.versions)
+            .get(&QueueVersion::build_id(build_id))
+            .cloned();
+        queue.is_some_and(|q| q.has_poller_after(earliest))
+    }
     pub(crate) fn default_priority(&self, task: &mut Task) {
         if task.effective_priority == 0 {
             task.effective_priority =
@@ -305,7 +319,9 @@ impl Manager {
         let config = data
             .and_then(|d| d.per_type.get(&self.partition.task_type()))
             .and_then(|d| d.config.as_ref());
-        if config.is_some_and(|c| c.queue_concurrency_limit.is_some()) {
+        let limit = config.and_then(|c| c.queue_concurrency_limit.as_ref());
+        // A removed limit leaves only its metadata.
+        if limit.is_some_and(|l| l.concurrency_limit.is_some()) {
             return Err(Error::unimplemented("matching concurrency limits"));
         }
         self.rates.set_task_queue_config(config);
