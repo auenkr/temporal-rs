@@ -286,3 +286,11 @@ new deployment counts. Incomplete updates must reuse the original ExecuteMultiOp
 so a retry on another partition cannot start a second logical update. The Go worker runs the
 deployment workflow. A real deployment registration against that worker remains an integration
 test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
+
+## Matching transport
+
+Go client/clientfactory.go resolves a matching partition with LookupN and passes the host
+address to CreateMatchingGRPCConnection. This direct dial differs from the frontend SDK
+membership target with an empty endpoint. Use the common transport fix tracked by M5 for
+empty authorities. Matching accepts gzip on the server and the startup test sends compressed
+metadata requests. A real Go caller against the Rust listener still needs a swap evaluation.

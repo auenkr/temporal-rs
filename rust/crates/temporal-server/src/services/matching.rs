@@ -60,5 +60,5 @@ pub fn server<V: DeploymentVisibility + ?Sized + 'static>(
         services,
         resolver,
         config: shared.dynamic_config.clone(),
-    }))
+    }).accept_compressed(tonic::codec::CompressionEncoding::Gzip))
 }

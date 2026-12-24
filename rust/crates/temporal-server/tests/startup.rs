@@ -239,7 +239,7 @@ async fn serves_until_it_is_told_to_stop() {
                     .await
                     .unwrap();
                 let mut rpc =
-                    matching::matching_service_client::MatchingServiceClient::new(channel);
+                    matching::matching_service_client::MatchingServiceClient::new(channel).send_compressed(tonic::codec::CompressionEncoding::Gzip);
                 let request = matching::ListTaskQueuePartitionsRequest {
                     namespace: "temporal-system".into(),
                     task_queue: Some(temporal_proto::temporal::api::taskqueue::v1::TaskQueue {

@@ -24,7 +24,7 @@ temporal-tchannel = { path = "../temporal-tchannel" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["gzip"] }
 tonic-health = "0.14"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
