@@ -125,3 +125,8 @@ From `temporal-searchattribute`, details in [searchattribute.md](searchattribute
 
 - The adapter from the cluster metadata manager to `ClusterMetadataStore` is missing, because the manager is (M3).
 - `tests/go_compat.rs` is ignored in a plain `cargo test`. `searchattribute-compat.yml` runs it.
+
+From `temporal-client`, details in [client.md](client.md):
+
+- `tests/interop.rs` is ignored in a plain `cargo test`. `client-interop.yml` runs it.
+- Tested with one cluster only. Clients of remote clusters wait for the multi-cluster evals.
