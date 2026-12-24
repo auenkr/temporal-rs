@@ -826,3 +826,11 @@ next_run_in_chain copies the namespace lookups of the previous run. Without
 them, inherited auto-reset points made close_transaction_as_snapshot fail with
 NamespaceNotLoaded, which the Go frontend shows as "something went wrong,
 please retry" (run 51524767544).
+
+### Build ID visibility
+
+Focused Evals 51576228620 on 0706f9ae passed three iterations in each of the
+eight combinations. The scenario completes a workflow task with an explicit
+unversioned 1.0 stamp, filters completed executions by RunId and BuildIds, and
+checks the returned ordered list ["unversioned", "unversioned:1.0"]. This does
+not cover versioned routing, multiple stamps or reset points.

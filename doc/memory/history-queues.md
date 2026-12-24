@@ -330,3 +330,48 @@ within the 34.5 s jitter bound. The next delay is at least 0.8 × 3 × 1.5^5 =
 18.225 s, so the earliest possible retry was 11:33:42.306. Job 159384976005
 reported the 45 s timeout at 11:33:36.424. This confirms the missed retry window
 for this reproduction. The log does not report the exact checkpoint completion time.
+
+### Landing results, 322ae5ed
+
+CI 51576044095 passed all 17 scenarios in each of eight combinations. At this
+commit rust_together runs Rust Frontend, History and Matching with Go Worker.
+The full matrix uses the 10 s transfer checkpoint setting on both implementations.
+Focused 10 s comparison 51575671951 passed 10/10 in each combination before
+focused queue dispatches were switched back to the production defaults. Restart
+control 51572951115 passed 20/20 in each combination.
+
+### Original concurrency at the production interval
+
+In 51575825874 all-Go passed 20/20. Rust Frontend with Go History, Matching and
+Worker timed out deleting a closed run on iteration 20. The same symptom therefore
+occurs with Go History. Service selections append a manual candidate after the
+matrix. They do not isolate a swap if a previous combination fails.
+
+Trace 51580578085 on wip/m2-original-trace compared just all-Go and the Rust
+History swap with the original concurrent cases and the 45 s assertion. Both
+passed 12/12, scenario p95 34.604 s and 35.095 s respectively. Rust run
+671ac8b4-6948-4a62-baed-f03231ef6ba4 first waited at 12:13:14.039 UTC. Shard 3
+finished the transfer checkpoint at 12:13:45.899, deletion finished at 12:13:46.635
+and the client verified NotFound and zero visibility records at 12:13:46.638.
+This demonstrates cleanup for this run. The two earlier failed runs stopped
+before they could demonstrate eventual cleanup.
+
+Go transfer_queue_task_executor_base.go and Rust engine/delete.rs check for
+pending close tasks. Go queues/util.go and Rust queues/convert.rs both require
+the task below the exclusive high watermark and outside pending reader scopes.
+Both default to 30 s with 15% jitter and increment attempts before computing
+the dependency delay. No Rust-specific timeout cause was identified.
+
+### Separate stress comparison
+
+Diagnostic 51580440221 ran 17 concurrent closed deletes plus the other queue
+cases. At 45 s, 13 Go and 14 Rust deletes had failed. At the separate observation
+20 s later, two of those Go runs and one Rust run had disappeared. The others
+were still visible when observed. No result after shutdown is known. A pending
+reader scope can still cover a close task after the first checkpoint.
+
+Rust run 631499ca-2687-4197-83b9-b71d686cf9d1 last saw no checkpoint at
+12:08:42.544 UTC, shard 3 checkpointed at 12:08:44.044, transfer deletion
+completed at 12:09:03.329 and the observer saw NotFound and zero records at
+12:09:15.248. The original 45 s failure stands. This workload is separate from
+the original matrix. The diagnostic branches are for evidence only.
