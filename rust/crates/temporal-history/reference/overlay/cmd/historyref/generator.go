@@ -60,7 +60,7 @@ func (g *generator) run() {
 	if !g.close(historyi.TransactionPolicyActive, true) {
 		return
 	}
-	for range 2 + g.rng.Intn(8) {
+	for range 2 + g.rng.Intn(25) {
 		if !g.transaction() {
 			return
 		}

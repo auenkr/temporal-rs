@@ -28,6 +28,8 @@ rand='s#"math/rand"#rand "go.temporal.io/server/common/refsource"#'
 uuid='s#"github.com/google/uuid"#uuid "go.temporal.io/server/common/refsource"#'
 workflow=service/history/workflow
 patch common/backoff/jitter.go "$rand"
+patch common/backoff/retrypolicy.go 's#getJitterRand()\.Intn#refsource.Intn#' \
+    's#"go.temporal.io/server/common/clock"#&\n"go.temporal.io/server/common/refsource"#'
 patch $workflow/activity.go "$rand"
 patch $workflow/retry.go "$uuid"
 patch $workflow/mutable_state_rebuilder.go "$uuid"

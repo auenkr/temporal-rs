@@ -532,6 +532,7 @@ fn unknown_fields_survive_a_transaction() {
     }
 
     let mut state = run_with_activity(None);
+    with_namespace(&mut state);
     let (snapshot, _) = state.close_transaction_as_snapshot(Active, None).unwrap();
     let mut record = state.to_record();
     extend(&mut record.execution_info);
@@ -547,6 +548,7 @@ fn unknown_fields_survive_a_transaction() {
     )
     .unwrap();
     assert!(!begin(&mut loaded, local()));
+    with_namespace(&mut loaded);
     start_activity(&mut loaded).unwrap();
     let (mutation, _) = commit(&mut loaded);
     assert!(is_kept(&mutation.execution_info));

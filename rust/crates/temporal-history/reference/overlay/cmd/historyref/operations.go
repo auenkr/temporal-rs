@@ -439,7 +439,7 @@ func (g *generator) operateActivity() {
 	a, b := g.chance(50), g.chance(50)
 	if g.chance(30) {
 		var original *historypb.ActivityTaskScheduledEventAttributes
-		if scheduled := g.world.events[eventID{runID, id}]; scheduled != nil && g.chance(50) {
+		if scheduled := g.world.events[eventID{runID, id}]; id < g.record.NextEventId && scheduled != nil && g.chance(50) {
 			original = scheduled.GetActivityTaskScheduledEventAttributes()
 			if original.GetRetryPolicy() == nil {
 				original = nil
