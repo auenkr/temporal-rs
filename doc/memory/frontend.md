@@ -907,3 +907,39 @@ restore and stream checks above.
 Full CI passed at ad14473a in 51627923741 and at 6e49be0b in 51629743608.
 The latter has the same Rust code as the final four-way namespace run.
 Only the comparison harness and these notes changed afterward.
+
+### Incoming Nexus HTTP
+
+Branch wip/m5-nexus-http starts at c5fa2467. Run namespace-smoke.yml on
+the branch. Go Frontend prepares real operations with Go History and
+captures the Temporal-Callback-Token. Rust Frontend takes over the same
+databases. The control branch wip/m5-nexus-control stops before takeover.
+Control 51658589947 verified both callback errors and the worker protocol.
+
+Dispatch prefixes are /namespaces/{namespace}/task-queues/{queue}/nexus-services/
+and /nexus/endpoints/{id}/services/. Split before unescaping so a queue
+containing a slash stays one parameter. Resolve worker endpoints only.
+The HTTP path shares Frontend authorization, namespace checks, concurrency
+and quota budgets. Preserve the client-facing Nexus failure envelope.
+Worker failures use Temporal-Nexus-Failure-Source and may carry Temporal
+failure details. An async success emits token before state. Synchronous
+success returns content bytes and headers from the shared payload codec.
+
+Completion paths are /nexus/callback and /namespaces/{namespace}/nexus/callback.
+The HSM token identifies the namespace even when the path omits it.
+Reject a mismatched namespace before processing the outcome. A completed
+operation's duplicate must expose the NotFound message from History,
+including the stale state-machine path. The frontend must not invent that
+path. In 51659795693 the Go and Rust status codes agreed, but a generic
+History message broke parity. M1 addressed the message in 3184f1be.
+
+Use wip/m5-nexus-integration with nexus_history=true to replace History
+and Frontend together. A serving health check can precede membership
+bootstrap. In 51659061919 dispatch failed with no History hosts. Probe
+a read of the pending run before the first completion. Do not automatically
+retry the write, since that could mask incorrect duplicate handling.
+
+An unrelated standalone describe can observe Go History's approximate
+CHASM state size changing after termination. In 51659786716 the same
+run reported 700 and then 724 bytes. Keep the exact assertion and take
+the snapshot after the existing visibility convergence wait.
