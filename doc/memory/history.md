@@ -893,7 +893,7 @@ buffered signals, repeated request.
 
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands)
 
-Compared service.proto with handler.rs: 28 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 27 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. Activity retry and timeout timers (see above).
