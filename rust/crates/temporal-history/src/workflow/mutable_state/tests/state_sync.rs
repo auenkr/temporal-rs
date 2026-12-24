@@ -249,14 +249,15 @@ fn workflow_task() {
 
 #[test]
 fn tombstones() {
-    let batch = |count, key| StateMachineTombstoneBatch {
-        versioned_transition: transition(0, count),
+    let source = written_run();
+    let known = source.current_versioned_transition().unwrap().transition_count;
+    let batch = |new, key| StateMachineTombstoneBatch {
+        versioned_transition: transition(0, known + new),
         state_machine_tombstones: vec![StateMachineTombstone {
             state_machine_key: key,
         }],
     };
     let timer = || Some(StateMachineKey::TimerId("timer".to_owned()));
-    let source = written_run();
     let apply = |batches: Vec<_>| -> Result<(usize, bool)> {
         let mut target = copy_of(&source);
         let before = target.execution_info().sub_state_machine_tombstone_batches.len();
@@ -268,19 +269,18 @@ fn tombstones() {
         let has_timer = target.pending().timer("timer").is_some();
         Ok((batches.len() - before, has_timer))
     };
-    // Up to transition 1, this cluster has everything.
-    assert_eq!(apply(vec![batch(1, timer())]), Ok((0, true)));
-    assert_eq!(apply(vec![batch(2, timer())]), Ok((1, false)));
+    assert_eq!(apply(vec![batch(0, timer())]), Ok((0, true)));
+    assert_eq!(apply(vec![batch(1, timer())]), Ok((1, false)));
     let unknown = Some(StateMachineKey::SignalExternalInitiatedEventId(99));
     let node = Some(StateMachineKey::ChasmNodePath("node".to_owned()));
     assert_eq!(
-        apply(vec![batch(2, unknown), batch(3, node)]),
+        apply(vec![batch(1, unknown), batch(2, node)]),
         Ok((2, true))
     );
     let update = Some(StateMachineKey::UpdateId("update".to_owned()));
     for key in [update, None] {
         assert_eq!(
-            apply(vec![batch(2, key)]),
+            apply(vec![batch(1, key)]),
             Err(Error::internal("unknown tombstone type"))
         );
     }
