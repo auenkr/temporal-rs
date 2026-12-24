@@ -1,8 +1,6 @@
 use temporal_common::metrics::Capture;
 use temporal_proto::temporal::api::{
-    common::v1::Header,
-    enums::v1::QueryRejectCondition,
-    query::v1::WorkflowQuery,
+    common::v1::Header, enums::v1::QueryRejectCondition, query::v1::WorkflowQuery,
 };
 
 use super::*;
@@ -83,7 +81,8 @@ async fn rejects_invalid_queries() {
     let (service, _) = handler(&[disallowed]);
     let result = service.query_workflow(Request::default()).await;
     let error = ServiceError::from(result.unwrap_err());
-    let message = "Namespace is not allowed to query, please contact temporal team to re-enable queries.";
+    let message =
+        "Namespace is not allowed to query, please contact temporal team to re-enable queries.";
     assert_eq!(error.message(), message);
 }
 
@@ -121,7 +120,10 @@ async fn polls_for_skipped_time() {
             fast_forward_id: id.into(),
         })
     };
-    let enabled = (keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(), Value::from(true));
+    let enabled = (
+        keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(),
+        Value::from(true),
+    );
     let (service, history) = handler(&[enabled]);
     let empty = PollWorkflowExecutionTimeSkippingRequest {
         namespace: NAMESPACE.into(),
@@ -149,10 +151,16 @@ async fn polls_for_skipped_time() {
         let sent = &requests.poll_time_skipping[0];
         assert_eq!(sent.namespace_id, "test-namespace-id");
         assert_eq!(sent.request, Some(request("", "ff-id").into_inner()));
-        assert_eq!(headers::get(&requests.metadata[0], "grpc-timeout"), "180000m");
+        assert_eq!(
+            headers::get(&requests.metadata[0], "grpc-timeout"),
+            "180000m"
+        );
     }
 
-    let disabled = (keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(), Value::from(false));
+    let disabled = (
+        keys::WORKFLOW_TIME_SKIPPING_ENABLED.key(),
+        Value::from(false),
+    );
     let (service, _) = handler(&[disabled]);
     let result = service.poll_workflow_execution_time_skipping(request("", "ff-id"));
     let error = ServiceError::from(result.await.unwrap_err());

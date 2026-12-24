@@ -327,7 +327,9 @@ impl WorkflowHandler {
             let queue = family.task_queue(kind);
             if fan_out {
                 let count = &self.workers.read_partitions;
-                let count = count.value((namespace, request.task_queue.as_str(), kind)).max(1);
+                let count = count
+                    .value((namespace, request.task_queue.as_str(), kind))
+                    .max(1);
                 let all = (0..count).map(|id| queue.normal_partition(id));
                 partitions.extend(self.one_per_host(namespace_id, all));
             } else {

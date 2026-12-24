@@ -59,7 +59,11 @@ fn validate_rate_limit(update: Option<&RateLimitUpdate>, label: &str) -> Result<
             "RequestsPerSecond for {label} rate limit must be non-negative."
         )));
     }
-    validate_length(&format!("{label}.Reason"), &update.reason, MAX_REASON_LENGTH)
+    validate_length(
+        &format!("{label}.Reason"),
+        &update.reason,
+        MAX_REASON_LENGTH,
+    )
 }
 
 /// `validateFairnessWeightUpdate`
@@ -207,12 +211,20 @@ impl WorkflowHandler {
             }
             validate_rate_limit(update, label)?;
         }
-        validate_length("Identity", &request.identity, self.limits.max_id_length.get())?;
+        validate_length(
+            "Identity",
+            &request.identity,
+            self.limits.max_id_length.get(),
+        )?;
         let max = &self.task_queues.max_fairness_overrides;
         validate_fairness_weights(
             &request.set_fairness_weight_overrides,
             &request.unset_fairness_weight_overrides,
-            max.value((request.namespace.as_str(), request.task_queue.as_str(), kind)),
+            max.value((
+                request.namespace.as_str(),
+                request.task_queue.as_str(),
+                kind,
+            )),
         )?;
         let request = matching::UpdateTaskQueueConfigRequest {
             namespace_id,

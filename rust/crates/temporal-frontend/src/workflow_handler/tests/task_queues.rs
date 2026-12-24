@@ -35,10 +35,30 @@ async fn describes_task_queues() {
     let (handler, matching) = handler_and_matching(&[]);
     let both = [TaskQueueType::Workflow, TaskQueueType::Activity].map(i32::from);
     for (name, mode, kind, expected) in [
-        ("queue", Unspecified, TaskQueueType::Unspecified, TaskQueueType::Workflow),
-        ("queue", Unspecified, TaskQueueType::Activity, TaskQueueType::Activity),
-        ("/_sys/queue/1", Unspecified, TaskQueueType::Nexus, TaskQueueType::Nexus),
-        ("queue", Enhanced, TaskQueueType::Activity, TaskQueueType::Workflow),
+        (
+            "queue",
+            Unspecified,
+            TaskQueueType::Unspecified,
+            TaskQueueType::Workflow,
+        ),
+        (
+            "queue",
+            Unspecified,
+            TaskQueueType::Activity,
+            TaskQueueType::Activity,
+        ),
+        (
+            "/_sys/queue/1",
+            Unspecified,
+            TaskQueueType::Nexus,
+            TaskQueueType::Nexus,
+        ),
+        (
+            "queue",
+            Enhanced,
+            TaskQueueType::Activity,
+            TaskQueueType::Workflow,
+        ),
     ] {
         let mut request = describe(name, mode);
         request.set_task_queue_type(kind);
@@ -55,7 +75,10 @@ async fn describes_task_queues() {
 #[allow(deprecated)]
 #[tokio::test]
 async fn rejects_invalid_descriptions() {
-    let limit = (keys::REACHABILITY_QUERY_BUILD_ID_LIMIT.key(), Value::from(1));
+    let limit = (
+        keys::REACHABILITY_QUERY_BUILD_ID_LIMIT.key(),
+        Value::from(1),
+    );
     let (handler, matching) = handler_and_matching(&[limit]);
     let send = |request| handler.describe_task_queue(Request::new(request));
     let enhanced = DescribeTaskQueueMode::Enhanced;
@@ -117,7 +140,10 @@ fn limit(requests_per_second: f32, reason: usize) -> Option<RateLimitUpdate> {
 #[tokio::test]
 async fn configures_task_queues() {
     let limits = [
-        (keys::MATCHING_MAX_FAIRNESS_KEY_WEIGHT_OVERRIDES.key(), Value::from(2)),
+        (
+            keys::MATCHING_MAX_FAIRNESS_KEY_WEIGHT_OVERRIDES.key(),
+            Value::from(2),
+        ),
         (keys::MAX_ID_LENGTH_LIMIT.key(), Value::from(20)),
     ];
     let (handler, matching) = handler_and_matching(&limits);
@@ -147,8 +173,7 @@ async fn configures_task_queues() {
     let result = send(activity, &|r| {
         r.update_fairness_key_rate_limit_default = limit(1.0, 1001);
     });
-    let message =
-        "UpdateFairnessKeyRateLimitDefault.Reason field too long (max 1000 characters).";
+    let message = "UpdateFairnessKeyRateLimitDefault.Reason field too long (max 1000 characters).";
     assert_invalid(result.await, message);
     let result = send(activity, &|r| r.identity = "i".repeat(21));
     assert_invalid(result.await, "Identity field too long (max 20 characters).");
@@ -169,9 +194,17 @@ async fn configures_task_queues() {
             &["c"][..],
             "too many fairness weight overrides in request: got 3, maximum 2",
         ),
-        (&[("", 1.0)], &[], "fairness weight override key must not be empty"),
+        (
+            &[("", 1.0)],
+            &[],
+            "fairness weight override key must not be empty",
+        ),
         (&[], &[""], "fairness weight override key must not be empty"),
-        (&[(long.as_str(), 1.0)], &[], "fairness key length exceeds limit"),
+        (
+            &[(long.as_str(), 1.0)],
+            &[],
+            "fairness key length exceeds limit",
+        ),
         (&[], &[long.as_str()], "fairness key length exceeds limit"),
         (
             &[("a", 0.0)],
@@ -189,7 +222,10 @@ async fn configures_task_queues() {
     assert!(lock(&matching.requests).config.is_empty());
     let result = weights(&[("key1", 1.5), ("key2", 2.0)], &[]).await;
     assert!(result.unwrap().into_inner().config.is_some());
-    assert_eq!(lock(&matching.requests).config[0].namespace_id, NAMESPACE_ID);
+    assert_eq!(
+        lock(&matching.requests).config[0].namespace_id,
+        NAMESPACE_ID
+    );
     let result = send(activity, &|r| r.update_queue_rate_limit = limit(1.0, 1000));
     result.await.unwrap();
 }
@@ -206,11 +242,13 @@ async fn updates_sets_of_build_ids() {
         operation,
     };
     let add = |new: &str, existing: &str| {
-        Some(Operation::AddNewCompatibleBuildId(AddNewCompatibleVersion {
-            new_build_id: new.into(),
-            existing_compatible_build_id: existing.into(),
-            make_set_default: false,
-        }))
+        Some(Operation::AddNewCompatibleBuildId(
+            AddNewCompatibleVersion {
+                new_build_id: new.into(),
+                existing_compatible_build_id: existing.into(),
+                make_set_default: false,
+            },
+        ))
     };
     let (service, _) = handler_and_matching(&[]);
     let result = service.update_worker_build_id_compatibility(Request::new(request(None)));
@@ -223,7 +261,10 @@ async fn updates_sets_of_build_ids() {
     assert_eq!(result.await.unwrap_err().message(), message);
 
     let settings = [
-        (keys::FRONTEND_ENABLE_WORKER_VERSIONING_DATA_AP_IS.key(), Value::from(true)),
+        (
+            keys::FRONTEND_ENABLE_WORKER_VERSIONING_DATA_AP_IS.key(),
+            Value::from(true),
+        ),
         (keys::WORKER_BUILD_ID_SIZE_LIMIT.key(), Value::from(5)),
     ];
     let (service, matching) = handler_and_matching(&settings);
@@ -270,10 +311,15 @@ async fn updates_sets_of_build_ids() {
         let request = request(operation);
         send(request.clone()).await.unwrap();
         let sent = lock(&matching.requests).update_sets.pop().unwrap();
-        assert_eq!((&*sent.namespace_id, &*sent.task_queue), (NAMESPACE_ID, "queue"));
-        let Some(matching::update_worker_build_id_compatibility_request::Operation::ApplyPublicRequest(
-            apply,
-        )) = sent.operation
+        assert_eq!(
+            (&*sent.namespace_id, &*sent.task_queue),
+            (NAMESPACE_ID, "queue")
+        );
+        let Some(
+            matching::update_worker_build_id_compatibility_request::Operation::ApplyPublicRequest(
+                apply,
+            ),
+        ) = sent.operation
         else {
             panic!("{:?}", sent.operation)
         };
@@ -285,7 +331,10 @@ async fn updates_sets_of_build_ids() {
         ..Default::default()
     };
     let result = service.get_worker_build_id_compatibility(Request::new(get.clone()));
-    assert_eq!(result.await.unwrap().into_inner().major_version_sets.len(), 1);
+    assert_eq!(
+        result.await.unwrap().into_inner().major_version_sets.len(),
+        1
+    );
     assert_eq!(lock(&matching.requests).get_sets[0].request, Some(get));
 }
 
@@ -371,9 +420,11 @@ async fn updates_versioning_rules() {
         let response = send(request.clone()).await.unwrap().into_inner();
         assert_eq!(response.conflict_token, "token");
         let sent = lock(&matching.requests).update_rules.pop().unwrap();
-        assert_eq!((&*sent.namespace_id, &*sent.task_queue), (NAMESPACE_ID, "queue"));
-        let expected =
-            matching::update_worker_versioning_rules_request::Command::Request(request);
+        assert_eq!(
+            (&*sent.namespace_id, &*sent.task_queue),
+            (NAMESPACE_ID, "queue")
+        );
+        let expected = matching::update_worker_versioning_rules_request::Command::Request(request);
         assert_eq!(sent.command, Some(expected));
     }
     let get = GetWorkerVersioningRulesRequest {
@@ -383,5 +434,8 @@ async fn updates_versioning_rules() {
     let result = service.get_worker_versioning_rules(Request::new(get.clone()));
     assert_eq!(result.await.unwrap().into_inner().conflict_token, "token");
     let expected = matching::get_worker_versioning_rules_request::Command::Request(get);
-    assert_eq!(lock(&matching.requests).get_rules[0].command, Some(expected));
+    assert_eq!(
+        lock(&matching.requests).get_rules[0].command,
+        Some(expected)
+    );
 }

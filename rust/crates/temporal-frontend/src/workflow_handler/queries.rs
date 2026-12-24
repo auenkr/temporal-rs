@@ -54,7 +54,9 @@ impl WorkflowHandler {
             Err(status) => {
                 // tonic reports its own timeouts as cancelled calls.
                 let expired = status.code() == Code::Cancelled
-                    && context.deadline().is_some_and(|deadline| deadline <= Utc::now());
+                    && context
+                        .deadline()
+                        .is_some_and(|deadline| deadline <= Utc::now());
                 let error = ServiceError::from(status.clone());
                 if expired || *error.kind() == ErrorKind::DeadlineExceeded {
                     let message = "query timed out before a worker could process it";
@@ -78,7 +80,11 @@ impl WorkflowHandler {
         }
         validate_execution(execution)?;
         let namespace_id = self.namespace_id(&request.namespace).await?;
-        if !self.time_skipping.workflow_enabled.value(&request.namespace) {
+        if !self
+            .time_skipping
+            .workflow_enabled
+            .value(&request.namespace)
+        {
             return Err(errors::workflow_time_skipping_not_enabled().into());
         }
         if request.fast_forward_id.trim().is_empty() {

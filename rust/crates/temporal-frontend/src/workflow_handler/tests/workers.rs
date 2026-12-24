@@ -4,7 +4,9 @@ use temporal_common::tqid::Partition;
 use temporal_proto::temporal::{
     api::{
         enums::v1::TaskQueueType,
-        session::v1::{MultiSessionOptions, WorkerSessionOptions, worker_session_options::Admission},
+        session::v1::{
+            MultiSessionOptions, WorkerSessionOptions, worker_session_options::Admission,
+        },
         worker::v1::{WorkerHeartbeat, WorkerHostInfo},
     },
     server::api::taskqueue::v1::{TaskQueuePartition, task_queue_partition::PartitionId},
@@ -82,7 +84,10 @@ async fn unloads_the_sticky_queue() {
             ..shutdown()
         },
     ] {
-        handler.shutdown_worker(Request::new(request)).await.unwrap();
+        handler
+            .shutdown_worker(Request::new(request))
+            .await
+            .unwrap();
         assert_unloaded(&matching);
         assert!(cancelled(&matching).is_empty());
         lock(&matching.requests).unload.clear();
@@ -91,9 +96,15 @@ async fn unloads_the_sticky_queue() {
     lock(&matching.errors).push(("force_unload_task_queue_partition", error));
     let result = handler.shutdown_worker(Request::new(shutdown())).await;
     assert_error(result, &ErrorKind::Unavailable, "unload");
-    let disabled = (keys::ENABLE_CANCEL_WORKER_POLLS_ON_SHUTDOWN.key(), Value::from(false));
+    let disabled = (
+        keys::ENABLE_CANCEL_WORKER_POLLS_ON_SHUTDOWN.key(),
+        Value::from(false),
+    );
     let (handler, matching) = handler_and_matching(&[disabled]);
-    handler.shutdown_worker(Request::new(shutdown())).await.unwrap();
+    handler
+        .shutdown_worker(Request::new(shutdown()))
+        .await
+        .unwrap();
     assert!(cancelled(&matching).is_empty());
 }
 
@@ -101,7 +112,10 @@ async fn unloads_the_sticky_queue() {
 async fn cancels_polls_at_the_root() {
     let settings = [matching_fan_out(true), partitions(2)];
     let (handler, matching) = handler_and_matching(&settings);
-    handler.shutdown_worker(Request::new(shutdown())).await.unwrap();
+    handler
+        .shutdown_worker(Request::new(shutdown()))
+        .await
+        .unwrap();
     assert_unloaded(&matching);
     let queue = "my-task-queue".to_owned();
     let expected = [
@@ -115,7 +129,10 @@ async fn cancels_polls_at_the_root() {
         task_queue_types: vec![TaskQueueType::Nexus.into()],
         ..shutdown()
     };
-    handler.shutdown_worker(Request::new(request)).await.unwrap();
+    handler
+        .shutdown_worker(Request::new(request))
+        .await
+        .unwrap();
     assert_eq!(cancelled(&matching), [(queue, TaskQueueType::Nexus)]);
 }
 
@@ -123,7 +140,10 @@ async fn cancels_polls_at_the_root() {
 async fn cancels_polls_at_all_partitions() {
     let settings = [matching_fan_out(false), partitions(2)];
     let (handler, matching) = handler_and_matching(&settings);
-    handler.shutdown_worker(Request::new(shutdown())).await.unwrap();
+    handler
+        .shutdown_worker(Request::new(shutdown()))
+        .await
+        .unwrap();
     assert_unloaded(&matching);
     let cancelled = cancelled(&matching);
     assert_eq!(cancelled.len(), 4);
@@ -135,7 +155,12 @@ struct TwoHosts;
 
 impl MatchingRoutes for TwoHosts {
     fn host(&self, partition: &Partition) -> Result<String, ServiceError> {
-        Ok(if partition.partition_id() < 2 { "a" } else { "b" }.into())
+        Ok(if partition.partition_id() < 2 {
+            "a"
+        } else {
+            "b"
+        }
+        .into())
     }
 }
 
@@ -162,7 +187,10 @@ async fn cancels_polls_once_per_host() {
         let config = testing::config(&[matching_fan_out(false), partitions(4)]);
         let store = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]);
         let handler: Arc<dyn WorkflowService> = handler_with(&config, store.registry(), services);
-        handler.shutdown_worker(Request::new(shutdown())).await.unwrap();
+        handler
+            .shutdown_worker(Request::new(shutdown()))
+            .await
+            .unwrap();
         assert_unloaded(&matching);
         assert_eq!(cancelled(&matching).len(), calls);
     }
@@ -178,7 +206,10 @@ async fn shuts_down_even_if_polls_are_not_cancelled() {
     ] {
         let (handler, matching) = handler_and_matching(&[matching_fan_out(true)]);
         *lock(&matching.errors) = errors;
-        handler.shutdown_worker(Request::new(shutdown())).await.unwrap();
+        handler
+            .shutdown_worker(Request::new(shutdown()))
+            .await
+            .unwrap();
         assert_unloaded(&matching);
         assert_eq!(cancelled(&matching).len(), 2);
         assert!(lock(&matching.errors).is_empty());
@@ -281,7 +312,9 @@ async fn record(
     let request = RecordWorkerHeartbeatRequest {
         namespace: NAMESPACE.into(),
         identity: "client-identity".into(),
-        worker_heartbeat: heartbeats.map(|(key, group)| heartbeat(key, group)).collect(),
+        worker_heartbeat: heartbeats
+            .map(|(key, group)| heartbeat(key, group))
+            .collect(),
         ..Default::default()
     };
     let result = handler.record_worker_heartbeat(Request::new(request.clone()));
