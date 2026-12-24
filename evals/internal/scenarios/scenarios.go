@@ -360,7 +360,18 @@ func limitedSearchAttribute(ctx context.Context, e *Env) error {
 		if !errors.As(err, &unavailable) {
 			return fmt.Errorf("limited search attribute returned %v, want Unavailable", err)
 		}
-		return equal("error", unavailable.Message, "Unable to save search attributes: service rate limit exceeded.")
+		if err := equal("error", unavailable.Message, "Unable to save search attributes: service rate limit exceeded."); err != nil {
+			return err
+		}
+		// A rejected write must not change the alias map. Reads use a different budget.
+		list, err := e.Client.OperatorService().ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{Namespace: e.Namespace})
+		if err != nil {
+			return fmt.Errorf("list during namespace write throttling: %w", err)
+		}
+		if _, found := list.CustomAttributes[fmt.Sprintf("EvalsLimit%d", i)]; found {
+			return fmt.Errorf("throttled search attribute EvalsLimit%d was saved", i)
+		}
+		return nil
 	}
 	return fmt.Errorf("search attributes were changed %d times in spite of the limit", attempts)
 }

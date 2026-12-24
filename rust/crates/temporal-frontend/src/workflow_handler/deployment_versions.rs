@@ -123,10 +123,11 @@ impl WorkflowHandler {
                 ..Default::default()
             }),
         };
-        let response = self
-            .history
-            .query_workflow(context.call(request))
-            .await?
+        let response = if kind == "describe-version" {
+            self.query_deployment_workflow(context, request).await?
+        } else {
+            self.history.query_workflow(context.call(request)).await?
+        }
             .into_inner()
             .response
             .unwrap_or_default();

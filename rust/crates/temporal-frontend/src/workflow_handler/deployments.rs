@@ -1,6 +1,6 @@
 //! Worker deployment visibility and the deprecated first-generation deployment RPCs.
 
-use temporal_common::error::ServiceError;
+use temporal_common::{backoff::{self, Exponential}, error::{ErrorKind, ServiceError}, go::Duration};
 use temporal_proto::temporal::api::workflowservice::v1::*;
 use tonic::Status;
 
@@ -200,7 +200,7 @@ impl WorkflowHandler {
                 ..Default::default()
             }),
         };
-        let response = self.history.query_workflow(context.call(request)).await.map_err(|status| {
+        let response = self.query_deployment_workflow(&context, request).await.map_err(|status| {
             if crate::errors::is_not_found(&status) ||
                 (status.message() == "worker deployment deleted" && matches!(ServiceError::from(status.clone()).kind(), temporal_common::error::ErrorKind::QueryFailed(_))) {
                 Status::from(ServiceError::not_found(format!("no Worker Deployment found with name '{name}'; does your Worker Deployment have pollers?")))
@@ -266,4 +266,36 @@ impl WorkflowHandler {
             }),
         })
     }
+}
+
+fn retry_deployment_query(error: &ServiceError) -> bool {
+    error.is_handler_retryable() && !matches!(error.kind(), ErrorKind::Internal)
+}
+
+impl WorkflowHandler {
+    // workerdeployment.ClientImpl.queryWorkflowWithRetry. The frontend read quota
+    // is charged once, outside the retries against History.
+    pub(super) async fn query_deployment_workflow(
+        &self,
+        context: &Context,
+        request: history::QueryWorkflowRequest,
+    ) -> Result<tonic::Response<history::QueryWorkflowResponse>, Status> {
+        backoff::retry(
+            Exponential::new(Duration::from_millis(100)),
+            retry_deployment_query,
+            context.deadline(),
+            || async {
+                self.history.query_workflow(context.call(request.clone())).await.map_err(ServiceError::from)
+            },
+        )
+        .await.map_err(Status::from)
+    }
+}
+
+#[test]
+fn deployment_queries_retry_unavailability_except_namespace_handover() {
+    assert!(retry_deployment_query(&ServiceError::unavailable("transient")));
+    assert!(!retry_deployment_query(&ServiceError::namespace_handover()));
+    assert!(!retry_deployment_query(&ServiceError::internal("internal")));
+    assert!(!retry_deployment_query(&ServiceError::not_found("deleted")));
 }

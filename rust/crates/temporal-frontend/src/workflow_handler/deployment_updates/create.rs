@@ -42,8 +42,7 @@ impl WorkflowHandler {
             }),
         };
         let response = self
-            .history
-            .query_workflow(context.call(request))
+            .query_deployment_workflow(context, request)
             .await?
             .into_inner()
             .response

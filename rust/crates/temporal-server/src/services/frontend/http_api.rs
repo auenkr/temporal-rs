@@ -32,6 +32,7 @@ pub(super) struct Server {
 }
 
 struct Gateway {
+    pool: DescriptorPool,
     bindings: Vec<Binding>,
     routes: Routes,
     shared: Shared,
@@ -44,7 +45,7 @@ struct Binding {
     path: PathAndQuery,
 }
 
-fn bindings() -> Result<Vec<Binding>, String> {
+fn bindings() -> Result<(DescriptorPool, Vec<Binding>), String> {
     let pool =
         DescriptorPool::decode(temporal_proto::FILE_DESCRIPTOR_SET).map_err(|e| e.to_string())?;
     let extension = pool
@@ -110,7 +111,7 @@ fn bindings() -> Result<Vec<Binding>, String> {
         }
     }
     routes.sort_by_key(|r| r.parts.iter().filter(|p| p.starts_with('{')).count());
-    Ok(routes)
+    Ok((pool, routes))
 }
 
 impl Server {
@@ -128,9 +129,11 @@ impl Server {
         let listener = TcpListener::bind((address, port))
             .await
             .map_err(|e| format!("HTTP frontend bind: {e}"))?;
+        let (pool, bindings) = bindings()?;
         let gateway = Arc::new(Gateway {
             shared: shared.clone(),
-            bindings: bindings()?,
+            pool,
+            bindings,
             routes,
         });
         let router = Router::new()
@@ -369,6 +372,7 @@ async fn handle(
                 Code::InvalidArgument | Code::FailedPrecondition | Code::OutOfRange => {
                     StatusCode::BAD_REQUEST
                 }
+                Code::Cancelled => StatusCode::from_u16(499).unwrap(),
                 Code::Unauthenticated => StatusCode::UNAUTHORIZED,
                 Code::PermissionDenied => StatusCode::FORBIDDEN,
                 Code::NotFound => StatusCode::NOT_FOUND,
@@ -381,7 +385,7 @@ async fn handle(
             };
             (
                 code,
-                json!({"code": error.code() as i32, "message": error.message()}),
+                status_json(&gateway.pool, &error),
             )
         }
     };
@@ -402,7 +406,7 @@ async fn handle(
 
 #[test]
 fn public_http_bindings_include_both_aliases() {
-    let bindings = bindings().unwrap();
+    let (_, bindings) = bindings().unwrap();
     for path in [
         "/cluster/namespaces/{namespace}",
         "/api/v1/namespaces/{namespace}",
@@ -418,4 +422,33 @@ fn public_http_bindings_include_both_aliases() {
             .iter()
             .all(|b| !b.path.as_str().contains("AdminService"))
     );
+}
+
+// grpc-gateway serializes the status proto with expanded google.protobuf.Any details.
+fn status_json(pool: &DescriptorPool, error: &Status) -> Json {
+    let mut result = json!({"code": error.code() as i32, "message": error.message()});
+    if let Ok(status) = temporal_common::error::RpcStatus::decode(error.details()) {
+        let details: Vec<_> = status.details.into_iter().filter_map(|detail| {
+            let (_, name) = detail.type_url.rsplit_once('/')?;
+            let descriptor = pool.get_message_by_name(name)?;
+            let message = DynamicMessage::decode(descriptor, detail.value.as_slice()).ok()?;
+            let mut object = serde_json::to_value(message).ok()?;
+            object.as_object_mut()?.insert("@type".into(), Json::String(detail.type_url));
+            Some(object)
+        }).collect();
+        if !details.is_empty() {
+            result["details"] = Json::Array(details);
+        }
+    }
+    result
+}
+
+#[test]
+fn namespace_errors_keep_their_typed_details() {
+    let (pool, _) = bindings().unwrap();
+    let status = Status::from(temporal_common::error::ServiceError::namespace_not_found("missing"));
+    let json = status_json(&pool, &status);
+    assert_eq!(json["code"], 5);
+    assert_eq!(json["details"][0]["namespace"], "missing");
+    assert_eq!(json["details"][0]["@type"], "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure");
 }

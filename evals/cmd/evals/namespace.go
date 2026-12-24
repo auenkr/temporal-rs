@@ -208,5 +208,32 @@ func checkHTTPNamespace(ctx context.Context, name, id string) error {
 			return fmt.Errorf("HTTP %s: %s, response %+v, decode error %v", req.URL, resp.Status, result, err)
 		}
 	}
+	return checkHTTPMissingNamespace(ctx, name+"-missing") 
+}
+
+func checkHTTPMissingNamespace(ctx context.Context, name string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:7243/api/v1/namespaces/"+name, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Code int
+		Details []struct{
+			Type string `json:"@type"`
+			Namespace string
+		}
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusNotFound || result.Code != int(codes.NotFound) || len(result.Details) != 1 ||
+		result.Details[0].Type != "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure" || result.Details[0].Namespace != name {
+		return fmt.Errorf("HTTP missing namespace %s: %s, response %+v", name, resp.Status, result)
+	}
 	return nil
 }

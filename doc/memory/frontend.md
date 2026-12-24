@@ -743,3 +743,23 @@ before shared shutdown. Run 51576169225 had zero such warnings.
 Run evals with scenario restart_frontend to check the SIGTERM-to-exit log
 for each Go and Rust frontend and complete the interrupted workflow.
 Do not count failures from a separate Matching outage against this check.
+
+### Integrated Matching and frontend follow-up
+
+Restart run 51593290488 passed 10 iterations in each of eight configurations.
+Go p95 was 5113.62 ms and Rust frontend p95 was 5103.22 ms, with no
+poll cancellation warnings. The next integration includes 96d0d3cd.
+
+The worker deployment client retries History queries for describe-deployment,
+create-request-id and describe-version, starting at 100 ms with a one-minute
+expiration bounded by the RPC deadline. Internal and namespace handover errors
+are terminal. The controller describe-wci is a separate query. Charge the
+namespace read budget once. Populated deployments and enabled controllers
+still need live coverage.
+
+The namespace_rate_limit comparison now checks that Operator reads remain
+available while namespace replication writes are throttled and that rejected
+aliases are absent. HTTP namespace swaps check a typed NamespaceNotFoundFailure
+alongside the successful aliases. Unknown Any types are skipped in the gateway.
+Other remaining gaps include HTTP shorthand, TLS, Nexus, OpenAPI, remote
+namespace restore, replication streams and namespace DLQ execution.
