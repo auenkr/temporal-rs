@@ -10,8 +10,8 @@ use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::{
     ConcurrencyServiceWaitRequest as Wait, ConcurrencyServiceWaitResponse as WaitResponse,
     concurrency_service_server::ConcurrencyService,
 };
-use tokio::sync::watch;
 use temporal_streambatcher::{KeyedBatcher, Options};
+use tokio::sync::watch;
 use tonic::{Request, Response, Status};
 
 use super::HistoryHandler;
@@ -64,7 +64,9 @@ impl Drop for Registration<'_> {
 
 impl Handler {
     pub fn new(history: Arc<HistoryHandler>) -> Self {
-        let config = flow_control::SERVER_BATCHER_OPTIONS.get(&history.dynamic_config).get();
+        let config = flow_control::SERVER_BATCHER_OPTIONS
+            .get(&history.dynamic_config)
+            .get();
         let options = Options {
             max_items: config.max_items.max(1) as usize,
             min_delay: config.min_delay.to_std(),
@@ -75,12 +77,19 @@ impl Handler {
         let waiters = Arc::new(Mutex::default());
         let service = history.clone();
         let groups = waiters.clone();
-        let batches = KeyedBatcher::new(move |key, items| {
-            let service = service.clone();
-            let groups = groups.clone();
-            async move { process(&service, &groups, key, items).await }
-        }, options);
-        Self { history, waiters, batches }
+        let batches = KeyedBatcher::new(
+            move |key, items| {
+                let service = service.clone();
+                let groups = groups.clone();
+                async move { process(&service, &groups, key, items).await }
+            },
+            options,
+        );
+        Self {
+            history,
+            waiters,
+            batches,
+        }
     }
 
     fn register(&self, input: &Wait) -> Registration<'_> {
@@ -129,22 +138,35 @@ async fn process(
     let mut counts = Vec::with_capacity(items.len());
     for mut item in items {
         counts.push((item.reserve_slots.len(), item.commit_slots.len()));
-        if item.config_update.is_some() && item.config_update_version > request.config_update_version {
+        if item.config_update.is_some()
+            && item.config_update_version > request.config_update_version
+        {
             request.config_update_version = item.config_update_version;
             request.config_update = item.config_update;
         }
-        item.reserve_slot_owners.resize_with(item.reserve_slots.len(), Default::default);
+        item.reserve_slot_owners
+            .resize_with(item.reserve_slots.len(), Default::default);
         request.reserve_slot_owners.extend(item.reserve_slot_owners);
         request.reserve_slots.extend(item.reserve_slots);
-        request.cancel_reservation_slots.extend(item.cancel_reservation_slots);
+        request
+            .cancel_reservation_slots
+            .extend(item.cancel_reservation_slots);
         request.commit_slots.extend(item.commit_slots);
         request.release_slots.extend(item.release_slots);
     }
     let result = async {
-        let engine = history.engine(&key.0, &key.1).await.map_err(|e| history.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
-        api.limiter_batch(&request).await.map_err(|e| history.status(e))
-    }.await;
+        let engine = history
+            .engine(&key.0, &key.1)
+            .await
+            .map_err(|e| history.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+        api.limiter_batch(&request)
+            .await
+            .map_err(|e| history.status(e))
+    }
+    .await;
     let response = match result {
         Ok(response) => response,
         Err(error) => return vec![Err(error); counts.len()],
@@ -154,12 +176,17 @@ async fn process(
     }
     let mut reserved = response.reserve_success.into_iter();
     let mut committed = response.commit_success.into_iter();
-    counts.into_iter().map(|(r, c)| Ok(BatchResponse {
-        generation: response.generation,
-        available_slots_hint: response.available_slots_hint,
-        reserve_success: reserved.by_ref().take(r).collect(),
-        commit_success: committed.by_ref().take(c).collect(),
-    })).collect()
+    counts
+        .into_iter()
+        .map(|(r, c)| {
+            Ok(BatchResponse {
+                generation: response.generation,
+                available_slots_hint: response.available_slots_hint,
+                reserve_success: reserved.by_ref().take(r).collect(),
+                commit_success: committed.by_ref().take(c).collect(),
+            })
+        })
+        .collect()
 }
 
 #[tonic::async_trait]
@@ -167,7 +194,11 @@ impl ConcurrencyService for Handler {
     async fn batch(&self, request: Request<Batch>) -> Result<Response<BatchResponse>, Status> {
         let input = request.into_inner();
         let key = (input.namespace_id.clone(), input.key.clone());
-        self.batches.add(key, input).await.map_err(|_| Status::internal("nil response"))?.map(Response::new)
+        self.batches
+            .add(key, input)
+            .await
+            .map_err(|_| Status::internal("nil response"))?
+            .map(Response::new)
     }
 
     async fn wait(&self, request: Request<Wait>) -> Result<Response<WaitResponse>, Status> {
