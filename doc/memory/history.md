@@ -1019,3 +1019,14 @@ The matrix does not imply coverage of the unimplemented RPCs and commands above.
   into that preview, without the separate 06949c78 follow-up. Focused checks
   passed for callback_handoff 51595137451, callback_retry 51595131604,
   callback_multi 51595116004, pause 51595121122 and reset 51595126496.
+
+### Main verification of 20650370
+
+Persistence run 51608614782 failed only the MySQL CreateWorkflow contention
+coverage assertion at rust_suites_test.go:269. All 50 rounds had one winner
+and accepted loser errors, but Go won all 50. The same main SHA passed on retry
+159523182438 with Go 46 and Rust 4. M3's a0301250 independently showed 50/0
+then 48/2 (jobs 159499007460 and 159514633659). M3 owns the separate harness
+change 033d763f. Its ready barrier and common Go delay retain all assertions.
+Do not infer equal latency from the win counts, since the Rust interop bridge
+serializes requests and the staggered rounds deliberately offset start times.
