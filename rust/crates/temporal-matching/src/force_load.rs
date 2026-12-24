@@ -69,7 +69,9 @@ mod tests {
 
     fn partition(id: i64) -> Partition {
         let family = TaskQueueFamily::new("nsid", "tq").unwrap();
-        family.task_queue(TaskQueueType::Activity).normal_partition(id)
+        family
+            .task_queue(TaskQueueType::Activity)
+            .normal_partition(id)
     }
 
     #[tokio::test]

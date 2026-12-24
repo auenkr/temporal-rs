@@ -220,12 +220,6 @@ Two shared packages were ported with matching because it needs them first:
 and `DisableReadthrough` is `cached`, which must stay synchronous because the engine calls it under
 its partition lock. The registry must update its cache before it runs callbacks.
 
-Still to be replaced when the owner's version is on `main`:
-
-| Module | Replaces | Owner |
-|---|---|---|
-| `partition_scaler::Settings` | the `matching.partitionScaler` setting | M4, from `temporal-dynamicconfig` |
-
 Requests carry the caller name and type in the task-local of `temporal_common::headers::scope`.
 Background work in matching sets its own caller, as Go does. A task-local does not cross
 `tokio::spawn`; use `scope::spawn` for work on behalf of the same request.
@@ -239,10 +233,8 @@ and ack levels, backlog age, version sets and rules, user data merging, poller h
 rate limits, partition scaling decisions, flow control, the matcher with its forwarder, the task
 validator.
 
-Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The deployment registration adapter in
-`client/registration.rs` uses the worker request builders. See the M4 row in
-[plan.md](plan.md).
+The engine, routing, queries, Nexus dispatch and all RPC handlers are ported too. What is still missing
+is under [Missing compared with Go](#missing-compared-with-go).
 
 ## Physical queue and partition statistics
 
@@ -349,3 +341,179 @@ removes them when either RPC finishes or is cancelled. Query polls fetch
 mutable state and omit replay history only for a matching sticky queue.
 Nexus task dispatch reserves the Go return buffer and sends both timeout
 header spellings to workers. This does not implement Nexus endpoint CRUD.
+
+The isolated transport probe passed on 0249fbd in Actions 51510073698,
+job 159202978807. Matching accepted grpc-go identity and gzip. The shared
+M5 transport accepted ordinary and empty membership authorities and rejected
+malformed, duplicate, ambiguous host and non-gRPC requests. Keep it isolated
+from Matching while real RPCs pass on the stock production transport.
+
+## Missing compared with Go
+
+Compared with `handler.go`, `config.go`, `fx.go` and the goroutines of `go/service/matching`, on
+`wip/m4-ownership`. Keep this list current.
+
+RPCs: every RPC has a Rust handler, and none returns UNIMPLEMENTED for a part of its requests.
+
+Dynamic config that has no effect:
+
+- `matching.throttledLogRPS`: Rust has no throttled logger.
+- Wide events, which need an OTEL logger: `matching.enableWorkerConfigEvents`,
+  `matching.enableWorkerMetricsEvents`, `matching.workerMetricsEventInterval`,
+  `system.taskQueueUserDataReplicationEvents`.
+
+These have no effect in Go's Matching either: `matching.maxTaskQueuesInDeployment` and
+`system.enableDeployments` are loaded but not used, `matching.fairnessKeyRateLimitCacheSize` is only the
+size of a cache that nothing but tests reads, and `system.visibilityDisableOrderByClause` and
+`system.visibilityEnableManualPagination` only change list queries on Elasticsearch, while Matching only
+counts.
+
+Task hooks (`hooks.rs`) are never called. The Go server has no implementation of them either, except in
+tests, and `matching.workerControllerNoPollerHookWindow` is only for them.
+
+Background jobs: all are ported. The latest are the scale manager (`scaling.rs`), and
+`emitLogicalBacklogMetrics`, `updateEphemeralData` and `ephemeralDataChanged` (`partition_jobs.rs`).
+
+## Sessions
+
+`sessions.rs` connects the session parts of the matcher and the backlog with the engine.
+
+- A task with a session directive loads the sticky queue of its worker also if nobody polls it. The worker
+  of several sessions counts as gone if it has not polled for 10 s and DescribeWorker does not find it. An
+  exclusive worker is never checked, but a workflow task makes sure that the queue is assigned to the
+  workflow.
+- DrainSessionWorkerQueue answers at once. Until the drain ends, new tasks get StickyWorkerUnavailable.
+- On a sticky queue whose user data is older than the task, the task stays on its version (`route` in
+  `partition_routing.rs`).
+
+## Errors while a task is added
+
+If a poller gets a new task but history cannot start it, only BusyWorkflow and a flow control limit put the
+task into the backlog. After any other error the caller gets that error, and History adds the task again.
+Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
+stored without trying pollers.
+
+## Settings that change while a partition is loaded
+
+Like Go, a loaded partition subscribes to the two admin dispatch rates and the number of read partitions
+(`RateLimits::follow`) and to `matching.enableFairness` (`Manager::follow_settings`). When its fairness
+changes, it is unloaded, so that the next load uses the other tables and drains the old ones. Rust used to
+read these values only when it loaded the partition. Go's functional tests found it
+(`TestFairnessSuite/TestMigration_*`).
+
+## Found by Go's functional tests
+
+Differences from Go that no unit test, reference case or eval had shown:
+
+- Poller IDs are not unique. The sticky poll of a single-session worker is forwarded to the normal queue
+  with its poller ID, so one host can have two polls with the same ID. Go's map then keeps the later one.
+  Rust refused the second as a duplicate, so no single-session worker could be acquired.
+  `OutstandingPolls` now holds all of them, and a cancellation ends all.
+- A Nexus task is routed with the directive `UseAssignmentRules`. Without a directive it only reached
+  unversioned workers.
+- A task in the backlog of a build ID (assignment rules) is assigned to that build ID, whatever its stored
+  directive says (`info_in_backlog`). Otherwise it is assigned again and may go to a newer build.
+- A pinned activity can wait in the unversioned backlog because no worker of its version had polled for
+  activities. Once one has, the task moves to the backlog of the version (`Manager::add_spooled_task`).
+- Queries of workflows pinned to a drained version without pollers fail at once on the root partition
+  (`check_query_answerable`).
+- A partition that is loaded again right after it was unloaded (`ForceUnloadTaskQueuePartition`, a changed
+  setting) must see the last state of its predecessor. Rust saves it in the background, after the partition
+  has left the map, so the new one could take the lease first. Then the last write failed, finished tasks
+  came back, and the count of the backlog was too high or 0. Each backlog now holds a `LeaseTurn` of its
+  node from before it takes the lease until its last write (`lease_turns.rs`).
+
+## Requests end with their client
+
+tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the
+request, unlike Go, where the context of the request is canceled. After a Frontend stopped, a poll that had
+been forwarded to the root stayed there until its deadline and swallowed the next task: the workflow only
+went on after the workflow task timeout of 10 s. `restart_history` in the evals took 15.4 s instead of 5.4 s
+in about half of the runs, right after `restart_frontend`. `Incoming` in `handler.rs` now cancels the
+`CallContext` when the handler ends or is dropped. Other services need the same for work they spawn.
+
+## The way of requests to the handler
+
+`temporal_rpc::inbound` does what Go's unary interceptors do for History and Matching, in the same
+order: panics and long messages, request metrics and error logs, the rate limit of the namespace, the
+rate limit of the host, and one retry of the handler. A service only gives its rates, priorities, polls
+and retry policy (`Rules`). `temporal-matching/src/inbound.rs` wraps the handler with it, and a test
+compares its list of methods with the service definition. `BaggageLayer` adds the trailers around it.
+
+- Every attempt gets the time that is left in `grpc-timeout`, because handlers count from when they are
+  called.
+- Go also counts health checks as requests of the service. Rust answers them before this layer.
+- If the caller gives up, only the latency is recorded, because the handler is dropped. Go often also
+  counts an error.
+
+## Partition counts and trailers
+
+`scaling.rs` connects a partition with `scale_manager.rs` and `partition_counts.rs`. Normal partitions
+reject requests of clients that are too far off about the number of partitions (adds, queries, Nexus
+requests and eager grants as writes, polls as reads). All partitions send the numbers in the trailer
+`pcnt-bin` when the request ends, also after an error and without scaling, where zeros tell clients to
+use their dynamic config.
+
+Tonic sends the metadata of a successful response as headers. Go reads trailers only, so
+`Response::metadata_mut` does not work for them. Use `temporal_common::baggage::set_trailer`, which
+`BaggageLayer` sends in the real trailers. Until this was fixed, Go partitions never saw the limiter
+hints (`fchints-bin`) of a Rust parent.
+
+## Child partitions load with their root
+
+A task in the backlog of a child partition is only delivered while that partition is loaded, and a poll
+loads only the partition it goes to. So a root partition sends ForceLoadTaskQueuePartition to all its
+children once it is loaded (`force_load.rs`, `ForceLoadAllChildPartitions` in Go). The first production
+version of Rust Matching (99bba969) did not. After a restart of Matching with 45 tasks on 30 queues, not
+all workflows were complete after about five minutes (run 51539907736); with Go Matching all were. With
+the fix, Rust passed the same test three times (run 51543347636).
+
+## Rows of completed tasks that stay
+
+Go and Rust leave rows of completed tasks in `tasks`, so a test must not expect an empty table. A reader
+deletes rows only when a task completes, and only if the ack level has moved by
+`matching.maxTaskDeleteBatchSize` (100) or the last deletion was more than `matching.taskDeleteInterval`
+(15 s) ago (`shouldGCLocked` in `pri_task_reader.go`, `maybe_delete` in `fifo_reader.rs`). Nothing deletes
+rows later on. The row of a task that completes soon after a deletion stays until another task completes
+or the queue is loaded again. The ack level itself is written about once a minute, so after that time
+the row is below it and the task is not dispatched again.
+
+Measured on `wip/m4-drain` in run 51543347636, 75 s after the workers had started: Go Matching left rows
+on 10 of 90 queues and Rust Matching on 19 of 90. All of them were at or below the stored ack level. Why
+Rust leaves more is not explained; one run is too little to rule out chance.
+
+## Describe, reachability and replicated user data
+
+Different from Go:
+
+- `describe.rs`: if the enhanced mode finds only some build IDs in the cache of the root partition,
+  Go adds the new numbers to the cached ones and counts partitions twice. Rust starts from zero.
+- `describe.rs`: frontends older than 1.24 read pollers and status from fields 1 and 2 of the
+  response. Rust does not fill those.
+- `user_data_replication.rs`: Go asks visibility about removed build IDs while it holds the lock of
+  the user data. Rust asks first, and starts over if the removed build IDs have changed meanwhile.
+- `user_data_replication.rs`: a build ID that comes back also raises the clock of the user data if it
+  is only the default of its set.
+
+## Workers
+
+`workers.rs` keeps heartbeats in memory only, as Go does. A namespace belongs to one node, and
+after a move its workers appear on the new node with their next heartbeat. A filter that parses
+but cannot be evaluated (unknown column, wrong operator) matches nothing instead of failing.
+
+A worker's shutdown puts its instance key into a 30 s cache before its polls are canceled, and a
+poll registers before it reads that cache. Keep both orders, otherwise a poll can slip through.
+Every poll registers, also one forwarded from a child partition.
+
+## Nexus endpoints
+
+`nexus_endpoints.rs`. The node that owns the key `not-applicable:not-applicable:0` keeps the whole
+table in memory. Only List checks the ownership; writes rely on the table version in the database.
+The owner compares that version every `matching.nexusEndpointsRefreshInterval` and reloads the table
+if another node has changed it. Until then a write after a change by another node fails.
+
+Go quirks that Rust keeps: an update drops the creation time and does not check whether the new name
+is taken, and after a rename the old name stays taken until the table is loaded again.
+
+Different from Go: if a request ends during a write, the table is loaded again before the next use,
+because the outcome of the write is unknown. Go finds out with the next refresh.

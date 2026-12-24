@@ -26,6 +26,7 @@ temporal-validation = { path = "../temporal-validation" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }
+temporal-worker = { path = "../temporal-worker" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"
@@ -34,6 +35,9 @@ tonic-health = "0.14"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
+
+[features]
+worker-batch = ["temporal-worker/sdk"]
 
 [lints]
 workspace = true

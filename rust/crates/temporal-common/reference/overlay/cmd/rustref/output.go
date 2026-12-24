@@ -369,11 +369,16 @@ func runPrometheus(record func(string) metrics.Handler, address, path string) an
 	return []any{response.StatusCode, response.Header.Get("Content-Type"), text}
 }
 
+// statsdSockets stay open until the program ends. Stopping a Tally handler does nothing in Go, so the scopes
+// of finished cases keep sending every second. A case that got the port of an earlier one would receive that.
+var statsdSockets []net.PacketConn
+
 // runStatsd returns the last value of every gauge, the sum of every counter and all timers. For
 // OpenTelemetry it returns the last value of counters, because it sends totals.
 func runStatsd(record func(string) metrics.Handler, framework, separator string) any {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	check(err)
+	statsdSockets = append(statsdSockets, conn)
 	received := make(chan []string)
 	go func() {
 		var packets []string
@@ -389,7 +394,7 @@ func runStatsd(record func(string) metrics.Handler, framework, separator string)
 	}()
 	handler := record(conn.LocalAddr().String())
 	time.Sleep(reportWait)
-	check(conn.Close())
+	check(conn.SetReadDeadline(time.Now()))
 	handler.Stop(log.NewNoopLogger())
 
 	out := map[string]any{}

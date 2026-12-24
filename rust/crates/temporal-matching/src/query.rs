@@ -1,9 +1,9 @@
 use crate::{
     call::CallContext,
     client::rpc::call,
-    engine::Engine,
+    engine::{Engine, Manager},
     error::{Error, Result},
-    task::{QueryTask, Task},
+    task::{QueryTask, Task, reprocess_error},
 };
 use prost::Message;
 use std::sync::Arc;
@@ -31,9 +31,6 @@ impl Engine {
         r: QueryWorkflowRequest,
         ctx: CallContext,
     ) -> Result<QueryWorkflowResponse> {
-        if r.session_directive.is_some() {
-            return Err(Error::unimplemented("session queries"));
-        }
         let p = Partition::from_proto(
             r.task_queue
                 .as_ref()
@@ -46,33 +43,66 @@ impl Engine {
             .as_ref()
             .and_then(|q| q.execution.as_ref())
             .ok_or_else(|| Error::invalid_argument("missing query execution"))?;
-        if p.sticky_name().is_some()
-            && !self.partitions.lookup(&p).is_some_and(|m| {
-                m.queue().has_poller_after(
-                    crate::clock::unix_nanos(self.services.queues.time.as_ref()) - 10_000_000_000,
-                )
-            })
-        {
-            return Err(Error::sticky_worker_unavailable());
+        // The query of a session waits for its worker, if that is not gone.
+        let session = r.session_directive.as_ref();
+        let manager = self.load_for_task(&p, session, ctx.deadline).await?;
+        let _counts = manager.report_counts();
+        manager.check_counts(true)?;
+        if r.forward_info.is_none() {
+            manager.count_added_task();
         }
-        let (manager, _) = self.load(&p).await?;
         let info = TaskInfo {
             workflow_id: execution.workflow_id.clone(),
             run_id: execution.run_id.clone(),
             version_directive: r.version_directive.clone(),
             ..Default::default()
         };
-        let route = manager.route(&info, r.forward_info.as_ref())?;
-        let queue = manager.physical(route.queues.dispatch).await?;
         let wait = self.queries.register(&r.namespace_id);
-        let (task, reply) = Task::query(wait.id(), r, self.timestamp());
-        if let Some(response) = queue
-            .dispatch_query(Arc::new(task), reply, ctx.clone())
-            .await?
-        {
-            return Ok(*response);
+        let created = self.timestamp();
+        loop {
+            // A forwarded query waits longer than other tasks, so a version chosen from old user
+            // data would hold it up. Each partition chooses again.
+            manager.check_query_answerable(&info)?;
+            let route = manager.route(&info, None)?;
+            let queue = manager.physical(route.queues.dispatch).await?;
+            let (mut task, reply) = Task::query(wait.id(), r.clone(), created);
+            manager.default_priority(&mut task);
+            let dispatched = queue.dispatch_query(Arc::new(task), reply, ctx.clone());
+            match dispatched.await {
+                Ok(Some(response)) => return Ok(*response),
+                Ok(None) => {
+                    let id = wait.id();
+                    let response = wait.receive(&ctx).await;
+                    if ctx.error().is_some() && response.is_err() {
+                        self.log_unanswered(&manager, &info, &id);
+                    }
+                    return response;
+                }
+                // The user data changed while the query waited.
+                Err(error) if error == reprocess_error() => {}
+                Err(error) => return Err(error),
+            }
         }
-        wait.receive(&ctx).await
+    }
+
+    /// Logs some of the queries that a worker got but did not answer in time.
+    fn log_unanswered(&self, manager: &Manager, info: &TaskInfo, id: &str) {
+        let namespace = manager.config.namespace();
+        let task_queue = manager.partition.task_queue().name();
+        let args = (namespace, task_queue, TaskQueueType::Workflow);
+        let rate = keys::MATCHING_QUERY_WORKFLOW_TASK_TIMEOUT_LOG_RATE
+            .get(&self.config)
+            .value(args);
+        if rand::random::<f64>() < rate {
+            tracing::info!(
+                namespace,
+                task_queue,
+                workflow_id = info.workflow_id,
+                run_id = info.run_id,
+                task_id = id,
+                "Workflow Query Task timed out"
+            );
+        }
     }
 
     pub(crate) async fn query_poll(

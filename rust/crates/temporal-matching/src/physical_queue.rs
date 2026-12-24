@@ -16,7 +16,7 @@ use temporal_common::go::Duration;
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, defs, tags};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
-use temporal_proto::temporal::api::common::v1::WorkflowExecution;
+use temporal_proto::temporal::api::common::v1::{Priority, WorkflowExecution};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::api::enums::v1::{
     ResourceExhaustedCause, ResourceExhaustedScope, TaskQueueType, VersioningBehavior,
@@ -289,6 +289,7 @@ impl BacklogContext<'_> {
             host: self.host.clone(),
             metrics: self.metrics.clone(),
             time: services.time.clone(),
+            lease_turns: services.lease_turns.clone(),
             stop,
             tasks: self.tasks.clone(),
             caller: self.caller.clone(),
@@ -761,6 +762,11 @@ impl PhysicalQueue {
             }
         }
         stats
+    }
+
+    /// See [`FcManager::grant_eager_tokens`].
+    pub fn grant_eager_tokens(&self, priority: Option<Priority>, requested: i32) -> i32 {
+        self.parts.fc.grant_eager_tokens(priority, requested)
     }
 
     /// The highest priority with a backlog that is old enough to matter.

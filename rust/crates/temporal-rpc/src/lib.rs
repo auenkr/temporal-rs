@@ -4,11 +4,13 @@
 //! - [`server`] accepts connections for `tonic`.
 //! - [`client`] connects to other services.
 //! - [`factory`] shares the connections of a process.
-//! - [`errors`] and [`trailers`] do what the interceptors of the history and matching services do.
+//! - [`inbound`], [`errors`] and [`trailers`] do what the interceptors of the history and matching
+//!   services do.
 
 pub mod client;
 pub mod errors;
 pub mod factory;
+pub mod inbound;
 pub mod server;
 pub mod tls;
 pub mod trailers;
