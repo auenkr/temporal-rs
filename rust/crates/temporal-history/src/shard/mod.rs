@@ -127,6 +127,7 @@ pub struct ShardServices {
 /// The size of a run after a write, and what the shard changed in its execution info.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Written {
+    pub workflow_timeouts: Vec<Task>,
     pub stats: MutableStateStatistics,
     pub close_transfer_task_id: Option<i64>,
     pub close_visibility_task_id: Option<i64>,
