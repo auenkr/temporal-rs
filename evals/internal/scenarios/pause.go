@@ -394,6 +394,24 @@ func (w pausedWorkflow) failActivity(ctx context.Context, startToClose time.Dura
 
 // wantActivity asks the current History host for the only pending activity.
 func (w pausedWorkflow) wantActivity(ctx context.Context, attempt int32, paused bool, startToClose time.Duration, maximumAttempts int32) error {
+	description, err := w.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
+	if err != nil {
+		return err
+	}
+	pending := description.GetPendingActivities()
+	if len(pending) != 1 {
+		return fmt.Errorf("describe returned %d pending activities, want 1", len(pending))
+	}
+	p := pending[0]
+	if p.GetAttempt() != attempt || p.GetPaused() != paused || (p.GetPauseInfo() != nil) != paused {
+		return fmt.Errorf("unexpected pending activity %v, want attempt %d, paused %t", p, attempt, paused)
+	}
+	if manual := p.GetPauseInfo().GetManual(); paused && (manual.GetIdentity() != "eval" || manual.GetReason() != "eval" || p.GetPauseInfo().GetPauseTime() == nil) {
+		return fmt.Errorf("unexpected activity pause details %v", p.GetPauseInfo())
+	}
+	if err := wantOptions(p.GetActivityOptions(), startToClose, maximumAttempts); err != nil {
+		return err
+	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err

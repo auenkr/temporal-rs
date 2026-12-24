@@ -18,6 +18,12 @@ use temporal_proto::temporal::api::workflow::v1::{
     WorkflowExecutionConfig, WorkflowExecutionExtendedInfo, WorkflowExecutionInfo,
     WorkflowExecutionPauseInfo,
 };
+use temporal_proto::temporal::api::workflow::v1::pending_activity_info::{
+    AssignedBuildId, PauseInfo, pause_info::{Manual, PausedBy, Rule},
+};
+use temporal_proto::temporal::server::api::persistence::v1::activity_info::{
+    BuildIdInfo, PauseInfo as StoredPause, pause_info::PausedBy as StoredBy,
+};
 use uuid::Uuid;
 
 fn loader(shard: &dyn ShardContext) -> EventLoader {
@@ -64,6 +70,32 @@ pub(super) async fn prepare(
     Ok((event.event_id, Box::new(next)))
 }
 
+fn describe_pause(state: &MutableState, pause: &StoredPause) -> PauseInfo {
+    let paused_by = match &pause.paused_by {
+        Some(StoredBy::Manual(manual)) => PausedBy::Manual(Manual {
+            identity: manual.identity.clone(),
+            reason: manual.reason.clone(),
+        }),
+        other => {
+            let rule_id = match other {
+                Some(StoredBy::RuleId(id)) => id.clone(),
+                _ => String::new(),
+            };
+            let mut rule = Rule::default();
+            if let Some(source) = state.namespace().workflow_rule(&rule_id) {
+                rule.identity.clone_from(&source.created_by_identity);
+                rule.reason.clone_from(&source.description);
+            }
+            rule.rule_id = rule_id;
+            PausedBy::Rule(rule)
+        }
+    };
+    PauseInfo {
+        pause_time: pause.pause_time,
+        paused_by: Some(paused_by),
+    }
+}
+
 async fn pending_activities(
     events: &EventLoader,
     state: &MutableState,
@@ -86,7 +118,21 @@ async fn pending_activities(
             (PendingActivityState::Started, true) => PendingActivityState::PauseRequested,
             (status, _) => status,
         };
+        let mut options = super::activity_options::current(ai);
+        if let Some(queue) = &mut options.task_queue {
+            queue.normal_name.clone_from(&queue.name);
+        }
         let mut pending = PendingActivityInfo {
+            activity_options: Some(options),
+            pause_info: ai.pause_info.as_ref().filter(|_| ai.paused).map(|p| describe_pause(state, p)),
+            last_worker_deployment_version: ai.last_worker_deployment_version.clone(),
+            assigned_build_id: match &ai.build_id_info {
+                Some(BuildIdInfo::UseWorkflowBuildIdInfo(_)) => Some(AssignedBuildId::UseWorkflowBuildId(())),
+                Some(BuildIdInfo::LastIndependentlyAssignedBuildId(id)) if !id.is_empty() => {
+                    Some(AssignedBuildId::LastIndependentlyAssignedBuildId(id.clone()))
+                }
+                _ => None,
+            },
             activity_id: ai.activity_id.clone(),
             activity_type,
             state: status as i32,

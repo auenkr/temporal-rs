@@ -126,7 +126,7 @@ fn merge(into: &mut ActivityOptions, from: &ActivityOptions, fields: &Fields) ->
     Ok(())
 }
 
-fn current(ai: &ActivityInfo) -> ActivityOptions {
+pub(super) fn current(ai: &ActivityInfo) -> ActivityOptions {
     ActivityOptions {
         task_queue: Some(TaskQueue {
             name: ai.task_queue.clone(),
