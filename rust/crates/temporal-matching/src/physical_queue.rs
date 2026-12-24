@@ -1130,7 +1130,7 @@ impl PhysicalQueue {
             .await;
         let interval = config.deployment_version_monitor_interval();
         // An error means that the partition is unloaded.
-        while let Ok(false) = self.is_registered(&version) {
+        while let Ok(false) = self.is_registered(&version).await {
             tracing::error!(
                 deployment = version.deployment_name,
                 build_id = version.build_id,
