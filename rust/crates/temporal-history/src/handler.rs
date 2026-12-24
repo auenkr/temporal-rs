@@ -84,12 +84,18 @@ impl HistoryHandler {
 // Expand before async_trait so that the generated methods share the same
 // lifetime transformation as the generated HistoryService trait.
 macro_rules! workflow_methods {
-    ($($method:ident $request:ident $response:ident $execution:ident),+ $(,)?) => {
+    ($($method:ident $request:ident $response:ident $execution:ident $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
             $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
                 let input = request.into_inner();
-                let execution = input.$execution.as_ref().ok_or_else(|| Status::invalid_argument("Missing workflow execution."))?;
+                if input.namespace_id.is_empty() {
+                    return Err(Status::invalid_argument("Namespace not set on request."));
+                }
+                $(if !input.$component.is_empty() {
+                    return Err(Status::unimplemented("standalone activity component validation"));
+                })?
+                let execution = input.$execution.as_ref().ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                 let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
                 api.$method(input).await.map(Response::new).map_err(|e| self.status(e))
@@ -100,7 +106,7 @@ macro_rules! workflow_methods {
 
 workflow_methods! {
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,
-    is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution,
+    is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution[component_ref],
     reset_sticky_task_queue ResetStickyTaskQueueRequest ResetStickyTaskQueueResponse execution,
     remove_signal_mutable_state RemoveSignalMutableStateRequest RemoveSignalMutableStateResponse workflow_execution,
 }
