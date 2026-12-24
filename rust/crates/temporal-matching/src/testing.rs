@@ -8,9 +8,7 @@ use temporal_common::clock::{Callback, RealTimeSource, Sleep, TimeSource, Timer}
 use temporal_common::go::Duration;
 use temporal_common::metrics::Handler;
 use temporal_dynamicconfig::Property;
-use temporal_namespace::{
-    Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry,
-};
+use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry};
 use temporal_proto::temporal::server::api::persistence::v1::{
     NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
 };

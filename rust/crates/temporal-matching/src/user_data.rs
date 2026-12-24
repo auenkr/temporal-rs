@@ -65,9 +65,7 @@ pub fn task_queue_closed() -> Error {
 
 /// For update functions: the weights would have too many keys.
 pub fn fairness_overrides_rejected() -> Error {
-    Error::invalid_argument(
-        "fairness weight overrides update rejected: exceeding maximum key size",
-    )
+    Error::invalid_argument("fairness weight overrides update rejected: exceeding maximum key size")
 }
 
 /// The user data in the database.
@@ -690,7 +688,11 @@ impl UserDataManager {
         };
         let client = &self.parts.client;
         match client.get_task_queue_user_data(request, deadline).await {
-            Ok(response) if response.user_data.is_some_and(|data| data.version >= version) => {
+            Ok(response)
+                if response
+                    .user_data
+                    .is_some_and(|data| data.version >= version) =>
+            {
                 Ok(())
             }
             Ok(_) => Err(Error::unavailable("retry")),
@@ -763,10 +765,11 @@ impl UserDataManager {
         // Go only uses the time, but then a change at the same time would go unnoticed.
         let previous = self.merged.borrow().as_ref().map_or(0, |data| data.version);
         let version = unix_nanos(&*self.parts.time).max(previous + 1);
-        self.merged.send_replace(Some(Arc::new(VersionedEphemeralData {
-            data: Some(data),
-            version,
-        })));
+        self.merged
+            .send_replace(Some(Arc::new(VersionedEphemeralData {
+                data: Some(data),
+                version,
+            })));
     }
 }
 

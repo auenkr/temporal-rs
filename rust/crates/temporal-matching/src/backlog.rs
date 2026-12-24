@@ -250,7 +250,8 @@ impl BacklogManager {
             }
             self.load_subqueues(&lease.subqueues);
             let this = self.clone();
-            self.core.spawn(async move { this.sync_periodically().await });
+            self.core
+                .spawn(async move { this.sync_periodically().await });
         });
         if result.is_err() {
             self.core.abandon(UnloadCause::InitError);

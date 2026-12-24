@@ -276,9 +276,7 @@ impl FairReader {
             let level = FairLevel::of_task(&task);
             let is_beyond_known =
                 mode == MergeMode::Write && !state.at_end && level > state.read_level;
-            if level <= state.ack_level
-                || is_beyond_known
-                || state.outstanding.contains_key(&level)
+            if level <= state.ack_level || is_beyond_known || state.outstanding.contains_key(&level)
             {
                 continue;
             }

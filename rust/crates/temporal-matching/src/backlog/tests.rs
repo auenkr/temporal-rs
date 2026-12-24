@@ -304,7 +304,10 @@ impl Setup {
                 new_task(pass, id, task)
             })
             .collect();
-        self.store.create_tasks(&queue, &tasks, false).await.unwrap();
+        self.store
+            .create_tasks(&queue, &tasks, false)
+            .await
+            .unwrap();
     }
 
     fn fifo_reader(&self, ack_level: i64) -> Arc<FifoReader> {
@@ -1261,7 +1264,9 @@ async fn adds_again_after_other_errors(is_fair: bool) {
 async fn drops_tasks_that_expire_in_memory(is_fair: bool) {
     let setup = Setup::new(is_fair);
     setup.start().await;
-    setup.host.fail_adds(vec![Error::unavailable("user data"); 100]);
+    setup
+        .host
+        .fail_adds(vec![Error::unavailable("user data"); 100]);
     let task = TaskInfo {
         expiry_time: Some(setup.timestamp(5)),
         ..setup.valid_task()

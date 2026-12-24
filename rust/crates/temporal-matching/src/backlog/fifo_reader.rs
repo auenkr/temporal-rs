@@ -69,7 +69,10 @@ impl State {
 pub(super) enum Batch {
     Tasks(Vec<AllocatedTaskInfo>),
     /// There are no tasks up to this level.
-    Empty { read_level: i64, is_done: bool },
+    Empty {
+        read_level: i64,
+        is_done: bool,
+    },
 }
 
 impl FifoReader {
