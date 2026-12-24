@@ -70,7 +70,11 @@ fn date_of(days: i64) -> (i64, i64, i64) {
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let shifted = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let month = if shifted < 10 {
+        shifted + 3
+    } else {
+        shifted - 9
+    };
     let year = year_of_era + days.div_euclid(146_097) * 400 + i64::from(month <= 2);
     (year, month, day)
 }
@@ -519,7 +523,11 @@ enum Day {
     /// Never counts February 29.
     Julian(i64),
     OfYear(i64),
-    OfWeek { month: i64, week: i64, day: i64 },
+    OfWeek {
+        month: i64,
+        week: i64,
+        day: i64,
+    },
 }
 
 struct Rule {
@@ -610,7 +618,15 @@ mod tests {
         assert_eq!(offset(sydney, unix(2050, 1, 1, 0)), Some(11));
         assert_eq!(offset(sydney, unix(2050, 7, 1, 0)), Some(10));
         assert_eq!(offset("<+03>-3", 0), Some(3));
-        for bad in ["", "AB3", "ABC", "ABC3DEF,", "ABC3DEF,M3.2.0", "ABC3DEF,M13.2.0,J1", "<A3"] {
+        for bad in [
+            "",
+            "AB3",
+            "ABC",
+            "ABC3DEF,",
+            "ABC3DEF,M3.2.0",
+            "ABC3DEF,M13.2.0,J1",
+            "<A3",
+        ] {
             assert_eq!(offset(bad, 0), None, "{bad}");
         }
     }

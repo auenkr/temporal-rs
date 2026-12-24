@@ -85,7 +85,9 @@ fn same_as_go() {
             }
         }
     }
-    println!("{cases} specs, {errors} invalid, {searches} searches, {found} found, {failures} differ");
+    println!(
+        "{cases} specs, {errors} invalid, {searches} searches, {found} found, {failures} differ"
+    );
     assert_eq!(failures, 0);
     // The generator still covers valid and invalid specs, and searches with and without a result.
     assert!(errors > 3_000 && cases - errors > 30_000);

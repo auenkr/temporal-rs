@@ -82,8 +82,9 @@ struct Years(Vec<(i64, i64, i64)>);
 impl Years {
     fn has(&self, year: i64) -> bool {
         self.0.is_empty()
-            || (self.0.iter())
-                .any(|&(start, end, step)| (start..=end).contains(&year) && (year - start) % step == 0)
+            || (self.0.iter()).any(|&(start, end, step)| {
+                (start..=end).contains(&year) && (year - start) % step == 0
+            })
     }
 }
 
@@ -276,9 +277,7 @@ impl Field {
 
     /// Parses a list such as `1-5/2,8`.
     fn parse(&self, s: &str) -> Result<Vec<Range>, String> {
-        let Self {
-            name, min, max, ..
-        } = *self;
+        let Self { name, min, max, .. } = *self;
         let s = match s.trim() {
             "" => self.default,
             s => s,
@@ -503,7 +502,10 @@ mod tests {
 
     #[test]
     fn fields() {
-        assert_eq!(ranges(&MINUTE, "1-5/2,8,3/5"), [(1, 5, 2), (8, 0, 0), (3, 59, 5)]);
+        assert_eq!(
+            ranges(&MINUTE, "1-5/2,8,3/5"),
+            [(1, 5, 2), (8, 0, 0), (3, 59, 5)]
+        );
         assert_eq!(ranges(&MONTH, "jan-MARCH"), [(1, 3, 0)]);
         assert!(ranges(&YEAR, "*").is_empty());
         assert_eq!(ranges(&DAY_OF_WEEK, "*"), [(0, 6, 0)]);
@@ -529,7 +531,10 @@ mod tests {
         else {
             panic!("not a calendar");
         };
-        assert_eq!((zone.as_str(), calendar.comment.as_str()), ("Asia/Tokyo", "x"));
+        assert_eq!(
+            (zone.as_str(), calendar.comment.as_str()),
+            ("Asia/Tokyo", "x")
+        );
         assert_eq!(calendar.year[0].start, 2030);
         for bad in ["* * * *", "* * * * * * * *", "TZ=UTC", "@every", "@every 5"] {
             assert!(parse_cron(bad).is_err(), "{bad}");

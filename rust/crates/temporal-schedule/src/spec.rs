@@ -25,7 +25,8 @@ pub const COMPUTE_LIMIT_EXCEEDED: &str =
     "schedule spec next-time search exceeded the compute iteration limit";
 
 /// Message of the invalid argument error for a request whose spec reaches the limit.
-pub const SPEC_LIMIT_HIT: &str = "the schedule calendar specification has too many exclusions. Please modify the specification.";
+pub const SPEC_LIMIT_HIT: &str =
+    "the schedule calendar specification has too many exclusions. Please modify the specification.";
 
 const MAX_COMMENT_LEN: usize = 200;
 
@@ -445,7 +446,10 @@ mod tests {
         assert_eq!(compiled.duplicates_removed(), 1);
         assert_eq!(compiled.canonical_form().structured_calendar.len(), 1);
         assert_eq!(compiled.canonical_form().interval.len(), 1);
-        assert_eq!(next(&compiled, "2024-01-01T00:05:00Z"), "2024-01-01T01:05:00+00:00");
+        assert_eq!(
+            next(&compiled, "2024-01-01T00:05:00Z"),
+            "2024-01-01T01:05:00+00:00"
+        );
 
         spec.cron_string.push("TZ=UTC 1 2 3 4 *".into());
         let error = builder(0).compile(&spec).err().unwrap();
