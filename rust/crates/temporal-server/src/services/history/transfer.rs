@@ -15,7 +15,7 @@ use temporal_history::queues::{
 };
 use temporal_history::scheduler::{FifoScheduler, Priority};
 use temporal_history::shard::{EngineFactory, ShardContext};
-use temporal_history::tasks::{Category, CategoryType, TaskKind};
+use temporal_history::tasks::{CategoryType, TaskKind};
 
 pub type Workers = FifoScheduler<dyn Executable>;
 
