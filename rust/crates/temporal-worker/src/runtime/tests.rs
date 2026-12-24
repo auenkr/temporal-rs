@@ -15,7 +15,9 @@ impl NamespacePersistence for Namespaces {
         Ok(NamespaceRecord {
             namespace: pb::NamespaceDetail {
                 info: Some(pb::NamespaceInfo {
-                    id: "id".into(), name: "test".into(), ..Default::default()
+                    id: "id".into(),
+                    name: "test".into(),
+                    ..Default::default()
                 }),
                 config: Some(Default::default()),
                 replication_config: Some(pb::NamespaceReplicationConfig {
@@ -56,7 +58,11 @@ impl Ring {
 
 impl ServiceResolver for Ring {
     fn lookup(&self, _: &str) -> Result<HostInfo, ResolverError> {
-        self.owner.lock().unwrap().clone().ok_or(ResolverError::InsufficientHosts)
+        self.owner
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(ResolverError::InsufficientHosts)
     }
 
     fn lookup_n(&self, key: &str, n: usize) -> Vec<HostInfo> {
@@ -65,25 +71,45 @@ impl ServiceResolver for Ring {
         self.members()
     }
 
-    fn add_listener(&self, _: &str, listener: mpsc::Sender<Arc<ChangedEvent>>) -> Result<(), ResolverError> {
+    fn add_listener(
+        &self,
+        _: &str,
+        listener: mpsc::Sender<Arc<ChangedEvent>>,
+    ) -> Result<(), ResolverError> {
         assert!(self.listener.lock().unwrap().replace(listener).is_none());
         Ok(())
     }
 
-    fn remove_listener(&self, _: &str) { self.listener.lock().unwrap().take(); }
-    fn members(&self) -> Vec<HostInfo> { self.owner.lock().unwrap().clone().into_iter().collect() }
-    fn available_members(&self) -> Vec<HostInfo> { self.members() }
+    fn remove_listener(&self, _: &str) {
+        self.listener.lock().unwrap().take();
+    }
+    fn members(&self) -> Vec<HostInfo> {
+        self.owner.lock().unwrap().clone().into_iter().collect()
+    }
+    fn available_members(&self) -> Vec<HostInfo> {
+        self.members()
+    }
     fn request_refresh(&self) {}
-    fn next_lookup_change(&self, _: &str, _: usize) -> Option<SystemTime> { None }
+    fn next_lookup_change(&self, _: &str, _: usize) -> Option<SystemTime> {
+        None
+    }
 }
 
 struct Runtime(mpsc::UnboundedSender<&'static str>);
 
 #[async_trait]
 impl NamespaceRuntime for Runtime {
-    fn components(&self, _: &Namespace) -> Vec<&'static str> { vec!["deployment"] }
+    fn components(&self, _: &Namespace) -> Vec<&'static str> {
+        vec!["deployment"]
+    }
 
-    async fn run(&self, ns: Arc<Namespace>, components: Vec<&'static str>, plan: WorkerPlan, stop: CancellationToken) -> Result<(), String> {
+    async fn run(
+        &self,
+        ns: Arc<Namespace>,
+        components: Vec<&'static str>,
+        plan: WorkerPlan,
+        stop: CancellationToken,
+    ) -> Result<(), String> {
         assert_eq!(ns.id(), "id");
         assert_eq!(components, ["deployment"]);
         assert_eq!(plan.options.identity, "temporal-system@node@test");
@@ -98,8 +124,11 @@ impl NamespaceRuntime for Runtime {
 async fn namespace_worker_follows_ownership_and_drains_on_shutdown() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let registry = Registry::new(
-            Arc::new(Namespaces), "active", Property::fixed(go::Duration::HOUR),
-            Property::fixed(false), &Handler::noop(),
+            Arc::new(Namespaces),
+            "active",
+            Property::fixed(go::Duration::HOUR),
+            Property::fixed(false),
+            &Handler::noop(),
         );
         registry.start().await.unwrap();
         let config = Collection::noop();
@@ -107,9 +136,13 @@ async fn namespace_worker_follows_ownership_and_drains_on_shutdown() {
         let ring = Arc::new(Ring::default());
         let (tx, mut events) = mpsc::unbounded_channel();
         let manager = Arc::new(NamespaceManager {
-            registry: registry.clone(), resolver: ring.clone(),
-            host: HostInfo::new("local", Default::default()), hostname: "node".into(),
-            cluster: "active".into(), config: config.clone(), runtime: Arc::new(Runtime(tx)),
+            registry: registry.clone(),
+            resolver: ring.clone(),
+            host: HostInfo::new("local", Default::default()),
+            hostname: "node".into(),
+            cluster: "active".into(),
+            config: config.clone(),
+            runtime: Arc::new(Runtime(tx)),
         });
         let stop = CancellationToken::new();
         let task = tokio::spawn(manager.run(stop.clone()));
@@ -129,5 +162,7 @@ async fn namespace_worker_follows_ownership_and_drains_on_shutdown() {
         assert!(ring.listener.lock().unwrap().is_none());
         registry.stop();
         config.stop();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
