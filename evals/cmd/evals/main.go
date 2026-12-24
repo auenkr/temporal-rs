@@ -198,6 +198,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "reset_nexus" {
 		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_overrides" {
+		selected = []scenarios.Scenario{scenarios.ResetOverrides(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "reset_options" {
 		selected = []scenarios.Scenario{scenarios.ResetOptions(impl["history"])}
 	}

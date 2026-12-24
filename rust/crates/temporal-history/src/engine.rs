@@ -21,6 +21,7 @@ mod pause;
 mod query;
 pub(crate) mod query_deadline;
 mod reset;
+pub mod reset_versions;
 mod session;
 mod signal;
 mod signal_with_start;
@@ -52,6 +53,7 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    reset_versions: Option<Arc<reset_versions::ResetVersions>>,
     pub(crate) limiter_waiters: crate::handler::concurrency::Registry,
     shard: Weak<dyn ShardContext>,
     cache: Cache,
@@ -92,6 +94,7 @@ impl WorkflowApi {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            reset_versions: None,
             limiter_waiters: Default::default(),
             cache,
             dynamic,

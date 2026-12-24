@@ -149,6 +149,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         &shared.config.archival,
         &shared.config.namespace_defaults.archival,
     )?;
+    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let reset_versions = Arc::new(temporal_history::engine::reset_versions::ResetVersions::new(
+        matching.clone(), shared.clients.history(), dynamic, &shared.metrics,
+    ));
     let factory = WorkflowEngineFactory {
         queues: engines,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -186,13 +190,13 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     enable_workflow_execution_timeout_timer: execution_timer.get(),
                     ..Default::default()
                 }
-            })
+            }).with_reset_versions(reset_versions.clone())
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
     schedulers.follow_shards(controller.shard_count(), count)?;
     let handler = HistoryHandler {
-        matching: shared.matching().map_err(|e| e.to_string())?,
+        matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
         current_host: shared.host.address().to_owned(),
