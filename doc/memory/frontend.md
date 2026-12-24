@@ -143,13 +143,13 @@ Routes outside the protos, tried before the proto routes:
 ## RPCs and HTTP routes
 
 From the `service.proto` files at the pinned API version. The status is that of the gRPC handler. HTTP is
-not ported at all. RPCs with status `no` answer `UNIMPLEMENTED`.
+partially implemented for public unary methods on the plaintext frontend. RPCs with status `no` answer `UNIMPLEMENTED`.
 
 Handlers call the other services through `workflow_handler::Services`: the generated server traits as
 `Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. They read
 visibility and the metadata of the cluster through `workflow_handler::Stores`. What differs from Go:
 
-- Archived histories are not read, and ListArchivedWorkflowExecutions is not ported.
+- Archived histories are not read. ListArchivedWorkflowExecutions checks configuration but lacks an archiver.
 - An abandoned poll is cancelled in the background, not before the method returns.
 - When the service stops, it waits up to one second for these cancels before it closes its clients
   (`WorkflowHandler::poll_tasks`). Without the wait every restart logged "Failed to cancel outstanding
@@ -192,7 +192,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | ListOpenWorkflowExecutions | yes |  |
 | ListClosedWorkflowExecutions | yes |  |
 | ListWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflows` |
-| ListArchivedWorkflowExecutions | no | GET `/namespaces/{namespace}/archived-workflows` |
+| ListArchivedWorkflowExecutions | partial | GET `/namespaces/{namespace}/archived-workflows` |
 | ScanWorkflowExecutions | yes |  |
 | CountWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflow-count` |
 | GetSearchAttributes | yes |  |
@@ -205,37 +205,37 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | GetClusterInfo | yes | GET `/cluster` |
 | GetSystemInfo | yes | GET `/system-info` |
 | ListTaskQueuePartitions | yes |  |
-| CreateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
-| DescribeSchedule | no | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
-| UpdateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
-| PatchSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}/patch` |
-| ListScheduleMatchingTimes | no | GET `/namespaces/{namespace}/schedules/{schedule_id}/matching-times` |
-| DeleteSchedule | no | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
-| ListSchedules | no | GET `/namespaces/{namespace}/schedules` |
-| CountSchedules | no | GET `/namespaces/{namespace}/schedule-count` |
+| CreateSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
+| DescribeSchedule | partial | GET `/namespaces/{namespace}/schedules/{schedule_id}` |
+| UpdateSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}/update` |
+| PatchSchedule | partial | POST `/namespaces/{namespace}/schedules/{schedule_id}/patch` |
+| ListScheduleMatchingTimes | partial | GET `/namespaces/{namespace}/schedules/{schedule_id}/matching-times` |
+| DeleteSchedule | partial | DELETE `/namespaces/{namespace}/schedules/{schedule_id}` |
+| ListSchedules | partial | GET `/namespaces/{namespace}/schedules` |
+| CountSchedules | partial | GET `/namespaces/{namespace}/schedule-count` |
 | UpdateWorkerBuildIdCompatibility | yes |  |
 | GetWorkerBuildIdCompatibility | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
 | UpdateWorkerVersioningRules | yes |  |
 | GetWorkerVersioningRules | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
 | GetWorkerTaskReachability | yes | GET `/namespaces/{namespace}/worker-task-reachability` |
-| DescribeDeployment | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
-| DescribeWorkerDeploymentVersion | no | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
-| ListDeployments | no | GET `/namespaces/{namespace}/deployments` |
-| GetDeploymentReachability | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}/reachability` |
-| GetCurrentDeployment | no | GET `/namespaces/{namespace}/current-deployment/{series_name}` |
-| SetCurrentDeployment | no | POST `/namespaces/{namespace}/current-deployment/{deployment.series_name}` |
-| SetWorkerDeploymentCurrentVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-current-version` |
-| DescribeWorkerDeployment | no | GET `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| DeleteWorkerDeployment | no | DELETE `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| DeleteWorkerDeploymentVersion | no | DELETE `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
-| SetWorkerDeploymentRampingVersion | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-ramping-version` |
-| ListWorkerDeployments | no | GET `/namespaces/{namespace}/worker-deployments` |
-| CreateWorkerDeployment | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
-| CreateWorkerDeploymentVersion | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}` |
-| UpdateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-compute-config` |
-| ValidateWorkerDeploymentVersionComputeConfig | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
-| UpdateWorkerDeploymentVersionMetadata | no | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
-| SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
+| DescribeDeployment | unsupported in Go | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
+| DescribeWorkerDeploymentVersion | partial | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| ListDeployments | unsupported in Go | GET `/namespaces/{namespace}/deployments` |
+| GetDeploymentReachability | unsupported in Go | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}/reachability` |
+| GetCurrentDeployment | unsupported in Go | GET `/namespaces/{namespace}/current-deployment/{series_name}` |
+| SetCurrentDeployment | unsupported in Go | POST `/namespaces/{namespace}/current-deployment/{deployment.series_name}` |
+| SetWorkerDeploymentCurrentVersion | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-current-version` |
+| DescribeWorkerDeployment | partial | GET `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeployment | partial | DELETE `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| DeleteWorkerDeploymentVersion | partial | DELETE `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
+| SetWorkerDeploymentRampingVersion | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-ramping-version` |
+| ListWorkerDeployments | partial | GET `/namespaces/{namespace}/worker-deployments` |
+| CreateWorkerDeployment | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}` |
+| CreateWorkerDeploymentVersion | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}` |
+| UpdateWorkerDeploymentVersionComputeConfig | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-compute-config` |
+| ValidateWorkerDeploymentVersionComputeConfig | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/validate-compute-config` |
+| UpdateWorkerDeploymentVersionMetadata | partial | POST `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}/update-metadata` |
+| SetWorkerDeploymentManager | partial | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
 | UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
 | PollWorkflowExecutionUpdate | yes |  |
 | StartBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
@@ -250,11 +250,11 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | PauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/pause` |
 | UnpauseActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/unpause` |
 | ResetActivity | yes | POST `/namespaces/{namespace}/activities-deprecated/reset` |
-| CreateWorkflowRule | no | POST `/namespaces/{namespace}/workflow-rules` |
-| DescribeWorkflowRule | no | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
-| DeleteWorkflowRule | no | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
-| ListWorkflowRules | no | GET `/namespaces/{namespace}/workflow-rules` |
-| TriggerWorkflowRule | no | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
+| CreateWorkflowRule | partial | POST `/namespaces/{namespace}/workflow-rules` |
+| DescribeWorkflowRule | partial | GET `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| DeleteWorkflowRule | partial | DELETE `/namespaces/{namespace}/workflow-rules/{rule_id}` |
+| ListWorkflowRules | partial | GET `/namespaces/{namespace}/workflow-rules` |
+| TriggerWorkflowRule | unsupported in Go | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/trigger-rule` |
 | RecordWorkerHeartbeat | yes | POST `/namespaces/{namespace}/workers/heartbeat` |
 | ListWorkers | yes | GET `/namespaces/{namespace}/workers` |
 | CountWorkers | yes | GET `/namespaces/{namespace}/worker-count` |
@@ -296,10 +296,10 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | DeleteNamespace | no |  |
 | SoftDeleteNamespace | no |  |
 | RestoreNamespace | no |  |
-| DescribeNamespaceRestore | no |  |
+| DescribeNamespaceRestore | partial |  |
 | AddOrUpdateRemoteCluster | no |  |
-| RemoveRemoteCluster | no |  |
-| ListClusters | no |  |
+| RemoveRemoteCluster | yes |  |
+| ListClusters | yes |  |
 | GetNexusEndpoint | yes | GET `/cluster/nexus/endpoints/{id}` |
 | CreateNexusEndpoint | yes | POST `/cluster/nexus/endpoints` |
 | UpdateNexusEndpoint | yes | POST `/cluster/nexus/endpoints/{id}/update` |
@@ -320,8 +320,8 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | RemoveTask | yes |
 | GetWorkflowExecutionRawHistoryV2 | yes |
 | GetWorkflowExecutionRawHistory | yes |
-| GetReplicationMessages | no |
-| GetNamespaceReplicationMessages | no |
+| GetReplicationMessages | yes |
+| GetNamespaceReplicationMessages | yes |
 | ApplyNamespaceMutation | no |
 | GetDLQReplicationMessages | yes |
 | ReapplyEvents | yes |
@@ -332,12 +332,12 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | ListClusters | yes |
 | ListClusterMembers | yes |
 | AddOrUpdateRemoteCluster | no |
-| RemoveRemoteCluster | no |
-| GetDLQMessages | no |
-| PurgeDLQMessages | no |
-| MergeDLQMessages | no |
+| RemoveRemoteCluster | yes |
+| GetDLQMessages | yes |
+| PurgeDLQMessages | yes |
+| MergeDLQMessages | partial |
 | RefreshWorkflowTasks | yes |
-| StartAdminBatchOperation | no |
+| StartAdminBatchOperation | partial |
 | ResendReplicationTasks | no |
 | GetTaskQueueTasks | yes |
 | DeleteWorkflowExecution | yes |
@@ -353,12 +353,12 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | AddTasks | yes |
 | ListQueues | yes |
 | DeepHealthCheck | no |
-| SyncWorkflowState | no |
+| SyncWorkflowState | yes |
 | GenerateLastHistoryReplicationTasks | yes |
 | DescribeTaskQueuePartition | yes |
 | ForceUnloadTaskQueuePartition | yes |
 | GetTaskQueueUserData | yes |
-| MigrateSchedule | no |
+| MigrateSchedule | partial |
 | ListExecutions | yes |
 | CountExecutions | yes |
 | CloseNamespaceRestore | no |
