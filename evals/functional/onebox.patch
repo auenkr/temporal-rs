@@ -65,3 +65,26 @@
  
  	rc := &deploymentpb.RoutingConfig{
  		CurrentDeploymentVersion:  worker_versioning.ExternalWorkerDeploymentVersionFromStringV31(tv.DeploymentVersionString()),
+--- a/tests/single_session_test.go
++++ b/tests/single_session_test.go
+@@ -3,5 +3,8 @@
+ import (
+ 	"context"
++	"os"
++	"path/filepath"
++	"strconv"
+ 	"sync/atomic"
+ 	"testing"
+ 	"time"
+@@ -594,6 +597,11 @@
+ 			env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceReadPartition, tc.readPartition))
+ 			env.InjectHook(testhooks.NewHook(testhooks.MatchingLBForceWritePartition, tc.writePartition))
++			if os.Getenv("TEMPORAL_TEST_EXTERNAL_SERVICES") != "" {
++				marker := filepath.Join(os.Getenv("TEMPORAL_TEST_EXTERNAL_LOGS"), "read-"+env.NamespaceID().String())
++				require.NoError(t, os.WriteFile(marker, []byte(strconv.Itoa(tc.readPartition)), 0600))
++				t.Cleanup(func() { os.Remove(marker) })
++			}
+ 			tv := env.Tv()
+ 			client := env.FrontendClient()
+ 			matching := env.GetTestCluster().MatchingClient()
+ 			stickyQueue := tv.StickyTaskQueue()

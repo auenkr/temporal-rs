@@ -90,3 +90,9 @@ Keep the production balancer unchanged until the forced-partition comparison is 
 
 The three Go-only failures were TestQueryWorkflowResult_ContainsWorkflowLink,
 TestQueryWorkflow_QueryWhileBackoff and TestWorkflowTaskRedirectInRetryNonFirstTask.
+
+Follow-up 51579345026 passed all four TestSingleSessionAcquisitionUsesNormalPolling
+variants on both Go and Rust, with no skips. The functional build supplies the forced
+read partition to the second client in Matching. This moves the two unresolved leaves
+to the hook category (15 hook-related, 57 capture-related). One run does not rule out
+an intermittent failure. No production routing change was required.

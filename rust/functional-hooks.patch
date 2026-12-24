@@ -13,3 +13,20 @@
          deployment.routing_config = config.cloned();
          synced.changed = true;
          synced.routing_config_changed = true;
+--- a/rust/crates/temporal-client/src/matching.rs
++++ b/rust/crates/temporal-client/src/matching.rs
+@@ -221,7 +221,13 @@
+             let mut poll = None;
+             let partition = if side == Side::Read {
+                 let poll = poll.insert(self.balancer.pick_read(queue, &counts));
+-                queue.normal_partition(poll.partition)
++                // Sticky session acquisition starts another poll in the Matching process.
++                let forced = std::env::var_os("TEMPORAL_TEST_EXTERNAL_LOGS").and_then(|dir| {
++                    let marker = std::path::Path::new(&dir)
++                        .join(format!("read-{}", queue.namespace_id()));
++                    std::fs::read_to_string(marker).ok()?.parse().ok()
++                });
++                queue.normal_partition(forced.unwrap_or(poll.partition))
+             } else {
+                 let (partition, estimate) = self.balancer.pick_write(queue, &counts);
+                 if side == Side::Write {
