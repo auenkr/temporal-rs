@@ -1156,3 +1156,13 @@ original run after failover. The sender supports one lane and equal shard counts
 Tiered sending, administrative backfill, replication queue cleanup, state-based
 tasks, reset branches, continue-as-new and activity-only sync remain unverified
 or unsupported. A stream failure can block other workflows on the same shard.
+
+Idle acknowledgement semantics from 51647345389: Go-to-Go and Rust-to-Go both
+stored all five events and then timed out waiting for a new timestamp on every
+shard. Go executable_task_tracker.go TrackTasks discards frames whose exclusive
+watermark is equal to or below the previous one. An idle heartbeat therefore
+does not refresh that timestamp. Require timestamps since stream establishment
+on all four shards, snapshot each current maximum task ID and require every
+acknowledgement to reach its target. After the write require an advancing shard
+to acknowledge since the write began. The exact local history and mutable-state
+checks remain independent of this queue progress check.
