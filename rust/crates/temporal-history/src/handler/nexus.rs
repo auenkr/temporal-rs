@@ -96,9 +96,16 @@ impl HistoryHandler {
             links: input.links,
             outcome: Some(outcome),
         };
-        let engine = self.engine(&reference.key.namespace_id, &reference.key.business_id).await.map_err(|e| self.status(e))?;
-        let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-        api.complete_chasm_operation(reference, completion).await.map_err(|e| self.status(e))?;
+        let engine = self
+            .engine(&reference.key.namespace_id, &reference.key.business_id)
+            .await
+            .map_err(|e| self.status(e))?;
+        let api = engine
+            .workflows()
+            .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        api.complete_chasm_operation(reference, completion)
+            .await
+            .map_err(|e| self.status(e))?;
         Ok(Response::new(CompleteNexusOperationChasmResponse {}))
     }
 }

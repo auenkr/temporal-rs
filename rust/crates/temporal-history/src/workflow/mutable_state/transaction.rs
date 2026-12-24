@@ -220,7 +220,10 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        if self.chasm_updates.is_empty() && self.chasm_deletes.is_empty() && !self.callback_workflow_task {
+        if self.chasm_updates.is_empty()
+            && self.chasm_deletes.is_empty()
+            && !self.callback_workflow_task
+        {
             self.check_chasm_write()?;
         }
         self.persist_new_chasm_root();

@@ -61,7 +61,9 @@ impl NodeBackend for Backend<'_> {
         false
     }
     fn update_state_status(&mut self, _: State, _: Status) -> Result<bool, ServiceError> {
-        Err(ServiceError::internal("workflow status is owned by History"))
+        Err(ServiceError::internal(
+            "workflow status is owned by History",
+        ))
     }
     fn add_task(&mut self, task: PhysicalTask) {
         self.tasks.push(task);
@@ -85,10 +87,18 @@ impl WorkflowBackend for Backend<'_> {
             }
         };
         let (event, _) = match event.attributes {
-            Some(A::NexusOperationStartedEventAttributes(a)) => self.state.add_nexus_event(a, prepare),
-            Some(A::NexusOperationCompletedEventAttributes(a)) => self.state.add_nexus_event(a, prepare),
-            Some(A::NexusOperationFailedEventAttributes(a)) => self.state.add_nexus_event(a, prepare),
-            Some(A::NexusOperationCanceledEventAttributes(a)) => self.state.add_nexus_event(a, prepare),
+            Some(A::NexusOperationStartedEventAttributes(a)) => {
+                self.state.add_nexus_event(a, prepare)
+            }
+            Some(A::NexusOperationCompletedEventAttributes(a)) => {
+                self.state.add_nexus_event(a, prepare)
+            }
+            Some(A::NexusOperationFailedEventAttributes(a)) => {
+                self.state.add_nexus_event(a, prepare)
+            }
+            Some(A::NexusOperationCanceledEventAttributes(a)) => {
+                self.state.add_nexus_event(a, prepare)
+            }
             _ => return Err(ServiceError::internal("unexpected Nexus completion event")),
         };
         Ok(event)
@@ -99,7 +109,8 @@ impl WorkflowBackend for Backend<'_> {
     }
 
     fn generate_event_load_token(&self, event: &HistoryEvent) -> Result<Vec<u8>, ServiceError> {
-        machines::event_load_token(self.state.history.latest_event_batch_id(), event).map(|b| b.to_vec())
+        machines::event_load_token(self.state.history.latest_event_batch_id(), event)
+            .map(|b| b.to_vec())
     }
 }
 
@@ -124,19 +135,37 @@ impl MutableState {
             registry.register(library).map_err(Error::internal)?;
         }
         let nodes = self.chasm_nodes.clone();
-        let mut backend = Backend { state: self, metrics, tasks: Vec::new() };
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
         let mut tree = Tree::load(Arc::new(registry), &backend, nodes)?;
-        tree.update(&mut backend, reference, Intent::Progress, |ctx, operation| {
-            *invoked = true;
-            nexus_operation::handle_completion(ctx, operation, completion)
-        })?;
+        tree.update(
+            &mut backend,
+            reference,
+            Intent::Progress,
+            |ctx, operation| {
+                *invoked = true;
+                nexus_operation::handle_completion(ctx, operation, completion)
+            },
+        )?;
         let mutation = tree.close(&mut backend, None)?;
         let tasks = backend.tasks;
         for task in tasks {
-            let PhysicalTask::Pure { scheduled_time, archetype_id } = task else {
-                return Err(Error::NotPorted("CHASM sibling side effect during Nexus completion"));
+            let PhysicalTask::Pure {
+                scheduled_time,
+                archetype_id,
+            } = task
+            else {
+                return Err(Error::NotPorted(
+                    "CHASM sibling side effect during Nexus completion",
+                ));
             };
-            self.add_task(self.new_task(scheduled_time.unwrap_or(crate::time::ZERO), TaskKind::ChasmPure { archetype_id }));
+            self.add_task(self.new_task(
+                scheduled_time.unwrap_or(crate::time::ZERO),
+                TaskKind::ChasmPure { archetype_id },
+            ));
         }
         for path in mutation.deleted {
             self.chasm_nodes.remove(&path);

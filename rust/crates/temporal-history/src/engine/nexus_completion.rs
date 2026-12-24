@@ -15,13 +15,20 @@ impl WorkflowApi {
             return Err(Error::NotPorted("non-workflow CHASM Nexus completion"));
         }
         let mut invoked = false;
-        let creation = reference.clone().for_consistency(RefConsistency::ComponentCreation)?;
-        let result = self.apply_chasm_completion(creation, &completion, &mut invoked).await;
-        if !invoked && !completion.request_id.is_empty() && result.as_ref().is_err_and(is_not_found) {
+        let creation = reference
+            .clone()
+            .for_consistency(RefConsistency::ComponentCreation)?;
+        let result = self
+            .apply_chasm_completion(creation, &completion, &mut invoked)
+            .await;
+        if !invoked && !completion.request_id.is_empty() && result.as_ref().is_err_and(is_not_found)
+        {
             // A reset may have moved the operation. Only the operation request ID
             // can disambiguate reuse of its path after dropping both transitions.
             let current = reference.for_consistency(RefConsistency::CurrentRun)?;
-            return self.apply_chasm_completion(current, &completion, &mut invoked).await;
+            return self
+                .apply_chasm_completion(current, &completion, &mut invoked)
+                .await;
         }
         result
     }
@@ -38,22 +45,40 @@ impl WorkflowApi {
         let mut lease = self.load_target(&shard, &key).await?;
         if let Some(transition) = reference.execution_last_update {
             let check = |lease: &mut Lease| {
-                check_staleness(&lease.state().expect("loaded").execution_info().transition_history, &transition)
+                check_staleness(
+                    &lease
+                        .state()
+                        .expect("loaded")
+                        .execution_info()
+                        .transition_history,
+                    &transition,
+                )
             };
             if matches!(check(&mut lease), Err(StalenessError::StaleState(_))) {
                 lease.clear();
-                lease = lease.load_ready(shard.clone(), (self.settings)(&key.namespace_id)).await?;
+                lease = lease
+                    .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+                    .await?;
             }
             match check(&mut lease) {
                 Ok(()) => {}
-                Err(StalenessError::StaleState(_)) => return Err(Error::unavailable("stale state, please retry")),
-                Err(error @ StalenessError::StaleReference(_)) => return Err(Error::not_found(error.to_string())),
+                Err(StalenessError::StaleState(_)) => {
+                    return Err(Error::unavailable("stale state, please retry"));
+                }
+                Err(error @ StalenessError::StaleReference(_)) => {
+                    return Err(Error::not_found(error.to_string()));
+                }
                 Err(error) => return Err(error.into()),
             }
         }
         let state = lease.state().expect("loaded");
         super::child::require_active(state, shard.as_ref())?;
-        state.complete_chasm_operation(&reference, completion.clone(), &shard.services().metrics, invoked)?;
+        state.complete_chasm_operation(
+            &reference,
+            completion.clone(),
+            &shard.services().metrics,
+            invoked,
+        )?;
         super::callback::persist(lease, shard.as_ref()).await
     }
 }
