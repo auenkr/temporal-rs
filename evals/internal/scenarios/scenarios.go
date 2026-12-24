@@ -54,6 +54,7 @@ var All = []Scenario{
 	{Name: "cancellation", Run: cancellation},
 	{Name: "visibility_list", Run: visibilityList},
 	{Name: "queue_executors", Run: queueExecutors},
+	{Name: "transfer_dispatch", Run: transferDispatch},
 	{Name: "restart_frontend", Once: true, Run: restart("frontend")},
 	{Name: "restart_history", Once: true, Run: restart("history")},
 	{Name: "restart_matching", Once: true, Run: restart("matching")},

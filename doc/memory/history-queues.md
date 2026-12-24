@@ -155,7 +155,11 @@ DeleteWorkflowExecution is ported with the executors. A running workflow is
 terminated and its close task deletes it. A closed one gets a DeleteExecution
 task. The metric for forced terminations is missing.
 
-Evals: queue_executors is part of every full run. It covers run and execution
+Evals: transfer_dispatch follows one workflow task and one activity task from a transfer
+row to Matching's task table in PostgreSQL, before anybody polls. Run it with
+`gh workflow run evals.yml -f scenario=transfer_dispatch`. Production uses the routed gRPC
+clients of temporal-client (Shared::matching, clients.history), never a local handler.
+queue_executors is part of every full run. It covers run and execution
 timeouts, start delay, the four activity timeouts, activity retry, external
 signals and cancels, deletion and the timeout of a speculative workflow task.
 retention only runs by itself (-f scenario=retention), because it needs
