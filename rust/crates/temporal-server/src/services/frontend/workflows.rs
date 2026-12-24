@@ -106,7 +106,10 @@ pub async fn workflow_handler(
             execution_store_name,
         },
     };
-    let resolver = shared.monitor.resolver(shared.name).map_err(|e| e.to_string())?;
+    let resolver = shared
+        .monitor
+        .resolver(shared.name)
+        .map_err(|e| e.to_string())?;
     Ok(WorkflowHandler::new(
         config,
         shared.namespaces.clone(),

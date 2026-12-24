@@ -44,7 +44,11 @@ impl WorkflowHandler {
         self
     }
 
-    pub(super) fn check_deployment_read(&self, namespace: &str, api: &str) -> Result<(), ServiceError> {
+    pub(super) fn check_deployment_read(
+        &self,
+        namespace: &str,
+        api: &str,
+    ) -> Result<(), ServiceError> {
         let request = Request {
             caller: namespace.to_owned(),
             api: api.to_owned(),
@@ -66,8 +70,14 @@ impl WorkflowHandler {
 fn deployment_reads_share_the_namespace_burst_across_methods() {
     use temporal_dynamicconfig::Value;
     let config = crate::chain::testing::config(&[
-        (keys::FRONTEND_GLOBAL_WORKER_DEPLOYMENT_READ_RPS.key(), Value::from(2)),
-        (keys::FRONTEND_GLOBAL_WORKER_DEPLOYMENT_READ_BURST_RATIO.key(), Value::from(1.0)),
+        (
+            keys::FRONTEND_GLOBAL_WORKER_DEPLOYMENT_READ_RPS.key(),
+            Value::from(2),
+        ),
+        (
+            keys::FRONTEND_GLOBAL_WORKER_DEPLOYMENT_READ_BURST_RATIO.key(),
+            Value::from(1.0),
+        ),
     ]);
     let reads = limiter(&config, Arc::new(|| 2));
     let now = Utc::now();

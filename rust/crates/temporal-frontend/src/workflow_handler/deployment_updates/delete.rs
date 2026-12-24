@@ -10,12 +10,22 @@ impl WorkflowHandler {
     ) -> Result<DeleteWorkerDeploymentResponse, Status> {
         let id = self.namespace_id(&request.namespace).await?;
         let name = request.deployment_name;
-        version::validate_field(version::DEPLOYMENT_NAME_FIELD, &name, self.limits.max_id_length.get())?;
+        version::validate_field(
+            version::DEPLOYMENT_NAME_FIELD,
+            &name,
+            self.limits.max_id_length.get(),
+        )?;
         let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{name}");
-        let args = deployment::DeleteDeploymentArgs { identity: request.identity.clone() };
+        let args = deployment::DeleteDeploymentArgs {
+            identity: request.identity.clone(),
+        };
         let update = input("delete-deployment", &args, request.identity);
-        let result = self.deployment_update(context, request.namespace, id, workflow, update, None).await;
-        if let Err(error) = result && !matches!(error.kind(), ErrorKind::NotFound(_)) {
+        let result = self
+            .deployment_update(context, request.namespace, id, workflow, update, None)
+            .await;
+        if let Err(error) = result
+            && !matches!(error.kind(), ErrorKind::NotFound(_))
+        {
             return Err(error.into());
         }
         Ok(DeleteWorkerDeploymentResponse {})
@@ -39,7 +49,11 @@ impl WorkflowHandler {
             ))
         })?.unwrap_or_default();
         let name = &parsed.deployment_name;
-        version::validate_field(version::DEPLOYMENT_NAME_FIELD, name, self.limits.max_id_length.get())?;
+        version::validate_field(
+            version::DEPLOYMENT_NAME_FIELD,
+            name,
+            self.limits.max_id_length.get(),
+        )?;
         let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{name}");
         let args = deployment::DeleteVersionArgs {
             identity: request.identity.clone(),
@@ -49,14 +63,18 @@ impl WorkflowHandler {
         };
         let update = if request.identity.is_empty() {
             let identity = uuid::Uuid::new_v4().to_string();
-            let args = deployment::DeleteVersionArgs { identity: identity.clone(), ..args };
+            let args = deployment::DeleteVersionArgs {
+                identity: identity.clone(),
+                ..args
+            };
             let mut update = input("delete-version", &args, identity.clone());
             update.meta.get_or_insert_default().update_id = identity;
             update
         } else {
             input("delete-version", &args, request.identity)
         };
-        self.deployment_update(context, request.namespace, id, workflow, update, None).await?;
+        self.deployment_update(context, request.namespace, id, workflow, update, None)
+            .await?;
         Ok(DeleteWorkerDeploymentVersionResponse {})
     }
 }
