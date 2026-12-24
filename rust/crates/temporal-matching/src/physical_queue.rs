@@ -212,7 +212,12 @@ struct BacklogContext<'a> {
 }
 
 impl BacklogContext<'_> {
-    fn build(&self, is_fair: bool, is_draining: bool, stop: CancellationToken) -> Arc<BacklogManager> {
+    fn build(
+        &self,
+        is_fair: bool,
+        is_draining: bool,
+        stop: CancellationToken,
+    ) -> Arc<BacklogManager> {
         let config = self.parts.config.clone();
         let services = &self.parts.services;
         let store = if is_fair {
@@ -353,8 +358,13 @@ impl PhysicalQueue {
         *lock(&self.liveness) = Some(Liveness::start(ttl, on_idle));
         self.backlog.start();
         self.matcher.start();
-        tracing::info!(queue = self.parts.queue.persistence_name(), "started physical queue");
-        defs::TASK_QUEUE_STARTED_COUNTER.with(&self.metrics).record(1);
+        tracing::info!(
+            queue = self.parts.queue.persistence_name(),
+            "started physical queue"
+        );
+        defs::TASK_QUEUE_STARTED_COUNTER
+            .with(&self.metrics)
+            .record(1);
         self.count_queue(1);
     }
 
@@ -380,7 +390,9 @@ impl PhysicalQueue {
             cause = cause.as_str(),
             "stopped physical queue"
         );
-        defs::TASK_QUEUE_STOPPED_COUNTER.with(&self.metrics).record(1);
+        defs::TASK_QUEUE_STOPPED_COUNTER
+            .with(&self.metrics)
+            .record(1);
         self.count_queue(-1);
     }
 
@@ -411,7 +423,8 @@ impl PhysicalQueue {
     }
 
     fn spawn(&self, job: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.spawn(scope::background(self.caller.clone(), job));
+        self.tasks
+            .spawn(scope::background(self.caller.clone(), job));
     }
 
     fn draining_backlog(&self) -> Option<Arc<BacklogManager>> {
@@ -437,7 +450,9 @@ impl PhysicalQueue {
         let update = self.backlog.update_scale_state(Some(state));
         match timeout(IO_TIMEOUT, update).await {
             Ok(result) => Ok(result?),
-            Err(_) => Err(Error::deadline_exceeded("timeout while writing scale state")),
+            Err(_) => Err(Error::deadline_exceeded(
+                "timeout while writing scale state",
+            )),
         }
     }
 
@@ -724,7 +739,11 @@ impl PhysicalQueue {
             worker_queue: self.parts.queue.partition.rpc_name(),
         };
         let deadline = Some(Instant::now() + IO_TIMEOUT);
-        self.parts.services.history.unbind_session(request, deadline).await
+        self.parts
+            .services
+            .history
+            .unbind_session(request, deadline)
+            .await
     }
 
     /// Counts a task with a priority key, or with 0 if that is not known.
@@ -1060,7 +1079,10 @@ impl PhysicalQueue {
                 stop,
             });
         }
-        tracing::info!(queue = self.parts.queue.persistence_name(), "draining other tables");
+        tracing::info!(
+            queue = self.parts.queue.persistence_name(),
+            "draining other tables"
+        );
         backlog.start();
     }
 
@@ -1078,7 +1100,10 @@ impl PhysicalQueue {
         backlog.final_deletion().await;
         backlog.stop().await;
         stop.cancel();
-        tracing::info!(queue = self.parts.queue.persistence_name(), "drained other tables");
+        tracing::info!(
+            queue = self.parts.queue.persistence_name(),
+            "drained other tables"
+        );
     }
 
     /// The scale state is in the metadata of the queue, which each kind of table has its own of.

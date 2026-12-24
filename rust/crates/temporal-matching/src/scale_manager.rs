@@ -339,7 +339,11 @@ impl Worker {
         }
 
         let cooldown = NANOS_PER_SECOND as f32 / settings.max_rate;
-        let cooldown = if cooldown.is_finite() { cooldown as i64 } else { 0 };
+        let cooldown = if cooldown.is_finite() {
+            cooldown as i64
+        } else {
+            0
+        };
         self.next_decision = Some(self.parts.now().saturating_add(cooldown));
 
         if target == 0 {
@@ -392,7 +396,9 @@ impl Worker {
         let previous = info_of(self.state.as_ref(), settings);
         self.state = state;
         let info = info_of(self.state.as_ref(), settings);
-        self.shared.current_write.store(info.write, Ordering::SeqCst);
+        self.shared
+            .current_write
+            .store(info.write, Ordering::SeqCst);
         self.parts
             .record_gauges(info.read, info.write, self.target());
         if info != previous {
@@ -408,7 +414,11 @@ impl Worker {
         if !settings.enabled || read == 0 {
             return;
         }
-        let Ok(versions) = self.host.deployment_data().map(|d| versions_to_describe(&d)) else {
+        let Ok(versions) = self
+            .host
+            .deployment_data()
+            .map(|d| versions_to_describe(&d))
+        else {
             return;
         };
         let mut new = self.state.clone().unwrap_or_default();

@@ -567,7 +567,10 @@ async fn get_ephemeral_data() {
             backlog_priority_levels: 10,
         }],
     };
-    assert_eq!(data.data.unwrap().partition, std::slice::from_ref(&expected));
+    assert_eq!(
+        data.data.unwrap().partition,
+        std::slice::from_ref(&expected)
+    );
 
     let empty = GetTaskQueueUserDataResponse::default();
     for request in [get(0, -1, false), get(0, data.version, false)] {

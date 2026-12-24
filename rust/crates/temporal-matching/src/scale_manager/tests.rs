@@ -537,7 +537,11 @@ async fn shadow_decisions_are_only_reported() {
     // The scaler always starts from the dynamic config.
     let calls = f.scaler.calls();
     assert_eq!(calls.len(), 3);
-    assert!(calls.iter().all(|c| c.target == 0 && c.private_state.is_none()));
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.target == 0 && c.private_state.is_none())
+    );
     // The only write gives up the control over the partitions.
     let expected = PartitionScaleState {
         max_target: 5,
@@ -552,7 +556,11 @@ async fn shadow_decisions_are_only_reported() {
     assert_eq!(f.numbers("partition_scale_write"), [5.0, 0.0, 0.0, 0.0]);
     let events = f.metrics.named("partition_scale_events");
     assert_eq!(events.len(), 3);
-    assert!(events.iter().all(|e| e.tags["scaler_shadow_mode"] == "true"));
+    assert!(
+        events
+            .iter()
+            .all(|e| e.tags["scaler_shadow_mode"] == "true")
+    );
 }
 
 /// The interval has no effect when decisions are applied.
@@ -885,7 +893,10 @@ async fn background() {
 
     manager.stop();
     manager.stopped().await;
-    assert_eq!(numbers(&metrics, "partition_scale_read").last(), Some(&-1.0));
+    assert_eq!(
+        numbers(&metrics, "partition_scale_read").last(),
+        Some(&-1.0)
+    );
     sleep(StdDuration::from_secs(600)).await;
     assert_eq!(scaler.calls().len(), 2);
 }

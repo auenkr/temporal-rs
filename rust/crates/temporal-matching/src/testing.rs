@@ -8,7 +8,9 @@ use temporal_common::clock::{Callback, RealTimeSource, Sleep, TimeSource, Timer}
 use temporal_common::go::Duration;
 use temporal_common::metrics::Handler;
 use temporal_dynamicconfig::Property;
-use temporal_namespace::{Lookup, Namespace, NamespacePage, NamespacePersistence, NamespaceRecord, Registry};
+use temporal_namespace::{
+    Lookup, Namespace, NamespacePage, NamespacePersistence, NamespaceRecord, Registry,
+};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::server::api::historyservice::v1::{
@@ -120,27 +122,51 @@ impl MatchingClient for NoCalls {
         panic!("unexpected {request:?}")
     }
 
-    async fn query_workflow(&self, request: QueryWorkflowRequest, _: Deadline) -> Result<QueryWorkflowResponse> {
+    async fn query_workflow(
+        &self,
+        request: QueryWorkflowRequest,
+        _: Deadline,
+    ) -> Result<QueryWorkflowResponse> {
         panic!("unexpected {request:?}")
     }
 
-    async fn dispatch_nexus_task(&self, request: DispatchNexusTaskRequest, _: Deadline) -> Result<DispatchNexusTaskResponse> {
+    async fn dispatch_nexus_task(
+        &self,
+        request: DispatchNexusTaskRequest,
+        _: Deadline,
+    ) -> Result<DispatchNexusTaskResponse> {
         panic!("unexpected {request:?}")
     }
 
-    async fn poll_workflow_task_queue(&self, request: PollWorkflowTaskQueueRequest, _: Deadline) -> Result<PollWorkflowTaskQueueResponse> {
+    async fn poll_workflow_task_queue(
+        &self,
+        request: PollWorkflowTaskQueueRequest,
+        _: Deadline,
+    ) -> Result<PollWorkflowTaskQueueResponse> {
         panic!("unexpected {request:?}")
     }
 
-    async fn poll_activity_task_queue(&self, request: PollActivityTaskQueueRequest, _: Deadline) -> Result<PollActivityTaskQueueResponse> {
+    async fn poll_activity_task_queue(
+        &self,
+        request: PollActivityTaskQueueRequest,
+        _: Deadline,
+    ) -> Result<PollActivityTaskQueueResponse> {
         panic!("unexpected {request:?}")
     }
 
-    async fn poll_nexus_task_queue(&self, request: PollNexusTaskQueueRequest, _: Deadline) -> Result<PollNexusTaskQueueResponse> {
+    async fn poll_nexus_task_queue(
+        &self,
+        request: PollNexusTaskQueueRequest,
+        _: Deadline,
+    ) -> Result<PollNexusTaskQueueResponse> {
         panic!("unexpected {request:?}")
     }
 
-    async fn describe_task_queue_partition(&self, request: DescribeTaskQueuePartitionRequest, _: Deadline) -> Result<DescribeTaskQueuePartitionResponse> {
+    async fn describe_task_queue_partition(
+        &self,
+        request: DescribeTaskQueuePartitionRequest,
+        _: Deadline,
+    ) -> Result<DescribeTaskQueuePartitionResponse> {
         panic!("unexpected {request:?}")
     }
 }

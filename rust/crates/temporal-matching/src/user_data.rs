@@ -689,7 +689,10 @@ impl UserDataManager {
         let client = &self.parts.client;
         match client.get_task_queue_user_data(request, deadline).await {
             Ok(response)
-                if response.user_data.as_ref().is_some_and(|data| data.version >= version) =>
+                if response
+                    .user_data
+                    .as_ref()
+                    .is_some_and(|data| data.version >= version) =>
             {
                 Ok(())
             }

@@ -9,7 +9,9 @@ use temporal_dynamicconfig::{Collection, MemoryClient, keys};
 use temporal_namespace::Namespace;
 use temporal_proto::temporal::api::common::v1::Priority;
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentOptions;
-use temporal_proto::temporal::api::enums::v1::{WorkerDeploymentVersionStatus, WorkerVersioningMode};
+use temporal_proto::temporal::api::enums::v1::{
+    WorkerDeploymentVersionStatus, WorkerVersioningMode,
+};
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersionData;
 use temporal_proto::temporal::server::api::persistence::v1::{
     TaskQueueTypeUserData, TaskQueueUserData, VersionedTaskQueueUserData, WorkerDeploymentData,
@@ -151,7 +153,10 @@ impl Setup {
             deployments: Arc::new(NoCalls),
             time: TokioTime::started_now(),
         };
-        set!(setup, MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO = 1.2);
+        set!(
+            setup,
+            MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO = 1.2
+        );
         setup
     }
 
@@ -462,7 +467,9 @@ async fn starts_and_stops(is_fair: bool) {
 async fn writes_nothing_after_the_stop(is_fair: bool) {
     // In a cluster where the namespace is passive.
     let partition = task_queue("passive", TaskQueueType::Workflow).root_partition();
-    let f = Setup::with(is_fair, QueueKey::unversioned(partition)).start().await;
+    let f = Setup::with(is_fair, QueueKey::unversioned(partition))
+        .start()
+        .await;
     f.queue.spool_task(TaskInfo::default()).await.unwrap();
     f.stop().await;
     assert!(f.queue.spool_task(TaskInfo::default()).await.is_err());
@@ -480,7 +487,10 @@ async fn updates_when_idle(is_fair: bool) {
         target: 3,
         ..Default::default()
     };
-    f.queue.update_scale_state(state.clone(), false).await.unwrap();
+    f.queue
+        .update_scale_state(state.clone(), false)
+        .await
+        .unwrap();
     assert_eq!(f.store.queue(&f.name()).updates, updates);
     sleep(StdDuration::from_secs(2)).await;
     assert_eq!(f.unloads(), [UnloadCause::Idle]);
@@ -492,7 +502,10 @@ async fn updates_when_idle(is_fair: bool) {
 
 async fn does_not_update_without_the_lease(is_fair: bool) {
     let setup = Setup::new(is_fair);
-    set!(setup, MATCHING_UPDATE_ACK_INTERVAL = Duration::from_millis(100));
+    set!(
+        setup,
+        MATCHING_UPDATE_ACK_INTERVAL = Duration::from_millis(100)
+    );
     let f = setup.start().await;
     sleep(StdDuration::from_secs(1)).await;
     assert!(f.queue.draining_backlog().is_none());
@@ -682,7 +695,10 @@ async fn poller_scaling_ratio() {
         (1.0, rates(110.0, 100.0), UP_RATIO),
     ] {
         let setup = Setup::new(false);
-        set!(setup, MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO = ratio);
+        set!(
+            setup,
+            MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO = ratio
+        );
         check_decision(&setup.build(), NONE, NEW_TASK, stats, want).await;
     }
 }
@@ -707,7 +723,10 @@ async fn poller_scaling_is_limited() {
 #[tokio::test(start_paused = true)]
 async fn poller_scaling_without_metrics() {
     let setup = Setup::new(false);
-    set!(setup, MATCHING_ENABLE_POLLER_SCALING_DECISION_METRICS = false);
+    set!(
+        setup,
+        MATCHING_ENABLE_POLLER_SCALING_DECISION_METRICS = false
+    );
     let f = setup.build();
     let long = StdDuration::from_secs(6);
     assert_eq!(f.decide(long, NEW_TASK, backlog(0, 0)).await, Some(-1));
@@ -723,16 +742,37 @@ async fn poller_scaling_with_local_signals() {
     };
     let backlog_task = |age| (TaskSource::DbBacklog, age);
     for (is_enabled, task, [added, matched], stats, want) in [
-        (true, backlog_task(millis(500)), [0, 0], rates(0.0, 0.0), UP_DELAY),
-        (true, (TaskSource::History, millis(50)), [0, 0], rates(10.0, 100.0), None),
+        (
+            true,
+            backlog_task(millis(500)),
+            [0, 0],
+            rates(0.0, 0.0),
+            UP_DELAY,
+        ),
+        (
+            true,
+            (TaskSource::History, millis(50)),
+            [0, 0],
+            rates(10.0, 100.0),
+            None,
+        ),
         (true, NEW_TASK, [300, 100], rates(1.0, 100.0), UP_RATIO),
         (true, NEW_TASK, [100, 0], rates(10.0, 100.0), UP_RATIO),
         (true, NEW_TASK, [0, 0], rates(100.0, 10.0), None),
-        (true, backlog_task(millis(500)), [0, 0], limited, HOLD_LIMITED),
+        (
+            true,
+            backlog_task(millis(500)),
+            [0, 0],
+            limited,
+            HOLD_LIMITED,
+        ),
         (false, backlog_task(MINUTE), [0, 0], backlog(0, 0), None),
     ] {
         let setup = Setup::new(false);
-        set!(setup, MATCHING_USE_SIGNALS_V2_FOR_POLLER_SCALING = is_enabled);
+        set!(
+            setup,
+            MATCHING_USE_SIGNALS_V2_FOR_POLLER_SCALING = is_enabled
+        );
         let f = setup.build();
         f.queue.count_n(0, added, |rates| &mut rates.added);
         f.queue.count_n(0, matched, |rates| &mut rates.sync_matched);
@@ -857,7 +897,10 @@ impl Versioned {
     }
 
     fn is_monitored(&self) -> bool {
-        self.fixture.queue.has_version_monitor.load(Ordering::SeqCst)
+        self.fixture
+            .queue
+            .has_version_monitor
+            .load(Ordering::SeqCst)
     }
 }
 
@@ -891,7 +934,9 @@ async fn registered_version_is_missing() {
     assert_eq!(missing(), 0);
     sleep(MINUTE + StdDuration::from_secs(2)).await;
     assert_eq!(missing(), 2);
-    v.fixture.user_data.send_replace(with_versions(&["build-1"]));
+    v.fixture
+        .user_data
+        .send_replace(with_versions(&["build-1"]));
     sleep(MINUTE).await;
     assert_eq!(missing(), 2);
     assert!(!v.is_monitored());
@@ -923,8 +968,14 @@ async fn registration_when_the_partition_is_unloaded() {
 #[tokio::test(start_paused = true)]
 async fn version_limit() {
     let limit_metrics = |v: &Versioned| {
-        let metrics = v.fixture.node_metrics.named("worker_deployment_limit_exceeded");
-        metrics.into_iter().map(|r| (r.value, r.tags)).collect::<Vec<_>>()
+        let metrics = v
+            .fixture
+            .node_metrics
+            .named("worker_deployment_limit_exceeded");
+        metrics
+            .into_iter()
+            .map(|r| (r.value, r.tags))
+            .collect::<Vec<_>>()
     };
     let v = Versioned::new(None);
     v.fixture.user_data.send_replace(with_versions(&["old"]));
@@ -938,14 +989,22 @@ async fn version_limit() {
     assert!(limit_metrics(&v).is_empty());
 
     let v = Versioned::new(None);
-    v.fixture.user_data.send_replace(with_versions(&["old", "other"]));
+    v.fixture
+        .user_data
+        .send_replace(with_versions(&["old", "other"]));
     let error = v.register(&self::call()).await.unwrap_err();
     let ErrorKind::ResourceExhausted(detail) = error.kind() else {
         panic!("unexpected {error:?}");
     };
-    assert_eq!(detail.cause(), ResourceExhaustedCause::WorkerDeploymentLimits);
+    assert_eq!(
+        detail.cause(),
+        ResourceExhaustedCause::WorkerDeploymentLimits
+    );
     assert_eq!(v.calls(), 0);
-    let tags = [("namespace", "active"), ("limit_type", "versions_per_task_queue")];
+    let tags = [
+        ("namespace", "active"),
+        ("limit_type", "versions_per_task_queue"),
+    ];
     let tags = tags.map(|(key, value)| (key.to_owned(), value.to_owned()));
     let want = (RecordedValue::Counter(1), tags.into());
     assert_eq!(limit_metrics(&v), [want]);

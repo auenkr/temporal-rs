@@ -20,10 +20,9 @@ use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
-    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest,
-    PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
-    PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
-    QueryWorkflowRequest,
+    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, PollActivityTaskQueueRequest,
+    PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
+    PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, QueryWorkflowRequest,
 };
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskForwardInfo;
@@ -57,7 +56,8 @@ pub(crate) struct TestClient {
     add_workflow_task: Option<Handler<AddWorkflowTaskRequest, Added>>,
     add_activity_task: Option<Handler<AddActivityTaskRequest, Added>>,
     query: Option<Handler<QueryWorkflowRequest, Result<QueryWorkflowResponse>>>,
-    pub(crate) poll: Option<Handler<PollWorkflowTaskQueueRequest, Result<PollWorkflowTaskQueueResponse>>>,
+    pub(crate) poll:
+        Option<Handler<PollWorkflowTaskQueueRequest, Result<PollWorkflowTaskQueueResponse>>>,
 }
 
 #[async_trait]
