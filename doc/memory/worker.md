@@ -301,3 +301,7 @@ client follows continuations.
 Keep this off the shared namespace worker. Version creation and registration,
 routing, version summaries, asynchronous propagation and the version workflow
 are still missing. The isolated eval exercises an empty deployment only.
+
+The four-run manager handoff passed in Actions 51581273578. The extended case
+starts on Rust, decodes the initial memo with Go and sends force-continue-as-new
+with a manager override. Go must see that state before the original update sequence.

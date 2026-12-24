@@ -345,7 +345,7 @@ func TestScheduleTakeover(t *testing.T) {
 
 	t.Run("deployment-manager", func(t *testing.T) {
 		const deploymentID = "deployment-takeover"
-		next(startGo)
+		next(rust)
 		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: deploymentID, TaskQueue: queue},
 			workerdeployment.WorkerDeploymentWorkflowType, &deploymentspb.WorkerDeploymentWorkflowArgs{
 				NamespaceName: env.Namespace, NamespaceId: namespaceID, DeploymentName: "takeover",
@@ -385,6 +385,38 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		firstRunID := run.GetRunID()
 		original := describe()
+		details, err := cli.DescribeWorkflowExecution(ctx, deploymentID, firstRunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memo, err := workerdeployment.DecodeWorkerDeploymentMemo(details.WorkflowExecutionInfo.Memo)
+		if err != nil || memo.DeploymentName != "takeover" || !proto.Equal(memo.CreateTime, original.CreateTime) ||
+			!proto.Equal(memo.RoutingConfig, original.RoutingConfig) || memo.RoutingConfig.GetCurrentVersion() != "__unversioned__" {
+			t.Fatalf("Go cannot read the initial Rust deployment memo: %v, %v", memo, err)
+		}
+		override := proto.Clone(original).(*deploymentspb.WorkerDeploymentLocalState)
+		override.ManagerIdentity = "bootstrap"
+		if err := cli.SignalWorkflow(ctx, deploymentID, firstRunID, workerdeployment.ForceCANSignalName,
+			&deploymentspb.ForceCANDeploymentSignalArgs{OverrideState: override}); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; {
+			current, err := cli.DescribeWorkflowExecution(ctx, deploymentID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.WorkflowExecutionInfo.Execution.RunId != firstRunID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("deployment did not continue as new")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		next(startGo)
+		if !proto.Equal(override, describe()) {
+			t.Fatal("Go lost the Rust force-continue state override")
+		}
 		next(rustKilled)
 		var request deploymentspb.CreateRequestIDQueryResponse
 		query(workerdeployment.QueryCreateRequestID, &request)
@@ -458,7 +490,7 @@ func TestScheduleTakeover(t *testing.T) {
 					runID = continued.NewExecutionRunId
 				}
 			}
-			want := []string{rustScheduler, rustScheduler, goScheduler, rustScheduler}
+			want := []string{rustScheduler, rustScheduler, rustScheduler, goScheduler, rustScheduler}
 			if count >= len(want) || owner != want[count] {
 				t.Fatalf("unexpected worker %q on deployment run %d", owner, count)
 			}
@@ -478,8 +510,8 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			count++
 		}
-		if count != 4 {
-			t.Fatalf("got %d deployment runs, want 4", count)
+		if count != 5 {
+			t.Fatalf("got %d deployment runs, want 5", count)
 		}
 	})
 }
