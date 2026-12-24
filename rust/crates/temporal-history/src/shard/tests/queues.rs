@@ -30,13 +30,15 @@ impl Executor for Attempts {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn transfer_retries_then_checkpoints_and_releases_shard() {
+mod restart;
+
+async fn queue_host(store: Arc<FakeStore>, executor: Arc<dyn Executor>) -> (Host, Arc<FifoScheduler<dyn Executable>>) {
     let (writer, throttle) = queue_dependencies().await;
     let workers = Arc::new(FifoScheduler::<dyn Executable>::new(8, Property::fixed(1)));
     workers.start();
-    let executor = Arc::new(Attempts::default());
-    let host = Host::with(FakeStore::new(), |services| {
+    let host = Host::with(store, |services| {
+        services.config.shard_update_min_tasks_completed = Property::fixed(1);
+        services.config.shard_update_min_interval = Property::fixed(Duration::ZERO);
         let ctx = Arc::new(QueueContext {
             executor: executor.clone(),
             scheduler: workers.clone(),
@@ -77,6 +79,13 @@ async fn transfer_retries_then_checkpoints_and_releases_shard() {
         }));
     })
     .await;
+    (host, workers)
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_retries_then_checkpoints_and_releases_shard() {
+    let executor = Arc::new(Attempts::default());
+    let (host, workers) = queue_host(FakeStore::new(), executor.clone()).await;
     let shard = host.start_shard("queue-owner");
     acquired(&shard).await;
     shard

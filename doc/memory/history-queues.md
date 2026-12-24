@@ -46,3 +46,10 @@ Remaining work includes concrete category executors, host construction in the se
 binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
 mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
 after each batch. Replication and in-memory timers need their own paths.
+
+The queue-checkpoints workflow runs three Rust processes with an in-memory shard store.
+Only the serialized shard and transfer rows cross process boundaries. Go decodes them,
+checks IsTaskAcked, converts the queue state and reserializes the tasks between owners.
+The first owner leaves the second delivery pending. Its replacement must run only that
+task. The last owner must execute neither. This exercises codecs and process restart,
+without a database driver, a live lease race or a real Matching dispatch.

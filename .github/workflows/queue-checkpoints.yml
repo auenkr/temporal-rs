@@ -1,0 +1,41 @@
+name: History queue checkpoints
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, worker/m2-checkpoints]
+    paths:
+      - .github/workflows/queue-checkpoints.yml
+      - evals/internal/historyqueues/**
+      - rust/crates/temporal-history/src/queues/**
+      - rust/crates/temporal-history/src/shard/**
+      - go
+
+permissions:
+  contents: read
+
+jobs:
+  restart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - name: Restart across Rust owners with Go decoding and rewriting every checkpoint
+        run: |
+          export QUEUE_ROWS="$RUNNER_TEMP/queue-rows"
+          mkdir "$QUEUE_ROWS"
+          for owner in initial replacement settled; do
+            export QUEUE_OWNER="$owner"
+            (cd rust && cargo test --locked -p temporal-history --lib shard::tests::queues::restart::checkpoint_owner -- --exact --ignored --nocapture)
+            (cd evals && go test -count=1 -v ./internal/historyqueues -run '^TestRestartRows$')
+          done
