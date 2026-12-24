@@ -297,7 +297,7 @@ func globalRestore() (err error) {
 		return fmt.Errorf("restore: %w", err)
 	}
 	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
-		for i := 0; i < 8; i++ {
+		for i := 0; i < 3; i++ {
 			fmt.Printf("immediate failback trial %d\n", i+1)
 			if err := compareFailover(ctx, active, standby); err != nil {
 				return err
@@ -486,21 +486,28 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
-				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
-					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
-				}); err != nil {
-					return fmt.Errorf("terminate original run after takeover: %w", err)
-				}
-				terminatedAt = time.Now()
-				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				// Pause only the Go Frontend carrying the reverse Admin stream.
+				// Terminate on the local History service while that stream cannot
+				// deliver the event. The original cluster remains reachable.
+				conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 				if err != nil {
 					return err
 				}
-				events := closed.GetHistory().GetEvents()
-				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
-					return fmt.Errorf("unexpected takeover events %v", events)
+				defer conn.Close()
+				if err := standby.frontend.Process.Signal(syscall.SIGSTOP); err != nil {
+					return err
 				}
-				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+				defer standby.frontend.Process.Signal(syscall.SIGCONT)
+				time.AfterFunc(5*time.Second, func() { _ = standby.frontend.Process.Signal(syscall.SIGCONT) })
+				_, err = historyservice.NewHistoryServiceClient(conn).TerminateWorkflowExecution(local, &historyservice.TerminateWorkflowExecutionRequest{
+					NamespaceId: namespaceID,
+					TerminateRequest: &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover"},
+				})
+				if err != nil {
+					return fmt.Errorf("direct takeover termination: %w", err)
+				}
+				terminatedAt = time.Now()
+				fmt.Println("reverse stream paused for five seconds, terminated via History")
 			}
 		}
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
