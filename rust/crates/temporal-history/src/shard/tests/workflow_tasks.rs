@@ -476,3 +476,81 @@ async fn failed_workflow_is_retried() {
     assert!(!failed.new_execution_run_id.is_empty());
     assert_ne!(failed.new_execution_run_id, run.execution.run_id);
 }
+
+#[tokio::test(start_paused = true)]
+async fn upsert_stores_sql_fields_and_replays_aliases() {
+    use temporal_proto::temporal::api::command::v1::UpsertWorkflowSearchAttributesCommandAttributes;
+    use temporal_proto::temporal::api::common::v1::SearchAttributes;
+    use temporal_searchattribute::{encode_keyword, testing::TestMapper};
+
+    let mut run = Run::start(None).await;
+    let translator = temporal_validation::search_attributes::testing::translator(TestMapper {
+        namespace: "local".into(),
+        with_custom_schedule_id: false,
+    });
+    let search = crate::engine::HistorySearchAttributes::new(
+        &Collection::new(Arc::new(temporal_dynamicconfig::StaticClient::default())),
+        translator,
+        temporal_common::metrics::Handler::noop(),
+    );
+    run.api = run.api.with_search_attributes(Arc::new(search));
+    let upsert = |name: &str| {
+        let fields = [(name.to_owned(), encode_keyword("blue"))];
+        let attr = UpsertWorkflowSearchAttributesCommandAttributes {
+            search_attributes: Some(SearchAttributes {
+                indexed_fields: fields.into(),
+            }),
+        };
+        command(
+            CommandType::UpsertWorkflowSearchAttributes,
+            Attributes::UpsertWorkflowSearchAttributesCommandAttributes(attr),
+        )
+    };
+    let (_, token) = run.poll().await;
+    run.commands(&token, vec![upsert("AliasForKeyword01")])
+        .await
+        .unwrap();
+    let stored = run.describe(false, &run.execution.run_id).await.unwrap();
+    let state = stored.database_mutable_state.unwrap();
+    let fields = state.execution_info.unwrap().search_attributes;
+    assert_eq!(fields["Keyword01"], encode_keyword("blue"));
+    assert!(!fields.contains_key("AliasForKeyword01"));
+    let request = api::GetWorkflowExecutionHistoryReverseRequest {
+        namespace_id: LOCAL_NS.into(),
+        request: Some(frontend::GetWorkflowExecutionHistoryReverseRequest {
+            execution: Some(run.execution.clone()),
+            maximum_page_size: 100,
+            ..Default::default()
+        }),
+    };
+    let page = Box::pin(run.api.get_workflow_execution_history_reverse(request))
+        .await
+        .unwrap();
+    let events = page.response.unwrap().history.unwrap().events;
+    let Some(EventAttributes::UpsertWorkflowSearchAttributesEventAttributes(attr)) =
+        &events[0].attributes
+    else {
+        panic!("missing upsert")
+    };
+    let fields = &attr.search_attributes.as_ref().unwrap().indexed_fields;
+    assert_eq!(fields["AliasForKeyword01"], encode_keyword("blue"));
+    assert!(!fields.contains_key("Keyword01"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mutable_state_poll_reserves_the_callers_last_second() {
+    let run = Run::start(None).await;
+    let request = api::GetMutableStateRequest {
+        namespace_id: LOCAL_NS.into(),
+        execution: Some(run.execution.clone()),
+        expected_next_event_id: 3,
+        ..Default::default()
+    };
+    let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(500);
+    let poll = run.api.get_mutable_state(request, Some(deadline));
+    let state = tokio::time::timeout(std::time::Duration::from_millis(100), poll)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.next_event_id, 3);
+}

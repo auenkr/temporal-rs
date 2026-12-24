@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use temporal_common::error::ServiceError;
 use temporal_namespace::cluster::{ClusterCallbackId, Metadata};
+use temporal_proto::temporal::api::operatorservice::v1::operator_service_server::OperatorService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService;
 
 use crate::{
@@ -21,6 +22,9 @@ pub trait Bean: Send + Sync {
 
     /// The frontend of this cluster.
     fn frontend(&self) -> Arc<dyn WorkflowService>;
+
+    /// The operator service of this cluster.
+    fn operator(&self) -> Arc<dyn OperatorService>;
 
     /// The admin service of a cluster. That can be this one.
     fn admin(&self, cluster: &str) -> Result<Arc<dyn AdminClient>, ServiceError>;
@@ -41,6 +45,7 @@ pub struct ClientBean {
     matching: Mutex<Option<Arc<dyn MatchingClient>>>,
     frontend: FrontendClient,
     admin: Arc<dyn AdminClient>,
+    operator: Arc<dyn OperatorService>,
     remote: Arc<Remote>,
 }
 
@@ -74,6 +79,7 @@ impl ClientBean {
             matching: Mutex::default(),
             frontend: factory.local_frontend(Timeouts::FRONTEND),
             admin: factory.local_admin(Timeouts::ADMIN),
+            operator: factory.local_operator(Timeouts::OPERATOR),
             factory,
             clusters,
             callback,
@@ -129,6 +135,10 @@ impl Bean for ClientBean {
 
     fn frontend(&self) -> Arc<dyn WorkflowService> {
         self.frontend.client.clone()
+    }
+
+    fn operator(&self) -> Arc<dyn OperatorService> {
+        self.operator.clone()
     }
 
     fn admin(&self, cluster: &str) -> Result<Arc<dyn AdminClient>, ServiceError> {

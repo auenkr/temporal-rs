@@ -23,7 +23,7 @@ use temporal_proto::temporal::api::command::v1::{
     RecordMarkerCommandAttributes, RequestCancelActivityTaskCommandAttributes,
     RequestCancelExternalWorkflowExecutionCommandAttributes, ScheduleActivityTaskCommandAttributes,
     SignalExternalWorkflowExecutionCommandAttributes, StartChildWorkflowExecutionCommandAttributes,
-    StartTimerCommandAttributes,
+    StartTimerCommandAttributes, UpsertWorkflowSearchAttributesCommandAttributes,
 };
 use temporal_proto::temporal::api::common::v1::{Memo, Payloads, RetryPolicy};
 use temporal_proto::temporal::api::enums::v1::{
@@ -247,6 +247,7 @@ pub(super) fn validate_sequence(commands: &[Command]) -> Result<()> {
 }
 
 pub(super) struct Commands<'a> {
+    pub search: Option<&'a HistorySearchAttributes>,
     pub shard: &'a dyn ShardContext,
     pub limits: &'a Limits,
     pub state: &'a mut MutableState,
@@ -345,6 +346,10 @@ impl Commands<'_> {
                 Type::ProtocolMessage,
                 Some(Attributes::ProtocolMessageCommandAttributes(command)),
             ) => self.protocol_message(&command).await.map(|()| None),
+            (
+                Type::UpsertWorkflowSearchAttributes,
+                Some(Attributes::UpsertWorkflowSearchAttributesCommandAttributes(command)),
+            ) => self.upsert_search_attributes(command).await.map(Some),
             (kind, _) => Err(missing_attributes(kind, self.buffered)),
         }
     }
@@ -447,6 +452,70 @@ impl Commands<'_> {
             "RecordMarkerCommandAttributes.Details exceeds size limit.",
         )?;
         let event = self.state.add_marker_recorded(self.completed, command)?;
+        Ok(event.event_id)
+    }
+
+    async fn upsert_search_attributes(
+        &mut self,
+        mut command: UpsertWorkflowSearchAttributesCommandAttributes,
+    ) -> Step<i64> {
+        use temporal_proto::temporal::api::common::v1::SearchAttributes;
+        let cause = Cause::BadSearchAttributes;
+        let Some(attributes) = &command.search_attributes else {
+            return Err(fail(
+                cause,
+                "SearchAttributes is not set on UpsertWorkflowSearchAttributesCommand.",
+            ));
+        };
+        if attributes.indexed_fields.is_empty() {
+            return Err(fail(
+                cause,
+                "IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.",
+            ));
+        }
+        let search = self
+            .search
+            .ok_or(Error::NotPorted("search attribute provider not configured"))?;
+        let namespace = self.state.namespace().name();
+        let fields = temporal_searchattribute::unalias_fields(
+            search.translator.mappers.as_ref(),
+            command.search_attributes.take(),
+            namespace,
+        )
+        .await;
+        command.search_attributes = check(cause, fields)?;
+        let attributes = command
+            .search_attributes
+            .as_ref()
+            .expect("unalias preserves presence");
+        check(
+            cause,
+            search.validator.validate(Some(attributes), namespace).await,
+        )?;
+        self.limits.payload(
+            cause,
+            attributes
+                .indexed_fields
+                .iter()
+                .map(|(key, value)| key.len() + value.data.len())
+                .sum(),
+            "UpsertWorkflowSearchAttributesCommandAttributes exceeds size limit.",
+        )?;
+        let mut merged = self.state.execution_info().search_attributes.clone();
+        temporal_common::payload::merge(&mut merged, attributes.indexed_fields.clone());
+        let merged = SearchAttributes {
+            indexed_fields: merged,
+        };
+        if let Err(error) = search
+            .validator
+            .validate_size(Some(&merged), namespace)
+            .await
+        {
+            return Err(terminate(cause, error.message()));
+        }
+        let event = self
+            .state
+            .add_upsert_search_attributes(self.completed, command)?;
         Ok(event.event_id)
     }
 
@@ -908,8 +977,10 @@ fn missing_attributes(kind: CommandType, buffered: bool) -> Stop {
             Cause::BadSignalWorkflowExecutionAttributes,
             "SignalExternalWorkflowExecution",
         ),
+        CommandType::UpsertWorkflowSearchAttributes => {
+            (Cause::BadSearchAttributes, "UpsertWorkflowSearchAttributes")
+        }
         CommandType::Unspecified
-        | CommandType::UpsertWorkflowSearchAttributes
         | CommandType::ScheduleNexusOperation
         | CommandType::RequestCancelNexusOperation => {
             return Error::NotPorted("workflow task command").into();

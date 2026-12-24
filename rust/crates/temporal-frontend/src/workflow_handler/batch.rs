@@ -53,8 +53,9 @@ fn targets(request: &StartBatchOperationRequest) -> Vec<Execution> {
         .collect()
 }
 
+/// The type of a batch, its name in the memo, the caller, what it is for, and the name of the field.
 #[allow(deprecated)]
-fn operation(
+pub(crate) fn operation(
     op: &Operation,
 ) -> (
     BatchOperationType,
@@ -411,16 +412,6 @@ fn batch_start(
             _ => {}
         }
     }
-    let attributes = SearchAttributes {
-        indexed_fields: [
-            (sadefs::BATCHER_USER.into(), encode_keyword(&identity)),
-            (
-                sadefs::TEMPORAL_NAMESPACE_DIVISION.into(),
-                encode_keyword("TemporalBatcher"),
-            ),
-        ]
-        .into(),
-    };
     let namespace = request.namespace.clone();
     let workflow_id = request.job_id.clone();
     let input = BatchOperationInput {
@@ -428,6 +419,32 @@ fn batch_start(
         batch_type: kind.into(),
         request: Some(request),
         ..Default::default()
+    };
+    let start = workflow(&input, "TemporalBatcher", identity, memo)?;
+    Ok(StartWorkflowExecutionRequest {
+        namespace,
+        workflow_id,
+        priority: Some(Default::default()),
+        ..start
+    })
+}
+
+/// The start of the workflow for a batch, without its namespace and ID.
+pub(crate) fn workflow(
+    input: &BatchOperationInput,
+    division: &str,
+    identity: String,
+    memo: Memo,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    let attributes = SearchAttributes {
+        indexed_fields: [
+            (sadefs::BATCHER_USER.into(), encode_keyword(&identity)),
+            (
+                sadefs::TEMPORAL_NAMESPACE_DIVISION.into(),
+                encode_keyword(division),
+            ),
+        ]
+        .into(),
     };
     let encoded = Payload {
         metadata: [
@@ -441,12 +458,10 @@ fn batch_start(
             ),
         ]
         .into(),
-        data: json::encode(&input)?.into(),
+        data: json::encode(input)?.into(),
         ..Default::default()
     };
     Ok(StartWorkflowExecutionRequest {
-        namespace,
-        workflow_id,
         workflow_type: Some(WorkflowType {
             name: "temporal-sys-batch-workflow-protobuf".into(),
         }),
@@ -463,7 +478,6 @@ fn batch_start(
         workflow_id_reuse_policy: WorkflowIdReusePolicy::RejectDuplicate.into(),
         memo: Some(memo),
         search_attributes: Some(attributes),
-        priority: Some(Default::default()),
         ..Default::default()
     })
 }

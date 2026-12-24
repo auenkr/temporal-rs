@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -105,6 +107,10 @@ func HistoryHandoff(original string) Scenario {
 			if err != nil {
 				return before, err
 			}
+			snapshot, err := pollRun(ctx, id, run, before)
+			if err != nil {
+				return before, err
+			}
 			if err := env.Cluster.SwapHistory(ctx, impl); err != nil {
 				return before, err
 			}
@@ -114,6 +120,13 @@ func HistoryHandoff(original string) Scenario {
 			}
 			if before.shard != after.shard || after.epoch <= before.epoch || before.next != after.next || !proto.Equal(before.root, after.root) {
 				return after, fmt.Errorf("invalid shard handoff %+v -> %+v", before, after)
+			}
+			reloaded, err := pollRun(ctx, id, run, after)
+			if err != nil {
+				return after, err
+			}
+			if !proto.Equal(snapshot, reloaded) {
+				return after, fmt.Errorf("poll changed across History takeover: %v -> %v", snapshot, reloaded)
 			}
 			return after, nil
 		}
@@ -173,8 +186,150 @@ func HistoryHandoff(original string) Scenario {
 				return err
 			}
 		}
-		return nil
+		return searchAttributeHandoff(ctx, env, id, original)
 	}}
+}
+
+// Each host writes an upsert. The next host must return it to a worker and
+// through both the public description and reverse history.
+func searchAttributeHandoff(ctx context.Context, env *Env, ns, original string) error {
+	w := resetWorkflow{env: env, namespaceID: ns, id: uuid.NewString(), queue: "upsert-" + uuid.NewString()}
+	run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: w.id, TaskQueue: w.queue}, "upsert")
+	if err != nil {
+		return err
+	}
+	const key = "TemporalChangeVersion"
+	service := env.Client.WorkflowService()
+	runID := run.GetRunID()
+	task, err := w.poll(ctx, runID)
+	if err != nil {
+		return err
+	}
+	for i, next := range []string{cluster.Go, original} {
+		want := fmt.Sprintf("handoff-%d", i+1)
+		payload, err := converter.GetDefaultDataConverter().ToPayload([]string{want})
+		if err != nil {
+			return err
+		}
+		attrs := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{key: payload}}
+		command := &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+			Attributes: &commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes{
+				UpsertWorkflowSearchAttributesCommandAttributes: &commandpb.UpsertWorkflowSearchAttributesCommandAttributes{SearchAttributes: attrs},
+			},
+		}
+		if _, err := service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: env.Namespace, TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{command},
+		}); err != nil {
+			return fmt.Errorf("upsert %s: %w", want, err)
+		}
+		if err := env.Cluster.SwapHistory(ctx, next); err != nil {
+			return err
+		}
+		var description *workflowservice.DescribeWorkflowExecutionResponse
+		if err := eventually(ctx, 15*time.Second, func() error {
+			description, err = env.Client.DescribeWorkflowExecution(ctx, w.id, runID)
+			return err
+		}); err != nil {
+			return err
+		}
+		check := func(source string, attrs *commonpb.SearchAttributes) error {
+			value := attrs.GetIndexedFields()[key]
+			var got []string
+			if value == nil || string(value.Metadata["type"]) != "KeywordList" || converter.GetDefaultDataConverter().FromPayload(value, &got) != nil || !slices.Equal(got, []string{want}) {
+				return fmt.Errorf("%s %s: want typed %s, got %v", next, source, want, value)
+			}
+			return nil
+		}
+		if err := check("describe", description.GetWorkflowExecutionInfo().GetSearchAttributes()); err != nil {
+			return err
+		}
+		reverse, err := service.GetWorkflowExecutionHistoryReverse(ctx, &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
+			Namespace: env.Namespace, Execution: w.execution(runID), MaximumPageSize: 100,
+		})
+		if err != nil {
+			return err
+		}
+		events := reverse.GetHistory().GetEvents()
+		if len(events) == 0 {
+			return fmt.Errorf("%s empty reverse history", next)
+		}
+		if err := check("reverse", events[0].GetUpsertWorkflowSearchAttributesEventAttributes().GetSearchAttributes()); err != nil {
+			return err
+		}
+		if err := w.signal(ctx, runID, want); err != nil {
+			return err
+		}
+		task, err = w.poll(ctx, runID)
+		if err != nil {
+			return err
+		}
+		var latest *commonpb.SearchAttributes
+		for _, event := range task.GetHistory().GetEvents() {
+			if upsert := event.GetUpsertWorkflowSearchAttributesEventAttributes(); upsert != nil {
+				latest = upsert.GetSearchAttributes()
+			}
+		}
+		if err := check("worker replay", latest); err != nil {
+			return err
+		}
+	}
+	_, err = service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace, TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			},
+		}},
+	})
+	return err
+}
+
+func pollRun(ctx context.Context, ns string, run client.WorkflowRun, row storedRun) (*historyservice.PollMutableStateResponse, error) {
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	h := historyservice.NewHistoryServiceClient(conn)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	request := &historyservice.PollMutableStateRequest{
+		NamespaceId: ns,
+		Execution:   &commonpb.WorkflowExecution{WorkflowId: run.GetID()},
+	}
+	state, err := h.PollMutableState(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("poll current run: %w", err)
+	}
+	if state.GetExecution().GetRunId() != run.GetRunID() || state.GetNextEventId() != row.next || len(state.GetCurrentBranchToken()) == 0 {
+		return nil, fmt.Errorf("poll disagrees with stored run %s next=%d: %v", run.GetRunID(), row.next, state)
+	}
+	histories := state.GetVersionHistories()
+	index := int(histories.GetCurrentVersionHistoryIndex())
+	if index < 0 || index >= len(histories.GetHistories()) {
+		return nil, fmt.Errorf("invalid poll histories %v", histories)
+	}
+	items := histories.GetHistories()[index].GetItems()
+	if len(items) == 0 {
+		return nil, fmt.Errorf("missing version history items")
+	}
+	request.Execution.RunId = run.GetRunID()
+	request.VersionHistoryItem = items[len(items)-1]
+	request.CurrentBranchToken = state.GetCurrentBranchToken()
+	request.ExpectedNextEventId = row.next - 1
+	if state.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+		// A closed run must return immediately even at the end of history.
+		request.ExpectedNextEventId = row.next
+	}
+	explicit, err := h.PollMutableState(ctx, request)
+	if err != nil {
+		return nil, fmt.Errorf("poll explicit run: %w", err)
+	}
+	if !proto.Equal(state, explicit) {
+		return nil, fmt.Errorf("current and explicit poll disagree: %v vs %v", state, explicit)
+	}
+	return state, nil
 }
 
 func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, impl string, row storedRun, want string) error {
@@ -184,14 +339,56 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 	}
 	defer conn.Close()
 	h := historyservice.NewHistoryServiceClient(conn)
-	if impl == cluster.Go {
-		host, err := h.DescribeHistoryHost(ctx, &historyservice.DescribeHistoryHostRequest{ShardId: row.shard})
+	for _, lookup := range []*historyservice.DescribeHistoryHostRequest{
+		{ShardId: row.shard},
+		{NamespaceId: ns, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID()}},
+	} {
+		host, err := h.DescribeHistoryHost(ctx, lookup)
 		if err != nil {
 			return err
 		}
-		if !slices.Contains(host.ShardIds, row.shard) {
-			return fmt.Errorf("Go host missing shard %d", row.shard)
+		if !slices.Contains(host.ShardIds, row.shard) || int(host.GetShardsNumber()) != len(host.ShardIds) || host.GetAddress() == "" {
+			return fmt.Errorf("%s invalid host for shard %d: %v", impl, row.shard, host)
 		}
+		cache := host.GetNamespaceCache()
+		if cache.GetItemsInCacheByIdCount() == 0 || cache.GetItemsInCacheByNameCount() == 0 {
+			return fmt.Errorf("%s empty namespace cache %v", impl, cache)
+		}
+	}
+	getShard := func() (int64, error) {
+		reply, err := h.GetShard(ctx, &historyservice.GetShardRequest{ShardId: row.shard})
+		if err != nil {
+			return 0, err
+		}
+		if reply.GetShardInfo().GetShardId() != row.shard {
+			return 0, fmt.Errorf("unexpected shard %v", reply.GetShardInfo())
+		}
+		return reply.GetShardInfo().GetRangeId(), nil
+	}
+	epoch, err := getShard()
+	if err != nil {
+		return err
+	}
+	if epoch != row.epoch {
+		return fmt.Errorf("%s GetShard range %d, stored %d", impl, epoch, row.epoch)
+	}
+	if _, err := h.CloseShard(ctx, &historyservice.CloseShardRequest{ShardId: row.shard}); err != nil {
+		return err
+	}
+	if err := eventually(ctx, 15*time.Second, func() error {
+		if _, err := pollRun(ctx, ns, run, row); err != nil {
+			return err
+		}
+		next, err := getShard()
+		if err != nil {
+			return err
+		}
+		if next <= epoch {
+			return fmt.Errorf("%s shard range did not advance after close: %d -> %d", impl, epoch, next)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	request := &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace:       namespace,

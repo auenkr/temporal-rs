@@ -246,6 +246,7 @@ impl WorkflowApi {
         if failure.is_none() {
             let limits = Limits::new(&self.dynamic, &namespace);
             let mut commands = Commands {
+                search: self.search.as_deref(),
                 shard: shard.as_ref(),
                 limits: &limits,
                 state: &mut *state,
@@ -438,9 +439,11 @@ impl WorkflowApi {
         // The worker that gets the task has just processed the previous one.
         started.sticky_execution_enabled = true;
         lease.release()?;
-        let history = History {
+        let mut history = History {
             events: super::tasks::read_history(shard.as_ref(), &started, true).await?,
         };
+        self.translate_events(&mut history.events, &namespace)
+            .await?;
         response.new_workflow_task = Some(poll_response(&key, &started, history));
         response.started_response = Some(started);
         Ok(response)
