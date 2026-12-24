@@ -153,6 +153,7 @@ macro_rules! workflow_methods {
 workflow_methods! {
     update_workflow_execution UpdateWorkflowExecutionRequest UpdateWorkflowExecutionResponse request.workflow_execution,
     poll_workflow_execution_update PollWorkflowExecutionUpdateRequest PollWorkflowExecutionUpdateResponse request.update_ref.workflow_execution,
+    describe_workflow_execution DescribeWorkflowExecutionRequest DescribeWorkflowExecutionResponse request.execution,
     signal_workflow_execution SignalWorkflowExecutionRequest SignalWorkflowExecutionResponse signal_request.workflow_execution,
     request_cancel_workflow_execution RequestCancelWorkflowExecutionRequest RequestCancelWorkflowExecutionResponse cancel_request.workflow_execution,
     get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,

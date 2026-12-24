@@ -85,7 +85,9 @@ impl Background {
             TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => {
                 api.process_timer(task).await?
             }
-            TaskKind::UserTimer { .. } => api.process_timer(task).await?,
+            TaskKind::UserTimer { .. } | TaskKind::WorkflowBackoff { .. } => {
+                api.process_timer(task).await?
+            }
             TaskKind::StartVisibility { .. }
             | TaskKind::UpsertVisibility
             | TaskKind::CloseVisibility { .. } => {

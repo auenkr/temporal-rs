@@ -261,6 +261,8 @@ pub enum Write {
         check_run_already_exists: bool,
     },
     Update(UpdateWorkflowMode),
+    /// Close the locked run and install its successor under one current-run CAS.
+    ContinueAsNew(Box<MutableState>),
 }
 
 impl Lease {
@@ -306,7 +308,27 @@ impl Lease {
                     })
                     .await?
             }
-            Write::Update(mode) => {
+            update => {
+                let (mode, next, next_events) = match update {
+                    Write::Update(mode) => (mode, None, Vec::new()),
+                    Write::ContinueAsNew(mut next) => {
+                        let old = state.workflow_key();
+                        let key = next.workflow_key();
+                        if old.namespace_id != key.namespace_id
+                            || old.workflow_id != key.workflow_id
+                            || old.run_id == key.run_id
+                            || key.run_id.is_empty()
+                            || state.is_running()
+                            || !next.is_running()
+                        {
+                            return Err(Error::internal("invalid workflow continuation"));
+                        }
+                        let (snapshot, events) =
+                            next.close_transaction_as_snapshot(policy, principal)?;
+                        (UpdateWorkflowMode::UpdateCurrent, Some(snapshot), events)
+                    }
+                    Write::Create { .. } => unreachable!(),
+                };
                 let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
                 shard
                     .update_workflow_execution(UpdateWorkflowExecutionRequest {
@@ -317,8 +339,8 @@ impl Lease {
                         check_run_already_exists: false,
                         update_workflow_mutation: mutation,
                         update_workflow_events: events,
-                        new_workflow_snapshot: None,
-                        new_workflow_events: Vec::new(),
+                        new_workflow_snapshot: next,
+                        new_workflow_events: next_events,
                     })
                     .await?
                     .updated

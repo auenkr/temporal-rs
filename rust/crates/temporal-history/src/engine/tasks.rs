@@ -209,13 +209,20 @@ impl WorkflowApi {
         let (state, updates) = super::updates::registry(&mut lease, shard.as_ref(), &events);
         let mut effects = WriteEffects::default();
         let mut messages = request.messages;
-        for command in &request.commands {
+        let mut write = Write::Update(UpdateWorkflowMode::UpdateCurrent);
+        for (index, command) in request.commands.iter().enumerate() {
         match &command.attributes {
         Some(Attributes::ProtocolMessageCommandAttributes(protocol)) => {
             let index = messages.iter().position(|m| m.id == protocol.message_id)
                 .ok_or_else(|| Error::invalid_argument("missing protocol message"))?;
             let message = messages.remove(index);
             super::updates::process(state, updates, &events, &mut effects, &message).await?;
+        }
+        Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(command)) if !buffered => {
+            if index + 1 != request.commands.len() {
+                return Err(Error::invalid_argument("ContinueAsNew must be the last command"));
+            }
+            write = super::continuation::prepare(shard.as_ref(), state, event.event_id, command.clone()).await?;
         }
         Some(Attributes::StartTimerCommandAttributes(timer)) => {
             state.add_timer_started(event.event_id, timer.clone())?;
@@ -252,7 +259,7 @@ impl WorkflowApi {
         lease
             .persist(
                 shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                write,
                 TransactionPolicy::Active,
                 None,
                 effects,
