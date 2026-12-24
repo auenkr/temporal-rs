@@ -1,11 +1,10 @@
 //! Build WorkflowService with routed history and matching clients and SQL visibility.
 use std::sync::Arc;
 
-use temporal_client::{ClientFactory, Factory, MatchingClient, Timeouts};
+use temporal_client::MatchingClient;
 use temporal_common::{clock::RealTimeSource, error::ServiceError, tqid};
 use temporal_dynamicconfig::keys;
 use temporal_frontend::workflow_handler::{MatchingRoutes, Services, Stores, WorkflowHandler};
-use temporal_namespace::Lookup;
 use temporal_namespace_store::SearchAttributes;
 use temporal_persistence_visibility::{
     ManagerConfig, ManagerParams, new_manager,
@@ -33,26 +32,8 @@ pub async fn workflow_handler(
 ) -> Result<WorkflowHandler, String> {
     let config = &shared.dynamic_config;
     let persistence = &shared.config.persistence;
-    let factory = ClientFactory {
-        rpc: shared.rpc.clone(),
-        monitor: shared.monitor.clone(),
-        metrics: shared.metrics.clone(),
-        config: config.clone(),
-        shards: persistence.num_history_shards,
-    };
-    let registry = shared.namespaces.clone();
-    let names = move |id: &str| {
-        registry
-            .cached(Lookup::Id(id))
-            .map(|ns| ns.name().to_owned())
-            .ok_or_else(|| ServiceError::namespace_not_found(id))
-    };
-    let history = factory
-        .history(Timeouts::HISTORY)
-        .map_err(|e| e.to_string())?;
-    let matching = factory
-        .matching(Arc::new(names), Timeouts::MATCHING)
-        .map_err(|e| e.to_string())?;
+    let history = shared.clients.history();
+    let matching = shared.matching().map_err(|e| e.to_string())?;
     let metadata = shared
         .persistence
         .cluster_metadata_manager()
