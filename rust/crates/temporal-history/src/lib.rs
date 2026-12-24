@@ -10,6 +10,8 @@ pub mod effect;
 pub mod error;
 pub mod events;
 pub mod history_builder;
+pub mod queues;
+pub mod scheduler;
 pub mod shard;
 pub mod tasks;
 pub mod time;

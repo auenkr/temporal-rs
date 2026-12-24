@@ -36,6 +36,7 @@ pub struct Shared {
     pub host: HostInfo,
     /// Connections to other services.
     pub rpc: Arc<Factory>,
+    pub clients: Arc<dyn temporal_client::Bean>,
     pub authorizer: Arc<dyn Authorizer>,
     pub claim_mapper: Arc<dyn ClaimMapper>,
     pub allow_no_auth: bool,
@@ -87,6 +88,16 @@ impl Shared {
             keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(&dynamic_config),
             &metrics,
         );
+        let rpc = Arc::new(rpc);
+        let factory = temporal_client::ClientFactory {
+            rpc: rpc.clone(),
+            monitor: monitor.clone(),
+            metrics: metrics.clone(),
+            config: dynamic_config.clone(),
+            shards: config.persistence.num_history_shards,
+        };
+        let clients = temporal_client::ClientBean::new(Arc::new(factory), cluster.clone())
+            .map_err(|e| e.to_string())?;
         let access = &process.access;
         Ok(Self {
             name,
@@ -99,12 +110,26 @@ impl Shared {
             namespaces,
             monitor,
             host,
-            rpc: Arc::new(rpc),
+            rpc,
+            clients: Arc::new(clients),
             authorizer: access.authorizer.clone(),
             claim_mapper: access.claim_mapper.clone(),
             allow_no_auth: access.allow_no_auth,
             channel,
         })
+    }
+
+    pub fn matching(
+        &self,
+    ) -> Result<Arc<dyn temporal_client::MatchingClient>, temporal_common::error::ServiceError>
+    {
+        let namespaces = self.namespaces.clone();
+        self.clients.matching(Arc::new(move |id| {
+            namespaces
+                .cached(temporal_namespace::Lookup::Id(id))
+                .map(|ns| ns.name().to_owned())
+                .ok_or_else(|| temporal_common::error::ServiceError::namespace_not_found(id))
+        }))
     }
 
     /// The `services.<name>.rpc` section.
@@ -125,6 +150,7 @@ impl Shared {
     }
 
     pub(super) async fn stop(&self) {
+        self.clients.close();
         self.namespaces.stop();
         self.cluster.stop();
         self.monitor.stop().await;
