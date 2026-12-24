@@ -61,7 +61,7 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 		proxy.ServeHTTP(w, r)
 	}))
 	g.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
-	g.TLS.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	g.TLS.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if g.wrongName.Load() {
 			g.rejections.Add(1)
 			return &wrong, nil
@@ -105,7 +105,7 @@ func (g *nexusTLSGateway) rejectWrongName(ctx context.Context, port int, ns stri
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode < 500 || g.calls.Load() != before || g.rejections.Load() == handshakes {
+	if err != nil || resp.StatusCode != http.StatusInternalServerError || g.calls.Load() != before || g.rejections.Load() == handshakes {
 		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v", resp.StatusCode, body, err)
 	}
 	fmt.Printf("rejected wrong Nexus server name: HTTP %d %q\n", resp.StatusCode, body)

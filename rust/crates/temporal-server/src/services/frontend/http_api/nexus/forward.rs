@@ -18,6 +18,17 @@ fn forwarding_failed() -> Error {
     )
 }
 
+// Once a destination has been selected, the Nexus HTTP library hides
+// transport errors, including certificate details, behind an untyped 500.
+fn transport_failure() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [("content-type", "application/json")],
+        r#"{"message":"internal server error"}"#,
+    )
+        .into_response()
+}
+
 fn strip_transport_headers(headers: &mut HeaderMap) {
     let extra: Vec<_> = headers
         .get_all("connection")
@@ -103,14 +114,17 @@ impl Call<'_> {
                 .map_err(|_| internal())?,
         );
         if let Some(tls) = tls {
-            return tokio::time::timeout(
+            return Ok(match tokio::time::timeout(
                 Duration::from_secs(60),
                 forward_tls(tls, &authority, &path, headers, self.body.clone()),
             )
             .await
-            .map_err(|_| forwarding_failed())?;
+            {
+                Ok(Ok(response)) => response,
+                _ => transport_failure(),
+            });
         }
-        let mut remote = self
+        let Ok(mut remote) = self
             .gateway
             .forwarding
             .post(format!("http://{authority}{path}"))
@@ -118,7 +132,9 @@ impl Call<'_> {
             .body(self.body.clone())
             .send()
             .await
-            .map_err(|_| forwarding_failed())?;
+        else {
+            return Ok(transport_failure());
+        };
         let mut headers = std::mem::take(remote.headers_mut());
         strip_transport_headers(&mut headers);
         let mut body = Vec::new();
