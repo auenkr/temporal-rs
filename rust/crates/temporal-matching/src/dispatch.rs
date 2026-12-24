@@ -3,7 +3,6 @@ use crate::call::CallContext;
 use crate::engine::{Engine, Manager, partition_tags};
 use crate::error::{Error, ErrorKind, Result};
 use crate::fc_manager::send_hints;
-use crate::lock;
 use crate::matcher_data::{PollMatch, SyncMatchOutcome};
 use crate::poll::{PollMetadata, StartedTask};
 use crate::task::{DropReason, Payload, Task, reprocess_error};
@@ -45,14 +44,6 @@ fn goes_to_backlog(error: &Error) -> bool {
         }
         ErrorKind::FlowControlBlocked => true,
         _ => false,
-    }
-}
-
-struct Registration<'a>(&'a Engine, String);
-
-impl Drop for Registration<'_> {
-    fn drop(&mut self) {
-        lock(&self.0.polls).remove(&self.1);
     }
 }
 
@@ -160,16 +151,8 @@ impl Engine {
             && p.kind() == TaskQueueKind::Normal
             && matches!(poll, Poll::Workflow(_));
         let exclusive_worker = single_session && p.sticky_name().is_some();
-        let _registration = if !meta.forwarded_from.is_empty() || meta.poller_id.is_empty() {
-            None
-        } else {
-            let mut polls = lock(&self.polls);
-            if polls.contains_key(&meta.poller_id) {
-                return Err(Error::invalid_argument("duplicate poller ID"));
-            }
-            polls.insert(meta.poller_id.clone(), call.canceled.clone());
-            Some(Registration(self, meta.poller_id.clone()))
-        };
+        let poller_id = meta.poller_id.clone();
+        let _poll = (!poller_id.is_empty()).then(|| self.polls.register(&poller_id, &call.canceled));
         let worker = &meta.worker_instance_key.clone();
         let _worker_poll = if worker.is_empty() {
             None

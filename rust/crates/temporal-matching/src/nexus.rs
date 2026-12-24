@@ -14,6 +14,8 @@ use temporal_proto::temporal::api::{
 };
 use temporal_proto::temporal::server::api::{
     matchingservice::v1::{dispatch_nexus_task_response::Outcome, *},
+    persistence::v1::TaskInfo,
+    taskqueue::v1::{TaskVersionDirective, task_version_directive::BuildId},
     token::v1::NexusTask as Token,
 };
 use tokio::time::Instant;
@@ -67,8 +69,16 @@ impl Engine {
             .and_then(|d| now.checked_add(d.to_std()));
         let wait = self.nexus.register(&request.namespace_id);
         let created = self.timestamp();
+        // Nexus tasks belong to no workflow, so they always go to the newest version.
+        let info = TaskInfo {
+            version_directive: Some(TaskVersionDirective {
+                build_id: Some(BuildId::UseAssignmentRules(())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
         let result = loop {
-            let route = m.route(&Default::default(), None)?;
+            let route = m.route(&info, None)?;
             let q = m.physical(route.queues.dispatch).await?;
             let (mut task, reply) =
                 Task::nexus(wait.id(), request.clone(), end, operation, created);

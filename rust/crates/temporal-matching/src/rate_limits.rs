@@ -246,6 +246,7 @@ mod tests {
     async fn follows_the_settings_of_its_task_queue() {
         let settings = temporal_dynamicconfig::MemoryClient::new();
         let config = Collection::new(settings.clone());
+        config.start();
         let r = Arc::new(limits(100.0, 1, 1.0));
         let subscriptions = r.follow(&config, ("ns", "tq", TaskQueueType::Workflow));
         r.set_worker_rps(Some(40.0));

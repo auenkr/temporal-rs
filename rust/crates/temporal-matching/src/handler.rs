@@ -667,9 +667,7 @@ impl MatchingService for Handler {
         &self,
         request: Request<CancelOutstandingPollRequest>,
     ) -> Result<Response<CancelOutstandingPollResponse>, Status> {
-        if let Some(token) = crate::lock(&self.engine.polls).get(&request.get_ref().poller_id) {
-            token.cancel();
-        }
+        self.engine.polls.cancel(&request.get_ref().poller_id);
         Ok(Response::new(Default::default()))
     }
 

@@ -35,6 +35,7 @@ pub mod matcher;
 pub mod matcher_data;
 mod nexus;
 pub mod nexus_endpoints;
+mod outstanding;
 pub mod partition_counts;
 pub mod partition_engine;
 mod partition_jobs;

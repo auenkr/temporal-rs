@@ -27,7 +27,9 @@ use crate::fc_manager::{ConcurrencyLimitSource, FcManager};
 use crate::force_load::load_children;
 use crate::lock;
 use crate::nexus_endpoints::{self, NexusEndpoints};
+use crate::outstanding::OutstandingPolls;
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
+use crate::partition_routing::info_in_backlog;
 use crate::physical_queue::{PartitionStats, PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
@@ -50,7 +52,8 @@ pub struct Engine {
     pub(crate) config: Arc<Collection>,
     readiness: Arc<Readiness>,
     pub(crate) stopping: TaskTracker,
-    pub polls: Mutex<HashMap<String, CancellationToken>>,
+    /// By poller ID.
+    pub(crate) polls: OutstandingPolls,
     pub(crate) queries: crate::pending::Pending<
         temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse,
     >,
@@ -124,7 +127,7 @@ impl Engine {
             stopping: TaskTracker::new(),
             nexus: Default::default(),
             queries: Default::default(),
-            polls: Mutex::default(),
+            polls: OutstandingPolls::default(),
             loaded: AtomicI64::new(0),
             published: tokio::sync::Notify::new(),
         })
@@ -682,12 +685,22 @@ impl QueueHost for Manager {
     }
     async fn add_spooled_task(&self, task: Task, queue: &PhysicalQueue) -> Result<()> {
         let mut task = task;
-        let route = self.route(
-            task.event_data()
-                .ok_or_else(|| Error::internal("missing task event"))?,
-            None,
-        )?;
-        route.apply(&mut task, Some(&queue.key().version));
+        let backlog = &queue.key().version;
+        let info = task
+            .event_data()
+            .ok_or_else(|| Error::internal("missing task event"))?;
+        let route = self.route(&info_in_backlog(info, backlog), None)?;
+        if let Some(spool) = &route.queues.spool
+            && spool.to_deployment() != backlog.to_deployment()
+        {
+            // A pinned activity was taken for an independent one, since no worker of its version
+            // had polled for activities yet.
+            let spool = self.physical(spool.clone()).await?;
+            spool.spool_task(info.clone()).await?;
+            task.moved();
+            return Ok(());
+        }
+        route.apply(&mut task, Some(backlog));
         let target = self.physical(route.queues.dispatch).await?;
         target.add_task_to_matcher(&Arc::new(task))
     }

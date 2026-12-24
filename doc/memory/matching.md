@@ -401,6 +401,23 @@ changes, it is unloaded, so that the next load uses the other tables and drains 
 read these values only when it loaded the partition. Go's functional tests found it
 (`TestFairnessSuite/TestMigration_*`).
 
+## Found by Go's functional tests
+
+Differences from Go that no unit test, reference case or eval had shown:
+
+- Poller IDs are not unique. The sticky poll of a single-session worker is forwarded to the normal queue
+  with its poller ID, so one host can have two polls with the same ID. Go's map then keeps the later one.
+  Rust refused the second as a duplicate, so no single-session worker could be acquired.
+  `OutstandingPolls` now holds all of them, and a cancellation ends all.
+- A Nexus task is routed with the directive `UseAssignmentRules`. Without a directive it only reached
+  unversioned workers.
+- A task in the backlog of a build ID (assignment rules) is assigned to that build ID, whatever its stored
+  directive says (`info_in_backlog`). Otherwise it is assigned again and may go to a newer build.
+- A pinned activity can wait in the unversioned backlog because no worker of its version had polled for
+  activities. Once one has, the task moves to the backlog of the version (`Manager::add_spooled_task`).
+- Queries of workflows pinned to a drained version without pollers fail at once on the root partition
+  (`check_query_answerable`).
+
 ## Requests end with their client
 
 tonic drops the future of a handler when the client goes away, but nothing tells jobs that act for the

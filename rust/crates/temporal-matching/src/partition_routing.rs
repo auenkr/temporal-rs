@@ -87,16 +87,59 @@ pub fn build_id_route(
     })
 }
 
-use temporal_proto::temporal::api::enums::v1::{TaskQueueType, VersioningBehavior};
+use std::borrow::Cow;
+use temporal_proto::temporal::api::enums::v1::{
+    TaskQueueType, VersioningBehavior, WorkerDeploymentVersionStatus,
+};
 use temporal_proto::temporal::server::api::{
-    deployment::v1::WorkerDeploymentVersion, persistence::v1::TaskInfo,
-    taskqueue::v1::BuildIdRedirectInfo,
+    deployment::v1::WorkerDeploymentVersion,
+    persistence::v1::{DeploymentData, TaskInfo},
+    taskqueue::v1::{BuildIdRedirectInfo, TaskVersionDirective},
 };
 use temporal_worker_versioning::{
     capabilities,
     deployment_data::{self, VersioningInfo},
     version,
 };
+
+/// The task as it has to be routed when it is read from a backlog. In the backlog of a build ID it
+/// was assigned already, whatever the assignment rules are now.
+pub(crate) fn info_in_backlog<'a>(info: &'a TaskInfo, backlog: &QueueVersion) -> Cow<'a, TaskInfo> {
+    let build_id = backlog.v2_build_id();
+    if build_id.is_empty() {
+        return Cow::Borrowed(info);
+    }
+    Cow::Owned(TaskInfo {
+        version_directive: Some(TaskVersionDirective {
+            build_id: Some(BuildId::AssignedBuildId(build_id.into())),
+            ..Default::default()
+        }),
+        ..info.clone()
+    })
+}
+
+/// If the version is drained, how the error for queries calls it.
+fn drained_name(data: &DeploymentData, version: &WorkerDeploymentVersion) -> Option<String> {
+    let is_drained = |status: i32| status == WorkerDeploymentVersionStatus::Drained as i32;
+    let old = deployment_data::find_old_version(data, version);
+    if old.is_some_and(|i| is_drained(data.versions[i].status)) {
+        return Some(version::to_string_v32(Some(version)));
+    }
+    let deployment = data.deployments_data.get(&version.deployment_name)?;
+    let new = deployment.versions.get(&version.build_id)?;
+    is_drained(new.status).then(|| version.build_id.clone())
+}
+
+fn blackholed_query(version: &str) -> Error {
+    Error::failed_precondition(format!(
+        "You are trying to query a closed Workflow that is PINNED to Worker Deployment Version \
+         {version}, but {version} is drained and has no pollers to answer the query. Immediately: \
+         You can re-deploy Workers in this Deployment Version to take those queries, or you can \
+         workflow update-options to change your workflow to AUTO_UPGRADE. For the future: In your \
+         infrastructure, consider waiting longer after the last queried timestamp as reported in \
+         Describe Deployment before you sunset Workers. Or mark this workflow as AUTO_UPGRADE."
+    ))
+}
 
 pub(crate) struct Route {
     pub queues: AddRoute,
@@ -121,6 +164,37 @@ impl Route {
 }
 
 impl Manager {
+    /// Fails if the query is for a drained version without workers. Only the root knows, since
+    /// polls are forwarded to it.
+    pub(crate) fn check_query_answerable(&self, info: &TaskInfo) -> Result<()> {
+        let directive = info.version_directive.as_ref();
+        if !self.partition.is_root()
+            || !directive.is_some_and(|d| d.behavior() == VersioningBehavior::Pinned)
+        {
+            return Ok(());
+        }
+        let Some(deployment) = capabilities::directive_deployment(directive) else {
+            return Ok(());
+        };
+        version::validate_deployment(Some(&deployment))?;
+        let version = version::from_deployment(&deployment);
+        let drained =
+            self.per_type_data(|d| drained_name(d?.deployment_data.as_ref()?, &version))?;
+        let Some(name) = drained else {
+            return Ok(());
+        };
+        let mut has_pollers = !self.queue().pollers().is_empty();
+        for queue in self.versioned_queues() {
+            has_pollers |= !queue.pollers().is_empty();
+            queue.mark_alive();
+        }
+        if has_pollers {
+            Ok(())
+        } else {
+            Err(blackholed_query(&name))
+        }
+    }
+
     pub(crate) fn route(
         &self,
         info: &TaskInfo,
@@ -291,7 +365,74 @@ impl Manager {
 mod tests {
     use super::*;
     use temporal_proto::temporal::api::taskqueue::v1::CompatibleBuildIdRedirectRule;
-    use temporal_proto::temporal::server::api::persistence::v1::RedirectRule;
+    use temporal_proto::temporal::server::api::deployment::v1::{
+        DeploymentVersionData, WorkerDeploymentVersionData,
+    };
+    use temporal_proto::temporal::server::api::persistence::v1::{
+        RedirectRule, WorkerDeploymentData,
+    };
+
+    #[test]
+    fn a_task_in_the_backlog_of_a_build_id_stays_assigned() {
+        let info = TaskInfo {
+            workflow_id: "wf".into(),
+            version_directive: Some(TaskVersionDirective {
+                build_id: Some(BuildId::UseAssignmentRules(())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let assigned = info_in_backlog(&info, &QueueVersion::build_id("v1"));
+        assert_eq!(assigned.workflow_id, "wf");
+        let directive = assigned.version_directive.as_ref().unwrap();
+        let v1 = BuildId::AssignedBuildId("v1".into());
+        assert_eq!(directive.build_id, Some(v1));
+        for backlog in [
+            QueueVersion::Unversioned,
+            QueueVersion::deployment("d", "v1"),
+        ] {
+            assert_eq!(*info_in_backlog(&info, &backlog), info);
+        }
+    }
+
+    #[test]
+    fn names_drained_versions_like_go() {
+        let version = WorkerDeploymentVersion {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        };
+        let old = |status: WorkerDeploymentVersionStatus| DeploymentData {
+            versions: vec![DeploymentVersionData {
+                version: Some(version.clone()),
+                status: status.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let new = |status: WorkerDeploymentVersionStatus| {
+            let data = WorkerDeploymentVersionData {
+                status: status.into(),
+                ..Default::default()
+            };
+            let deployment = WorkerDeploymentData {
+                versions: [("b".into(), data)].into(),
+                ..Default::default()
+            };
+            DeploymentData {
+                deployments_data: [("d".into(), deployment)].into(),
+                ..Default::default()
+            }
+        };
+        use WorkerDeploymentVersionStatus::{Drained, Draining};
+        assert_eq!(drained_name(&old(Drained), &version).unwrap(), "d:b");
+        assert_eq!(drained_name(&new(Drained), &version).unwrap(), "b");
+        assert_eq!(drained_name(&old(Draining), &version), None);
+        assert_eq!(drained_name(&new(Draining), &version), None);
+        assert_eq!(drained_name(&DeploymentData::default(), &version), None);
+        let error = blackholed_query("b").to_string();
+        assert!(error.contains("Version b, but b is drained and has no pollers to answer"));
+        assert!(!error.contains("  "), "{error}");
+    }
 
     #[test]
     fn redirects_do_not_change_storage_or_forwarded_tasks() {
