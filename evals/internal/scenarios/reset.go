@@ -276,6 +276,22 @@ func (w resetWorkflow) wantHistory(ctx context.Context, run, base string, want [
 
 // wantState asks the current History host how the runs refer to each other.
 func (w resetWorkflow) wantState(ctx context.Context, base, reset string) error {
+	before, err := w.env.Client.DescribeWorkflowExecution(ctx, w.id, base)
+	if err != nil {
+		return err
+	}
+	if err := equal("described reset run", before.GetWorkflowExtendedInfo().GetResetRunId(), reset); err != nil {
+		return err
+	}
+	after, err := w.env.Client.DescribeWorkflowExecution(ctx, w.id, reset)
+	if err != nil {
+		return err
+	}
+	last := after.GetWorkflowExtendedInfo().GetLastResetTime()
+	start := after.GetWorkflowExecutionInfo().GetStartTime()
+	if last == nil || start == nil || !last.AsTime().Equal(start.AsTime()) {
+		return fmt.Errorf("last reset time %v, want run start %v", last, start)
+	}
 	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err

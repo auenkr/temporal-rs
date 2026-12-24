@@ -213,6 +213,20 @@ func (w pausedWorkflow) activityRequests(ctx context.Context, original string) e
 
 func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) error {
 	service := w.env.Client.WorkflowService()
+	checkPause := func(paused bool) error {
+		description, err := w.env.Client.DescribeWorkflowExecution(ctx, w.id, w.runID)
+		if err != nil {
+			return err
+		}
+		info := description.GetWorkflowExtendedInfo().GetPauseInfo()
+		if (info != nil) != paused {
+			return fmt.Errorf("describe returned pause info %v, want paused=%t", info, paused)
+		}
+		if paused && (info.GetIdentity() != "eval" || info.GetReason() != "eval" || info.GetPausedTime() == nil) {
+			return fmt.Errorf("unexpected workflow pause details %v", info)
+		}
+		return nil
+	}
 	pause := func(request string) error {
 		_, err := service.PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{
 			Namespace: w.env.Namespace, WorkflowId: w.id, RunId: w.runID, Identity: "eval", Reason: "eval", RequestId: request,
@@ -247,6 +261,9 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	if err := pause("pause-2"); err == nil {
 		return fmt.Errorf("another pause of a paused workflow succeeded")
 	}
+	if err := checkPause(true); err != nil {
+		return err
+	}
 	if err := w.signal(ctx, w.runID, "a"); err != nil {
 		return err
 	}
@@ -264,6 +281,9 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	if err := pause("pause-3"); err != nil {
 		return fmt.Errorf("repeated pause: %w", err)
 	}
+	if err := checkPause(true); err != nil {
+		return err
+	}
 	if err := w.signal(ctx, w.runID, "b"); err != nil {
 		return err
 	}
@@ -272,6 +292,9 @@ func (w pausedWorkflow) workflowRequests(ctx context.Context, original string) e
 	}
 	if err := unpause(); err == nil {
 		return fmt.Errorf("a workflow that is not paused was unpaused")
+	}
+	if err := checkPause(false); err != nil {
+		return err
 	}
 	if err := pause("pause-4"); err != nil {
 		return err
