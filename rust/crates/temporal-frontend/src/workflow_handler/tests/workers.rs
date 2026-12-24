@@ -435,11 +435,15 @@ async fn describes_workers() {
 #[tokio::test]
 async fn does_not_configure_workers() {
     let (handler, _) = handler_and_matching(&[]);
-    let result = handler.fetch_worker_config(Request::new(Default::default())).await;
+    let result = handler
+        .fetch_worker_config(Request::new(Default::default()))
+        .await;
     let message = "FetchWorkerConfig command is not enabled.";
     assert_error(result, &ErrorKind::Unimplemented, message);
 
-    let result = handler.update_worker_config(Request::new(Default::default())).await;
+    let result = handler
+        .update_worker_config(Request::new(Default::default()))
+        .await;
     assert_invalid(result, "WorkerConfig is not set");
     let request = UpdateWorkerConfigRequest {
         namespace: NAMESPACE.into(),
@@ -452,6 +456,8 @@ async fn does_not_configure_workers() {
 
     let disabled = (keys::WORKER_COMMANDS_ENABLED.key(), Value::from(false));
     let (handler, _) = handler_and_matching(&[disabled]);
-    let result = handler.update_worker_config(Request::new(Default::default())).await;
+    let result = handler
+        .update_worker_config(Request::new(Default::default()))
+        .await;
     assert_eq!(result.unwrap_err().code(), Code::Unimplemented);
 }

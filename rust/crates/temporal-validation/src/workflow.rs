@@ -19,9 +19,7 @@ use temporal_proto::temporal::api::{
 use temporal_searchattribute::{MapperProvider, ValidatorConfig, unalias_fields};
 use uuid::Uuid;
 
-use crate::{
-    defaults, len, links, priorities, search_attributes::Translator, time_skipping,
-};
+use crate::{defaults, len, links, priorities, search_attributes::Translator, time_skipping};
 
 pub struct RequestValidator {
     max_id_length: Property<i64, Global>,

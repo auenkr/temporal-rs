@@ -79,7 +79,9 @@ async fn rejects_invalid_queries() {
 
     let disallowed = (keys::DISALLOW_QUERY.key(), Value::from(true));
     let (service, _) = handler(&[disallowed]);
-    let result = service.query_workflow(Request::new(Default::default())).await;
+    let result = service
+        .query_workflow(Request::new(Default::default()))
+        .await;
     let error = ServiceError::from(result.unwrap_err());
     let message =
         "Namespace is not allowed to query, please contact temporal team to re-enable queries.";
@@ -213,7 +215,9 @@ async fn pauses_workflows() {
 #[tokio::test]
 async fn describes_the_system() {
     let (handler, _) = handler(&[]);
-    let result = handler.get_system_info(Request::new(Default::default())).await;
+    let result = handler
+        .get_system_info(Request::new(Default::default()))
+        .await;
     let info = result.unwrap().into_inner();
     assert_eq!(info.server_version, headers::SERVER_VERSION);
     let capabilities = info.capabilities.unwrap();

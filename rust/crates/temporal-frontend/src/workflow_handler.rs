@@ -172,7 +172,11 @@ impl WorkflowHandler {
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
-            callbacks: callbacks::Validator::new(callback_limits, registry.clone(), metrics.clone()),
+            callbacks: callbacks::Validator::new(
+                callback_limits,
+                registry.clone(),
+                metrics.clone(),
+            ),
             polls: polls::Polls::new(config, registry.clone(), current_cluster.clone()),
             registry,
             current_cluster,

@@ -106,10 +106,8 @@ async fn returns_close_events_that_clients_understand() {
 
 #[tokio::test]
 async fn limits_pages_of_histories() {
-    let (handler, history) = handler(&[(
-        keys::FRONTEND_HISTORY_MAX_PAGE_SIZE.key(),
-        Value::from(100),
-    )]);
+    let (handler, history) =
+        handler(&[(keys::FRONTEND_HISTORY_MAX_PAGE_SIZE.key(), Value::from(100))]);
     for size in [0, -1, 10, 256, 257] {
         let response = handler.get_workflow_execution_history(Request::new(request(size)));
         let events = response.await.unwrap().into_inner().history.unwrap().events;
@@ -146,12 +144,11 @@ async fn limits_pages_of_histories() {
 async fn requires_an_execution_for_histories() {
     let (handler, _) = handler(&[]);
     let namespace = String::from(NAMESPACE);
-    let result = handler.get_workflow_execution_history(Request::new(
-        GetWorkflowExecutionHistoryRequest {
+    let result =
+        handler.get_workflow_execution_history(Request::new(GetWorkflowExecutionHistoryRequest {
             namespace: namespace.clone(),
             ..Default::default()
-        },
-    ));
+        }));
     assert_invalid(result.await, "Execution is not set on request.");
     let result = handler.get_workflow_execution_history_reverse(Request::new(
         GetWorkflowExecutionHistoryReverseRequest {

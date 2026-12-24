@@ -34,10 +34,7 @@ use temporal_validation::{defaults, size, start};
 use tonic::Status;
 use uuid::Uuid;
 
-use super::{
-    Context, WorkflowHandler,
-    start::remove_links_of_callbacks, validate_execution,
-};
+use super::{Context, WorkflowHandler, start::remove_links_of_callbacks, validate_execution};
 use crate::errors;
 
 const OPERATION: &str = "UpdateWorkflowExecution";
@@ -308,7 +305,9 @@ impl WorkflowHandler {
         for response in response.into_inner().responses {
             let response = match response.response {
                 Some(history_response::response::Response::StartWorkflow(start)) => {
-                    let start = self.convert_start_response(&request.namespace, start).await?;
+                    let start = self
+                        .convert_start_response(&request.namespace, start)
+                        .await?;
                     OperationResponse::StartWorkflow(start)
                 }
                 Some(history_response::response::Response::UpdateWorkflow(update)) => {

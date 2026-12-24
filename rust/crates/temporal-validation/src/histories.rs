@@ -189,7 +189,10 @@ mod tests {
             fix_follow_events(&mut history, view(true, false));
             let event = &history.events[0];
             assert_eq!((event.event_id, event.version, event.task_id), (5, 6, 7));
-            assert_eq!(event.event_type(), EventType::WorkflowExecutionContinuedAsNew);
+            assert_eq!(
+                event.event_type(),
+                EventType::WorkflowExecutionContinuedAsNew
+            );
             let Some(Attributes::WorkflowExecutionContinuedAsNewEventAttributes(a)) =
                 &event.attributes
             else {
