@@ -240,8 +240,8 @@ rate limits, partition scaling decisions, flow control, the matcher with its for
 validator.
 
 Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The traits in
-`client.rs` have no implementation that sends requests yet. Nothing is wired into `temporal-server`. See the M4 row in
+Missing: partition manager lifecycle and routing, engine, RPC handlers. The deployment registration adapter in
+`client/registration.rs` uses the worker request builders. See the M4 row in
 [plan.md](plan.md).
 
 ## Physical queue and partition statistics
@@ -256,3 +256,96 @@ A ramp to unversioned leaves its share on the default queue. The Matching refere
 evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
 PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
 PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.
+
+## Matching service wiring
+
+The server factory in temporal-server/src/services/matching.rs accepts the generated matching
+and history service traits implemented by temporal-client. Supply the shared routed clients from
+the process bean and the worker deployment client. The caller retains ownership of their shutdown.
+MatchingRpc handles forwarding, scaling and user data. HistoryRpc validates tasks and unbinds
+sessions. Forward the caller headers, bound the call by the remaining deadline, and read limiter
+hints from metadata on errors as well as successful responses.
+
+ListTaskQueuePartitions resolves each RPC name directly through matching membership using the
+configured write count per task type. GetBuildIdTaskQueueMapping reads the classic task manager.
+The startup integration test mounts these RPCs on the real internode listener. Keep the CLI
+implementation list unchanged until the partition engine and task dispatch
+are available. All other inbound matching methods still return UNIMPLEMENTED.
+
+After contention, outstanding() excludes redeliveries from an owner that finished a task but
+lost its lease before writing the ack. The approximate count can also hit zero before all
+readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such tasks on the
+next lease. Use the final owner's draining signal, then check the count and reopen with both
+implementations to verify that neither receives tasks.
+
+## Shared clients and registration
+
+Use Shared.matching() for the raw matching client and Shared.clients.history() with the history
+retry policy. Shared owns shutdown. The server factory accepts the visibility manager used for
+new deployment counts. Incomplete updates must reuse the original ExecuteMultiOperation request
+so a retry on another partition cannot start a second logical update. The Go worker runs the
+deployment workflow. A real deployment registration against that worker remains an integration
+test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
+
+## Matching transport
+
+Go client/clientfactory.go resolves a matching partition with LookupN and passes the host
+address to CreateMatchingGRPCConnection. This direct dial differs from the frontend SDK
+membership target with an empty endpoint. Use the common transport fix tracked by M5 for
+empty authorities. Matching accepts gzip on the server and the startup test sends compressed
+metadata requests. A real Go caller against the Rust listener still needs a swap evaluation.
+
+## Activity starts
+
+HistoryRpc::record_activity_task_started maps task data, dispatch revision, limiter refs and poll
+identity to history. Generate the request ID once before invoking the retrying history client.
+Use a one-second cap for sync match and ten seconds for backlog tasks, bounded by the poll.
+The routed history client selects the workflow shard or decodes the CHASM component reference.
+client::activity::poll_response returns the Go token format, including the attempt stamp only on
+component tasks and a non-nil schedule-to-close timeout for older scheduled events. The reference
+job compares 2,000 encoded responses with Go's real matching builder. The inbound add and poll
+RPCs still need a partition manager and completion handling before a Rust matching swap.
+## Partition ownership
+
+PartitionEngine keeps one manager per PartitionKey. Resolve a miss before locking and reread the
+cached namespace under the lock. A delayed callback must compare manager identity before removal.
+Count a single-session sticky partition once per namespace, using integer division of the global
+cap by at least one member. Failed builds and failed initialization must free admission. The
+manager's start method only signals background tasks and must not reenter the map. Recheck the
+route after propagation delay and retain ownership on lookup failure. A concrete partition manager,
+membership scheduling and RPC dispatch still need to use this registry.
+
+After deployment routing, apply build_id_route for legacy task directives. Compatibility sets
+spool on the default queue. A build ID redirect changes only the dispatch queue. Forwarded
+requests take the source partition's destination and cannot spool again.
+
+### Production task dispatch candidate
+
+On worker/m4-production (fde652f plus the shared client and partition work), the
+Matching process uses Shared.matching() and Shared.clients.history(). The Go
+cluster checks temporal.api.workflowservice.v1.MatchingService for health.
+Register that alias as well as the actual server service name. The manual Evals
+selection matching_tasks compares workflow_complete and workflow_activity
+with fresh Go peers. The default remains all scenarios.
+
+The initial scope is unversioned workflow and activity queues. Session and
+versioned dispatch, deployment visibility counts, remote concurrency slots,
+autoscaling, query and Nexus still need integration. Treat this as a candidate
+until the Go-peer runs return evidence.
+
+### Routing follow-up
+
+worker/m4-routing builds the visibility manager with the namespace registry,
+cluster search attributes, and configured primary/secondary stores as in M5.
+Use the worker deployment registration adapter for counts. Physical queues
+keep V2 redirects on the source build's backlog and unpinned deployment work
+on the default backlog. Re-read routing data when dispatching persisted work.
+The registration workflow still needs the relevant History and worker RPCs.
+
+### Query and Nexus dispatch
+
+worker/m4-query keeps pending responses under namespace plus task UUID and
+removes them when either RPC finishes or is cancelled. Query polls fetch
+mutable state and omit replay history only for a matching sticky queue.
+Nexus task dispatch reserves the Go return buffer and sends both timeout
+header spellings to workers. This does not implement Nexus endpoint CRUD.
