@@ -146,14 +146,11 @@ pub fn resolve(activity: ResolveActivity) -> anyhow::Result<Vec<Command>> {
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
+use temporalio_common::error::ApplicationFailure;
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution,
-    workflowservice::v1::{
-        self as api, start_batch_operation_request::Operation,
-
-    },
+    workflowservice::v1::{self as api, start_batch_operation_request::Operation},
 };
-use temporalio_common::error::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use tonic::{Code, IntoRequest};
 
@@ -189,76 +186,111 @@ async fn apply(
     };
     match request.operation.as_ref() {
         Some(Operation::TerminateActivitiesOperation(op)) => {
-            client.workflow_service().terminate_activity_execution(api::TerminateActivityExecutionRequest {
-                    namespace,
-                    activity_id: execution.workflow_id.clone(),
-                    run_id: execution.run_id.clone(),
-                    request_id: request_id("terminate-activity", None),
-                    identity: op.identity.clone(),
-                    reason: op.reason.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .terminate_activity_execution(
+                    api::TerminateActivityExecutionRequest {
+                        namespace,
+                        activity_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                        request_id: request_id("terminate-activity", None),
+                        identity: op.identity.clone(),
+                        reason: op.reason.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::CancelActivitiesOperation(op)) => {
-            client.workflow_service().request_cancel_activity_execution(api::RequestCancelActivityExecutionRequest {
-                    namespace,
-                    activity_id: execution.workflow_id.clone(),
-                    run_id: execution.run_id.clone(),
-                    request_id: request_id("cancel-activity", None),
-                    identity: op.identity.clone(),
-                    reason: op.reason.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .request_cancel_activity_execution(
+                    api::RequestCancelActivityExecutionRequest {
+                        namespace,
+                        activity_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                        request_id: request_id("cancel-activity", None),
+                        identity: op.identity.clone(),
+                        reason: op.reason.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::DeleteActivitiesOperation(_)) => {
-            client.workflow_service().delete_activity_execution(api::DeleteActivityExecutionRequest {
-                    namespace,
-                    activity_id: execution.workflow_id.clone(),
-                    run_id: execution.run_id.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .delete_activity_execution(
+                    api::DeleteActivityExecutionRequest {
+                        namespace,
+                        activity_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::TerminateNexusOperationsOperation(op)) => {
-            client.workflow_service().terminate_nexus_operation_execution(api::TerminateNexusOperationExecutionRequest {
-                    namespace,
-                    operation_id: execution.workflow_id.clone(),
-                    run_id: execution.run_id.clone(),
-                    request_id: request_id("terminate-nexus-operation", None),
-                    identity: op.identity.clone(),
-                    reason: op.reason.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .terminate_nexus_operation_execution(
+                    api::TerminateNexusOperationExecutionRequest {
+                        namespace,
+                        operation_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                        request_id: request_id("terminate-nexus-operation", None),
+                        identity: op.identity.clone(),
+                        reason: op.reason.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::CancelNexusOperationsOperation(op)) => {
-            client.workflow_service().request_cancel_nexus_operation_execution(api::RequestCancelNexusOperationExecutionRequest {
+            client
+                .workflow_service()
+                .request_cancel_nexus_operation_execution(
+                    api::RequestCancelNexusOperationExecutionRequest {
                         namespace,
                         operation_id: execution.workflow_id.clone(),
                         run_id: execution.run_id.clone(),
                         request_id: request_id("cancel-nexus-operation", None),
                         identity: op.identity.clone(),
                         reason: op.reason.clone(),
-                    }.into_request())
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::DeleteNexusOperationsOperation(_)) => {
-            client.workflow_service().delete_nexus_operation_execution(api::DeleteNexusOperationExecutionRequest {
-                    namespace,
-                    operation_id: execution.workflow_id.clone(),
-                    run_id: execution.run_id.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .delete_nexus_operation_execution(
+                    api::DeleteNexusOperationExecutionRequest {
+                        namespace,
+                        operation_id: execution.workflow_id.clone(),
+                        run_id: execution.run_id.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::ResetOperation(op)) => {
             reset::run(client, request, execution, op).await?;
         }
         Some(Operation::UpdateWorkflowOptionsOperation(op)) => {
-            client.workflow_service().update_workflow_execution_options(api::UpdateWorkflowExecutionOptionsRequest {
-                    namespace,
-                    workflow_execution,
-                    identity: op.identity.clone(),
-                    workflow_execution_options: op.workflow_execution_options.clone(),
-                    update_mask: op.update_mask.clone(),
-                }.into_request())
+            client
+                .workflow_service()
+                .update_workflow_execution_options(
+                    api::UpdateWorkflowExecutionOptionsRequest {
+                        namespace,
+                        workflow_execution,
+                        identity: op.identity.clone(),
+                        workflow_execution_options: op.workflow_execution_options.clone(),
+                        update_mask: op.update_mask.clone(),
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::UnpauseActivitiesOperation(op)) => {
@@ -269,16 +301,21 @@ async fn apply(
                 Some(Source::MatchAll(_)) => Activity::UnpauseAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client.workflow_service().unpause_activity(api::UnpauseActivityRequest {
-                    namespace,
-                    execution: workflow_execution,
-                    activity,
-                    identity: op.identity.clone(),
-                    reset_attempts: op.reset_attempts,
-                    reset_heartbeat: op.reset_heartbeat,
-                    jitter: op.jitter,
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .unpause_activity(
+                    api::UnpauseActivityRequest {
+                        namespace,
+                        execution: workflow_execution,
+                        activity,
+                        identity: op.identity.clone(),
+                        reset_attempts: op.reset_attempts,
+                        reset_heartbeat: op.reset_heartbeat,
+                        jitter: op.jitter,
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::ResetActivitiesOperation(op)) => {
@@ -289,17 +326,22 @@ async fn apply(
                 Some(Source::MatchAll(_)) => Activity::MatchAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client.workflow_service().reset_activity(api::ResetActivityRequest {
-                    namespace,
-                    execution: workflow_execution,
-                    activity,
-                    identity: op.identity.clone(),
-                    reset_heartbeat: op.reset_heartbeat,
-                    jitter: op.jitter,
-                    keep_paused: op.keep_paused,
-                    restore_original_options: op.restore_original_options,
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .reset_activity(
+                    api::ResetActivityRequest {
+                        namespace,
+                        execution: workflow_execution,
+                        activity,
+                        identity: op.identity.clone(),
+                        reset_heartbeat: op.reset_heartbeat,
+                        jitter: op.jitter,
+                        keep_paused: op.keep_paused,
+                        restore_original_options: op.restore_original_options,
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::UpdateActivityOptionsOperation(op)) => {
@@ -310,58 +352,83 @@ async fn apply(
                 Some(Source::MatchAll(_)) => Activity::MatchAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client.workflow_service().update_activity_options(api::UpdateActivityOptionsRequest {
-                    namespace,
-                    execution: workflow_execution,
-                    activity,
-                    identity: op.identity.clone(),
-                    update_mask: op.update_mask.clone(),
-                    activity_options: op.activity_options.clone(),
-                    restore_original: op.restore_original,
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .update_activity_options(
+                    api::UpdateActivityOptionsRequest {
+                        namespace,
+                        execution: workflow_execution,
+                        activity,
+                        identity: op.identity.clone(),
+                        update_mask: op.update_mask.clone(),
+                        activity_options: op.activity_options.clone(),
+                        restore_original: op.restore_original,
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::TerminationOperation(op)) => {
-            client.workflow_service().terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
-                    namespace,
-                    workflow_execution,
-                    reason: request.reason.clone(),
-                    identity: op.identity.clone(),
-                    details: op.details.clone(),
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .terminate_workflow_execution(
+                    api::TerminateWorkflowExecutionRequest {
+                        namespace,
+                        workflow_execution,
+                        reason: request.reason.clone(),
+                        identity: op.identity.clone(),
+                        details: op.details.clone(),
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::CancellationOperation(op)) => {
-            client.workflow_service().request_cancel_workflow_execution(api::RequestCancelWorkflowExecutionRequest {
-                    namespace,
-                    workflow_execution,
-                    reason: request.reason.clone(),
-                    identity: op.identity.clone(),
-                    request_id: request_id("cancel", None),
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .request_cancel_workflow_execution(
+                    api::RequestCancelWorkflowExecutionRequest {
+                        namespace,
+                        workflow_execution,
+                        reason: request.reason.clone(),
+                        identity: op.identity.clone(),
+                        request_id: request_id("cancel", None),
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::SignalOperation(op)) => {
-            client.workflow_service().signal_workflow_execution(api::SignalWorkflowExecutionRequest {
-                    namespace,
-                    workflow_execution,
-                    signal_name: op.signal.clone(),
-                    input: op.input.clone(),
-                    header: op.header.clone(),
-                    identity: op.identity.clone(),
-                    request_id: request_id("signal", Some(&op.signal)),
-                    ..Default::default()
-                }.into_request())
+            client
+                .workflow_service()
+                .signal_workflow_execution(
+                    api::SignalWorkflowExecutionRequest {
+                        namespace,
+                        workflow_execution,
+                        signal_name: op.signal.clone(),
+                        input: op.input.clone(),
+                        header: op.header.clone(),
+                        identity: op.identity.clone(),
+                        request_id: request_id("signal", Some(&op.signal)),
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         Some(Operation::DeletionOperation(_)) => {
-            client.workflow_service().delete_workflow_execution(api::DeleteWorkflowExecutionRequest {
-                    namespace,
-                    workflow_execution,
-                }.into_request())
+            client
+                .workflow_service()
+                .delete_workflow_execution(
+                    api::DeleteWorkflowExecutionRequest {
+                        namespace,
+                        workflow_execution,
+                    }
+                    .into_request(),
+                )
                 .await?;
         }
         _ => {

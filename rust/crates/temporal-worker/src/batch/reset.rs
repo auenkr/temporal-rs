@@ -9,7 +9,7 @@ use temporalio_common::protos::temporal::api::{
     enums::v1::{EventType, ResetType},
     history::v1::HistoryEvent,
 };
-use tonic::{Status, IntoRequest};
+use tonic::{IntoRequest, Status};
 
 fn event_id(events: &[HistoryEvent], reverse: bool, fallback: &mut Option<i64>) -> Option<i64> {
     for event in events {
@@ -34,25 +34,35 @@ async fn history(
     let mut fallback = None;
     loop {
         let (history, next) = if reverse {
-            let page = client.workflow_service().get_workflow_execution_history_reverse(api::GetWorkflowExecutionHistoryReverseRequest {
+            let page = client
+                .workflow_service()
+                .get_workflow_execution_history_reverse(
+                    api::GetWorkflowExecutionHistoryReverseRequest {
                         namespace: namespace.into(),
                         execution: Some(execution.clone()),
                         maximum_page_size: 1000,
                         next_page_token: token,
                         ..Default::default()
-                    }.into_request())
+                    }
+                    .into_request(),
+                )
                 .await
                 .map_err(|_| Status::unknown("failed to get workflow execution history"))?
                 .into_inner();
             (page.history, page.next_page_token)
         } else {
-            let page = client.workflow_service().get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
-                    namespace: namespace.into(),
-                    execution: Some(execution.clone()),
-                    maximum_page_size: 1000,
-                    next_page_token: token,
-                    ..Default::default()
-                }.into_request())
+            let page = client
+                .workflow_service()
+                .get_workflow_execution_history(
+                    api::GetWorkflowExecutionHistoryRequest {
+                        namespace: namespace.into(),
+                        execution: Some(execution.clone()),
+                        maximum_page_size: 1000,
+                        next_page_token: token,
+                        ..Default::default()
+                    }
+                    .into_request(),
+                )
                 .await
                 .map_err(|_| Status::unknown("GetWorkflowExecutionHistory failed"))?
                 .into_inner();
@@ -85,10 +95,15 @@ pub(super) async fn run(
             Some(Target::LastWorkflowTask(_)) => history(client, ns, &execution, true).await?,
             Some(Target::WorkflowTaskId(id)) => *id,
             Some(Target::BuildId(build)) => {
-                let info = client.workflow_service().describe_workflow_execution(api::DescribeWorkflowExecutionRequest {
-                        namespace: ns.clone(),
-                        execution: Some(execution.clone()),
-                    }.into_request())
+                let info = client
+                    .workflow_service()
+                    .describe_workflow_execution(
+                        api::DescribeWorkflowExecutionRequest {
+                            namespace: ns.clone(),
+                            execution: Some(execution.clone()),
+                        }
+                        .into_request(),
+                    )
                     .await?
                     .into_inner()
                     .workflow_execution_info;
@@ -143,18 +158,23 @@ pub(super) async fn run(
         "{}:reset:{}:{}",
         request.job_id, execution.workflow_id, execution.run_id
     );
-    client.workflow_service().reset_workflow_execution(api::ResetWorkflowExecutionRequest {
-            namespace: ns.clone(),
-            workflow_execution: Some(execution),
-            reason: request.reason.clone(),
-            workflow_task_finish_event_id: event,
-            request_id: uuid::Uuid::new_v5(&uuid::Uuid::nil(), key.as_bytes()).to_string(),
-            reset_reapply_type: reapply,
-            reset_reapply_exclude_types: exclude,
-            post_reset_operations: op.post_reset_operations.clone(),
-            identity: op.identity.clone(),
-            ..Default::default()
-        }.into_request())
+    client
+        .workflow_service()
+        .reset_workflow_execution(
+            api::ResetWorkflowExecutionRequest {
+                namespace: ns.clone(),
+                workflow_execution: Some(execution),
+                reason: request.reason.clone(),
+                workflow_task_finish_event_id: event,
+                request_id: uuid::Uuid::new_v5(&uuid::Uuid::nil(), key.as_bytes()).to_string(),
+                reset_reapply_type: reapply,
+                reset_reapply_exclude_types: exclude,
+                post_reset_operations: op.post_reset_operations.clone(),
+                identity: op.identity.clone(),
+                ..Default::default()
+            }
+            .into_request(),
+        )
         .await?;
     Ok(())
 }

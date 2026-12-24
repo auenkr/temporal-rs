@@ -2,7 +2,7 @@
 //! targets where the workflow_id field carries a non-workflow business ID.
 
 use super::{Operation, WorkflowExecution, api};
-use tonic::{Status, IntoRequest};
+use tonic::{IntoRequest, Status};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -36,28 +36,32 @@ impl Kind {
         let query = query.to_owned();
         Ok(match self {
             Self::Workflow => {
-                client.workflow_service().count_workflow_executions(api::CountWorkflowExecutionsRequest {
-                        namespace,
-                        query,
-                    }.into_request())
+                client
+                    .workflow_service()
+                    .count_workflow_executions(
+                        api::CountWorkflowExecutionsRequest { namespace, query }.into_request(),
+                    )
                     .await?
                     .into_inner()
                     .count
             }
             Self::Activity => {
-                client.workflow_service().count_activity_executions(api::CountActivityExecutionsRequest {
-                        namespace,
-                        query,
-                    }.into_request())
+                client
+                    .workflow_service()
+                    .count_activity_executions(
+                        api::CountActivityExecutionsRequest { namespace, query }.into_request(),
+                    )
                     .await?
                     .into_inner()
                     .count
             }
             Self::Nexus => {
-                client.workflow_service().count_nexus_operation_executions(api::CountNexusOperationExecutionsRequest {
-                        namespace,
-                        query,
-                    }.into_request())
+                client
+                    .workflow_service()
+                    .count_nexus_operation_executions(
+                        api::CountNexusOperationExecutionsRequest { namespace, query }
+                            .into_request(),
+                    )
                     .await?
                     .into_inner()
                     .count
@@ -78,12 +82,17 @@ impl Kind {
         let next_page_token = token.into();
         Ok(match self {
             Self::Workflow => {
-                let page = client.workflow_service().list_workflow_executions(api::ListWorkflowExecutionsRequest {
-                        namespace,
-                        query,
-                        page_size,
-                        next_page_token,
-                    }.into_request())
+                let page = client
+                    .workflow_service()
+                    .list_workflow_executions(
+                        api::ListWorkflowExecutionsRequest {
+                            namespace,
+                            query,
+                            page_size,
+                            next_page_token,
+                        }
+                        .into_request(),
+                    )
                     .await?
                     .into_inner();
                 (
@@ -95,12 +104,17 @@ impl Kind {
                 )
             }
             Self::Activity => {
-                let page = client.workflow_service().list_activity_executions(api::ListActivityExecutionsRequest {
-                        namespace,
-                        query,
-                        page_size,
-                        next_page_token,
-                    }.into_request())
+                let page = client
+                    .workflow_service()
+                    .list_activity_executions(
+                        api::ListActivityExecutionsRequest {
+                            namespace,
+                            query,
+                            page_size,
+                            next_page_token,
+                        }
+                        .into_request(),
+                    )
                     .await?
                     .into_inner();
                 (
@@ -115,12 +129,17 @@ impl Kind {
                 )
             }
             Self::Nexus => {
-                let page = client.workflow_service().list_nexus_operation_executions(api::ListNexusOperationExecutionsRequest {
-                        namespace,
-                        query,
-                        page_size,
-                        next_page_token,
-                    }.into_request())
+                let page = client
+                    .workflow_service()
+                    .list_nexus_operation_executions(
+                        api::ListNexusOperationExecutionsRequest {
+                            namespace,
+                            query,
+                            page_size,
+                            next_page_token,
+                        }
+                        .into_request(),
+                    )
                     .await?
                     .into_inner();
                 (

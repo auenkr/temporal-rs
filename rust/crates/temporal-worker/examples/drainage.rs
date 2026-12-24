@@ -93,10 +93,12 @@ async fn main() -> anyhow::Result<()> {
     };
     let matching = temporal_worker::sdk::NamespaceMatching {
         max_id_length: 1000,
-        history:std::sync::Arc::new(EvalHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)),
-        max_blob_size:2*1024*1024,
-        start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
-        local_sleep:std::time::Duration::from_secs(5),
+        history: std::sync::Arc::new(EvalHistory(
+            HistoryServiceClient::connect("http://127.0.0.1:7234").await?,
+        )),
+        max_blob_size: 2 * 1024 * 1024,
+        start_limit: temporal_common::quotas::SimpleRateLimiter::new(30.0, 30),
+        local_sleep: std::time::Duration::from_secs(5),
         frontend,
         batch_rps: 50.0,
         batch_concurrency: 5,
@@ -104,7 +106,9 @@ async fn main() -> anyhow::Result<()> {
         name: namespace.clone(),
         id: std::env::var("TEMPORAL_NAMESPACE_ID")?,
         metrics: temporal_common::metrics::Handler::noop(),
-        service: std::sync::Arc::new(EvalMatching(MatchingServiceClient::connect("http://127.0.0.1:7235").await?)),
+        service: std::sync::Arc::new(EvalMatching(
+            MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
+        )),
     };
     let activities = temporal_worker::sdk::drainage_worker(&runtime, client, &queue, matching)?;
     let stop = tokio_util::sync::CancellationToken::new();

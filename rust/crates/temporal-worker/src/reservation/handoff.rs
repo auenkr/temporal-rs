@@ -22,8 +22,8 @@ use temporal_proto::temporal::{
         },
         taskqueue::v1::TaskQueue,
         workflowservice::v1::{
-            PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
-            PollWorkflowTaskQueueResponse,
+            PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+            RespondWorkflowTaskCompletedRequest,
         },
     },
     server::api::schedule::v1::{
@@ -95,7 +95,8 @@ pub async fn manual_trigger(
     let mut poll = tonic::Request::new(sdk_message(&request)?);
     // The frontend refuses a long poll without a deadline.
     poll.set_timeout(std::time::Duration::from_secs(70));
-    let task: PollWorkflowTaskQueueResponse = sdk_message(&client.poll_workflow_task_queue(poll).await?.into_inner())?;
+    let task: PollWorkflowTaskQueueResponse =
+        sdk_message(&client.poll_workflow_task_queue(poll).await?.into_inner())?;
     ensure!(
         task.workflow_type
             .as_ref()
@@ -227,7 +228,10 @@ pub async fn manual_trigger(
     let mut req = super::schedule::start_request(&target, &internal, &start, ids[0].clone());
     req.namespace = namespace.clone();
     let workflow_id = req.workflow_id.clone();
-    let started = client.start_workflow_execution(tonic::Request::new(sdk_message(&req)?)).await?.into_inner();
+    let started = client
+        .start_workflow_execution(tonic::Request::new(sdk_message(&req)?))
+        .await?
+        .into_inner();
     let result = StartWorkflowResponse {
         run_id: started.run_id.clone(),
         real_start_time: Some(std::time::SystemTime::now().into()),
@@ -274,12 +278,14 @@ pub async fn manual_trigger(
         ..Default::default()
     };
     let completion = RespondWorkflowTaskCompletedRequest {
-            task_token: task.task_token,
-            namespace,
-            identity: IDENTITY.into(),
-            commands: vec![side, local, memo],
-            ..Default::default()
-        };
-    client.respond_workflow_task_completed(tonic::Request::new(sdk_message(&completion)?)).await?;
+        task_token: task.task_token,
+        namespace,
+        identity: IDENTITY.into(),
+        commands: vec![side, local, memo],
+        ..Default::default()
+    };
+    client
+        .respond_workflow_task_completed(tonic::Request::new(sdk_message(&completion)?))
+        .await?;
     Ok(())
 }
