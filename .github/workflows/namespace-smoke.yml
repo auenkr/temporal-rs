@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver"]' || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver","receiver-reverse"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -119,11 +119,11 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: |
-          if [[ "$RESTORE_RUST_PEERS" == receiver ]]; then
+          if [[ "$RESTORE_RUST_PEERS" == receiver* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
-      - if: failure() && matrix.peers == 'receiver'
+      - if: failure() && startsWith(matrix.peers, 'receiver')
         run: grep -rhE "replication stream stopped|replication requires equal" results/namespace-logs | tail -20
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

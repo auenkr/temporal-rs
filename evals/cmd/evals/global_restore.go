@@ -148,9 +148,10 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "receiver" {
+	if mode == "receiver" || mode == "receiver-reverse" {
+		receive := (offset != 0) == (mode == "receiver")
 		mode = "go"
-		if offset != 0 {
+		if receive {
 			mode = "history"
 		}
 	}
@@ -426,7 +427,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		return fmt.Errorf("promote: %w", err)
 	}
 	var takeover *commonpb.WorkflowExecution
-	for i, version := range []int64{1, 2, 11} {
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	sourceIndex := 0
+	if mode == "receiver-reverse" {
+		sourceIndex = 1
+		if err := waitForReplicationAcks(ctx, active.name, time.Now()); err != nil {
+			return err
+		}
+	}
+	versions := []int64{1, 2, 11}
+	for i, version := range versions {
 		target := []*restoreCluster{active, standby, active}[i]
 		if i > 0 {
 			if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
@@ -450,43 +460,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
-		if i == 0 && (os.Getenv("RESTORE_RUST_PEERS") == "receiver" || os.Getenv("RESTORE_RUST_PEERS") == "go") {
-			request := smokeStartRequest(name)
-			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
-				started, err := active.workflow.StartWorkflowExecution(ctx, request)
-				if err != nil {
-					return err
-				}
-				takeover = &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: started.RunId}
-				return nil
-			}); err != nil {
-				return err
-			}
-			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
-				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
-				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
-				before, err := active.workflow.GetWorkflowExecutionHistory(local, read)
-				if err != nil {
-					return err
-				}
-				copy, err := standby.workflow.GetWorkflowExecutionHistory(local, read)
-				if err != nil {
-					return err
-				}
-				if len(before.History.Events) != 2 || before.History.Events[0].Version != 1 || !proto.Equal(before.History, copy.History) {
-					return fmt.Errorf("open run differs: %v vs %v", before.History, copy.History)
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
 		if i > 0 {
 			previous := []*restoreCluster{active, standby}[i-1]
 			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
-			if i == 1 && takeover != nil {
+			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
 					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
@@ -498,10 +477,42 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 					return err
 				}
 				events := closed.GetHistory().GetEvents()
-				if len(events) != 3 || events[0].Version != 1 || events[1].Version != 1 || events[2].Version != 2 || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
 				}
-				fmt.Println("new owner terminated original replicated run at version 2")
+				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+			}
+		}
+		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go") {
+			replica := []*restoreCluster{standby, active}[i]
+			request := smokeStartRequest(name)
+			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
+				started, err := target.workflow.StartWorkflowExecution(ctx, request)
+				if err != nil {
+					return err
+				}
+				takeover = &commonpb.WorkflowExecution{WorkflowId: request.WorkflowId, RunId: started.RunId}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
+				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
+				before, err := target.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				replicated, err := replica.workflow.GetWorkflowExecutionHistory(local, read)
+				if err != nil {
+					return err
+				}
+				if len(before.History.Events) != 2 || before.History.Events[0].Version != version || !proto.Equal(before.History, replicated.History) {
+					return fmt.Errorf("open run differs: %v vs %v", before.History, replicated.History)
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
 		}
 	}
@@ -565,7 +576,7 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	if err != nil {
 		return err
 	}
-	if mode == "history" || mode == "both" {
+	if mode == "history" || mode == "both" || mode == "receiver-reverse" {
 		return nil
 	}
 	conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -607,7 +618,11 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 // queue. Require a fresh acknowledgement from every shard before writing.
 // After the swap this also proves the reverse direction of the Rust bridge.
 func waitForReplicationAcks(ctx context.Context, remote string, since time.Time) error {
-	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	address := "127.0.0.1:7234"
+	if remote == "active" {
+		address = "127.0.0.1:8234"
+	}
+	conn, err := grpc.NewClient(address, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
 	}
