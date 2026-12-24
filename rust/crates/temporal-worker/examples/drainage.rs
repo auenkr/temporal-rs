@@ -95,7 +95,7 @@ async fn main() -> anyhow::Result<()> {
         max_blob_size:2*1024*1024,
         start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
         local_sleep:std::time::Duration::from_secs(5),
-        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?,
+        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("BATCH_FRONTEND_URL").or_else(|_|std::env::var("TEMPORAL_ADDRESS"))?).await?,
         batch_rps: 50.0,
         batch_concurrency: 5,
         page_size: 1000,
