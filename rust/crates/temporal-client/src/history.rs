@@ -105,7 +105,7 @@ impl RoutedHistoryClient {
         R: Message + Default + 'static,
     {
         let call = &Call::new(request);
-        let timeout = self.timeouts.of(limit);
+        let timeout = Some(self.timeouts.of(limit));
         self.redirector
             .execute(shard, call.deadline, |connection| async move {
                 unary(&connection, method, call, timeout).await
@@ -219,7 +219,7 @@ impl RoutedHistoryClient {
                 };
                 (owner.connection, request)
             });
-            request.tokens.push(token.clone());
+            request.tokens.push(*token);
         }
         let results = join_all(hosts.into_values().map(|(connection, request)| {
             let call = Call {
@@ -227,7 +227,7 @@ impl RoutedHistoryClient {
                 message: Arc::new(request),
                 deadline: call.deadline,
             };
-            let timeout = self.timeouts.of(Limit::Default);
+            let timeout = Some(self.timeouts.of(Limit::Default));
             async move {
                 let method = method!("GetReplicationMessages");
                 unary::<_, GetReplicationMessagesResponse>(&connection, method, &call, timeout)

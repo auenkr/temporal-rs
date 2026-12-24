@@ -343,7 +343,7 @@ async fn wrappers() {
     let metered = Metered::new(Arc::new(cluster.client), Role::Matching, Handler::noop());
     let client: Arc<dyn MatchingClient> = Arc::new(Retryable::new(
         Arc::new(metered),
-        temporal_common::backoff::policies::matching_client(false),
+        temporal_common::backoff::policies::matching_client(|| false),
         ServiceError::is_client_transient,
     ));
     assert_eq!(client.route(&root).unwrap(), owner);

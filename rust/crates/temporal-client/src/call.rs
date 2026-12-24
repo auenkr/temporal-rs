@@ -28,16 +28,14 @@ pub(crate) enum Limit {
     Default,
     Long,
     StateSync,
-    Unlimited,
 }
 
 impl Timeouts {
-    pub(crate) fn of(&self, limit: Limit) -> Option<Duration> {
+    pub(crate) fn of(&self, limit: Limit) -> Duration {
         match limit {
-            Limit::Default => Some(self.default),
-            Limit::Long => Some(self.long),
-            Limit::StateSync => Some(STATE_SYNC_TIMEOUT),
-            Limit::Unlimited => None,
+            Limit::Default => self.default,
+            Limit::Long => self.long,
+            Limit::StateSync => STATE_SYNC_TIMEOUT,
         }
     }
 }

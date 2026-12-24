@@ -32,7 +32,7 @@ impl DirectClient {
         R: Message + Default + 'static,
     {
         let call = Call::new(request);
-        unary(&self.connection, method, &call, self.timeouts.of(limit)).await
+        unary(&self.connection, method, &call, Some(self.timeouts.of(limit))).await
     }
 }
 

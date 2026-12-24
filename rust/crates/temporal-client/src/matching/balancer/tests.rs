@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use temporal_common::error::ServiceError;
 use temporal_common::tqid::TaskQueueFamily;
 
 use super::compact8::{decode, encode};

@@ -189,7 +189,7 @@ impl RoutedMatchingClient {
         R: Message + Default + 'static,
     {
         let connection = self.pool.get(&self.route(partition)?)?;
-        unary(&connection, method, call, self.timeouts.of(limit)).await
+        unary(&connection, method, call, Some(self.timeouts.of(limit))).await
     }
 
     /// Sends a request to one of the partitions. `rename` writes the partition into the message. If the server
