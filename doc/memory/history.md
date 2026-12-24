@@ -1173,3 +1173,11 @@ the Go control. Both verified all four acknowledgement targets, exact local
 five-event history, the completed execution and version history, and termination
 of the original open run at version 2 after takeover. These sender cases used
 history.enableTransitionHistory=false. No state-based parity is implied.
+
+In 51655651827 the two Rust History services had already matched the stored
+events and passed version-2 takeover. During failback the old History owner
+correctly rejected a local signal and the new one returned NotFound, yet Go
+Frontend still returned NamespaceNotActive for the next forwarded start.
+Probe the same nonexistent run through the old Frontend with redirection enabled
+and wait for the new owner's NotFound before issuing the start. Keep checking
+the actual five events at the expected failover version.

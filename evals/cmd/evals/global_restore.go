@@ -691,6 +691,18 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
+	// History ownership and the Frontend routing caches converge separately.
+	// Probe the same nonexistent run with forwarding enabled before starting
+	// a real workflow. The old owner must now relay the new owner's NotFound.
+	if err := awaitRestore(ctx, "Frontend forwards to "+target.name, func(ctx context.Context) error {
+		_, err := previous.workflow.SignalWorkflowExecution(ctx, probe)
+		if status.Code(err) != codes.NotFound {
+			return fmt.Errorf("expected forwarded missing execution from %s, got %v", target.name, err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
