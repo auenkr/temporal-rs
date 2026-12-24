@@ -116,6 +116,8 @@ order. Then, by type:
 
 ### Namespace and cluster metadata for `temporal-namespace`
 
+Implemented in `temporal-namespace-store`.
+
 | Trait method | Manager call |
 |---|---|
 | `get_namespace(lookup)` | `MetadataManager::get_namespace`, with exactly one of `id` and `name`; a missing row is `NamespaceNotFound` |
@@ -170,6 +172,8 @@ Go's test helpers from `go/schema`.
 - `TestRustContention` lets four Go and four Rust writers compete for a shard range ID, a task queue lease
   (v1 and v2), the creation of a workflow and the update of a workflow. Each of 50 rounds must have exactly
   one winner, and both sides must win some rounds.
+- `TestRustNamespaceRegistry` and `TestRustClusterMetadata` compare the caches of `temporal-namespace` with
+  Go's after writes by Go. `TestRustSearchAttributes` does so for custom search attributes, in both directions.
 - When two writers create the same workflow and neither saw a current execution, the loser gets
   `Unavailable` with the database's duplicate key error. This is Go's behaviour; Rust copies it.
 

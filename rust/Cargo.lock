@@ -2816,7 +2816,6 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
- "temporal-membership",
  "temporal-proto",
  "thiserror",
  "tokio",
@@ -2944,6 +2943,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "temporal-common",
  "temporal-proto",
  "temporal-tchannel",
  "thiserror",
@@ -2966,6 +2966,20 @@ dependencies = [
  "temporal-proto",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "temporal-namespace-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "temporal-common",
+ "temporal-config",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-proto",
+ "temporal-searchattribute",
+ "tokio",
 ]
 
 [[package]]
@@ -3016,8 +3030,12 @@ dependencies = [
  "serde_json",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
 ]
 

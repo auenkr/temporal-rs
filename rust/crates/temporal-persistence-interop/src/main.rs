@@ -10,6 +10,7 @@
 mod dispatch;
 mod go_json;
 mod managers;
+mod registries;
 
 use std::sync::Arc;
 
@@ -22,14 +23,19 @@ use tokio::net::{UnixListener, UnixStream};
 
 use dispatch::Stores;
 use managers::Managers;
+use registries::Registries;
 
 struct Server {
     stores: Stores,
     managers: Managers,
+    registries: Registries,
 }
 
 impl Server {
     async fn call(&self, method: &str, args: &Value) -> temporal_persistence::Result<Value> {
+        if let Some(result) = self.registries.call(method, args).await {
+            return result;
+        }
         match self.managers.call(method, args).await {
             Some(result) => result,
             None => self.stores.call(method, args).await,
@@ -104,7 +110,8 @@ async fn main() -> anyhow::Result<()> {
     let factory = Arc::new(SqlFactory::new(&config, cluster_name).await?);
     let server = Arc::new(Server {
         stores: Stores::new(&*factory)?,
-        managers: Managers::new(factory, cluster_name)?,
+        managers: Managers::new(factory.clone(), cluster_name)?,
+        registries: Registries::new(factory, cluster_name)?,
     });
     let listener = UnixListener::bind(socket)?;
     // The client waits for this line.

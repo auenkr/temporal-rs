@@ -4,7 +4,8 @@ name: Matching
 
 on:
   push:
-    branches: [worker/m4-matching]
+    branches: [main, "worker/m4-*"]
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -12,14 +13,22 @@ permissions:
 
 concurrency:
   group: matching-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
 
 jobs:
+  affected:
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-matching temporal-streambatcher temporal-worker-versioning
+
   test:
+    needs: affected
+    # ci.yml does the same on main.
+    if: needs.affected.outputs.run == 'true' && github.ref != 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     defaults:
@@ -42,6 +51,8 @@ jobs:
 
   # Values that nodes store, exchange or route by, over random inputs.
   reference:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use prost::Message;
-use temporal_membership::farm::fingerprint32;
+use temporal_common::farm::fingerprint32;
 use temporal_proto::temporal::api::taskqueue::v1::build_id_assignment_rule::Ramp;
 use temporal_proto::temporal::api::taskqueue::v1::{
     BuildIdAssignmentRule, CompatibleBuildIdRedirectRule, RampByPercentage,

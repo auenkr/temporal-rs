@@ -57,6 +57,9 @@ func generateMessages(args []string) {
 		c.truncate()
 		c.taskToken()
 		c.tokenBucket()
+		c.quota()
+		c.limiterTree()
+		c.limiterWait()
 	}
 	c.authorization()
 }
@@ -551,7 +554,6 @@ func (c *cases) tokenBucket() {
 	}
 	first, burst := limit(), c.IntN(20)
 	limiter := rate.NewLimiter(rate.Limit(first), burst)
-	bits := func(f float64) string { return fmt.Sprint(math.Float64bits(f)) }
 	now := int64(1.7e18)
 	var reservations []*rate.Reservation
 	var ops, out []any
@@ -560,7 +562,7 @@ func (c *cases) tokenBucket() {
 		t := time.Unix(0, now)
 		n := pick(c, 0, 1, 1, 1, c.IntN(25))
 		op := c.IntN(6)
-		argument := bits(limit())
+		argument := floatBits(limit())
 		var result any
 		switch op {
 		case 0, 1:
@@ -588,8 +590,8 @@ func (c *cases) tokenBucket() {
 			}
 		}
 		ops = append(ops, []any{op, now, n, argument})
-		out = append(out, []any{result, bits(limiter.TokensAt(t))})
+		out = append(out, []any{result, floatBits(limiter.TokensAt(t))})
 	}
-	c.emit("token_bucket", []any{bits(first), burst, ops}, out)
+	c.emit("token_bucket", []any{floatBits(first), burst, ops}, out)
 }
 

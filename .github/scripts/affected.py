@@ -6,6 +6,8 @@ $GITHUB_OUTPUT:
   packages  Cargo arguments that select the affected crates and their dependents; empty if none
   proto     whether to compare the protobuf encodings with Go
   evals     whether to run the evals
+  component whether to run a workflow that tests only the crates in $COMPONENT_CRATES. Also true if
+            the workflow file itself changed, which $COMPONENT_WORKFLOW names like github.workflow_ref
 
 Compares with the merge base rather than with the previous push: otherwise a small push would replace
 the failed run of the push before it with a green one that checked less.
@@ -19,6 +21,7 @@ import tomllib
 CRATES = "rust/crates/"
 SERVER = "temporal-server"
 PROTO = "temporal-proto"
+AFFECTED = ".github/workflows/affected.yml"
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")
 
 
@@ -125,11 +128,22 @@ def find_affected(base, head):
     return None, reasons, proto or PROTO in affected, evals or SERVER in affected
 
 
+def component_changed(base, head, reasons):
+    """Whether the result of the workflow for one component can differ from the one on main."""
+    if not set(os.environ.get("COMPONENT_CRATES", "").split()).isdisjoint(reasons):
+        return True
+    workflow = os.environ.get("COMPONENT_WORKFLOW", "").partition("@")[0]
+    paths = git("diff", "--name-only", "--no-renames", f"{base}...{head}").splitlines()
+    return AFFECTED in paths or any(workflow.endswith(f"/{path}") for path in paths)
+
+
 def main():
     everything, reasons, proto, evals = "this run is not limited to changes", {}, True, True
+    component = True
     if len(sys.argv) > 1:
         head = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
         everything, reasons, proto, evals = find_affected(sys.argv[1], head)
+        component = bool(everything) or component_changed(sys.argv[1], head, reasons)
     if everything:
         packages = "--workspace"
         print(f"All crates: {everything}")
@@ -138,12 +152,16 @@ def main():
         print(f"Affected crates: {len(reasons)}. All others are NOT checked by this run.")
         for name in sorted(reasons):
             print(f"- {name}: {reasons[name]}")
-    print(f"Protobuf comparison with Go: {'yes' if proto else 'NOT run'}")
-    print(f"Evals: {'yes, if the checks pass' if evals else 'NOT run'}")
+    if "COMPONENT_CRATES" in os.environ:
+        print(f"This workflow: {'yes' if component else 'NOT run'}")
+    else:
+        print(f"Protobuf comparison with Go: {'yes' if proto else 'NOT run'}")
+        print(f"Evals: {'yes, if the checks pass' if evals else 'NOT run'}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         print(f"packages={packages}", file=output)
         print(f"proto={str(proto).lower()}", file=output)
         print(f"evals={str(evals).lower()}", file=output)
+        print(f"component={str(component).lower()}", file=output)
 
 
 main()
