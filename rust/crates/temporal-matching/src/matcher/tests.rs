@@ -1451,6 +1451,8 @@ async fn forwarded_polls_end_with_the_request() {
     let mut setup = Setup::new(child());
     let mut calls = answered_by_test(&mut setup);
     let f = setup.start().await;
+    settle().await;
+    let idle = f.matcher.data.waiting();
     let request = call(None);
     let poll = f.start_poll(PollMetadata::default(), request.clone());
     let forwarded = recv(&mut calls).await;
@@ -1461,7 +1463,7 @@ async fn forwarded_polls_end_with_the_request() {
     request.canceled.cancel();
     settle().await;
     assert!(forwarded.is_closed());
-    assert_eq!(f.matcher.data.waiting().1, 0);
+    assert_eq!(f.matcher.data.waiting(), idle);
 }
 
 #[tokio::test(start_paused = true)]
