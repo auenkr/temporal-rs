@@ -57,10 +57,19 @@ impl MutableState {
         use temporal_proto::temporal::api::history::v1::history_event::Attributes::*;
         for event in events {
             let (name, id) = match event.attributes.as_ref() {
-                Some(WorkflowExecutionStartedEventAttributes(a)) => (&a.parent_workflow_namespace, &a.parent_workflow_namespace_id),
-                Some(StartChildWorkflowExecutionInitiatedEventAttributes(a)) => (&a.namespace, &a.namespace_id),
-                Some(RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => (&a.namespace, &a.namespace_id),
-                Some(SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => (&a.namespace, &a.namespace_id),
+                Some(WorkflowExecutionStartedEventAttributes(a)) => (
+                    &a.parent_workflow_namespace,
+                    &a.parent_workflow_namespace_id,
+                ),
+                Some(StartChildWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
+                Some(RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
+                Some(SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
                 _ => continue,
             };
             if name.is_empty() || !id.is_empty() {
