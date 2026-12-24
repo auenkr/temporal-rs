@@ -353,10 +353,7 @@ from Matching while real RPCs pass on the stock production transport.
 Compared with `handler.go`, `config.go`, `fx.go` and the goroutines of `go/service/matching`, on
 `wip/m4-ownership`. Keep this list current.
 
-RPCs. Every RPC has a Rust handler; these return UNIMPLEMENTED for a part of the requests:
-
-- Polls with session options, and tasks and queries with a session directive.
-- DrainSessionWorkerQueue: only the checks of the request.
+RPCs: every RPC has a Rust handler, and none returns UNIMPLEMENTED for a part of its requests.
 
 Dynamic config that has no effect:
 
@@ -369,9 +366,30 @@ Dynamic config that has no effect:
 
 `matching.maxTaskQueuesInDeployment` is loaded in Go too, but not used there.
 
-Background jobs: the drain of the session queue of an expired worker is missing. The others are ported:
-the scale manager (`scaling.rs`), and `emitLogicalBacklogMetrics`, `updateEphemeralData` and
+Task hooks (`hooks.rs`) are never called. The Go server has no implementation of them either, except in
+tests, and `matching.workerControllerNoPollerHookWindow` is only for them.
+
+Background jobs: all are ported. The latest are the scale manager (`scaling.rs`), and `emitLogicalBacklogMetrics`, `updateEphemeralData` and
 `ephemeralDataChanged` (`partition_jobs.rs`).
+
+## Sessions
+
+`sessions.rs` connects the session parts of the matcher and the backlog with the engine.
+
+- A task with a session directive loads the sticky queue of its worker also if nobody polls it. The worker
+  of several sessions counts as gone if it has not polled for 10 s and DescribeWorker does not find it. An
+  exclusive worker is never checked, but a workflow task makes sure that the queue is assigned to the
+  workflow.
+- DrainSessionWorkerQueue answers at once. Until the drain ends, new tasks get StickyWorkerUnavailable.
+- On a sticky queue whose user data is older than the task, the task stays on its version (`route` in
+  `partition_routing.rs`).
+
+## Errors while a task is added
+
+If a poller gets a new task but history cannot start it, only BusyWorkflow and a flow control limit put the
+task into the backlog. After any other error the caller gets that error, and History adds the task again.
+Rust used to store the task in these cases too, so there could be two. In a passive namespace, tasks are
+stored without trying pollers.
 
 ## The way of requests to the handler
 

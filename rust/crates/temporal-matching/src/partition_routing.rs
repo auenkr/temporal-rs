@@ -169,33 +169,44 @@ impl Manager {
         }
         let build = directive.and_then(|d| d.build_id.as_ref());
         if !matches!(build, Some(BuildId::AssignedBuildId(_))) {
-            if sticky
-                && scheduled.as_ref() != target
-                && !(kind == TaskQueueType::Activity as i32
-                    && scheduled.as_ref().is_some_and(|v| {
-                        !deployments.is_some_and(|d| deployment_data::has_version(d, v))
-                    }))
-            {
-                return Err(Error::sticky_worker_unavailable());
+            // The version of the task if the user data here is older than that. The task stays on it.
+            let newer = match (scheduled.as_ref(), directive, target) {
+                (Some(s), Some(d), Some(target))
+                    if s.deployment_name == target.deployment_name
+                        && d.revision_number > revision
+                        && self.revisions() =>
+                {
+                    Some((s, d.revision_number))
+                }
+                _ => None,
+            };
+            if sticky {
+                let is_current = scheduled.as_ref() == target;
+                // An activity whose task queue does not belong to the version of the workflow.
+                let is_foreign_activity = || {
+                    kind == TaskQueueType::Activity as i32
+                        && scheduled.as_ref().is_some_and(|v| {
+                            !deployments.is_some_and(|d| deployment_data::has_version(d, v))
+                        })
+                };
+                let (chosen, revision) = match newer {
+                    _ if is_current || is_foreign_activity() => (target, 0),
+                    Some((version, revision)) => (Some(version), revision),
+                    // Only a normal queue moves the workflow to its new version.
+                    None => return Err(Error::sticky_worker_unavailable()),
+                };
+                if let Some(chosen) = chosen {
+                    return Ok(Route {
+                        queues: route(QueueVersion::Unversioned, QueueVersion::Unversioned),
+                        target: Some(chosen.clone()),
+                        revision,
+                    });
+                }
             }
             if let Some(target) = target {
-                let (chosen, revision) = match (scheduled.as_ref(), directive) {
-                    (Some(s), Some(d))
-                        if self.revisions()
-                            && s.deployment_name == target.deployment_name
-                            && d.revision_number > revision =>
-                    {
-                        (s, d.revision_number)
-                    }
-                    _ => (target, revision),
-                };
-                let dispatch = if sticky {
-                    QueueVersion::Unversioned
-                } else {
-                    queue(chosen)
-                };
+                let (chosen, revision) = newer.unwrap_or((target, revision));
                 return Ok(Route {
-                    queues: route(QueueVersion::Unversioned, dispatch),
+                    queues: route(QueueVersion::Unversioned, queue(chosen)),
                     target: Some(chosen.clone()),
                     revision,
                 });

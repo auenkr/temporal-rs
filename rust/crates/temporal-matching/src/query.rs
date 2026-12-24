@@ -3,7 +3,7 @@ use crate::{
     client::rpc::call,
     engine::Engine,
     error::{Error, Result},
-    task::{QueryTask, Task},
+    task::{QueryTask, Task, reprocess_error},
 };
 use prost::Message;
 use std::sync::Arc;
@@ -31,9 +31,6 @@ impl Engine {
         r: QueryWorkflowRequest,
         ctx: CallContext,
     ) -> Result<QueryWorkflowResponse> {
-        if r.session_directive.is_some() {
-            return Err(Error::unimplemented("session queries"));
-        }
         let p = Partition::from_proto(
             r.task_queue
                 .as_ref()
@@ -46,16 +43,9 @@ impl Engine {
             .as_ref()
             .and_then(|q| q.execution.as_ref())
             .ok_or_else(|| Error::invalid_argument("missing query execution"))?;
-        if p.sticky_name().is_some()
-            && !self.partitions.lookup(&p).is_some_and(|m| {
-                m.queue().has_poller_after(
-                    crate::clock::unix_nanos(self.services.queues.time.as_ref()) - 10_000_000_000,
-                )
-            })
-        {
-            return Err(Error::sticky_worker_unavailable());
-        }
-        let (manager, _) = self.load(&p).await?;
+        // The query of a session waits for its worker, if that is not gone.
+        let session = r.session_directive.as_ref();
+        let manager = self.load_for_task(&p, session, ctx.deadline).await?;
         let _counts = manager.report_counts();
         manager.check_counts(true)?;
         if r.forward_info.is_none() {
@@ -67,20 +57,24 @@ impl Engine {
             version_directive: r.version_directive.clone(),
             ..Default::default()
         };
-        // A forwarded query waits longer than other tasks, so a version chosen from old user data
-        // would hold it up. Each partition chooses again.
-        let route = manager.route(&info, None)?;
-        let queue = manager.physical(route.queues.dispatch).await?;
         let wait = self.queries.register(&r.namespace_id);
-        let (mut task, reply) = Task::query(wait.id(), r, self.timestamp());
-        manager.default_priority(&mut task);
-        if let Some(response) = queue
-            .dispatch_query(Arc::new(task), reply, ctx.clone())
-            .await?
-        {
-            return Ok(*response);
+        let created = self.timestamp();
+        loop {
+            // A forwarded query waits longer than other tasks, so a version chosen from old user
+            // data would hold it up. Each partition chooses again.
+            let route = manager.route(&info, None)?;
+            let queue = manager.physical(route.queues.dispatch).await?;
+            let (mut task, reply) = Task::query(wait.id(), r.clone(), created);
+            manager.default_priority(&mut task);
+            let dispatched = queue.dispatch_query(Arc::new(task), reply, ctx.clone());
+            match dispatched.await {
+                Ok(Some(response)) => return Ok(*response),
+                Ok(None) => return wait.receive(&ctx).await,
+                // The user data changed while the query waited.
+                Err(error) if error == reprocess_error() => {}
+                Err(error) => return Err(error),
+            }
         }
-        wait.receive(&ctx).await
     }
 
     pub(crate) async fn query_poll(

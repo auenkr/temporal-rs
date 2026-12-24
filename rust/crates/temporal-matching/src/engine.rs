@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, Tag, defs, tags};
@@ -39,6 +39,9 @@ use crate::unload::UnloadCause;
 use crate::user_data::{UserDataManager, UserDataParts};
 use crate::worker_polls::WorkerPolls;
 use crate::workers::{Workers, task_queue_tag};
+
+/// In nanoseconds.
+const NO_POLLER_THRESHOLD: i64 = 120_000_000_000;
 
 pub struct Engine {
     pub services: NodeServices,
@@ -142,9 +145,20 @@ impl Engine {
     }
 
     pub async fn load(self: &Arc<Self>, partition: &Partition) -> Result<(Arc<Manager>, bool)> {
+        self.load_for(partition, false).await
+    }
+
+    /// The queues of exclusive workers count towards a limit once one of these workers polls.
+    pub(crate) async fn load_for(
+        self: &Arc<Self>,
+        partition: &Partition,
+        exclusive_worker: bool,
+    ) -> Result<(Arc<Manager>, bool)> {
         let loaded = self
             .partitions
-            .load(partition, false, |ns| self.build(partition, ns.name()))
+            .load(partition, exclusive_worker, |ns| {
+                self.build(partition, ns.name())
+            })
             .await?;
         if loaded.1 {
             self.published.notify_one();
@@ -230,6 +244,8 @@ impl Engine {
                 metrics: metrics.clone(),
                 fair,
                 closed: CancellationToken::new(),
+                session_draining: AtomicBool::new(false),
+                loaded_at: crate::clock::unix_nanos(services.time.as_ref()),
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
                 scale: scale_manager(partition, &config, &metrics, services.time.clone()),
@@ -292,6 +308,10 @@ pub struct Manager {
     pub(crate) metrics: Handler,
     pub(crate) fair: bool,
     pub(crate) closed: CancellationToken,
+    /// The worker is gone and its tasks are moved elsewhere.
+    pub(crate) session_draining: AtomicBool,
+    /// In unix nanoseconds.
+    loaded_at: i64,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
     /// Only the root partition has it.
@@ -360,6 +380,23 @@ impl Manager {
             .get(&QueueVersion::build_id(build_id))
             .cloned();
         queue.is_some_and(|q| q.has_poller_after(earliest))
+    }
+    /// Counts a task that nobody may be there for. A partition that was loaded recently may not have
+    /// got its polls yet.
+    pub(crate) fn count_without_poller(&self, now: i64) {
+        let earliest = now - NO_POLLER_THRESHOLD;
+        if self.partition.is_root()
+            && self.loaded_at < earliest
+            && !self.queue().has_poller_after(earliest)
+            && !self
+                .versioned_queues()
+                .iter()
+                .any(|queue| queue.has_poller_after(earliest))
+        {
+            defs::NO_RECENT_POLLER_TASKS_PER_TASK_QUEUE_COUNTER
+                .with(&self.metrics)
+                .record(1);
+        }
     }
     pub(crate) fn remove_poller(&self, identity: &str) {
         self.queue().remove_poller(identity);
@@ -438,7 +475,7 @@ impl Manager {
         })
     }
 
-    fn unload(&self, cause: UnloadCause) {
+    pub(crate) fn unload(&self, cause: UnloadCause) {
         if let (Some(engine), Some(owner)) = (self.engine.upgrade(), self.this.upgrade()) {
             engine
                 .partitions

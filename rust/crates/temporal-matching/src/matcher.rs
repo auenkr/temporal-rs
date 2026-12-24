@@ -20,7 +20,6 @@ use temporal_common::metrics::{Handler, defs, tags};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
 use temporal_common::tqid::Partition;
 use temporal_proto::temporal::api::enums::v1::{TaskQueueKind, TaskQueueType};
-use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::server::api::enums::v1::TaskSource;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     DispatchNexusTaskResponse, PollConditions, QueryWorkflowResponse,
@@ -183,12 +182,6 @@ async fn on_behalf_of<T>(
         error = call.ended() => Err(error),
         () = stop.cancelled() => Err(canceled()),
     }
-}
-
-fn is_single_session(metadata: &PollMetadata) -> bool {
-    let options = metadata.session_options.as_ref();
-    let admission = options.and_then(|options| options.admission.as_ref());
-    matches!(admission, Some(Admission::SingleSession(_)))
 }
 
 fn is_no_wait(metadata: &PollMetadata) -> bool {
@@ -722,7 +715,7 @@ impl Matcher {
         // Sessions are only acquired with workflow tasks.
         if partition.kind() == TaskQueueKind::Sticky
             && self.queue_type() == TaskQueueType::Workflow
-            && is_single_session(&metadata)
+            && metadata.is_single_session()
         {
             return self.poll_for_single_session(metadata, call).await;
         }
@@ -833,7 +826,7 @@ impl Matcher {
         let no_wait = is_no_wait(&metadata);
         // Only the poll that acquires the session of a worker may be forwarded, and polls that do
         // not wait have no time for it.
-        let is_local = is_single_session(&metadata)
+        let is_local = metadata.is_single_session()
             && (no_wait || self.parts.partition.kind() == TaskQueueKind::Sticky);
         let poller = Poller {
             kind: PollerKind::Worker,

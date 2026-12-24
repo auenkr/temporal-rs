@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::call::CallContext;
 use crate::engine::Engine;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::lock;
 use crate::physical_queue::IO_TIMEOUT;
 use crate::workers::Expired;
@@ -275,28 +275,6 @@ impl Engine {
                 );
             }
         }
-    }
-
-    /// Validates the request. Session queues are not ported, so there is never anything to drain.
-    pub(crate) async fn drain_session_queue(
-        &self,
-        request: DrainSessionWorkerQueueRequest,
-    ) -> Result<()> {
-        let partition = Partition::from_partition_proto(
-            &request.task_queue_partition.unwrap_or_default(),
-            &request.namespace_id,
-        );
-        if partition.sticky_name().is_none() {
-            return Err(Error::invalid_argument(
-                "only a sticky task queue partition can be drained",
-            ));
-        }
-        let queues = &self.services.queues;
-        let namespace = queues.namespaces.by_id(&request.namespace_id).await?;
-        if !namespace.is_active_in(&queues.current_cluster) {
-            return Ok(());
-        }
-        Err(Error::unimplemented("session worker queues"))
     }
 }
 

@@ -52,6 +52,7 @@ mod reachability;
 pub mod scale_manager;
 mod scaling;
 pub mod services;
+mod sessions;
 pub mod stats;
 pub mod task;
 pub mod task_tracker;

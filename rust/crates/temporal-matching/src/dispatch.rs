@@ -1,4 +1,4 @@
-//! Dispatch of ordinary workflow and activity tasks on the unversioned queue.
+//! Dispatch of workflow and activity tasks.
 use crate::call::CallContext;
 use crate::engine::{Engine, Manager, partition_tags};
 use crate::error::{Error, ErrorKind, Result};
@@ -6,15 +6,16 @@ use crate::fc_manager::send_hints;
 use crate::lock;
 use crate::matcher_data::{PollMatch, SyncMatchOutcome};
 use crate::poll::{PollMetadata, StartedTask};
-use crate::task::{DropReason, Payload, Task};
+use crate::task::{DropReason, Payload, Task, reprocess_error};
 use std::sync::Arc;
 use temporal_common::go::Duration;
 use temporal_common::metrics::{defs, tags};
 use temporal_common::tqid::Partition;
 use temporal_proto::temporal::api::common::v1::WorkerVersionCapabilities;
-use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, TaskQueueType};
+use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, TaskQueueKind, TaskQueueType};
 use temporal_proto::temporal::api::workflowservice::v1 as workflow;
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
+use temporal_proto::temporal::server::api::taskqueue::v1::task_version_directive::BuildId;
 use temporal_proto::temporal::server::api::taskqueue::v1::{LimiterRef, TaskForwardInfo};
 use temporal_worker_versioning::capabilities;
 use temporal_worker_versioning::version::to_string_v32;
@@ -31,6 +32,18 @@ pub enum Poll {
     Nexus,
     Workflow(workflow::PollWorkflowTaskQueueRequest),
     Activity(workflow::PollActivityTaskQueueRequest),
+}
+
+/// Whether a matched task that was not started should wait in the backlog. After other errors history
+/// adds the task again.
+fn goes_to_backlog(error: &Error) -> bool {
+    match error.kind() {
+        ErrorKind::ResourceExhausted(detail) => {
+            detail.cause() == ResourceExhaustedCause::BusyWorkflow
+        }
+        ErrorKind::FlowControlBlocked => true,
+        _ => false,
+    }
 }
 
 struct Registration<'a>(&'a Engine, String);
@@ -60,55 +73,91 @@ impl Engine {
             .and_then(|t| std::time::Duration::try_from(t).ok())
             .filter(|t| !t.is_zero())
             .map(|t| timestamp(now.saturating_add(crate::clock::duration_nanos(t))));
-        let sticky = p.sticky_name().is_some();
-        if sticky
-            && !self
-                .partitions
-                .lookup(&p)
-                .is_some_and(|m| m.queue().has_poller_after(now - 10_000_000_000))
+        let session = info.session_directive.as_ref();
+        let m = self.load_for_task(&p, session, call.deadline).await?;
+        if session.is_some_and(|session| session.is_exclusive_worker_assigned)
+            && p.sticky_name().is_some()
+            && p.task_type() == TaskQueueType::Workflow as i32
         {
-            return Err(Error::sticky_worker_unavailable());
+            m.ensure_exclusive_worker(&info.workflow_id).await?;
         }
-        let (m, _) = self.load(&p).await?;
         let _counts = m.report_counts();
         m.check_counts(true)?;
+        if m.is_session_draining() {
+            return Err(Error::sticky_worker_unavailable());
+        }
         if forward.is_none() {
             m.count_added_task();
         }
         m.refresh_config()?;
-        if info.session_directive.is_some() {
-            return Err(Error::unimplemented("session queues"));
-        }
-        let route = m.route(&info, forward.as_ref())?;
-        let dispatch = m.physical(route.queues.dispatch.clone()).await?;
-        let (mut task, reply) = Task::for_sync_match(info.clone(), forward);
-        route.apply(&mut task, None);
-        m.default_priority(&mut task);
-        let offered = dispatch.try_sync_match(Arc::new(task), reply, call).await;
-        send_hints(offered.hints);
-        let mut assigned = String::new();
-        if offered.outcome != SyncMatchOutcome::Success || offered.error.is_some() {
-            let Some(version) = route.queues.spool else {
-                return Err(offered.error.unwrap_or_else(crate::call::canceled));
-            };
-            if matches!(info.version_directive.as_ref().and_then(|d|d.build_id.as_ref()),Some(temporal_proto::temporal::server::api::taskqueue::v1::task_version_directive::BuildId::UseAssignmentRules(_))) {
-                assigned=version.v2_build_id().into();
+        let directive = info.version_directive.as_ref();
+        let behavior = directive.map_or_else(Default::default, |d| d.behavior());
+        let assigns_build_id = directive
+            .is_some_and(|d| matches!(d.build_id, Some(BuildId::UseAssignmentRules(_))));
+        let queues = &self.services.queues;
+        let namespace = queues.namespaces.by_id(p.namespace_id()).await?;
+        let mut was_forwarded = false;
+        let version = loop {
+            let route = m.route(&info, forward.as_ref())?;
+            let dispatch = m.physical(route.queues.dispatch.clone()).await?;
+            m.count_without_poller(crate::clock::unix_nanos(queues.time.as_ref()));
+            if !namespace.is_active_in(&queues.current_cluster) {
+                break route.queues.spool;
             }
-            m.physical(version).await?.spool_task(info).await?;
-        }
+            let (mut task, reply) = Task::for_sync_match(info.clone(), forward.clone());
+            route.apply(&mut task, None);
+            m.default_priority(&mut task);
+            let offered = dispatch
+                .try_sync_match(Arc::new(task), reply, call.clone())
+                .await;
+            was_forwarded = offered.forwarded;
+            if forward.is_some() {
+                send_hints(offered.hints);
+            }
+            if offered.outcome == SyncMatchOutcome::Success
+                && !offered.error.as_ref().is_some_and(goes_to_backlog)
+            {
+                // The partition that got the task from history counts it.
+                if forward.is_none() {
+                    let result = defs::names::TASK_ADD_RESULT_SYNC_MATCH;
+                    dispatch.record_task_add(result, was_forwarded, behavior);
+                }
+                // History tries again after an error.
+                return offered.error.map_or(Ok(String::new()), Err);
+            }
+            if offered.error != Some(reprocess_error()) {
+                break route.queues.spool;
+            }
+            // The user data changed while the task waited.
+        };
+        let Some(version) = version else {
+            // The partition that forwarded the task stores it.
+            return Err(Error::cancelled("remote sync match failed"));
+        };
+        let assigned = if assigns_build_id {
+            version.v2_build_id().to_owned()
+        } else {
+            String::new()
+        };
+        let spool = m.physical(version).await?;
+        spool.spool_task(info).await?;
+        let result = defs::names::TASK_ADD_RESULT_BACKLOG;
+        spool.record_task_add(result, was_forwarded, behavior);
         Ok(assigned)
     }
 
     pub(crate) async fn poll(
         self: &Arc<Self>,
         p: Partition,
-        meta: PollMetadata,
+        mut meta: PollMetadata,
         poll: Poll,
         call: CallContext,
     ) -> Result<Option<StartedTask>> {
-        if meta.session_options.is_some() {
-            return Err(Error::unimplemented("session polls"));
-        }
+        let single_session = meta.is_single_session();
+        meta.single_session_acquisition = single_session
+            && p.kind() == TaskQueueKind::Normal
+            && matches!(poll, Poll::Workflow(_));
+        let exclusive_worker = single_session && p.sticky_name().is_some();
         let _registration = if !meta.forwarded_from.is_empty() || meta.poller_id.is_empty() {
             None
         } else {
@@ -137,7 +186,7 @@ impl Engine {
             if let Some(error) = call.error() {
                 return Err(error);
             }
-            let (m, _) = self.load(&p).await?;
+            let (m, _) = self.load_for(&p, exclusive_worker).await?;
             let _counts = m.report_counts();
             m.check_counts(false)?;
             let start = crate::clock::unix_nanos(self.services.queues.time.as_ref());
@@ -503,6 +552,16 @@ mod tests {
         ] {
             assert_eq!(AfterFailure::of(&error), expected, "{error}");
         }
+    }
+
+    #[test]
+    fn matched_tasks_go_to_the_backlog_only_if_blocked() {
+        let exhausted =
+            |cause| Error::resource_exhausted(cause, ResourceExhaustedScope::Namespace, "busy");
+        assert!(goes_to_backlog(&Error::flow_control_blocked()));
+        assert!(goes_to_backlog(&exhausted(ResourceExhaustedCause::BusyWorkflow)));
+        assert!(!goes_to_backlog(&exhausted(ResourceExhaustedCause::RpsLimit)));
+        assert!(!goes_to_backlog(&Error::unavailable("starting")));
     }
 
     #[test]
