@@ -695,3 +695,20 @@ async fn an_update_leaves_a_dead_session_worker() {
         task = Box::pin(worker) => assert_eq!(task.messages.len(), 1),
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn auto_reset_without_a_bad_binary_leaves_the_current_run_alone() {
+    let run = Run::start(|_| {}).await;
+    let mut task = run.task(Category::TRANSFER, |kind| matches!(kind, TaskKind::Workflow { .. }));
+    // A local namespace ignores the version on the transfer.
+    task.kind = TaskKind::ResetWorkflow { version: 37 };
+    let before = run.events().await;
+    run.api.auto_reset(&task).await.unwrap();
+    assert_eq!(run.events().await, before);
+
+    let complete = CompleteWorkflowExecutionCommandAttributes::default();
+    run.complete_task(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)).await;
+    let closed = run.events().await;
+    run.api.auto_reset(&task).await.unwrap();
+    assert_eq!(run.events().await, closed);
+}

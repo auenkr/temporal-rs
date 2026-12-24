@@ -581,7 +581,7 @@ impl MutableState {
     }
 
     /// The first auto-reset point whose worker binary is now marked as bad.
-    pub(super) fn has_auto_reset_point(&self, namespace: &Namespace) -> bool {
+    pub(crate) fn has_auto_reset_point(&self, namespace: &Namespace) -> bool {
         let now = self.now();
         let points = self.execution_info.auto_reset_points.iter();
         points.flat_map(|points| &points.points).any(|point| {

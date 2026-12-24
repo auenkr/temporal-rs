@@ -8,6 +8,7 @@ mod delete;
 pub mod external;
 mod history;
 mod query;
+mod reset;
 pub(crate) mod query_deadline;
 mod session;
 mod signal;

@@ -56,16 +56,17 @@ jobs:
           rustup toolchain install --no-self-update
           cargo test --package temporal-history --test go_compat --locked -- --ignored --nocapture
 
-      - name: Record ReleaseLimiter calls in the Go transfer executor
+      - name: Check stale resets and record limiter releases in Go
         working-directory: go
         env:
           LIMITER_REFERENCE: ${{ runner.temp }}/limiter.tsv
         run: |
-          jq -n --arg target "$PWD/service/history/release_limiter_reference_test.go" \
-            --arg source "$GITHUB_WORKSPACE/evals/history/testdata/limiter/release_test.go" \
-            '{Replace: {($target): $source}}' > "$RUNNER_TEMP/limiter-overlay.json"
+          jq -n --arg dir "$GITHUB_WORKSPACE/evals/history/testdata/transfer" '{Replace: {
+            "service/history/release_limiter_reference_test.go": ($dir + "/release_test.go"),
+            "service/history/reset_reference_test.go": ($dir + "/reset_test.go")
+          }}' > "$RUNNER_TEMP/limiter-overlay.json"
           go test -overlay "$RUNNER_TEMP/limiter-overlay.json" ./service/history \
-            -count=1 -run '^TestReleaseLimiterReference$'
+            -count=1 -run '^TestReleaseLimiterReference$|^TestTransferQueueActiveTaskExecutorSuite$/^TestResetWithoutBadBinary$'
           test -s "$LIMITER_REFERENCE"
 
       - name: Compare release requests and errors in Rust
