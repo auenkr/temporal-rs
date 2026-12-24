@@ -112,8 +112,10 @@ fn creates_root_once_and_respects_transition_settings() {
 #[test]
 #[ignore = "Go callback lifecycle from evals/history/handoff"]
 fn go_callback_handoff() {
-    use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{BackoffTask, CallbackStatus::*};
     use crate::workflow::mutable_state::callbacks::Validation;
+    use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{
+        BackoffTask, CallbackStatus::*,
+    };
 
     let prefix = std::env::var("HANDOFF_ROOT").unwrap();
     let read = |name: &str| std::fs::read(format!("{prefix}.{name}")).unwrap();
@@ -126,37 +128,73 @@ fn go_callback_handoff() {
         ("succeeded", Succeeded, 2),
     ] {
         let wire = pb::WorkflowMutableState::decode(read(stage).as_slice()).unwrap();
-        let nodes = wire.chasm_nodes.into_iter().map(|(path, node)| {
-            (path, ChasmNode {
-                metadata: Stored::new(node.metadata.unwrap()),
-                data: node.data.map(DataBlob::try_from).transpose().unwrap(),
+        let nodes = wire
+            .chasm_nodes
+            .into_iter()
+            .map(|(path, node)| {
+                (
+                    path,
+                    ChasmNode {
+                        metadata: Stored::new(node.metadata.unwrap()),
+                        data: node.data.map(DataBlob::try_from).transpose().unwrap(),
+                    },
+                )
             })
-        }).collect();
+            .collect();
         let mut state = load(nodes);
         let cb = state.workflow_callback("req-1-0").unwrap().unwrap();
         assert_eq!((cb.status, cb.attempt), (status as i32, attempt));
-        assert_eq!(state.validate_callback_backoff("req-1-0", &BackoffTask { attempt }).unwrap(), status == BackingOff);
+        assert_eq!(
+            state
+                .validate_callback_backoff("req-1-0", &BackoffTask { attempt })
+                .unwrap(),
+            status == BackingOff
+        );
         if status == Scheduled {
-            let task = pb::ChasmTaskInfo::decode(read(&format!("{stage}.task")).as_slice()).unwrap();
-            assert_eq!(state.validate_callback_invocation(&task).unwrap(), Validation::Current);
+            let task =
+                pb::ChasmTaskInfo::decode(read(&format!("{stage}.task")).as_slice()).unwrap();
+            assert_eq!(
+                state.validate_callback_invocation(&task).unwrap(),
+                Validation::Current
+            );
             let mut stale = task.clone();
             stale.task_versioned_transition_offset += 1;
-            assert_eq!(state.validate_callback_invocation(&stale).unwrap(), Validation::Missing);
+            assert_eq!(
+                state.validate_callback_invocation(&stale).unwrap(),
+                Validation::Missing
+            );
             let mut legacy = task;
             legacy.task_versioned_transition = None;
-            assert_eq!(state.validate_callback_invocation(&legacy).unwrap(), Validation::Current);
+            assert_eq!(
+                state.validate_callback_invocation(&legacy).unwrap(),
+                Validation::Current
+            );
         }
         if stage != "scheduled" {
-            assert_ne!(state.validate_callback_invocation(&first).unwrap(), Validation::Current);
+            assert_ne!(
+                state.validate_callback_invocation(&first).unwrap(),
+                Validation::Current
+            );
         }
-        assert!(matches!(state.close_transaction_as_mutation(Active, None), Err(Error::NotPorted(_))));
+        assert!(matches!(
+            state.close_transaction_as_mutation(Active, None),
+            Err(Error::NotPorted(_))
+        ));
         let result = pb::WorkflowMutableState {
-            chasm_nodes: state.to_record().chasm_nodes.into_iter().map(|(path, node)| {
-                (path, pb::ChasmNode {
-                    metadata: Some(node.metadata.into_message()),
-                    data: node.data.map(Into::into),
+            chasm_nodes: state
+                .to_record()
+                .chasm_nodes
+                .into_iter()
+                .map(|(path, node)| {
+                    (
+                        path,
+                        pb::ChasmNode {
+                            metadata: Some(node.metadata.into_message()),
+                            data: node.data.map(Into::into),
+                        },
+                    )
                 })
-            }).collect(),
+                .collect(),
             ..Default::default()
         };
         std::fs::write(format!("{prefix}.{stage}.rust"), result.encode_to_vec()).unwrap();
@@ -166,69 +204,161 @@ fn go_callback_handoff() {
 #[test]
 #[ignore = "Go callback mutations from evals/history/handoff"]
 fn go_callback_mutations() {
-    use crate::workflow::mutable_state::callbacks::CallbackEvent;
     use crate::time;
+    use crate::workflow::mutable_state::callbacks::CallbackEvent;
     use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
 
     let prefix = std::env::var("HANDOFF_ROOT").unwrap();
     let read = |name: &str| std::fs::read(format!("{prefix}.{name}")).unwrap();
     let task = |name: &str| pb::ChasmTaskInfo::decode(read(name).as_slice()).unwrap();
     let nodes = |name: &str| {
-        pb::WorkflowMutableState::decode(read(name).as_slice()).unwrap().chasm_nodes.into_iter()
-            .map(|(key, value)| (key, ChasmNode {
-                metadata: Stored::new(value.metadata.unwrap()),
-                data: value.data.map(DataBlob::try_from).transpose().unwrap(),
-            })).collect::<BTreeMap<_, _>>()
+        pb::WorkflowMutableState::decode(read(name).as_slice())
+            .unwrap()
+            .chasm_nodes
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key,
+                    ChasmNode {
+                        metadata: Stored::new(value.metadata.unwrap()),
+                        data: value.data.map(DataBlob::try_from).transpose().unwrap(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
     };
     let key = "req-1-0";
     let path = "Callbacks#req-1-0";
     let first = task("scheduled.task");
     let retry = task("rescheduled.task");
     let at = |seconds| Time::from_timestamp(seconds, 0).unwrap();
-    let backoff = load(nodes("backoff")).workflow_callback(key).unwrap().unwrap();
+    let backoff = load(nodes("backoff"))
+        .workflow_callback(key)
+        .unwrap()
+        .unwrap();
     let retry_at = time::time_value(backoff.next_attempt_schedule_time.as_ref());
     let mut state = load(nodes("standby"));
     state.execution_info.transition_history = vec![transition(1, 1)];
     state.current_version = 1;
     for (name, event) in [
         ("scheduled", CallbackEvent::Schedule),
-        ("backoff", CallbackEvent::Failed { task: &first, at: at(103), message: "retry".into(), retry_at: Some(retry_at) }),
-        ("rescheduled", CallbackEvent::Resume { attempt: 1, now: retry_at }),
-        ("succeeded", CallbackEvent::Succeeded { task: &retry, at: at(105) }),
+        (
+            "backoff",
+            CallbackEvent::Failed {
+                task: &first,
+                at: at(103),
+                message: "retry".into(),
+                retry_at: Some(retry_at),
+            },
+        ),
+        (
+            "rescheduled",
+            CallbackEvent::Resume {
+                attempt: 1,
+                now: retry_at,
+            },
+        ),
+        (
+            "succeeded",
+            CallbackEvent::Succeeded {
+                task: &retry,
+                at: at(105),
+            },
+        ),
     ] {
-        let (mutation, events) = state.close_callback_transaction(key, event).unwrap().unwrap();
+        let (mutation, events) = state
+            .close_callback_transaction(key, event)
+            .unwrap()
+            .unwrap();
         assert!(events.is_empty());
-        assert_eq!(mutation.upsert_chasm_nodes, nodes(&format!("{name}.delta")), "{name}");
+        assert_eq!(
+            mutation.upsert_chasm_nodes,
+            nodes(&format!("{name}.delta")),
+            "{name}"
+        );
         assert!(mutation.delete_chasm_nodes.is_empty());
         assert_eq!(state.to_record().chasm_nodes, nodes(name), "{name}");
-        let tasks: Vec<_> = mutation.tasks.values().flatten().filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. })).collect();
+        let tasks: Vec<_> = mutation
+            .tasks
+            .values()
+            .flatten()
+            .filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. }))
+            .collect();
         assert_eq!(tasks.len(), usize::from(name != "succeeded"));
         if name == "scheduled" || name == "rescheduled" {
-            let TaskKind::Chasm(outbound) = &tasks[0].kind else { panic!("expected callback invocation") };
+            let TaskKind::Chasm(outbound) = &tasks[0].kind else {
+                panic!("expected callback invocation")
+            };
             assert_eq!(outbound.info, task(&format!("{name}.task")));
             assert_eq!(outbound.destination, "http://cb-1");
             let mut stale = outbound.info.clone();
             stale.task_versioned_transition_offset += 1;
-            assert!(state.close_callback_transaction(key, CallbackEvent::Succeeded { task: &stale, at: at(105) }).unwrap().is_none());
+            assert!(
+                state
+                    .close_callback_transaction(
+                        key,
+                        CallbackEvent::Succeeded {
+                            task: &stale,
+                            at: at(105)
+                        }
+                    )
+                    .unwrap()
+                    .is_none()
+            );
         } else if name == "backoff" {
             assert_eq!(tasks[0].visibility_time, retry_at);
         }
-        assert!(state.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().is_none());
+        assert!(
+            state
+                .close_callback_transaction(key, CallbackEvent::Regenerate)
+                .unwrap()
+                .is_none()
+        );
         if name != "succeeded" {
             let mut lost = nodes(name);
             let node = lost.get_mut(path).unwrap();
-            let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else { panic!("missing component") };
-            for t in attrs.side_effect_tasks.iter_mut().chain(&mut attrs.pure_tasks) {
+            let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else {
+                panic!("missing component")
+            };
+            for t in attrs
+                .side_effect_tasks
+                .iter_mut()
+                .chain(&mut attrs.pure_tasks)
+            {
                 t.physical_task_status = 0;
             }
             let mut recovered = load(lost);
             recovered.current_version = 1;
-            let (regen, _) = recovered.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().unwrap();
+            let (regen, _) = recovered
+                .close_callback_transaction(key, CallbackEvent::Regenerate)
+                .unwrap()
+                .unwrap();
             assert_eq!(regen.upsert_chasm_nodes[path], nodes(name)[path]);
-            let regenerated: Vec<_> = regen.tasks.values().flatten().filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. })).collect();
+            let regenerated: Vec<_> = regen
+                .tasks
+                .values()
+                .flatten()
+                .filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. }))
+                .collect();
             assert_eq!(regenerated, tasks);
-            assert!(recovered.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().is_none());
+            assert!(
+                recovered
+                    .close_callback_transaction(key, CallbackEvent::Regenerate)
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
-    assert!(state.close_callback_transaction(key, CallbackEvent::Succeeded { task: &retry, at: at(106) }).unwrap().is_none());
+    assert!(
+        state
+            .close_callback_transaction(
+                key,
+                CallbackEvent::Succeeded {
+                    task: &retry,
+                    at: at(106)
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
 }

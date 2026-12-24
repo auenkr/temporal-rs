@@ -197,41 +197,53 @@ impl WorkflowApi {
         let buffered = state.has_buffered_events();
         if let Some(sticky) = &request.sticky_attributes
             && let Some(queue) = &sticky.worker_task_queue
-            && !queue.name.is_empty() {
+            && !queue.name.is_empty()
+        {
             state.set_sticky_task_queue(&queue.name, sticky.schedule_to_start_timeout)?;
         }
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
         for command in &request.commands {
-        match &command.attributes {
-        Some(Attributes::StartTimerCommandAttributes(timer)) => {
-            state.add_timer_started(event.event_id, timer.clone())?;
-        }
-        Some(Attributes::CancelTimerCommandAttributes(timer)) => {
-            state.add_timer_canceled(event.event_id, timer.timer_id.clone(), request.identity.clone())?;
-        }
-        Some(Attributes::CancelWorkflowExecutionCommandAttributes(cancel)) if !buffered => {
-            state.add_workflow_execution_canceled(temporal_proto::temporal::api::history::v1::WorkflowExecutionCanceledEventAttributes {
+            match &command.attributes {
+                Some(Attributes::StartTimerCommandAttributes(timer)) => {
+                    state.add_timer_started(event.event_id, timer.clone())?;
+                }
+                Some(Attributes::CancelTimerCommandAttributes(timer)) => {
+                    state.add_timer_canceled(
+                        event.event_id,
+                        timer.timer_id.clone(),
+                        request.identity.clone(),
+                    )?;
+                }
+                Some(Attributes::CancelWorkflowExecutionCommandAttributes(cancel)) if !buffered => {
+                    state.add_workflow_execution_canceled(temporal_proto::temporal::api::history::v1::WorkflowExecutionCanceledEventAttributes {
                 workflow_task_completed_event_id: event.event_id,
                 details: cancel.details.clone(),
             })?;
-        }
-        Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
-            super::activity::schedule(state, event.event_id, activity.clone())?;
-        }
-        Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) if !buffered => {
-        state.add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
-            workflow_task_completed_event_id: event.event_id,
-            result: complete.result.clone(),
-            ..Default::default()
-        })?;
-        }
-        _ => return Err(Error::NotPorted("workflow task command")),
-        }
+                }
+                Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
+                    super::activity::schedule(state, event.event_id, activity.clone())?;
+                }
+                Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete))
+                    if !buffered =>
+                {
+                    state.add_workflow_execution_completed(
+                        WorkflowExecutionCompletedEventAttributes {
+                            workflow_task_completed_event_id: event.event_id,
+                            result: complete.result.clone(),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                _ => return Err(Error::NotPorted("workflow task command")),
+            }
         }
         if buffered && !state.has_pending_workflow_task() {
-            state.add_workflow_task_scheduled(false, temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal)?;
+            state.add_workflow_task_scheduled(
+                false,
+                temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal,
+            )?;
         }
         state.prepare_callback_workflow_task()?;
         lease
