@@ -268,7 +268,7 @@ impl Route {
                 r.current_version = self.key.clone();
                 r.current_deployment_version = None;
                 r.current_version_changed_time = now;
-                signal = demotion_mode(ctx)?;
+                signal = demotion_mode(ctx,read(state).signal_demotion)?;
             } else if let Some(p) = self.percentage {
                 if r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
@@ -305,7 +305,7 @@ impl Route {
                     last_checked_time: now,
                     ..Default::default()
                 });
-                demotion_mode(ctx)?;
+                demotion_mode(ctx,read(state).signal_demotion)?;
             }
             let mut s = read(state);
             if let Some(old) = s.data.versions.get(&key) {
@@ -325,7 +325,7 @@ impl Route {
     }
 }
 
-fn demotion_mode(ctx: &Context) -> Result<bool, Error> {
+fn demotion_mode(ctx: &Context,enabled:bool) -> Result<bool, Error> {
     if ctx.get_version("commit-routing-first", -1, 0) < 0 {
         return Ok(false);
     }
@@ -334,7 +334,7 @@ fn demotion_mode(ctx: &Context) -> Result<bool, Error> {
     }
     let mode = ctx.mutable_side_effect(
         "version-demotion-signal-enabled",
-        || false,
+        || enabled,
         |b| value::single(value::json(b)),
         |old, new| {
             value::from_json::<bool>(value::first(Some(old)))
@@ -516,7 +516,7 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
 fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
     ready(s)?;
     let d = &s.data;
-    let Some(summary) = d.versions.get(&args.version) else {
+    if !d.versions.contains_key(&args.version) {
         return Err(Error::application(
             "version not found in deployment",
             "Version not found in deployment",
@@ -544,9 +544,7 @@ fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
             false,
         ));
     }
-    if summary.compute_config.is_some() {
-        return Err(unsupported());
-    }
+
     Ok(())
 }
 async fn delete(

@@ -1,5 +1,6 @@
 //! Deployment version workflow and synchronous or revision-based propagation.
 mod lifecycle;
+pub(super) mod compute;
 mod routing;
 use temporal_proto::temporal::{
     api::enums::v1::{VersionDrainageStatus, WorkerDeploymentVersionStatus as Status},
@@ -223,7 +224,7 @@ pub(super) async fn run(
     if version < 2 && !data.started_deployment_workflow {
         return Err(unsupported("legacy deployment startup").into());
     }
-    if data.compute_config.is_some() || (version < 2 && lifecycle::draining(&data)) {
+    if version < 2 && (data.compute_config.is_some() || lifecycle::draining(&data)) {
         return Err(unsupported("compute controllers and legacy drainage").into());
     }
     data.create_time
@@ -243,17 +244,13 @@ pub(super) async fn run(
         lifecycle::refresh(&ctx, &handle, settings);
     }
     handlers(&ctx, &handle).await;
-    ctx.get_version("sync-compute-validation-status", -1, 0);
+    compute::bootstrap(&ctx,&handle);
     let gate = ctx.get_version("wait-for-pending-propagations", -1, 1);
     let force = ctx.signal_channel("force-continue-as-new", decode::<ForceCanVersionSignalArgs>);
     // In Go these markers are recorded by the signal coroutine after the main coroutine waits.
-    for id in [
-        "reactivation-signal",
-        "demote-version-signal",
-        "sync-validation-status-signal",
-    ] {
-        ctx.get_version(id, -1, 0);
-    }
+    let may_reactivate=ctx.get_version("reactivation-signal",-1,0)>=0;
+    let may_demote=ctx.get_version("demote-version-signal",-1,0)>=0;
+    let validation=(ctx.get_version("sync-validation-status-signal",-1,0)>=0).then(||ctx.signal_channel("sync-validation-status",compute::decode_status));
     let demote = ctx.signal_channel(
         "demote-version",
         decode::<temporal_proto::temporal::server::api::deployment::v1::DemoteVersionSignalArgs>,
@@ -264,7 +261,7 @@ pub(super) async fn run(
     let mut replacement = None;
     loop {
         ctx.wait_until(|| {
-            if !demote.is_empty() || !reactivate.is_empty() {
+            if (may_demote && !demote.is_empty()) || (may_reactivate && !reactivate.is_empty()) || validation.as_ref().is_some_and(|ch|!ch.is_empty()) {
                 return true;
             }
             while let Some(signal) = force.try_receive() {
@@ -288,7 +285,11 @@ pub(super) async fn run(
             finished && (version.pending == 0 || may_skip) && (version.dirty || suggested || forced)
         })
         .await?;
-        if let Some(args) = demote.try_receive() {
+        if let Some(status)=validation.as_ref().and_then(|ch|ch.try_receive()){
+            compute::apply(&ctx,&handle,status).await;
+            continue;
+        }
+        if may_demote && let Some(args) = demote.try_receive() {
             if let Some(r) = args.routing_config {
                 let _guard = enter(&ctx, &handle).await?;
                 if !state(&handle).deleted {
@@ -297,7 +298,7 @@ pub(super) async fn run(
             }
             continue;
         }
-        if reactivate.try_receive().is_some() {
+        if may_reactivate && reactivate.try_receive().is_some() {
             lifecycle::reactivate(&ctx, &handle).await?;
             continue;
         }

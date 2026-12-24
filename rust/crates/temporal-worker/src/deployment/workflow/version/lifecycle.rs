@@ -1,5 +1,5 @@
 //! Revisioned version drainage and deletion. Only the isolated workflow
-//! registers these handlers while controller and legacy histories are guarded.
+//! registers these handlers while legacy histories are guarded.
 use super::*;
 use temporal_common::timestamp::from_proto_timestamp;
 use temporal_proto::temporal::{
@@ -35,7 +35,7 @@ pub(super) fn begin(ctx: &Context, data: &mut VersionLocalState) {
         last_checked_time: now,
     });
 }
-async fn notify(ctx: &Context, handle: &Handle) {
+pub(super) async fn notify(ctx: &Context, handle: &Handle) {
     let (name, summary) = {
         let version = state(handle);
         let Some(id) = &version.data.version else {
@@ -165,8 +165,8 @@ async fn delete(
         if v.deleted {
             return Ok(None);
         }
-        if !v.revisioned || v.data.compute_config.is_some() {
-            return Err(unsupported("legacy or controlled deletion"));
+        if !v.revisioned {
+            return Err(unsupported("legacy deletion"));
         }
         if matches!(v.data.status(), Status::Current | Status::Ramping) {
             return Err(Error::application(
