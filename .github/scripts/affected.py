@@ -168,4 +168,5 @@ def main():
         print(f"component={str(component).lower()}", file=output)
 
 
-main()
+if __name__ == "__main__":
+    main()

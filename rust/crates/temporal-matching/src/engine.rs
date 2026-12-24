@@ -2,11 +2,12 @@
 
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, Tag, defs, tags};
 use temporal_common::tqid::Partition;
+use temporal_dynamicconfig::gradual::{self, GradualSubscription};
 use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_membership::ServiceResolver;
 use temporal_namespace::Lookup;
@@ -26,7 +27,9 @@ use crate::fc_manager::{ConcurrencyLimitSource, FcManager};
 use crate::force_load::load_children;
 use crate::lock;
 use crate::nexus_endpoints::{self, NexusEndpoints};
+use crate::outstanding::OutstandingPolls;
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
+use crate::partition_routing::info_in_backlog;
 use crate::physical_queue::{PartitionStats, PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
@@ -40,13 +43,17 @@ use crate::user_data::{UserDataManager, UserDataParts};
 use crate::worker_polls::WorkerPolls;
 use crate::workers::{Workers, task_queue_tag};
 
+/// In nanoseconds.
+const NO_POLLER_THRESHOLD: i64 = 120_000_000_000;
+
 pub struct Engine {
     pub services: NodeServices,
     pub partitions: PartitionEngine<Manager>,
     pub(crate) config: Arc<Collection>,
     readiness: Arc<Readiness>,
     pub(crate) stopping: TaskTracker,
-    pub polls: Mutex<HashMap<String, CancellationToken>>,
+    /// By poller ID.
+    pub(crate) polls: OutstandingPolls,
     pub(crate) queries: crate::pending::Pending<
         temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse,
     >,
@@ -120,7 +127,7 @@ impl Engine {
             stopping: TaskTracker::new(),
             nexus: Default::default(),
             queries: Default::default(),
-            polls: Mutex::default(),
+            polls: OutstandingPolls::default(),
             loaded: AtomicI64::new(0),
             published: tokio::sync::Notify::new(),
         })
@@ -142,9 +149,20 @@ impl Engine {
     }
 
     pub async fn load(self: &Arc<Self>, partition: &Partition) -> Result<(Arc<Manager>, bool)> {
+        self.load_for(partition, false).await
+    }
+
+    /// The queues of exclusive workers count towards a limit once one of these workers polls.
+    pub(crate) async fn load_for(
+        self: &Arc<Self>,
+        partition: &Partition,
+        exclusive_worker: bool,
+    ) -> Result<(Arc<Manager>, bool)> {
         let loaded = self
             .partitions
-            .load(partition, false, |ns| self.build(partition, ns.name()))
+            .load(partition, exclusive_worker, |ns| {
+                self.build(partition, ns.name())
+            })
             .await?;
         if loaded.1 {
             self.published.notify_one();
@@ -230,10 +248,13 @@ impl Engine {
                 metrics: metrics.clone(),
                 fair,
                 closed: CancellationToken::new(),
+                session_draining: AtomicBool::new(false),
+                loaded_at: crate::clock::unix_nanos(services.time.as_ref()),
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
                 scale: scale_manager(partition, &config, &metrics, services.time.clone()),
                 concurrency_limits: OnceLock::new(),
+                settings: Mutex::default(),
                 described: described.take(),
             }
         });
@@ -281,6 +302,12 @@ pub(crate) fn partition_tags(partition: &Partition, config: &QueueConfig) -> Vec
     all
 }
 
+/// Changes of these settings have an effect while the partition is loaded.
+struct Settings {
+    _rates: [Subscription; 3],
+    _fairness: GradualSubscription,
+}
+
 pub struct Manager {
     pub(crate) engine: Weak<Engine>,
     this: Weak<Self>,
@@ -292,16 +319,56 @@ pub struct Manager {
     pub(crate) metrics: Handler,
     pub(crate) fair: bool,
     pub(crate) closed: CancellationToken,
+    /// The worker is gone and its tasks are moved elsewhere.
+    pub(crate) session_draining: AtomicBool,
+    /// In unix nanoseconds.
+    loaded_at: i64,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
     /// Only the root partition has it.
     pub(crate) scale: Option<ScaleManager>,
     concurrency_limits: OnceLock<Subscription>,
+    /// Until the partition is unloaded.
+    settings: Mutex<Option<Settings>>,
     /// Answers that needed other partitions. Only the root partition has it.
     pub(crate) described: Option<DescribeCache>,
 }
 
 impl Manager {
+    /// Fairness decides which tables are used, so the partition is loaded again when it changes, and
+    /// then drains the other tables.
+    fn follow_settings(&self, config: &Arc<Collection>) {
+        let Ok(kind) = TaskQueueType::try_from(self.partition.task_type()) else {
+            return;
+        };
+        let task_queue = self.partition.task_queue().name();
+        let args = (self.config.namespace(), task_queue, kind);
+        let weak = self.this.clone();
+        let (fair, fairness) = gradual::subscribe(
+            &keys::MATCHING_ENABLE_FAIRNESS.get(config),
+            args,
+            self.partition.gradual_change_key().as_bytes(),
+            move |_| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.unload(UnloadCause::ConfigChange);
+                }
+            },
+        );
+        *lock(&self.settings) = Some(Settings {
+            _rates: self.rates.follow(config, args),
+            _fairness: fairness,
+        });
+        if (fair && self.partition.supports_fairness()) != self.fair
+            && let Some(this) = self.this.upgrade()
+        {
+            // It changed since the partition was built, which holds a lock that unloading needs.
+            tokio::spawn(async move {
+                let _ = this.initialized().await;
+                this.unload(UnloadCause::ConfigChange);
+            });
+        }
+    }
+
     /// Only activities are limited, if the namespace may use that.
     fn concurrency_limit_source(&self, engine: &Engine) -> ConcurrencyLimitSource {
         if self.partition.task_type() != TaskQueueType::Activity as i32 {
@@ -360,6 +427,23 @@ impl Manager {
             .get(&QueueVersion::build_id(build_id))
             .cloned();
         queue.is_some_and(|q| q.has_poller_after(earliest))
+    }
+    /// Counts a task that nobody may be there for. A partition that was loaded recently may not have
+    /// got its polls yet.
+    pub(crate) fn count_without_poller(&self, now: i64) {
+        let earliest = now - NO_POLLER_THRESHOLD;
+        if self.partition.is_root()
+            && self.loaded_at < earliest
+            && !self.queue().has_poller_after(earliest)
+            && !self
+                .versioned_queues()
+                .iter()
+                .any(|queue| queue.has_poller_after(earliest))
+        {
+            defs::NO_RECENT_POLLER_TASKS_PER_TASK_QUEUE_COUNTER
+                .with(&self.metrics)
+                .record(1);
+        }
     }
     pub(crate) fn remove_poller(&self, identity: &str) {
         self.queue().remove_poller(identity);
@@ -438,7 +522,7 @@ impl Manager {
         })
     }
 
-    fn unload(&self, cause: UnloadCause) {
+    pub(crate) fn unload(&self, cause: UnloadCause) {
         if let (Some(engine), Some(owner)) = (self.engine.upgrade(), self.this.upgrade()) {
             engine
                 .partitions
@@ -514,6 +598,9 @@ impl ManagedPartition for Manager {
             });
             self.concurrency_limits.get_or_init(|| subscription);
         }
+        if let Some(engine) = self.engine.upgrade() {
+            self.follow_settings(&engine.config);
+        }
         self.user_data.start();
         self.queue().start();
         let mut data = self.user_data.watch_user_data();
@@ -546,6 +633,7 @@ impl ManagedPartition for Manager {
     }
     fn stop(&self, cause: UnloadCause) {
         self.closed.cancel();
+        lock(&self.settings).take();
         if let Some(scale) = &self.scale {
             scale.stop();
         }
@@ -557,13 +645,17 @@ impl ManagedPartition for Manager {
                 if let Some(scale) = &this.scale {
                     scale.stopped().await;
                 }
-                for q in versions.into_values() {
-                    q.stop(cause).await;
-                    q.stopped().await;
-                }
+                // All save their state before anything waits for jobs, because a job may wait until
+                // the partition is loaded again, which waits for the saved state.
                 queue.stop(cause).await;
+                for q in versions.values() {
+                    q.stop(cause).await;
+                }
                 user_data.stop();
                 queue.stopped().await;
+                for q in versions.values() {
+                    q.stopped().await;
+                }
                 user_data.stopped().await;
             });
         }
@@ -597,12 +689,22 @@ impl QueueHost for Manager {
     }
     async fn add_spooled_task(&self, task: Task, queue: &PhysicalQueue) -> Result<()> {
         let mut task = task;
-        let route = self.route(
-            task.event_data()
-                .ok_or_else(|| Error::internal("missing task event"))?,
-            None,
-        )?;
-        route.apply(&mut task, Some(&queue.key().version));
+        let backlog = &queue.key().version;
+        let info = task
+            .event_data()
+            .ok_or_else(|| Error::internal("missing task event"))?;
+        let route = self.route(&info_in_backlog(info, backlog), None)?;
+        if let Some(spool) = &route.queues.spool
+            && spool.to_deployment() != backlog.to_deployment()
+        {
+            // A pinned activity was taken for an independent one, since no worker of its version
+            // had polled for activities yet.
+            let spool = self.physical(spool.clone()).await?;
+            spool.spool_task(info.clone()).await?;
+            task.moved();
+            return Ok(());
+        }
+        route.apply(&mut task, Some(backlog));
         let target = self.physical(route.queues.dispatch).await?;
         target.add_task_to_matcher(&Arc::new(task))
     }

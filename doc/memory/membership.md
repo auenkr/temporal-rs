@@ -150,3 +150,10 @@ Not ported:
 - Network tests start with `let _limit = limit::seconds(n);` (`temporal-tchannel/tests/limit/`), which ends the test
   process with a message when a test hangs. When a test plays the peer by hand, wait first for the side that can
   report an error: a TChannel test once hung waiting for a frame after the call that should have sent it had failed.
+
+### Gossip reaches the members one after another
+
+`real_server` once failed in run 51517108804 (job 159228610962): it waited until the frontend listed the
+new Rust node, then compared the Rust node's view with that of the *history* host, which had not received
+the gossip yet (three members instead of four). The comparison is still exact, but now waits up to 60 s for
+the host that it asks. A condition seen on one member says nothing about the others.

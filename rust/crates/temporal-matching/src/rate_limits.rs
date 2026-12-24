@@ -7,8 +7,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_proto::temporal::api::common::v1::Priority;
-use temporal_proto::temporal::api::enums::v1::RateLimitSource;
+use temporal_proto::temporal::api::enums::v1::{RateLimitSource, TaskQueueType};
 use temporal_proto::temporal::api::taskqueue::v1::{RateLimitConfig, TaskQueueConfig};
 
 use crate::fairness::{WeightOverrides, effective_weight};
@@ -112,6 +113,42 @@ impl RateLimits {
         let _ = self.on_change.set(Box::new(f));
     }
 
+    /// Takes over changes of the settings of a task queue until the subscriptions are dropped.
+    pub fn follow(
+        self: &Arc<Self>,
+        config: &Arc<Collection>,
+        task_queue: (&str, &str, TaskQueueType),
+    ) -> [Subscription; 3] {
+        let this = Arc::downgrade(self);
+        let (rate, namespace) = keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE
+            .get(config)
+            .subscribe(task_queue.0, move |rate| {
+                if let Some(this) = this.upgrade() {
+                    this.set_admin_namespace_rate(rate);
+                }
+            });
+        self.set_admin_namespace_rate(rate);
+        let this = Arc::downgrade(self);
+        let (rate, queue) = keys::ADMIN_MATCHING_NAMESPACE_TASKQUEUE_TO_PARTITION_DISPATCH_RATE
+            .get(config)
+            .subscribe(task_queue, move |rate| {
+                if let Some(this) = this.upgrade() {
+                    this.set_admin_task_queue_rate(rate);
+                }
+            });
+        self.set_admin_task_queue_rate(rate);
+        let this = Arc::downgrade(self);
+        let (count, partitions) = keys::MATCHING_NUM_TASKQUEUE_READ_PARTITIONS
+            .get(config)
+            .subscribe(task_queue, move |count| {
+                if let Some(this) = this.upgrade() {
+                    this.set_read_partitions(count as i32);
+                }
+            });
+        self.set_read_partitions(count as i32);
+        [namespace, queue, partitions]
+    }
+
     fn update(&self, f: impl FnOnce(&mut State)) {
         let fraction = (self.fraction)();
         let changed = {
@@ -204,6 +241,35 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use temporal_proto::temporal::api::taskqueue::v1::RateLimit;
+
+    #[tokio::test]
+    async fn follows_the_settings_of_its_task_queue() {
+        let settings = temporal_dynamicconfig::MemoryClient::new();
+        let config = Collection::new(settings.clone());
+        config.start();
+        let r = Arc::new(limits(100.0, 1, 1.0));
+        let subscriptions = r.follow(&config, ("ns", "tq", TaskQueueType::Workflow));
+        r.set_worker_rps(Some(40.0));
+        let wait_for = async |want: f64| {
+            let reached = async {
+                while lock(&r.state).effective_rps != want {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(10), reached).await;
+            assert!(result.is_ok(), "{} is not {want}", r.effective_rps().0);
+        };
+        let partitions = &keys::MATCHING_NUM_TASKQUEUE_READ_PARTITIONS;
+        let _partitions = settings.override_setting(partitions, 2);
+        wait_for(20.0).await;
+        let rate = &keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE;
+        let _namespace = settings.override_setting(rate, 10.0);
+        wait_for(10.0).await;
+        let rate = &keys::ADMIN_MATCHING_NAMESPACE_TASKQUEUE_TO_PARTITION_DISPATCH_RATE;
+        let _queue = settings.override_setting(rate, 5.0);
+        wait_for(5.0).await;
+        drop(subscriptions);
+    }
 
     fn limits(admin: f64, partitions: i32, fraction: f64) -> RateLimits {
         RateLimits::new(admin, admin, partitions, Arc::new(move || fraction))

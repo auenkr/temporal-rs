@@ -2,7 +2,7 @@ use crate::{
     call::CallContext,
     engine::Engine,
     error::{Error, Result},
-    task::{NexusTask, Task},
+    task::{NexusTask, Task, reprocess_error},
 };
 use prost::Message;
 use std::sync::Arc;
@@ -14,6 +14,8 @@ use temporal_proto::temporal::api::{
 };
 use temporal_proto::temporal::server::api::{
     matchingservice::v1::{dispatch_nexus_task_response::Outcome, *},
+    persistence::v1::TaskInfo,
+    taskqueue::v1::{TaskVersionDirective, task_version_directive::BuildId},
     token::v1::NexusTask as Token,
 };
 use tokio::time::Instant;
@@ -66,17 +68,31 @@ impl Engine {
             .and_then(|v| Duration::parse(v).ok())
             .and_then(|d| now.checked_add(d.to_std()));
         let wait = self.nexus.register(&request.namespace_id);
-        let (mut task, reply) = Task::nexus(wait.id(), request, end, operation, self.timestamp());
-        m.default_priority(&mut task);
-        let route = m.route(&Default::default(), None)?;
-        let q = m.physical(route.queues.dispatch).await?;
-        let result = match q
-            .dispatch_nexus_task(Arc::new(task), reply, call.clone())
-            .await
-        {
-            Ok(Some(response)) => Ok(*response),
-            Ok(None) => wait.receive(&call).await,
-            Err(e) => Err(e),
+        let created = self.timestamp();
+        // Nexus tasks belong to no workflow, so they always go to the newest version.
+        let info = TaskInfo {
+            version_directive: Some(TaskVersionDirective {
+                build_id: Some(BuildId::UseAssignmentRules(())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = loop {
+            let route = m.route(&info, None)?;
+            let q = m.physical(route.queues.dispatch).await?;
+            let (mut task, reply) =
+                Task::nexus(wait.id(), request.clone(), end, operation, created);
+            m.default_priority(&mut task);
+            match q
+                .dispatch_nexus_task(Arc::new(task), reply, call.clone())
+                .await
+            {
+                Ok(Some(response)) => break Ok(*response),
+                Ok(None) => break wait.receive(&call).await,
+                // The user data changed while the task waited.
+                Err(e) if e == reprocess_error() => {}
+                Err(e) => break Err(e),
+            }
         };
         match result {
             Err(e) if e.code() == tonic::Code::DeadlineExceeded => Ok(timeout()),
