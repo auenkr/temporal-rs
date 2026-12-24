@@ -84,6 +84,9 @@ impl MutableState {
         to.workflow_execution_timer_task_status = from.workflow_execution_timer_task_status;
         to.children_initialized_post_reset_point =
             from.children_initialized_post_reset_point.clone();
+        // The new run is written in the transaction that closes this one, which only loads the
+        // namespaces for this run. Go asks the registry again.
+        next.namespaces = self.namespaces.clone();
         next
     }
 

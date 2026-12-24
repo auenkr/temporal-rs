@@ -86,5 +86,17 @@ The focused Actions comparison observes transaction IDs on executions and
 current_executions in fresh PostgreSQL databases. Each of two pointer changes
 must share a transaction with the corresponding update and insert. The
 original SDK assertions still check result, latest run and first-run status.
-DescribeWorkflowExecution covers core run fields. Pending work, callbacks,
-search attribute aliases and versioned queue transitions need separate coverage.
+
+Runs 51524767544 and 51525068146 failed on Rust with "namespace ... has to be
+loaded before this operation". The successor closes its snapshot in the
+transaction of the previous run, but start_transaction only loads namespaces
+for the previous run. next_run_in_chain now copies them, as rebuild.rs did.
+The unit test missed this because its helper provided the namespace by hand.
+Do not provide state in a test helper that the engine never provides.
+
+DescribeWorkflowExecution covers core run fields and pending activities,
+children and workflow tasks. It leaves these fields empty without an error:
+callbacks, Nexus operations, request ID infos, versioning and build ID fields,
+workflow and activity pause info, reset run ID and last reset time, external
+payload sizes, time skipping info and the propagated Nexus context. Memo and
+search attributes come from mutable state only. Go falls back to visibility.
