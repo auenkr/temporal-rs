@@ -45,7 +45,9 @@ impl WorkflowApi {
 
 fn messages<K: Ord, T>(stored: BTreeMap<K, Stored<T>>) -> BTreeMap<K, T> {
     let messages = stored.into_iter();
-    messages.map(|(id, info)| (id, info.into_message())).collect()
+    messages
+        .map(|(id, info)| (id, info.into_message()))
+        .collect()
 }
 
 fn record_to_proto(record: WorkflowMutableState) -> pb::WorkflowMutableState {
