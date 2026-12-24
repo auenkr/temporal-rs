@@ -311,3 +311,53 @@ func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowService
 	}
 	return deploymentState{state, detail}, nil
 }
+
+// Request the very same completion event in Temporal JSON and protobuf JSON.
+func checkHTTPResult(ctx context.Context, ns string, execution *commonpb.WorkflowExecution) error {
+	for _, full := range []bool{false, true} {
+		url := "http://127.0.0.1:7243/api/v1/namespaces/" + ns + "/workflows/" + execution.WorkflowId + "/history?execution.run_id=" + execution.RunId
+		accept := "application/json+pretty"
+		if full {
+			url += "&pretty&noPayloadShorthand"
+			accept += "+no-payload-shorthand"
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		if !full {
+			req.Header.Set("Accept", accept)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		var answer struct {
+			History struct {
+				Events []struct {
+					Completed struct {
+						Result json.RawMessage
+					} `json:"workflowExecutionCompletedEventAttributes"`
+				}
+			}
+		}
+		err = json.NewDecoder(resp.Body).Decode(&answer)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || len(answer.History.Events) != 5 || resp.Header.Get("Content-Type") != accept {
+			return fmt.Errorf("HTTP history %s: %s, type %q, events %d, decode %v", url, resp.Status, resp.Header.Get("Content-Type"), len(answer.History.Events), err)
+		}
+		result := answer.History.Events[4].Completed.Result
+		if full {
+			var values struct{ Payloads []struct{ Data []byte } }
+			if json.Unmarshal(result, &values) != nil || len(values.Payloads) != 1 || string(values.Payloads[0].Data) != `{"answer":42}` {
+				return fmt.Errorf("unexpected protobuf JSON result %s", result)
+			}
+		} else {
+			var values []struct{ Answer int }
+			if json.Unmarshal(result, &values) != nil || len(values) != 1 || values[0].Answer != 42 {
+				return fmt.Errorf("unexpected shorthand result %s", result)
+			}
+		}
+	}
+	return nil
+}

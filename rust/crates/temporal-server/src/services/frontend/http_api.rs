@@ -1,4 +1,6 @@
 //! In-process HTTP bindings for public protobuf methods. All requests pass through the gRPC chain.
+mod payloads;
+use payloads::{Direction, Format};
 use crate::startup::Shared;
 use axum::{
     Router,
@@ -308,6 +310,9 @@ async fn invoke(
             parameter(&mut body, descriptor.clone(), key, &value)?;
         }
     }
+    if !Format::from_header(headers_in, "content-type").full {
+        payloads::convert(&mut body, descriptor.clone(), Direction::Input)?;
+    }
     let message = DynamicMessage::deserialize(descriptor, body)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
     let mut request = tonic::Request::new(message);
@@ -354,7 +359,11 @@ async fn invoke(
     let response = grpc
         .unary(request, binding.path.clone(), Wire(binding.method.output()))
         .await?;
-    serde_json::to_value(response.into_inner()).map_err(|e| Status::internal(e.to_string()))
+    let mut value = serde_json::to_value(response.into_inner()).map_err(|e| Status::internal(e.to_string()))?;
+    if !Format::response(uri, headers_in).full {
+        payloads::convert(&mut value, binding.method.output(), Direction::Output)?;
+    }
+    Ok(value)
 }
 
 async fn handle(
@@ -386,16 +395,15 @@ async fn handle(
             (code, status_json(&gateway.pool, &error))
         }
     };
-    let pretty = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
-        .any(|(key, _)| key == "pretty");
-    let body = if pretty {
+    let format = Format::response(&uri, &headers);
+    let body = if format.pretty {
         serde_json::to_vec_pretty(&json)
     } else {
         serde_json::to_vec(&json)
     };
     (
         status,
-        [("content-type", "application/json")],
+        [("content-type", format.content_type())],
         body.unwrap_or_default(),
     )
         .into_response()

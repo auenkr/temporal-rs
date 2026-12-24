@@ -61,7 +61,11 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	command := &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
-			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+				Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{{
+					Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`{"answer":42}`),
+				}}},
+			},
 		},
 	}
 	_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
@@ -94,6 +98,9 @@ func smokeHistory(ctx context.Context, client workflowservice.WorkflowServiceCli
 		if event.GetEventType() != want[i] || event.GetEventId() != int64(i+1) {
 			return nil, fmt.Errorf("unexpected event at index %d: %v", i, event)
 		}
+	}
+	if err := checkHTTPResult(ctx, namespace, execution); err != nil {
+		return nil, err
 	}
 	return resp.History, nil
 }
