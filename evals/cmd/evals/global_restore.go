@@ -148,10 +148,13 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "receiver" || mode == "receiver-reverse" {
-		receive := (offset != 0) == (mode == "receiver")
+	if mode == "sender-rust" {
+		mode = "history"
+	}
+	if mode == "sender" || mode == "receiver" || mode == "receiver-reverse" {
+		rustHistory := (offset != 0) == (mode == "receiver")
 		mode = "go"
-		if receive {
+		if rustHistory {
 			mode = "history"
 		}
 	}
@@ -483,7 +486,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
 			}
 		}
-		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go") {
+		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
@@ -551,7 +554,7 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 // Require local standby state whenever the active History has a stream sender.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "go" || mode == "matching" || mode == "receiver" {
+	if mode == "go" || mode == "matching" || mode == "receiver" || strings.HasPrefix(mode, "sender") {
 		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch); err != nil {
 			return err
 		}
@@ -588,7 +591,7 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	if err != nil {
 		return err
 	}
-	return awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
+	if err := awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		response, err := standby.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{
 			Namespace: name, Execution: execution,
@@ -611,7 +614,10 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 			return fmt.Errorf("unexpected standby version history %v", items)
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	return waitForReplicationAcks(ctx, standby.name, time.Now())
 }
 
 // Without a persisted reader, Go starts catch-up at the current end of the
