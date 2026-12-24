@@ -6,6 +6,7 @@ from pathlib import Path
 import affected
 
 WORKFLOWS = {
+    "worker": ".github/workflows/worker-compat.yml",
     "matching": ".github/workflows/matching.yml",
     "validation": ".github/workflows/validation.yml",
     "membership": ".github/workflows/membership-interop.yml",
@@ -34,6 +35,7 @@ def select(base, head, components):
     return {
         key: bool(set(components[key]).intersection(reasons))
         or workflow in paths
+        or (key == "worker" and any(path.startswith("evals/") for path in paths))
         or (key == "persistence" and "evals/scripts/compare-persistence.sh" in paths)
         for key, workflow in WORKFLOWS.items()
     }

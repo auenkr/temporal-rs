@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,11 +24,13 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/scheduler"
+	"go.temporal.io/server/service/worker/workerdeployment"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -98,6 +101,7 @@ func TestScheduleTakeover(t *testing.T) {
 	startGo := func() func() {
 		w := worker.New(cli, queue, worker.Options{Identity: goScheduler})
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
+		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			if activity.GetInfo(ctx).Attempt == 1 {
 				return nil, errors.New("every first start fails")
@@ -338,4 +342,182 @@ func TestScheduleTakeover(t *testing.T) {
 	if int64(len(started)) != last.Info.ActionCount {
 		t.Errorf("%d workflows were started, but the schedule counts %d", len(started), last.Info.ActionCount)
 	}
+
+	t.Run("deployment-manager", func(t *testing.T) {
+		const deploymentID = "deployment-takeover"
+		next(rust)
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: deploymentID, TaskQueue: queue},
+			workerdeployment.WorkerDeploymentWorkflowType, &deploymentspb.WorkerDeploymentWorkflowArgs{
+				NamespaceName: env.Namespace, NamespaceId: namespaceID, DeploymentName: "takeover",
+				State: &deploymentspb.WorkerDeploymentLocalState{CreateRequestId: "original"},
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := func(name string, out any) {
+			t.Helper()
+			v, err := cli.QueryWorkflow(ctx, deploymentID, "", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.Get(out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		describe := func() *deploymentspb.WorkerDeploymentLocalState {
+			t.Helper()
+			var d deploymentspb.QueryDescribeWorkerDeploymentResponse
+			query(workerdeployment.QueryDescribeDeployment, &d)
+			if d.State == nil || d.State.CreateTime == nil || d.State.RoutingConfig == nil || len(d.State.ConflictToken) != 15 {
+				t.Fatalf("incomplete deployment: %v", &d)
+			}
+			return d.State
+		}
+		update := func(name string, out any, args ...any) error {
+			t.Helper()
+			handle, err := cli.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+				WorkflowID: deploymentID, UpdateName: name, Args: args, WaitForStage: client.WorkflowUpdateStageCompleted,
+			})
+			if err != nil {
+				return err
+			}
+			return handle.Get(ctx, out)
+		}
+		firstRunID := run.GetRunID()
+		original := describe()
+		details, err := cli.DescribeWorkflowExecution(ctx, deploymentID, firstRunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		memo, err := workerdeployment.DecodeWorkerDeploymentMemo(details.WorkflowExecutionInfo.Memo)
+		if err != nil || memo.DeploymentName != "takeover" || !proto.Equal(memo.CreateTime, original.CreateTime) ||
+			!proto.Equal(memo.RoutingConfig, original.RoutingConfig) || memo.RoutingConfig.GetCurrentVersion() != "__unversioned__" {
+			t.Fatalf("Go cannot read the initial Rust deployment memo: %v, %v", memo, err)
+		}
+		override := proto.Clone(original).(*deploymentspb.WorkerDeploymentLocalState)
+		override.ManagerIdentity = "bootstrap"
+		if err := cli.SignalWorkflow(ctx, deploymentID, firstRunID, workerdeployment.ForceCANSignalName,
+			&deploymentspb.ForceCANDeploymentSignalArgs{OverrideState: override}); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(30 * time.Second); ; {
+			current, err := cli.DescribeWorkflowExecution(ctx, deploymentID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.WorkflowExecutionInfo.Execution.RunId != firstRunID {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("deployment did not continue as new")
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		next(startGo)
+		if !proto.Equal(override, describe()) {
+			t.Fatal("Go lost the Rust force-continue state override")
+		}
+		next(rustKilled)
+		var request deploymentspb.CreateRequestIDQueryResponse
+		query(workerdeployment.QueryCreateRequestID, &request)
+		if request.RequestId != "original" || !bytes.Equal(original.ConflictToken, request.ConflictToken) {
+			t.Fatalf("Rust lost creation state: %v", &request)
+		}
+		var created deploymentspb.CreateWorkerDeploymentResponse
+		if err := update(workerdeployment.CreateWorkerDeployment, &created, &deploymentspb.CreateWorkerDeploymentArgs{RequestId: "original"}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(created.ConflictToken, original.ConflictToken) {
+			t.Fatal("duplicate creation changed the token")
+		}
+		before := describe()
+		for i, manager := range []string{"alpha", "beta"} {
+			if i == 1 {
+				next(startGo)
+			}
+			var changed deploymentspb.SetManagerIdentityResponse
+			args := &deploymentspb.SetManagerIdentityArgs{ManagerIdentity: manager, Identity: "operator", ConflictToken: before.ConflictToken}
+			if err := update(workerdeployment.SetManagerIdentity, &changed, args); err != nil {
+				t.Fatal(err)
+			}
+			after := describe()
+			var when time.Time
+			if err := when.UnmarshalBinary(changed.ConflictToken); err != nil || when.Before(original.CreateTime.AsTime()) ||
+				changed.PreviousManagerIdentity != before.ManagerIdentity || after.ManagerIdentity != manager ||
+				after.LastModifierIdentity != "operator" || !bytes.Equal(changed.ConflictToken, after.ConflictToken) ||
+				bytes.Equal(before.ConflictToken, after.ConflictToken) || !proto.Equal(original.CreateTime, after.CreateTime) {
+				t.Fatalf("manager transition %d: %v -> %v, response %v", i, before, after, &changed)
+			}
+			before = after
+		}
+		next(rust)
+		if err := update(workerdeployment.SetManagerIdentity, nil, &deploymentspb.SetManagerIdentityArgs{
+			ManagerIdentity: "stale", ConflictToken: original.ConflictToken,
+		}); err == nil || !strings.Contains(err.Error(), "conflict token mismatch") {
+			t.Fatalf("wrong stale token outcome: %v", err)
+		}
+		if !proto.Equal(before, describe()) {
+			t.Fatal("rejected update changed state")
+		}
+		if err := update(workerdeployment.DeleteDeployment, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := run.Get(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		stop = func() {}
+
+		count := 0
+		for runID := firstRunID; runID != ""; {
+			history := &historypb.History{}
+			events := cli.GetWorkflowHistory(ctx, deploymentID, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			runID = ""
+			var owner string
+			for events.HasNext() {
+				event, err := events.Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				history.Events = append(history.Events, event)
+				if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+					t.Fatalf("deployment task failed: %v", failed)
+				}
+				if task := event.GetWorkflowTaskCompletedEventAttributes(); task != nil {
+					owner = task.Identity
+				}
+				if continued := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); continued != nil {
+					runID = continued.NewExecutionRunId
+				}
+			}
+			want := []string{rustScheduler, rustScheduler, rustScheduler, goScheduler, rustScheduler}
+			if count >= len(want) || owner != want[count] {
+				t.Fatalf("unexpected worker %q on deployment run %d", owner, count)
+			}
+			replayer := worker.NewWorkflowReplayer()
+			replayer.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
+			if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
+				t.Fatalf("Go replay %d: %v", count, err)
+			}
+			encoded, err := proto.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := rustCommand("--replay")
+			cmd.Stdin = bytes.NewReader(encoded)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Rust replay %d: %v: %s", count, err, output)
+			}
+			count++
+		}
+		if count != 5 {
+			t.Fatalf("got %d deployment runs, want 5", count)
+		}
+	})
+}
+
+func evalDeployment(ctx workflow.Context, args *deploymentspb.WorkerDeploymentWorkflowArgs) error {
+	return workerdeployment.Workflow(ctx, func() workerdeployment.DeploymentWorkflowVersion {
+		return workerdeployment.VersionDataRevisionNumber
+	}, func() int { return 100 }, func() bool { return false }, args)
 }

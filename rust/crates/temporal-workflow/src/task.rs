@@ -22,6 +22,7 @@ use temporal_proto::temporal::api::{
         WorkflowTaskFailedCause,
     },
     failure::v1::Failure,
+    protocol::v1::Message,
     query::v1::{WorkflowQuery, WorkflowQueryResult},
     sdk::v1::WorkflowTaskCompletedMetadata,
     taskqueue::v1::{StickyExecutionAttributes, TaskQueue},
@@ -41,6 +42,7 @@ use crate::{
     local::{self, LocalEvent, LocalLimits},
     matching::match_replay,
     registry::WorkflowResult,
+    update::event_id,
 };
 
 pub(crate) const SDK_NAME: &str = "temporal-go";
@@ -467,6 +469,7 @@ impl Run {
         let checks_replay = response.query.is_none() && has_full_history(response);
         let events = std::mem::take(&mut response.history.get_or_insert_default().events);
         let previous = response.previous_started_event_id;
+        let mut messages = std::mem::take(&mut response.messages);
         let query = response.query.as_ref().map(|query| Query {
             query_type: &query.query_type,
             previous_started_event_id: previous,
@@ -501,6 +504,9 @@ impl Run {
         };
         let mut replayed = Vec::new();
         let mut recorded = Vec::new();
+        let mut replayed_messages = Vec::new();
+        // How many commands there were before the last workflow task.
+        let mut before_last = None;
         'batches: loop {
             let batch = history.next_batch().await?;
             let Some(last) = batch.events.last() else {
@@ -513,7 +519,10 @@ impl Run {
                 && last.event_type() == EventType::WorkflowTaskStarted
                 && history.at_end()
             {
-                // The commands of the last workflow task are not in the history yet.
+                // The events of the last commands are in the part that is not replayed.
+                if let Some(count) = before_last {
+                    replayed.truncate(count);
+                }
                 break;
             }
             let is_replayed = |id, is_command| -> bool { id <= previous || is_command };
@@ -524,6 +533,14 @@ impl Run {
             } else if self.sdk_name != SDK_NAME || self.sdk_version != SDK_VERSION {
                 self.sdk_updated = true;
             }
+            before_last = Some(replayed.len());
+            let mut messages = if replays {
+                recorded_updates(batch.accepted, &batch.admitted)?
+            } else {
+                let mut messages = std::mem::take(&mut messages);
+                messages.extend(batch.admitted);
+                messages
+            };
             {
                 let mut env = lock(&execution.env);
                 env.flags.set(batch.flags.iter().copied());
@@ -550,6 +567,13 @@ impl Run {
                 if event.event_type() == EventType::MarkerRecorded {
                     continue;
                 }
+                // Before the event come those that belong to one that this does not see.
+                for message in take_up_to(&mut messages, event.event_id - 1) {
+                    execution.receive(&message)?;
+                    if stops(execution) {
+                        break 'batches;
+                    }
+                }
                 execution.process(event, replaying, !replaying && position + 1 == count)?;
                 if event.event_type() == EventType::WorkflowTaskStarted
                     && event.event_id == previous
@@ -559,6 +583,12 @@ impl Run {
                 if stops(execution) {
                     break 'batches;
                 }
+                for message in take_up_to(&mut messages, event.event_id) {
+                    execution.receive(&message)?;
+                    if stops(execution) {
+                        break 'batches;
+                    }
+                }
             }
             for marker in local {
                 execution.process(marker, true, false)?;
@@ -567,9 +597,12 @@ impl Run {
                 }
             }
             if replays {
-                let commands = lock(&execution.env).commands.take(true);
+                let mut env = lock(&execution.env);
+                let commands = env.commands.take(true);
+                let sent = std::mem::take(&mut env.updates.outbox);
                 if checks_replay {
                     replayed.extend(commands);
+                    replayed_messages.extend(sent);
                 }
             }
             if response.query.is_some() && reached_query {
@@ -593,7 +626,8 @@ impl Run {
             )));
         }
         if checks_replay && !stops(execution) {
-            match_replay(&replayed, &recorded, &mut lock(&execution.env).flags)?;
+            let flags = &mut lock(&execution.env).flags;
+            match_replay(&replayed, &recorded, &replayed_messages, flags)?;
         }
         if let Some(End::Broken(error)) = &execution.ended {
             return Err(error.clone());
@@ -616,6 +650,8 @@ impl Run {
             }
         }
         self.new_commands.extend(env.commands.take(true));
+        env.updates.forget_completed();
+        let messages = std::mem::take(&mut env.updates.outbox);
         let mut commands = std::mem::take(&mut self.new_commands);
         if let Some(query) = &task.query {
             return Some(Completion::Query(Box::new(
@@ -680,6 +716,7 @@ impl Run {
         let request = RespondWorkflowTaskCompletedRequest {
             task_token: task.task_token.clone(),
             commands,
+            messages: messages.into_iter().map(|sent| sent.message).collect(),
             identity: options.identity.clone(),
             sticky_attributes,
             return_new_workflow_task: true,
@@ -702,6 +739,40 @@ impl Run {
         };
         Some(Completion::Task(Box::new(request)))
     }
+}
+
+/// The updates that a replayed workflow task brought. For one that the server had admitted before, the
+/// request is only in the event of the admission.
+fn recorded_updates(
+    mut accepted: Vec<Message>,
+    admitted: &[Message],
+) -> Result<Vec<Message>, TaskError> {
+    for message in &mut accepted {
+        let instance = &message.protocol_instance_id;
+        // The last one counts if there are several.
+        let admission = admitted
+            .iter()
+            .rfind(|admitted| admitted.protocol_instance_id == *instance);
+        if let Some(admission) = admission {
+            *message = admission.clone();
+        }
+        if message.body.is_none() {
+            return Err(TaskError::History(format!(
+                "missing body in message for update ID {}",
+                message.protocol_instance_id
+            )));
+        }
+    }
+    Ok(accepted)
+}
+
+/// Removes the messages that the workflow may see after an event.
+fn take_up_to(messages: &mut Vec<Message>, id: i64) -> Vec<Message> {
+    let (taken, left) = std::mem::take(messages)
+        .into_iter()
+        .partition(|message| event_id(message) <= id);
+    *messages = left;
+    taken
 }
 
 fn is_local_activity(event: &temporal_proto::temporal::api::history::v1::HistoryEvent) -> bool {

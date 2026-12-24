@@ -19,8 +19,9 @@ use crate::{
     command::IllegalState,
     env::{Env, Info, Task, lock},
     local::{LocalEvent, panic_message},
-    registry::{Registry, WorkflowResult},
+    registry::{Exit, Registry, WorkflowResult},
     task::TaskError,
+    update,
 };
 
 /// Why a run does not go on.
@@ -34,6 +35,15 @@ pub(crate) enum End {
 struct Coroutine {
     task: Task,
     polled: bool,
+}
+
+impl Coroutine {
+    fn new(task: Task) -> Self {
+        Self {
+            task,
+            polled: false,
+        }
+    }
 }
 
 pub(crate) struct Execution {
@@ -121,13 +131,13 @@ impl Execution {
         let context = Context::new(self.env.clone());
         let returned = self.returned.clone();
         let task = Box::pin(async move {
+            // As in Go, coroutines that are there from the start get to run before the workflow.
+            update::yield_once().await;
+            lock(&context.env).kept_blocked = false;
             let result = workflow(context, input).await;
             *lock(&returned) = Some(result);
         });
-        self.coroutines.push(Coroutine {
-            task,
-            polled: false,
-        });
+        self.coroutines.push(Coroutine::new(task));
         Ok(())
     }
 
@@ -148,6 +158,14 @@ impl Execution {
         }
         let mut waker = TaskContext::from_waker(Waker::noop());
         loop {
+            {
+                let mut env = lock(&self.env);
+                let first = std::mem::take(&mut env.spawned_eagerly);
+                self.coroutines
+                    .splice(..0, first.into_iter().map(Coroutine::new));
+                let last = std::mem::take(&mut env.spawned);
+                self.coroutines.extend(last.into_iter().map(Coroutine::new));
+            }
             let mut all_blocked = true;
             let mut current = 0;
             while let Some(coroutine) = self.coroutines.get_mut(current) {
@@ -157,11 +175,15 @@ impl Execution {
                 coroutine.polled = true;
                 let task = &mut coroutine.task;
                 let polled = catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(&mut waker)));
-                let (spawned, kept_blocked) = {
+                let (spawned, spawned_eagerly, kept_blocked) = {
                     let mut env = lock(&self.env);
-                    (std::mem::take(&mut env.spawned), env.kept_blocked)
+                    (
+                        std::mem::take(&mut env.spawned),
+                        std::mem::take(&mut env.spawned_eagerly),
+                        env.kept_blocked,
+                    )
                 };
-                all_blocked &= spawned.is_empty();
+                all_blocked &= spawned.is_empty() && spawned_eagerly.is_empty();
                 match polled {
                     Ok(Poll::Pending) => {
                         all_blocked &= kept_blocked;
@@ -179,13 +201,12 @@ impl Execution {
                         return self.end(End::Broken(error));
                     }
                 }
-                let spawned = spawned.into_iter();
-                self.coroutines.extend(spawned.map(|task| Coroutine {
-                    task,
-                    polled: false,
-                }));
+                let spawned = spawned.into_iter().map(Coroutine::new);
+                self.coroutines.extend(spawned);
+                let next = spawned_eagerly.into_iter().map(Coroutine::new);
+                self.coroutines.splice(current..current, next);
             }
-            if all_blocked {
+            if all_blocked && !lock(&self.env).start_unhandled_updates() {
                 break;
             }
         }
@@ -193,6 +214,17 @@ impl Execution {
         if let Some(result) = returned {
             for signal in lock(&self.env).unhandled_signals() {
                 tracing::warn!(signal, "Workflow has unhandled signals");
+            }
+            let running = lock(&self.env).running_updates.clone();
+            let has_failed = matches!(&result, Err(Exit::Failed(e)) if !e.is_canceled());
+            if !running.is_empty() && !has_failed {
+                tracing::warn!(
+                    updates = ?running,
+                    "[TMPRL1102] Workflow finished while update handlers are still running. This may \
+                     have interrupted work that the update handler was doing, and the client that \
+                     sent the update will receive a 'workflow execution already completed' error \
+                     instead of the update result."
+                );
             }
             self.end(End::Finished(result));
         }

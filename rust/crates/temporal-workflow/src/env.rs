@@ -24,6 +24,7 @@ use crate::{
     command::{Commands, IllegalState},
     flags::{self, Flags},
     local::LocalTask,
+    update::{UpdateHandler, Updates},
     value,
 };
 
@@ -212,8 +213,17 @@ pub(crate) struct Env {
     signals: BTreeMap<String, ChannelId>,
     pub queries: BTreeMap<String, QueryHandler>,
 
+    pub updates: Updates,
+    pub update_handlers: BTreeMap<String, UpdateHandler>,
+    /// The names of the updates whose handlers run, by ID.
+    pub running_updates: BTreeMap<String, String>,
+    /// Updates that came before the workflow set any handler, by name.
+    pub queued_updates: BTreeMap<String, Vec<Task>>,
+
     /// Coroutines started since the dispatcher last looked.
     pub spawned: Vec<Task>,
+    /// Those that run right after the current coroutine, or before all others.
+    pub spawned_eagerly: Vec<Task>,
     /// Whether the current coroutine made no progress since it was continued.
     pub kept_blocked: bool,
 
@@ -264,7 +274,12 @@ impl Env {
             next_registration: 0,
             signals: BTreeMap::new(),
             queries: BTreeMap::new(),
+            updates: Updates::default(),
+            update_handlers: BTreeMap::new(),
+            running_updates: BTreeMap::new(),
+            queued_updates: BTreeMap::new(),
             spawned: Vec::new(),
+            spawned_eagerly: Vec::new(),
             kept_blocked: false,
             side_effects: BTreeMap::new(),
             side_effect_counter: 0,

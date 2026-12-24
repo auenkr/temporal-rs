@@ -2,30 +2,32 @@ name: Worker compatibility
 
 on:
   push:
-    branches: [main, "worker/**"]
-    paths:
-      - go
-      - evals/worker/**
-      - rust/crates/temporal-worker/**
-      - rust/crates/temporal-worker-versioning/**
-      - rust/crates/temporal-common/src/farm.rs
-      - rust/crates/temporal-common/src/payload.rs
-      - rust/crates/temporal-schedule/**
-      - rust/crates/temporal-searchattribute/**
-      - rust/crates/temporal-workflow/**
-      - rust/crates/temporal-proto/**
-      - .github/workflows/worker-compat.yml
+    branches: [main]
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      selected:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: worker-compat-${{ github.ref }}
+  group: worker-compat-${{ github.ref }}${{ inputs.selected && '-worker-push' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  affected:
+    if: ${{ !inputs.selected }}
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-worker temporal-server
+
   sdk:
+    needs: affected
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     services:
@@ -99,6 +101,7 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerServiceSchedule$' ./cmd/evals | tee "$RUNNER_TEMP/worker-schedule.log"
@@ -119,6 +122,8 @@ jobs:
           grep -F -- '--- PASS: TestDeploymentDrainage/eval-rust-drainage-retry' "$RUNNER_TEMP/drainage.log"
 
   compare:
+    needs: affected
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:

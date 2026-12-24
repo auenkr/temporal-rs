@@ -1,6 +1,8 @@
 //! Messages sent by matching to history for a new deployment version.
 //! See `service/worker/workerdeployment/{client,util}.go`.
 
+pub mod workflow;
+
 use std::collections::BTreeMap;
 
 use prost::Name;

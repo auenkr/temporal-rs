@@ -20,6 +20,19 @@ choose behaviour by that name and version.
 - The state that queries read must be stored while the workflow waits. The scheduler does this in
   `Scheduler::wait`.
 
+## Updates (`update.rs`)
+
+- `Context::set_update_handler` has to be awaited: updates that came before the handler run inside of it.
+  Updates of a name that has no handler once the workflow waits are rejected.
+- Accepting and completing an update sends a message and a `ProtocolMessage` command, which takes a place
+  in the history like any other command. A rejection is a message only.
+- A replay takes the request from the `UpdateAccepted` event, or from `UpdateAdmitted` if the server had
+  written that before. It does not validate the update again.
+- The commands of a handler carry the ID of the update (`event_group_markers`). They get it from the
+  `Context` that the handler receives, so do not use the context of the workflow in there.
+- `Context::wait_until` is `workflow.Await`, `Lock` is `workflow.Mutex`, `all_handlers_finished` is
+  `workflow.AllHandlersFinished`.
+
 ## Worker (`worker.rs`)
 
 - The server hands out eager activities only if the worker asks for them in the completion. Those it
@@ -37,7 +50,7 @@ choose behaviour by that name and version.
 
 ## Not there
 
-- Workflow updates and Nexus operations. A history with their events is refused, not ignored.
+- Nexus operations. A history with their events is refused, not ignored.
 - Activities per second for a whole task queue.
 - Completions over 4 MB in pages, poller groups, worker heartbeats and the worker
   control queue, activity rate metadata, deadlock detection.
@@ -56,3 +69,13 @@ choose behaviour by that name and version.
 - `temporal_worker::scheduler::list_info` is Go's `GetListInfoFromStartArgs`, for the frontend.
 - The migration to CHASM needs a `MigrationTarget`. Without one it fails, and the schedule stays in the
   workflow.
+
+## Worker handoff and workflow updates
+
+Actions run [51571184327](https://github.com/auenkr/temporal-rs/actions/runs/51571184327)
+passed TestWorkerServiceSchedule on 923e7600. It creates a schedule through the public API
+with CHASM scheduler creation disabled and switches the worker service from Rust to Go,
+back to Rust, then restarts Rust. This covers the workflow scheduler only.
+
+Env::send already sends values on workflow channels. Keep the helper that emits update
+protocol messages separate, since Rust does not overload inherent methods by argument type.

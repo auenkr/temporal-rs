@@ -7,7 +7,7 @@ use temporal_proto::temporal::api::{
     history::v1::{HistoryEvent, history_event},
 };
 
-use crate::{flags, flags::Flags, markers, task::TaskError};
+use crate::{flags, flags::Flags, markers, task::TaskError, update::Outgoing};
 
 /// Markers that depend on more than the workflow code.
 fn is_free_marker(name: &str) -> bool {
@@ -85,12 +85,19 @@ fn same_namespace(event: &str, command: &str) -> bool {
 }
 
 #[allow(deprecated)]
-fn matches(command: &Command, event: &HistoryEvent) -> bool {
+fn matches(command: &Command, event: &HistoryEvent, messages: &[Outgoing]) -> bool {
     use command::Attributes as C;
     use history_event::Attributes as E;
+    let history_event = event;
     let (Some(command), Some(event)) = (&command.attributes, &event.attributes) else {
         return false;
     };
+    if let C::ProtocolMessageCommandAttributes(c) = command {
+        return messages
+            .iter()
+            .find(|sent| sent.message.id == c.message_id)
+            .is_some_and(|sent| sent.matches(history_event));
+    }
     match (command, event) {
         (
             C::ScheduleActivityTaskCommandAttributes(c),
@@ -162,6 +169,7 @@ fn describe_command(command: &Command) -> String {
 pub(crate) fn match_replay(
     mut commands: &[Command],
     mut events: &[HistoryEvent],
+    messages: &[Outgoing],
     flags: &mut Flags,
 ) -> Result<(), TaskError> {
     let uses_protocol_commands = flags.try_use(flags::PROTOCOL_MESSAGE_COMMAND, false);
@@ -193,7 +201,7 @@ pub(crate) fn match_replay(
                 ));
             }
             (Some(event), Some(command)) => {
-                if !matches(command, event) {
+                if !matches(command, event, messages) {
                     return mismatch(format!(
                         "nondeterministic workflow: history event is {}, replay command is {}",
                         describe_event(event),
@@ -248,7 +256,7 @@ mod tests {
         };
         let mut flags = Flags::default();
         let mut check = |commands: &[Command], events: &[HistoryEvent]| {
-            match_replay(commands, events, &mut flags).is_ok()
+            match_replay(commands, events, &[], &mut flags).is_ok()
         };
         assert!(check(
             &[c1.clone(), c2.clone()],

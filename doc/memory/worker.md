@@ -287,3 +287,35 @@ was stopped. After restart, termination and completion counts matched.
 Both replayers accepted the 12 original system-queue events. The same job
 passed the isolated live worker suite in 10.14 seconds. This evidence is
 for edf99e3, before transplanting the worker files onto 55053f0.
+
+### Deployment manager handoff
+
+The isolated takeover queue registers the deployment workflow alongside the scheduler.
+The eval fixes the workflow version to VersionDataRevisionNumber (2). Creation with
+the original request ID returns the existing token. Manager changes replace it with
+workflow time encoded by Go time.Time.MarshalBinary. Manager identity is absent from
+the memo. Accepted changes continue as new, while validation failures leave state
+unchanged. Save the first run ID before waiting for the final result because the Go
+client follows continuations.
+
+Keep this off the shared namespace worker. Version creation and registration,
+routing, version summaries, asynchronous propagation and the version workflow
+are still missing. The isolated eval exercises an empty deployment only.
+
+The four-run manager handoff passed in Actions 51581273578. The extended case
+starts on Rust, decodes the initial memo with Go and sends force-continue-as-new
+with a manager override. Go must see that state before the original update sequence.
+
+The five-run handoff and service schedule swap passed on the History integration
+in Actions 51587548500. The standard cluster comparison still runs the Go worker.
+The deployment handoff uses an isolated queue and the service schedule swap
+requires the worker-batch feature.
+
+For the remaining deployment workflows use the 12 run directories under
+go/service/worker/workerdeployment/replaytester/testdata/v{0,1,2}. The two JSON
+files directly under workerdeployment/testdata are memo fixtures. Go's
+replaytester/replay_test.go runs each implementation version against its own and
+older histories, with both values of the demotion signal setting, a 100-version
+limit, five-minute refresh and three-minute grace. The version workflow receives
+no live version getter on replay. Read the recorded value. Keep the update
+context on commands inside handlers so they retain the update event group.

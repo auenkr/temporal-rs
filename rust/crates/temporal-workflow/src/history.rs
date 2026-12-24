@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use temporal_proto::temporal::api::{
     enums::v1::EventType,
     history::v1::{HistoryEvent, history_event::Attributes},
+    protocol::v1::Message,
 };
 
-use crate::{flags, task::TaskError};
+use crate::{flags, task::TaskError, update};
 
 /// The pages of a history after the one that came with the workflow task.
 #[async_trait]
@@ -27,6 +28,10 @@ pub(crate) struct Batch {
     pub events: Vec<HistoryEvent>,
     /// The markers that the workflow recorded in this workflow task. They are in the events of the next one.
     pub markers: Vec<HistoryEvent>,
+    /// The updates that the workflow accepted in this workflow task. Also from the next one's events.
+    pub accepted: Vec<Message>,
+    /// The updates that the server put into the history before the workflow saw them.
+    pub admitted: Vec<Message>,
     pub flags: Vec<u32>,
     pub sdk_name: String,
     pub sdk_version: String,
@@ -113,11 +118,13 @@ impl<'a> History<'a> {
         };
         // Its own markers were for the batch before.
         batch.markers.clear();
+        batch.accepted.clear();
         if let Some(last) = batch.events.last()
             && !self.is_beyond_query(last.event_id)
         {
             let mut next = self.read_batch().await?;
             batch.markers = std::mem::take(&mut next.markers);
+            batch.accepted = std::mem::take(&mut next.accepted);
             self.next = Some(next);
         } else {
             // Go returns the same batch again here, but nobody asks for it.
@@ -194,7 +201,30 @@ impl<'a> History<'a> {
                     batch.markers.push(event.clone());
                     batch.events.push(event);
                 }
-                _ => batch.events.push(event),
+                _ => {
+                    match &event.attributes {
+                        Some(Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
+                            batch.accepted.push(update::request(
+                                a.accepted_request_message_id.clone(),
+                                a.protocol_instance_id.clone(),
+                                a.accepted_request_sequencing_event_id,
+                                a.accepted_request.as_ref(),
+                            ));
+                        }
+                        Some(Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(a)) => {
+                            let meta = a.request.as_ref().and_then(|r| r.meta.clone());
+                            let update_id = meta.unwrap_or_default().update_id;
+                            batch.admitted.push(update::request(
+                                format!("{update_id}/request"),
+                                update_id,
+                                id,
+                                a.request.as_ref(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    batch.events.push(event);
+                }
             }
         }
     }
