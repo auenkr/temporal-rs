@@ -7,6 +7,11 @@ on:
     branches: [main, "worker/m2-*"]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      seed:
+        description: Replay a specific numeric Go reference seed
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -87,12 +92,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
+      - name: Build the comparison reference program
+        timeout-minutes: 15
+        run: rust/crates/temporal-common/reference/build.sh "$RUNNER_TEMP/rustref"
       - name: Produce cases with the Go server
+        env:
+          SEED: ${{ inputs.seed || format('{0}{1}', github.run_id, github.run_attempt) }}
+          GOTRACEBACK: all
         run: |
-          rust/crates/temporal-common/reference/build.sh "$RUNNER_TEMP/rustref"
-          seed=${{ github.run_id }}${{ github.run_attempt }}
+          if [[ ! "$SEED" =~ ^[0-9]+$ ]]; then
+            echo '::error::The reference seed must be numeric'
+            exit 1
+          fi
           for kind in routing numbers messages settings output; do
-            "$RUNNER_TEMP/rustref" "$kind" "$seed" > "$RUNNER_TEMP/$kind.jsonl"
+            echo "Generating $kind with seed $SEED"
+            # SIGQUIT prints all Go goroutine stacks on stderr. Leave stdout as pure JSONL.
+            timeout --signal=QUIT --kill-after=30s 3m "$RUNNER_TEMP/rustref" "$kind" "$SEED" > "$RUNNER_TEMP/$kind.jsonl" || {
+              status=$?
+              echo "::error::Go reference failed for $kind with seed $SEED (exit $status)"
+              wc -l "$RUNNER_TEMP/$kind.jsonl"
+              exit "$status"
+            }
+            wc -l "$RUNNER_TEMP/$kind.jsonl"
           done
           wc "$RUNNER_TEMP"/*.jsonl
       - name: Compare

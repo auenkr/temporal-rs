@@ -354,8 +354,10 @@ func runPrometheus(record func(string) metrics.Handler, address, path string) an
 	if path == "" {
 		path = "/metrics"
 	}
-	response, err := http.Get("http://" + address + path)
+	client := &http.Client{Timeout: 30 * time.Second}
+	response, err := client.Get("http://" + address + path)
 	check(err)
+	defer response.Body.Close()
 	body, err := io.ReadAll(response.Body)
 	check(err)
 	var lines []string
