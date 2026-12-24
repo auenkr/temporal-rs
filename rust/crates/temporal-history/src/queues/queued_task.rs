@@ -138,7 +138,7 @@ macro_rules! log {
             "wf-run-id" = %$self.task.workflow_key.run_id,
             "queue-task-id" = $self.task.task_id,
             "queue-task-type" = ?$self.task.task_type(),
-            "task-category" = $self.task.category().name(),
+            "task-category" = $self.task.category().name,
             $($rest)*
         )
     };

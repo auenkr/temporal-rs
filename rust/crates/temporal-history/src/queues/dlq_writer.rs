@@ -11,12 +11,12 @@ use temporal_namespace::{Lookup, Registry};
 use temporal_persistence::manager::HistoryTaskQueueManager;
 use temporal_persistence::manager::history_task_queue::QueueKey;
 use temporal_persistence::types::QUEUE_V2_TYPE_HISTORY_DLQ;
-use temporal_persistence::{DataBlob, PersistenceError, tasks as stored};
+use temporal_persistence::PersistenceError;
 
 use super::TaskError;
 use super::task_type::{TaskNames, archetype_tag, task_type_name};
 use crate::tasks::serialization::serialize;
-use crate::tasks::{Category, CategoryType, Task};
+use crate::tasks::Task;
 
 pub struct DlqWriter {
     queues: HistoryTaskQueueManager,
@@ -28,13 +28,6 @@ pub struct DlqWriter {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-fn stored_category(category: Category) -> stored::Category {
-    let category_type = match category.category_type() {
-        CategoryType::Immediate => stored::CategoryType::Immediate,
-        CategoryType::Scheduled => stored::CategoryType::Scheduled,
-    };
-    stored::Category::new(category.id(), category_type, category.name())
-}
 
 impl DlqWriter {
     pub fn new(
@@ -70,7 +63,7 @@ impl DlqWriter {
         let category = task.category();
         let key = QueueKey {
             queue_type: QUEUE_V2_TYPE_HISTORY_DLQ,
-            category: stored_category(category),
+            category,
             source_cluster: source_cluster.into(),
             target_cluster: target_cluster.into(),
         };
@@ -86,7 +79,6 @@ impl DlqWriter {
             TaskError::DeadLetter(format!("failed to send task to DLQ: {err}"))
         };
         let blob = serialize(task).map_err(|e| failed(&e))?;
-        let blob = DataBlob::try_from(blob).map_err(|e| failed(&e))?;
         let message_id = {
             let lock = self.lock(key.queue_name());
             let _guard = lock.lock().await;
@@ -100,7 +92,7 @@ impl DlqWriter {
         defs::DLQ_WRITES.with(&self.metrics).record_with(
             1,
             &[
-                tags::task_category(category.name()),
+                tags::task_category(category.name),
                 tags::namespace_state(if active {
                     ACTIVE_NAMESPACE_STATE_TAG_VALUE
                 } else {
@@ -119,7 +111,7 @@ impl DlqWriter {
             "source-cluster" = source_cluster,
             "target-cluster" = target_cluster,
             "queue-task-type" = ?task.task_type(),
-            "task-category" = category.name(),
+            "task-category" = category.name,
             "wf-namespace-id" = %namespace_id,
             "Task enqueued to DLQ"
         );
@@ -134,7 +126,7 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use temporal_common::metrics::Capture;
-    use temporal_persistence::Result;
+    use temporal_persistence::{DataBlob, Result};
     use temporal_persistence::store::QueueV2;
     use temporal_persistence::types::{ListQueuesResponse, PageRequest, ReadMessagesResponse};
 
