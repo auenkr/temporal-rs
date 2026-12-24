@@ -707,3 +707,11 @@ Admin GetReplicationMessages delegates shard fanout to the History client
 after checking cluster name. SyncWorkflowState validates the execution but
 forwards the supplied namespace ID, target cluster ID and archetype verbatim.
 Compare empty tokens and absent execution without mutating peer state.
+
+GetNamespaceReplicationMessages reads 100 entries and falls back to the
+cluster acknowledgement for last_retrieved_message_id = -1. Use -1 for
+last_processed_message_id to avoid advancing it in read comparisons.
+GetDLQMessages defaults to 1000, MergeDLQMessages does not. Replication
+merges return the input token in this pin. Namespace DLQ merge still needs
+the namespace replication task executor. Never purge or merge valid tasks
+as part of a read comparison.

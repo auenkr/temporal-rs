@@ -49,11 +49,12 @@ pub async fn workflow_service(
     workflow: WorkflowHandler,
     namespaces: Arc<NamespaceHandler>,
 ) -> Result<Box<dyn Service>, String> {
+    let queue = namespaces.replication_queue();
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
     let stores = workflow.stores().clone();
     let endpoints = workflow.endpoint_registry().cloned();
     let polls = workflow.poll_tasks().clone();
-    let admin = Arc::new(admin::handler(shared, stores.clone())?);
+    let admin = Arc::new(admin::handler(shared, stores.clone())?.with_namespace_queue(queue));
     let database = admin.database();
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(

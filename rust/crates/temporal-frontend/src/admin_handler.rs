@@ -98,6 +98,7 @@ pub struct Parts {
 }
 
 pub struct AdminHandler {
+    namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
     parts: Parts,
     list_history_tasks: Property<bool, Global>,
     max_batches: Property<i64, Global>,
@@ -140,6 +141,7 @@ impl AdminHandler {
     pub fn new(config: &Arc<Collection>, parts: Parts) -> Self {
         Self {
             parts,
+            namespace_queue: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
             max_batches: keys::FRONTEND_MAX_CONCURRENT_ADMIN_BATCH_OPERATION.get(config),
             max_page_size: keys::FRONTEND_VISIBILITY_MAX_PAGE_SIZE.get(config),
@@ -930,6 +932,10 @@ handlers! {
     describe_task_queue_partition: DescribeTaskQueuePartitionRequest => DescribeTaskQueuePartitionResponse,
     force_unload_task_queue_partition: ForceUnloadTaskQueuePartitionRequest => ForceUnloadTaskQueuePartitionResponse,
     generate_last_history_replication_tasks: GenerateLastHistoryReplicationTasksRequest => GenerateLastHistoryReplicationTasksResponse,
+    get_namespace_replication_messages: GetNamespaceReplicationMessagesRequest => GetNamespaceReplicationMessagesResponse,
+    get_dlq_messages: GetDlqMessagesRequest => GetDlqMessagesResponse,
+    purge_dlq_messages: PurgeDlqMessagesRequest => PurgeDlqMessagesResponse,
+    merge_dlq_messages: MergeDlqMessagesRequest => MergeDlqMessagesResponse,
     get_replication_messages: GetReplicationMessagesRequest => GetReplicationMessagesResponse,
     sync_workflow_state: SyncWorkflowStateRequest => SyncWorkflowStateResponse,
     get_dlq_replication_messages: GetDlqReplicationMessagesRequest => GetDlqReplicationMessagesResponse,

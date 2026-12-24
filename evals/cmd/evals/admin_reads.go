@@ -162,6 +162,16 @@ func (t *adminTarget) answers(ctx context.Context, svc adminservice.AdminService
 		add("describe history host by "+name, resp, err)
 	}
 
+	messages, err := svc.GetNamespaceReplicationMessages(ctx, &adminservice.GetNamespaceReplicationMessagesRequest{ClusterName: "other", LastRetrievedMessageId: -1, LastProcessedMessageId: -1})
+	add("namespace replication without ack", messages, err)
+	for _, kind := range []enumsspb.DeadLetterQueueType{enumsspb.DEAD_LETTER_QUEUE_TYPE_UNSPECIFIED, enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE} {
+		page, err := svc.GetDLQMessages(ctx, &adminservice.GetDLQMessagesRequest{Type: kind})
+		add("read DLQ "+kind.String(), page, err)
+	}
+	purged, err := svc.PurgeDLQMessages(ctx, &adminservice.PurgeDLQMessagesRequest{})
+	add("purge without DLQ type", purged, err)
+	merged, err := svc.MergeDLQMessages(ctx, &adminservice.MergeDLQMessagesRequest{})
+	add("merge without DLQ type", merged, err)
 	noTasks, err := svc.GetDLQReplicationMessages(ctx, &adminservice.GetDLQReplicationMessagesRequest{})
 	add("no DLQ messages", noTasks, err)
 	dlq, err := svc.GetDLQTasks(ctx, &adminservice.GetDLQTasksRequest{PageSize: 10, DlqKey: &commonspb.HistoryDLQKey{TaskCategory: 1, SourceCluster: "missing", TargetCluster: "missing"}})
