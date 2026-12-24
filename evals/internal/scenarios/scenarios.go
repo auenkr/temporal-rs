@@ -55,6 +55,7 @@ var All = []Scenario{
 	{Name: "restart_history", Once: true, Run: restart("history")},
 	{Name: "restart_matching", Once: true, Run: restart("matching")},
 	{Name: "restart_worker", Once: true, Run: restartWorker},
+	{Name: "restart_matching_with_backlog", Once: true, Run: restartWithBacklog},
 }
 
 // Setup registers a fresh namespace and starts an SDK worker in it.

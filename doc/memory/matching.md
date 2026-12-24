@@ -472,6 +472,8 @@ children once it is loaded (`force_load.rs`, `ForceLoadAllChildPartitions` in Go
 version of Rust Matching (99bba969) did not. After a restart of Matching with 45 tasks on 30 queues, not
 all workflows were complete after about five minutes (run 51539907736); with Go Matching all were. With
 the fix, Rust passed the same test three times (run 51543347636).
+The eval `restart_matching_with_backlog` covers this: one task on each of 24 queues, a restart of
+Matching, and all workflows must complete within 45 s, less than a poll waits at a wrong partition.
 
 ## Rows of completed tasks that stay
 
