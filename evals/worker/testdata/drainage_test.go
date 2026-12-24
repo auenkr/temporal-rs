@@ -29,6 +29,7 @@ import (
 
 const goQueue = "eval-go-drainage"
 const rustQueue = "eval-rust-drainage"
+const identity = "temporal-system@eval@worker"
 
 func compareDrainage(ctx workflow.Context, version *deploymentspb.WorkerDeploymentVersion) ([]*deploymentpb.VersionDrainageInfo, error) {
 	var results []*deploymentpb.VersionDrainageInfo
@@ -91,34 +92,36 @@ func TestDeploymentDrainage(t *testing.T) {
 	}
 	defer env.Close()
 	cli, err := client.DialContext(ctx, client.Options{
-		HostPort: cluster.FrontendAddress, Namespace: env.Namespace, DataConverter: sdk.PreferProtoDataConverter,
+		HostPort: cluster.FrontendAddress, Namespace: env.Namespace, Identity: identity, DataConverter: sdk.PreferProtoDataConverter,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	w := worker.New(cli, goQueue, worker.Options{})
-	w.RegisterWorkflow(compareDrainage)
-	w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
-	w.RegisterActivity(workerdeployment.DrainageForEval(env.Namespace, cli).GetVersionDrainageStatus)
-	if err := w.Start(); err != nil {
-		t.Fatal(err)
+	startGo := func(t *testing.T) func() {
+		w := worker.New(cli, goQueue, worker.Options{Identity:identity})
+		w.RegisterWorkflow(compareDrainage)
+		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
+		w.RegisterActivity(workerdeployment.DrainageForEval(env.Namespace, cli).GetVersionDrainageStatus)
+		if err := w.Start(); err != nil { t.Fatal(err) }
+		return w.Stop
 	}
-	defer w.Stop()
-	rust := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
-	rust.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+env.Namespace, "DRAINAGE_QUEUE="+rustQueue)
-	rust.Stdout, rust.Stderr = os.Stdout, os.Stderr
-	if err := rust.Start(); err != nil {
-		t.Fatal(err)
+	startRust := func(t *testing.T) func() {
+		rust := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
+		rust.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+env.Namespace, "DRAINAGE_QUEUE="+rustQueue, "TEMPORAL_IDENTITY="+identity)
+		rust.Stdout, rust.Stderr = os.Stdout, os.Stderr
+		if err := rust.Start(); err != nil { t.Fatal(err) }
+		return func() {
+			if err := rust.Process.Signal(os.Interrupt); err != nil { t.Error(err) }
+			if err := rust.Wait(); err != nil { t.Error(err) }
+		}
 	}
-	defer func() {
-		if err := rust.Process.Signal(os.Interrupt); err != nil {
-			t.Error(err)
-		}
-		if err := rust.Wait(); err != nil {
-			t.Error(err)
-		}
-	}()
+	start := map[string]func(*testing.T) func(){goQueue:startGo, rustQueue:startRust}
+	stop := make(map[string]func())
+	for _, queue := range []string{goQueue,rustQueue} {
+		stop[queue] = start[queue](t)
+		defer func() { if stop[queue] != nil { stop[queue]() } }()
+	}
 	t.Run("visibility", func(t *testing.T) {
 		version := worker.WorkerDeploymentVersion{DeploymentName:"demo", BuildID:"1.2.3"}
 		const queue = "eval-versioned-worker"
@@ -140,10 +143,23 @@ func TestDeploymentDrainage(t *testing.T) {
 		awaitVisibleCount(t,ctx,cli,env.Namespace,0)
 		verifyDrainage(t,ctx,cli,"closed","demo",enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
 	})
-	for _, queue := range []string{goQueue, rustQueue} {
-		t.Run(queue, func(t *testing.T) {
-			verifyReservation(t, ctx, cli, queue)
-		})
+	for _, suffix := range []string{"","-restart"} {
+		timers := make(map[string]timerEvents)
+		for _, queue := range []string{goQueue, rustQueue} {
+			t.Run(queue+suffix, func(t *testing.T) {
+				restart := func() {
+					if suffix=="" { return }
+					stop[queue]()
+					stop[queue]=nil
+					stop[queue]=start[queue](t)
+				}
+				timers[queue] = verifyReservation(t, ctx, cli, queue, suffix, restart)
+			})
+		}
+		goEvents, rustEvents := timers[goQueue],timers[rustQueue]
+		if !proto.Equal(goEvents.started,rustEvents.started) || !proto.Equal(goEvents.canceled,rustEvents.canceled) {
+			t.Errorf("timer attributes%s differ: Go started=%v canceled=%v, Rust started=%v canceled=%v",suffix,goEvents.started,goEvents.canceled,rustEvents.started,rustEvents.canceled)
+		}
 	}
 }
 
@@ -172,11 +188,16 @@ func verifyDrainage(t *testing.T, ctx context.Context, cli client.Client, label,
 
 // Observe the timer in real server history. Cancel after it is committed so we can
 // compare the full cancellation path without sleeping for the reservation interval.
-func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, queue string) {
+type timerEvents struct {
+	started *historypb.TimerStartedEventAttributes
+	canceled *historypb.TimerCanceledEventAttributes
+}
+
+func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, queue, suffix string, restart func()) timerEvents {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID: "reservation-" + queue, TaskQueue: queue,
+		ID: "reservation-" + queue + suffix, TaskQueue: queue,
 	}, dummy.DummyWFTypeName)
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +223,7 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	if !started {
 		t.Fatal("missing schedule reservation timer")
 	}
+	restart()
 	if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
 		t.Fatal(err)
 	}
@@ -210,11 +232,21 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	}
 	events := cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	full := &historypb.History{}
+	var timers timerEvents
 	for events.HasNext() {
 		event, err := events.Next()
 		if err != nil { t.Fatal(err) }
 		full.Events = append(full.Events,event)
+		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			t.Logf("TimerStarted event %d: %v",event.EventId,timer)
+			timers.started = timer
+		}
+		if timer := event.GetTimerCanceledEventAttributes(); timer != nil {
+			t.Logf("TimerCanceled event %d: %v",event.EventId,timer)
+			timers.canceled = timer
+		}
 	}
+	if timers.started == nil || timers.canceled == nil { t.Error("missing timer events") }
 	if len(full.Events)==0 || full.Events[len(full.Events)-1].GetWorkflowExecutionCanceledEventAttributes()==nil {
 		t.Fatal("expected complete, canceled workflow history")
 	}
@@ -223,12 +255,16 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, que
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(dummy.DummyWorkflow,workflow.RegisterOptions{Name:dummy.DummyWFTypeName})
 	if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),full); err != nil {
-		t.Fatalf("Go replay: %v",err)
+		t.Errorf("Go replay: %v",err)
+	} else {
+		t.Logf("Go replayed %d events from %s",len(full.Events),queue)
 	}
 	replay := exec.CommandContext(ctx,os.Getenv("DRAINAGE_WORKER"),"--replay-reservation")
 	replay.Stdin = bytes.NewReader(encoded)
 	if output, err := replay.CombinedOutput(); err != nil {
-		t.Fatalf("Rust replay: %v: %s",err,output)
+		t.Errorf("Rust replay: %v: %s",err,output)
+	} else {
+		t.Logf("Rust replayed %d events from %s",len(full.Events),queue)
 	}
-	t.Logf("Go and Rust replayed %d events from %s",len(full.Events),queue)
+	return timers
 }
