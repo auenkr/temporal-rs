@@ -368,3 +368,62 @@ async fn auto_reset_replays_the_first_bad_task_once() {
     assert_eq!(failed.new_run_id, run.execution.run_id);
     assert_eq!(failed.failure.as_ref().unwrap().message, "quarantined");
 }
+
+#[tokio::test(start_paused = true)]
+async fn auto_reset_uses_an_inherited_point_and_terminates_the_successor() {
+    let mut run = Run::start(None).await;
+    let first = run.execution.run_id.clone();
+    let (_, token) = run.poll().await;
+    let next = ContinueAsNewWorkflowExecutionCommandAttributes {
+        workflow_type: Some(WorkflowType {
+            name: "type".into(),
+        }),
+        task_queue: Some(queue()),
+        ..Default::default()
+    };
+    let next = Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(next);
+    run.complete(
+        &token,
+        frontend::RespondWorkflowTaskCompletedRequest {
+            binary_checksum: "bad-parent".into(),
+            commands: vec![command(CommandType::ContinueAsNewWorkflowExecution, next)],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let last = run.history().await.pop().unwrap();
+    let Some(EventAttributes::WorkflowExecutionContinuedAsNewEventAttributes(next)) =
+        last.attributes
+    else {
+        panic!("{last:?}")
+    };
+    run.execution.run_id = next.new_execution_run_id;
+    *lock(&run.host.namespace_store.bad_binary) = Some("bad-parent".into());
+    run.host
+        .services
+        .namespaces
+        .refresh_by_id(LOCAL_NS)
+        .await
+        .unwrap();
+    run.signal("successor").await;
+    let task = run
+        .host
+        .store
+        .tasks(Category::TRANSFER)
+        .into_iter()
+        .find(|task| matches!(task.kind, TaskKind::ResetWorkflow { .. }))
+        .expect("inherited bad binary");
+    assert_eq!(task.workflow_key.run_id, run.execution.run_id);
+    Box::pin(run.api.auto_reset(&task)).await.unwrap();
+    assert_eq!(run.host.store.count("conflict_resolve"), 1);
+    assert_eq!(
+        run.types().await.last(),
+        Some(&EventType::WorkflowExecutionTerminated)
+    );
+    run.execution.run_id = first.clone();
+    run.execution.run_id = run.stored_state().await.execution_info.unwrap().reset_run_id;
+    assert_eq!(run.signals().await, ["successor"]);
+    let info = run.stored_state().await.execution_info.unwrap();
+    assert_eq!(info.base_execution_info.unwrap().run_id, first);
+}
