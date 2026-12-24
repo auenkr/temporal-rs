@@ -27,13 +27,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Record IDs with the Go tree
+      - name: Record IDs and transactions with the Go tree
         working-directory: go
         run: |
-          printf '{"Replace":{"%s/chasm/rust_ids_test.go":"%s/evals/chasm/request_ids_test.go.txt"}}' \
-            "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
-          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^TestRustRequestIDs$' -count=1
+          printf '{"Replace":{"%s/chasm/rust_ids_test.go":"%s/evals/chasm/request_ids_test.go.txt","%s/chasm/rust_live_test.go":"%s/evals/chasm/live_tree_test.go.txt"}}' \
+            "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
+          test -s "$CHASM_IDS.live-tree"
           test -s "$CHASM_IDS"
-      - name: Compare persisted request IDs
+      - name: Compare with the Rust tree
         working-directory: rust
         run: cargo test --locked -p temporal-chasm --lib -- --include-ignored

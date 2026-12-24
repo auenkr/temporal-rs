@@ -3,8 +3,7 @@
 //! A component is a marker type. Its data and children live in the tree and are reached through a
 //! [`Context`] or [`MutableContext`] with a [`Handle`].
 
-use std::any::{TypeId, type_name};
-use std::collections::BTreeMap;
+use std::any::type_name;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -78,6 +77,10 @@ impl LifecycleState {
     pub fn is_closed(self) -> bool {
         self >= Self::Completed
     }
+
+    pub fn is_paused(self) -> bool {
+        self == Self::Paused
+    }
 }
 
 /// `TerminateComponentRequest`.
@@ -93,28 +96,28 @@ pub trait Component: Sized + 'static {
     /// The data of the component itself. Go's only field of a protobuf type.
     type Data: Message + Default + Name + 'static;
 
-    /// Every child that a component can have. Others are deleted when the component changes, as in Go
-    /// after a field was removed from the struct.
-    const FIELDS: &'static [Field] = &[];
+    /// The names of every child that a component can have. Others are deleted when the component
+    /// changes, as in Go after a field was removed from the struct.
+    const FIELDS: &'static [&'static str] = &[];
 
-    fn lifecycle_state(ctx: &Context, this: Handle<Self>) -> Result<LifecycleState, ServiceError>;
+    fn lifecycle_state(ctx: &Context<'_>, this: Handle<Self>) -> Result<LifecycleState, ServiceError>;
 
     /// For root components: `None` if the archetype has no search attributes of its own.
     fn search_attributes(
-        _ctx: &Context,
+        _ctx: &Context<'_>,
         _this: Handle<Self>,
     ) -> Result<Option<Vec<SearchAttribute>>, ServiceError> {
         Ok(None)
     }
 
     /// For root components: `None` if the archetype has no memo of its own.
-    fn memo(_ctx: &Context, _this: Handle<Self>) -> Result<Option<Any>, ServiceError> {
+    fn memo(_ctx: &Context<'_>, _this: Handle<Self>) -> Result<Option<Any>, ServiceError> {
         Ok(None)
     }
 
     /// For root components: the execution is terminated by force.
     fn terminate(
-        _ctx: &mut MutableContext,
+        _ctx: &mut MutableContext<'_>,
         _this: Handle<Self>,
         _request: &TerminateRequest,
     ) -> Result<(), ServiceError> {
@@ -122,40 +125,25 @@ pub trait Component: Sized + 'static {
             "root node must implement RootComponent interface",
         ))
     }
-
-    /// For root components: metadata for the context of the request.
-    fn context_metadata(
-        _ctx: &Context,
-        _this: Handle<Self>,
-    ) -> Result<BTreeMap<String, String>, ServiceError> {
-        Ok(BTreeMap::new())
-    }
-}
-
-/// A child in [`Component::FIELDS`], made with `def` of one of the types below.
-#[derive(Clone, Copy)]
-pub struct Field {
-    pub(crate) name: &'static str,
-    /// The component type, if the child is a single component.
-    pub(crate) component: Option<fn() -> TypeId>,
 }
 
 macro_rules! field_types {
-    ($($(#[$doc:meta])* $name:ident<$($param:ident),+>, $component:expr;)*) => {
+    ($($(#[$doc:meta])* $name:ident<$($param:ident),+>;)*) => {
         $($(#[$doc])*
         pub struct $name<$($param),+> {
-            pub(crate) name: &'static str,
+            name: &'static str,
             types: PhantomData<fn() -> ($($param,)+)>,
         }
 
-        impl<$($param: 'static),+> $name<$($param),+> {
+        impl<$($param),+> $name<$($param),+> {
             /// Takes the name of the Go field, which is persisted.
             pub const fn new(name: &'static str) -> Self {
                 Self { name, types: PhantomData }
             }
 
-            pub const fn def(self) -> Field {
-                Field { name: self.name, component: $component }
+            /// For [`Component::FIELDS`].
+            pub const fn name(&self) -> &'static str {
+                self.name
             }
         }
 
@@ -170,14 +158,14 @@ macro_rules! field_types {
 }
 
 field_types! {
-    /// Go's `Field[C]` with a component.
-    ComponentField<C>, Some(TypeId::of::<C>);
-    /// Go's `Field[T]` with a protobuf message.
-    DataField<T>, None;
+    /// Go's `Field[C]` with a component, or with a pointer to one.
+    ComponentField<C>;
+    /// Go's `Field[T]` with a protobuf message, or with a pointer to one.
+    DataField<T>;
     /// Go's `Map[K, C]` with components.
-    ComponentMap<K, C>, None;
+    ComponentMap<K, C>;
     /// Go's `Map[K, T]` with protobuf messages.
-    DataMap<K, T>, None;
+    DataMap<K, T>;
 }
 
 /// Keys of maps, which are persisted as names of nodes.

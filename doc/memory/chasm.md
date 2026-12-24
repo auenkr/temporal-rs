@@ -65,13 +65,25 @@ default, change that:
   new side effects in this transaction.
 - `history.enableCHASMSkipCleanUpdates`: the engine calls `close_if_clean`, which
   ends a transaction without a write if no node changed.
+- `history.verifyCHASMSkipCleanUpdates`: a check for the previous one, over which it
+  takes precedence. The engine calls `close_if_clean(true)` and then writes anyway.
+  It must log an error ("CHASM transaction judged clean has changes to persist") if
+  a transaction that was judged clean has something to persist.
+
+The engine must not call `close_if_clean` for workflows, or if mutable state has
+other changes or tasks. When a workflow closes, mutable state marks the whole tree
+as changed if `enableCHASMSkipPersistence` is on, or if there are Nexus operations.
 
 Both compare encoded bytes. Go and prost can encode the same data differently, for
 example the order of map entries, so Rust may write a node that Go would skip.
 That is the safe side. Never replace this with a looser comparison.
 
 The comparison with Go checks, for each transaction and with each setting on and
-off, the exact updated and deleted paths and their versioned transitions.
+off, the exact updated and deleted paths and their versioned transitions. It also
+compares tasks, calls to the backend and a passive cluster that applies each
+mutation: `evals/chasm/live_tree_test.go.txt` and `live/tests.rs` run the same steps,
+so change both. Go numbers the new tasks of siblings in random order. The steps add
+tasks to one branch per transaction, so nothing has to be left out.
 
 Node types that are not registered are written back unchanged. Using one is an
 error, as in Go, so runs with callbacks or Nexus operations are refused until
@@ -144,3 +156,29 @@ unknown request-ID payload fields survive. attach_request_id takes the
 transaction transition and returns a child-only delta. The Go fixture
 compares the complete node produced by CloseTransaction. A future mutable
 context should stage these updates until the enclosing transaction commits.
+
+## Live tree
+
+`live.rs` is the tree that components change: `live/close.rs` closes transactions,
+`live/tasks.rs` has logical and physical tasks, `live/replication.rs` applies changes
+of other clusters. `context.rs`, `component.rs`, `task.rs` and `registry.rs` are what
+libraries use. `tree.rs` is the older code for persisted nodes only.
+
+Differences from Go that are not visible in what is persisted:
+- Children are created and deleted at once. `sync` only drops empty collections and
+  fields that a component no longer declares.
+- A node that was updated and then deleted is only in `Mutation::deleted`.
+- A node whose parent is missing is an error on load.
+- Replication does not have to forget decoded ancestors: a component does not contain
+  its children.
+- A panic of a handler is not turned into an error.
+- A pure task that stays valid after it ran is an internal error if
+  `history.chasmDLQScheduledPureTaskOnValidation` is on. The queues must treat it as
+  terminal, like Go's `TaskNotInvalidated`.
+- The metric for the number of tasks does not depend on the type of the component.
+
+Not ported: ephemeral components, speculative transitions, memory timers, time
+skipping, request links and user metadata, running side effect tasks, values and
+execution info in contexts, context metadata, and the mapper for search attribute
+aliases and business ID aliases. Nothing implements `NodeBackend` yet, so no service
+uses the live tree.

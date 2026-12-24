@@ -60,6 +60,8 @@ pub trait NodeBackend {
     /// `history.chasmLogicalTaskCountAlertThreshold` for a task type. Zero means that it is not set, a
     /// negative value turns the metrics off.
     fn task_count_alert_threshold(&self, task_type: &str) -> i64;
+    /// `history.chasmDLQScheduledPureTaskOnValidation`.
+    fn dlq_pure_task_on_validation(&self) -> bool;
 
     /// Go's `UpdateWorkflowStateStatus`. Returns whether something changed.
     fn update_state_status(

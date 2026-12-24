@@ -72,14 +72,11 @@ pub struct TaskInvocation {
 }
 
 /// Changes a component in a transaction. Must not have other effects.
-pub trait PureTaskHandler: Send + Sync + 'static {
-    type Component: Component;
-    type Task: Message + Default + Name + 'static;
-
+pub trait PureTaskHandler: TaskHandler + Send + Sync {
     /// Whether the task still has to run. A successful run must make it invalid.
     fn validate(
         &self,
-        ctx: &Context,
+        ctx: &Context<'_>,
         component: Handle<Self::Component>,
         invocation: &TaskInvocation,
         task: &Self::Task,
@@ -87,7 +84,7 @@ pub trait PureTaskHandler: Send + Sync + 'static {
 
     fn execute(
         &self,
-        ctx: &mut MutableContext,
+        ctx: &mut MutableContext<'_>,
         component: Handle<Self::Component>,
         attributes: &TaskAttributes,
         task: &Self::Task,
@@ -95,14 +92,11 @@ pub trait PureTaskHandler: Send + Sync + 'static {
 }
 
 /// Works outside of a transaction. Execution is not ported yet.
-pub trait SideEffectTaskHandler: Send + Sync + 'static {
-    type Component: Component;
-    type Task: Message + Default + Name + 'static;
-
+pub trait SideEffectTaskHandler: TaskHandler + Send + Sync {
     /// Whether the task still has to run.
     fn validate(
         &self,
-        ctx: &Context,
+        ctx: &Context<'_>,
         component: Handle<Self::Component>,
         invocation: &TaskInvocation,
         task: &Self::Task,
@@ -124,10 +118,9 @@ pub struct TaskType {
     /// The following two are set by the registration.
     pub(crate) fqn: String,
     pub(crate) id: u32,
-    pub(crate) rust_type: TypeId,
-    pub(crate) rust_type_name: &'static str,
-    pub(crate) component: TypeId,
-    pub(crate) component_name: &'static str,
+    /// The type of the handler, which identifies the type of the task.
+    pub(crate) handler_type: TypeId,
+    pub(crate) handler_name: &'static str,
     pub(crate) pure: bool,
     pub(crate) singleton: Option<Singleton>,
     pub(crate) count_threshold: Option<i64>,
@@ -137,14 +130,14 @@ pub struct TaskType {
 
 impl TaskType {
     pub fn pure<H: PureTaskHandler>(name: &'static str, handler: H) -> Self {
-        Self::new::<H::Component, H::Task>(name, true, Box::new(Pure(handler)))
+        Self::new::<H>(name, true, Box::new(Pure(handler)))
     }
 
     pub fn side_effect<H: SideEffectTaskHandler>(name: &'static str, handler: H) -> Self {
-        Self::new::<H::Component, H::Task>(name, false, Box::new(SideEffect(handler)))
+        Self::new::<H>(name, false, Box::new(SideEffect(handler)))
     }
 
-    fn new<C: 'static, T: 'static>(
+    fn new<H: 'static>(
         name: &'static str,
         pure: bool,
         handler: Box<dyn ErasedTaskHandler>,
@@ -153,10 +146,8 @@ impl TaskType {
             name,
             fqn: String::new(),
             id: 0,
-            rust_type: TypeId::of::<T>(),
-            rust_type_name: type_name::<T>(),
-            component: TypeId::of::<C>(),
-            component_name: type_name::<C>(),
+            handler_type: TypeId::of::<H>(),
+            handler_name: type_name::<H>(),
             pure,
             singleton: None,
             count_threshold: None,
@@ -201,13 +192,21 @@ impl TaskType {
 
 pub(crate) type TaskValue = Box<dyn Any + Send + Sync>;
 
+/// What a task belongs to and carries. The type that implements it identifies the type of the task.
+pub trait TaskHandler: 'static {
+    type Component: Component;
+    type Task: Message + Default + Name + 'static;
+}
+
 /// A handler for tasks and components whose types were checked by the registry.
 pub(crate) trait ErasedTaskHandler: Send + Sync {
     fn decode(&self, data: Option<&DataBlob>) -> Result<TaskValue, ServiceError>;
 
+    fn encode(&self, task: &TaskValue) -> Result<DataBlob, ServiceError>;
+
     fn validate(
         &self,
-        ctx: &Context,
+        ctx: &Context<'_>,
         node: NodeId,
         invocation: &TaskInvocation,
         task: &TaskValue,
@@ -215,7 +214,7 @@ pub(crate) trait ErasedTaskHandler: Send + Sync {
 
     fn execute(
         &self,
-        ctx: &mut MutableContext,
+        ctx: &mut MutableContext<'_>,
         node: NodeId,
         attributes: &TaskAttributes,
         task: &TaskValue,
@@ -235,6 +234,10 @@ fn decode<T: Message + Default + Name + 'static>(
     Ok(Box::new(task))
 }
 
+fn encode<T: Message + 'static>(task: &TaskValue) -> Result<DataBlob, ServiceError> {
+    Ok(serialization::encode(cast::<T>(task)?))
+}
+
 fn cast<T: 'static>(task: &TaskValue) -> Result<&T, ServiceError> {
     task.downcast_ref()
         .ok_or_else(|| ServiceError::internal("the task has another type"))
@@ -245,9 +248,13 @@ impl<H: PureTaskHandler> ErasedTaskHandler for Pure<H> {
         decode::<H::Task>(data)
     }
 
+    fn encode(&self, task: &TaskValue) -> Result<DataBlob, ServiceError> {
+        encode::<H::Task>(task)
+    }
+
     fn validate(
         &self,
-        ctx: &Context,
+        ctx: &Context<'_>,
         node: NodeId,
         invocation: &TaskInvocation,
         task: &TaskValue,
@@ -258,7 +265,7 @@ impl<H: PureTaskHandler> ErasedTaskHandler for Pure<H> {
 
     fn execute(
         &self,
-        ctx: &mut MutableContext,
+        ctx: &mut MutableContext<'_>,
         node: NodeId,
         attributes: &TaskAttributes,
         task: &TaskValue,
@@ -273,9 +280,13 @@ impl<H: SideEffectTaskHandler> ErasedTaskHandler for SideEffect<H> {
         decode::<H::Task>(data)
     }
 
+    fn encode(&self, task: &TaskValue) -> Result<DataBlob, ServiceError> {
+        encode::<H::Task>(task)
+    }
+
     fn validate(
         &self,
-        ctx: &Context,
+        ctx: &Context<'_>,
         node: NodeId,
         invocation: &TaskInvocation,
         task: &TaskValue,
@@ -286,7 +297,7 @@ impl<H: SideEffectTaskHandler> ErasedTaskHandler for SideEffect<H> {
 
     fn execute(
         &self,
-        _ctx: &mut MutableContext,
+        _ctx: &mut MutableContext<'_>,
         _node: NodeId,
         _attributes: &TaskAttributes,
         _task: &TaskValue,

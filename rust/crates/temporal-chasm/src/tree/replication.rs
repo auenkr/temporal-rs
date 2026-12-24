@@ -22,7 +22,7 @@ fn last(node: &ChasmNode) -> Option<&VersionedTransition> {
         .as_ref()
 }
 
-fn task_order(a: &Task, b: &Task) -> Ordering {
+pub(crate) fn task_order(a: &Task, b: &Task) -> Ordering {
     compare(
         a.versioned_transition.as_ref(),
         b.versioned_transition.as_ref(),
@@ -33,13 +33,13 @@ fn task_order(a: &Task, b: &Task) -> Ordering {
     })
 }
 
-fn pure_order(a: &Task, b: &Task) -> Ordering {
+pub(crate) fn pure_order(a: &Task, b: &Task) -> Ordering {
     from_proto_timestamp(a.scheduled_time.as_ref())
         .cmp(&from_proto_timestamp(b.scheduled_time.as_ref()))
         .then_with(|| task_order(a, b))
 }
 
-fn carry_over(mut source: &[Task], target: &mut [Task], order: fn(&Task, &Task) -> Ordering) {
+pub(crate) fn carry_over(mut source: &[Task], target: &mut [Task], order: fn(&Task, &Task) -> Ordering) {
     for task in target {
         task.physical_task_status = 0;
         while let Some((local, rest)) = source.split_first() {

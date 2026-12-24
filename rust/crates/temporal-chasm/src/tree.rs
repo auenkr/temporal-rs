@@ -3,6 +3,7 @@
 mod replication;
 mod requests;
 pub use replication::NodesMutation;
+pub(crate) use replication::{carry_over, pure_order, task_order};
 use std::collections::BTreeMap;
 
 use temporal_proto::temporal::server::api::persistence::v1::{
