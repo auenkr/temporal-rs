@@ -293,6 +293,7 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link 0.2.1",
 ]
 
@@ -3005,15 +3006,43 @@ name = "temporal-persistence-interop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "prost",
  "serde_json",
  "temporal-common",
  "temporal-config",
+ "temporal-dynamicconfig",
  "temporal-persistence",
+ "temporal-persistence-visibility",
+ "temporal-persistence-visibility-manager",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
+]
+
+[[package]]
+name = "temporal-persistence-visibility"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "prost",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-persistence-visibility-manager",
+ "temporal-proto",
+ "temporal-searchattribute",
+ "temporal-sqlparser",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3022,8 +3051,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "prost",
+ "temporal-common",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
+ "tokio",
 ]
 
 [[package]]

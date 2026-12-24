@@ -10,6 +10,8 @@ on:
       - rust/crates/temporal-common/**
       - rust/crates/temporal-config/**
       - rust/crates/temporal-persistence*/**
+      - rust/crates/temporal-searchattribute/**
+      - rust/crates/temporal-sqlparser/**
   workflow_dispatch:
 
 permissions:

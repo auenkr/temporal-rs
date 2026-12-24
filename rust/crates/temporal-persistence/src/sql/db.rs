@@ -94,8 +94,10 @@ pub fn convert_common_error(op: &str, e: DbError) -> PersistenceError {
 #[derive(Clone, Debug)]
 pub enum Value {
     I64(i64),
+    NullI64,
     Bool(bool),
     Str(String),
+    NullStr,
     Bytes(Vec<u8>),
     NullBytes,
     Time(Time),
@@ -146,6 +148,16 @@ impl From<&String> for Value {
 impl From<String> for Value {
     fn from(v: String) -> Self {
         Self::Str(v)
+    }
+}
+impl From<Option<i64>> for Value {
+    fn from(v: Option<i64>) -> Self {
+        v.map_or(Self::NullI64, Self::I64)
+    }
+}
+impl From<Option<String>> for Value {
+    fn from(v: Option<String>) -> Self {
+        v.map_or(Self::NullStr, Self::Str)
     }
 }
 impl From<&[u8]> for Value {
@@ -235,6 +247,22 @@ impl Row {
         get!(self, i, String)
     }
 
+    pub fn opt_string(&self, i: usize) -> Result<Option<String>, DbError> {
+        get!(self, i, Option<String>)
+    }
+
+    /// The text of a JSON column.
+    pub fn opt_json(&self, i: usize) -> Result<Option<Vec<u8>>, DbError> {
+        let mut json = self.opt_bytes(i)?;
+        if let (Self::Postgres(_), Some(json)) = (self, &mut json)
+            && json.first() == Some(&1)
+        {
+            // The binary format of `jsonb` starts with its version.
+            json.remove(0);
+        }
+        Ok(json)
+    }
+
     /// NULL and the empty string look alike to Go's `[]byte` columns too.
     pub fn bytes(&self, i: usize) -> Result<Vec<u8>, DbError> {
         Ok(self.opt_bytes(i)?.unwrap_or_default())
@@ -268,12 +296,16 @@ impl Row {
     }
 }
 
-/// Turns `?` into `$1`, `$2`, ... No query here has a `?` inside a literal.
+/// Turns `?` into `$1`, `$2`, ..., except in string literals. Go also replaces those in literals, so
+/// its visibility queries for a value with `?` fail on PostgreSQL.
 fn renumber(sql: &str) -> String {
     let mut out = String::with_capacity(sql.len() + 16);
     let mut n = 0;
+    let mut quoted = false;
     for c in sql.chars() {
-        if c == '?' {
+        // A quote in a literal is doubled, which ends the literal and starts it again.
+        quoted ^= c == '\'';
+        if c == '?' && !quoted {
             n += 1;
             out.push('$');
             out.push_str(&n.to_string());
@@ -297,8 +329,10 @@ macro_rules! bind {
         for a in $args {
             q = match a {
                 Value::I64(v) => q.bind(v),
+                Value::NullI64 => q.bind(None::<i64>),
                 Value::Bool(v) => q.bind(v),
                 Value::Str(v) => q.bind(v),
+                Value::NullStr => q.bind(None::<String>),
                 Value::Bytes(v) => q.bind(v),
                 Value::NullBytes => q.bind(None::<Vec<u8>>),
                 Value::Time(v) => q.bind($time(v)),
@@ -512,17 +546,29 @@ impl Db {
     }
 
     pub async fn query(&self, sql: &str, args: Vec<Value>) -> Result<Vec<Row>, DbError> {
+        self.fetch(sql, args, true).await
+    }
+
+    /// For statements that contain values, which would only fill the statement cache.
+    pub async fn query_uncached(&self, sql: &str, args: Vec<Value>) -> Result<Vec<Row>, DbError> {
+        self.fetch(sql, args, false).await
+    }
+
+    async fn fetch(&self, sql: &str, args: Vec<Value>, cache: bool) -> Result<Vec<Row>, DbError> {
         let sql = dialect_sql(self.dialect, sql);
         match self.pool() {
             Pool::Postgres(p) => bind!(&sql, args, naive)
+                .persistent(cache)
                 .fetch_all(&p)
                 .await
                 .map(|r| r.into_iter().map(Row::Postgres).collect()),
             Pool::MySql(p) => bind!(&sql, args, naive)
+                .persistent(cache)
                 .fetch_all(&p)
                 .await
                 .map(|r| r.into_iter().map(Row::MySql).collect()),
             Pool::Sqlite(p) => bind!(&sql, args, time::to_sqlite_text)
+                .persistent(cache)
                 .fetch_all(&p)
                 .await
                 .map(|r| r.into_iter().map(Row::Sqlite).collect()),
@@ -674,6 +720,10 @@ mod tests {
         assert_eq!(
             renumber("a = ? AND b IN (?, ?)"),
             "a = $1 AND b IN ($2, $3)"
+        );
+        assert_eq!(
+            renumber("a = 'it''s ok?' AND b = ?"),
+            "a = 'it''s ok?' AND b = $1"
         );
         assert_eq!(values(2, 3), "(?, ?, ?), (?, ?, ?)");
     }
