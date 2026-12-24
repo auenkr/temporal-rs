@@ -186,8 +186,10 @@ impl WorkflowApi {
         let mut response = started_response(state, updates, task, &poll.identity, true)?;
         let has_cache =
             response.sticky_execution_enabled && !super::session::has_no_cache(state, &poll);
+        let namespace = state.namespace().name().to_owned();
         lease.release()?;
-        let events = read_history(shard.as_ref(), &response, has_cache).await?;
+        let mut events = read_history(shard.as_ref(), &response, has_cache).await?;
+        self.translate_events(&mut events, &namespace).await?;
         response.history = Some(History { events });
         Ok(response)
     }

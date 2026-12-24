@@ -132,7 +132,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     };
     // Each shard has its own lock table. Allow concurrent current/run locks.
     let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
-    let visibility = background::visibility(shared).await?;
+    let (visibility, translator) = background::visibility(shared).await?;
+    let search = Arc::new(temporal_history::engine::HistorySearchAttributes::new(
+        dynamic, translator, shared.metrics.clone(),
+    ));
     let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
@@ -176,7 +179,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     enable_workflow_execution_timeout_timer: execution_timer.get(),
                     ..Default::default()
                 }
-            })
+            }).with_search_attributes(search.clone())
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;

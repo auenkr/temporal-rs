@@ -49,10 +49,41 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    search: Option<Arc<HistorySearchAttributes>>,
     shard: Weak<dyn ShardContext>,
     cache: Cache,
     dynamic: Arc<temporal_dynamicconfig::Collection>,
     settings: Box<dyn Fn(&str) -> Settings + Send + Sync>,
+}
+
+pub struct HistorySearchAttributes {
+    translator: temporal_validation::search_attributes::Translator,
+    validator: temporal_searchattribute::Validator,
+}
+
+impl HistorySearchAttributes {
+    pub fn new(
+        config: &Arc<temporal_dynamicconfig::Collection>,
+        translator: temporal_validation::search_attributes::Translator,
+        metrics: temporal_common::metrics::Handler,
+    ) -> Self {
+        use temporal_dynamicconfig::keys;
+        let limits = temporal_searchattribute::ValidatorConfig {
+            number_of_keys_limit: keys::SEARCH_ATTRIBUTES_NUMBER_OF_KEYS_LIMIT.get(config),
+            size_of_value_limit: keys::SEARCH_ATTRIBUTES_SIZE_OF_VALUE_LIMIT.get(config),
+            total_size_limit: keys::SEARCH_ATTRIBUTES_TOTAL_SIZE_LIMIT.get(config),
+            allow_list: keys::VISIBILITY_ALLOW_LIST.get(config),
+            suppress_error_set_system: keys::SUPPRESS_ERROR_SET_SYSTEM_SEARCH_ATTRIBUTE.get(config),
+        };
+        let validator = temporal_searchattribute::Validator::new(
+            translator.provider.clone(),
+            translator.mappers.clone(),
+            translator.visibility.clone(),
+            limits,
+            metrics,
+        );
+        Self { translator, validator }
+    }
 }
 
 fn key(namespace: String, execution: Option<WorkflowExecution>) -> Result<WorkflowKey> {
@@ -88,10 +119,23 @@ impl WorkflowApi {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            search: None,
             cache,
             dynamic,
             settings: Box::new(settings),
         }
+    }
+
+    pub fn with_search_attributes(mut self, search: Arc<HistorySearchAttributes>) -> Self {
+        self.search = Some(search);
+        self
+    }
+
+    async fn translate_events(&self, events: &mut [temporal_proto::temporal::api::history::v1::HistoryEvent], namespace: &str) -> Result<()> {
+        if let Some(search) = &self.search {
+            search.translator.outgoing_events(events, namespace).await?;
+        }
+        Ok(())
     }
 
     fn shard(&self) -> Result<Arc<dyn ShardContext>> {

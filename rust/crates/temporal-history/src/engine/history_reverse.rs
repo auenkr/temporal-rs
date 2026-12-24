@@ -70,6 +70,7 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let mut lease = self.located(&shard, key, None).await?;
         let state = lease.state().expect("loaded");
+        let namespace = state.namespace().name().to_owned();
         let run_id = state.workflow_key().run_id;
         let current = state.current_branch_token()?.to_vec();
         let last_transaction = state.execution_info().last_first_event_txn_id;
@@ -98,7 +99,7 @@ impl WorkflowApi {
             // The token of the page has it.
             (branch, 0)
         };
-        let page = shard
+        let mut page = shard
             .services()
             .execution_manager
             .read_full_page_events_reverse(&mut ReadHistoryBranchReverseRequest {
@@ -110,6 +111,7 @@ impl WorkflowApi {
                 next_page_token: token.persistence_token.to_vec(),
             })
             .await?;
+        self.translate_events(&mut page.history_events, &namespace).await?;
         if let Some(event) = page.history_events.last() {
             token.next_event_id = event.event_id - 1;
         }

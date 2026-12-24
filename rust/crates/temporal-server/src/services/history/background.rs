@@ -32,7 +32,7 @@ impl ChasmRegistry for Workflows {
     }
 }
 
-pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityManager>, String> {
+pub(super) async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, temporal_validation::search_attributes::Translator), String> {
     let config = &shared.dynamic_config;
     let metadata = shared
         .persistence
@@ -51,8 +51,8 @@ pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityMana
     ));
     let params = ManagerParams {
         attributes: SearchAttributeSources {
-            types: provider,
-            mappers,
+            types: provider.clone(),
+            mappers: mappers.clone(),
         },
         namespaces: shared.namespaces.clone(),
         chasm: Arc::new(Workflows),
@@ -68,9 +68,15 @@ pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityMana
         shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
         secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
     };
-    new_manager(&shared.config.persistence, &params, &limits)
+    let manager = new_manager(&shared.config.persistence, &params, &limits)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let translator = temporal_validation::search_attributes::Translator {
+        provider,
+        mappers,
+        visibility: manager.clone(),
+    };
+    Ok((manager, translator))
 }
 
 struct Background {
