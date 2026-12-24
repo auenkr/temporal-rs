@@ -70,10 +70,11 @@ impl ResetVersions {
         dynamic: &Arc<temporal_dynamicconfig::Collection>,
         metrics: &Handler,
     ) -> Self {
+        let ttl = keys::VERSION_MEMBERSHIP_CACHE_TTL.get(dynamic).get();
         let entries = Entries(Lru::new(
             keys::VERSION_MEMBERSHIP_CACHE_MAX_SIZE.get(dynamic).get(),
             Options {
-                ttl: keys::VERSION_MEMBERSHIP_CACHE_TTL.get(dynamic).get(),
+                ttl: ttl.max(temporal_common::go::Duration::from_secs(1)),
                 ..Default::default()
             },
         ));
