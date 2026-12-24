@@ -12,6 +12,8 @@ The synchronous callbacks need a cached registry view. Do not block a Tokio work
 The shared priority fixture in evals/internal/historyqueues exercises Go's real assigner and
 Rust's task_priority, including an unknown wire number.
 
-Still needed for service use are the concrete executable lifecycle, readers and checkpoints,
+Recovered f84cfa2 adds QueuedTask, DLQ rules and persistence, and registry routing. The
+executor returns metric tags and active status alongside the result. Scheduling uses cached
+lookup while execution can await the registry. Still needed are readers and checkpoints,
 category executors, namespace cache wiring, discard metrics and startup integration. The Go
 passive replication test hook is not implemented.

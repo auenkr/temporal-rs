@@ -2,6 +2,7 @@
 
 use temporal_chasm::transition_history::StalenessError;
 use temporal_common::error::{ErrorKind, ServiceError};
+use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use temporal_proto::temporal::api::errordetails::v1::ResourceExhaustedFailure;
 use thiserror::Error;
 
@@ -71,9 +72,8 @@ impl TaskError {
     }
 
     pub fn is_busy_workflow(&self) -> bool {
-        use temporal_proto::temporal::api::enums::v1::ResourceExhaustedCause as Cause;
         self.resource_exhausted()
-            .is_some_and(|detail| detail.cause() == Cause::BusyWorkflow)
+            .is_some_and(|detail| detail.cause() == ResourceExhaustedCause::BusyWorkflow)
     }
 
     pub fn is_internal(&self) -> bool {
@@ -91,19 +91,57 @@ impl TaskError {
             .is_some_and(ServiceError::is_namespace_handover)
     }
 
-    /// Whether another attempt cannot succeed. Internal errors are not included.
-    pub fn is_terminal(&self) -> bool {
+    /// Whether the type of the error says that no attempt can succeed (`MaybeTerminalTaskError`).
+    pub fn has_terminal_type(&self) -> bool {
         match self {
             Self::Terminal(_)
             | Self::History(
                 Error::Stale(StalenessError::StaleState(_)) | Error::Deserialization(_),
             ) => true,
-            Self::DestinationDown { source, .. } => source.is_terminal(),
-            _ => matches!(
+            Self::DestinationDown { source, .. } => source.has_terminal_type(),
+            _ => false,
+        }
+    }
+
+    /// Whether another attempt cannot succeed. Internal errors are not included.
+    pub fn is_terminal(&self) -> bool {
+        self.has_terminal_type()
+            || matches!(
                 self.service().map(ServiceError::kind),
                 Some(ErrorKind::DataLoss)
+            )
+    }
+
+    /// Whether the workflow or its namespace does not exist, or the task refers to a state that no
+    /// longer does.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::History(Error::Stale(StalenessError::StaleReference(_))) => true,
+            _ => matches!(
+                self.service().map(ServiceError::kind),
+                Some(ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_))
             ),
         }
+    }
+
+    pub fn is_not_active(&self) -> bool {
+        matches!(
+            self.service().map(ServiceError::kind),
+            Some(ErrorKind::NamespaceNotActive(_))
+        )
+    }
+
+    pub fn is_shard_ownership_lost(&self) -> bool {
+        matches!(
+            self.service().map(ServiceError::kind),
+            Some(ErrorKind::ShardOwnershipLost(_))
+        )
+    }
+
+    /// Whether a limit of the namespace, and not the server, delays the task.
+    pub fn is_user_error(&self) -> bool {
+        self.resource_exhausted()
+            .is_some_and(|detail| detail.scope() == ResourceExhaustedScope::Namespace)
     }
 
     /// The type of the error in Go, for metrics and logs.
@@ -144,10 +182,6 @@ impl TaskError {
 
 #[cfg(test)]
 mod tests {
-    use temporal_proto::temporal::api::enums::v1::{
-        ResourceExhaustedCause, ResourceExhaustedScope,
-    };
-
     use super::*;
 
     #[test]
@@ -156,7 +190,7 @@ mod tests {
         assert!(internal.is_internal() && !internal.is_terminal());
         assert_eq!(internal.go_type_name(), "serviceerror.Internal");
         let lost: TaskError = ServiceError::data_loss("x").into();
-        assert!(lost.is_terminal() && !lost.is_internal());
+        assert!(lost.is_terminal() && !lost.has_terminal_type() && !lost.is_internal());
         let stale: TaskError = Error::from(StalenessError::StaleState("x".into())).into();
         assert!(stale.is_terminal());
         let busy: TaskError = ServiceError::resource_exhausted(
@@ -165,7 +199,8 @@ mod tests {
             "x",
         )
         .into();
-        assert!(busy.is_busy_workflow());
+        assert!(busy.is_busy_workflow() && busy.is_user_error());
+        assert!(TaskError::from(ServiceError::not_found("x")).is_not_found());
         assert_eq!(busy.go_type_name(), "serviceerror.ResourceExhausted");
         let down = TaskError::destination_down("down", busy);
         assert!(down.is_busy_workflow());

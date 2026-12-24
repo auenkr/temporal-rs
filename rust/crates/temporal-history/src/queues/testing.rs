@@ -6,8 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use temporal_common::clock::EventTimeSource;
+use temporal_common::error::ServiceError;
 use temporal_common::metrics::Handler;
-use temporal_proto::temporal::server::api::persistence::v1::StateMachineTaskInfo;
+use temporal_namespace::{
+    Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry,
+};
+use temporal_proto::temporal::server::api::persistence::v1::{
+    NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
+    StateMachineTaskInfo,
+};
 
 use super::{
     Executable, ExecutableFactory, Grouper, Monitor, MonitorOptions, Page, Property,
@@ -16,7 +23,7 @@ use super::{
 use crate::error::Result;
 use crate::scheduler::{self, Priority, Scheduler};
 use crate::tasks::{CategoryType, Key, Task, TaskKind, TaskState, WorkflowKey};
-use crate::time::{EPOCH, Time};
+use crate::time::{Duration, EPOCH, Time};
 
 pub fn key(id: i64) -> Key {
     Key::immediate(id)
@@ -50,6 +57,62 @@ pub fn outbound_task(group: &str, namespace_id: &str, destination: &str, id: i64
 
 pub fn constant<T: Copy + Send + Sync + 'static>(value: T) -> Property<T> {
     Arc::new(move || value)
+}
+
+/// Knows the namespaces `active` and `passive`, which are active in the clusters of these names.
+struct Namespaces;
+
+#[async_trait]
+impl NamespacePersistence for Namespaces {
+    async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord, ServiceError> {
+        let (Lookup::Id(id) | Lookup::Name(id)) = lookup;
+        if !["active", "passive"].contains(&id) {
+            return Err(ServiceError::namespace_not_found(id));
+        }
+        Ok(NamespaceRecord {
+            namespace: NamespaceDetail {
+                info: Some(NamespaceInfo {
+                    id: id.into(),
+                    name: id.into(),
+                    ..Default::default()
+                }),
+                config: Some(NamespaceConfig::default()),
+                replication_config: Some(NamespaceReplicationConfig {
+                    active_cluster_name: id.into(),
+                    clusters: vec!["active".into(), "passive".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            is_global: true,
+            notification_version: 1,
+        })
+    }
+
+    async fn list_namespaces(
+        &self,
+        _: i32,
+        _: Vec<u8>,
+    ) -> Result<NamespacePage, ServiceError> {
+        unimplemented!()
+    }
+}
+
+/// With the namespaces `active` and `passive`, seen from the cluster `active`.
+pub async fn namespaces() -> Arc<Registry> {
+    use temporal_dynamicconfig::Property;
+
+    let registry = Registry::new(
+        Arc::new(Namespaces),
+        "active",
+        Property::fixed(Duration::SECOND),
+        Property::fixed(false),
+        &Handler::noop(),
+    );
+    for id in ["active", "passive"] {
+        registry.by_id(id).await.unwrap();
+    }
+    registry
 }
 
 /// Returns the given pages in order, whatever is asked for.

@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_proto::temporal::api::enums::v1::NamespaceState;
 use temporal_proto::temporal::server::api::enums::v1::TaskType;
 
-use super::{Executable, QueueScheduler, TaskError};
+use super::{Executable, QueueScheduler};
 use crate::scheduler::{Priority, Scheduler};
-use crate::tasks::{Task, TaskKind, WorkflowKey};
+use crate::tasks::{TaskKind, WorkflowKey};
 
 /// Unknown task types may wait. Missing namespaces use active priorities.
 pub fn task_priority(task_type: i32, standby: bool) -> Priority {
@@ -37,46 +36,10 @@ pub fn task_priority(task_type: i32, standby: bool) -> Priority {
     }
 }
 
-#[async_trait]
-pub trait Executor: Send + Sync {
-    async fn execute(&self, task: &dyn Executable) -> Result<(), TaskError>;
-}
-
-pub type ActiveCluster = Arc<dyn Fn(&WorkflowKey) -> Option<String> + Send + Sync>;
+pub type ClusterLookup = Arc<dyn Fn(&WorkflowKey) -> Option<String> + Send + Sync>;
+#[derive(Clone)]
+pub enum ActiveCluster { Registry(Arc<temporal_namespace::Registry>), Workflow(ClusterLookup) }
 pub type StateLookup = Arc<dyn Fn(&str) -> Option<NamespaceState> + Send + Sync>;
-
-/// Resolve the workflow's active cluster again for each attempt, including after failover.
-pub struct ActiveStandbyExecutor {
-    pub current_cluster: String,
-    pub active_cluster: ActiveCluster,
-    pub active: Arc<dyn Executor>,
-    pub standby: Arc<dyn Executor>,
-}
-
-impl ActiveStandbyExecutor {
-    pub fn priority(&self, task: &Task) -> Priority {
-        task_priority(task.task_type() as i32, self.is_standby(task))
-    }
-
-    fn is_standby(&self, task: &Task) -> bool {
-        (self.active_cluster)(&task.workflow_key).is_some_and(|name| name != self.current_cluster)
-    }
-}
-
-#[async_trait]
-impl Executor for ActiveStandbyExecutor {
-    async fn execute(&self, task: &dyn Executable) -> Result<(), TaskError> {
-        if self.is_standby(task.task()) {
-            scope::with_caller(
-                CallerInfo::background("", caller_type::PREEMPTABLE),
-                self.standby.execute(task),
-            )
-            .await
-        } else {
-            self.active.execute(task).await
-        }
-    }
-}
 
 /// Keep retention and hard deletion running while draining deleted namespaces.
 pub struct NamespaceStateGate {
@@ -136,6 +99,8 @@ impl QueueScheduler for NamespaceStateGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use temporal_common::headers::{CallerInfo, caller_type, scope};
+    use crate::queues::{ActiveStandbyExecutor, ExecuteResponse, Executor, TaskError};
     use crate::queues::testing::{TestExecutable, TestQueueScheduler, namespace_task};
     use crate::tasks::TaskState;
 
@@ -188,14 +153,12 @@ mod tests {
 
     #[async_trait]
     impl Executor for CheckCaller {
-        async fn execute(&self, _: &dyn Executable) -> Result<(), TaskError> {
+        async fn execute(&self, _: &dyn Executable) -> ExecuteResponse {
             let caller = temporal_common::headers::current_caller();
             assert_eq!(caller.kind, self.0);
             assert_eq!(caller.name, "tenant");
-            if self.0 == caller_type::PREEMPTABLE {
-                return Err(TaskError::Retry);
-            }
-            Ok(())
+            let active = self.0 != caller_type::PREEMPTABLE;
+            ExecuteResponse { metric_tags: vec![], executed_as_active: active, result: if active { Ok(()) } else { Err(TaskError::Retry) } }
         }
     }
 
@@ -207,10 +170,10 @@ mod tests {
         let lookup = remote.clone();
         let router = ActiveStandbyExecutor {
             current_cluster: "local".into(),
-            active_cluster: Arc::new(move |key| {
+            active_cluster: ActiveCluster::Workflow(Arc::new(move |key| {
                 assert_eq!(key.workflow_id, "workflow");
                 lookup.load(Ordering::SeqCst).then(|| "remote".into())
-            }),
+            })),
             active: Arc::new(CheckCaller(caller_type::BACKGROUND_HIGH)),
             standby: Arc::new(CheckCaller(caller_type::PREEMPTABLE)),
         };
@@ -219,10 +182,10 @@ mod tests {
         scope::with_caller(caller, async {
             assert_eq!(router.priority(task.task()), Priority::High);
             remote.store(true, Ordering::SeqCst);
-            assert_eq!(router.execute(task.as_ref()).await, Err(TaskError::Retry));
+            assert_eq!(router.execute(task.as_ref()).await.result, Err(TaskError::Retry));
             assert_eq!(router.priority(task.task()), Priority::Preemptable);
             remote.store(false, Ordering::SeqCst);
-            router.execute(task.as_ref()).await.unwrap();
+            router.execute(task.as_ref()).await.result.unwrap();
         })
         .await;
     }

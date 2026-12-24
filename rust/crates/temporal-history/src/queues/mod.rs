@@ -5,35 +5,47 @@
 //! finished is the list of scopes of its readers, which the shard record stores in the format of
 //! [`convert`].
 
+mod assigner;
 pub mod convert;
+mod dlq_rules;
+mod dlq_writer;
 mod error;
 mod executable;
+mod executor;
 mod grouper;
 mod iterator;
 mod monitor;
+mod queued_task;
 mod rescheduler;
 mod routing;
 mod scheduler;
 mod scope;
 mod slice;
+mod task_type;
 #[cfg(test)]
 pub(crate) mod testing;
 mod throttle;
 
 use std::sync::Arc;
 
+pub use assigner::PriorityAssigner;
+pub use dlq_rules::DlqErrorRules;
+pub use dlq_writer::DlqWriter;
 pub use error::TaskError;
 pub use executable::{Executable, ExecutableFactory};
+pub use executor::{ActiveStandbyExecutor, ExecuteResponse, Executor};
 pub use grouper::{GroupKey, Grouper};
 pub use iterator::{Iterator, Page, TaskSource};
 pub use monitor::{Alert, AlertType, Monitor, MonitorOptions, WATERMARK_PRECISION};
+pub use queued_task::{DlqOptions, QueueContext, QueuedTask};
 pub use rescheduler::Rescheduler;
 pub use routing::{
-    ActiveCluster, ActiveStandbyExecutor, Executor, NamespaceStateGate, StateLookup, task_priority,
+    ActiveCluster, ClusterLookup, NamespaceStateGate, StateLookup, task_priority,
 };
 pub use scheduler::{ChannelKey, QueueScheduler};
 pub use scope::{Range, Scope};
 pub use slice::{Slice, SliceContext, SliceId};
+pub use task_type::{TaskNames, state_machine_timer_name, task_type_name};
 pub use throttle::{Admission, ThrottleKey, ThrottleState, is_controller_input};
 
 /// A dynamic configuration value, read each time it is needed.
