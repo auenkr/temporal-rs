@@ -68,6 +68,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
       ITERATIONS: ${{ inputs.iterations || '10' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      DYNAMIC_CONFIG: config/matrix.yaml
       EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
       RESULTS: ${{ github.workspace }}/results
     steps:

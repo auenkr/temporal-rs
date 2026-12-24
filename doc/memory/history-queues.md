@@ -290,3 +290,17 @@ Open, neither cause is proven:
   after the close, and tries again after 3 s times 1.5 per attempt, less up to 20 %. Go has the same
   delays, which rarely add up to 45 s, so the limit stays. At debug level, "Deletion waits for the
   checkpoint of the close task" shows the queue state that it saw.
+
+### Deletion timing in the production matrix
+
+Correction from the artifacts of 51560252264: rust_history passed. rust_together failed
+while Describe still returned the closed run, before the visibility check. The original
+logs do not show the exact checkpoint time. Both implementations increment the attempt
+before computing dependency backoff. At 90% of nominal delays, attempts after the first
+failure occur around 4.05, 10.13, 19.24, 32.91 and 53.41 seconds. A checkpoint at 34 s
+therefore misses the fourth retry and the fifth is outside the 45 s assertion.
+
+Actions uses config/matrix.yaml for both the Go baseline and every swap. A 10 s transfer
+checkpoint interval (up to 11.5 s with jitter) leaves time for multiple retries. The
+production defaults, dependency check, retry policy and deletion deadline are unchanged.
+Standalone evals without DYNAMIC_CONFIG still exercise the server defaults.
