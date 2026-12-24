@@ -475,6 +475,11 @@ the fix, Rust passed the same test three times (run 51543347636).
 The eval `restart_matching_with_backlog` covers this: one task on each of 24 queues, a restart of
 Matching, and all workflows must complete within 45 s, less than a poll waits at a wrong partition.
 
+The eval `lose_frontend_while_polling` covers polls whose client is gone: it kills the Frontend while
+12 workflow and 12 activity polls wait, some of them forwarded to the root partition. Afterwards a single
+live poller has to get each task within 5 s, for both task types. A lost poller would keep a task until
+its timeout of 20 s.
+
 ## Rows of completed tasks that stay
 
 Go and Rust leave rows of completed tasks in `tasks`, so a test must not expect an empty table. A reader
