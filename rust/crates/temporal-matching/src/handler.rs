@@ -192,7 +192,7 @@ impl MatchingService for Handler {
                 worker_control_task_queue:poll.worker_control_task_queue.clone(),
                 session_options:poll.session_options.clone(),worker_version_capabilities:poll.worker_version_capabilities.clone(),
                 deployment_options:poll.deployment_options.clone(),
-                workflow_task_capabilities:poll.capabilities.clone(),
+                workflow_task_capabilities:poll.capabilities,
                 ..Default::default()
             };
             match self.engine.poll(p,meta,Poll::Workflow(poll),context()).await? {
@@ -233,7 +233,7 @@ impl MatchingService for Handler {
                 worker_control_task_queue:poll.worker_control_task_queue.clone(),
                 session_options:poll.session_options.clone(),worker_version_capabilities:poll.worker_version_capabilities.clone(),
                 deployment_options:poll.deployment_options.clone(),
-                task_queue_metadata:poll.task_queue_metadata.clone(),
+                task_queue_metadata:poll.task_queue_metadata,
                 ..Default::default()
             };
             match self.engine.poll(p,meta,Poll::Activity(poll),context()).await? {
@@ -321,28 +321,6 @@ impl MatchingService for Handler {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use temporal_dynamicconfig::MemoryClient;
-
-    #[test]
-    fn partition_owners_use_rpc_names_and_configured_write_count() {
-        let settings = MemoryClient::new();
-        let _guard = settings.override_setting(&keys::MATCHING_NUM_TASKQUEUE_WRITE_PARTITIONS, 3);
-        let config = Collection::new(settings);
-        let family = TaskQueueFamily::new("id", "orders").unwrap();
-        let list = |lookup| partitions(&config, "ns", &family, TaskQueueType::Workflow, lookup);
-        let owner: fn(&str) -> Result<String> = |key| Ok(format!("host:{key}"));
-        let info = list(owner).unwrap();
-        assert_eq!(info.len(), 3);
-        assert_eq!(info[0].key, "orders");
-        assert_eq!(info[1].owner_host_name, "host:/_sys/orders/1");
-        assert_eq!(info[2].key, "/_sys/orders/2");
-        let error = list(|_| Err(Error::unavailable("no owner"))).unwrap_err();
-        assert_eq!(error.code(), tonic::Code::Unavailable);
-    }
-}
 fn parse_timeout(value: &str) -> Option<Duration> {
     let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
     if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -366,4 +344,27 @@ fn context() -> CallContext {
         .and_then(|t|parse_timeout(t.to_str().ok()?))
         .and_then(|d|tokio::time::Instant::now().checked_add(d));
     CallContext::new(deadline,Default::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporal_dynamicconfig::MemoryClient;
+
+    #[test]
+    fn partition_owners_use_rpc_names_and_configured_write_count() {
+        let settings = MemoryClient::new();
+        let _guard = settings.override_setting(&keys::MATCHING_NUM_TASKQUEUE_WRITE_PARTITIONS, 3);
+        let config = Collection::new(settings);
+        let family = TaskQueueFamily::new("id", "orders").unwrap();
+        let list = |lookup| partitions(&config, "ns", &family, TaskQueueType::Workflow, lookup);
+        let owner: fn(&str) -> Result<String> = |key| Ok(format!("host:{key}"));
+        let info = list(owner).unwrap();
+        assert_eq!(info.len(), 3);
+        assert_eq!(info[0].key, "orders");
+        assert_eq!(info[1].owner_host_name, "host:/_sys/orders/1");
+        assert_eq!(info[2].key, "/_sys/orders/2");
+        let error = list(|_| Err(Error::unavailable("no owner"))).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
 }

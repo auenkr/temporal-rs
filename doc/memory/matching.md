@@ -349,3 +349,9 @@ removes them when either RPC finishes or is cancelled. Query polls fetch
 mutable state and omit replay history only for a matching sticky queue.
 Nexus task dispatch reserves the Go return buffer and sends both timeout
 header spellings to workers. This does not implement Nexus endpoint CRUD.
+
+The isolated transport probe passed on 0249fbd in Actions 51510073698,
+job 159202978807. Matching accepted grpc-go identity and gzip. The shared
+M5 transport accepted ordinary and empty membership authorities and rejected
+malformed, duplicate, ambiguous host and non-gRPC requests. Keep it isolated
+from Matching while real RPCs pass on the stock production transport.
