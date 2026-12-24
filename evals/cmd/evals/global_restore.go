@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -440,6 +441,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return err
 			}
 		}
+		if i > 0 {
+			previous := []*restoreCluster{active, standby}[i-1]
+			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
+				return fmt.Errorf("routing at version %d: %w", version, err)
+			}
+		}
 	}
 	return nil
 }
@@ -547,4 +554,41 @@ func waitForReplicationAcks(ctx context.Context, remote string, since time.Time)
 		}
 		return nil
 	})
+}
+
+// DescribeNamespace reads persistence before the History caches converge.
+// Signal a nonexistent execution locally to probe ownership without creating
+// a workflow on a stale owner, then exercise forwarding from the old active.
+func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64) error {
+	probe := &wf.SignalWorkflowExecutionRequest{
+		Namespace: name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()},
+		SignalName: "probe", RequestId: uuid.NewString(),
+	}
+	if err := awaitRestore(ctx, "History observed failover to "+target.name, func(ctx context.Context) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		_, err := previous.workflow.SignalWorkflowExecution(local, probe)
+		for _, detail := range status.Convert(err).Details() {
+			if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == name && d.ActiveCluster == target.name && d.CurrentCluster == previous.name {
+				_, err = target.workflow.SignalWorkflowExecution(local, probe)
+				if status.Code(err) == codes.NotFound {
+					return nil
+				}
+				return fmt.Errorf("expected missing execution on %s, got %v", target.name, err)
+			}
+		}
+		return fmt.Errorf("expected inactive namespace on %s, got %v", previous.name, err)
+	}); err != nil {
+		return err
+	}
+	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name)
+	if err != nil {
+		return err
+	}
+	for _, event := range history.Events {
+		if event.Version != version {
+			return fmt.Errorf("event %d has version %d, want %d", event.EventId, event.Version, version)
+		}
+	}
+	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
+	return nil
 }
