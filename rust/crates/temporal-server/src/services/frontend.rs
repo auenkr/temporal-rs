@@ -140,7 +140,9 @@ impl Service for Frontend {
     }
 
     async fn start(&self) -> Result<(), String> {
-        self.http.start(&self.shared, self.routes.clone()).await?;
+        self.http
+            .start(&self.shared, self.routes.clone(), self.chain.clone())
+            .await?;
         if let Some(endpoints) = &self.endpoints {
             endpoints.start();
         }

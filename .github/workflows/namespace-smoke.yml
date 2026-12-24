@@ -2,6 +2,10 @@ name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
     inputs:
+      nexus_history:
+        description: Compare Go and Rust HTTP completions across a History takeover
+        type: boolean
+        default: false
       global_restore:
         description: Run live two-cluster restore and replication swaps
         type: boolean
@@ -11,6 +15,9 @@ on:
     paths:
       - .github/workflows/namespace-smoke.yml
       - evals/cmd/evals/namespace.go
+      - evals/cmd/evals/nexus_http.go
+      - evals/cmd/evals/nexus_dispatch.go
+      - evals/internal/scenarios/nexus_completion_fixture.go
       - evals/internal/cluster/authority.go
       - rust/vendor/h2/**
       - evals/scripts/verify-h2.sh
@@ -88,19 +95,32 @@ jobs:
         with:
           workspaces: rust
       - name: Build the single-cluster Rust frontend
-        if: matrix.peers == 'go'
+        if: matrix.peers == 'go' && !inputs.nexus_history
         working-directory: rust
         run: cargo build --locked -p temporal-server --example namespace_frontend
+      - name: Build production server for Nexus HTTP takeover
+        if: matrix.peers == 'go' && inputs.nexus_history
+        working-directory: rust
+        run: cargo build --locked -p temporal-server --bin temporal-server
       - name: Install the schema
         if: matrix.peers == 'go'
         run: evals/scripts/setup-postgres.sh temporal_namespace temporal_visibility_namespace
       - name: Swap the frontend from Go to Rust and back
-        if: matrix.peers == 'go'
+        if: matrix.peers == 'go' && !inputs.nexus_history
         working-directory: evals
         env:
           DBNAME: temporal_namespace
           VISIBILITY_DBNAME: temporal_visibility_namespace
           NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/examples/namespace_frontend
+        run: ../bin/evals namespace-smoke
+      - name: Compare HTTP completions after swapping Frontend and History
+        if: matrix.peers == 'go' && inputs.nexus_history
+        working-directory: evals
+        env:
+          DBNAME: temporal_namespace
+          VISIBILITY_DBNAME: temporal_visibility_namespace
+          NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
+          NEXUS_HISTORY_SWAP: "true"
         run: ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
         if: inputs.global_restore
