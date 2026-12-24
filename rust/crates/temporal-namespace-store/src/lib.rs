@@ -145,8 +145,9 @@ mod tests {
         Call, Calls, ExecutionOptions, Interceptor, ManagerFactory, RetryPolicy,
     };
     use temporal_persistence::sql::SqlFactory;
+    use temporal_proto::temporal::api::namespace::v1::BadBinaries;
     use temporal_proto::temporal::server::api::persistence::v1::{
-        ClusterMetadata, NamespaceConfig, NamespaceDetail, NamespaceInfo,
+        ClusterMetadata, NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
     };
 
     use super::*;
@@ -183,6 +184,7 @@ mod tests {
         (callers, factory)
     }
 
+    /// With what the manager otherwise fills in when it reads.
     fn detail(id: &str, name: &str) -> Stored<NamespaceDetail> {
         Stored::new(NamespaceDetail {
             info: Some(NamespaceInfo {
@@ -190,7 +192,15 @@ mod tests {
                 name: name.into(),
                 ..Default::default()
             }),
-            config: Some(NamespaceConfig::default()),
+            config: Some(NamespaceConfig {
+                bad_binaries: Some(BadBinaries::default()),
+                ..Default::default()
+            }),
+            replication_config: Some(NamespaceReplicationConfig {
+                active_cluster_name: "active".into(),
+                clusters: vec!["active".into()],
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }
