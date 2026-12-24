@@ -37,6 +37,7 @@ const DECISIONS: &str = "poller_scale_decision";
 /// The partition of a queue, which unloads it like the real one.
 #[derive(Default)]
 struct TestHost {
+    writing: tokio::sync::Mutex<()>,
     unloads: Mutex<Vec<UnloadCause>>,
     scale_managers: AtomicUsize,
     loaded: AtomicI64,
@@ -44,6 +45,11 @@ struct TestHost {
 
 #[async_trait]
 impl QueueHost for TestHost {
+    async fn wait_for_user_data_write(&self) -> Result<()> {
+        drop(self.writing.lock().await);
+        Ok(())
+    }
+
     fn unload_queue(&self, queue: Arc<PhysicalQueue>, cause: UnloadCause) {
         lock(&self.unloads).push(cause);
         tokio::spawn(async move { queue.stop(cause).await });
@@ -955,6 +961,24 @@ async fn registered_version_is_missing() {
     sleep(MINUTE).await;
     assert_eq!(missing(), 2);
     assert!(!v.is_monitored());
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_waits_for_a_pending_version_write() {
+    let v = Versioned::new(None);
+    let writing = v.fixture.host.writing.lock().await;
+    let call = call();
+    let registration = v.register(&call);
+    tokio::pin!(registration);
+    tokio::select! {
+        biased;
+        result = &mut registration => panic!("unexpected registration result: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    v.fixture.user_data.send_replace(with_versions(&["build-1"]));
+    drop(writing);
+    registration.await.unwrap();
+    assert_eq!(v.calls(), 0);
 }
 
 #[tokio::test(start_paused = true)]
