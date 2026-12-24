@@ -785,12 +785,12 @@ another hop. Failure falls back to the persisted record.
 ### Global namespace and restore interoperability
 
 The follow-up branch wip/m5-global-restore combines the unchanged M5
-candidate 1f79374f with 20650370. Production frontend startup now permits
+candidate 1f79374f with 20650370. At that revision startup permitted
 global namespace replication with the legacy queue and noop DC redirection.
 CHASM/shadow namespace transmission and cross-cluster request redirection
-still lack production adapters. Keep those modes disabled. The tests use Go
+lacked production adapters. The original tests used Go
 History, Matching and Worker, including the namespace replication consumer,
-and Go Operator for the initial cluster connections. Rust does not implement
+and Go Operator for the initial cluster connections. That revision lacked
 AddOrUpdateRemoteCluster or bidirectional workflow replication streams here.
 
 Run namespace-smoke.yml with global_restore=true. The extra step uses two
@@ -830,3 +830,37 @@ including details and confirmed the job was unchanged after a restore
 on the standby, a stale close, and an invalid close state. CI 51614466339
 passed at b5e2bfba with the same Rust tree. All later changes were to
 the live comparison and these notes.
+
+### Restore with interchangeable History and Matching
+
+Branch wip/m5-restore-peers integrates c1b0bf9e with f85d3a81. Dispatch
+namespace-smoke.yml with global_restore=true. RESTORE_RUST_PEERS selects
+go, history, matching or both for the two clusters together. Go Worker
+consumes the namespace queue in every case. Go Operator connects the peers.
+The first matrix (51621610709 at b006ac72) passed both restore cycles,
+the rejection and status comparisons and failover in all four cases.
+
+A completed restore can count a missing workflow as processed. Check the
+standby directly with xdc-redirection disabled before inferring workflow
+replication. In 51623266104 the Go baseline wrote before the first sender
+started. Both Go History cases missed the workflow. In Go StreamSender,
+catchupBeginWatermark defaults to the current queue end for a new reader.
+Require an acknowledgement on every shard before writing. After swapping
+frontends require fresh acknowledgements again to exercise SyncReplicationState
+as well as delivery of the five events. The fixture shortens empty stream
+heartbeats to five seconds.
+
+Rust Frontend uses the shared remote client for redirection. The Admin
+stream forwards shard IDs and bridges the two message types. On unavailable
+or lost ownership a two-second DescribeHistoryHost probe refreshes routing.
+Rust History still lacks the workflow stream consumer. Its cases check
+namespace convergence, start forwarding, active execution and restore
+without claiming standby workflow replication. Other gaps include CHASM
+namespace transport, Rust Operator cluster setup and restore refresh
+admission against the History scheduler quota.
+
+Run 51624498455 at 4efd1637 passed all four cases with a sender startup
+barrier. Both Go and Rust Frontends returned FailedPrecondition and the
+expected NamespaceNotActiveFailure namespace, current cluster and active
+cluster on opt-out. Both Go History cases returned identical five-event
+histories from standby before and after the swap.
