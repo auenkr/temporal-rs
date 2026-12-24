@@ -1,6 +1,10 @@
 //! Worker deployment visibility and the deprecated first-generation deployment RPCs.
 
-use temporal_common::{backoff::{self, Exponential}, error::{ErrorKind, ServiceError}, go::Duration};
+use temporal_common::{
+    backoff::{self, Exponential},
+    error::{ErrorKind, ServiceError},
+    go::Duration,
+};
 use temporal_proto::temporal::api::workflowservice::v1::*;
 use tonic::Status;
 
@@ -285,16 +289,22 @@ impl WorkflowHandler {
             retry_deployment_query,
             context.deadline(),
             || async {
-                self.history.query_workflow(context.call(request.clone())).await.map_err(ServiceError::from)
+                self.history
+                    .query_workflow(context.call(request.clone()))
+                    .await
+                    .map_err(ServiceError::from)
             },
         )
-        .await.map_err(Status::from)
+        .await
+        .map_err(Status::from)
     }
 }
 
 #[test]
 fn deployment_queries_retry_unavailability_except_namespace_handover() {
-    assert!(retry_deployment_query(&ServiceError::unavailable("transient")));
+    assert!(retry_deployment_query(&ServiceError::unavailable(
+        "transient"
+    )));
     assert!(!retry_deployment_query(&ServiceError::namespace_handover()));
     assert!(!retry_deployment_query(&ServiceError::internal("internal")));
     assert!(!retry_deployment_query(&ServiceError::not_found("deleted")));

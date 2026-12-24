@@ -128,9 +128,9 @@ impl WorkflowHandler {
         } else {
             self.history.query_workflow(context.call(request)).await?
         }
-            .into_inner()
-            .response
-            .unwrap_or_default();
+        .into_inner()
+        .response
+        .unwrap_or_default();
         if let Some(rejected) = response.query_rejected {
             return Err(ServiceError::internal(format!(
                 "describe deployment query rejected with status {:?}",

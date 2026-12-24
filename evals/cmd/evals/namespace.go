@@ -208,7 +208,7 @@ func checkHTTPNamespace(ctx context.Context, name, id string) error {
 			return fmt.Errorf("HTTP %s: %s, response %+v, decode error %v", req.URL, resp.Status, result, err)
 		}
 	}
-	return checkHTTPMissingNamespace(ctx, name+"-missing") 
+	return checkHTTPMissingNamespace(ctx, name+"-missing")
 }
 
 func checkHTTPMissingNamespace(ctx context.Context, name string) error {
@@ -222,9 +222,9 @@ func checkHTTPMissingNamespace(ctx context.Context, name string) error {
 	}
 	defer resp.Body.Close()
 	var result struct {
-		Code int
-		Details []struct{
-			Type string `json:"@type"`
+		Code    int
+		Details []struct {
+			Type      string `json:"@type"`
 			Namespace string
 		}
 	}

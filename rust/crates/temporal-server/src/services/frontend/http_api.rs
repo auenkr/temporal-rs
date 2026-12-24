@@ -383,10 +383,7 @@ async fn handle(
                 Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (
-                code,
-                status_json(&gateway.pool, &error),
-            )
+            (code, status_json(&gateway.pool, &error))
         }
     };
     let pretty = form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
@@ -428,14 +425,20 @@ fn public_http_bindings_include_both_aliases() {
 fn status_json(pool: &DescriptorPool, error: &Status) -> Json {
     let mut result = json!({"code": error.code() as i32, "message": error.message()});
     if let Ok(status) = temporal_common::error::RpcStatus::decode(error.details()) {
-        let details: Vec<_> = status.details.into_iter().filter_map(|detail| {
-            let (_, name) = detail.type_url.rsplit_once('/')?;
-            let descriptor = pool.get_message_by_name(name)?;
-            let message = DynamicMessage::decode(descriptor, detail.value.as_slice()).ok()?;
-            let mut object = serde_json::to_value(message).ok()?;
-            object.as_object_mut()?.insert("@type".into(), Json::String(detail.type_url));
-            Some(object)
-        }).collect();
+        let details: Vec<_> = status
+            .details
+            .into_iter()
+            .filter_map(|detail| {
+                let (_, name) = detail.type_url.rsplit_once('/')?;
+                let descriptor = pool.get_message_by_name(name)?;
+                let message = DynamicMessage::decode(descriptor, detail.value.as_slice()).ok()?;
+                let mut object = serde_json::to_value(message).ok()?;
+                object
+                    .as_object_mut()?
+                    .insert("@type".into(), Json::String(detail.type_url));
+                Some(object)
+            })
+            .collect();
         if !details.is_empty() {
             result["details"] = Json::Array(details);
         }
@@ -446,9 +449,14 @@ fn status_json(pool: &DescriptorPool, error: &Status) -> Json {
 #[test]
 fn namespace_errors_keep_their_typed_details() {
     let (pool, _) = bindings().unwrap();
-    let status = Status::from(temporal_common::error::ServiceError::namespace_not_found("missing"));
+    let status = Status::from(temporal_common::error::ServiceError::namespace_not_found(
+        "missing",
+    ));
     let json = status_json(&pool, &status);
     assert_eq!(json["code"], 5);
     assert_eq!(json["details"][0]["namespace"], "missing");
-    assert_eq!(json["details"][0]["@type"], "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure");
+    assert_eq!(
+        json["details"][0]["@type"],
+        "type.googleapis.com/temporal.api.errordetails.v1.NamespaceNotFoundFailure"
+    );
 }
