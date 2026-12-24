@@ -92,6 +92,45 @@ impl Reader {
         self.report();
     }
 
+    /// Puts the range in its place and merges slices that overlap or touch.
+    pub fn merge(&mut self, scope: Scope) {
+        let min = scope.range.min;
+        let position = self
+            .slices
+            .iter()
+            .position(|s| s.scope().range.min >= min)
+            .unwrap_or(self.slices.len());
+        let incoming = Slice::new(self.context.clone(), scope);
+        self.slices.insert(position, incoming);
+        let mut merged: Vec<Slice> = Vec::with_capacity(self.slices.len());
+        for slice in std::mem::take(&mut self.slices) {
+            if slice.scope().is_empty() {
+                slice.unregister();
+                continue;
+            }
+            match merged.pop() {
+                Some(last) if last.can_merge_with(&slice) => {
+                    merged.extend(last.merge_with(slice));
+                }
+                last => {
+                    merged.extend(last);
+                    merged.push(slice);
+                }
+            }
+        }
+        self.slices = merged;
+        self.report();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slices.is_empty()
+    }
+
+    /// Whether there may be tasks that are not loaded.
+    pub fn more_tasks(&self) -> bool {
+        self.slices.iter().any(Slice::more_tasks)
+    }
+
     pub fn scopes(&self) -> Vec<Scope> {
         self.slices.iter().map(|s| s.scope().clone()).collect()
     }
@@ -134,7 +173,7 @@ impl Reader {
                 .monitor
                 .set_reader_watermark(self.id, key, slice.more_tasks());
         }
-        Ok(self.slices.iter().any(Slice::more_tasks))
+        Ok(self.more_tasks())
     }
 }
 

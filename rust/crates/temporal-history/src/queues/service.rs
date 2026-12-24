@@ -5,20 +5,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration as Interval;
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
+use temporal_common::backoff::jitter;
 use temporal_common::headers::{CallerInfo, scope};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use super::convert::{self, QueueState};
-use super::{
-    DEFAULT_READER_ID, Executable, Grouper, Monitor, QueueContext, Range, Reader, Scope,
-    ShardTaskSource, SliceContext, TaskError,
-};
+use super::{Executable, Monitor, Property, Queue, QueueContext, TaskError};
 use crate::error::Result;
 use crate::scheduler::{self, Priority};
 use crate::shard::{Engine, EngineFactory, ShardContext, TaskMap};
-use crate::tasks::{Category, Key, Task, TaskKind, TaskState, predicates::Predicate};
+use crate::tasks::{Category, Task, TaskKind, TaskState};
 use crate::time::{Duration, Time, add, sub};
 
 /// Fresh per category and shard. The rescheduler belongs to this queue alone.
@@ -28,7 +27,20 @@ pub struct QueueOptions {
     pub batch_size: std::num::NonZeroU16,
     pub max_pending: std::num::NonZeroU32,
     pub poll_interval: Interval,
-    pub compact: bool,
+    pub checkpoint_interval: Property<Duration>,
+    /// From 0 to 1.
+    pub checkpoint_jitter: Property<f64>,
+    /// Larger predicates become universal. Zero means no limit.
+    pub max_predicate_size: Property<i64>,
+    /// See [`SliceContext::max_pending_keys`](super::SliceContext::max_pending_keys).
+    pub max_pending_keys: Property<i64>,
+    /// Rows per statement when finished tasks are deleted. Zero means no limit.
+    pub range_complete_batch_size: Property<i64>,
+    pub range_complete_timeout: Property<Duration>,
+    /// Only for scheduled queues: a new owner deletes everything below the stored state.
+    pub range_complete_below_persisted_state: Property<bool>,
+    /// The form of the stored state. Old servers cannot read the compact one.
+    pub compact: Property<bool>,
 }
 
 /// Supply only categories with an executor. Replication has a separate processing path. Memory
@@ -62,6 +74,7 @@ where
             let wake = Arc::new(Notify::new());
             engine.wakes.insert(category, wake.clone());
             let shard = shard.clone();
+            let options = Arc::new(options);
             let stopped = engine.stopped.clone();
             engine.workers.spawn(async move {
                 // M3 creates us before acquisition. Only notify_all_queues makes
@@ -71,7 +84,7 @@ where
                     _ = wake.notified() => {}
                 }
                 options.context.rescheduler.start();
-                let work = process(shard, category, &options, &wake);
+                let work = process(shard, category, options.clone(), &wake);
                 tokio::select! {
                     _ = stopped.cancelled() => {},
                     result = work => if let Err(error) = result {
@@ -274,93 +287,61 @@ fn submit(ctx: &QueueContext, task: Arc<dyn Executable>) {
     }
 }
 
+/// The wait after a failed checkpoint doubles from this up to the maximum.
+const CHECKPOINT_RETRY: Interval = Interval::from_millis(100);
+const MAX_CHECKPOINT_RETRY: Interval = Interval::from_secs(5);
+
 async fn process(
     shard: Arc<dyn ShardContext>,
     category: Category,
-    options: &QueueOptions,
+    options: Arc<QueueOptions>,
     wake: &Notify,
 ) -> Result<()> {
     let ctx = &options.context;
-    let batch = options.batch_size.get();
-    let slices = Arc::new(SliceContext {
-        source: Arc::new(ShardTaskSource {
-            shard: shard.clone(),
-            category,
-            batch_size: i32::from(batch),
-        }),
-        factory: Arc::new(ctx.clone()),
-        monitor: options.monitor.clone(),
-        grouper: if category == Category::OUTBOUND {
-            Grouper::Outbound
-        } else {
-            Grouper::Namespace
-        },
-        max_predicate_size: Arc::new(|| 0),
-        max_pending_keys: Arc::new(|| 0),
-        metrics: ctx.metrics.clone(),
-    });
-    let mut high = Key::MIN;
-    let mut readers = BTreeMap::new();
-    if let Some(saved) = shard.queue_state(category) {
-        let (state, _) = convert::from_proto(&saved)?;
-        high = state.exclusive_reader_high_watermark;
-        for (id, scopes) in state.reader_scopes {
-            readers.insert(id, Reader::new(id, slices.clone(), scopes));
-        }
-    }
-    let mut completed = 0;
-    let interval = options.poll_interval.max(Interval::from_millis(1));
+    let mut queue = Queue::restore(shard.clone(), category, options.clone())?;
+    let poll = options.poll_interval.max(Interval::from_millis(1));
+    let until_checkpoint =
+        || jitter((options.checkpoint_interval)(), (options.checkpoint_jitter)()).to_std();
+    let mut last_checkpoint = Instant::now();
+    let mut next_checkpoint = last_checkpoint + until_checkpoint();
+    let mut retry = CHECKPOINT_RETRY;
+    let mut new_range = true;
     loop {
-        let next = shard.queue_exclusive_high_read_watermark(category);
-        if next > high {
-            let scope = Scope::new(Range::new(high, next), Predicate::Universal);
-            readers
-                .entry(DEFAULT_READER_ID)
-                .or_insert_with(|| Reader::new(DEFAULT_READER_ID, slices.clone(), Vec::new()))
-                .append(scope);
-            high = next;
+        if new_range {
+            queue.process_new_range(shard.queue_exclusive_high_read_watermark(category));
         }
-        let mut more = false;
-        for reader in readers.values_mut() {
-            match reader
-                .read(
-                    usize::from(batch),
-                    i64::from(options.max_pending.get()),
-                    |task| submit(ctx, task),
-                )
-                .await
-            {
-                Ok(again) => more |= again,
-                Err(error) => tracing::warn!(?category, %error, "History queue read failed"),
+        let succeeded = queue.read(|task| submit(ctx, task)).await;
+
+        // Finished tasks count as pending until a checkpoint, so a full queue cannot wait for it.
+        // In Go an alert of the monitor does this.
+        let mut due = next_checkpoint;
+        if queue.is_full() {
+            due = due.min(last_checkpoint + poll);
+        }
+        if Instant::now() >= due {
+            let result = queue.checkpoint().await;
+            last_checkpoint = Instant::now();
+            next_checkpoint = last_checkpoint;
+            if let Err(error) = result {
+                tracing::warn!(?category, %error, "History queue checkpoint failed");
+                next_checkpoint += retry;
+                retry = (retry * 2).min(MAX_CHECKPOINT_RETRY);
+            } else {
+                next_checkpoint += until_checkpoint();
+                retry = CHECKPOINT_RETRY;
             }
-            completed += reader.shrink();
         }
-        let state = QueueState {
-            reader_scopes: readers
-                .iter()
-                .map(|(&id, reader)| (id, reader.scopes()))
-                .filter(|(_, scopes)| !scopes.is_empty())
-                .collect(),
-            exclusive_reader_high_watermark: high,
-        };
-        match shard
-            .set_queue_state(
-                category,
-                completed,
-                convert::to_proto(&state, options.compact),
-            )
-            .await
-        {
-            Ok(()) => completed = 0,
-            Err(error) => tracing::warn!(?category, %error, "History queue checkpoint failed"),
-        }
-        if more {
+
+        if succeeded && queue.more_tasks() && !queue.is_full() {
+            new_range = wake.notified().now_or_never().is_some();
             tokio::task::yield_now().await;
         } else {
+            let until = next_checkpoint.min(Instant::now() + poll);
             tokio::select! {
                 _ = wake.notified() => {},
-                _ = tokio::time::sleep(interval) => {},
+                _ = tokio::time::sleep_until(until) => {},
             }
+            new_range = true;
         }
     }
 }

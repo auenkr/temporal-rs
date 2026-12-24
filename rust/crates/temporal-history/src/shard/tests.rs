@@ -102,6 +102,9 @@ struct Rows {
     plans: HashMap<&'static str, VecDeque<Plan>>,
     /// Chooses plans for the calls without one.
     chaos: Option<Random>,
+    /// Pages of tasks end after an ID that is a multiple of this, and an empty page comes before a
+    /// page that starts with the ID after. Zero means that only the batch size counts.
+    page_window: i64,
     /// The caller type and request of all reads of tasks.
     reads: Vec<(String, types::GetHistoryTasksRequest)>,
 }
@@ -470,18 +473,43 @@ impl ExecutionStore for FakeStore {
         self.rows().reads.push((caller, request.clone()));
         self.call("get_tasks", |_| Ok(())).await?;
         let rows = self.rows();
-        let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
-        let range = request.inclusive_min_task_key..request.exclusive_max_task_key;
-        let tasks = tasks
-            .into_iter()
-            .flat_map(|tasks| tasks.range(range.clone()));
-        Ok(types::GetHistoryTasksResponse {
-            tasks: tasks
-                .take(request.batch_size as usize)
-                .map(|(_, task)| task.clone())
-                .collect(),
+        let token = std::str::from_utf8(&request.next_page_token).unwrap();
+        let (start, was_empty) = match token.strip_suffix('!') {
+            Some(start) => (start, true),
+            None => (token, false),
+        };
+        let min = match start.split_once(':') {
+            Some((nanos, id)) => Key::new(
+                chrono::DateTime::from_timestamp_nanos(nanos.parse().unwrap()),
+                id.parse().unwrap(),
+            ),
+            None => request.inclusive_min_task_key,
+        };
+        let token = |key: Key| {
+            let nanos = key.fire_time.timestamp_nanos_opt().unwrap();
+            format!("{nanos}:{}", key.task_id)
+        };
+        let window = rows.page_window;
+        let mut page = types::GetHistoryTasksResponse {
+            tasks: Vec::new(),
             next_page_token: Vec::new(),
-        })
+        };
+        let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
+        let range = min..request.exclusive_max_task_key;
+        for (key, task) in tasks.into_iter().flat_map(|tasks| tasks.range(range.clone())) {
+            let is_first = page.tasks.is_empty();
+            if is_first && !was_empty && window > 0 && key.task_id % window == 1 {
+                page.next_page_token = format!("{}!", token(*key)).into_bytes();
+                break;
+            }
+            page.tasks.push(task.clone());
+            let is_full = page.tasks.len() >= request.batch_size as usize;
+            if is_full || window > 0 && key.task_id % window == 0 {
+                page.next_page_token = token(key.next()).into_bytes();
+                break;
+            }
+        }
+        Ok(page)
     }
 
     async fn complete_history_task(
@@ -493,9 +521,18 @@ impl ExecutionStore for FakeStore {
 
     async fn range_complete_history_tasks(
         &self,
-        _: &types::RangeCompleteHistoryTasksRequest,
+        request: &types::RangeCompleteHistoryTasksRequest,
     ) -> StoreResult<()> {
-        unimplemented!()
+        let request = *request;
+        self.call("range_complete", move |rows| {
+            let range = request.inclusive_min_task_key..request.exclusive_max_task_key;
+            let queue = (request.shard_id, request.task_category);
+            if let Some(tasks) = rows.tasks.get_mut(&queue) {
+                tasks.retain(|key, _| !range.contains(key));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn put_replication_task_to_dlq(

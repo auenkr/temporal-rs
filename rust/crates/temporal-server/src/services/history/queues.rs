@@ -17,7 +17,7 @@ use temporal_history::queues::{
 use temporal_history::scheduler::Priority;
 use temporal_history::shard::ShardContext;
 use temporal_history::tasks::{Category, TaskKind};
-use temporal_history::time::add;
+use temporal_history::time::{Duration as GoDuration, add};
 use temporal_namespace::Registry;
 use temporal_proto::temporal::api::enums::v1::ReplicationState;
 
@@ -145,13 +145,62 @@ impl Host {
             },
         });
         let (batch_size, max_pending) = self.limits(category);
+        let (interval, jitter) = self.checkpoint_interval(category);
+        let (checkpoint_interval, checkpoint_jitter) = (read(interval), read(jitter));
         QueueOptions {
             context,
             monitor: Arc::new(monitor),
             batch_size,
             max_pending,
             poll_interval: Duration::from_secs(1),
-            compact: true,
+            checkpoint_interval,
+            checkpoint_jitter,
+            max_predicate_size: read(if category == Category::OUTBOUND {
+                keys::OUTBOUND_QUEUE_MAX_PREDICATE_SIZE.get(config)
+            } else {
+                keys::QUEUE_MAX_PREDICATE_SIZE.get(config)
+            }),
+            max_pending_keys: read(keys::QUEUE_SHRINK_PREDICATE_MAX_PENDING_KEYS.get(config)),
+            range_complete_batch_size: read(keys::QUEUE_RANGE_COMPLETE_BATCH_SIZE.get(config)),
+            range_complete_timeout: read(keys::QUEUE_RANGE_COMPLETE_TIMEOUT.get(config)),
+            range_complete_below_persisted_state: read(
+                keys::QUEUE_RANGE_COMPLETE_BELOW_PERSISTED_STATE.get(config),
+            ),
+            compact: read(keys::ENABLE_QUEUE_STATE_COMPACTION.get(config)),
+        }
+    }
+
+    /// The time between checkpoints and its jitter.
+    fn checkpoint_interval(
+        &self,
+        category: Category,
+    ) -> (Property<GoDuration, Global>, Property<f64, Global>) {
+        let config = &self.config;
+        if category == Category::TRANSFER {
+            (
+                keys::TRANSFER_PROCESSOR_UPDATE_ACK_INTERVAL.get(config),
+                keys::TRANSFER_PROCESSOR_UPDATE_ACK_INTERVAL_JITTER_COEFFICIENT.get(config),
+            )
+        } else if category == Category::VISIBILITY {
+            (
+                keys::VISIBILITY_PROCESSOR_UPDATE_ACK_INTERVAL.get(config),
+                keys::VISIBILITY_PROCESSOR_UPDATE_ACK_INTERVAL_JITTER_COEFFICIENT.get(config),
+            )
+        } else if category == Category::OUTBOUND {
+            (
+                keys::OUTBOUND_PROCESSOR_UPDATE_ACK_INTERVAL.get(config),
+                keys::OUTBOUND_PROCESSOR_UPDATE_ACK_INTERVAL_JITTER_COEFFICIENT.get(config),
+            )
+        } else if category == Category::ARCHIVAL {
+            (
+                keys::ARCHIVAL_PROCESSOR_UPDATE_ACK_INTERVAL.get(config),
+                keys::ARCHIVAL_PROCESSOR_UPDATE_ACK_INTERVAL_JITTER_COEFFICIENT.get(config),
+            )
+        } else {
+            (
+                keys::TIMER_PROCESSOR_UPDATE_ACK_INTERVAL.get(config),
+                keys::TIMER_PROCESSOR_UPDATE_ACK_INTERVAL_JITTER_COEFFICIENT.get(config),
+            )
         }
     }
 
