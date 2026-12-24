@@ -184,7 +184,6 @@ func namespaceSmoke() (err error) {
 				if err := targets.startNexusThroughRust(ctx, client, goName); err != nil {
 					return fmt.Errorf("standalone through Rust: %w", err)
 				}
-				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err
@@ -214,6 +213,8 @@ func namespaceSmoke() (err error) {
 				}
 				// The transfer and visibility tasks of the workflow change its state after it is closed.
 				time.Sleep(2 * time.Second)
+				// Go History also updates the approximate CHASM state size after termination.
+				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
