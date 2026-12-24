@@ -1,6 +1,7 @@
 //! Both persisted batch workflow names dispatch to Go's BatchWorkflowProtobuf.
 
 mod reset;
+mod targets;
 
 use std::time::Duration;
 
@@ -144,6 +145,40 @@ async fn apply(
         uuid::Uuid::new_v5(&uuid::Uuid::nil(), key.as_bytes()).to_string()
     };
     match request.operation.as_ref() {
+        Some(Operation::TerminateActivitiesOperation(op)) => {
+            client.terminate_activity_execution(api::TerminateActivityExecutionRequest {
+                namespace,activity_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+                request_id:request_id("terminate-activity",None), identity:op.identity.clone(),reason:op.reason.clone(),
+            }).await?;
+        }
+        Some(Operation::CancelActivitiesOperation(op)) => {
+            client.request_cancel_activity_execution(api::RequestCancelActivityExecutionRequest {
+                namespace,activity_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+                request_id:request_id("cancel-activity",None), identity:op.identity.clone(),reason:op.reason.clone(),
+            }).await?;
+        }
+        Some(Operation::DeleteActivitiesOperation(_)) => {
+            client.delete_activity_execution(api::DeleteActivityExecutionRequest {
+                namespace,activity_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+            }).await?;
+        }
+        Some(Operation::TerminateNexusOperationsOperation(op)) => {
+            client.terminate_nexus_operation_execution(api::TerminateNexusOperationExecutionRequest {
+                namespace,operation_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+                request_id:request_id("terminate-nexus-operation",None), identity:op.identity.clone(),reason:op.reason.clone(),
+            }).await?;
+        }
+        Some(Operation::CancelNexusOperationsOperation(op)) => {
+            client.request_cancel_nexus_operation_execution(api::RequestCancelNexusOperationExecutionRequest {
+                namespace,operation_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+                request_id:request_id("cancel-nexus-operation",None), identity:op.identity.clone(),reason:op.reason.clone(),
+            }).await?;
+        }
+        Some(Operation::DeleteNexusOperationsOperation(_)) => {
+            client.delete_nexus_operation_execution(api::DeleteNexusOperationExecutionRequest {
+                namespace,operation_id:execution.workflow_id.clone(),run_id:execution.run_id.clone(),
+            }).await?;
+        }
         Some(Operation::ResetOperation(op)) => {
             reset::run(client,request,execution,op).await?;
         }
@@ -237,7 +272,10 @@ pub async fn execute(
     if input.namespace_id != namespace_id || request.namespace != namespace {
         return Err(reject("namespace mismatch"));
     }
+    let target_kind=targets::Kind::from(request.operation.as_ref().ok_or_else(||reject("missing batch operation"))?);
     let running_only = match request.operation.as_ref() {
+        Some(Operation::TerminateActivitiesOperation(_) | Operation::CancelActivitiesOperation(_) | Operation::TerminateNexusOperationsOperation(_) | Operation::CancelNexusOperationsOperation(_)) => true,
+        Some(Operation::DeleteActivitiesOperation(_) | Operation::DeleteNexusOperationsOperation(_)) => false,
         Some(Operation::TerminationOperation(_) | Operation::CancellationOperation(_) | Operation::SignalOperation(_)) => true,
         Some(Operation::UpdateWorkflowOptionsOperation(_) | Operation::UnpauseActivitiesOperation(_) | Operation::ResetActivitiesOperation(_) | Operation::UpdateActivityOptionsOperation(_)) => true,
         Some(Operation::DeletionOperation(_) | Operation::ResetOperation(_)) => false,
@@ -264,9 +302,7 @@ pub async fn execute(
             total_estimate: if query.is_empty() {
                 explicit.len() as i64
             } else {
-                frontend.clone().count_workflow_executions(api::CountWorkflowExecutionsRequest {
-                    namespace:namespace.into(), query:query.clone(),
-                }).await.map_err(visibility_error)?.into_inner().count
+                target_kind.count(frontend.clone(),namespace,&query).await.map_err(visibility_error)?
             },
             ..Default::default()
         }
@@ -282,21 +318,18 @@ pub async fn execute(
     let (targets,next_token) = if query.is_empty() {
         (explicit.take().unwrap_or_default(),None)
     } else {
-        let mut visibility = frontend.clone();
-        let page = visibility.list_workflow_executions(api::ListWorkflowExecutionsRequest {
-            namespace:namespace.into(), query:query.clone(), page_size,
-            next_page_token: STANDARD.decode(progress.page_token.as_deref().unwrap_or_default())?.into(),
-        });
+        let page = target_kind.list(frontend.clone(),namespace,&query,page_size,
+            STANDARD.decode(progress.page_token.as_deref().unwrap_or_default())?);
         tokio::pin!(page);
         let response = loop {
             tokio::select! {
                 () = ctx.cancelled() => return Err(ActivityError::cancelled()),
                 _ = heartbeat.tick() => ctx.record_heartbeat(progress.clone()).await?,
-                response = &mut page => break response.map_err(visibility_error)?.into_inner(),
+                response = &mut page => break response.map_err(visibility_error)?,
             }
         };
-        let token = (!response.next_page_token.is_empty()).then(|| STANDARD.encode(response.next_page_token));
-        (response.executions.into_iter().filter_map(|e| e.execution).collect(),token)
+        let token = (!response.1.is_empty()).then(|| STANDARD.encode(response.1));
+        (response.0,token)
     };
     let mut pending = stream::iter(targets).map(|execution| {
         let mut client = frontend.clone();
@@ -313,6 +346,7 @@ pub async fn execute(
                 match tokio::time::timeout(Duration::from_secs(30), send).await {
                     Ok(Ok(_)) => return true,
                     Ok(Err(err)) if err.code() == Code::NotFound => return true,
+                    Ok(Err(err)) if err.code()==Code::FailedPrecondition && target_kind!=targets::Kind::Workflow && running_only => return false,
                     Ok(Err(err)) if matches!(request.operation.as_ref(), Some(Operation::UpdateWorkflowOptionsOperation(_))) && err.message().contains("is not present in task queue") => return false,
                     Ok(Err(err)) if err.code() == Code::InvalidArgument || terminal.iter().any(|s| s == err.message()) => return false,
                     _ => {}

@@ -180,7 +180,11 @@ search forward or backward for a completed task, retaining the first scheduled
 task plus one as fallback. Build-ID resets can change the target run before
 constructing the deterministic request ID. Workflow options updates and
 workflow-bound activity reset, unpause and option updates use the original
-batch selector. Standalone activities, Nexus and admin operations remain.
+batch selector. Standalone activity and Nexus operations use their own
+visibility count/list APIs and use the operation's identity and reason,
+not the enclosing batch reason. A failed precondition is terminal for
+standalone cancellation or termination. The Go frontend is required
+until those APIs are routed by the Rust frontend. Admin batches remain.
 
 ### Server startup
 
