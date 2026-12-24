@@ -7,6 +7,7 @@ use crate::time::time_value;
 use temporal_dynamicconfig::keys;
 use temporal_persistence::PersistenceError;
 use temporal_persistence::error::CurrentWorkflowConditionFailed;
+use temporal_persistence::wire::RequestIdInfo;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowIdConflictPolicy as Conflict};
 use temporal_proto::temporal::api::history::v1::WorkflowExecutionSignaledEventAttributes;
 use temporal_proto::temporal::api::workflowservice::v1::{
