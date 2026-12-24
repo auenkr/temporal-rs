@@ -43,20 +43,32 @@ struct Namespaces(Arc<NamespaceHandler>);
 
 #[tonic::async_trait]
 impl WorkflowService for Namespaces {
-    async fn register_namespace(&self, req: Request<RegisterNamespaceRequest>) -> Result<Response<RegisterNamespaceResponse>, Status> {
+    async fn register_namespace(
+        &self,
+        req: Request<RegisterNamespaceRequest>,
+    ) -> Result<Response<RegisterNamespaceResponse>, Status> {
         self.0.register(req.into_inner()).await?;
         Ok(Response::new(RegisterNamespaceResponse::default()))
     }
 
-    async fn describe_namespace(&self, req: Request<DescribeNamespaceRequest>) -> Result<Response<DescribeNamespaceResponse>, Status> {
+    async fn describe_namespace(
+        &self,
+        req: Request<DescribeNamespaceRequest>,
+    ) -> Result<Response<DescribeNamespaceResponse>, Status> {
         Ok(Response::new(self.0.describe(req.into_inner()).await?))
     }
 
-    async fn list_namespaces(&self, req: Request<ListNamespacesRequest>) -> Result<Response<ListNamespacesResponse>, Status> {
+    async fn list_namespaces(
+        &self,
+        req: Request<ListNamespacesRequest>,
+    ) -> Result<Response<ListNamespacesResponse>, Status> {
         Ok(Response::new(self.0.list(req.into_inner()).await?))
     }
 
-    async fn deprecate_namespace(&self, req: Request<DeprecateNamespaceRequest>) -> Result<Response<DeprecateNamespaceResponse>, Status> {
+    async fn deprecate_namespace(
+        &self,
+        req: Request<DeprecateNamespaceRequest>,
+    ) -> Result<Response<DeprecateNamespaceResponse>, Status> {
         self.0.deprecate(&req.into_inner().namespace).await?;
         Ok(Response::new(DeprecateNamespaceResponse::default()))
     }
@@ -72,7 +84,10 @@ impl Services for Local {
 }
 
 fn main() -> Result<(), String> {
-    if std::env::args().skip(1).ne(["--allow-no-auth", "start", "--service", "frontend"]) {
+    if std::env::args()
+        .skip(1)
+        .ne(["--allow-no-auth", "start", "--service", "frontend"])
+    {
         return Err("expected --allow-no-auth start --service frontend".into());
     }
     let mut config = load(&Source::Embedded).map_err(|e| e.to_string())?;

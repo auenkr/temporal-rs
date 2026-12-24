@@ -43,7 +43,9 @@ pub async fn workflow_service(
 }
 
 /// Attach a WorkflowService implementation to the shared frontend lifecycle.
-pub async fn serve_workflow<T: temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>(
+pub async fn serve_workflow<
+    T: temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService,
+>(
     shared: &Shared,
     chain: Arc<Chain>,
     workflow: Arc<T>,

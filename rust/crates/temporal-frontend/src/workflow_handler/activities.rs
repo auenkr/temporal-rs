@@ -66,7 +66,11 @@ fn validate_next_retry_delays(failure: Option<&Failure>) -> Result<(), ServiceEr
         let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
             continue;
         };
-        if let Some(Err(problem)) = info.next_retry_delay.as_ref().map(crate::durations::check_valid) {
+        if let Some(Err(problem)) = info
+            .next_retry_delay
+            .as_ref()
+            .map(crate::durations::check_valid)
+        {
             return Err(ServiceError::invalid_argument(format!(
                 "NextRetryDelay is not a valid duration: {problem}"
             )));

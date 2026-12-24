@@ -32,7 +32,7 @@ func namespaceSmoke() (err error) {
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("NAMESPACE_FRONTEND")},
-		Impl: impl, Env: env, LogDir: filepath.Join(os.Getenv("RESULTS"), "namespace-logs"),
+		Impl:     impl, Env: env, LogDir: filepath.Join(os.Getenv("RESULTS"), "namespace-logs"),
 	})
 	if err != nil {
 		return err
