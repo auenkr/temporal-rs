@@ -44,6 +44,8 @@ struct Encoded {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Path,
+    PathSegment,
+    Query,
     Host,
     Zone,
     User,
@@ -57,6 +59,8 @@ fn should_escape(c: u8, mode: Mode) -> bool {
     match mode {
         Mode::Host | Mode::Zone => !b"!$&'()*+,;=:[]<>\"".contains(&c),
         Mode::Path => !b"$&+,/:;=@".contains(&c),
+        Mode::PathSegment => !b"$&+:=@".contains(&c),
+        Mode::Query => true,
         Mode::User => !b"$&+,;=".contains(&c),
         Mode::Fragment => !b"$&+,/:;=?@!()*".contains(&c),
     }
@@ -86,6 +90,11 @@ fn unescape(s: &[u8], mode: Mode) -> Result<Vec<u8>, String> {
     while i < s.len() {
         let c = s[i];
         if c != b'%' {
+            if c == b'+' && mode == Mode::Query {
+                out.push(b' ');
+                i += 1;
+                continue;
+            }
             if matches!(mode, Mode::Host | Mode::Zone) && c.is_ascii() && should_escape(c, mode) {
                 let c = quote(&[c]);
                 return Err(format!("invalid character {c} in host name"));
@@ -117,7 +126,9 @@ fn unescape(s: &[u8], mode: Mode) -> Result<Vec<u8>, String> {
 fn escape(s: &[u8], mode: Mode) -> String {
     let mut out = String::with_capacity(s.len());
     for &c in s {
-        if should_escape(c, mode) {
+        if c == b' ' && mode == Mode::Query {
+            out.push('+');
+        } else if should_escape(c, mode) {
             out.push_str(&format!("%{c:02X}"));
         } else {
             out.push(c.into());
@@ -278,7 +289,99 @@ fn parse_without_fragment(s: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// `url.PathEscape`.
+pub fn escape_segment(segment: &str) -> String {
+    escape(segment.as_bytes(), Mode::PathSegment)
+}
+
+/// `url.PathUnescape`. What is not UTF-8 is replaced.
+pub fn unescape_segment(segment: &str) -> Result<String, String> {
+    let bytes = unescape(segment.as_bytes(), Mode::PathSegment)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The valid parameters of a query, and whether there are invalid ones (`url.ParseQuery`).
+pub fn parse_query(query: &str) -> (Vec<(String, String)>, bool) {
+    let text = |part: &str| {
+        let bytes = unescape(part.as_bytes(), Mode::Query).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    };
+    let mut is_valid = true;
+    let parameters = query.split('&').filter(|part| !part.is_empty());
+    let parameters = parameters.filter_map(|part| {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let parameter = (!part.contains(';')).then(|| text(key).zip(text(value)));
+        is_valid &= parameter.as_ref().is_some_and(Option::is_some);
+        parameter.flatten()
+    });
+    (parameters.collect(), !is_valid)
+}
+
+/// `Encode` of `url.Values`: sorted by key, while the values of a key keep their order.
+pub fn encode_query(mut parameters: Vec<(String, String)>) -> String {
+    parameters.sort_by(|a, b| a.0.cmp(&b.0));
+    let escape = |text: &str| escape(text.as_bytes(), Mode::Query);
+    let parameters = parameters.iter();
+    let parameters = parameters.map(|(key, value)| format!("{}={}", escape(key), escape(value)));
+    parameters.collect::<Vec<_>>().join("&")
+}
+
 impl Url {
+    /// A URL without an authority.
+    pub fn from_path(scheme: &str, escaped_path: &str, query: String) -> Result<Self, String> {
+        Ok(Self {
+            scheme: scheme.into(),
+            path: Encoded::parse(escaped_path, Mode::Path)?,
+            query,
+            ..Self::default()
+        })
+    }
+
+    /// What Go shows in errors of requests: three stars instead of the password.
+    pub fn without_password(&self) -> String {
+        let mut url = self.clone();
+        let password = url.user.as_mut().and_then(|user| user.password.take());
+        let mut text = url.to_string();
+        if password.is_some()
+            && let Some(end) = text.find('@')
+        {
+            text.insert_str(end, ":***");
+        }
+        text
+    }
+
+    /// `EscapedPath`.
+    pub fn escaped_path(&self) -> String {
+        self.path.encode(Mode::Path)
+    }
+
+    /// `JoinPath`. The elements must be escaped.
+    pub fn join_path(&self, elements: &[&str]) -> Result<Self, String> {
+        let path = self.escaped_path();
+        let elements: Vec<&str> = std::iter::once(path.as_str())
+            .chain(elements.iter().copied())
+            .collect();
+        let mut segments = Vec::new();
+        for segment in elements.iter().flat_map(|element| element.split('/')) {
+            match segment {
+                "" | "." => {}
+                ".." => {
+                    segments.pop();
+                }
+                segment => segments.push(segment),
+            }
+        }
+        let mut joined = format!("/{}", segments.join("/"));
+        let ends_with_slash = elements.last().is_some_and(|last| last.ends_with('/'));
+        if ends_with_slash && !joined.ends_with('/') {
+            joined.push('/');
+        }
+        Ok(Self {
+            path: Encoded::parse(&joined, Mode::Path)?,
+            ..self.clone()
+        })
+    }
+
     /// `url.Parse`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let failed = |s: &str, e: String| format!("parse {}: {e}", strconv::quote(s));
@@ -384,6 +487,34 @@ mod tests {
                 Err(e) => assert!(expected.is_empty(), "{url}: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn joins_and_escapes_like_go() {
+        let join = |url: &str, elements: &[&str]| {
+            let url = Url::parse(url).unwrap().join_path(elements);
+            url.unwrap().to_string()
+        };
+        let segment = escape_segment("a/b c;d,e?f$&+=:@!é");
+        assert_eq!(segment, "a%2Fb%20c%3Bd%2Ce%3Ff$&+=:@%21%C3%A9");
+        assert_eq!(unescape_segment(&segment).unwrap(), "a/b c;d,e?f$&+=:@!é");
+        assert_eq!(join("http://h/x/?q=1", &["a%2Fb", "c"]), "http://h/x/a%2Fb/c?q=1");
+        assert_eq!(join("http://h", &["..", "a", "b/"]), "http://h/a/b/");
+        let url = Url::parse("http://u:p%40@h/a@b").unwrap();
+        assert_eq!(url.without_password(), "http://u:***@h/a@b");
+        let query = encode_query(vec![
+            ("b".into(), "2 é".into()),
+            ("a".into(), "z&=".into()),
+            ("a".into(), "y".into()),
+        ]);
+        assert_eq!(query, "a=z%26%3D&a=y&b=2+%C3%A9");
+        let (parameters, is_invalid) = parse_query("a=1;b&c=%zz&d&&e=f+g=h");
+        let expected = [("d", ""), ("e", "f g=h")];
+        assert_eq!(
+            parameters,
+            expected.map(|(key, value)| (key.to_owned(), value.to_owned()))
+        );
+        assert!(is_invalid);
     }
 
     #[test]

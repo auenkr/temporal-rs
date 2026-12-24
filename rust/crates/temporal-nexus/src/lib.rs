@@ -1,6 +1,10 @@
 //! Nexus support shared by the services (`common/nexus`). Only what other crates need so far.
 
 pub mod callback_token;
+pub mod client;
+pub mod content;
+pub mod failure;
+pub mod link;
 pub mod url;
 
 use prost::{Message, Name};

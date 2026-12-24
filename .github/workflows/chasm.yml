@@ -2,7 +2,7 @@ name: CHASM interop
 on:
   push:
     branches: [main, "worker/**"]
-    paths: ["go", "rust/crates/temporal-chasm/**", "evals/chasm/**", ".github/workflows/chasm.yml"]
+    paths: ["go", "rust/crates/temporal-chasm/**", "rust/crates/temporal-nexus/**", "evals/chasm/**", "evals/nexus/**", ".github/workflows/chasm.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +12,7 @@ jobs:
     timeout-minutes: 30
     env:
       CHASM_IDS: ${{ github.workspace }}/request-ids.pb
+      NEXUS_CALLS: ${{ github.workspace }}/nexus-calls.jsonl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,26 +31,28 @@ jobs:
       - name: Record IDs and transactions with the Go tree
         working-directory: go
         run: |
-          overlay() { jq -n --arg from "$PWD/$1" --arg to "$GITHUB_WORKSPACE/evals/chasm/$2" '{($from): $to}'; }
+          overlay() { jq -n --arg from "$PWD/$1" --arg to "$GITHUB_WORKSPACE/evals/$2" '{($from): $to}'; }
           {
-            overlay chasm/rust_ids_test.go request_ids_test.go.txt
-            overlay chasm/rust_live_test.go live_tree_test.go.txt
-            overlay chasm/lib/rusttest/record.go record.go.txt
-            overlay chasm/lib/nexusoperation/rust_library.go nexus_operation_library.go.txt
-            overlay chasm/lib/nexusoperation/rust_live_test.go nexus_operation_test.go.txt
-            overlay chasm/lib/workflow/rust_live_test.go workflow_test.go.txt
-            overlay service/history/hsm/nexusoperations/rust_hsm_test.go hsm_test.go.txt
+            overlay chasm/rust_ids_test.go chasm/request_ids_test.go.txt
+            overlay chasm/rust_live_test.go chasm/live_tree_test.go.txt
+            overlay chasm/lib/rusttest/record.go chasm/record.go.txt
+            overlay chasm/lib/nexusoperation/rust_library.go chasm/nexus_operation_library.go.txt
+            overlay chasm/lib/nexusoperation/rust_live_test.go chasm/nexus_operation_test.go.txt
+            overlay chasm/lib/workflow/rust_live_test.go chasm/workflow_test.go.txt
+            overlay service/history/hsm/nexusoperations/rust_hsm_test.go chasm/hsm_test.go.txt
+            overlay service/history/hsm/nexusoperations/rust_calls_test.go nexus/calls_test.go.txt
           } | jq -s '{Replace: add}' > "$RUNNER_TEMP/overlay.json"
           mkdir -p chasm/lib/rusttest # go vet changes into the directory of each package
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/nexusoperation -run '^TestRustNexusOperations$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustWorkflows$' -count=1
-          go test -overlay="$RUNNER_TEMP/overlay.json" ./service/history/hsm/nexusoperations -run '^TestRustHSM$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./service/history/hsm/nexusoperations -run '^(TestRustHSM|TestRustNexusCalls)$' -count=1
           test -s "$CHASM_IDS.live-tree"
           test -s "$CHASM_IDS.nexus-operations"
           test -s "$CHASM_IDS.workflows"
           test -s "$CHASM_IDS.hsm"
+          test -s "$NEXUS_CALLS"
           test -s "$CHASM_IDS"
       - name: Compare with the Rust tree
         working-directory: rust
-        run: cargo test --locked -p temporal-chasm --lib -- --include-ignored
+        run: cargo test --locked -p temporal-chasm -p temporal-nexus --lib -- --include-ignored
