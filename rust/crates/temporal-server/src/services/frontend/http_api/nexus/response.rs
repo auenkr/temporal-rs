@@ -22,14 +22,14 @@ fn with_links(mut response: Response, links: Vec<nx::Link>) -> Response {
     response
 }
 
-fn worker_error(status: StatusCode, body: Json, retry: i32, state: Option<&str>) -> Response {
+fn worker_error(status: StatusCode, body: NexusFailure, retry: i32, state: Option<&str>) -> Response {
     let mut response = (
         status,
         [
             ("content-type", "application/json"),
             ("temporal-nexus-failure-source", "worker"),
         ],
-        body.to_string(),
+        temporal_common::go::json::to_vec(&body).unwrap_or_default(),
     )
         .into_response();
     if let Some(value) = match retry {
@@ -67,24 +67,19 @@ fn handler_status(kind: &str) -> StatusCode {
     }
 }
 
-fn temporal_failure(mut failure: Failure, depth: u8) -> Result<Json> {
+fn temporal_failure(mut failure: Failure, depth: u8) -> Result<NexusFailure> {
     if depth > 32 {
         return Err(internal());
     }
-    let mut body = json!({});
-    if !failure.message.is_empty() {
-        body["message"] = std::mem::take(&mut failure.message).into()
-    }
-    if !failure.stack_trace.is_empty() {
-        body["stackTrace"] = std::mem::take(&mut failure.stack_trace).into()
-    }
-    if let Some(cause) = failure.cause.as_deref() {
-        body["cause"] = temporal_failure(cause.clone(), depth + 1)?;
-    }
-    body["metadata"] = json!({"type":"temporal.api.failure.v1.Failure"});
-    body["details"] = serde_json::from_slice(&protojson::encode(&failure).map_err(|_| internal())?)
-        .map_err(|_| internal())?;
-    Ok(body)
+    let message = std::mem::take(&mut failure.message);
+    let stack_trace = std::mem::take(&mut failure.stack_trace);
+    let details = protojson::encode(&failure).map_err(|_| internal())?;
+    let cause = failure.cause.map(|c| temporal_failure(*c, depth+1).map(Box::new)).transpose()?;
+    Ok(NexusFailure {
+        message, stack_trace, cause,
+        metadata: Some([("type".into(), Some("temporal.api.failure.v1.Failure".into()))].into()),
+        details: Some(serde_json::from_slice(&details).map_err(|_| internal())?),
+    })
 }
 
 #[allow(deprecated)]
@@ -105,7 +100,7 @@ pub(super) fn dispatch_response(
                     0,
                 )?
             } else {
-                json!({})
+                NexusFailure::default()
             };
             return Ok(worker_error(
                 handler_status(&error.error_type),
@@ -120,7 +115,7 @@ pub(super) fn dispatch_response(
             };
             let body = match failure.cause {
                 Some(cause) => temporal_failure(*cause, 0)?,
-                None => json!({"message":failure.message}),
+                None => NexusFailure {message:failure.message,..Default::default()},
             };
             return Ok(worker_error(
                 handler_status(&info.r#type),
@@ -132,7 +127,7 @@ pub(super) fn dispatch_response(
         Some(Outcome::RequestTimeout(_)) => {
             return Ok(worker_error(
                 handler_status("UPSTREAM_TIMEOUT"),
-                json!({"message":"upstream timeout"}),
+                NexusFailure::handler_error("UPSTREAM_TIMEOUT",None,"upstream timeout",None),
                 0,
                 None,
             ));
@@ -169,7 +164,7 @@ pub(super) fn dispatch_response(
                     (
                         StatusCode::CREATED,
                         [("content-type", "application/json")],
-                        json!({"state":"running","token":token}).to_string(),
+                        format!(r#"{{"token":{},"state":"running"}}"#, json!(token)),
                     )
                         .into_response(),
                     success.links,
