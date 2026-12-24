@@ -240,6 +240,16 @@ async fn serves_until_it_is_told_to_stop() {
                 .await;
             }
             if shared.name == ServiceName::Matching {
+                if let Some(probe) = std::env::var_os("MATCHING_GO_PROBE") {
+                    let address = shared.host.address().to_owned();
+                    let status = tokio::task::spawn_blocking(move || {
+                        std::process::Command::new(probe).arg(address).status()
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(status.success(), "Go matching probe failed: {status}");
+                }
                 let channel = tonic::transport::Endpoint::from_shared(url.clone())
                     .unwrap()
                     .connect()

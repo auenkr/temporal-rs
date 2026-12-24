@@ -76,6 +76,13 @@ jobs:
           REFERENCE_CASES="$RUNNER_TEMP/cases.jsonl" cargo test -p temporal-matching \
             --test reference -- --ignored --nocapture
 
+      - name: Probe the matching listener from grpc-go
+        run: |
+          go -C evals build -o "$RUNNER_TEMP/matching-probe" ./cmd/matching-probe
+          cd rust
+          MATCHING_GO_PROBE="$RUNNER_TEMP/matching-probe" cargo test -p temporal-server \
+            --test startup serves_until_it_is_told_to_stop -- --exact --nocapture
+
   # Go and Rust backlogs that own the same queue in turn.
   backlog:
     name: backlog on ${{ matrix.database }}

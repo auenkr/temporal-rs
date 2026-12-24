@@ -294,3 +294,8 @@ address to CreateMatchingGRPCConnection. This direct dial differs from the front
 membership target with an empty endpoint. Use the common transport fix tracked by M5 for
 empty authorities. Matching accepts gzip on the server and the startup test sends compressed
 metadata requests. A real Go caller against the Rust listener still needs a swap evaluation.
+
+The isolated worker/m4-authority experiment merges M5's a178bb3. Its Matching reference job
+builds evals/cmd/matching-probe, sets MATCHING_GO_PROBE, and runs the startup test with a real
+grpc-go caller. The shared health probe covers empty, malformed and duplicate authority values.
+The matching RPC itself uses the resolved host:port both without compression and with gzip.
