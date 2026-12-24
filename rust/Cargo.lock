@@ -3497,6 +3497,7 @@ dependencies = [
  "temporal-worker-versioning",
  "temporal-workflow",
  "tokio",
+ "tokio-util",
  "tonic",
  "tonic-prost",
  "tracing",

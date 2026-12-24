@@ -151,6 +151,9 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 
 - Archived histories are not read, and ListArchivedWorkflowExecutions is not ported.
 - An abandoned poll is cancelled in the background, not before the method returns.
+- When the service stops, it waits up to one second for these cancels before it closes its clients
+  (`WorkflowHandler::poll_tasks`). Without the wait every restart logged "Failed to cancel outstanding
+  poller", and matching kept polls that nobody read.
 - Sizes of failures are those of prost. The warning about large payloads is not rate limited.
 - When the time for a query is over, tonic answers `CANCELLED`, which the handler turns into Go's
   `DEADLINE_EXCEEDED`.
@@ -403,6 +406,11 @@ then returns to Go. The example uses the server startup, auth chain and SQL
 namespace handler. Only local namespace operations are exposed. The fixture
 checks all four health services during the Rust phase and Go AdminService
 membership before and after it. It does not establish full frontend support.
+
+A renamed Nexus endpoint keeps its first name reserved in the memory of matching, even after it is
+deleted (`nexusEndpointClient.UpdateNexusEndpoint` only adds the new name; Rust does the same). The fixture
+asks both frontends in front of one matching service, so each pass uses its own endpoint names. The first run
+without this failed with AlreadyExists (51571897214), which was no difference between the frontends.
 
 ### Workflow round trip
 

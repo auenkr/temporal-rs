@@ -31,7 +31,7 @@ temporal-worker = { path = "../temporal-worker" }
 temporal-workflow = { path = "../temporal-workflow" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { workspace = true, features = ["gzip"] }
 tonic-health = "0.14"
 tracing = { workspace = true }

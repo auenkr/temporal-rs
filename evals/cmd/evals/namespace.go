@@ -141,7 +141,7 @@ func namespaceSmoke() (err error) {
 				time.Sleep(2 * time.Second)
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
-				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName)
+				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
 				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
 				return err
 			}
@@ -150,7 +150,7 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				// Two endpoints are created, updated and deleted.
-				if err := compareAnswers("Nexus endpoint", 11, endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName), rustEndpoints); err != nil {
+				if err := compareAnswers("Nexus endpoint", 11, endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-second"), rustEndpoints); err != nil {
 					return err
 				}
 				// Two activities and one Nexus operation are described and polled.

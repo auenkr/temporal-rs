@@ -32,6 +32,7 @@ temporal-worker = { path = "../temporal-worker" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 temporal-workflow = { path = "../temporal-workflow" }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
