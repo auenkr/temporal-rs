@@ -64,6 +64,88 @@ fn input<T: Name>(message: &T) -> Payloads {
     }])
 }
 
+fn start_workflow(
+    namespace: &str,
+    workflow_id: String,
+    workflow_type: &str,
+    identity: &str,
+    id: &str,
+    arguments: Payloads,
+) -> api::StartWorkflowExecutionRequest {
+    api::StartWorkflowExecutionRequest {
+        namespace: namespace.into(),
+        workflow_id,
+        workflow_type: Some(WorkflowType {
+            name: workflow_type.into(),
+        }),
+        task_queue: Some(TaskQueue {
+            name: PER_NS_WORKER_TASK_QUEUE.into(),
+            ..Default::default()
+        }),
+        input: Some(arguments),
+        workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
+        workflow_id_conflict_policy: WorkflowIdConflictPolicy::UseExisting as i32,
+        search_attributes: Some(SearchAttributes {
+            indexed_fields: BTreeMap::from([(
+                TEMPORAL_NAMESPACE_DIVISION.into(),
+                encode_keyword("TemporalWorkerDeployment"),
+            )]),
+        }),
+        identity: identity.into(),
+        request_id: id.into(),
+        priority: Some(Priority {
+            priority_key: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The parent workflow creates a version with a distinct modifier identity.
+pub fn start_version(
+    namespace: &str,
+    namespace_id: &str,
+    identity: &str,
+    request: temporal_proto::temporal::server::api::deployment::v1::StartWorkerDeploymentVersionRequest,
+    created: std::time::SystemTime,
+    max_id_length: i64,
+) -> Result<history::StartWorkflowExecutionRequest, ServiceError> {
+    use temporal_proto::temporal::{
+        api::enums::v1::WorkerDeploymentVersionStatus,
+        server::api::deployment::v1::{VersionLocalState, WorkerDeploymentVersionWorkflowArgs},
+    };
+    use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
+
+    version::validate_field(version::DEPLOYMENT_NAME_FIELD, &request.deployment_name, max_id_length)?;
+    version::validate_field(version::BUILD_ID_FIELD, &request.build_id, max_id_length)?;
+    let version = Version { deployment_name: request.deployment_name, build_id: request.build_id };
+    let workflow_id = format!(
+        "{}{}{}",
+        WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,
+        version::DELIMITER,
+        version::to_string_v32(Some(&version))
+    );
+    let args = WorkerDeploymentVersionWorkflowArgs {
+        namespace_name: namespace.into(),
+        namespace_id: namespace_id.into(),
+        version_state: Some(VersionLocalState {
+            version: Some(version),
+            create_time: Some(created.into()),
+            status: WorkerDeploymentVersionStatus::Created as i32,
+            drainage_info: Some(Default::default()),
+            sync_batch_size: 25,
+            last_modifier_identity: request.identity,
+            compute_config: request.compute_config,
+            ..Default::default()
+        }),
+    };
+    Ok(history::StartWorkflowExecutionRequest {
+        namespace_id: namespace_id.into(),
+        start_request: Some(start_workflow(namespace, workflow_id, VERSION_WORKFLOW_TYPE, identity, &request.request_id, input(&args))),
+        ..Default::default()
+    })
+}
+
 /// Inputs from the poll, namespace registry and namespace-scoped configuration.
 pub struct Registration<'a> {
     pub namespace_id: &'a str,
@@ -122,33 +204,7 @@ impl Registration<'_> {
                 ..Default::default()
             }),
         };
-        let start = api::StartWorkflowExecutionRequest {
-            namespace: self.namespace.into(),
-            workflow_id: workflow_id.clone(),
-            workflow_type: Some(WorkflowType {
-                name: WORKFLOW_TYPE.into(),
-            }),
-            task_queue: Some(TaskQueue {
-                name: PER_NS_WORKER_TASK_QUEUE.into(),
-                ..Default::default()
-            }),
-            input: Some(input(&args)),
-            workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
-            workflow_id_conflict_policy: WorkflowIdConflictPolicy::UseExisting as i32,
-            search_attributes: Some(SearchAttributes {
-                indexed_fields: BTreeMap::from([(
-                    TEMPORAL_NAMESPACE_DIVISION.into(),
-                    encode_keyword("TemporalWorkerDeployment"),
-                )]),
-            }),
-            identity: identity.into(),
-            request_id: id.clone(),
-            priority: Some(Priority {
-                priority_key: 1,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let start = start_workflow(self.namespace, workflow_id.clone(), WORKFLOW_TYPE, identity, &id, input(&args));
         let args = RegisterWorkerInWorkerDeploymentArgs {
             task_queue_name: self.task_queue.into(),
             task_queue_type: self.task_type as i32,

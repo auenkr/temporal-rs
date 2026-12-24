@@ -42,6 +42,7 @@ struct VersionActivities {
 }
 
 pub struct NamespaceMatching {
+    pub max_id_length: i64,
     pub history: Arc<dyn HistoryService>,
     pub max_blob_size: usize,
     pub start_limit: SimpleRateLimiter,
@@ -243,6 +244,25 @@ fn encode<T: Name>(info:&T)->RawValue{
 
 #[activities]
 impl VersionActivities {
+    #[activity(name = "StartWorkerDeploymentVersionWorkflow")]
+    async fn start_version(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
+        let workflow = ctx.info().workflow_id.as_deref().context("missing parent workflow")?;
+        let request = crate::deployment::start_version(
+            &self.matching.name,
+            &self.matching.id,
+            &format!("deployment workflow {workflow}"),
+            decode(input)?,
+            SystemTime::now(),
+            self.matching.max_id_length,
+        ).map_err(|err| ActivityError::application(temporalio_common::error::ApplicationFailure::non_retryable(err)))?;
+        self.matching.history.start_workflow_execution(tonic::Request::new(request)).await?;
+        Ok(())
+    }
+
     #[activity(name="StartWorkflow")]
     async fn schedule_start(self:Arc<Self>,_ctx:ActivityContext,input:RawValue)->Result<RawValue,ActivityError>{
         schedule::start(&self.matching,decode(input)?).await
@@ -459,6 +479,7 @@ impl BatchRuntime {
         let rps=keys::SCHEDULER_NAMESPACE_START_WORKFLOW_RPS.get(&self.config).value(&self.namespace)
             *plan.allocation.local as f64/plan.allocation.total as f64;
         let deps = NamespaceMatching {
+            max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(&self.config).get(),
             history:self.history.clone(),
             max_blob_size:usize::try_from(keys::BLOB_SIZE_LIMIT_ERROR.get(&self.config).value(&self.namespace))?,
             start_limit:SimpleRateLimiter::new(rps,(rps.ceil() as i64).max(1)),

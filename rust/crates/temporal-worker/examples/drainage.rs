@@ -11,6 +11,9 @@ struct EvalHistory(HistoryServiceClient<Channel>);
 
 #[tonic::async_trait]
 impl HistoryService for EvalHistory {
+    async fn start_workflow_execution(&self, req: Request<history::StartWorkflowExecutionRequest>) -> Result<Response<history::StartWorkflowExecutionResponse>, Status> {
+        self.0.clone().start_workflow_execution(req).await
+    }
     async fn request_cancel_workflow_execution(&self,req:Request<history::RequestCancelWorkflowExecutionRequest>)->Result<Response<history::RequestCancelWorkflowExecutionResponse>,Status>{
         self.0.clone().request_cancel_workflow_execution(req).await
     }
@@ -67,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::new(connection.clone(), options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
     let matching = temporal_worker::sdk::NamespaceMatching {
+        max_id_length: 1000,
         history:std::sync::Arc::new(EvalHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)),
         max_blob_size:2*1024*1024,
         start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
