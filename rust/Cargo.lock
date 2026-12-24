@@ -1122,6 +1122,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jiff-tzdb"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+
+[[package]]
 name = "jni"
 version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3172,6 +3178,21 @@ dependencies = [
  "tower-service",
  "tracing",
  "x509-parser",
+]
+
+[[package]]
+name = "temporal-schedule"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "jiff-tzdb",
+ "prost",
+ "prost-types",
+ "serde_json",
+ "temporal-common",
+ "temporal-proto",
+ "thiserror",
 ]
 
 [[package]]
