@@ -6,7 +6,7 @@ with all services in Go as the baseline. It reports the tests that fail only wit
 
 ## How it works
 
-- `evals/functional/onebox.patch` and `external.go` are applied to the `go` submodule in CI only.
+- `evals/functional/onebox.patch` and `external.go.in` are applied to the `go` submodule in CI only.
   With `TEMPORAL_TEST_EXTERNAL_SERVICES=matching` each test cluster leaves out that service and
   starts `TEMPORAL_TEST_EXTERNAL_SERVER` for it. Without the variable nothing changes.
 - The program is `rust/crates/temporal-server/examples/functional_host.rs`: the normal startup
@@ -30,7 +30,7 @@ Do not count these as differences of the Rust service, and do not remove them fr
   `MatchingSingleSessionAssignmentError`. The hooks `MatchingLBForce*Partition` act in the
   client and still work if the client is in Go.
 - Metrics and logs of that service that a test captures.
-- Clusters with TLS or token authorization: `external.go` returns an error for them.
+- Clusters with TLS or token authorization: `external.go.in` returns an error for them.
 
 A run with Go's own server binary as the external program would show exactly these tests. It needs
 a Go twin of `functional_host`, which does not exist yet.
