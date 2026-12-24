@@ -27,8 +27,8 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 		Namespace: namespace, WorkflowId: id, RequestId: uuid.NewString(),
 		WorkflowType: &commonpb.WorkflowType{Name: "SmokeWorkflow"}, TaskQueue: queue,
 		WorkflowExecutionTimeout: durationpb.New(2 * time.Minute),
-		WorkflowTaskTimeout: durationpb.New(20 * time.Second),
-		Identity: "mixed-frontend-smoke",
+		WorkflowTaskTimeout:      durationpb.New(20 * time.Second),
+		Identity:                 "mixed-frontend-smoke",
 	}
 	// Let the Go peers learn the new namespace and the new frontend join
 	// membership. Keep the same request ID across transient startup failures.
