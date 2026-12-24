@@ -124,5 +124,5 @@ From M1, details in [membership.md](membership.md#rust-crates):
 
 From `temporal-searchattribute`, details in [searchattribute.md](searchattribute.md):
 
-- The adapter from the cluster metadata manager to `ClusterMetadataStore` is missing, because the manager is (M3).
+- The adapter from the cluster metadata manager to `ClusterMetadataStore` is missing. The manager is on main.
 - `tests/go_compat.rs` is ignored in a plain `cargo test`. `searchattribute-compat.yml` runs it.
