@@ -82,3 +82,8 @@ The SDK build in the same run exposed another boundary. The generated server
 Payload uses Bytes for both data and metadata values, whereas SDK Core's
 Payload uses Vec. Borrow Bytes with as_ref and convert owned marker bytes
 when constructing native RecordMarker commands.
+
+Actions job 159273430716 at 3a9db0de passed the focused comparison,
+including all 39,214 buffers, 17,340 version transitions, 24 action histories
+and both library tests. This result covers the decisions only. The live
+SDK comparison runs as a separate job.

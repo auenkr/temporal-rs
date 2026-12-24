@@ -11,3 +11,8 @@ contains colons or dots.
 The registration overlay captures 256 real Go version starts alongside
 the existing update-with-start requests. Rust takes only the clock value
 from each Go payload and reconstructs the full envelope and binary input.
+
+GitHub Actions job 159273430716 on 3a9db0de passed all 256 starts and the
+768 registration pairs. The earlier generic CI run on 8f7c3fde exposed a
+native Bytes conversion error in go_registration.rs. Decode the server
+payload using data.as_ref().
