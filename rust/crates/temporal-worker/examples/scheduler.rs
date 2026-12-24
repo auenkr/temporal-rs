@@ -15,6 +15,7 @@ use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, history::v1::History},
     server::api::historyservice::v1::{
+        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
         PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
         RequestCancelWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
         TerminateWorkflowExecutionResponse, history_service_client::HistoryServiceClient,
@@ -37,6 +38,14 @@ struct FlakyHistory {
 
 #[tonic::async_trait]
 impl HistoryService for FlakyHistory {
+    async fn start_workflow_execution(&self, mut request: Request<StartWorkflowExecutionRequest>) -> Result<Response<StartWorkflowExecutionResponse>, Status> {
+        // Keep test versions on the same isolated queue as their deployment.
+        if let Some(queue) = request.get_mut().start_request.as_mut().and_then(|s| s.task_queue.as_mut()) {
+            queue.name = env::var("TASK_QUEUE").map_err(|_| Status::internal("missing task queue"))?;
+        }
+        self.client.clone().start_workflow_execution(request).await
+    }
+
     async fn poll_mutable_state(
         &self,
         request: Request<PollMutableStateRequest>,
@@ -108,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         migration: None,
     };
+    temporal_worker::deployment::workflow::register_start(&mut registry, activities.history.clone(), activities.namespace_id.clone(), 1000);
     register_activities(&mut registry, Arc::new(activities));
     let config = worker::WorkerConfig::new(
         &namespace,
