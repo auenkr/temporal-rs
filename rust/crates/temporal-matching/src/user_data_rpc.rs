@@ -792,7 +792,10 @@ mod tests {
         let rate = config.queue_rate_limit.clone().unwrap();
         assert_eq!(rate.rate_limit.unwrap().requests_per_second, 5.0);
         let metadata = rate.metadata.unwrap();
-        assert_eq!((&*metadata.reason, &*metadata.update_identity), ("why", "me"));
+        assert_eq!(
+            (&*metadata.reason, &*metadata.update_identity),
+            ("why", "me")
+        );
         let time = metadata.update_time.unwrap();
         assert_eq!((time.seconds, time.nanos), (1, 500_000_000));
 

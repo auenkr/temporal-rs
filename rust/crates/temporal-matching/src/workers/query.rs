@@ -27,8 +27,8 @@ impl Query {
             }
             sql = format!("select * from table1 where {sql}");
         }
-        let select = parse(&sql)
-            .map_err(|e| Error::invalid_argument(format!("malformed query: {e}")))?;
+        let select =
+            parse(&sql).map_err(|e| Error::invalid_argument(format!("malformed query: {e}")))?;
         let unsupported =
             |what| Error::invalid_argument(format!("operation is not supported: {what}"));
         if select.limit.is_some() {
@@ -124,7 +124,9 @@ fn text(column: &str, worker: &WorkerHeartbeat) -> Option<String> {
             host.map(|h| h.host_name.clone()).unwrap_or_default()
         }
         "TaskQueue" => worker.task_queue.clone(),
-        "DeploymentName" => version.map(|v| v.deployment_name.clone()).unwrap_or_default(),
+        "DeploymentName" => version
+            .map(|v| v.deployment_name.clone())
+            .unwrap_or_default(),
         "BuildId" => version.map(|v| v.build_id.clone()).unwrap_or_default(),
         "SdkName" => worker.sdk_name.clone(),
         "SdkVersion" => worker.sdk_version.clone(),

@@ -29,12 +29,7 @@ impl Emitter {
     }
 
     /// Takes the heartbeats of one request.
-    pub fn emit(
-        &self,
-        namespace_id: &str,
-        namespace: &str,
-        heartbeats: &[Arc<WorkerHeartbeat>],
-    ) {
+    pub fn emit(&self, namespace_id: &str, namespace: &str, heartbeats: &[Arc<WorkerHeartbeat>]) {
         let metrics = &self.metrics;
         // An SDK sends the heartbeats of all workers of a client together, which are usually all
         // workers of the process.

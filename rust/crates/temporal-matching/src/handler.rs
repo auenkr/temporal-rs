@@ -516,7 +516,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<UpdateWorkerVersioningRulesResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.update_versioning_rules(r, context()).await?))
+            Ok(Response::new(
+                self.engine.update_versioning_rules(r, context()).await?,
+            ))
         })
         .await
     }
@@ -538,7 +540,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<UpdateWorkerBuildIdCompatibilityResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.update_build_ids(r, context()).await?))
+            Ok(Response::new(
+                self.engine.update_build_ids(r, context()).await?,
+            ))
         })
         .await
     }
@@ -560,7 +564,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<SyncDeploymentUserDataResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.sync_deployment(r, context()).await?))
+            Ok(Response::new(
+                self.engine.sync_deployment(r, context()).await?,
+            ))
         })
         .await
     }
@@ -571,7 +577,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<UpdateTaskQueueUserDataResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.write_user_data(r, context()).await?))
+            Ok(Response::new(
+                self.engine.write_user_data(r, context()).await?,
+            ))
         })
         .await
     }
@@ -582,7 +590,11 @@ impl MatchingService for Handler {
     ) -> Result<Response<CheckTaskQueueUserDataPropagationResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.check_user_data_propagation(r, context()).await?))
+            Ok(Response::new(
+                self.engine
+                    .check_user_data_propagation(r, context())
+                    .await?,
+            ))
         })
         .await
     }
@@ -593,7 +605,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<CheckTaskQueueVersionMembershipResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.check_version_membership(r).await?))
+            Ok(Response::new(
+                self.engine.check_version_membership(r).await?,
+            ))
         })
         .await
     }
@@ -604,7 +618,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<UpdateTaskQueueConfigResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.update_queue_config(r, context()).await?))
+            Ok(Response::new(
+                self.engine.update_queue_config(r, context()).await?,
+            ))
         })
         .await
     }

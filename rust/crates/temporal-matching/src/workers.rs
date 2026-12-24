@@ -345,8 +345,8 @@ fn paginate(
     }
     workers.sort_by(|a, b| a.worker_instance_key.cmp(&b.worker_instance_key));
     if !token.is_empty() {
-        let last = last_key(token)
-            .ok_or_else(|| Error::invalid_argument("invalid next_page_token"))?;
+        let last =
+            last_key(token).ok_or_else(|| Error::invalid_argument("invalid next_page_token"))?;
         if !last.is_empty() {
             workers.retain(|worker| worker.worker_instance_key > last);
         }
@@ -370,7 +370,9 @@ fn last_key(token: &[u8]) -> Option<String> {
         Value::Object(fields) => fields,
         _ => return None,
     };
-    let key = fields.into_iter().find(|(k, _)| k.eq_ignore_ascii_case("l"));
+    let key = fields
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("l"));
     match key {
         None | Some((_, Value::Null)) => Some(String::new()),
         Some((_, Value::String(key))) => Some(key),

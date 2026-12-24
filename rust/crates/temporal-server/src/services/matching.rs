@@ -239,9 +239,8 @@ impl Matching {
                 let now = engine.services.queues.time.now();
                 let mut lost = Vec::new();
                 let mut check_at = |after: std::time::Duration| {
-                    let due = tokio::time::Instant::now()
-                        + after
-                        + std::time::Duration::from_millis(100);
+                    let due =
+                        tokio::time::Instant::now() + after + std::time::Duration::from_millis(100);
                     next = Some(next.map_or(due, |old| due.min(old)));
                 };
                 if let Some(at) = resolver.next_lookup_change(&table, 1) {
