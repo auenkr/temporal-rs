@@ -26,9 +26,13 @@ import (
 func ResetReactivation(original string) Scenario {
 	return Scenario{Name: "reset_reactivation", Once: true, Run: func(ctx context.Context, env *Env) error {
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer conn.Close()
 		matching := matchingservice.NewMatchingServiceClient(conn)
 		version := &deploymentpb.WorkerDeploymentVersion{DeploymentName: "reset-" + uuid.NewString(), BuildId: "inactive"}
@@ -37,28 +41,36 @@ func ResetReactivation(original string) Scenario {
 			id: "temporal-sys-worker-deployment-version:" + version.DeploymentName + ":" + version.BuildId,
 		}
 		target, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: receiver.id, TaskQueue: receiver.queue}, "reactivation-receiver")
-		if err != nil { return fmt.Errorf("start reactivation receiver: %w", err) }
+		if err != nil {
+			return fmt.Errorf("start reactivation receiver: %w", err)
+		}
 		var want []string
 		check := func() error {
 			events, err := receiver.history(ctx, target.GetRunID())
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			var got []string
 			for _, event := range events {
 				signal := event.GetWorkflowExecutionSignaledEventAttributes()
-				if signal == nil { continue }
+				if signal == nil {
+					continue
+				}
 				if signal.GetSignalName() != "reactivate-version" || signal.GetIdentity() != "history-service" || signal.GetInput() != nil {
 					return fmt.Errorf("unexpected version signal: %v", signal)
 				}
 				got = append(got, signal.GetRequestId())
 			}
-			if !slices.Equal(got, want) { return fmt.Errorf("reactivation requests: got %v, want %v", got, want) }
+			if !slices.Equal(got, want) {
+				return fmt.Errorf("reactivation requests: got %v, want %v", got, want)
+			}
 			return nil
 		}
 		// Separate task queues give each reset a fresh membership lookup. The sender
 		// deduplicates per namespace and deployment version across these queues.
 		for _, tc := range []struct {
-			status enumspb.WorkerDeploymentVersionStatus
-			revision int64
+			status          enumspb.WorkerDeploymentVersionStatus
+			revision        int64
 			oneTime, signal bool
 		}{
 			{enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING, 19, false, false},
@@ -69,8 +81,12 @@ func ResetReactivation(original string) Scenario {
 		} {
 			w := resetWorkflow{env: env, namespaceID: receiver.namespaceID, id: uuid.NewString(), queue: "reactivate-" + uuid.NewString()}
 			run, err := env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: w.id, TaskQueue: w.queue}, "reset")
-			if err != nil { return err }
-			if err := w.completeTask(ctx, run.GetRunID(), false); err != nil { return err }
+			if err != nil {
+				return err
+			}
+			if err := w.completeTask(ctx, run.GetRunID(), false); err != nil {
+				return err
+			}
 			_, err = matching.SyncDeploymentUserData(ctx, &matchingservice.SyncDeploymentUserDataRequest{
 				NamespaceId: w.namespaceID, TaskQueue: w.queue, DeploymentName: version.DeploymentName,
 				TaskQueueTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW},
@@ -78,7 +94,9 @@ func ResetReactivation(original string) Scenario {
 					version.BuildId: {Status: tc.status, RevisionNumber: tc.revision},
 				},
 			})
-			if err != nil { return fmt.Errorf("seed revision %d: %w", tc.revision, err) }
+			if err != nil {
+				return fmt.Errorf("seed revision %d: %w", tc.revision, err)
+			}
 			override := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{
 				Pinned: &workflowpb.VersioningOverride_PinnedOverride{
 					Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED, Version: version,
@@ -90,23 +108,33 @@ func ResetReactivation(original string) Scenario {
 			op := &workflowpb.PostResetOperation{Variant: &workflowpb.PostResetOperation_UpdateWorkflowOptions_{
 				UpdateWorkflowOptions: &workflowpb.PostResetOperation_UpdateWorkflowOptions{
 					WorkflowExecutionOptions: &workflowpb.WorkflowExecutionOptions{VersioningOverride: override},
-					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}},
+					UpdateMask:               &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}},
 				},
 			}}
 			response, err := env.Client.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
 				Namespace: env.Namespace, WorkflowExecution: w.execution(run.GetRunID()), Reason: "reactivate",
 				RequestId: uuid.NewString(), WorkflowTaskFinishEventId: 4, PostResetOperations: []*workflowpb.PostResetOperation{op},
 			})
-			if err != nil { return fmt.Errorf("reset revision %d: %w", tc.revision, err) }
-			if response.GetRunId() == "" || response.GetRunId() == run.GetRunID() { return fmt.Errorf("no new run for revision %d", tc.revision) }
+			if err != nil {
+				return fmt.Errorf("reset revision %d: %w", tc.revision, err)
+			}
+			if response.GetRunId() == "" || response.GetRunId() == run.GetRunID() {
+				return fmt.Errorf("no new run for revision %d", tc.revision)
+			}
 			if tc.signal {
 				id := uuid.NewSHA1(uuid.Nil, []byte(fmt.Sprintf("reactivation-signal:%d", tc.revision)))
 				want = append(want, id.String())
-				if err := eventually(ctx, 10*time.Second, check); err != nil { return fmt.Errorf("revision %d: %w", tc.revision, err) }
+				if err := eventually(ctx, 10*time.Second, check); err != nil {
+					return fmt.Errorf("revision %d: %w", tc.revision, err)
+				}
 			}
 		}
-		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil { return err }
-		if err := check(); err != nil { return fmt.Errorf("after Go takeover: %w", err) }
+		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+		if err := check(); err != nil {
+			return fmt.Errorf("after Go takeover: %w", err)
+		}
 		return env.Cluster.SwapHistory(ctx, original)
 	}}
 }
