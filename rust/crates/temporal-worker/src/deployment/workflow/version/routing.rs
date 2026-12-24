@@ -1,6 +1,6 @@
 //! Version 2 asynchronous propagation. Capture the ordered queue list and revision before yielding.
-use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::to_external};
 use super::*;
+use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::to_external};
 
 pub(super) fn target(data: &VersionLocalState, routing: &RoutingConfig) -> Result<Status, Error> {
     let version = data.version.as_ref().map(to_external);
@@ -23,7 +23,12 @@ fn revision(ctx: &Context, data: &VersionLocalState) -> WorkerDeploymentVersionD
 }
 
 #[allow(deprecated)]
-pub(super) fn activate(ctx: &Context, handle: &Handle, args: SyncVersionStateUpdateArgs, routing: RoutingConfig) -> Result<SyncVersionStateResponse, Error> {
+pub(super) fn activate(
+    ctx: &Context,
+    handle: &Handle,
+    args: SyncVersionStateUpdateArgs,
+    routing: RoutingConfig,
+) -> Result<SyncVersionStateResponse, Error> {
     let mut version = state(handle);
     let data = &mut version.data;
     validate(data, &args)?;
@@ -50,15 +55,27 @@ pub(super) fn activate(ctx: &Context, handle: &Handle, args: SyncVersionStateUpd
     let reply = sync(data, normalized);
     let id = data.version.clone().unwrap_or_default();
     let size = data.sync_batch_size.max(1) as usize;
-    let entries = data.task_queue_families.iter().map(|(name, family)| SyncUserData {
-        name: name.clone(), types: family.task_queues.keys().copied().collect(), data: None,
-    }).collect::<Vec<_>>();
+    let entries = data
+        .task_queue_families
+        .iter()
+        .map(|(name, family)| SyncUserData {
+            name: name.clone(),
+            types: family.task_queues.keys().copied().collect(),
+            data: None,
+        })
+        .collect::<Vec<_>>();
     let update = revision(ctx, data);
     let revision_number = routing.revision_number;
-    let requests = entries.chunks(size).map(|chunk| SyncDeploymentVersionUserDataRequest {
-        version: Some(id.clone()), update_routing_config: Some(routing.clone()),
-        upsert_version_data: Some(update), sync: chunk.to_vec(), ..Default::default()
-    }).collect::<Vec<_>>();
+    let requests = entries
+        .chunks(size)
+        .map(|chunk| SyncDeploymentVersionUserDataRequest {
+            version: Some(id.clone()),
+            update_routing_config: Some(routing.clone()),
+            upsert_version_data: Some(update),
+            sync: chunk.to_vec(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
     version.pending += 1;
     drop(version);
     let handle = handle.clone();
@@ -81,9 +98,24 @@ pub(super) fn activate(ctx: &Context, handle: &Handle, args: SyncVersionStateUpd
             }
         }
         // Go signals completion even when a propagation activity returned a terminal error.
-        let deployment = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}", id.deployment_name);
-        let done = PropagationCompletionInfo { build_id: id.build_id, revision_number };
-        if let Err(e) = task.signal_workflow(&deployment, "", "propagation-complete", [value::message(&done)]).get().await {
+        let deployment = format!(
+            "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
+            id.deployment_name
+        );
+        let done = PropagationCompletionInfo {
+            build_id: id.build_id,
+            revision_number,
+        };
+        if let Err(e) = task
+            .signal_workflow(
+                &deployment,
+                "",
+                "propagation-complete",
+                [value::message(&done)],
+            )
+            .get()
+            .await
+        {
             tracing::error!(?e, "could not signal propagation completion");
         }
         state(&handle).pending -= 1;
@@ -91,11 +123,18 @@ pub(super) fn activate(ctx: &Context, handle: &Handle, args: SyncVersionStateUpd
     Ok(reply)
 }
 
-pub(super) fn register(ctx: &Context, handle: &Handle, mut request: SyncDeploymentVersionUserDataRequest, config: RoutingConfig) {
+pub(super) fn register(
+    ctx: &Context,
+    handle: &Handle,
+    mut request: SyncDeploymentVersionUserDataRequest,
+    config: RoutingConfig,
+) {
     let mut version = state(handle);
     request.upsert_version_data = Some(revision(ctx, &version.data));
     request.update_routing_config = Some(config);
-    for entry in &mut request.sync { entry.data = None; }
+    for entry in &mut request.sync {
+        entry.data = None;
+    }
     version.pending += 1;
     drop(version);
     let handle = handle.clone();

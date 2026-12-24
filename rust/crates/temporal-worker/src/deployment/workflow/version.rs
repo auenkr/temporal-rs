@@ -141,8 +141,12 @@ async fn handlers(ctx: &Context, handle: &Handle) {
                 check_history(&ctx)?;
                 let _guard = enter(&ctx, &apply).await?;
                 if let Some(config) = args.routing_config.clone() {
-                    if !state(&apply).revisioned { return Err(unsupported("legacy async propagation")); }
-                    return Ok(Some(encode(&routing::activate(&ctx, &apply, args, config)?)));
+                    if !state(&apply).revisioned {
+                        return Err(unsupported("legacy async propagation"));
+                    }
+                    return Ok(Some(encode(&routing::activate(
+                        &ctx, &apply, args, config,
+                    )?)));
                 }
                 let batches = batches(&state(&apply).data, &args)?;
                 for batch in batches {
@@ -212,7 +216,8 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
         data.status = Status::Inactive as i32;
     }
     let handle = Arc::new(Mutex::new(Version {
-        pending: 0, revisioned: version >= 2,
+        pending: 0,
+        revisioned: version >= 2,
         data,
         dirty: false,
         lock: Default::default(),
@@ -236,14 +241,21 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
         while let Some(signal) = force.try_receive() {
             forced = true;
             skip_pending = signal.skip_pending_propagations;
-            if signal.override_state.is_some() { replacement = signal.override_state; }
+            if signal.override_state.is_some() {
+                replacement = signal.override_state;
+            }
         }
         let finished = ctx.all_handlers_finished();
         let suggested = ctx.info().continue_as_new_suggested;
         let version = state(&handle);
-        let may_skip = if gate < 0 { forced || suggested } else { forced && skip_pending };
+        let may_skip = if gate < 0 {
+            forced || suggested
+        } else {
+            forced && skip_pending
+        };
         finished && (version.pending == 0 || may_skip) && (version.dirty || suggested || forced)
-    }).await?;
+    })
+    .await?;
     args.version_state = replacement.or_else(|| Some(state(&handle).data.clone()));
     Err(Exit::ContinueAsNew(Box::new(ContinueAsNew {
         workflow_type: VERSION_WORKFLOW_TYPE.to_owned(),
@@ -275,18 +287,46 @@ async fn propagate(
 ) -> Result<(), Error> {
     let result = write(ctx, request, attempts).await?;
     if !result.task_queue_max_versions.is_empty() {
-        wait(ctx, CheckWorkerDeploymentUserDataPropagationRequest { task_queue_max_versions: result.task_queue_max_versions }, attempts).await?;
+        wait(
+            ctx,
+            CheckWorkerDeploymentUserDataPropagationRequest {
+                task_queue_max_versions: result.task_queue_max_versions,
+            },
+            attempts,
+        )
+        .await?;
     }
     Ok(())
 }
 
-async fn write(ctx: &Context, request: SyncDeploymentVersionUserDataRequest, attempts: i32) -> Result<SyncDeploymentVersionUserDataResponse, Error> {
-    let raw = ctx.execute_activity(creation::activity_options(attempts), "SyncDeploymentVersionUserData", [value::message(&request)]).get().await?;
+async fn write(
+    ctx: &Context,
+    request: SyncDeploymentVersionUserDataRequest,
+    attempts: i32,
+) -> Result<SyncDeploymentVersionUserDataResponse, Error> {
+    let raw = ctx
+        .execute_activity(
+            creation::activity_options(attempts),
+            "SyncDeploymentVersionUserData",
+            [value::message(&request)],
+        )
+        .get()
+        .await?;
     decode(raw.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))
 }
 
-async fn wait(ctx: &Context, check: CheckWorkerDeploymentUserDataPropagationRequest, attempts: i32) -> Result<(), Error> {
-    ctx.execute_activity(creation::activity_options(attempts), "CheckWorkerDeploymentUserDataPropagation", [value::message(&check)]).get().await?;
+async fn wait(
+    ctx: &Context,
+    check: CheckWorkerDeploymentUserDataPropagationRequest,
+    attempts: i32,
+) -> Result<(), Error> {
+    ctx.execute_activity(
+        creation::activity_options(attempts),
+        "CheckWorkerDeploymentUserDataPropagation",
+        [value::message(&check)],
+    )
+    .get()
+    .await?;
     Ok(())
 }
 
@@ -403,9 +443,13 @@ async fn install_registration(ctx: &Context, handle: &Handle) {
                 let request = register_queue(&mut state(&apply).data, args);
                 if let Some(request) = request {
                     if let Some(config) = routing {
-                        if !state(&apply).revisioned { return Err(unsupported("legacy async registration")); }
+                        if !state(&apply).revisioned {
+                            return Err(unsupported("legacy async registration"));
+                        }
                         routing::register(&ctx, &apply, request, config);
-                    } else { propagate(&ctx, request, 0).await?; }
+                    } else {
+                        propagate(&ctx, request, 0).await?;
+                    }
                 }
                 Ok(None)
             }
