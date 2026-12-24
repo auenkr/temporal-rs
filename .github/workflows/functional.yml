@@ -123,14 +123,27 @@ jobs:
           chmod +x "$RUNNER_TEMP"/bin/*
           export TEMPORAL_TEST_EXTERNAL_SERVER="$RUNNER_TEMP/bin/functional_host"
           export TEMPORAL_TEST_EXTERNAL_LOGS="$logs/external"
-          status=0
-          "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m -test.run "$tests" \
-            -persistenceType=sql -persistenceDriver=postgres12 > "$logs/output.txt" 2>&1 || status=$?
-          go tool test2json -t < "$logs/output.txt" > "$logs/results.jsonl"
+          run_tests() {
+            local status=0
+            "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m "$@" \
+              -persistenceType=sql -persistenceDriver=postgres12 > "$logs/current.txt" 2>&1 || status=$?
+            cat "$logs/current.txt" >> "$logs/output.txt"
+            go tool test2json -t < "$logs/current.txt" > "$logs/current.jsonl"
+            cat "$logs/current.jsonl" >> "$logs/results.jsonl"
+            echo "exit status $status"
+            # Each invocation must actually produce results, even when the other succeeded.
+            grep -qE '"Action":"(pass|fail)".*"Test"' "$logs/current.jsonl"
+          }
+          if [[ "$tests" == '^TestNexus' ]]; then
+            # The callback parent's wall clock includes time its nested parallel tests
+            # spend queued behind unrelated Nexus timeout tests.
+            callbacks='^TestNexusStandaloneCallbacksTestSuite$'
+            run_tests -test.run "$callbacks"
+            run_tests -test.run "$tests" -test.skip "$callbacks"
+          else
+            run_tests -test.run "$tests"
+          fi
           grep -aE '^\S?\s*--- (FAIL|SKIP)|^panic:|^FAIL|^ok|^PASS' "$logs/output.txt" | head -300 || true
-          echo "exit status $status"
-          # The comparison decides. Without any result the test did not run at all.
-          grep -q '"Action":"\(pass\|fail\)","Test"\|"Action":"\(pass\|fail\)".*"Test"' "$logs/results.jsonl"
       - name: Compress the logs
         if: always()
         run: |

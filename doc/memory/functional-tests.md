@@ -128,3 +128,23 @@ omits passing parents. Five isolated repeats on each side with the same binaries
 (51594026201) passed. The timeout remains unexplained. The two query tests that
 previously failed only in Go failed on both sides. The workflow redirect test
 still failed only on Go. The seven-group comparison remains red.
+
+The original callback timeout is consistent with waiting for Go parallel test slots.
+In the rust-nexus JSONL of 51587864664 the last child pauses at line 1779
+(near 13:05:39 UTC) and the first resumes at 13340 (13:06:13). Nested children
+of RejectNonNexusCallbacks pause at 13359–13363 and resume at 22520–22524
+(13:07:27). These are times in adjacent service logs, since test2json parsed
+the file afterwards. The parent budget is 90 s including both waits. Its own active
+time was 0.01 s and its longest child took 1.03 s. testcontext/context.go:310
+reports the expired deadline at cleanup. Run the standalone callback suite in its
+own invocation within the Nexus group. The second invocation excludes exactly that
+suite. Both use the same deadlines and contribute results to the same comparison.
+
+With identical binaries from 51587864664, the full Nexus load control 51595220548
+failed the parent in all three Rust runs and none of three Go runs. The two
+process-local OTEL waits consumed 15–19 seconds apiece with Rust. Split invocation
+51595519075 passed the parent three times per side and reported 14 passing
+standalone callback leaves on each side. All other Nexus cases ran as well, with
+no asymmetric skips. The comparison still failed on the 13 Nexus metric and
+trace assertions. Read individual parent pass/fail events for repeated trials.
+The summary retains only the last result per name.
