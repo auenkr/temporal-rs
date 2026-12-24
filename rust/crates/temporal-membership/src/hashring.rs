@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::farm::fingerprint32;
+use temporal_common::farm::fingerprint32;
 
 /// An immutable ring of servers, each owning a number of points.
 #[derive(Clone, Debug, Default)]

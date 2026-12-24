@@ -3,10 +3,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use temporal_common::farm::{fingerprint32, fingerprint64};
 
 use crate::{
     HostInfo,
-    farm::{fingerprint32, fingerprint64},
     gradual::{Nanos, SECOND, filter_by_time},
     hashring::{HashRing, Server},
     host_info::labels_checksum,
@@ -54,7 +54,7 @@ fn time(nanos: Nanos) -> SystemTime {
 
 #[test]
 fn hashes() {
-    each("hash", 532, |v| {
+    each("hash", 550, |v| {
         let input = text(&v["input"]);
         assert_eq!(
             u64::from(fingerprint32(input.as_bytes())),

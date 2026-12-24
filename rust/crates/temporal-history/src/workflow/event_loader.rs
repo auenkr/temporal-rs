@@ -4,14 +4,18 @@ use std::sync::Arc;
 
 use temporal_common::error::ErrorKind;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
-use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::api::history::v1::{
+    HistoryEvent, WorkflowExecutionUpdateCompletedEventAttributes,
+};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
+use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
 
 use super::mutable_state::MutableState;
 use super::pending::missing;
 use crate::constants::FIRST_EVENT_ID;
 use crate::error::{Error, Result};
 use crate::events::{EventCache, EventKey};
+use crate::history_builder::EventAttributes;
 use crate::time::{Time, from_proto_timestamp};
 
 #[derive(Clone)]
@@ -138,6 +142,27 @@ impl EventLoader {
             .await
     }
 
+    /// The event with the outcome of an update. Fails with `NotFound` if there is no such update.
+    pub async fn completed_update(
+        &self,
+        state: &MutableState,
+        update_id: &str,
+    ) -> Result<WorkflowExecutionUpdateCompletedEventAttributes> {
+        let update = state.execution_info().update_infos.get(update_id);
+        let update = update.ok_or_else(|| Error::not_found("update not found"))?;
+        let Some(Value::Completion(completion)) = &update.value else {
+            return Err(Error::internal("update has not completed"));
+        };
+        let version = state.event_version(completion.event_id)?;
+        let key = self.key(state, completion.event_id, version);
+        let event = self.load(state, &key, completion.event_batch_id).await?;
+        WorkflowExecutionUpdateCompletedEventAttributes::of(&event)
+            .cloned()
+            .map_err(|_| {
+                Error::internal("event pointer does not reference an update completed event")
+            })
+    }
+
     async fn pending_event(
         &self,
         state: &MutableState,
@@ -175,7 +200,7 @@ impl EventLoader {
     }
 }
 
-fn is_not_found(error: &Error) -> bool {
+pub(super) fn is_not_found(error: &Error) -> bool {
     matches!(error, Error::Service(error) if matches!(error.kind(), ErrorKind::NotFound(_)))
 }
 
