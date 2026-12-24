@@ -34,6 +34,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	gateway *nexusTLSGateway
 	name, address, config string
 	httpPort              int
 	env                   []string
@@ -75,6 +76,9 @@ func stopRestoreServer(cmd *exec.Cmd) error {
 }
 
 func (c *restoreCluster) close() error {
+	if c.gateway != nil {
+		defer c.gateway.Close()
+	}
 	if c.conn != nil {
 		c.conn.Close()
 	}
@@ -120,6 +124,14 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
             initialFailoverVersion: 1
             rpcAddress: "127.0.0.1:7233"`, 1)
 	}
+	c.httpPort = 7243 + offset
+	if dir := os.Getenv("NEXUS_TLS_DIR"); dir != "" {
+		c.gateway, err = startNexusTLS(dir, c.httpPort)
+		if err != nil {
+			return err
+		}
+		config = strings.Replace(config, "    tls:\n        refreshInterval:", "    tls:\n"+c.gateway.settings+"        refreshInterval:", 1)
+	}
 	c.config = filepath.Join(os.Getenv("RESULTS"), c.name+".yaml")
 	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil {
 		return err
@@ -133,7 +145,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {
 		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
 	}
-	c.httpPort = 7243 + offset
+	if c.gateway != nil {
+		c.env = append(c.env, "CLUSTER_HTTP_ADDRESS="+c.gateway.address)
+	}
 	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", c.httpPort))
 	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -308,6 +322,9 @@ func globalRestore() (err error) {
 	if err := compareFailover(ctx, active, standby, goHTTP, true); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
+	if err := checkNexusTLS("Go", active, standby); err != nil {
+		return err
+	}
 	var want *op.DescribeNamespaceRestoreResponse
 	var previousRun string
 	expectedExecutions := int64(1)
@@ -368,6 +385,10 @@ func globalRestore() (err error) {
 		if err != nil {
 			return fmt.Errorf("Go forwarded callbacks: %w", err)
 		}
+	}
+	if standby.gateway != nil {
+		standby.gateway.calls.Store(0)
+		active.gateway.calls.Store(0)
 	}
 	if err := standby.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
@@ -445,6 +466,9 @@ func globalRestore() (err error) {
 		return err
 	}
 	if err := compareFailover(ctx, active, standby, goHTTP, false); err != nil {
+		return err
+	}
+	if err := checkNexusTLS("Rust", active, standby); err != nil {
 		return err
 	}
 	for _, c := range []*restoreCluster{active, standby} {

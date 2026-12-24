@@ -10,6 +10,8 @@ publish.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 form_urlencoded = "1"
 httpdate = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
 prost = { workspace = true }
 prost-reflect = { version = "0.16", features = ["serde"] }
