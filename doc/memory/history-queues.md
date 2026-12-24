@@ -385,3 +385,9 @@ and Go takeover. The reset_handoff scenario separately covers manual reset.
 The shard tests also exercise duplicate transfer delivery and a reset across
 continue-as-new. The integration base includes Matching 96d0d3cd and the M6
 reset and M1 callback handoff at 372af26a.
+
+The reset follow-up combines f8a2ac78 with callback integration c1b0bf9e,
+including the persistence harness. It keeps M1's full-precision limiter timer
+guard. Auto-reset supplies no post-reset operations. Both reset paths reapply
+Nexus outcomes through the same HSM code. A failed replay must propagate to
+the queue executor so that unsupported work remains available for redrive.

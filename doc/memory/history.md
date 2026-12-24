@@ -931,9 +931,22 @@ default), replacement of orphaned children, time skipping.
 - Activities record their started event only when they end. So a replay almost never sees
   a started activity, and the reset keeps activities as if they had not started.
 
-Not ported: post reset workflow options (needs the version check with Matching,
-UNIMPLEMENTED), runs whose kept events include Nexus operations or whose children only
-have a namespace name (very old events), callbacks of updates (CHASM).
+Post-reset workflow options use the same merge as the running workflow RPC.
+The reset validates operation kinds and override structure before locking the current
+run. After replay, each mask applies to the result of the previous operation. Only
+changes produce events, with empty identity, before scheduling the workflow task.
+The reset_options comparison checks rollback, partial masks, no-ops and Go takeover.
+
+Replay rebuilds retained Nexus operations as HSMs. Later outcomes use the HSM
+cherry picker with the original event time for transitions. History gets a fresh
+event with only the source type and attributes. Commands, exclusions, mismatched
+request IDs, missing machines and invalid transitions produce no event. Other
+errors abort reset. The reset_nexus comparison forks a Go history between the
+operation start and timeout and checks the timeout attributes after Go takeover.
+
+Remaining gaps include Matching checks for pinned or targeted overrides, time
+skipping, very old name-only child namespaces and CHASM update callbacks.
+The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
 workflow between Go and the candidate and requires the same exact histories of both.
