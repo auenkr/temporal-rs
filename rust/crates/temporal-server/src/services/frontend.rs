@@ -64,7 +64,10 @@ pub async fn workflow_service(
                 let clients = shared.clients.clone();
                 Box::new(move |host| {
                     let frontend = clients.remote_frontend(host)?;
-                    Ok(Arc::new(temporal_client::DirectClient::new(frontend.connection, temporal_client::Timeouts::OPERATOR)))
+                    Ok(Arc::new(temporal_client::DirectClient::new(
+                        frontend.connection,
+                        temporal_client::Timeouts::OPERATOR,
+                    )))
                 })
             },
             clusters: shared.cluster.clone(),

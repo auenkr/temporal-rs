@@ -21,7 +21,8 @@ use tonic::{Request, Response, Status};
 
 type Aliases = BTreeMap<String, String>;
 
-pub type RemoteOperator = dyn Fn(&str) -> Result<Arc<dyn OperatorService>, ServiceError> + Send + Sync;
+pub type RemoteOperator =
+    dyn Fn(&str) -> Result<Arc<dyn OperatorService>, ServiceError> + Send + Sync;
 
 pub struct Operator {
     pub remote_operator: Box<RemoteOperator>,

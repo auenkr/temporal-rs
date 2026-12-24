@@ -1,6 +1,5 @@
 //! In-process HTTP bindings for public protobuf methods. All requests pass through the gRPC chain.
 mod payloads;
-use payloads::{Direction, Format};
 use crate::startup::Shared;
 use axum::{
     Router,
@@ -9,6 +8,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, uri::PathAndQuery},
     response::{IntoResponse, Response},
 };
+use payloads::{Direction, Format};
 use prost::Message;
 use prost_reflect::{
     DescriptorPool, DynamicMessage, Kind, MessageDescriptor, MethodDescriptor, Value,
@@ -359,7 +359,8 @@ async fn invoke(
     let response = grpc
         .unary(request, binding.path.clone(), Wire(binding.method.output()))
         .await?;
-    let mut value = serde_json::to_value(response.into_inner()).map_err(|e| Status::internal(e.to_string()))?;
+    let mut value =
+        serde_json::to_value(response.into_inner()).map_err(|e| Status::internal(e.to_string()))?;
     if !Format::response(uri, headers_in).full {
         payloads::convert(&mut value, binding.method.output(), Direction::Output)?;
     }

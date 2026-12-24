@@ -58,7 +58,14 @@ impl Operator {
             ..Default::default()
         };
         if restore.host_cluster != self.current_cluster && !forwarded {
-            match forward_restore(&*self.remote_operator, &context, &restore.host_cluster, ns.id()).await {
+            match forward_restore(
+                &*self.remote_operator,
+                &context,
+                &restore.host_cluster,
+                ns.id(),
+            )
+            .await
+            {
                 Ok(progress) => return Ok(progress),
                 Err(error) => {
                     tracing::warn!(namespace = ns.name(), cluster = %restore.host_cluster, %error, "Unable to read namespace restore progress from its host.");
@@ -152,8 +159,14 @@ async fn forward_restore(
         namespace_id: namespace_id.into(),
         ..Default::default()
     });
-    request.metadata_mut().insert(FORWARDED, tonic::metadata::MetadataValue::from_static("true"));
-    client.describe_namespace_restore(request).await.map(Response::into_inner)
+    request.metadata_mut().insert(
+        FORWARDED,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    client
+        .describe_namespace_restore(request)
+        .await
+        .map(Response::into_inner)
 }
 
 #[tokio::test]
@@ -175,9 +188,16 @@ async fn forwards_restore_once_by_id() {
         }
     }
     let (context, _) = Context::split(Request::new(()));
-    let response = forward_restore(&|host| {
-        assert_eq!(host, "peer");
-        Ok(Arc::new(Peer))
-    }, &context, "peer", "id").await.unwrap();
+    let response = forward_restore(
+        &|host| {
+            assert_eq!(host, "peer");
+            Ok(Arc::new(Peer))
+        },
+        &context,
+        "peer",
+        "id",
+    )
+    .await
+    .unwrap();
     assert_eq!(response.run_id, "remote-run");
 }
