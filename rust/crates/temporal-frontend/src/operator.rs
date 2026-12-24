@@ -22,6 +22,7 @@ use tonic::{Request, Response, Status};
 type Aliases = BTreeMap<String, String>;
 
 pub struct Operator {
+    pub clusters: Arc<temporal_namespace::cluster::Metadata>,
     pub database: Arc<dyn crate::admin_handler::Database>,
     pub workflow: Arc<WorkflowHandler>,
     /// The client of this cluster's frontend. Like in Go, namespaces are read and changed with requests
@@ -158,6 +159,16 @@ fn allocate(
 
 #[tonic::async_trait]
 impl OperatorService for Operator {
+    async fn remove_remote_cluster(&self, request: Request<RemoveRemoteClusterRequest>) -> Result<Response<RemoveRemoteClusterResponse>, Status> {
+        let name = request.into_inner().cluster_name;
+        if !self.clusters.all_cluster_info().contains_key(&name) {
+            return Err(ServiceError::not_found("The cluster to be deleted cannot be found in clusters cache.").into());
+        }
+        crate::admin_handler::check_cluster_unused(self.workflow.namespace_registry(), &self.current_cluster, &name)?;
+        self.database.delete_cluster(&name).await.map_err(|e| ServiceError::internal(format!("Unable to delete cluster info with error: {}.", e.message())))?;
+        Ok(Response::new(RemoveRemoteClusterResponse {}))
+    }
+
     async fn describe_namespace_restore(
         &self,
         request: Request<DescribeNamespaceRestoreRequest>,

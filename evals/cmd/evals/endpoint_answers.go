@@ -19,6 +19,8 @@ import (
 func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceClient, ns, suffix string) []standaloneAnswer {
 	const missing = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"
 	var answers []standaloneAnswer
+	absent, err := svc.RemoveRemoteCluster(ctx, &operatorservice.RemoveRemoteClusterRequest{ClusterName: "missing-" + ns})
+	answers = append(answers, standaloneAnswer{"remove nonexistent cluster", absent, err})
 	clusters, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{})
 	answers = append(answers, standaloneAnswer{"operator list clusters", clusters, err})
 	page, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{PageSize: 1})

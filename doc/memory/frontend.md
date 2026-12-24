@@ -715,3 +715,8 @@ GetDLQMessages defaults to 1000, MergeDLQMessages does not. Replication
 merges return the input token in this pin. Namespace DLQ merge still needs
 the namespace replication task executor. Never purge or merge valid tasks
 as part of a read comparison.
+
+Admin and Operator RemoveRemoteCluster both check references from replicated
+namespaces participating on the current host. Operator also requires a cached
+cluster and wraps persistence failures as Internal. Admin directly propagates
+the storage error. The comparison asks Operator for a nonexistent cluster.
