@@ -161,6 +161,7 @@ pub fn build(
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
+    let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
     let history = shared.clients.history();
     let host = Host::new(shared)?;
     let schedulers = host.schedulers.clone();
@@ -170,7 +171,14 @@ pub fn build(
             matching: matching.clone(),
             history: history.clone(),
         });
-        super::background::queues(&host, shard, transfer, matching.clone(), visibility.clone())
+        super::background::queues(
+            &host,
+            shard,
+            transfer,
+            matching.clone(),
+            visibility.clone(),
+            callbacks.clone(),
+        )
     });
     Ok((schedulers, Arc::new(factory)))
 }

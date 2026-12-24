@@ -375,6 +375,7 @@ impl WorkflowApi {
         // speculative task, and nothing of that is written.
         let must_persist = completed.is_some() || failure.is_some() || needs_task;
         let persisted = if must_persist {
+            state.prepare_callback_workflow_task()?;
             let write = next.map_or(
                 Write::Update(UpdateWorkflowMode::UpdateCurrent),
                 Write::ContinueAsNew,

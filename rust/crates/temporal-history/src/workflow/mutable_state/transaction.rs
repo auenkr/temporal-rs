@@ -34,7 +34,9 @@ struct ClosedTransaction {
 impl MutableState {
     /// Whether there are changes that the next transaction would write.
     pub fn is_dirty(&self) -> bool {
-        self.history.is_dirty() || self.insert_tasks.values().any(|tasks| !tasks.is_empty())
+        self.history.is_dirty()
+            || self.insert_tasks.values().any(|tasks| !tasks.is_empty())
+            || self.machine_changes.is_dirty()
     }
 
     /// Must be called before a loaded or cached state is changed. `namespace` and `settings` are
@@ -157,7 +159,10 @@ impl MutableState {
             upsert_chasm_nodes: if self.new_chasm_root.is_some() {
                 self.chasm_nodes.clone()
             } else {
-                BTreeMap::new()
+                self.callback_updates
+                    .iter()
+                    .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
+                    .collect()
             },
             delete_chasm_nodes: Default::default(),
             upsert_signal_requested_ids: pending.signal_requests().updated.clone(),
@@ -214,13 +219,16 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        self.check_chasm_write()?;
+        if self.callback_updates.is_empty() && !self.callback_workflow_task {
+            self.check_chasm_write()?;
+        }
         self.persist_new_chasm_root();
         let is_active = policy == TransactionPolicy::Active;
         if is_active {
             self.check_active()?;
             if self.is_running() {
                 self.limit_buffered_events()?;
+                self.schedule_machine_workflow_task()?;
                 self.convert_speculative_workflow_task_to_normal()?;
             }
         }
@@ -243,7 +251,7 @@ impl MutableState {
         if is_active && self.transition_history_enabled {
             self.track_transition_of_changes();
         }
-        self.prepare_tasks(policy, &closed.events)?;
+        self.prepare_tasks(policy, &closed.events, closed.clear_buffered_events)?;
 
         let now = self.now();
         self.accrue_storage_usage(now);
@@ -383,7 +391,7 @@ impl MutableState {
 
     // State transitions
 
-    fn last_transition(&self) -> Option<VersionedTransition> {
+    pub(super) fn last_transition(&self) -> Option<VersionedTransition> {
         transition_history::last(&self.execution_info.transition_history).copied()
     }
 
@@ -439,6 +447,7 @@ impl MutableState {
         if self.workflow_task_updated {
             info.workflow_task_last_update_versioned_transition = None;
         }
+        self.clear_machine_transitions();
     }
 
     fn track_transition_of_changes(&mut self) {
@@ -476,8 +485,9 @@ impl MutableState {
         let children = pending.children().deleted().iter();
         let request_cancels = pending.request_cancels().deleted().iter();
         let signals = pending.signals().deleted().iter();
-        let tombstones: Vec<_> = activities
-            .map(|id| K::ActivityScheduledEventId(*id))
+        let tombstones: Vec<_> = self
+            .deleted_machines()
+            .chain(activities.map(|id| K::ActivityScheduledEventId(*id)))
             .chain(timers.map(|id| K::TimerId(id.clone())))
             .chain(children.map(|id| K::ChildExecutionInitiatedEventId(*id)))
             .chain(request_cancels.map(|id| K::RequestCancelInitiatedEventId(*id)))
@@ -574,8 +584,14 @@ impl MutableState {
     /// Makes the state equal to one that was loaded after the transaction.
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
+        self.callback_updates.clear();
+        self.callback_workflow_task = false;
+        self.callback_regeneration = false;
         self.pending.clear_changes();
         self.updated_updates.clear();
+        self.machine_changes.clear();
+        self.machine_deleted = false;
+        self.machine_workflow_task = false;
         self.visibility_updated = false;
         self.execution_state_updated = false;
         self.workflow_task_updated = false;
