@@ -1,0 +1,211 @@
+// Package rusttest records what CHASM transactions persist, so that the Rust version can be compared.
+// It only exists in the overlay of .github/workflows/chasm.yml. The format is that of
+// live_tree_test.go.txt; live/tests.rs reads it.
+package rusttest
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/history/tasks"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Base is the time at which all recordings start.
+var Base = time.Unix(1_700_000_000, 0).UTC()
+
+// Recording is a list of transactions.
+type Recording struct {
+	out strings.Builder
+}
+
+// Save writes the recording to the file that the Rust test reads.
+func (r *Recording) Save(t *testing.T, name string) {
+	require.NoError(t, os.WriteFile(os.Getenv("CHASM_IDS")+"."+name, []byte(r.out.String()), 0600))
+}
+
+// Tree is a tree with a backend that keeps everything in memory.
+type Tree struct {
+	T       *testing.T
+	Root    *chasm.Node
+	Backend *chasm.MockNodeBackend
+	State   *persistencespb.WorkflowExecutionState
+
+	out        *Recording
+	name       string
+	now        time.Time
+	transition int64
+	eventID    int64
+	events     []*historypb.HistoryEvent
+}
+
+// NewTree creates an empty tree.
+func NewTree(t *testing.T, out *Recording, name string, libraries ...chasm.Library) *Tree {
+	logger := log.NewNoopLogger()
+	registry := chasm.NewRegistry(logger)
+	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+	for _, library := range libraries {
+		require.NoError(t, registry.Register(library))
+	}
+
+	r := &Tree{T: t, State: &persistencespb.WorkflowExecutionState{}, out: out, name: name, now: Base, eventID: 5}
+	ns := namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0)
+	r.Backend = &chasm.MockNodeBackend{
+		HandleNow:                 func() time.Time { return r.now },
+		HandleGetNamespaceEntry:   func() *namespace.Namespace { return ns },
+		HandleGetCurrentVersion:   func() int64 { return 1 },
+		HandleNextTransitionCount: func() int64 { return r.transition + 1 },
+		HandleCurrentVersionedTransition: func() *persistencespb.VersionedTransition {
+			if r.transition == 0 {
+				return nil
+			}
+			return &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: r.transition}
+		},
+		HandleGetExecutionState: func() *persistencespb.WorkflowExecutionState { return r.State },
+		HandleGetWorkflowKey: func() definition.WorkflowKey {
+			return definition.NewWorkflowKey("namespace", "business", "run")
+		},
+		HandleUpdateWorkflowStateStatus: func(state enumsspb.WorkflowExecutionState, status enumspb.WorkflowExecutionStatus) (bool, error) {
+			changed := r.State.State != state || r.State.Status != status
+			r.State.State, r.State.Status = state, status
+			return changed, nil
+		},
+		HandleAddHistoryEvent: func(eventType enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent {
+			event := &historypb.HistoryEvent{
+				EventId:   r.eventID,
+				EventType: eventType,
+				EventTime: timestamppb.New(r.now),
+				Version:   1,
+			}
+			r.eventID++
+			setAttributes(event)
+			r.events = append(r.events, event)
+			return event
+		},
+		HandleGenerateEventLoadToken: func(event *historypb.HistoryEvent) ([]byte, error) {
+			return fmt.Appendf(nil, "token-%d", event.EventId), nil
+		},
+	}
+	r.Root = chasm.NewEmptyTree(registry, r.Backend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
+	return r
+}
+
+func (r *Tree) hex(message proto.Message) string {
+	data, err := proto.Marshal(message)
+	require.NoError(r.T, err)
+	return fmt.Sprintf("x%x", data)
+}
+
+func formatTime(at time.Time) string {
+	if at.IsZero() {
+		return "immediate"
+	}
+	if at.Equal(tasks.MaximumKey.FireTime) {
+		return "all"
+	}
+	return fmt.Sprint(at.UnixNano())
+}
+
+// Step runs a transaction some seconds after Base and records what it persists.
+func (r *Tree) Step(name string, seconds int, change func(chasm.MutableContext)) {
+	r.now = Base.Add(time.Duration(seconds) * time.Second)
+	change(chasm.NewMutableContext(context.Background(), r.Root))
+	mutation, err := r.Root.CloseTransaction(context.Background(), true)
+	require.NoError(r.T, err)
+	r.transition++
+
+	out := &r.out.out
+	fmt.Fprintf(out, "step %s/%s false\n", r.name, name)
+	for path, node := range mutation.UpdatedNodes {
+		fmt.Fprintf(out, "node x%x %s\n", path, r.hex(node))
+	}
+	for path := range mutation.DeletedNodes {
+		fmt.Fprintf(out, "deleted x%x\n", path)
+	}
+	for _, event := range r.events {
+		fmt.Fprintf(out, "event %s\n", r.hex(event))
+	}
+	for _, call := range r.Backend.UpdateCalls {
+		fmt.Fprintf(out, "state %d %d\n", call.State, call.Status)
+	}
+	for _, at := range r.Backend.DeletePureTaskCalls {
+		fmt.Fprintf(out, "prune %s\n", formatTime(at))
+	}
+	for category, added := range r.Backend.TasksByCategory {
+		for _, task := range added {
+			switch task := task.(type) {
+			case *tasks.ChasmTask:
+				fmt.Fprintf(out, "side %s %s x%x %s\n", category.Name(), formatTime(task.VisibilityTimestamp), task.Destination, r.hex(task.Info))
+			case *tasks.ChasmTaskPure:
+				fmt.Fprintf(out, "pure %s %d\n", formatTime(task.VisibilityTimestamp), task.ArchetypeID)
+			default:
+				require.Failf(r.T, "unexpected task", "%T", task)
+			}
+		}
+	}
+	r.events = nil
+	r.Backend.UpdateCalls = nil
+	r.Backend.DeletePureTaskCalls = nil
+	r.Backend.TasksByCategory = nil
+}
+
+// Due runs the pure tasks that are due.
+func (r *Tree) Due(seconds int) {
+	r.Step("due", seconds, func(chasm.MutableContext) {
+		require.NoError(r.T, r.Root.EachPureTask(r.now, func(handler chasm.NodePureTask, attributes chasm.TaskAttributes, task any) (bool, error) {
+			return handler.ExecutePureTask(context.Background(), attributes, task)
+		}))
+	})
+}
+
+// Terminate terminates the execution by force.
+func (r *Tree) Terminate(name string, seconds int) {
+	r.Step(name, seconds, func(chasm.MutableContext) {
+		require.NoError(r.T, r.Root.Terminate(chasm.TerminateComponentRequest{
+			Identity: "identity", Reason: "reason", RequestID: "terminate",
+		}, "test"))
+	})
+}
+
+// RetryPolicy always waits for 10 seconds.
+type RetryPolicy struct{}
+
+func (RetryPolicy) ComputeNextDelay(time.Duration, int, error) time.Duration {
+	return 10 * time.Second
+}
+
+func Payload(data string) *commonpb.Payload {
+	return &commonpb.Payload{Data: []byte(data)}
+}
+
+func Links(id string) []*commonpb.Link {
+	return []*commonpb.Link{{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: id}}}}
+}
+
+func Failure(message string) *failurepb.Failure {
+	return &failurepb.Failure{Message: message}
+}
+
+func Canceled() *failurepb.Failure {
+	return &failurepb.Failure{
+		Message:     "canceled",
+		FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}},
+	}
+}

@@ -1,0 +1,426 @@
+package chasm
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/headers"
+	"go.temporal.io/server/service/history/tasks"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
+)
+
+// The Rust test in rust/crates/temporal-chasm/src/live/tests.rs runs the same steps.
+//
+// Go visits siblings in random order, which decides the numbers of new tasks. So only one component
+// gets tasks in a transaction, apart from its descendants: the root and its visibility component.
+
+var rustBase = time.Unix(1_700_000_000, 0).UTC()
+
+// rustTree is a tree with the part of mutable state that it needs.
+type rustTree struct {
+	s          *nodeSuite
+	out        *strings.Builder
+	root       *Node
+	backend    *MockNodeBackend
+	state      *persistencespb.WorkflowExecutionState
+	version    int64
+	committed  *persistencespb.VersionedTransition
+	transition int64
+	active     bool
+}
+
+func (s *nodeSuite) newRustTree(out *strings.Builder, skip, active bool) *rustTree {
+	t := &rustTree{s: s, out: out, version: 1, active: active, state: &persistencespb.WorkflowExecutionState{}}
+	t.backend = &MockNodeBackend{
+		HandleNow:                         s.timeSource.Now,
+		HandleChasmSkipPersistenceEnabled: func() bool { return skip },
+		HandleGetCurrentVersion:           func() int64 { return t.version },
+		HandleNextTransitionCount:         func() int64 { return t.transition + 1 },
+		HandleCurrentVersionedTransition:  func() *persistencespb.VersionedTransition { return t.committed },
+		HandleGetExecutionState:           func() *persistencespb.WorkflowExecutionState { return t.state },
+		HandleGetWorkflowKey: func() definition.WorkflowKey {
+			return definition.NewWorkflowKey("namespace", "business", "run")
+		},
+		HandleUpdateWorkflowStateStatus: func(state enumsspb.WorkflowExecutionState, status enumspb.WorkflowExecutionStatus) (bool, error) {
+			changed := t.state.State != state || t.state.Status != status
+			t.state.State, t.state.Status = state, status
+			return changed, nil
+		},
+	}
+	t.root = NewEmptyTree(s.registry, t.backend, DefaultPathEncoder, s.logger, s.metricsHandler)
+	return t
+}
+
+func (t *rustTree) load(nodes map[string]*persistencespb.ChasmNode) {
+	cloned := make(map[string]*persistencespb.ChasmNode, len(nodes))
+	for path, node := range nodes {
+		cloned[path] = proto.CloneOf(node)
+	}
+	root, err := NewTreeFromDB(cloned, t.s.registry, t.backend, DefaultPathEncoder, t.s.logger, t.s.metricsHandler)
+	t.s.Require().NoError(err)
+	t.root = root
+}
+
+func (t *rustTree) hex(message proto.Message) string {
+	data, err := proto.Marshal(message)
+	t.s.Require().NoError(err)
+	return fmt.Sprintf("x%x", data)
+}
+
+func (t *rustTree) writeNodes(nodes map[string]*persistencespb.ChasmNode) {
+	for path, node := range nodes {
+		fmt.Fprintf(t.out, "node x%x %s\n", path, t.hex(node))
+	}
+}
+
+func rustTime(at time.Time) string {
+	if at.IsZero() {
+		return "immediate"
+	}
+	if at.Equal(tasks.MaximumKey.FireTime) {
+		return "all"
+	}
+	return fmt.Sprint(at.UnixNano())
+}
+
+// close writes everything that a transaction persists.
+func (t *rustTree) close() NodesMutation {
+	ctx := headers.SetPrincipal(context.Background(), &commonpb.Principal{Type: "user", Name: fmt.Sprintf("caller-%d", t.transition)})
+	mutation, err := t.root.CloseTransaction(ctx, t.active)
+	t.s.Require().NoError(err)
+	t.transition++
+	t.committed = &persistencespb.VersionedTransition{NamespaceFailoverVersion: t.version, TransitionCount: t.transition}
+
+	t.writeNodes(mutation.UpdatedNodes)
+	for path := range mutation.DeletedNodes {
+		fmt.Fprintf(t.out, "deleted x%x\n", path)
+	}
+	for _, call := range t.backend.UpdateCalls {
+		fmt.Fprintf(t.out, "state %d %d\n", call.State, call.Status)
+	}
+	for _, at := range t.backend.DeletePureTaskCalls {
+		fmt.Fprintf(t.out, "prune %s\n", rustTime(at))
+	}
+	for category, added := range t.backend.TasksByCategory {
+		for _, task := range added {
+			switch task := task.(type) {
+			case *tasks.ChasmTask:
+				fmt.Fprintf(t.out, "side %s %s x%x %s\n", category.Name(), rustTime(task.VisibilityTimestamp), task.Destination, t.hex(task.Info))
+			case *tasks.ChasmTaskPure:
+				fmt.Fprintf(t.out, "pure %s %d\n", rustTime(task.VisibilityTimestamp), task.ArchetypeID)
+			default:
+				t.s.Require().Failf("unexpected task", "%T", task)
+			}
+		}
+	}
+	t.backend.UpdateCalls = nil
+	t.backend.DeletePureTaskCalls = nil
+	t.backend.TasksByCategory = nil
+	return mutation
+}
+
+func (t *rustTree) context(intent OperationIntent) MutableContext {
+	return NewMutableContext(NewContextWithOperationIntent(context.Background(), intent), t.root)
+}
+
+func rustAt[C Component](t *rustTree, ctx MutableContext, path ...string) C {
+	component, err := t.root.Component(ctx, ComponentRef{componentPath: path})
+	t.s.Require().NoError(err)
+	return component.(C)
+}
+
+func rustData(component any) *protoMessageType {
+	switch c := component.(type) {
+	case *TestComponent:
+		return c.ComponentData
+	case *TestSubComponent1:
+		return c.SubComponent1Data
+	case *TestSubComponent11:
+		return c.SubComponent11Data
+	}
+	panic(fmt.Sprintf("unexpected component %T", component))
+}
+
+// A task is valid until the run ID of its component contains the data of the task.
+func rustValid(component any, data []byte) (bool, error) {
+	return !strings.Contains(rustData(component).RunId, string(data)), nil
+}
+
+func (s *nodeSuite) expectRustTasks() {
+	l, x := s.testLibrary, gomock.Any()
+	l.mockSideEffectTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestSideEffectTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+	l.mockDiscardableSideEffectHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, _ *TestDiscardableSideEffectTask) (bool, error) {
+			return rustValid(c, []byte("[none]"))
+		}).AnyTimes()
+	l.mockOutboundSideEffectTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, _ TestOutboundSideEffectTask) (bool, error) {
+			return rustValid(c, []byte("[none]"))
+		}).AnyTimes()
+	l.mockSingletonReplaceSideEffectTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestSingletonReplaceSideEffectTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+	l.mockSingletonIgnoreSideEffectTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestSingletonIgnoreSideEffectTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+
+	l.mockPureTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestPureTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+	l.mockPureTaskHandler.EXPECT().Execute(x, x, x, x).DoAndReturn(
+		func(ctx MutableContext, c any, _ TaskAttributes, t *TestPureTask) error {
+			rustData(c).RunId += string(t.Data)
+			if string(t.Data) == "[chain]" {
+				root := c.(*TestComponent)
+				root.SubComponents["chained"] = NewComponentField(ctx, &TestSubComponent1{
+					SubComponent1Data: &protoMessageType{CreateRequestId: "chained"},
+				})
+				ctx.AddTask(root, TaskAttributes{}, &TestPureTask{Data: []byte("[more]")})
+			}
+			return nil
+		}).AnyTimes()
+	l.mockSingletonReplacePureTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestSingletonReplacePureTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+	l.mockSingletonReplacePureTaskHandler.EXPECT().Execute(x, x, x, x).DoAndReturn(
+		func(_ MutableContext, c any, _ TaskAttributes, t *TestSingletonReplacePureTask) error {
+			rustData(c).RunId += string(t.Data)
+			return nil
+		}).AnyTimes()
+	l.mockSingletonIgnorePureTaskHandler.EXPECT().Validate(x, x, x, x).DoAndReturn(
+		func(_ Context, c any, _ TaskInvocation, t *TestSingletonIgnorePureTask) (bool, error) {
+			return rustValid(c, t.Data)
+		}).AnyTimes()
+	l.mockSingletonIgnorePureTaskHandler.EXPECT().Execute(x, x, x, x).DoAndReturn(
+		func(_ MutableContext, c any, _ TaskAttributes, t *TestSingletonIgnorePureTask) error {
+			rustData(c).RunId += string(t.Data)
+			return nil
+		}).AnyTimes()
+}
+
+func (s *nodeSuite) TestRustLiveTree() {
+	var out strings.Builder
+	for _, skip := range []bool{false, true} {
+		for _, clean := range []string{"never", "skip", "verify"} {
+			s.SetupTest()
+			s.expectRustTasks()
+			s.rustScenario(&out, skip, clean)
+		}
+	}
+	s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS")+".live-tree", []byte(out.String()), 0600))
+}
+
+func (s *nodeSuite) rustCreate(t *rustTree) {
+	ctx := t.context(OperationIntentProgress)
+	root := &TestComponent{Visibility: NewComponentField(ctx, NewVisibility(ctx))}
+	setTestComponentFields(root, t.backend)
+	s.Require().NoError(t.root.SetRootComponent(root))
+	ctx.AddTask(root, TaskAttributes{}, &TestSideEffectTask{Data: []byte("[a]")})
+	ctx.AddTask(root, TaskAttributes{ScheduledTime: rustBase.Add(60 * time.Second)}, &TestPureTask{Data: []byte("[p1]")})
+}
+
+func (s *nodeSuite) rustScenario(out *strings.Builder, skip bool, clean string) {
+	active := s.newRustTree(out, skip, true)
+	passive := s.newRustTree(out, skip, false)
+	replicated := false
+	now := rustBase
+
+	// Runs a step, and applies what it persisted to another cluster.
+	step := func(name string, change func()) {
+		now = now.Add(time.Second)
+		s.timeSource.Update(now)
+		change()
+		isClean := false
+		if clean != "never" {
+			var err error
+			isClean, err = active.root.CloseTransactionIfClean(clean == "verify")
+			s.Require().NoError(err)
+		}
+		fmt.Fprintf(out, "step %v/%s/%s %v\n", skip, clean, name, isClean)
+		if isClean && clean == "skip" {
+			return
+		}
+		mutation := active.close()
+
+		fmt.Fprintf(out, "step %v/%s/%s/passive false\n", skip, clean, name)
+		passive.version, passive.transition = active.version, active.transition-1
+		passive.state = proto.CloneOf(active.state)
+		if !replicated {
+			replicated = true
+			passive.load(mutation.UpdatedNodes)
+		} else {
+			cloned := NodesMutation{UpdatedNodes: map[string]*persistencespb.ChasmNode{}, DeletedNodes: mutation.DeletedNodes}
+			for path, node := range mutation.UpdatedNodes {
+				cloned.UpdatedNodes[path] = proto.CloneOf(node)
+			}
+			s.Require().NoError(passive.root.ApplyMutation(cloned))
+		}
+		passive.close()
+	}
+	// Changes a component. This marks it, whatever the function does.
+	root := func(change func(MutableContext, *TestComponent)) func() {
+		return func() {
+			ctx := active.context(OperationIntentProgress)
+			change(ctx, rustAt[*TestComponent](active, ctx))
+		}
+	}
+	sub1 := func(change func(MutableContext, *TestSubComponent1)) func() {
+		return func() {
+			ctx := active.context(OperationIntentProgress)
+			change(ctx, rustAt[*TestSubComponent1](active, ctx, "SubComponent1"))
+		}
+	}
+	sub11 := func(change func(MutableContext, *TestSubComponent11)) func() {
+		return func() {
+			ctx := active.context(OperationIntentProgress)
+			change(ctx, rustAt[*TestSubComponent11](active, ctx, "SubComponent1", "SubComponent11"))
+		}
+	}
+	item := func(ctx MutableContext, name string) Field[*TestSubComponent1] {
+		return NewComponentField(ctx, &TestSubComponent1{SubComponent1Data: &protoMessageType{CreateRequestId: name}})
+	}
+	at := func(seconds int) TaskAttributes {
+		return TaskAttributes{ScheduledTime: rustBase.Add(time.Duration(seconds) * time.Second)}
+	}
+
+	step("create", func() { s.rustCreate(active) })
+	step("nothing", func() {})
+	step("read root", root(func(MutableContext, *TestComponent) {}))
+	step("read child", root(func(ctx MutableContext, c *TestComponent) { c.SubComponent1.Get(ctx) }))
+	step("read child only", sub1(func(MutableContext, *TestSubComponent1) {}))
+	step("read parent", sub11(func(ctx MutableContext, c *TestSubComponent11) { c.ParentPtr.Get(ctx) }))
+	step("read data", root(func(ctx MutableContext, c *TestComponent) { c.SubData1.Get(ctx) }))
+	step("change child", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		c.SubComponent1Data.RunId = "changed"
+		ctx.AddTask(c, TaskAttributes{Destination: "destination"}, TestOutboundSideEffectTask{})
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("[r1]")})
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("[i1]")})
+		ctx.AddTask(c, at(50), &TestSingletonReplacePureTask{Data: []byte("[s1]")})
+		ctx.AddTask(c, at(40), &TestSingletonIgnorePureTask{Data: []byte("[s2]")})
+	}))
+	step("add tasks", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		ctx.AddTask(c, at(55), &TestSingletonReplaceSideEffectTask{Data: []byte("[r2]")})
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("[i2]")})
+		ctx.AddTask(c, at(30), &TestSingletonReplacePureTask{Data: []byte("[s3]")})
+		ctx.AddTask(c, at(20), &TestSingletonIgnorePureTask{Data: []byte("[s4]")})
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("changed")})
+	}))
+	step("invalidate task", sub1(func(_ MutableContext, c *TestSubComponent1) {
+		c.SubComponent1Data.RunId += "[i1]"
+	}))
+	step("change data", root(func(ctx MutableContext, c *TestComponent) {
+		c.SubComponent1.Get(ctx).SubData11.Get(ctx).RunId = "changed"
+	}))
+	step("insert items", root(func(ctx MutableContext, c *TestComponent) {
+		c.SubComponents = Map[string, *TestSubComponent1]{"a": item(ctx, "a"), "b/2": item(ctx, "b"), "c$3": item(ctx, "c")}
+		c.PendingActivities = Map[int, *TestSubComponent1]{1: item(ctx, "1"), 2: item(ctx, "2")}
+	}))
+	step("change items", root(func(ctx MutableContext, c *TestComponent) {
+		c.SubComponents["a"].Get(ctx).SubComponent1Data.RunId = "changed"
+		delete(c.SubComponents, "b/2")
+		c.SubComponents["d"] = item(ctx, "d")
+	}))
+	step("read item", root(func(ctx MutableContext, c *TestComponent) { c.SubComponents["c$3"].Get(ctx) }))
+	step("remove items", root(func(_ MutableContext, c *TestComponent) {
+		delete(c.PendingActivities, 1)
+		delete(c.PendingActivities, 2)
+	}))
+	step("add pointers", root(func(ctx MutableContext, c *TestComponent) {
+		child := c.SubComponent1.Get(ctx)
+		grandchild := child.SubComponent11.Get(ctx)
+		child.RootPointer = ComponentPointerTo(ctx, c)
+		grandchild.GrandparentPointer = ComponentPointerTo(ctx, c)
+	}))
+	step("read pointer", sub11(func(ctx MutableContext, c *TestSubComponent11) { c.GrandparentPointer.Get(ctx) }))
+	step("point to data", root(func(ctx MutableContext, c *TestComponent) {
+		c.SubData1 = DataPointerTo(ctx, c.SubComponent1.Get(ctx).SubData11.Get(ctx))
+	}))
+	step("reload", func() { active.load(active.root.Snapshot(nil).Nodes) })
+	step("change through pointer", root(func(ctx MutableContext, c *TestComponent) {
+		c.SubData1.Get(ctx).RunId += "again"
+	}))
+	step("add child", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		c.SubComponent11_2 = NewComponentField(ctx, &TestSubComponent11{SubComponent11Data: &protoMessageType{CreateRequestId: "second"}})
+	}))
+	step("add task to grandchild", func() {
+		ctx := active.context(OperationIntentProgress)
+		c := rustAt[*TestSubComponent11](active, ctx, "SubComponent1", "SubComponent11_2")
+		ctx.AddTask(c, TaskAttributes{}, &TestDiscardableSideEffectTask{})
+	})
+	step("replace child", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		c.SubComponent11 = NewComponentField(ctx, &TestSubComponent11{SubComponent11Data: &protoMessageType{CreateRequestId: "replaced"}})
+	}))
+	step("remove child", sub1(func(_ MutableContext, c *TestSubComponent1) {
+		c.SubComponent11_2 = NewEmptyField[*TestSubComponent11]()
+	}))
+	step("immediate tasks", root(func(ctx MutableContext, c *TestComponent) {
+		ctx.AddTask(c, TaskAttributes{}, &TestPureTask{Data: []byte("[chain]")})
+	}))
+	step("not due", func() { s.rustDue(active, now) })
+	step("due", func() { s.rustDue(active, rustBase.Add(45*time.Second)) })
+	step("due again", func() { s.rustDue(active, rustBase.Add(60*time.Second)) })
+	active.version = 12
+	step("failover", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		c.SubComponent1Data.RunId = "version"
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("[r3]")})
+	}))
+	step("request ID", func() { s.Require().NoError(active.root.AttachRequestID("request", 0, 0)) })
+	step("refresh", func() { s.Require().NoError(active.root.RefreshTasks()) })
+	step("add root task", root(func(ctx MutableContext, c *TestComponent) {
+		ctx.AddTask(c, at(100), &TestPureTask{Data: []byte("[p2]")})
+	}))
+	step("pause", root(func(_ MutableContext, c *TestComponent) {
+		c.ComponentData.Status = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
+	}))
+	step("change paused", sub1(func(ctx MutableContext, c *TestSubComponent1) {
+		c.SubComponent1Data.RunId = "paused"
+		ctx.AddTask(c, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("[r4]")})
+	}))
+	step("unpause", root(func(ctx MutableContext, c *TestComponent) {
+		c.ComponentData.Status = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+		ctx.AddTask(c, at(110), &TestPureTask{Data: []byte("[p3]")})
+	}))
+	step("complete", root(func(_ MutableContext, c *TestComponent) {
+		c.ComponentData.Status = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}))
+	step("change after close", func() {
+		ctx := active.context(OperationIntentObserve)
+		rustAt[*TestSubComponent1](active, ctx, "SubComponent1").SubComponent1Data.RunId = "closed"
+		rustAt[*TestComponent](active, ctx).ComponentData.RunId = "closed"
+	})
+
+	fmt.Fprintf(out, "step %v/%s/snapshot false\n", skip, clean)
+	active.writeNodes(active.root.Snapshot(nil).Nodes)
+	fmt.Fprintf(out, "step %v/%s/passive snapshot false\n", skip, clean)
+	passive.writeNodes(passive.root.Snapshot(nil).Nodes)
+
+	active = s.newRustTree(out, skip, true)
+	passive = s.newRustTree(out, skip, false)
+	replicated = false
+	step("create another", func() { s.rustCreate(active) })
+	step("terminate", func() {
+		s.Require().NoError(active.root.Terminate(TerminateComponentRequest{Reason: "reason"}, "test"))
+	})
+}
+
+func (s *nodeSuite) rustDue(t *rustTree, at time.Time) {
+	s.Require().NoError(t.root.EachPureTask(at, func(handler NodePureTask, attributes TaskAttributes, task any) (bool, error) {
+		return handler.ExecutePureTask(context.Background(), attributes, task)
+	}))
+}
