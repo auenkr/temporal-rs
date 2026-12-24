@@ -1021,3 +1021,8 @@ HTTP 51667731089, joint takeover 51667730358, direct completion
 reported the same AlreadyStarted run ID and NotFound behavior, query
 value 3, result 7 and successful replay. The forwarding and CHASM
 follow-ups remain separate from this candidate.
+
+Full CI 51667730817 passed on 36627a23, including 154 paired
+Go/candidate rows in job 159718021546. The general matrix keeps Worker
+on Go. The separate Worker workflow above covers the SDK migration.
+Forwarding CI 51667611320 passed on d306ed8b.
