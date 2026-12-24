@@ -118,7 +118,8 @@ impl Queue {
         let reader = match self.readers.entry(DEFAULT_READER_ID) {
             Entry::Occupied(reader) => reader.into_mut(),
             Entry::Vacant(entry) => {
-                let scopes = scope.into_iter().filter(|s| !s.is_empty()).collect();
+                // Like in Go, also an empty slice, which takes the first read.
+                let scopes = scope.into_iter().collect();
                 let slices = self.slices.clone();
                 entry.insert(Reader::new(DEFAULT_READER_ID, slices, scopes));
                 return;

@@ -268,8 +268,8 @@ impl Rig {
     }
 }
 
-/// Returns the sequence with the results of this implementation.
-async fn replay(name: &str, go: &str) -> String {
+/// Returns the sequence with the results of this implementation, or what differs first.
+async fn replay(go: &str) -> Result<String, String> {
     let mut lines = go.lines().peekable();
     let start = lines.next().unwrap().strip_prefix("> start ").unwrap();
     let words: Vec<_> = start.split(' ').collect();
@@ -295,10 +295,13 @@ async fn replay(name: &str, go: &str) -> String {
             writeln!(out, "{line}").unwrap();
         }
         let got: Vec<_> = got.iter().filter(|l| !l.starts_with("blob ")).collect();
-        assert_eq!(got, expected, "{name}, after:\n{out}");
+        if got != expected {
+            rig.shard.finish_stop().await;
+            return Err(format!("{out}Go: {expected:?}"));
+        }
     }
     rig.shard.finish_stop().await;
-    out
+    Ok(out)
 }
 
 #[tokio::test(start_paused = true)]
@@ -306,16 +309,23 @@ async fn replay(name: &str, go: &str) -> String {
 async fn sequences_match_go() {
     let dir = std::path::PathBuf::from(std::env::var_os("QUEUE_SEQUENCES").unwrap());
     let mut count = 0;
+    let mut different = Vec::new();
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "go") {
             continue;
         }
         let name = path.file_stem().unwrap().to_str().unwrap();
-        let out = replay(name, &fs::read_to_string(&path).unwrap()).await;
-        fs::write(path.with_extension("rust"), out).unwrap();
+        match replay(&fs::read_to_string(&path).unwrap()).await {
+            Ok(out) => fs::write(path.with_extension("rust"), out).unwrap(),
+            Err(difference) => {
+                println!("{name} differs, after:\n{difference}\n");
+                different.push(name.to_owned());
+            }
+        }
         count += 1;
     }
+    assert!(different.is_empty(), "{} differ: {different:?}", different.len());
     let expected: usize = std::env::var("QUEUE_SEQUENCE_COUNT")
         .unwrap()
         .parse()
