@@ -62,6 +62,7 @@ impl Drop for Pin {
 }
 
 pub struct Cache {
+    pub(crate) notifier: crate::events::Notifier,
     shard_id: i32,
     entries: Arc<Entries>,
 }
@@ -101,9 +102,26 @@ impl Cache {
             ..Options::default()
         };
         Self {
+            notifier: Default::default(),
             shard_id,
             entries: Arc::new(Lru::new(capacity, options)),
         }
+    }
+
+    pub(crate) async fn current_run_id(
+        &self,
+        shard: &dyn ShardContext,
+        key: WorkflowKey,
+        archetype: ArchetypeId,
+        priority: Priority,
+    ) -> Result<String> {
+        let pointer = self.acquire(key, archetype, priority).await?;
+        let id = shard
+            .get_current_execution(pointer.request.clone())
+            .await?
+            .run_id;
+        pointer.release()?;
+        Ok(id)
     }
 
     /// Resolve the current pointer under its own lock. Release it before
@@ -116,12 +134,9 @@ impl Cache {
         priority: Priority,
     ) -> Result<Lease> {
         if key.run_id.is_empty() {
-            let pointer = self.acquire(key.clone(), archetype, priority).await?;
-            key.run_id = shard
-                .get_current_execution(pointer.request.clone())
-                .await?
-                .run_id;
-            pointer.release()?;
+            key.run_id = self
+                .current_run_id(shard, key.clone(), archetype, priority)
+                .await?;
             if key.run_id.is_empty() {
                 return Err(Error::internal("current execution has no run ID"));
             }
@@ -173,6 +188,7 @@ impl Cache {
             std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
         let (archetype_id, key) = identity;
         Ok(Lease {
+            notifier: self.notifier.clone(),
             request: WorkflowKeyRequest {
                 shard_id: self.shard_id,
                 namespace_id: key.namespace_id,
@@ -192,6 +208,7 @@ impl Cache {
 /// successful release may put it back, before handing the lock to a waiter.
 #[must_use]
 pub struct Lease {
+    notifier: crate::events::Notifier,
     request: WorkflowKeyRequest,
     context: Context,
     _permit: Permit,
@@ -244,6 +261,8 @@ pub enum Write {
         check_run_already_exists: bool,
     },
     Update(UpdateWorkflowMode),
+    /// Close the locked run and install its successor under one current-run CAS.
+    ContinueAsNew(Box<MutableState>),
 }
 
 impl Lease {
@@ -289,7 +308,27 @@ impl Lease {
                     })
                     .await?
             }
-            Write::Update(mode) => {
+            update => {
+                let (mode, next, next_events) = match update {
+                    Write::Update(mode) => (mode, None, Vec::new()),
+                    Write::ContinueAsNew(mut next) => {
+                        let old = state.workflow_key();
+                        let key = next.workflow_key();
+                        if old.namespace_id != key.namespace_id
+                            || old.workflow_id != key.workflow_id
+                            || old.run_id == key.run_id
+                            || key.run_id.is_empty()
+                            || state.is_running()
+                            || !next.is_running()
+                        {
+                            return Err(Error::internal("invalid workflow continuation"));
+                        }
+                        let (snapshot, events) =
+                            next.close_transaction_as_snapshot(policy, principal)?;
+                        (UpdateWorkflowMode::UpdateCurrent, Some(snapshot), events)
+                    }
+                    Write::Create { .. } => unreachable!(),
+                };
                 let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
                 shard
                     .update_workflow_execution(UpdateWorkflowExecutionRequest {
@@ -300,8 +339,8 @@ impl Lease {
                         check_run_already_exists: false,
                         update_workflow_mutation: mutation,
                         update_workflow_events: events,
-                        new_workflow_snapshot: None,
-                        new_workflow_events: Vec::new(),
+                        new_workflow_snapshot: next,
+                        new_workflow_events: next_events,
                     })
                     .await?
                     .updated
@@ -309,6 +348,21 @@ impl Lease {
         };
         state.record_write(&written);
         effects.0.apply();
+        let workflow = state.workflow_key();
+        if self.notifier.has_subscribers(&workflow) {
+            let info = state.execution_info();
+            self.notifier.notify(crate::events::Notification {
+                workflow,
+                last_first_event_id: info.last_first_event_id,
+                last_first_event_txn_id: info.last_first_event_txn_id,
+                next_event_id: state.next_event_id(),
+                previous_started_event_id: info.last_completed_workflow_task_started_event_id,
+                workflow_state: state.execution_state().state(),
+                workflow_status: state.execution_state().status(),
+                version_histories: info.version_histories.clone(),
+                transition_history: info.transition_history.clone(),
+            });
+        }
         Ok(self)
     }
 

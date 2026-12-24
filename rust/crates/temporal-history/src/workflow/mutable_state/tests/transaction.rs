@@ -582,3 +582,5 @@ async fn only_clean_successful_leases_reuse_the_record() {
     assert!(third.release().is_err());
     assert!(acquire().await.unwrap().state().is_none());
 }
+
+mod handoff;

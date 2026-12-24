@@ -17,16 +17,20 @@ pub enum Grouper {
     Outbound,
 }
 
+/// Tasks without a destination share one group.
+pub fn outbound_group(task: &Task) -> OutboundGroup {
+    OutboundGroup {
+        task_group: task.outbound_task_group().unwrap_or_default().into(),
+        namespace_id: task.workflow_key.namespace_id.clone(),
+        destination: task.destination().unwrap_or_default().into(),
+    }
+}
+
 impl Grouper {
     pub fn key(self, task: &Task) -> GroupKey {
-        let namespace_id = task.workflow_key.namespace_id.clone();
         match self {
-            Self::Namespace => GroupKey::Namespace(namespace_id),
-            Self::Outbound => GroupKey::Outbound(OutboundGroup {
-                task_group: task.outbound_task_group().unwrap_or_default().into(),
-                namespace_id,
-                destination: task.destination().unwrap_or_default().into(),
-            }),
+            Self::Namespace => GroupKey::Namespace(task.workflow_key.namespace_id.clone()),
+            Self::Outbound => GroupKey::Outbound(outbound_group(task)),
         }
     }
 

@@ -21,12 +21,16 @@ temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-sqlparser = { path = "../temporal-sqlparser" }
+temporal-validation = { path = "../temporal-validation" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+tonic = { workspace = true }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 

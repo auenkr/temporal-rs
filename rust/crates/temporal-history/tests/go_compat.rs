@@ -324,7 +324,11 @@ fn time(nanos: i64) -> Time {
 }
 
 fn settings(case: &Case) -> Settings {
-    let mut settings = Settings::default();
+    // The reference world in evals/history explicitly disables CHASM.
+    let mut settings = Settings {
+        chasm_workflow_root_on_start: false,
+        ..Settings::default()
+    };
     for (name, &value) in &case.settings {
         let size = usize::try_from(value).unwrap();
         let flag = value != 0;

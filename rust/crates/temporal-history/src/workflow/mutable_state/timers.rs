@@ -1,7 +1,10 @@
 //! Timers of the workflow, and the tasks for the next timer that fires.
 
+use temporal_common::enums::GoEnum;
+use temporal_common::failure;
 use temporal_proto::temporal::api::command::v1::StartTimerCommandAttributes;
-use temporal_proto::temporal::api::enums::v1::TimeoutType;
+use temporal_proto::temporal::api::enums::v1::{RetryState, TimeoutType};
+use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
 use temporal_proto::temporal::api::history::v1::{
     HistoryEvent, TimerCanceledEventAttributes, TimerFiredEventAttributes,
     TimerStartedEventAttributes,
@@ -17,6 +20,9 @@ use crate::workflow::timer_sequence::{
     Timer, USER_TIMER_TASK_CREATED, activity_timers, timer_mask, user_timers,
 };
 
+/// `common.FailureReasonActivityRetryScheduleToCloseTimeout`.
+const NO_TIME_FOR_RETRY: &str = "Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying";
+
 const STARTED: &str = "add-timer-started-event";
 const FIRED: &str = "add-timer-fired-event";
 const CANCELED: &str = "add-timer-canceled-event";
@@ -26,6 +32,97 @@ fn duplicate_or_unknown(action: &str, timer_id: &str) -> Error {
 }
 
 impl MutableState {
+    /// A queue task wakes the whole timer sequence, even when the original
+    /// timer has since been canceled. SQL can truncate deadlines to milliseconds.
+    pub(crate) fn fire_due_user_timers(&mut self, fire_time: time::Time) -> Result<bool> {
+        let cutoff = self.now().max(fire_time).timestamp_millis();
+        let infos = self.pending.timers().items().values();
+        let timers = user_timers(infos.map(|info| &**info));
+        let mut fired = false;
+        for timer in timers {
+            if timer.time.timestamp_millis() > cutoff {
+                break;
+            }
+            let id = self
+                .pending
+                .timer_by_event_id(timer.event_id)
+                .ok_or_else(|| Error::internal(format!("missing timer {}", timer.event_id)))?
+                .timer_id
+                .clone();
+            self.add_timer_fired(&id)?;
+            fired = true;
+        }
+        Ok(fired)
+    }
+
+    /// Times out the attempts whose deadline has passed and retries the activities that allow it.
+    /// `timeout_type` and `event_id` are those of the timer that fired at `fire_time`, but it wakes
+    /// the whole sequence. Returns whether anything changed. Go ignores errors of a retry; here
+    /// they keep the task.
+    pub(crate) fn time_out_due_activities(
+        &mut self,
+        timeout_type: TimeoutType,
+        event_id: i64,
+        fire_time: time::Time,
+    ) -> Result<bool> {
+        let mut changed = false;
+        if timeout_type == TimeoutType::Heartbeat
+            && let Some(ai) = self.pending.activity(event_id)
+        {
+            let status = ai.timer_task_status & !timer_mask(TimeoutType::Heartbeat);
+            let expected = self.pending.heartbeat_timer(event_id);
+            if expected.is_none_or(|t| t.timestamp_millis() <= fire_time.timestamp_millis()) {
+                // This was the last heartbeat timer, so the transaction has to create the next one.
+                self.pending
+                    .set_activity_timer_status(event_id, status, None)?;
+                changed = true;
+            }
+        }
+        let cutoff = self.now().max(fire_time).timestamp_millis();
+        let infos = self.pending.activities().items().values();
+        let mut resolved = false;
+        for timer in activity_timers(infos.map(|info| &**info)) {
+            if timer.time.timestamp_millis() > cutoff {
+                break;
+            }
+            // An earlier timer may have ended the activity or its attempt.
+            let Some(ai) = self.pending.activity(timer.event_id) else {
+                continue;
+            };
+            if timer.attempt < ai.attempt {
+                continue;
+            }
+            let started_event_id = ai.started_event_id;
+            let last_heartbeat = ai.last_heartbeat_details.clone();
+            let message = format!("activity {} timeout", timer.timeout_type.go_name());
+            let mut failure = failure::timeout(message, timer.timeout_type);
+            let retry_state = self.retry_activity(timer.event_id, Some(&failure))?;
+            changed = true;
+            if retry_state == RetryState::InProgress {
+                continue;
+            }
+            if retry_state == RetryState::Timeout
+                && timer.timeout_type != TimeoutType::ScheduleToStart
+            {
+                failure = failure::timeout(NO_TIME_FOR_RETRY, TimeoutType::ScheduleToClose);
+            }
+            if let Some(FailureInfo::TimeoutFailureInfo(info)) = &mut failure.failure_info {
+                info.last_heartbeat_details = last_heartbeat;
+            }
+            self.add_activity_task_timed_out(
+                timer.event_id,
+                started_event_id,
+                failure,
+                retry_state,
+            )?;
+            resolved = true;
+        }
+        if resolved {
+            self.schedule_workflow_task()?;
+        }
+        Ok(changed)
+    }
+
     pub fn add_timer_started(
         &mut self,
         workflow_task_completed_event_id: i64,

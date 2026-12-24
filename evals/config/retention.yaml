@@ -1,0 +1,5 @@
+# Lets the scenario "retention" see the end of the retention period.
+system.namespaceMinRetentionLocal:
+  - value: 1s
+history.retentionTimerJitterDuration:
+  - value: 1s

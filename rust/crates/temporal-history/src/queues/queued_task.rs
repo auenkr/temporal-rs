@@ -214,7 +214,7 @@ impl QueuedTask {
     async fn attempt_once(&self) -> Result<(), TaskError> {
         let cause = self.progress().terminal_cause.clone();
         if let Some(cause) = cause {
-            if self.dlq_enabled() {
+            if self.dlq_enabled() || cause.is_not_ported() {
                 return self.write_to_dlq().await;
             }
             if cause.has_terminal_type() {
@@ -481,7 +481,7 @@ impl QueuedTask {
         };
         if hopeless {
             defs::TASK_CORRUPTION_COUNTER.with(&metrics).record(1);
-            if !self.dlq_enabled() {
+            if !self.dlq_enabled() && !err.is_not_ported() {
                 log!(
                     error,
                     self,

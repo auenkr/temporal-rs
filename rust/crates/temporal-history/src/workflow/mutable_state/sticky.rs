@@ -7,6 +7,7 @@ use temporal_proto::temporal::api::session::v1::{SessionInfo, WorkerSessionOptio
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::persistence::v1::{ActivityInfo, SessionState};
+use temporal_proto::temporal::server::api::taskqueue::v1::TaskSessionDirective;
 
 use super::MutableState;
 use super::versioning::RescheduleReason;
@@ -36,7 +37,7 @@ pub(super) fn speculative_schedule_to_start_timeout() -> Duration {
 }
 
 /// Whether the activity must run on the worker that the run is bound to.
-pub(super) fn is_session_activity(ai: &ActivityInfo) -> bool {
+pub(crate) fn is_session_activity(ai: &ActivityInfo) -> bool {
     ai.session_state
         .as_ref()
         .is_some_and(|session| session.placement.is_some())
@@ -191,6 +192,31 @@ impl MutableState {
     pub fn has_pending_session_activities(&self) -> bool {
         let mut activities = self.pending.activities().items().values();
         activities.any(|ai| is_session_activity(ai))
+    }
+
+    /// Where the activity is dispatched. Matching checks the worker of a session's sticky queue.
+    pub fn activity_task_queue(&self, ai: &ActivityInfo) -> TaskQueue {
+        let worker_queue = self.session_worker_queue();
+        if is_session_activity(ai) && !worker_queue.is_empty() {
+            return TaskQueue {
+                name: worker_queue.to_owned(),
+                kind: TaskQueueKind::Sticky as i32,
+                normal_name: ai.task_queue.clone(),
+            };
+        }
+        TaskQueue {
+            name: ai.task_queue.clone(),
+            kind: TaskQueueKind::Normal as i32,
+            ..Default::default()
+        }
+    }
+
+    /// Tells Matching that the task goes to the worker that the run is bound to.
+    pub fn session_directive(&self, queue: &TaskQueue) -> Option<TaskSessionDirective> {
+        let session = self.execution_info.session_state?;
+        (queue.kind() == TaskQueueKind::Sticky).then_some(TaskSessionDirective {
+            is_exclusive_worker_assigned: session.exclusive_worker,
+        })
     }
 
     /// Whether the activity can only be dispatched after the run is bound to a worker.

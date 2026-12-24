@@ -1,0 +1,176 @@
+//! Active transfer processing. A kind without code here ends in the dead letter queue.
+use std::sync::{Arc, Weak};
+
+use crate::startup::Shared;
+use async_trait::async_trait;
+use temporal_client::{HistoryClient, MatchingClient};
+use temporal_common::error::ServiceError;
+use temporal_history::engine::child::{ChildTransfer, CloseTransfer};
+use temporal_history::error::Error;
+use temporal_history::queues::{
+    Executable, ExecuteResponse, Executor, QueueEngineFactory, TaskError,
+};
+use temporal_history::shard::{EngineFactory, ShardContext};
+use temporal_history::tasks::TaskKind;
+
+use super::dispatch;
+use super::queues::Host;
+use super::schedulers::Schedulers;
+
+struct Transfer {
+    shard: Weak<dyn ShardContext>,
+    matching: Arc<dyn MatchingClient>,
+    history: Arc<dyn HistoryClient>,
+}
+
+impl Transfer {
+    async fn dispatch(&self, executable: &dyn Executable) -> Result<(), TaskError> {
+        let task = executable.task();
+        if !matches!(
+            task.kind,
+            TaskKind::Workflow { .. }
+                | TaskKind::StartChildExecution { .. }
+                | TaskKind::Activity { .. }
+                | TaskKind::CloseExecution { .. }
+                | TaskKind::CancelExecution { .. }
+                | TaskKind::SignalExecution { .. }
+                | TaskKind::DeleteExecution { .. }
+        ) {
+            return Err(Error::NotPorted("transfer task kind").into());
+        }
+        let shard = self.shard.upgrade().ok_or(TaskError::Retry)?;
+        let engine = shard.engine().await?;
+        let api = engine.workflows().ok_or(TaskError::Retry)?;
+        if matches!(task.kind, TaskKind::StartChildExecution { .. }) {
+            let next = match api.prepare_child_transfer(task).await? {
+                None => return Ok(()),
+                Some(ChildTransfer::Schedule(request)) => Some(request),
+                Some(ChildTransfer::Start(request)) => {
+                    let response = match self
+                        .history
+                        .start_workflow_execution(tonic::Request::new(*request))
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                            api.child_already_exists(task).await?;
+                            return Ok(());
+                        }
+                        Err(status) => return Err(ServiceError::from(status).into()),
+                    };
+                    api.child_started(task, response.into_inner()).await?
+                }
+            };
+            if let Some(request) = next {
+                self.history
+                    .schedule_workflow_task(tonic::Request::new(request))
+                    .await
+                    .map_err(ServiceError::from)?;
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::CancelExecution { .. }) {
+            if let Some(transfer) = api.prepare_cancel_transfer(task).await? {
+                let request = tonic::Request::new(transfer.request.clone());
+                let answer = self
+                    .history
+                    .request_cancel_workflow_execution(request)
+                    .await;
+                let answer = answer.map(drop).map_err(ServiceError::from);
+                api.finish_cancel(task, transfer, answer).await?;
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::SignalExecution { .. }) {
+            if let Some(transfer) = api.prepare_signal_transfer(task).await? {
+                let request = tonic::Request::new(transfer.request.clone());
+                let answer = self.history.signal_workflow_execution(request).await;
+                let answer = answer.map(drop).map_err(ServiceError::from);
+                if api.finish_signal(task, &transfer, answer).await? {
+                    self.history
+                        .remove_signal_mutable_state(tonic::Request::new(transfer.forget_request()))
+                        .await
+                        .map_err(ServiceError::from)?;
+                }
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::DeleteExecution { .. }) {
+            return api.delete_execution(task, true).await;
+        }
+        if let TaskKind::CloseExecution {
+            delete_after_close, ..
+        } = task.kind
+        {
+            for action in api.prepare_parent_notification(task).await? {
+                let result = match action {
+                    CloseTransfer::Notify(req) => self
+                        .history
+                        .record_child_execution_completed(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
+                    CloseTransfer::Terminate(req) => self
+                        .history
+                        .terminate_workflow_execution(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
+                    CloseTransfer::Cancel(req) => self
+                        .history
+                        .request_cancel_workflow_execution(tonic::Request::new(*req))
+                        .await
+                        .map(drop),
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(status) if status.code() == tonic::Code::NotFound => {}
+                    Err(status) => return Err(ServiceError::from(status).into()),
+                }
+            }
+            if delete_after_close {
+                return api.delete_execution(task, false).await;
+            }
+            return Ok(());
+        }
+        if matches!(task.kind, TaskKind::Activity { .. }) {
+            if let Some(request) = api.prepare_activity_transfer(task).await? {
+                dispatch::activity_task(api, self.matching.as_ref(), request).await?;
+            }
+            return Ok(());
+        }
+        if let Some(request) = api.prepare_workflow_transfer(task).await? {
+            dispatch::workflow_task(api, self.matching.as_ref(), request).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Executor for Transfer {
+    async fn execute(&self, executable: &dyn Executable) -> ExecuteResponse {
+        ExecuteResponse {
+            metric_tags: Vec::new(),
+            executed_as_active: true,
+            result: self.dispatch(executable).await,
+        }
+    }
+}
+
+/// Creates the queues of each shard. The caller starts and stops the schedulers.
+pub fn build(
+    shared: &Shared,
+    visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
+) -> Result<(Arc<Schedulers>, Arc<dyn EngineFactory>), String> {
+    let matching = shared.matching().map_err(|e| e.to_string())?;
+    let history = shared.clients.history();
+    let host = Host::new(shared)?;
+    let schedulers = host.schedulers.clone();
+    let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
+        let transfer = Arc::new(Transfer {
+            shard: Arc::downgrade(shard),
+            matching: matching.clone(),
+            history: history.clone(),
+        });
+        super::background::queues(&host, shard, transfer, matching.clone(), visibility.clone())
+    });
+    Ok((schedulers, Arc::new(factory)))
+}

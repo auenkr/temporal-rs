@@ -6,6 +6,7 @@ pub mod authorization;
 pub mod backoff;
 pub mod baggage;
 pub mod cache;
+pub mod circuit_breaker;
 pub mod clock;
 pub mod enums;
 pub mod error;

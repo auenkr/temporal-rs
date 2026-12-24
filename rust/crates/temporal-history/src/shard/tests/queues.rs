@@ -1,9 +1,9 @@
 //! A real shard, reader, executable and FIFO worker over the in-memory M3 store.
 use super::*;
-use crate::queues::testing::{Pages, constant, context, queue_dependencies};
+use crate::queues::testing::{self, Pages, constant, queue_dependencies};
 use crate::queues::{
     self as history_queues, DlqOptions, Executable, ExecuteResponse, Executor, PriorityAssigner,
-    QueueContext, QueueEngineFactory, QueueOptions, Rescheduler,
+    QueueContext, QueueEngineFactory, QueueOptions, QueueScheduler, Rescheduler,
 };
 use crate::scheduler::{FifoScheduler, Priority, Scheduler};
 
@@ -30,53 +30,85 @@ impl Executor for Attempts {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn transfer_retries_then_checkpoints_and_releases_shard() {
+mod restart;
+mod sequences;
+
+async fn queue_context(
+    services: &ShardServices,
+    executor: Arc<dyn Executor>,
+    scheduler: Arc<dyn QueueScheduler>,
+) -> Arc<QueueContext> {
     let (writer, throttle) = queue_dependencies().await;
+    Arc::new(QueueContext {
+        executor,
+        scheduler: scheduler.clone(),
+        rescheduler: Arc::new(Rescheduler::new(
+            scheduler,
+            services.time_source.clone(),
+            services.metrics.clone(),
+            throttle.clone(),
+        )),
+        priorities: PriorityAssigner::Fixed(Priority::High),
+        time: services.time_source.clone(),
+        namespaces: services.namespaces.clone(),
+        clusters: services.clusters.clone(),
+        names: Arc::new(()),
+        metrics: services.metrics.clone(),
+        throttle,
+        dlq: DlqOptions {
+            writer,
+            enabled: constant(false),
+            max_unexpected_attempts: constant(10),
+            internal_errors: constant(false),
+            rules: Default::default(),
+        },
+    })
+}
+
+fn queue_options(context: Arc<QueueContext>) -> QueueOptions {
+    QueueOptions {
+        context,
+        monitor: testing::context(Pages::new([])).monitor,
+        batch_size: 16.try_into().unwrap(),
+        max_pending: 32.try_into().unwrap(),
+        poll_interval: std::time::Duration::from_millis(10),
+        checkpoint_interval: constant(Duration::from_millis(10)),
+        checkpoint_jitter: constant(0.0),
+        max_predicate_size: constant(10 * 1024),
+        max_pending_keys: constant(10),
+        range_complete_batch_size: constant(0),
+        range_complete_timeout: constant(Duration::from_secs(5)),
+        range_complete_below_persisted_state: constant(false),
+        compact: constant(true),
+    }
+}
+
+/// Every update of the shard record is written.
+fn always_save(services: &mut ShardServices) {
+    services.config.shard_update_min_tasks_completed = Property::fixed(1);
+    services.config.shard_update_min_interval = Property::fixed(Duration::ZERO);
+    services.config.shard_first_update_interval = Property::fixed(Duration::ZERO);
+}
+
+async fn queue_host(
+    store: Arc<FakeStore>,
+    executor: Arc<dyn Executor>,
+) -> (Host, Arc<FifoScheduler<dyn Executable>>) {
     let workers = Arc::new(FifoScheduler::<dyn Executable>::new(8, Property::fixed(1)));
     workers.start();
+    let mut host = Host::with(store, always_save).await;
+    let ctx = queue_context(&host.services, executor, workers.clone()).await;
+    let services = Arc::get_mut(&mut host.services).unwrap();
+    services.engine_factory = Arc::new(QueueEngineFactory(move |_: &Arc<dyn ShardContext>| {
+        [(Category::TRANSFER, queue_options(ctx.clone()))].into()
+    }));
+    (host, workers)
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfer_retries_then_checkpoints_and_releases_shard() {
     let executor = Arc::new(Attempts::default());
-    let host = Host::with(FakeStore::new(), |services| {
-        let ctx = Arc::new(QueueContext {
-            executor: executor.clone(),
-            scheduler: workers.clone(),
-            rescheduler: Arc::new(Rescheduler::new(
-                workers.clone(),
-                services.time_source.clone(),
-                services.metrics.clone(),
-                throttle.clone(),
-            )),
-            priorities: PriorityAssigner::Fixed(Priority::High),
-            time: services.time_source.clone(),
-            namespaces: services.namespaces.clone(),
-            clusters: services.clusters.clone(),
-            names: Arc::new(()),
-            metrics: services.metrics.clone(),
-            throttle,
-            dlq: DlqOptions {
-                writer,
-                enabled: constant(false),
-                max_unexpected_attempts: constant(10),
-                internal_errors: constant(false),
-                rules: Default::default(),
-            },
-        });
-        services.engine_factory = Arc::new(QueueEngineFactory(move |_: &Arc<dyn ShardContext>| {
-            [(
-                Category::TRANSFER,
-                QueueOptions {
-                    context: ctx.clone(),
-                    monitor: context(Pages::new([])).monitor,
-                    batch_size: 16.try_into().unwrap(),
-                    max_pending: 32.try_into().unwrap(),
-                    poll_interval: std::time::Duration::from_millis(10),
-                    compact: true,
-                },
-            )]
-            .into()
-        }));
-    })
-    .await;
+    let (host, workers) = queue_host(FakeStore::new(), executor.clone()).await;
     let shard = host.start_shard("queue-owner");
     acquired(&shard).await;
     shard
@@ -92,6 +124,7 @@ async fn transfer_retries_then_checkpoints_and_releases_shard() {
             .is_some_and(|state| history_queues::convert::is_task_acked(&task, &state).unwrap())
     })
     .await;
+    assert!(host.store.keys(Category::TRANSFER).is_empty());
     assert_eq!(*lock(&executor.0), [(key, 1), (key, 2)]);
     let engine = shard.engine().await.unwrap();
     shard.finish_stop().await;
