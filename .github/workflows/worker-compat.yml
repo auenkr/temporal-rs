@@ -102,8 +102,16 @@ jobs:
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
-          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
-          grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/deployment-version' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/deployment-parent' "$RUNNER_TEMP/takeover.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 30m -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
+          for frontend in go rust; do
+            for history in go rust; do
+              for matching in go rust; do
+                grep -F -- "--- PASS: TestWorkerCLI/frontend-${frontend}_history-${history}_matching-${matching} (" "$RUNNER_TEMP/worker-cli.log"
+              done
+            done
+          done
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerServiceSchedule$' ./cmd/evals | tee "$RUNNER_TEMP/worker-schedule.log"
           grep -F -- '--- PASS: TestWorkerServiceSchedule' "$RUNNER_TEMP/worker-schedule.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestRustFrontendBatchReplay$' ./cmd/evals | tee "$RUNNER_TEMP/frontend-batch.log"

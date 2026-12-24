@@ -10,15 +10,22 @@ use std::{
     },
 };
 
+#[path = "support/matching.rs"]
+mod eval_matching;
+use eval_matching::EvalMatching;
 use prost::Message;
 use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_client::MatchingServiceClient;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, history::v1::History},
     server::api::historyservice::v1::{
-        PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
-        RequestCancelWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
-        TerminateWorkflowExecutionResponse, history_service_client::HistoryServiceClient,
-        history_service_server::HistoryService,
+        ExecuteMultiOperationRequest, ExecuteMultiOperationResponse, PollMutableStateRequest,
+        PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
+        RequestCancelWorkflowExecutionResponse, StartWorkflowExecutionRequest,
+        StartWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
+        TerminateWorkflowExecutionResponse, UpdateWorkflowExecutionRequest,
+        UpdateWorkflowExecutionResponse, execute_multi_operation_request,
+        history_service_client::HistoryServiceClient, history_service_server::HistoryService,
     },
 };
 use temporal_rpc::client::{Connection, Options, Target};
@@ -37,6 +44,47 @@ struct FlakyHistory {
 
 #[tonic::async_trait]
 impl HistoryService for FlakyHistory {
+    async fn execute_multi_operation(
+        &self,
+        mut request: Request<ExecuteMultiOperationRequest>,
+    ) -> Result<Response<ExecuteMultiOperationResponse>, Status> {
+        for op in &mut request.get_mut().operations {
+            if let Some(execute_multi_operation_request::operation::Operation::StartWorkflow(start)) =
+                &mut op.operation
+                && let Some(q) = start
+                    .start_request
+                    .as_mut()
+                    .and_then(|s| s.task_queue.as_mut())
+            {
+                q.name =
+                    env::var("TASK_QUEUE").map_err(|_| Status::internal("missing task queue"))?;
+            }
+        }
+        self.client.clone().execute_multi_operation(request).await
+    }
+    async fn update_workflow_execution(
+        &self,
+        request: Request<UpdateWorkflowExecutionRequest>,
+    ) -> Result<Response<UpdateWorkflowExecutionResponse>, Status> {
+        self.client.clone().update_workflow_execution(request).await
+    }
+    async fn start_workflow_execution(
+        &self,
+        mut request: Request<StartWorkflowExecutionRequest>,
+    ) -> Result<Response<StartWorkflowExecutionResponse>, Status> {
+        // Keep test versions on the same isolated queue as their deployment.
+        if let Some(queue) = request
+            .get_mut()
+            .start_request
+            .as_mut()
+            .and_then(|s| s.task_queue.as_mut())
+        {
+            queue.name =
+                env::var("TASK_QUEUE").map_err(|_| Status::internal("missing task queue"))?;
+        }
+        self.client.clone().start_workflow_execution(request).await
+    }
+
     async fn poll_mutable_state(
         &self,
         request: Request<PollMutableStateRequest>,
@@ -108,6 +156,19 @@ async fn main() -> anyhow::Result<()> {
         }),
         migration: None,
     };
+    temporal_worker::deployment::workflow::register_matching(
+        &mut registry,
+        Arc::new(EvalMatching(
+            MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
+        )),
+        activities.namespace_id.clone(),
+    );
+    temporal_worker::deployment::workflow::register_start(
+        &mut registry,
+        activities.history.clone(),
+        activities.namespace_id.clone(),
+        1000,
+    );
     register_activities(&mut registry, Arc::new(activities));
     let config = worker::WorkerConfig::new(
         &namespace,

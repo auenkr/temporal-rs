@@ -15,7 +15,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -125,7 +128,13 @@ type standaloneAnswer struct {
 }
 
 // standaloneAnswers sends requests that change nothing, so that both frontends must answer the same.
-func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflowservice.WorkflowServiceClient, ns string) []standaloneAnswer {
+func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflowservice.WorkflowServiceClient, ns, namespaceID string) ([]standaloneAnswer, error) {
+	conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	history := nexusoperationpb.NewNexusOperationServiceClient(conn)
 	var answers []standaloneAnswer
 	add := func(name string, resp proto.Message, err error) {
 		answers = append(answers, standaloneAnswer{name, resp, err})
@@ -198,7 +207,20 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		add("poll activity "+id, poll, err)
 	}
 	for _, id := range []string{rustOperation, "target-1", "missing", ""} {
-		describe, err := svc.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: ns, OperationId: id, IncludeInput: true, IncludeOutcome: true})
+		req := &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: ns, OperationId: id, IncludeInput: true, IncludeOutcome: true}
+		describe, err := svc.DescribeNexusOperationExecution(ctx, req)
+		if err == nil {
+			// History's approximate size can change across the swap. Check the full
+			// response against History now, then compare stable fields across reads.
+			direct, err := history.DescribeNexusOperation(ctx, &nexusoperationpb.DescribeNexusOperationRequest{NamespaceId: namespaceID, FrontendRequest: req})
+			if err != nil {
+				return nil, fmt.Errorf("describe Nexus %s via History: %w", id, err)
+			}
+			if describe.GetInfo().GetStateSizeBytes() <= 0 || !proto.Equal(describe, direct.GetFrontendResponse()) {
+				return nil, fmt.Errorf("describe Nexus %s: frontend %v, History %v", id, describe, direct.GetFrontendResponse())
+			}
+			describe.Info.StateSizeBytes = 0
+		}
 		add("describe Nexus "+id, describe, err)
 		poll, err := svc.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{Namespace: ns, OperationId: id})
 		add("poll Nexus "+id, poll, err)
@@ -284,7 +306,7 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 			add("update "+path+" "+workflow, update, err)
 		}
 	}
-	return answers
+	return answers, nil
 }
 
 // isMissingQueue recognizes the one answer of a healthy cluster that is Unavailable: history wraps every error of

@@ -7,9 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-futures = { version = "0.3", optional = true }
+futures = "0.3"
 anyhow = { workspace = true, optional = true }
 temporalio-sdk = { version = "=1.4.0", default-features = false, optional = true }
+temporalio-workflow = { version = "=1.4.0", default-features = false, optional = true }
 temporalio-sdk-core = { version = "=0.13.0", default-features = false, optional = true }
 temporalio-client = { version = "=1.4.0", default-features = false, optional = true }
 temporalio-common = { version = "=1.4.0", default-features = false, optional = true }
@@ -50,7 +51,7 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [features]
-sdk = ["dep:temporal-persistence", "dep:anyhow", "dep:futures", "dep:temporalio-sdk", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
+sdk = ["dep:temporal-persistence", "dep:anyhow", "dep:temporalio-sdk", "dep:temporalio-workflow", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
 [[example]]
 name = "drainage"
@@ -58,4 +59,8 @@ required-features = ["sdk"]
 
 [[example]]
 name = "scheduler"
+required-features = ["sdk"]
+
+[[example]]
+name = "official_sdk"
 required-features = ["sdk"]

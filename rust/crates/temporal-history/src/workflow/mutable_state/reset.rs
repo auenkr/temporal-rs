@@ -47,6 +47,43 @@ impl MutableState {
         self.execution_info.workflow_was_reset = true;
     }
 
+    /// Load legacy name-only references before applying a batch. A failed lookup must
+    /// not cause a partially applied batch to be replayed on the same mutable state.
+    pub(crate) async fn load_reset_namespaces(
+        &mut self,
+        registry: &temporal_namespace::Registry,
+        events: &[HistoryEvent],
+    ) -> Result<()> {
+        use temporal_proto::temporal::api::history::v1::history_event::Attributes::*;
+        for event in events {
+            let (name, id) = match event.attributes.as_ref() {
+                Some(WorkflowExecutionStartedEventAttributes(a)) => (
+                    &a.parent_workflow_namespace,
+                    &a.parent_workflow_namespace_id,
+                ),
+                Some(StartChildWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
+                Some(RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
+                Some(SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+                    (&a.namespace, &a.namespace_id)
+                }
+                _ => continue,
+            };
+            if name.is_empty() || !id.is_empty() {
+                continue;
+            }
+            let key = NamespaceKey::Name(name.clone());
+            if !self.namespaces.contains_key(&key) {
+                let namespace = registry.by_name(name).await?;
+                self.provide_namespace(key, Ok(namespace))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ends `StateRebuilder.Rebuild`, after the events up to `last` were applied to a new state.
     /// `transaction_id` is that of the last batch.
     pub async fn finish_replay(
@@ -70,10 +107,13 @@ impl MutableState {
         }
 
         // Only the state counts. The tasks are generated again below.
+        // Passive close clears the lookup cache. Keep the same bindings when
+        // regenerating pending child, cancellation and signal transfer tasks.
+        let replay_namespaces = std::mem::take(&mut self.namespaces);
         self.provide_own_namespace()?;
         self.close_transaction_as_snapshot(TransactionPolicy::Passive, None)?;
         self.execution_info.last_first_event_txn_id = transaction_id;
-        // The end of the transaction forgot it.
+        self.namespaces = replay_namespaces;
         self.provide_own_namespace()?;
         self.refresh_tasks(events, false).await
     }

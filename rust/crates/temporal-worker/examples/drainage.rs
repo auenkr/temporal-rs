@@ -2,10 +2,10 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     self as history, history_service_client::HistoryServiceClient,
     history_service_server::HistoryService,
 };
-use temporal_proto::temporal::server::api::matchingservice::v1::{
-    self as matching, matching_service_client::MatchingServiceClient,
-    matching_service_server::MatchingService,
-};
+#[path = "support/matching.rs"]
+mod eval_matching;
+use eval_matching::EvalMatching;
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_client::MatchingServiceClient;
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_sdk::Runtime;
 use tonic::{Request, Response, Status, transport::Channel};
@@ -40,40 +40,11 @@ impl HistoryService for EvalHistory {
     }
 }
 
-// The eval cluster runs a single Go matching process.
-struct EvalMatching(MatchingServiceClient<Channel>);
-
-#[tonic::async_trait]
-impl MatchingService for EvalMatching {
-    async fn sync_deployment_user_data(
-        &self,
-        request: Request<matching::SyncDeploymentUserDataRequest>,
-    ) -> Result<Response<matching::SyncDeploymentUserDataResponse>, Status> {
-        self.0.clone().sync_deployment_user_data(request).await
-    }
-    async fn describe_task_queue(
-        &self,
-        request: Request<matching::DescribeTaskQueueRequest>,
-    ) -> Result<Response<matching::DescribeTaskQueueResponse>, Status> {
-        self.0.clone().describe_task_queue(request).await
-    }
-
-    async fn check_task_queue_user_data_propagation(
-        &self,
-        request: Request<matching::CheckTaskQueueUserDataPropagationRequest>,
-    ) -> Result<Response<matching::CheckTaskQueueUserDataPropagationResponse>, Status> {
-        self.0
-            .clone()
-            .check_task_queue_user_data_propagation(request)
-            .await
-    }
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--schedule-handoff") {
-        use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
-        let frontend = WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?;
+        let url = Url::parse(&std::env::var("TEMPORAL_ADDRESS")?)?;
+        let frontend = Connection::connect(ConnectionOptions::new(url).build()).await?;
         return temporal_worker::reservation::handoff::manual_trigger(
             frontend,
             std::env::var("TEMPORAL_NAMESPACE")?,
@@ -110,20 +81,34 @@ async fn main() -> anyhow::Result<()> {
     let options = ClientOptions::new(namespace.clone()).build();
     let client = Client::new(connection.clone(), options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
+    // Standalone target capture only serves batch RPCs, not GetSystemInfo.
+    let frontend = match std::env::var("BATCH_FRONTEND_URL") {
+        Ok(address) => {
+            let mut options = ConnectionOptions::new(Url::parse(&address)?).build();
+            options.set_skip_get_system_info(true);
+            Connection::connect(options).await?
+        }
+        Err(std::env::VarError::NotPresent) => connection.clone(),
+        Err(e) => return Err(e.into()),
+    };
     let matching = temporal_worker::sdk::NamespaceMatching {
         max_id_length: 1000,
-        history:std::sync::Arc::new(EvalHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)),
-        max_blob_size:2*1024*1024,
-        start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
-        local_sleep:std::time::Duration::from_secs(5),
-        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("BATCH_FRONTEND_URL").or_else(|_|std::env::var("TEMPORAL_ADDRESS"))?).await?,
+        history: std::sync::Arc::new(EvalHistory(
+            HistoryServiceClient::connect("http://127.0.0.1:7234").await?,
+        )),
+        max_blob_size: 2 * 1024 * 1024,
+        start_limit: temporal_common::quotas::SimpleRateLimiter::new(30.0, 30),
+        local_sleep: std::time::Duration::from_secs(5),
+        frontend,
         batch_rps: 50.0,
         batch_concurrency: 5,
         page_size: 1000,
         name: namespace.clone(),
         id: std::env::var("TEMPORAL_NAMESPACE_ID")?,
         metrics: temporal_common::metrics::Handler::noop(),
-        service: std::sync::Arc::new(EvalMatching(MatchingServiceClient::connect("http://127.0.0.1:7235").await?)),
+        service: std::sync::Arc::new(EvalMatching(
+            MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
+        )),
     };
     let activities = temporal_worker::sdk::drainage_worker(&runtime, client, &queue, matching)?;
     let stop = tokio_util::sync::CancellationToken::new();

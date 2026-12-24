@@ -319,3 +319,85 @@ older histories, with both values of the demotion signal setting, a 100-version
 limit, five-minute refresh and three-minute grace. The version workflow receives
 no live version getter on replay. Read the recorded value. Keep the update
 context on commands inside handlers so they retain the update event group.
+
+### Nonempty deployments and production polling
+
+The deployment-version case in TestScheduleTakeover uses the Go deployment and
+version workflows with workflow version 2 and the Rust runtime on one isolated
+queue. The example redirects only the start activity's task queue. Production
+requests retain the internal per-namespace queue. The version is created by a
+History start, not a registered application poller. The test changes binary
+metadata, registers a workflow queue and ramps and promotes the version in synchronous mode,
+updates the parent summary, rejects deletion and replays closed runs on both
+sides. A summary signal must preserve the original creation request ID and
+task queue family summary. Routing uses v31 names in the memo and v32 IDs
+for the version workflow.
+
+Keep the production guard in place. In particular:
+
+- Registration with pollers, routing changes from the parent, asynchronous
+  Matching user data propagation, drainage, deletion, revival, max-version
+  eviction and controller operations still need their full Go behavior.
+- The isolated workflow records workflowVersion and getMaxVersions. Production
+  needs namespace-scoped getters, older-history coverage and the signal paths
+  for legacy and current versions. Do not treat a partial workflow as a
+  fallback for unsupported tasks on the shared queue.
+- System namespace and dedicated workers still need scanner, replication,
+  parent-close policy, migration, namespace deletion and restoration, DLQ,
+  CHASM schedule migration, callback and controller registrations. Verify
+  rolling upgrades with default and dedicated activity queues.
+- General polling remains disabled. Full matrix runs use the Go worker.
+  The isolated evals cover opt-in Rust service swaps and task queue handoffs.
+
+Both SDK and native workflow activities use the same Matching request conversion.
+Version writes use the version deployment name and include routing and revision
+upserts. Deployment writes use the outer name. Wait for the maximum returned
+user data version of each queue. Synchronous activation sends batches in sorted
+family and task-type order before applying the new routing state. The live eval
+reads the workflow queue user data back from Go Matching after Rust ramps to
+25% and Go promotes to current. It does not exercise production poller discovery.
+
+### Revision-based routing
+
+Version 2 registration with a routing config writes the root queue without
+waiting for every partition. Activation takes a snapshot of queue families
+inside the workflow lock, writes ordered batches, then checks the versions
+that changed. The version revision increases on status changes. The parent
+receives the routing config revision, which is independent. Count pending
+propagations before spawning work so automatic continuation cannot lose them.
+A forced continuation may bypass pending writes only via the explicit flag
+on current histories. Demotion into drainage, reviving and deleting a version
+and the parent routing APIs remain guarded.
+
+Job 159591712158 saw a schedule description RPC reset ten seconds after the
+sticky worker stopped. The unchanged rerun passed. Retry this read once on
+that transport reset while the test context is live. No command, workflow
+task failure, replay or state assertion is retried.
+
+### Parent routing follow-up after e289d547
+
+The isolated takeover worker uses M5's History request builders from fbb28955. A canonical deployment workflow ID can run on the takeover queue before a pinned SDK poller starts. Matching then targets the existing parent via update-with-start. Only the example History adapter redirects the child start to that queue. Registration and version sync reuse request IDs across incomplete History responses. Capture the routing timestamp and token before scheduling sync, track pending propagation before the activity can signal back, and remove the revision on failure.
+
+The deployment-parent eval requires a real poller, Matching user data, Rust ramp, Go percentage change, Rust promotion, Go final read, rejection without state mutation, and replay by both runtimes. Verification pending. Keep shared polling disabled. This subset excludes legacy routing, competing versions and missing-queue checks, demotion, unversioned ramp, allow-no-pollers creation, eviction, Bloom-filter limit handling and compute controllers.
+
+On dfcec96b, Worker components 51641986922 passed, including SDK job 159626726286 and the new deployment-parent handoff. M6 owns the History replication stream. Namespace replication in a global Worker remains separate and is not enabled by the per-namespace runtime.
+
+For the next service combination, TestWorkerCLI/rust-matching pairs Rust Frontend, Matching and Worker with Go History. The eval checks every service executable and service argument, the Rust Worker PID before and after its forced restart, task and activity identities, checkpoint recovery, dual replay and exact signal counts against the Go Worker baseline. No Go SDK worker polls this namespace. The worker-batch feature and dedicated namespace remain required.
+
+Worker components 51643580773 on b40d9ea8 passed the mixed batch cluster. Job 159632021307 observed Rust Worker 16388 then 16541 after restart and the latter as activity consumer. TestWorkerCLI/all-rust uses the identical path with Rust History as well. The Go comparison and both mixed cases remain mandatory. This only covers a dedicated batch namespace, not general system queue replacement.
+
+On 9593fabb Worker components 51645308277, SDK job 159637974170, passed with all four Rust executables. Worker 16801 crashed after two targets and 16927 recovered. This is a dedicated namespace result only.
+
+The follow-up integrates fbb28955 and pairs each of the eight Frontend/History/Matching choices with a Go control and Rust Worker candidate. CLI process checks cover each service. Go identities use the hostname and Rust identities use the original and replacement PIDs. Observe both workflow and activity queues in a second namespace after recovery to detect unintended pollers. No shared polling guards change. The full general-purpose matrix still requires a Go Worker.
+
+### Dedicated batch matrix and reset integration
+
+At 08cb8845, CI 51647769503 and Worker components 51647769358 passed. SDK job 159645971538 exercised eight Go controls and eight Rust Worker replacements. Each candidate lost its first process after two targets. The replacement completed the activity, both runtimes replayed history, and the second namespace had no workflow or activity pollers. The all-Rust case used Worker PIDs 29457 and 29594. Preserve this head and 7ce4c79b (M6 integration) when testing M2 bb41805e.
+
+For reset failure 51651897030, artifact 17795990845 recorded two repeated "workflow task command" errors immediately after deployment continuation on Rust History. At 861e37e5 that error includes UpsertWorkflowSearchAttributes. Go parent and version workflows both call getWorkflowVersion on each fresh run, so expect version markers and TemporalChangeVersion upserts even before a reactivation signal. The error alone does not identify the command. M6 c5fa2467 added upsert handling. Run 51653190163 on a8f6d783 passed the live transition with that change and a real Go Worker. Query the latest run because the signal changes INACTIVE or DRAINED to DRAINING, syncs queues and parent, and triggers continuation. This is separate from the dedicated Rust batch poller.
+
+### Official SDK boundary
+
+The optional drainage example uses temporalio-client and temporalio-sdk 1.4.0 for its namespace client, visibility count, activity macros, worker lifecycle and heartbeats. Reservation workflow activations and history replay use temporalio-sdk-core 0.13.0. The batch activity uses the official connection's WorkflowService for counts, pages, mutations, workflow history and resets. Decode the public batch request once from the server envelope. Reuse the existing connection except when the standalone capture test supplies BATCH_FRONTEND_URL. That recorder only accepts target methods, so skip capability discovery on that connection. The single-task handoff uses the same official service for poll, target start and completion. Its Go command markers and internal state still use server bindings.
+
+The server process has a different role. Namespace membership, shard routing, History multi-operation, Matching user-data propagation and admin requests are private server APIs. The official public SDK has no equivalents for those requests. Public task polling exists, but the high-level SDK does not expose Go command event IDs, local activity markers or the server's internal update sequencing. Keep the compatibility runtime, injected service clients and ownership/queue guards. No endpoint changes. The separate official application example is owned by M4.

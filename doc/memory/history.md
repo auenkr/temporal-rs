@@ -944,8 +944,27 @@ request IDs, missing machines and invalid transitions produce no event. Other
 errors abort reset. The reset_nexus comparison forks a Go history between the
 operation start and timeout and checks the timeout attributes after Go takeover.
 
-Remaining gaps include Matching checks for pinned or targeted overrides, time
-skipping, very old name-only child namespaces and CHASM update callbacks.
+Legacy name-only references are loaded from the namespace registry before
+applying each reset batch. Only resolve a nonempty name with an absent ID.
+Go's mutable state rebuilder fills in the parent ID at workflow start. Its task
+generator resolves child, external signal and cancellation targets by name.
+Keep those bindings across passive close, which otherwise clears the cache
+before task regeneration. Propagate lookup errors before applying the batch.
+
+The reset_legacy comparison uses Go to create a completed parent and a failed
+child. In the disposable PostgreSQL database it removes the namespace IDs
+from the child's start and the parent's initiation in their original batches.
+It restarts History, resets both workflows and verifies the parent ID,
+namespace ID and workflow result after Go takeover. Control 51642263652
+on 1a4f4202 plus the fixture failed at 18:25:59.814 UTC on 2026-12-24.
+Go Frontend masked Rust History's missing namespace lookup as Internal
+(hash 567fc8f0). Run 51642254060 passed all eight combinations with the fix.
+Run 51644181591 adds a missing parent namespace and checks NamespaceNotFound
+and the unchanged current run after Go takeover in all eight combinations.
+The separate reset_refreshes_name_only_transfers_with_the_resolved_namespace
+test checks the target IDs of pending transfers after passive close.
+
+Remaining gaps include time skipping and CHASM update callbacks.
 The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
@@ -1098,3 +1117,145 @@ runs passed on that exact merge: callback_handoff 51595137451, callback_retry
 reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
 suite timing note in chasm.md. The additional RPCs and search upsert command
 stay on wip/m6-live-followup for separate integration.
+
+### Reset version override membership
+
+Go resetworkflow/api.go checks each operation against the base execution's normal
+workflow queue before acquiring the current run or forking. History owns the decision.
+Matching owns the queue's deployment data. ResetVersions uses the existing worker
+versioning checker, including the GetTaskQueueUserData fallback for older Matching
+hosts. The host cache stores positive and negative answers for at least one second
+(history/fx.go). A v0.30 deployment bypasses membership, while a v0.31 pinned string,
+a pinned override or a one-time target must be present. A missing version returns
+FailedPrecondition. After persistence, potentially inactive versions receive the
+best-effort reactivate-version signal with the same revision-based UUID as Go.
+
+The reset_overrides scenario registers an activity-only build and a draining workflow
+build through Matching. For both pinned and one-time overrides it checks the exact
+rejection and unchanged current run, then the accepted update event and persisted
+override after Go History takes over. It does not exercise delivery to a versioned
+worker, the independent running-workflow options RPC, or inactive-version reactivation.
+
+The reset_reactivation comparison adds a passive recipient at the deployment
+workflow ID. After Go takeover it checks the signal name, identity, empty
+payload and deterministic request IDs for pinned revision 17 and one-time
+revision 18. Draining, duplicate and older revisions must add no signals.
+M4 verified this fixture in 51649560571. A passive recipient cannot show
+whether a deployment worker moves the version from INACTIVE to DRAINING.
+
+### HistoryV2 stream receiver and takeover fixture
+
+The receiver opens a remote Admin stream for each owned shard and enabled peer
+with the same shard count. Client metadata identifies the receiving cluster
+and server metadata identifies the sender. Go starts a new reader at the queue
+end. Wait for a fresh acknowledgement from all four shards before starting a
+workflow, including after changing frontends. The receiver advertises the next
+task ID only after all events in the frame commit through passive transactions.
+Tiered streams require both lane positions and advertise their minimum.
+
+In namespace-smoke global_restore, receiver uses Go History on active and Rust
+History on standby. receiver-reverse swaps those roles and tests failback from
+version 2 to 11. Both use Go as the stream sender and disable transition history
+for the event-based path. The Go control keeps default settings. Check local
+reads with xdc-redirection disabled. A successful forwarded request alone does
+not establish replication. Compare open histories before promotion and close the
+same run on the new owner. The forward case also compares five completed events
+and directly checks the standby History service's execution, next event ID,
+status and version history.
+
+Scope is contiguous HistoryV2 batches on the active version. Unsupported frames
+stop the stream without acknowledging the failed batch. State-based replication,
+new runs, reset bases, general branch reconciliation, partial overlaps, backfill,
+isolated lanes and unequal shard counts remain open.
+A blocked frame can delay later workflows on its shard. Namespace replication
+still needs the Go Worker.
+
+### Single-lane HistoryV2 sender
+
+Receiver verification at df86b3b9 passed all six namespace-smoke cases in
+51645226506. Both frontend stacks replicated a Go start to Rust before promotion
+and terminated that same execution on the promoted Rust owner at versions 2
+and 11 in the two physical directions.
+
+For the outbound path, sender runs Rust History on active with Go History on
+standby. sender-rust runs Rust History on both clusters. Both retain Go Workers
+for namespace replication. Rust History now reads history.enableTransitionHistory
+from namespace dynamic config. The event comparison opts out explicitly on both
+clusters. The normal default is true and state-based tasks are unsupported.
+
+The server reads committed replication queue tasks below the shard's exclusive
+high read watermark. On first connection it starts at that watermark, like Go.
+Reconnections use the peer's replication reader ID and saved inclusive minimum.
+The sender checks task range and version against the current branch and every
+event, forwarding original persisted blobs to preserve unknown fields.
+GetReplicationStatus reports the largest notified replication ID and timestamp
+with the immediate queue fallback before the first notification. The reader
+scope stores the next ID, while status reports that ID minus one. Shard writes
+are throttled, so repeated idle acknowledgements also update the checkpoint.
+Unsupported task kinds stop delivery before advancing through the task.
+
+The live comparisons check all four reader positions before the start and again
+after exact history and mutable-state equality. The new owner must terminate the
+original run after failover. The sender supports one lane and equal shard counts.
+Tiered sending, administrative backfill, replication queue cleanup, state-based
+tasks, reset branches, continue-as-new and activity-only sync remain unverified
+or unsupported. A stream failure can block other workflows on the same shard.
+
+Idle acknowledgement semantics from 51647345389: Go-to-Go and Rust-to-Go both
+stored all five events and then timed out waiting for a new timestamp on every
+shard. Go executable_task_tracker.go TrackTasks discards frames whose exclusive
+watermark is equal to or below the previous one. An idle heartbeat therefore
+does not refresh that timestamp. Require timestamps since stream establishment
+on all four shards, snapshot each current maximum task ID and require every
+acknowledgement to reach its target. After the write require an advancing shard
+to acknowledge since the write began. The exact local history and mutable-state
+checks remain independent of this queue progress check.
+
+Actions 51648504180 at 5bcfd028 passed all eight global_restore jobs. Rust-to-Go
+and Rust-to-Rust each passed twice, through Go and then Rust Frontends, alongside
+the Go control. Both verified all four acknowledgement targets, exact local
+five-event history, the completed execution and version history, and termination
+of the original open run at version 2 after takeover. These sender cases used
+history.enableTransitionHistory=false. No state-based parity is implied.
+
+In 51655651827 the two Rust History services had already matched the stored
+events and passed version-2 takeover. During failback the old History owner
+correctly rejected a local signal and the new one returned NotFound, yet Go
+Frontend still returned NamespaceNotActive for the next forwarded start.
+Probe the same nonexistent run through the old Frontend with redirection enabled
+and wait for the new owner's NotFound before issuing the start. Keep checking
+the actual five events at the expected failover version.
+
+### Immediate failback and higher-version branch recovery
+
+Both attempts of 51663090849 stalled after failback, on shard 1 then shard 2.
+Artifact review 51666017122 found the first conflicts before the Frontend
+replacement. Immediate failback alone is timing-sensitive. The paired probe
+51665945427 passed eight times per implementation. Waiting for the termination
+to arrive before failback can mask a different execution's competing history.
+
+In 51667069231 the reverse Go Frontend was paused for five seconds while
+History remained available. All-Go converged in three trials. Rust stopped at
+ack 1048666 on shard 1 (target 1048689) for 180 seconds. Both cells contained
+the original termination but the unrelated workflow never arrived. Pinning
+the competing workflow to shard 1 in 51668582122 identified the fork. Both
+copies shared events 1–3 through WorkflowTaskStarted at version 2. Rust had
+WorkflowTaskCompleted and WorkflowExecutionCompleted at version 2. Go emitted
+WorkflowTaskFailed (FailoverCloseCommand) and WorkflowTaskScheduled at version
+11. Go ndc/conflict_resolver.go rebuilds the higher-version branch.
+
+The receiver now checks the common ancestor, the displaced suffix and the
+stored prefix. It forks the existing tree at the first incoming node, rebuilds
+from the shared events, retains the old version history, and applies the
+winning events in a passive conditional conflict-resolution write. Reader
+progress still waits for the write. This handles task outcomes and workflow
+closes with no inputs to reapply. Conflicts with buffered events, signals,
+updates or other reapplication needs, missing ancestors, reset bases and
+state-based histories still stop the stream without advancing the reader.
+
+The fork-go and fork-receiver jobs pin both sides at the started task before
+suspending the reverse Frontend. They compare all pages of the winning history,
+the original termination and unrelated same-shard work, check both reader
+positions and read the retained five-event completion directly from PostgreSQL.
+A fork may return an ancestor alone on the first page even for a short run.
+The ordinary receiver case still fails back immediately without a drain barrier.

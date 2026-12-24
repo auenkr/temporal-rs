@@ -15,26 +15,43 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func TestWorkerCLI(t *testing.T) {
-	// Separate clusters. No Go SDK worker polls any queue in this test.
-	want := runBatchCLI(t, cluster.Go)
-	got := runBatchCLI(t, cluster.Rust)
-	if !slices.Equal(got, want) {
-		t.Fatalf("per-target signal counts: Go %v Rust %v", want, got)
+	// Each pair has the same Frontend, History and Matching implementations.
+	// No SDK worker polls these queues. Only the Rust candidate is crashed.
+	for _, frontend := range []string{cluster.Go, cluster.Rust} {
+		for _, history := range []string{cluster.Go, cluster.Rust} {
+			for _, matching := range []string{cluster.Go, cluster.Rust} {
+				name := fmt.Sprintf("frontend-%s_history-%s_matching-%s", frontend, history, matching)
+				t.Run(name, func(t *testing.T) {
+					want := runBatchCLI(t, cluster.Go, frontend, history, matching)
+					got := runBatchCLI(t, cluster.Rust, frontend, history, matching)
+					if !slices.Equal(got, want) {
+						t.Fatalf("per-target signal counts: Go %v Rust %v", want, got)
+					}
+				})
+			}
+		}
 	}
 }
 
 func workerProcess(t *testing.T, c *cluster.Cluster, binary string) int {
 	t.Helper()
-	pid := c.PIDs()["worker"]
+	return serviceProcess(t, c, "worker", binary)
+}
+
+func serviceProcess(t *testing.T, c *cluster.Cluster, service, binary string) int {
+	t.Helper()
+	pid := c.PIDs()[service]
 	exe, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		t.Fatal(err)
@@ -50,14 +67,14 @@ func workerProcess(t *testing.T, c *cluster.Cluster, binary string) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(cmd), "start\x00--service\x00worker\x00") {
-		t.Fatalf("unexpected worker command %q", cmd)
+	if !strings.Contains(string(cmd), "start\x00--service\x00"+service+"\x00") {
+		t.Fatalf("unexpected %s command %q", service, cmd)
 	}
-	t.Logf("worker PID %d runs %q", pid, cmd)
+	t.Logf("%s PID %d runs %q", service, pid, cmd)
 	return pid
 }
 
-func runBatchCLI(t *testing.T, impl string) []int {
+func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	namespace := "evals-" + uuid.NewString()
@@ -68,12 +85,15 @@ func runBatchCLI(t *testing.T, impl string) []int {
 	serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace,
 		"TEMPORAL_WORKER_FRONTEND_URL=http://"+cluster.FrontendAddress, "TEMPORAL_WORKER_BATCH_PAGE_SIZE=2")
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
-	services := map[string]string{"frontend": cluster.Rust, "history": cluster.Go, "matching": cluster.Go, "worker": impl}
+	services := map[string]string{"frontend": frontend, "history": history, "matching": matching, "worker": impl}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: services, Env: serverEnv, LogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Kill()
+	for _, service := range []string{"frontend", "matching", "history"} {
+		serviceProcess(t, c, service, binaries[services[service]])
+	}
 	pid := workerProcess(t, c, binaries[impl])
 	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
 	if err != nil {
@@ -99,6 +119,19 @@ func runBatchCLI(t *testing.T, impl string) []int {
 		_, err := cli.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: namespace})
 		return err == nil
 	})
+	// This namespace is active for the entire job but excluded from Rust polling.
+	other := namespace + "-excluded"
+	if impl == cluster.Rust {
+		if _, err := svc.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+			Namespace: other, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wait("excluded namespace", func() bool {
+			_, err := svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: other})
+			return err == nil
+		})
+	}
 	// A partial final page avoids a backend-specific empty terminal page.
 	const count = 15
 	var targets []client.WorkflowRun
@@ -129,6 +162,13 @@ func runBatchCLI(t *testing.T, impl string) []int {
 		t.Fatal(err)
 	}
 	first := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, namespace)
+	if impl == cluster.Go {
+		host, err := os.Hostname()
+		if err != nil {
+			t.Fatal(err)
+		}
+		first = "temporal-system@" + host + "@" + namespace
+	}
 	last := first
 	if impl == cluster.Rust {
 		wait("durable partial batch page", func() bool {
@@ -208,8 +248,26 @@ func runBatchCLI(t *testing.T, impl string) []int {
 	if len(workflowIdentities) < 2 || activityIdentity == "" {
 		t.Fatal("missing worker identities")
 	}
-	if impl == cluster.Rust && (workflowIdentities[0] != first || workflowIdentities[len(workflowIdentities)-1] != last || activityIdentity != last) {
+	if workflowIdentities[0] != first || workflowIdentities[len(workflowIdentities)-1] != last || activityIdentity != last {
 		t.Fatal("unexpected batch consumer")
+	}
+	for _, identity := range workflowIdentities {
+		if identity != first && identity != last {
+			t.Fatalf("unexpected workflow consumer %q", identity)
+		}
+	}
+	if impl == cluster.Rust {
+		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+				Namespace: other, TaskQueue: &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue}, TaskQueueType: kind,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(response.Pollers) != 0 {
+				t.Fatalf("excluded namespace has %s pollers: %v", kind, response.Pollers)
+			}
+		}
 	}
 	replayHistory(t, ctx, full, impl)
 	out := make([]int, count)

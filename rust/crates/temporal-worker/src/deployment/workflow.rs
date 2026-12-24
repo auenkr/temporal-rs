@@ -1,6 +1,14 @@
 //! Deployment lifecycle for the isolated interoperability worker. Do not register on the shared
 //! queue until version registration, routing and propagation are implemented.
 
+mod activities;
+mod creation;
+mod parent;
+pub(crate) mod propagation;
+pub use propagation::register_matching;
+mod version;
+pub use creation::register_start;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -13,9 +21,10 @@ use temporal_proto::temporal::{
     },
     server::api::deployment::v1::{
         CreateRequestIdQueryResponse, CreateWorkerDeploymentArgs, CreateWorkerDeploymentResponse,
-        ForceCanDeploymentSignalArgs, QueryDescribeWorkerDeploymentResponse,
-        SetManagerIdentityArgs, SetManagerIdentityResponse, WorkerDeploymentLocalState,
-        WorkerDeploymentWorkflowArgs, WorkerDeploymentWorkflowMemo,
+        ForceCanDeploymentSignalArgs, PropagationCompletionInfo,
+        QueryDescribeWorkerDeploymentResponse, SetManagerIdentityArgs, SetManagerIdentityResponse,
+        WorkerDeploymentLocalState, WorkerDeploymentVersionSummary, WorkerDeploymentWorkflowArgs,
+        WorkerDeploymentWorkflowMemo,
     },
 };
 use temporal_workflow::{Context, ContinueAsNew, Error, Exit, Registry, WorkflowResult, value};
@@ -26,6 +35,9 @@ const DELETED: &str = "worker deployment deleted";
 const EXISTS: &str = "worker deployment already exists";
 
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
+    registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
+        version::run(ctx, input, version)
+    });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| run(ctx, input, version));
 }
 
@@ -49,8 +61,10 @@ fn token(ctx: &Context) -> Bytes {
 
 #[derive(Default)]
 struct State {
+    lock: temporal_workflow::Lock,
     data: WorkerDeploymentLocalState,
     dirty: bool,
+    revision: i64,
     deleted: bool,
 }
 
@@ -116,19 +130,18 @@ fn queries(ctx: &Context, state: &Shared) {
     });
 }
 
-// These handlers do no asynchronous work, so the workflow dispatcher cannot interleave mutations.
-async fn updates(ctx: &Context, state: &Shared) {
+async fn updates(ctx: &Context, state: &Shared, name: &str) {
     let check = state.clone();
     let apply = state.clone();
     ctx.set_update_handler(
         "create-deployment",
         decode,
         move |args| read(&check).create(args),
-        move |_, args| {
+        move |ctx, args| {
             let apply = apply.clone();
             async move {
-                let mut state = read(&apply);
-                state.dirty = true;
+                let _guard = acquire(&ctx, &apply).await?;
+                let state = read(&apply);
                 state.create(&args)?;
                 Ok(Some(encode(&CreateWorkerDeploymentResponse {
                     conflict_token: state.data.conflict_token.clone(),
@@ -137,6 +150,8 @@ async fn updates(ctx: &Context, state: &Shared) {
         },
     )
     .await;
+    creation::install(ctx, state, name).await;
+    parent::install(ctx, state, name).await;
 
     let check = state.clone();
     let apply = state.clone();
@@ -155,8 +170,8 @@ async fn updates(ctx: &Context, state: &Shared) {
                     ));
                 }
                 let next = token(&ctx);
+                let _guard = acquire(&ctx, &apply).await?;
                 let mut state = read(&apply);
-                state.dirty = true;
                 state.manager(&args)?;
                 let previous =
                     std::mem::replace(&mut state.data.manager_identity, args.manager_identity);
@@ -186,11 +201,11 @@ async fn updates(ctx: &Context, state: &Shared) {
             }
             Ok(())
         },
-        move |_, ()| {
+        move |ctx, ()| {
             let apply = apply.clone();
             async move {
+                let _guard = acquire(&ctx, &apply).await?;
                 let mut state = read(&apply);
-                state.dirty = true;
                 state.deleted = state.data.versions.is_empty();
                 Ok(None)
             }
@@ -203,30 +218,10 @@ async fn updates(ctx: &Context, state: &Shared) {
 async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
-    if ctx.get_version("workflowVersionAdded", -1, 0) >= 0 {
-        ctx.mutable_side_effect(
-            "workflowVersion",
-            version,
-            |v| value::single(value::json(v)),
-            |old, new| {
-                value::from_json::<i64>(value::first(Some(old)))
-                    .ok()
-                    .as_ref()
-                    == Some(new)
-            },
-        );
-    }
+    let revision = workflow_version(&ctx, version);
     let mut data = args.state.take().unwrap_or_default();
     if data.create_time.is_none() || data.routing_config.is_none() || data.conflict_token.is_empty()
     {
-        if !data.versions.is_empty() {
-            return Err(Error::application(
-                "versioned deployment memo is not implemented",
-                "Unimplemented",
-                true,
-            )
-            .into());
-        }
         data.create_time
             .get_or_insert_with(|| to_proto_timestamp(ctx.now()));
         data.routing_config.get_or_insert_with(|| RoutingConfig {
@@ -236,37 +231,66 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
         if data.conflict_token.is_empty() {
             data.conflict_token = token(&ctx);
         }
-        let memo = WorkerDeploymentWorkflowMemo {
-            deployment_name: args.deployment_name.clone(),
-            create_time: data.create_time,
-            routing_config: data.routing_config.clone(),
-            ..Default::default()
-        };
-        ctx.upsert_memo(Memo {
-            fields: [("WorkerDeploymentMemo".to_owned(), value::message(&memo))].into(),
-        });
+        creation::memo(&ctx, &args.deployment_name, &data);
     }
     let state = Arc::new(Mutex::new(State {
         data,
+        revision,
         ..Default::default()
     }));
     queries(&ctx, &state);
-    updates(&ctx, &state).await;
+    updates(&ctx, &state, &args.deployment_name).await;
     ctx.get_version("deployment-inline-signals", -1, 0);
     let force = ctx.signal_channel(
         "force-continue-as-new",
         decode::<ForceCanDeploymentSignalArgs>,
     );
-    ctx.wait_until(|| {
-        let finished = ctx.all_handlers_finished();
-        let suggested = ctx.info().continue_as_new_suggested;
-        let forced = !force.is_empty();
-        let state = read(&state);
-        state.deleted || (finished && (state.dirty || suggested || forced))
-    })
-    .await?;
-    if read(&state).deleted {
-        return Ok(None);
+    let summaries = ctx.signal_channel(
+        "sync-version-summary",
+        decode::<WorkerDeploymentVersionSummary>,
+    );
+    let propagated =
+        ctx.signal_channel("propagation-complete", decode::<PropagationCompletionInfo>);
+    loop {
+        ctx.wait_until(|| {
+            let finished = ctx.all_handlers_finished();
+            let suggested = ctx.info().continue_as_new_suggested;
+            let pending = !summaries.is_empty() || !propagated.is_empty();
+            let forced = !force.is_empty();
+            let state = read(&state);
+            state.deleted || pending || (finished && (state.dirty || suggested || forced))
+        })
+        .await?;
+        if read(&state).deleted {
+            return Ok(None);
+        }
+        if let Some(mut summary) = summaries.try_receive() {
+            let mut state = read(&state);
+            state.dirty = true;
+            if let Some(existing) = state.data.versions.get_mut(&summary.version) {
+                summary.create_request_id = existing.create_request_id.clone();
+                summary.task_queue_family_summary = existing.task_queue_family_summary.clone();
+                *existing = summary;
+                if ctx.get_version("update-memo-with-summary", -1, 0) >= 0 {
+                    creation::memo(&ctx, &args.deployment_name, &state.data);
+                }
+            }
+            continue;
+        }
+        if let Some(done) = propagated.try_receive() {
+            let mut state = read(&state);
+            state.dirty = true;
+            let pending = &mut state.data.propagating_revisions;
+            if let Some(revs) = pending.get_mut(&done.build_id) {
+                revs.revision_numbers
+                    .retain(|rev| *rev != done.revision_number);
+                if revs.revision_numbers.is_empty() {
+                    pending.remove(&done.build_id);
+                }
+            }
+            continue;
+        }
+        break;
     }
     args.state = Some(read(&state).data.clone());
     while let Some(signal) = force.try_receive() {
@@ -279,4 +303,44 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
         input: Some(encode(&args)),
         ..Default::default()
     })))
+}
+
+// Like the deferred setStateChanged and Unlock in Go, including on an activity error.
+struct Guard(Shared);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let mut state = read(&self.0);
+        state.dirty = true;
+        state.lock.unlock();
+    }
+}
+
+async fn acquire(ctx: &Context, state: &Shared) -> Result<Guard, Error> {
+    let lock = read(state).lock.clone();
+    lock.lock(ctx).await?;
+    Ok(Guard(state.clone()))
+}
+
+fn recorded(ctx: &Context, id: &str, get: fn() -> i64) -> i64 {
+    let result = ctx.mutable_side_effect(
+        id,
+        get,
+        |v| value::single(value::json(v)),
+        |old, new| {
+            value::from_json::<i64>(value::first(Some(old)))
+                .ok()
+                .as_ref()
+                == Some(new)
+        },
+    );
+    value::from_json(value::first(Some(&result))).unwrap_or_default()
+}
+
+fn workflow_version(ctx: &Context, get: fn() -> i64) -> i64 {
+    if ctx.get_version("workflowVersionAdded", -1, 0) >= 0 {
+        recorded(ctx, "workflowVersion", get)
+    } else {
+        0
+    }
 }

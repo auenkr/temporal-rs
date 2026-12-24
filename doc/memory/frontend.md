@@ -907,3 +907,71 @@ restore and stream checks above.
 Full CI passed at ad14473a in 51627923741 and at 6e49be0b in 51629743608.
 The latter has the same Rust code as the final four-way namespace run.
 Only the comparison harness and these notes changed afterward.
+
+### Incoming Nexus HTTP
+
+Branch wip/m5-nexus-http starts at c5fa2467. Run namespace-smoke.yml on
+the branch. Go Frontend prepares real operations with Go History and
+captures the Temporal-Callback-Token. Rust Frontend takes over the same
+databases. The control branch wip/m5-nexus-control stops before takeover.
+Control 51658589947 verified both callback errors and the worker protocol.
+
+Dispatch prefixes are /namespaces/{namespace}/task-queues/{queue}/nexus-services/
+and /nexus/endpoints/{id}/services/. Split before unescaping so a queue
+containing a slash stays one parameter. Resolve worker endpoints only.
+The HTTP path shares Frontend authorization, namespace checks, concurrency
+and quota budgets. Preserve the client-facing Nexus failure envelope.
+Worker failures use Temporal-Nexus-Failure-Source and may carry Temporal
+failure details. An async success emits token before state. Synchronous
+success returns content bytes and headers from the shared payload codec.
+
+Completion paths are /nexus/callback and /namespaces/{namespace}/nexus/callback.
+The HSM token identifies the namespace even when the path omits it.
+Reject a mismatched namespace before processing the outcome. A completed
+operation's duplicate must expose the NotFound message from History,
+including the stale state-machine path. The frontend must not invent that
+path. In 51659795693 the Go and Rust status codes agreed, but a generic
+History message broke parity. M1 addressed the message in 3184f1be.
+
+Use wip/m5-nexus-integration with nexus_history=true to replace History
+and Frontend together. A serving health check can precede membership
+bootstrap. In 51659061919 dispatch failed with no History hosts. Probe
+a read of the pending run before the first completion. Do not automatically
+retry the write, since that could mask incorrect duplicate handling.
+
+An unrelated standalone describe can observe Go History's approximate
+CHASM state size changing after termination. In 51659786716 the same
+run reported 700 and then 724 bytes. Waiting for visibility did not fix
+this in 51661532646, and 51661724541 saw 694 then 717. At each read,
+require a positive size and compare the entire successful response with
+the live NexusOperationService on History. Only after that check, clear
+the estimate for the comparison across the swap. Preserve the long poll
+token, all stable fields and exact gRPC errors.
+
+Go control 51661028790 exercised typed protobuf and unknown content,
+worker retry overrides and failed and canceled HTTP 424 outcomes. Both
+frontends agreed on the dispatch cases in 51661724541 before the separate
+size assertion failed. Run 51660546300 on 6e07277f verified success,
+failure, cancellation and duplicate callbacks with Rust History. Go still
+schedules the initial operation. Rust History does not yet handle the
+ScheduleNexusOperation workflow command on this base.
+
+The HTTP fixture covers HSM completion. CHASM completion, forwarding to
+another active cluster, TLS and exhaustive request timeout, link and
+failure negotiation tests remain open. Use M4's official_sdk scenario
+for Rust application interop on the existing gRPC listener. The Nexus
+HTTP probes are raw protocol comparisons and require no SDK changes.
+
+Actions 51662509325 passed on dda055b9 with both live History checks,
+all ten dispatch cases, callback outcomes and the Go → Rust → Go swap.
+Actions 51662568894 passed on 7fb15879 with M1 c06edbb7 and Rust History
+taking over pending callbacks. The Rust code on dda055b9 is identical
+to fb991cad, which passed the check job of 51662366066.
+
+Official Rust SDK 1.4.0 passed with the Nexus Frontend changes on
+wip/m5-nexus-sdk at 546f64a3 in 51662621709. This combines dda055b9
+with M4 3d10e1f8. Only Frontend changed between the two runs on the
+existing gRPC address. Duplicate start preserved the run ID, missing
+query returned NotFound, query returned 3, result was 7 and replay
+passed. M4 also passed 51662461112 independently. No server correction
+was indicated by these cases. This does not test Nexus over the SDK.

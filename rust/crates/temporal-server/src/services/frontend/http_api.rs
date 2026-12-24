@@ -1,4 +1,5 @@
 //! In-process HTTP bindings for public protobuf methods. All requests pass through the gRPC chain.
+mod nexus;
 mod payloads;
 use crate::startup::Shared;
 use axum::{
@@ -34,6 +35,7 @@ pub(super) struct Server {
 }
 
 struct Gateway {
+    chain: Arc<temporal_frontend::chain::Chain>,
     pool: DescriptorPool,
     bindings: Vec<Binding>,
     routes: Routes,
@@ -117,7 +119,12 @@ fn bindings() -> Result<(DescriptorPool, Vec<Binding>), String> {
 }
 
 impl Server {
-    pub(super) async fn start(&self, shared: &Shared, routes: Routes) -> Result<(), String> {
+    pub(super) async fn start(
+        &self,
+        shared: &Shared,
+        routes: Routes,
+        chain: Arc<temporal_frontend::chain::Chain>,
+    ) -> Result<(), String> {
         let rpc = shared.rpc_settings();
         if shared.name != ServiceName::Frontend || rpc.http_port == 0 {
             return Ok(());
@@ -133,6 +140,7 @@ impl Server {
             .map_err(|e| format!("HTTP frontend bind: {e}"))?;
         let (pool, bindings) = bindings()?;
         let gateway = Arc::new(Gateway {
+            chain,
             shared: shared.clone(),
             pool,
             bindings,
@@ -257,29 +265,7 @@ async fn invoke(
     headers_in: &HeaderMap,
     bytes: &[u8],
 ) -> Result<Json, Status> {
-    let host = headers_in
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if !keys::FRONTEND_HTTP_ALLOWED_HOSTS
-        .get(&gateway.shared.dynamic_config)
-        .get()
-        .is_match(host)
-    {
-        return Err(Status::permission_denied("Host not allowed"));
-    }
     let path: Vec<_> = uri.path().split('/').collect();
-    // A 404 permanently fails a Nexus operation. Preserve retryability while
-    // this frontend lacks a dispatch handler, as when no listener was present.
-    if matches!(
-        path.as_slice(),
-        ["", "namespaces", _, "task-queues", _, "nexus-services", ..]
-            | ["", "nexus", "endpoints", _, "services", ..]
-    ) {
-        return Err(Status::unavailable(
-            "Nexus HTTP dispatch is not implemented",
-        ));
-    }
     let binding = gateway
         .bindings
         .iter()
@@ -375,7 +361,22 @@ async fn handle(
     bytes: Bytes,
 ) -> Response {
     use tonic::Code;
-    let (status, json) = match invoke(&gateway, method, &uri, &headers, &bytes).await {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let result = if !keys::FRONTEND_HTTP_ALLOWED_HOSTS
+        .get(&gateway.shared.dynamic_config)
+        .get()
+        .is_match(host)
+    {
+        Err(Status::permission_denied("Host not allowed"))
+    } else if let Some(response) = nexus::handle(&gateway, &method, &uri, &headers, &bytes).await {
+        return response;
+    } else {
+        invoke(&gateway, method, &uri, &headers, &bytes).await
+    };
+    let (status, json) = match result {
         Ok(json) => (StatusCode::OK, json),
         Err(error) => {
             let code = match error.code() {

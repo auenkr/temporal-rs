@@ -47,6 +47,9 @@ func namespaceSmoke() (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
+	if os.Getenv("NEXUS_HISTORY_SWAP") == "true" {
+		return nexusHistorySwap(ctx, c)
+	}
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
 	var goID, rustID, deprecatedID string
 	deprecatedName := goName + "-deprecated"
@@ -55,6 +58,10 @@ func namespaceSmoke() (err error) {
 	var rustHistory *historypb.History
 	var deployment deploymentState
 	var targets standaloneTargets
+	var goNexus []nexusHTTPResult
+	var pending []httpCompletion
+	var goCompletion []nexusHTTPResult
+	var goDispatch []nexusHTTPResult
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
@@ -118,12 +125,55 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return err
 				}
+				goNexus, err = nexusHTTP(ctx, goName)
+				if err != nil {
+					return err
+				}
+				pending, err = prepareHTTPCompletions(ctx, deploymentName)
+				if err != nil {
+					return fmt.Errorf("prepare HTTP callback: %w", err)
+				}
+				goCompletion, err = completeHTTPBatch(ctx, client, deploymentName, pending, 0)
+				if err != nil {
+					return err
+				}
+				goDispatch, err = dispatchHTTP(ctx, client, operatorservice.NewOperatorServiceClient(conn), goName)
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
 				return err
 			}
 			if i == 1 {
+				got, err := nexusHTTP(ctx, goName)
+				if err != nil {
+					return err
+				}
+				for index, result := range got {
+					if result != goNexus[index] {
+						return fmt.Errorf("Nexus HTTP case %d Go %+v Rust %+v", index, goNexus[index], result)
+					}
+				}
+				completion, err := completeHTTPBatch(ctx, client, deploymentName, pending, 1)
+				if err != nil {
+					return err
+				}
+				for index, result := range completion {
+					if result != goCompletion[index] {
+						return fmt.Errorf("callback %d Go %+v Rust %+v", index, goCompletion[index], result)
+					}
+				}
+				dispatch, err := dispatchHTTP(ctx, client, operatorservice.NewOperatorServiceClient(conn), goName)
+				if err != nil {
+					return err
+				}
+				for index, result := range dispatch {
+					if result != goDispatch[index] {
+						return fmt.Errorf("dispatch %d Go %+v Rust %+v", index, goDispatch[index], result)
+					}
+				}
 				deployment, err = deploymentSmoke(ctx, client, deploymentName)
 				if err != nil {
 					return fmt.Errorf("create deployment through Rust: %w", err)
@@ -137,7 +187,6 @@ func namespaceSmoke() (err error) {
 				if err := targets.startNexusThroughRust(ctx, client, goName); err != nil {
 					return fmt.Errorf("standalone through Rust: %w", err)
 				}
-				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err
@@ -167,10 +216,14 @@ func namespaceSmoke() (err error) {
 				}
 				// The transfer and visibility tasks of the workflow change its state after it is closed.
 				time.Sleep(2 * time.Second)
+				rustAnswers, err = targets.standaloneAnswers(ctx, client, goName, goID)
+				if err != nil {
+					return err
+				}
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
-				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
+				_, err = client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
 				return err
 			}
 			if i == 2 {
@@ -190,7 +243,11 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				// Two activities and one Nexus operation are described and polled.
-				if err := compareAnswers("standalone", 8, targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+				goAnswers, err := targets.standaloneAnswers(ctx, client, goName, goID)
+				if err != nil {
+					return err
+				}
+				if err := compareAnswers("standalone", 8, goAnswers, rustAnswers); err != nil {
 					return err
 				}
 				goHistory, err := smokeHistory(ctx, client, rustName, execution, 7243)

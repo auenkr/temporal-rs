@@ -6,8 +6,10 @@ import (
 
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/visibility/manager"
@@ -36,4 +38,11 @@ func DrainageForEval(name, id string, sdk client.Client, matching matchingservic
 		metricsHandler:    metrics.NoopMetricsHandler,
 	}}
 	return &VersionActivities{namespace: ns, activityDeps: deps}, &Activities{namespace: ns, activityDeps: deps}
+}
+
+func ParentForEval(name, id string, history historyservice.HistoryServiceClient) *Activities {
+	ns := namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: name, Id: id}, nil, "active")
+	return &Activities{namespace: ns, activityDeps: activityDeps{WorkerDeploymentClient: &ClientImpl{
+		historyClient: history, logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler,
+	}}}
 }
