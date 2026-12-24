@@ -407,10 +407,10 @@ impl ExecutionStore for FakeStore {
                 s.namespace_id == request.namespace_id && s.workflow_id == request.workflow_id
             })
             .ok_or_else(|| PersistenceError::NotFound("no current run".into()))?;
+        let state = snapshot.execution_state.data.as_slice();
         Ok(types::GetCurrentExecutionResponse {
             run_id: snapshot.run_id.clone(),
-            execution_state: Stored::<pb::WorkflowExecutionState>::from_blob(&snapshot.execution_state)?
-                .into_message(),
+            execution_state: prost::Message::decode(state).unwrap(),
         })
     }
 
