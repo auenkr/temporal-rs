@@ -223,7 +223,7 @@ pub(crate) fn event_id(message: &Message) -> i64 {
 }
 
 impl Env {
-    fn send(&mut self, message: Message, expected: Option<Expected>) -> Result<(), IllegalState> {
+    fn emit(&mut self, message: Message, expected: Option<Expected>) -> Result<(), IllegalState> {
         // Go asks for the flag even if there is no command to send.
         if self.try_use(flags::PROTOCOL_MESSAGE_COMMAND) && expected.is_some() {
             self.commands.protocol_message(message.id.clone())?;
@@ -245,7 +245,7 @@ impl Env {
             request_message_id: protocol.request_message_id.clone(),
             sequencing_event_id: protocol.sequencing_event_id,
         };
-        self.send(message(instance, "accept", &acceptance), Some(expected))
+        self.emit(message(instance, "accept", &acceptance), Some(expected))
     }
 
     fn reject_update(&mut self, instance: &str, error: Error) -> Result<(), IllegalState> {
@@ -258,7 +258,7 @@ impl Env {
             rejected_request: Some(std::mem::take(&mut protocol.request)),
             failure: Some(error.into()),
         };
-        self.send(message(instance, "reject", &rejection), None)
+        self.emit(message(instance, "reject", &rejection), None)
     }
 
     fn complete_update(&mut self, instance: &str, result: Ended) -> Result<(), IllegalState> {
@@ -278,7 +278,7 @@ impl Env {
             }),
         };
         let message = message(instance, "complete", &response);
-        self.send(message, Some(Expected::Completed))
+        self.emit(message, Some(Expected::Completed))
     }
 
     /// Lets the coroutines of updates run that waited for this handler.

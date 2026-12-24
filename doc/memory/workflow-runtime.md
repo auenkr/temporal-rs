@@ -69,3 +69,13 @@ choose behaviour by that name and version.
 - `temporal_worker::scheduler::list_info` is Go's `GetListInfoFromStartArgs`, for the frontend.
 - The migration to CHASM needs a `MigrationTarget`. Without one it fails, and the schedule stays in the
   workflow.
+
+## Worker handoff and workflow updates
+
+Actions run [51571184327](https://github.com/auenkr/temporal-rs/actions/runs/51571184327)
+passed TestWorkerServiceSchedule on 923e7600. It creates a schedule through the public API
+with CHASM scheduler creation disabled and switches the worker service from Rust to Go,
+back to Rust, then restarts Rust. This covers the workflow scheduler only.
+
+Env::send already sends values on workflow channels. Keep the helper that emits update
+protocol messages separate, since Rust does not overload inherent methods by argument type.
