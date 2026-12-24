@@ -13,13 +13,14 @@ use temporal_proto::temporal::api::history::v1::{
     ActivityTaskScheduledEventAttributes, WorkflowExecutionStartedEventAttributes,
 };
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::api::workflow::v1::pending_activity_info::{
+    AssignedBuildId, PauseInfo,
+    pause_info::{Manual, PausedBy, Rule},
+};
 use temporal_proto::temporal::api::workflow::v1::{
     PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo, RequestIdInfo,
     WorkflowExecutionConfig, WorkflowExecutionExtendedInfo, WorkflowExecutionInfo,
     WorkflowExecutionPauseInfo,
-};
-use temporal_proto::temporal::api::workflow::v1::pending_activity_info::{
-    AssignedBuildId, PauseInfo, pause_info::{Manual, PausedBy, Rule},
 };
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::{
     BuildIdInfo, PauseInfo as StoredPause, pause_info::PausedBy as StoredBy,
@@ -124,13 +125,19 @@ async fn pending_activities(
         }
         let mut pending = PendingActivityInfo {
             activity_options: Some(options),
-            pause_info: ai.pause_info.as_ref().filter(|_| ai.paused).map(|p| describe_pause(state, p)),
+            pause_info: ai
+                .pause_info
+                .as_ref()
+                .filter(|_| ai.paused)
+                .map(|p| describe_pause(state, p)),
             last_worker_deployment_version: ai.last_worker_deployment_version.clone(),
             assigned_build_id: match &ai.build_id_info {
-                Some(BuildIdInfo::UseWorkflowBuildIdInfo(_)) => Some(AssignedBuildId::UseWorkflowBuildId(())),
-                Some(BuildIdInfo::LastIndependentlyAssignedBuildId(id)) if !id.is_empty() => {
-                    Some(AssignedBuildId::LastIndependentlyAssignedBuildId(id.clone()))
+                Some(BuildIdInfo::UseWorkflowBuildIdInfo(_)) => {
+                    Some(AssignedBuildId::UseWorkflowBuildId(()))
                 }
+                Some(BuildIdInfo::LastIndependentlyAssignedBuildId(id)) if !id.is_empty() => Some(
+                    AssignedBuildId::LastIndependentlyAssignedBuildId(id.clone()),
+                ),
                 _ => None,
             },
             activity_id: ai.activity_id.clone(),
@@ -308,13 +315,19 @@ impl WorkflowApi {
                     .propagated_nexus_serialization_context
                     .clone(),
                 reset_run_id: info.reset_run_id.clone(),
-                last_reset_time: state.is_reset_run().then_some(execution.start_time).flatten(),
+                last_reset_time: state
+                    .is_reset_run()
+                    .then_some(execution.start_time)
+                    .flatten(),
                 request_id_infos: requests.collect(),
-                pause_info: info.pause_info.as_ref().map(|pause| WorkflowExecutionPauseInfo {
-                    paused_time: pause.pause_time,
-                    identity: pause.identity.clone(),
-                    reason: pause.reason.clone(),
-                }),
+                pause_info: info
+                    .pause_info
+                    .as_ref()
+                    .map(|pause| WorkflowExecutionPauseInfo {
+                        paused_time: pause.pause_time,
+                        identity: pause.identity.clone(),
+                        reason: pause.reason.clone(),
+                    }),
                 ..Default::default()
             }),
             ..Default::default()

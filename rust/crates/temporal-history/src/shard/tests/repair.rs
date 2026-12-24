@@ -154,9 +154,7 @@ async fn standby_checks() {
         ..Default::default()
     };
     // The event exists and no such child is pending.
-    let verified = run
-        .api
-        .verify_child_execution_completion_recorded(child(1));
+    let verified = run.api.verify_child_execution_completion_recorded(child(1));
     Box::pin(verified).await.unwrap();
     let verified = run
         .api
