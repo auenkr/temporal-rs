@@ -266,7 +266,7 @@ async fn gets() {
 #[tokio::test]
 async fn lists() {
     let (client, table) = client_of(Table::default());
-    let list = |name: &str, page_size, token: &str| {
+    let list = |name: &str, page_size, token: &'static str| {
         client.list(Request::new(ListNexusEndpointsRequest {
             page_size,
             next_page_token: token.into(),

@@ -16,3 +16,6 @@ CHASM scheduler and the frontend's schedule validation can all use it: `SpecBuil
 - Excluded calendars are not validated, so their ranges can hold any `int32`.
 - `schedule-compat.yml` compares random specs, every zone in `zone1970.tab` around its transitions, and
   damaged zone files with the Go code. The log prints the seed; pass it to a manual run to repeat a failure.
+- A structured calendar without any second, minute or hour is valid and never matches. Go's search, and
+  so ours, then tries every second until the year 2100, which takes about a minute for each search. The
+  generator bounds such specs to one day, and has a few without a bound that start in 2099.
