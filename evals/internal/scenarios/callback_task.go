@@ -10,11 +10,13 @@ import (
 	"strings"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/client"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -186,4 +188,52 @@ func inspectCallbackTimer(ctx context.Context, run client.WorkflowRun, due time.
 		return nil
 	}
 	return fmt.Errorf("missing physical callback timer for %s", run.GetRunID())
+}
+
+// Check the root accounting and original request identity before a worker can close the run.
+func inspectRegistration(ctx context.Context, ns string, run client.WorkflowRun, requestID string, callbacks []*commonpb.Callback) error {
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
+		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
+		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader(`SELECT coalesce(nullif(convert_from(chasm_path,'UTF8'),''),'root'),encode(data,'hex')
+FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid)
+AND data IS NOT NULL;`)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("inspect registration: %w (%s)", err, out)
+	}
+	rows := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		key, data, ok := strings.Cut(line, " ")
+		if ok {
+			rows[key] = data
+		}
+	}
+	var size int64
+	for i, cb := range callbacks {
+		size += int64(proto.Size(cb))
+		key := fmt.Sprintf("Callbacks#%s-%d", requestID, i)
+		state, err := decodeCallback(rows[key])
+		if err != nil {
+			return err
+		}
+		if state.GetRequestId() != requestID || state.GetRegistrationTime() == nil || state.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY ||
+			state.GetAttempt() != 0 || state.GetCallback().GetNexus().GetUrl() != cb.GetNexus().GetUrl() {
+			return fmt.Errorf("unexpected standby callback at %s: %v", key, state)
+		}
+	}
+	raw, err := hex.DecodeString(rows["root"])
+	if err != nil {
+		return err
+	}
+	var root workflowpb.WorkflowState
+	if err := proto.Unmarshal(raw, &root); err != nil {
+		return err
+	}
+	meta := root.GetCallbackMetadata()
+	if meta.GetTotalCallbacksCount() != int64(len(callbacks)) || meta.GetTotalCallbacksSize() != size {
+		return fmt.Errorf("callback accounting %v, want %d callbacks and %d bytes", meta, len(callbacks), size)
+	}
+	return nil
 }
