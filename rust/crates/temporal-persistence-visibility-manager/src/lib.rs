@@ -2,6 +2,8 @@
 //!
 //! The services depend on this crate only. The implementation is in `temporal-persistence-visibility`.
 
+mod search_attributes;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use temporal_common::go::Duration;
@@ -17,6 +19,8 @@ use temporal_proto::temporal::server::api::visibilityservice::v1::{
     ListChasmExecutionsResponse,
 };
 use temporal_searchattribute::{TypeMap, VisibilityStore};
+
+pub use search_attributes::ClusterMetadataAdapter;
 
 /// What every record has in common.
 #[derive(Clone, Debug, Default, PartialEq)]
