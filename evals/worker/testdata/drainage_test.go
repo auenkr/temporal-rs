@@ -18,7 +18,9 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -293,6 +295,7 @@ func TestDeploymentDrainage(t *testing.T) {
 		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 		w.RegisterWorkflow(compareMatching)
 		w.RegisterWorkflow(exerciseSchedule)
+		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterActivity(schedule.StartWorkflow)
 		w.RegisterActivity(schedule.WatchWorkflow)
 		w.RegisterActivity(schedule.CancelWorkflow)
@@ -360,6 +363,15 @@ func TestDeploymentDrainage(t *testing.T) {
 				}
 			}
 			if cancelled!=1 || terminated!=1{t.Fatalf("cancel %d terminated %d",cancelled,terminated)}
+		})
+	}
+	for _, queue := range []string{goQueue, rustQueue} {
+		t.Run("schedule-state-"+queue, func(t *testing.T) {
+			verifyScheduleState(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, queue, func() {
+				stop[queue]()
+				stop[queue] = nil
+				stop[queue] = start[queue](t)
+			})
 		})
 	}
 	t.Run("visibility", func(t *testing.T) {
@@ -611,6 +623,88 @@ func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, nam
 	}
 	replayHistory(t, ctx, full, queue)
 	return timers
+}
+
+func verifyScheduleState(t *testing.T, ctx context.Context, cli client.Client, namespace, namespaceID, queue string, restart func()) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	id := "schedule-state-" + queue
+	target := id + "-target"
+	at := time.Date(2026, 2, 1, 2, 3, 4, 0, time.UTC)
+	expected := target + "-" + at.Format(time.RFC3339)
+	args := &schedulespb.StartScheduleArgs{
+		State: &schedulespb.InternalState{Namespace: namespace, NamespaceId: namespaceID, ScheduleId: id},
+		Schedule: &schedulepb.Schedule{
+			State: &schedulepb.ScheduleState{Paused: true, LimitedActions: true},
+			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+					WorkflowId: target, WorkflowType: &commonpb.WorkflowType{Name: "schedule-target"},
+					TaskQueue: &taskqueuepb.TaskQueue{Name: "schedule-no-poller"},
+				},
+			}},
+		},
+		InitialPatch: &schedulepb.SchedulePatch{
+			TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{ScheduledTime: timestamppb.New(at)},
+			Pause: "remember this pause",
+		},
+	}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: id, TaskQueue: queue}, scheduler.WorkflowType, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.TerminateWorkflow(ctx, id, "", "cleanup")
+	defer cli.TerminateWorkflow(ctx, expected, "", "cleanup")
+	check := func(runID string) string {
+		t.Helper()
+		for {
+			value, err := cli.QueryWorkflow(ctx, id, runID, scheduler.QueryNameDescribe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response schedulespb.DescribeResponse
+			if err := value.Get(&response); err != nil {
+				t.Fatal(err)
+			}
+			if response.GetInfo().GetActionCount() != 0 {
+				info, state := response.Info, response.Schedule.GetState()
+				if response.ConflictToken != 2 || !state.GetPaused() || state.GetNotes() != "remember this pause" ||
+					state.RemainingActions != 0 || info.ActionCount != 1 || len(info.RecentActions) != 1 ||
+					len(info.RunningWorkflows) != 1 || info.RunningWorkflows[0].WorkflowId != expected ||
+					!proto.Equal(info.RecentActions[0].StartWorkflowResult, info.RunningWorkflows[0]) {
+					t.Fatalf("schedule state: %v", &response)
+				}
+				return info.RunningWorkflows[0].RunId
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	targetRun := check(run.GetRunID())
+	if _, err := cli.DescribeWorkflowExecution(ctx, expected, targetRun); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	if check(run.GetRunID()) != targetRun {
+		t.Fatal("restart changed target execution")
+	}
+	if err := cli.SignalWorkflow(ctx, id, run.GetRunID(), scheduler.SignalNameForceCAN, nil); err != nil {
+		t.Fatal(err)
+	}
+	events := cli.GetWorkflowHistory(ctx, id, run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	if !events.HasNext() {
+		t.Fatal("missing schedule close event")
+	}
+	event, err := events.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	if next == "" || check(next) != targetRun {
+		t.Fatal("continue-as-new lost the schedule state")
+	}
 }
 
 func replayHistory(t *testing.T, ctx context.Context, full *historypb.History, queue string) {

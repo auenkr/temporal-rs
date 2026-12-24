@@ -22,3 +22,19 @@ version. Preserve the raw ceiling even when it has no effect. Version 3
 stopped tracking overlapping starts as running, but kept them in recent
 actions. The overlay also compares 17,340 transitions and 24 combinations
 of tracking version and recent-action retention using Go's recordAction.
+
+## Isolated scheduler workflow
+
+The SDK Core activation loop reconstructs StartScheduleArgs per run and
+passes the updated args to continue-as-new. The initial patch is consumed
+once. A pending manual start must resolve before the handoff. The isolated
+eval runs both scheduler workflows against a Go cluster, triggers a real
+target while paused with no remaining actions, restarts each worker, and
+compares the describe response with the target run across continue-as-new.
+
+Rust currently uses a regular StartWorkflow activity on the isolated queue.
+Go records a local activity marker and mutable side effects. Histories with
+these different command sequences cannot be exchanged mid-run. Keep the
+scheduler off system queues until marker replay, compiled specs, recurring
+timers, backfill, watcher refresh, and CHASM handoff are implemented. The
+legacy protobuf continuation is separate from CHASM persistence.

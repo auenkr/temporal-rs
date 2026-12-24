@@ -29,6 +29,8 @@ use temporalio_sdk_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod schedule;
+
 const WORKFLOW: &str = "temporal-sys-dummy-workflow";
 
 fn config(namespace: &str, queue: &str) -> anyhow::Result<WorkerConfig> {
@@ -45,6 +47,7 @@ fn config(namespace: &str, queue: &str) -> anyhow::Result<WorkerConfig> {
 
 #[derive(Default)]
 struct Reservations {
+    schedules: HashMap<String, schedule::Run>,
     timers: HashMap<String, u32>,
     activities: HashMap<String, u32>,
     queue: String,
@@ -56,7 +59,22 @@ impl Reservations {
         &mut self,
         activation: WorkflowActivation,
     ) -> anyhow::Result<WorkflowActivationCompletion> {
-        let id = activation.run_id;
+        let id = activation.run_id.clone();
+        let scheduler = activation.jobs.iter().any(|job| matches!(
+            job.variant.as_ref(),
+            Some(Job::InitializeWorkflow(start)) if start.workflow_type == schedule::NAME
+        ));
+        if scheduler {
+            ensure!(!self.queue.starts_with("temporal-sys-"), "scheduler requires an isolated queue");
+            self.schedules.insert(id.clone(), schedule::Run::default());
+            self.initialized = true;
+        }
+        if let Some(run) = self.schedules.get_mut(&id) {
+            if !activation.jobs.iter().any(|job| matches!(job.variant.as_ref(), Some(Job::RemoveFromCache(_)))) {
+                return run.activate(activation, &self.queue);
+            }
+            self.schedules.remove(&id);
+        }
         let mut commands = Vec::new();
         for job in activation.jobs {
             match job.variant.context("missing activation job")? {
