@@ -32,6 +32,7 @@ func register(w worker.Worker) {
 	w.RegisterWorkflow(cancelWorkflow)
 	w.RegisterWorkflow(phasedWorkflow)
 	w.RegisterWorkflow(timeoutsWorkflow)
+	w.RegisterWorkflow(continueAndWait)
 	w.RegisterActivity(slowFirstAttempt)
 	w.RegisterWorkflow(externalWorkflow)
 	w.RegisterWorkflow(externalTarget)

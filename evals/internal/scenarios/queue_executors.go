@@ -115,7 +115,43 @@ func executionTimeout(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	return equal("next run", next, "")
+	if err := equal("next run", next, ""); err != nil {
+		return err
+	}
+	// The first run has a run timeout instead of the timer for the whole chain. The second has that.
+	chain, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:                       uuid.NewString(),
+		TaskQueue:                taskQueue,
+		WorkflowExecutionTimeout: 4 * time.Second,
+	}, continueAndWait, true)
+	if err != nil {
+		return err
+	}
+	firstRunID := chain.GetRunID()
+	var timeout *temporal.TimeoutError
+	if err := chain.Get(ctx, nil); !errors.As(err, &timeout) {
+		return fmt.Errorf("chain returned %v, want TimeoutError", err)
+	}
+	first, err := e.lastEvent(ctx, chain.GetID(), firstRunID)
+	if err != nil {
+		return err
+	}
+	second := first.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	if second == "" {
+		return fmt.Errorf("first run ended with %v, want a second run", first.GetEventType())
+	}
+	next, err = e.wantTimeout(ctx, chain.GetID(), second, enumspb.RETRY_STATE_TIMEOUT)
+	if err != nil {
+		return fmt.Errorf("second run: %w", err)
+	}
+	return equal("third run", next, "")
+}
+
+func continueAndWait(ctx workflow.Context, again bool) error {
+	if again {
+		return workflow.NewContinueAsNewError(ctx, continueAndWait, false)
+	}
+	return workflow.Sleep(ctx, time.Hour)
 }
 
 func startDelay(ctx context.Context, e *Env) error {

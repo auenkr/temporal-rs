@@ -187,8 +187,13 @@ async fn run_timeout_ends_the_run_once() {
 #[tokio::test(start_paused = true)]
 async fn execution_timeout_only_ends_its_own_chain() {
     let run = Run::start(|start| start.workflow_execution_timeout = seconds(10)).await;
-    let is_timeout = |kind: &TaskKind| matches!(kind, TaskKind::WorkflowExecutionTimeout { .. });
-    let task = run.task(Category::TIMER, is_timeout);
+    // Only later runs of a chain create this timer. The first one has a run timeout instead.
+    let is_timeout = |kind: &TaskKind| matches!(kind, TaskKind::WorkflowRunTimeout { .. });
+    let mut task = run.task(Category::TIMER, is_timeout);
+    task.workflow_key.run_id.clear();
+    task.kind = TaskKind::WorkflowExecutionTimeout {
+        first_run_id: run.execution.run_id.clone(),
+    };
     let mut other = task.clone();
     other.kind = TaskKind::WorkflowExecutionTimeout {
         first_run_id: "other".into(),
