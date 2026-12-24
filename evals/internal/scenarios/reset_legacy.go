@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
@@ -111,9 +113,28 @@ func ResetLegacy(original string) Scenario {
 		if err := legacyResetBatch(ctx, parent.GetRunID(), 4, env.Namespace); err != nil {
 			return err
 		}
+		// A second child references a namespace that no longer exists. Its reset
+		// must fail without changing the current execution.
+		other, err := env.start(ctx, policyParent, enumspb.PARENT_CLOSE_POLICY_TERMINATE, true)
+		if err != nil {
+			return err
+		}
+		var missingRun string
+		if err := other.Get(ctx, &missingRun); err != nil {
+			return err
+		}
+		missing := resetWorkflow{env: env, id: other.GetID() + "-child"}
+		if err := legacyResetBatch(ctx, missingRun, 1, "missing-"+uuid.NewString()); err != nil {
+			return err
+		}
 		// Restart even for Go so cached events cannot hide legacy data.
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
+		}
+		_, err = missing.reset(ctx, missingRun, uuid.NewString())
+		var notFound *serviceerror.NamespaceNotFound
+		if !errors.As(err, &notFound) {
+			return fmt.Errorf("missing parent namespace returned %v", err)
 		}
 		nextChild, err := child.reset(ctx, childRun, uuid.NewString())
 		if err != nil {
@@ -127,6 +148,13 @@ func ResetLegacy(original string) Scenario {
 			return err
 		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+		unchanged, err := env.Client.DescribeWorkflowExecution(ctx, missing.id, "")
+		if err != nil {
+			return err
+		}
+		if err := equal("current child after rejected reset", unchanged.GetWorkflowExecutionInfo().GetExecution().GetRunId(), missingRun); err != nil {
 			return err
 		}
 		desc, err := env.Client.DescribeWorkflowExecution(ctx, child.id, nextChild)
