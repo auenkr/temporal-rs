@@ -565,7 +565,7 @@ The server uses a shared client bean and FIFO worker pool. Each shard owns a
 transfer reader, monitor and rescheduler. Release the workflow lease before
 AddWorkflowTask because Matching can call RecordWorkflowTaskStarted on the
 same run synchronously. The dispatch clock uses the transfer task ID. Other
-transfer kinds still wait for their executors, including close tasks. No
+transfer kinds still wait for their executors. A root close without children or deletion needs no further RPC. No
 timer or visibility processor is registered yet. The health probe also uses
 Go's temporal.api.workflowservice.v1.HistoryService alias.
 
@@ -577,3 +577,17 @@ current branch and check the continuation against it. Long polls temporarily
 recheck the cache every 200ms for up to 10s without holding the lease.
 Versioned transfers, sessions, active/standby failover, archival reads and
 full workflow commands are outside this first eval.
+
+History readiness must run asynchronously because Running starts membership
+only after Service.start returns. Both the tonic service name and Go alias
+wait for Controller.initial_shards_acquired. Join the readiness task before
+marking the service unavailable to avoid racing drain. ClientBean creates
+its History client eagerly, so even startup tests serving other roles need
+a History resolver in the configuration.
+
+Run 51508931073, job 159185377779, commit fe59d5d passed the first focused
+mixed-service eval on PostgreSQL. Logs show frontend=go history=rust
+matching=go worker=go and workflow_complete passed once on each side.
+The case verified SDK input/result and the five history events. This run
+used upstream h2. Keep M5's experimental authority changes and probe in the
+separate integration experiment until independently required.
