@@ -67,3 +67,14 @@ showed SaveClusterMetadata expected version 2 but found 3 twice during
 ApplyClusterMetadataConfigProvider. Each Go process updates metadata.
 Start each after the preceding RPC listener binds, including after the
 first matching server. A single initial sleep does not serialize startup.
+
+In run 51503291847 graceful shutdown closed the connection while Hyper
+was dispatching three RPCs. Tonic mapped the transport's Canceled error
+to Cancelled and the retry policy correctly declined ordinary cancellations.
+Map Hyper dispatch cancellation and channel closure to Unavailable in
+temporal-rpc. A gRPC cancellation with no such source remains Cancelled.
+
+Run 51505577905 exposed a nondeterministic wrapper fixture. Matching allows
+two attempts. Injecting a failure on each of two servers lets a randomly
+rerouted retry hit another failure. Use a single host and verify exactly
+four attempts for three successful logical requests.

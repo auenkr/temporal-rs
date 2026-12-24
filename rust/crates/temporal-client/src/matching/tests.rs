@@ -336,7 +336,8 @@ async fn no_hosts() {
 
 #[tokio::test]
 async fn wrappers() {
-    let cluster = Cluster::start(2).await;
+    // A retry can choose another partition. Inject one failure per two-attempt budget.
+    let cluster = Cluster::start(1).await;
     let servers = cluster.servers;
     let root = queue().root_partition();
     let owner = cluster.client.route(&root).unwrap();
@@ -356,6 +357,7 @@ async fn wrappers() {
             .await
             .unwrap();
     }
+    assert_eq!(servers[0].take().len(), 4);
     client.close();
     assert_eq!(cluster.hosts.listeners(), 0);
 }
