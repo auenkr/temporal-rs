@@ -151,8 +151,7 @@ impl MutableState {
     /// there.
     fn track_machine_timer(&mut self, deadline: Time, info: StateMachineTaskInfo) {
         let groups = &mut self.execution_info.state_machine_timers;
-        let position =
-            groups.binary_search_by(|group| group_deadline(group).cmp(&deadline));
+        let position = groups.binary_search_by(|group| group_deadline(group).cmp(&deadline));
         let group = match position {
             Ok(index) => &mut groups[index],
             Err(index) => {
@@ -176,12 +175,14 @@ impl MutableState {
     }
 
     fn delete_machine_timers(&mut self, path: &[MachineKey]) {
-        self.execution_info.state_machine_timers.retain_mut(|group| {
-            group
-                .infos
-                .retain(|info| !timer_path(info).starts_with(path));
-            !group.infos.is_empty()
-        });
+        self.execution_info
+            .state_machine_timers
+            .retain_mut(|group| {
+                group
+                    .infos
+                    .retain(|info| !timer_path(info).starts_with(path));
+                !group.infos.is_empty()
+            });
     }
 
     /// `AddNextStateMachineTimerTask`.
@@ -315,16 +316,17 @@ impl MutableState {
     ) -> Result<()> {
         // Like Go this looks for machines that are new, not for those that are gone.
         let mut has_new = false;
-        hsm::walk(&incoming, &mut |path, _| {
-            match hsm::node(self.machines(), path) {
+        hsm::walk(
+            &incoming,
+            &mut |path, _| match hsm::node(self.machines(), path) {
                 Ok(_) => Ok(()),
                 Err(hsm::Error::NotFound(_)) => {
                     has_new = true;
                     Ok(())
                 }
                 Err(error) => Err(error),
-            }
-        })?;
+            },
+        )?;
         self.machine_deleted |= has_new;
         self.execution_info.sub_state_machines_by_type = incoming;
         self.machine_changes.clear();

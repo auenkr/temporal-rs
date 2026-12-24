@@ -210,9 +210,7 @@ impl TaskError {
             Self::History(Error::ObsoleteDispatchBuildId(_)) => {
                 "serviceerror.ObsoleteDispatchBuildId"
             }
-            Self::History(Error::Machine(hsm::Error::NotRegistered(_))) => {
-                "hsm.notRegisteredError"
-            }
+            Self::History(Error::Machine(hsm::Error::NotRegistered(_))) => "hsm.notRegisteredError",
             Self::History(Error::Machine(_)) => "errors.errorString",
             // Go has no such errors.
             Self::History(Error::NamespaceNotLoaded(_)) => "NamespaceNotLoaded",
