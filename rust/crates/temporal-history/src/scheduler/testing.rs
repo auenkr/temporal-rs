@@ -90,7 +90,11 @@ impl Task for TestTask {
         self.started.send_replace(true);
         self.permits.acquire().await.unwrap().forget();
         let execution = self.executions.fetch_add(1, Ordering::SeqCst);
-        if execution < self.failures { Err(()) } else { Ok(()) }
+        if execution < self.failures {
+            Err(())
+        } else {
+            Ok(())
+        }
     }
 
     fn handle_error(&self, (): ()) -> Result<(), ()> {

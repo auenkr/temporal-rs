@@ -89,10 +89,7 @@ where
 
     pub fn has_execution_queue(&self, task: &T) -> bool {
         let queues = &self.queues;
-        (queues.options.enabled)()
-            && lock(&queues.state)
-                .by_key
-                .contains_key(&(queues.key)(task))
+        (queues.options.enabled)() && lock(&queues.state).by_key.contains_key(&(queues.key)(task))
     }
 
     fn submit_to_queue(&self, task: &Arc<T>) -> bool {

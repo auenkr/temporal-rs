@@ -50,7 +50,12 @@ pub trait Task: Send + Sync {
     fn handle_error(&self, err: Self::Error) -> Result<(), Self::Error>;
 
     /// How long to wait before the worker executes the task again. `None` gives up.
-    fn retry_delay(&self, _elapsed: Duration, _attempt: i32, _err: &Self::Error) -> Option<Duration> {
+    fn retry_delay(
+        &self,
+        _elapsed: Duration,
+        _attempt: i32,
+        _err: &Self::Error,
+    ) -> Option<Duration> {
         None
     }
 

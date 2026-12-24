@@ -343,17 +343,16 @@ mod tests {
 
         // More than the burst.
         let task = TestTask::new(1);
-        runnable(task.clone(), 0).run(&CancellationToken::new()).await;
+        runnable(task.clone(), 0)
+            .run(&CancellationToken::new())
+            .await;
         assert_eq!(task.outcome(), Some(Outcome::Aborted));
     }
 
     #[tokio::test]
     async fn groups() {
-        let scheduler = GroupByScheduler::new(
-            |t: &TestTask| t.key,
-            |task| runnable(task, 1),
-            |_| pool(),
-        );
+        let scheduler =
+            GroupByScheduler::new(|t: &TestTask| t.key, |task| runnable(task, 1), |_| pool());
         let tasks = [1, 1, 1, 1, 1, 2].map(|key| TestTask::new(key).blocked());
         for task in &tasks {
             scheduler.submit(task.clone()).await;

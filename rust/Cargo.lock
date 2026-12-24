@@ -2888,11 +2888,13 @@ dependencies = [
  "serde",
  "temporal-chasm",
  "temporal-common",
+ "temporal-dynamicconfig",
  "temporal-namespace",
  "temporal-proto",
  "temporal-worker-versioning",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]

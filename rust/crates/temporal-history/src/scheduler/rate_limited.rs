@@ -77,9 +77,7 @@ impl<T: Task + ?Sized> RateLimitedScheduler<T> {
     }
 
     fn allow(&self, task: &T) -> bool {
-        if !(self.options.enabled)()
-            || self.limiter.allow(self.time.now(), &(self.request)(task))
-        {
+        if !(self.options.enabled)() || self.limiter.allow(self.time.now(), &(self.request)(task)) {
             return true;
         }
         self.count_throttled(task);
@@ -165,9 +163,11 @@ mod tests {
 
     #[test]
     fn rejects_tasks_over_the_limit() {
-        for (enabled, shadow, accepted, throttled) in
-            [(true, false, 1, 1), (true, true, 2, 1), (false, false, 2, 0)]
-        {
+        for (enabled, shadow, accepted, throttled) in [
+            (true, false, 1, 1),
+            (true, true, 2, 1),
+            (false, false, 2, 0),
+        ] {
             let f = fixture(enabled, shadow);
             assert!(f.scheduler.try_submit(TestTask::new(1)));
             let second = f.scheduler.try_submit(TestTask::new(2));
