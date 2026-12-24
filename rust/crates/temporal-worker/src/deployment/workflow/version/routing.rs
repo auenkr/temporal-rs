@@ -4,7 +4,9 @@ use temporal_worker_versioning::{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX, version::
 
 pub(super) fn target(data: &VersionLocalState, routing: &RoutingConfig) -> Result<Status, Error> {
     let version = data.version.as_ref().map(to_external);
-    if version.is_none(){return Err(unsupported("missing version"));}
+    if version.is_none() {
+        return Err(unsupported("missing version"));
+    }
     if routing.current_deployment_version == version {
         Ok(Status::Current)
     } else if routing.ramping_deployment_version == version {
@@ -38,12 +40,15 @@ pub(super) fn activate(
     let data = &mut version.data;
     validate(data, &args)?;
     let status = target(data, &routing)?;
-    if status==Status::Draining {
+    if status == Status::Draining {
         drop(version);
-        demote(ctx,handle,routing)?;
-        let mut version=state(handle);
-        version.data.last_deactivation_time=args.routing_update_time;
-        return Ok(SyncVersionStateResponse{summary:Some(summary(&version.data)),..Default::default()});
+        demote(ctx, handle, routing)?;
+        let mut version = state(handle);
+        version.data.last_deactivation_time = args.routing_update_time;
+        return Ok(SyncVersionStateResponse {
+            summary: Some(summary(&version.data)),
+            ..Default::default()
+        });
     }
     if data.status != status as i32 {
         data.revision_number += 1;
@@ -66,31 +71,40 @@ pub(super) fn activate(
     }
     let reply = sync(data, normalized);
     drop(version);
-    propagate_status(ctx,handle,Some(routing));
+    propagate_status(ctx, handle, Some(routing));
     Ok(reply)
 }
 
-pub(super) fn demote(ctx:&Context,handle:&Handle,routing:RoutingConfig)->Result<(),Error>{
-    let mut version=state(handle);
-    if !version.revisioned || target(&version.data,&routing)?!=Status::Draining{return Err(unsupported("non-demotion signal"));}
-    let data=&mut version.data;
-    data.current_since_time=None;
-    data.ramping_since_time=None;
-    data.ramp_percentage=0.;
-    data.status=Status::Draining as i32;
-    data.revision_number+=1;
-    data.routing_update_time=[routing.current_version_changed_time,routing.ramping_version_changed_time,routing.ramping_version_percentage_changed_time].into_iter().flatten().max_by_key(|t|(t.seconds,t.nanos));
-    data.last_deactivation_time=data.routing_update_time;
+pub(super) fn demote(ctx: &Context, handle: &Handle, routing: RoutingConfig) -> Result<(), Error> {
+    let mut version = state(handle);
+    if !version.revisioned || target(&version.data, &routing)? != Status::Draining {
+        return Err(unsupported("non-demotion signal"));
+    }
+    let data = &mut version.data;
+    data.current_since_time = None;
+    data.ramping_since_time = None;
+    data.ramp_percentage = 0.;
+    data.status = Status::Draining as i32;
+    data.revision_number += 1;
+    data.routing_update_time = [
+        routing.current_version_changed_time,
+        routing.ramping_version_changed_time,
+        routing.ramping_version_percentage_changed_time,
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|t| (t.seconds, t.nanos));
+    data.last_deactivation_time = data.routing_update_time;
     drop(version);
-    propagate_status(ctx,handle,Some(routing));
-    lifecycle::begin(ctx,&mut state(handle).data);
-    ctx.get_version("no-draining-signal",-1,1);
+    propagate_status(ctx, handle, Some(routing));
+    lifecycle::begin(ctx, &mut state(handle).data);
+    ctx.get_version("no-draining-signal", -1, 1);
     Ok(())
 }
 
-pub(super) fn propagate_status(ctx:&Context,handle:&Handle,routing:Option<RoutingConfig>){
-    let mut version=state(handle);
-    let data=&version.data;
+pub(super) fn propagate_status(ctx: &Context, handle: &Handle, routing: Option<RoutingConfig>) {
+    let mut version = state(handle);
+    let data = &version.data;
     let id = data.version.clone().unwrap_or_default();
     let size = data.sync_batch_size.max(1) as usize;
     let entries = data
@@ -103,7 +117,7 @@ pub(super) fn propagate_status(ctx:&Context,handle:&Handle,routing:Option<Routin
         })
         .collect::<Vec<_>>();
     let update = revision(ctx, data);
-    let revision_number = routing.as_ref().map(|r|r.revision_number);
+    let revision_number = routing.as_ref().map(|r| r.revision_number);
     let requests = entries
         .chunks(size)
         .map(|chunk| SyncDeploymentVersionUserDataRequest {
@@ -136,27 +150,27 @@ pub(super) fn propagate_status(ctx:&Context,handle:&Handle,routing:Option<Routin
             }
         }
         // Go signals completion even when a propagation activity returned a terminal error.
-        if let Some(revision_number)=revision_number {
-        let deployment = format!(
-            "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
-            id.deployment_name
-        );
-        let done = PropagationCompletionInfo {
-            build_id: id.build_id,
-            revision_number,
-        };
-        if let Err(e) = task
-            .signal_workflow(
-                &deployment,
-                "",
-                "propagation-complete",
-                [value::message(&done)],
-            )
-            .get()
-            .await
-        {
-            tracing::error!(?e, "could not signal propagation completion");
-        }
+        if let Some(revision_number) = revision_number {
+            let deployment = format!(
+                "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
+                id.deployment_name
+            );
+            let done = PropagationCompletionInfo {
+                build_id: id.build_id,
+                revision_number,
+            };
+            if let Err(e) = task
+                .signal_workflow(
+                    &deployment,
+                    "",
+                    "propagation-complete",
+                    [value::message(&done)],
+                )
+                .get()
+                .await
+            {
+                tracing::error!(?e, "could not signal propagation completion");
+            }
         }
         state(&handle).pending -= 1;
     });

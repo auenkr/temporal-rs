@@ -6,10 +6,10 @@ use temporal_proto::temporal::{
         deployment::v1::VersionDrainageInfo, enums::v1::WorkerDeploymentVersionStatus as Status,
     },
     server::api::deployment::v1::{
-        DeleteVersionArgs, DeleteVersionActivityArgs, RegisterWorkerInVersionArgs, RegisterWorkerInWorkerDeploymentArgs as Poll,
-        SetCurrentVersionArgs, SetCurrentVersionResponse, SetRampingVersionArgs,
-        SetRampingVersionResponse, SyncVersionStateActivityArgs, SyncVersionStateActivityResult,
-        SyncVersionStateUpdateArgs,
+        DeleteVersionActivityArgs, DeleteVersionArgs, RegisterWorkerInVersionArgs,
+        RegisterWorkerInWorkerDeploymentArgs as Poll, SetCurrentVersionArgs,
+        SetCurrentVersionResponse, SetRampingVersionArgs, SetRampingVersionResponse,
+        SyncVersionStateActivityArgs, SyncVersionStateActivityResult, SyncVersionStateUpdateArgs,
     },
 };
 use temporal_worker_versioning::version as versions;
@@ -170,11 +170,18 @@ impl Route {
                 false,
             ));
         }
-        let demoting=self.key==UNVERSIONED && self.percentage.is_none() && r.current_version!=UNVERSIONED && r.ramping_version.is_empty();
+        let demoting = self.key == UNVERSIONED
+            && self.percentage.is_none()
+            && r.current_version != UNVERSIONED
+            && r.ramping_version.is_empty();
         if self.key.is_empty() || (self.key == UNVERSIONED && !demoting) {
             return Err(unsupported());
         }
-        let Some(summary) = d.versions.get(if demoting {&r.current_version}else{&self.key}) else {
+        let Some(summary) = d.versions.get(if demoting {
+            &r.current_version
+        } else {
+            &self.key
+        }) else {
             if self.allow_no_pollers {
                 return Err(unsupported());
             }
@@ -200,7 +207,8 @@ impl Route {
             ));
         }
         if summary.compute_config.is_some()
-            || (!demoting && !self.unchanged(r)
+            || (!demoting
+                && !self.unchanged(r)
                 && (r.current_version != UNVERSIONED
                     || (!r.ramping_version.is_empty() && r.ramping_version != self.key)))
         {
@@ -242,8 +250,12 @@ impl Route {
         };
         if !self.unchanged(&r) {
             let now = Some(to_proto_timestamp(ctx.now()));
-            let demoting=self.key==UNVERSIONED;
-            let key=if demoting {r.current_version.clone()}else{self.key.clone()};
+            let demoting = self.key == UNVERSIONED;
+            let key = if demoting {
+                r.current_version.clone()
+            } else {
+                self.key.clone()
+            };
             let v = versions::external_from_string_v31(&key).ok_or_else(unsupported)?;
             let build = v.build_id.clone();
             r.revision_number += 1;
@@ -252,11 +264,11 @@ impl Route {
                 ..Default::default()
             };
             if demoting {
-                r.current_version=self.key.clone();
-                r.current_deployment_version=None;
-                r.current_version_changed_time=now;
+                r.current_version = self.key.clone();
+                r.current_deployment_version = None;
+                r.current_version_changed_time = now;
                 demotion_mode(ctx)?;
-            }else if let Some(p) = self.percentage {
+            } else if let Some(p) = self.percentage {
                 if r.ramping_version != self.key {
                     r.ramping_version_changed_time = now;
                 }
@@ -280,16 +292,8 @@ impl Route {
                 update.current_since_time = now;
             }
             update.routing_config = Some(r.clone());
-            let mut summary = sync(
-                ctx,
-                state,
-                name,
-                &key,
-                build,
-                update,
-                r.revision_number,
-            )
-            .await?;
+            let mut summary =
+                sync(ctx, state, name, &key, build, update, r.revision_number).await?;
             if !demoting && self.percentage.is_none() {
                 summary.drainage_status = 0;
                 summary.drainage_info = Some(VersionDrainageInfo {
@@ -317,24 +321,26 @@ impl Route {
     }
 }
 
-fn demotion_mode(ctx:&Context)->Result<(),Error>{
-                if ctx.get_version("commit-routing-first", -1, 0) >= 0
-                    && ctx.get_version("version-demotion-signal-dynamic-config", -1, 0) >= 0
-                {
-                    let mode=ctx.mutable_side_effect(
-                        "version-demotion-signal-enabled",
-                        || false,
-                        |b| value::single(value::json(b)),
-                        |old, new| {
-                            value::from_json::<bool>(value::first(Some(old)))
-                                .ok()
-                                .as_ref()
-                                == Some(new)
-                        },
-                    );
-                    if value::from_json::<bool>(value::first(Some(&mode))).unwrap_or(true){return Err(unsupported());}
-                }
- Ok(())
+fn demotion_mode(ctx: &Context) -> Result<(), Error> {
+    if ctx.get_version("commit-routing-first", -1, 0) >= 0
+        && ctx.get_version("version-demotion-signal-dynamic-config", -1, 0) >= 0
+    {
+        let mode = ctx.mutable_side_effect(
+            "version-demotion-signal-enabled",
+            || false,
+            |b| value::single(value::json(b)),
+            |old, new| {
+                value::from_json::<bool>(value::first(Some(old)))
+                    .ok()
+                    .as_ref()
+                    == Some(new)
+            },
+        );
+        if value::from_json::<bool>(value::first(Some(&mode))).unwrap_or(true) {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
 }
 
 async fn sync(
@@ -400,14 +406,20 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
         },
     )
     .await;
-    let check=state.clone();
-    let apply=state.clone();
-    let deployment=name.to_owned();
-    ctx.set_update_handler("delete-version",decode,move|args|validate_delete(&read(&check),args),move|ctx,args|{
-        let state=apply.clone();
-        let name=deployment.clone();
-        async move{delete(&ctx,&state,&name,args).await}
-    }).await;
+    let check = state.clone();
+    let apply = state.clone();
+    let deployment = name.to_owned();
+    ctx.set_update_handler(
+        "delete-version",
+        decode,
+        move |args| validate_delete(&read(&check), args),
+        move |ctx, args| {
+            let state = apply.clone();
+            let name = deployment.clone();
+            async move { delete(&ctx, &state, &name, args).await }
+        },
+    )
+    .await;
     for (method, current) in [
         ("set-current-version", true),
         ("set-ramping-version", false),
@@ -433,41 +445,103 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
     }
 }
 
-fn validate_delete(s:&State,args:&DeleteVersionArgs)->Result<(),Error>{
+fn validate_delete(s: &State, args: &DeleteVersionArgs) -> Result<(), Error> {
     ready(s)?;
-    let d=&s.data;
-    let Some(summary)=d.versions.get(&args.version) else{return Err(Error::application("version not found in deployment","Version not found in deployment",false));};
-    let routing=d.routing_config.as_ref().ok_or_else(unsupported)?;
-    if args.version==routing.current_version || args.version==routing.ramping_version {
-        let version=versions::from_string_v31(&args.version).map_err(|_|unsupported())?;
-        let id=versions::to_string_v32(version.as_ref());
-        return Err(Error::application(format!("version '{id}' cannot be deleted since it is current or ramping"),"FailedPrecondition",false));
+    let d = &s.data;
+    let Some(summary) = d.versions.get(&args.version) else {
+        return Err(Error::application(
+            "version not found in deployment",
+            "Version not found in deployment",
+            false,
+        ));
+    };
+    let routing = d.routing_config.as_ref().ok_or_else(unsupported)?;
+    if args.version == routing.current_version || args.version == routing.ramping_version {
+        let version = versions::from_string_v31(&args.version).map_err(|_| unsupported())?;
+        let id = versions::to_string_v32(version.as_ref());
+        return Err(Error::application(
+            format!("version '{id}' cannot be deleted since it is current or ramping"),
+            "FailedPrecondition",
+            false,
+        ));
     }
-    if !args.server_delete && !d.manager_identity.is_empty() && d.manager_identity!=args.identity{
-        return Err(Error::application(format!("ManagerIdentity '{}' is set and does not match user identity '{}'; to proceed, set your own identity as the ManagerIdentity, remove the ManagerIdentity, or wait for the other client to do so",d.manager_identity,args.identity),"FailedPrecondition",false));
+    if !args.server_delete && !d.manager_identity.is_empty() && d.manager_identity != args.identity
+    {
+        return Err(Error::application(
+            format!(
+                "ManagerIdentity '{}' is set and does not match user identity '{}'; to proceed, set your own identity as the ManagerIdentity, remove the ManagerIdentity, or wait for the other client to do so",
+                d.manager_identity, args.identity
+            ),
+            "FailedPrecondition",
+            false,
+        ));
     }
-    if summary.compute_config.is_some(){return Err(unsupported());}
+    if summary.compute_config.is_some() {
+        return Err(unsupported());
+    }
     Ok(())
 }
-async fn delete(ctx:&Context,state:&Shared,name:&str,args:DeleteVersionArgs)->Result<Option<Payloads>,Error>{
-    if ctx.info().continue_as_new_suggested{return Err(Error::application("errLongHistory","errLongHistory",false));}
-    let _guard=acquire(ctx,state).await?;
-    validate_delete(&read(state),&args)?;
-    let version=versions::external_from_string_v31(&args.version).ok_or_else(unsupported)?;
-    let seed=format!("{}:{}:{}",ctx.info().current_run_id,ctx.update_info().ok_or_else(unsupported)?.id,args.version);
-    let request=DeleteVersionActivityArgs{identity:args.identity.clone(),deployment_name:name.into(),version:args.version.clone(),request_id:uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID,seed.as_bytes()).to_string(),skip_drainage:args.skip_drainage,async_propagation:true};
-    if let Err(e)=ctx.execute_activity(creation::activity_options(5),activities::DELETE,[value::message(&request)]).get().await{
+async fn delete(
+    ctx: &Context,
+    state: &Shared,
+    name: &str,
+    args: DeleteVersionArgs,
+) -> Result<Option<Payloads>, Error> {
+    if ctx.info().continue_as_new_suggested {
+        return Err(Error::application(
+            "errLongHistory",
+            "errLongHistory",
+            false,
+        ));
+    }
+    let _guard = acquire(ctx, state).await?;
+    validate_delete(&read(state), &args)?;
+    let version = versions::external_from_string_v31(&args.version).ok_or_else(unsupported)?;
+    let seed = format!(
+        "{}:{}:{}",
+        ctx.info().current_run_id,
+        ctx.update_info().ok_or_else(unsupported)?.id,
+        args.version
+    );
+    let request = DeleteVersionActivityArgs {
+        identity: args.identity.clone(),
+        deployment_name: name.into(),
+        version: args.version.clone(),
+        request_id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, seed.as_bytes()).to_string(),
+        skip_drainage: args.skip_drainage,
+        async_propagation: true,
+    };
+    if let Err(e) = ctx
+        .execute_activity(
+            creation::activity_options(5),
+            activities::DELETE,
+            [value::message(&request)],
+        )
+        .get()
+        .await
+    {
         use temporal_proto::temporal::api::failure::v1::failure::FailureInfo;
-        let f=e.failure().cause.as_deref().unwrap_or(e.failure());
-        if let Some(FailureInfo::ApplicationFailureInfo(info))=&f.failure_info && matches!(info.r#type.as_str(),"errVersionIsDraining"|"errVersionHasPollersSuffix"){
-            return Err(Error::application(f.message.clone(),"FailedPrecondition",false));
+        let f = e.failure().cause.as_deref().unwrap_or(e.failure());
+        if let Some(FailureInfo::ApplicationFailureInfo(info)) = &f.failure_info
+            && matches!(
+                info.r#type.as_str(),
+                "errVersionIsDraining" | "errVersionHasPollersSuffix"
+            )
+        {
+            return Err(Error::application(
+                f.message.clone(),
+                "FailedPrecondition",
+                false,
+            ));
         }
         return Err(e);
     }
-    let mut s=read(state);
+    let mut s = read(state);
     s.data.versions.remove(&args.version);
     s.data.propagating_revisions.remove(&version.build_id);
-    if !args.server_delete{s.data.last_modifier_identity=args.identity;}
-    creation::memo(ctx,name,&s.data);
+    if !args.server_delete {
+        s.data.last_modifier_identity = args.identity;
+    }
+    creation::memo(ctx, name, &s.data);
     Ok(None)
 }

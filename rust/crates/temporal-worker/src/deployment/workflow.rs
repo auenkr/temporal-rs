@@ -41,10 +41,21 @@ pub struct DrainageSettings {
 }
 
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
-    register_with_drainage(registry, version, DrainageSettings{grace_ns:||180_000_000_000,refresh_ns:||300_000_000_000});
+    register_with_drainage(
+        registry,
+        version,
+        DrainageSettings {
+            grace_ns: || 180_000_000_000,
+            refresh_ns: || 300_000_000_000,
+        },
+    );
 }
 
-pub fn register_with_drainage(registry: &mut Registry, version: fn() -> i64, settings: DrainageSettings) {
+pub fn register_with_drainage(
+    registry: &mut Registry,
+    version: fn() -> i64,
+    settings: DrainageSettings,
+) {
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
         version::run(ctx, input, version, settings)
     });

@@ -100,60 +100,65 @@ impl NamespaceMatching {
     #[allow(deprecated)]
     async fn has_pollers(&self, input: RawValue) -> anyhow::Result<bool> {
         let args = decode::<CheckTaskQueuesHavePollersActivityArgs>(input)?;
-        has_pollers(self.service.as_ref(),&self.id,&self.name,args).await
+        has_pollers(self.service.as_ref(), &self.id, &self.name, args).await
     }
 }
 
 #[allow(deprecated)]
-async fn has_pollers(service:&dyn MatchingService,namespace_id:&str,namespace:&str,args:CheckTaskQueuesHavePollersActivityArgs)->anyhow::Result<bool>{
-        let id = version::to_string_v32(args.worker_deployment_version.as_ref());
-        for (name, types) in args.task_queues_and_types {
-            let request = matching::DescribeTaskQueueRequest {
-                namespace_id: namespace_id.to_owned(),
-                desc_request: Some(DescribeTaskQueueRequest {
-                    namespace: namespace.to_owned(),
-                    task_queue: Some(TaskQueue {
-                        name: name.clone(),
-                        kind: TaskQueueKind::Normal as i32,
-                        ..Default::default()
-                    }),
-                    api_mode: DescribeTaskQueueMode::Enhanced as i32,
-                    versions: Some(TaskQueueVersionSelection {
-                        build_ids: vec![id.clone()],
-                        ..Default::default()
-                    }),
-                    report_pollers: true,
-                    task_queue_type: TaskQueueType::Workflow as i32,
-                    task_queue_types: types.types,
+async fn has_pollers(
+    service: &dyn MatchingService,
+    namespace_id: &str,
+    namespace: &str,
+    args: CheckTaskQueuesHavePollersActivityArgs,
+) -> anyhow::Result<bool> {
+    let id = version::to_string_v32(args.worker_deployment_version.as_ref());
+    for (name, types) in args.task_queues_and_types {
+        let request = matching::DescribeTaskQueueRequest {
+            namespace_id: namespace_id.to_owned(),
+            desc_request: Some(DescribeTaskQueueRequest {
+                namespace: namespace.to_owned(),
+                task_queue: Some(TaskQueue {
+                    name: name.clone(),
+                    kind: TaskQueueKind::Normal as i32,
                     ..Default::default()
                 }),
+                api_mode: DescribeTaskQueueMode::Enhanced as i32,
+                versions: Some(TaskQueueVersionSelection {
+                    build_ids: vec![id.clone()],
+                    ..Default::default()
+                }),
+                report_pollers: true,
+                task_queue_type: TaskQueueType::Workflow as i32,
+                task_queue_types: types.types,
                 ..Default::default()
-            };
-            let response = service
-                .describe_task_queue(tonic::Request::new(request))
-                .await
-                .with_context(|| format!("error describing task queue with name {name}"))?
-                .into_inner();
-            if let Some(info) = response
-                .desc_response
-                .as_ref()
-                .and_then(|r| r.versions_info.get(&id))
-                && [
-                    TaskQueueType::Workflow,
-                    TaskQueueType::Activity,
-                    TaskQueueType::Nexus,
-                ]
-                .iter()
-                .any(|kind| {
-                    info.types_info
-                        .get(&(*kind as i32))
-                        .is_some_and(|v| !v.pollers.is_empty())
-                })
-            {
-                return Ok(true);
-            }
+            }),
+            ..Default::default()
+        };
+        let response = service
+            .describe_task_queue(tonic::Request::new(request))
+            .await
+            .with_context(|| format!("error describing task queue with name {name}"))?
+            .into_inner();
+        if let Some(info) = response
+            .desc_response
+            .as_ref()
+            .and_then(|r| r.versions_info.get(&id))
+            && [
+                TaskQueueType::Workflow,
+                TaskQueueType::Activity,
+                TaskQueueType::Nexus,
+            ]
+            .iter()
+            .any(|kind| {
+                info.types_info
+                    .get(&(*kind as i32))
+                    .is_some_and(|v| !v.pollers.is_empty())
+            })
+        {
+            return Ok(true);
         }
-        Ok(false)
+    }
+    Ok(false)
 }
 
 fn decode<T: Name + Default>(input: RawValue) -> anyhow::Result<T> {
@@ -178,7 +183,7 @@ fn drainage_result(count: usize) -> RawValue {
     encode(&drainage_info(count))
 }
 
-fn drainage_info(count:usize)->VersionDrainageInfo{
+fn drainage_info(count: usize) -> VersionDrainageInfo {
     VersionDrainageInfo {
         status: if count == 0 {
             VersionDrainageStatus::Drained
@@ -348,27 +353,36 @@ impl VersionActivities {
         input: RawValue,
     ) -> Result<RawValue, ActivityError> {
         let version = decode::<Version>(input)?;
-        Ok(drainage_result(pinned_count(&self.client,version).await?))
+        Ok(drainage_result(pinned_count(&self.client, version).await?))
     }
 }
-async fn pinned_count(client:&Client,version:Version)->anyhow::Result<usize>{
-        let id = version::to_string_v32(Some(&version));
-        let query = format!(
-            "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
-            id.replace('\'', "''")
-        );
-        let response = client
-            .count_workflows(query, Default::default())
-            .await
-            .context("count pinned workflow executions")?;
+async fn pinned_count(client: &Client, version: Version) -> anyhow::Result<usize> {
+    let id = version::to_string_v32(Some(&version));
+    let query = format!(
+        "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
+        id.replace('\'', "''")
+    );
+    let response = client
+        .count_workflows(query, Default::default())
+        .await
+        .context("count pinned workflow executions")?;
     Ok(response.count())
 }
 
 /// Activity adapters for the isolated Go-compatible deployment workflow.
-pub fn register_lifecycle(registry:&mut temporal_workflow::Registry,client:Client,matching:Arc<dyn MatchingService>,namespace_id:String){
-    use temporal_workflow::{Error,value};
-    fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"InvalidArgument",true)}
-    fn failed(e:anyhow::Error)->Error{Error::application(e.to_string(),"Internal",false)}
+pub fn register_lifecycle(
+    registry: &mut temporal_workflow::Registry,
+    client: Client,
+    matching: Arc<dyn MatchingService>,
+    namespace_id: String,
+) {
+    use temporal_workflow::{Error, value};
+    fn invalid(e: impl ToString) -> Error {
+        Error::application(e.to_string(), "InvalidArgument", true)
+    }
+    fn failed(e: anyhow::Error) -> Error {
+        Error::application(e.to_string(), "Internal", false)
+    }
     registry.activity("GetVersionDrainageStatus",move|ctx,input|{
         let client=client.clone();
         async move{
