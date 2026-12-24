@@ -215,8 +215,7 @@ impl MutableState {
                 }) {
                     Ok(()) => {
                         // Reset schedules one workflow task after all reapplied events.
-                        let appended = self.history.reappend(event);
-                        self.cache_event(&appended);
+                        self.history.reappend(event);
                     }
                     Err(
                         hsm::Error::NotFound(_)

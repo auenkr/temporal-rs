@@ -691,8 +691,10 @@ fn reset_reapplies_only_matching_nexus_outcomes_once() {
             &BTreeSet::from([ResetReapplyExcludeType::Nexus as i32]),
         )
         .unwrap();
-    assert_eq!(state.history.next_event_id(), before);
+    assert_eq!(state.history.buffered_events().count(), 0);
     state.reapply_event(&completed, &none).unwrap();
     state.reapply_event(&completed, &none).unwrap();
+    assert_eq!(state.history.buffered_events().count(), 1);
+    state.flush_buffered_events();
     assert_eq!(state.history.next_event_id(), before + 1);
 }
