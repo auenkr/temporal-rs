@@ -11,11 +11,13 @@ mod chasm;
 mod children;
 mod close;
 mod external;
+mod machines;
 mod options;
 mod pause;
 mod rebuild;
 mod refresh;
 mod replication;
+mod reset;
 mod start;
 mod state_sync;
 mod sticky;
@@ -32,12 +34,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use temporal_chasm::transition_history;
+use temporal_chasm::{hsm, transition_history};
 use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_persistence::version_history;
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::api::sdk::v1::{EventGroupMarker, UserMetadata};
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
@@ -51,10 +54,12 @@ pub use temporal_persistence::Stored;
 pub use temporal_persistence::manager::execution::{WorkflowEvents, WorkflowMutableState};
 
 pub use self::activities::ActivityStart;
+pub(crate) use self::activities::activity_not_found;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
 pub use self::external::ExternalWorkflow;
 pub use self::rebuild::NewRun;
 pub use self::refresh::PartialRefresh;
+pub use self::reset::ResetPoint;
 pub use self::sticky::StickyClearReason;
 pub(crate) use self::sticky::is_session_activity;
 pub use self::transaction::TransactionPolicy;
@@ -132,6 +137,8 @@ pub struct Settings {
     pub enable_transition_history: bool,
     /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
     pub chasm_workflow_root_on_start: bool,
+    pub callback_retry_initial: Duration,
+    pub callback_retry_max: Duration,
     pub enable_activity_retry_stamp_increment: bool,
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
@@ -171,6 +178,8 @@ impl Default for Settings {
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
             chasm_workflow_root_on_start: true,
+            callback_retry_initial: Duration::from_secs(1),
+            callback_retry_max: Duration::from_secs(3600),
             enable_activity_retry_stamp_increment: false,
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
@@ -202,6 +211,9 @@ pub struct MutableState {
     pending: Pending,
     chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
     new_chasm_root: Option<VersionedTransition>,
+    callback_updates: BTreeSet<String>,
+    callback_regeneration: bool,
+    callback_workflow_task: bool,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -230,6 +242,11 @@ pub struct MutableState {
     reset_state_updated: bool,
     /// IDs of the changed `update_infos`.
     updated_updates: BTreeSet<String>,
+    machine_changes: hsm::Changes,
+    /// A machine was deleted for another cluster.
+    machine_deleted: bool,
+    /// An event of a machine needs a workflow task.
+    machine_workflow_task: bool,
     insert_tasks: BTreeMap<Category, Vec<Task>>,
     /// Timers that are no longer needed. They would do nothing if they fired.
     best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
@@ -290,6 +307,9 @@ impl MutableState {
             pending: Pending::default(),
             chasm_nodes: BTreeMap::new(),
             new_chasm_root: None,
+            callback_updates: BTreeSet::new(),
+            callback_regeneration: false,
+            callback_workflow_task: false,
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
@@ -306,6 +326,9 @@ impl MutableState {
             workflow_task_updated: false,
             reset_state_updated: false,
             updated_updates: BTreeSet::new(),
+            machine_changes: hsm::Changes::default(),
+            machine_deleted: false,
+            machine_workflow_task: false,
             insert_tasks: BTreeMap::new(),
             best_effort_delete_tasks: BTreeMap::new(),
             workflow_close_attempted: false,
@@ -542,6 +565,23 @@ impl MutableState {
         update_pending_event_ids(&mut self.pending, &mut self.execution_state, ids);
     }
 
+    /// Copies what is attached to a command to the event that it created.
+    pub fn annotate_event(
+        &mut self,
+        event_id: i64,
+        metadata: Option<&UserMetadata>,
+        markers: &[EventGroupMarker],
+    ) {
+        if metadata.is_none() && markers.is_empty() {
+            return;
+        }
+        let key = self.workflow_key();
+        if let Some(event) = self.history.annotate(event_id, metadata, markers) {
+            // Some events are already in the cache.
+            self.shard.cache_event(&key, event);
+        }
+    }
+
     fn cache_event(&self, event: &HistoryEvent) {
         self.shard.cache_event(&self.workflow_key(), event);
     }
@@ -591,7 +631,7 @@ impl MutableState {
     }
 
     /// The version of the cluster that wrote an event of this run.
-    pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
+    pub(crate) fn event_version(&self, event_id: i64) -> Result<i64> {
         let history = self.current_version_history()?;
         Ok(version_history::event_version(history, event_id)?)
     }
@@ -718,13 +758,15 @@ impl MutableState {
 
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
-        self.history.is_dirty()
+        (!self.callback_updates.is_empty() && !self.callback_regeneration)
+            || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated
             || self.execution_state_updated
             || self.workflow_task_updated
             || self.reset_state_updated
             || !self.updated_updates.is_empty()
+            || self.machine_changes.is_dirty()
     }
 
     fn check_mutability(&self, action: &str) -> Result<()> {
@@ -807,10 +849,6 @@ fn history_builder(
 /// Parts of a record that would be ignored, and therefore lost or never executed.
 fn check_ported(record: &WorkflowMutableState) -> Result<()> {
     let info = &record.execution_info;
-    let mut machines = info.sub_state_machines_by_type.values();
-    if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
-        return Err(Error::NotPorted("a run with state machines (HSM)"));
-    }
     if info.time_skipping_info.is_some() {
         return Err(Error::NotPorted("a run with time skipping"));
     }

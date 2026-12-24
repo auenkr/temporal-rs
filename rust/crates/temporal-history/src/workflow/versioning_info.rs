@@ -6,7 +6,7 @@ use temporal_proto::temporal::api::workflow::v1::WorkflowExecutionVersioningInfo
 use temporal_worker_versioning::{overrides, version};
 
 /// `workflow.GetEffectiveVersioningBehavior`.
-pub(super) fn effective_behavior(
+pub(crate) fn effective_behavior(
     info: Option<&WorkflowExecutionVersioningInfo>,
 ) -> VersioningBehavior {
     match info {
@@ -22,7 +22,7 @@ pub(super) fn effective_behavior(
 }
 
 /// `workflow.GetEffectiveDeployment`: the deployment that the next workflow task goes to.
-pub(super) fn effective_deployment(
+pub(crate) fn effective_deployment(
     info: Option<&WorkflowExecutionVersioningInfo>,
 ) -> Option<Deployment> {
     let info = info?;

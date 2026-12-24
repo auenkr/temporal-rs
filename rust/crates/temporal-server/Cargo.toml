@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+prost = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 temporal-client = { path = "../temporal-client" }
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }

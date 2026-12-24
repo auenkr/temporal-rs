@@ -619,9 +619,8 @@ records the request ID for redelivery and reads the scheduling event through
 EventLoader. Go Matching sets activity_attempt_stamp only for standalone
 component tokens. Embedded completions validate the activity ID, attempt
 and version. The mutable state builder postpones retryable started events
-until completion. The current command path handles a single unversioned
-activity without eager return. Failure, retry dispatch, heartbeat, sessions,
-multi-command batches and cancellation still need their own handlers.
+until completion. Retry dispatch, heartbeat and sessions still need their own
+handlers.
 
 The activity branch replaces the initial 200ms polling loop with the shard's
 workflow notifier. Register under the lease, drop the lease while waiting,
@@ -724,6 +723,51 @@ workflow, destination, decoded CHASM path, component initial transition,
 logical task transition and offset. The logical task holds the attempt.
 After success only a stale physical task may remain. This compares the live
 Go invocation after handoff. Forced regeneration is a separate fixture.
+### Callback mutation boundary
+
+close_callback_transaction is a dedicated active transaction for a single
+workflow-level callback. It returns the persistence mutation and tasks
+together. Persist them atomically using the run's normal DB record version.
+The general write guard still rejects callback-bearing workflows.
+Regeneration acts only on a missing physical creation mark and preserves
+the logical transition and offset. A terminal callback has no pending
+tasks. Queue delivery and history RPC wiring remain separate work.
+
+Service callback_handoff passed 51518057685 job 159215045444 at 5c3dd8a
+with one Go baseline and two mixed runs. Rust read the open run next=3,
+refused a signal and read next=3 again. Go delivered the expected HTTP
+result and reported success. Rust then reread the close event.
+
+callback_retry deliberately holds the first HTTP response until checking
+the outbound SQL task, returns 503 and requires a persisted backing-off
+node with a future deadline. The original host owns first delivery. Swap
+to Go before retry, verify the same namespace, workflow, run, path, task
+identity and result, then reload on the original implementation. Only this
+scenario sets callback retry intervals to 45 seconds. It exercises a single
+successful workflow payload and external Nexus callbacks. It does not
+cover internal endpoints, failed workflows, multiple callbacks or prove
+exactly-once delivery.
+
+Rust outbound proof 51522110239 job 159228136395 on 6361297 passed Go once
+and two mixed selections. Each Rust delivery used task 3145738 transition 3
+offset 1, got HTTP 503 and persisted attempt 1 with a future retry time.
+Go acquired before the deadline and retried via task 4194304 transition 5
+offset 1 for the original run. Go reported success and Rust reread the same
+five events and completion result. The terminal duplicate observation window
+was three seconds.
+
+callback_multi identifies two callbacks by full URL because destination alone
+is shared. Correlate each URL to its CHASM path, persisted attempt and physical
+task before responding. Require a succeeded sibling and backing-off primary
+before swapping. Verify independent terminal attempts 1 and 2 after reload.
+Multi-callback CHASM transactions check the root, collection and every callback
+before scheduling or external I/O. Go tree.closeTransactionUpdateComponentTasks
+uses offsets starting at one across the transaction, not per callback. Paths
+identify siblings even when Go's map traversal assigns offsets in a different
+order. Only the earliest pure task needs a physical timer. When it fires,
+resume all due callbacks and arm the next unmaterialized deadline atomically.
+The three-callback handoff fixture exercises immediate success, retry success
+and permanent failure after retry, stale tasks and an unknown sibling.
 
 Signal and cancellation passed 51515829653 job 159207815063 on dd2a634:
 three iterations per scenario per selection, Go baseline and both Rust
@@ -742,6 +786,7 @@ through write effects. Completion removes the live registry entry. Poll
 and duplicate calls must load the stored outcome from history. The focused
 update scenario checks duplicate IDs, validator rejection, accepted and
 completed event counts and polling the original update after closure.
+
 ### Workflow query path
 
 History QueryWorkflow on be6c276 buffers under the workflow lease when a
@@ -826,3 +871,162 @@ next_run_in_chain copies the namespace lookups of the previous run. Without
 them, inherited auto-reset points made close_transaction_as_snapshot fail with
 NamespaceNotLoaded, which the Go frontend shows as "something went wrong,
 please retry" (run 51524767544).
+
+### Workflow task completion, commands and failures
+
+`engine/workflow_task_completion.rs` follows respondworkflowtaskcompleted/api.go,
+`engine/commands.rs` workflow_task_completed_handler.go, `engine/command_attributes.rs`
+the attribute validator, `engine/activity_failure.rs` failure, retry and cancellation.
+A mistake in a command drops all changes (WriteEffects are cancelled), reloads the state
+and records WorkflowTaskFailed. From the second attempt on nothing is written, so that
+the task times out, as in Go. Differences from Go, all intended to be closed later:
+
+- Updates that are left when a workflow task completes get a normal instead of a speculative
+  workflow task. `update_workflow_execution` itself uses a speculative one, as Go does.
+- A completion is written only if it has an event, fails or needs a new task. A speculative task
+  whose updates were all rejected leaves no trace.
+- Requests for eager activities are ignored: the activity goes through Matching.
+- Pagination of completions is UNIMPLEMENTED if the namespace enables it.
+- Search attributes of children and continue-as-new are neither unaliased nor validated.
+- The history of a task returned with the completion is not paged.
+- `retry_activity` writes the ActivityRetry timer, but `process_timer` still returns
+  NotPorted for it and for activity timeouts. **A failed activity is not dispatched
+  again until M2's timer queue handles them.**
+- Canceling an activity whose worker has a control queue is UNIMPLEMENTED.
+
+### Starts on a workflow ID in use
+
+`engine/start.rs` and `engine/signal_with_start.rs` follow api/startworkflow and
+api/signalwithstartworkflow. A start always tries to create the run first. The
+conflict of the database (`CurrentWorkflowConditionFailed`) then decides: repeated
+request ID, conflict policy of a running workflow, reuse policy of a closed one.
+Terminate-existing writes the terminated run and the new one in one transaction
+(`Write::ContinueAsNew`). Signal-with-start loads the current run first, and keeps a
+closed run locked until the new run follows it. The frontend sets the default
+policies; an unspecified one is an Internal error here, as in Go.
+
+The fake store of the shard tests checks the current record only for runs with a
+first run ID, that is, runs that have a start event.
+
+Not ported: eager start (always declined, which clients must accept), the check of
+pinned versioning overrides with Matching, attached completion callbacks
+(UNIMPLEMENTED until the callbacks of M1), `EnableCrossRunRequestIDDedup` (off by
+default), replacement of orphaned children, time skipping.
+
+### Resets (wip/m6-commands)
+
+`engine/reset.rs` reads and writes the runs; `mutable_state/reset.rs` changes the state.
+
+- The new run is a fork of the base branch at the reset point. It is rebuilt with
+  `apply_events` (tasks of the replay are discarded, then `refresh_tasks`), its
+  started workflow task fails with cause ResetWorkflow, and later events are applied again.
+- Events for the second step come from the token of the base run, then from the runs
+  that it continued as, then from the transaction that terminated the current run
+  (which can flush buffered signals).
+- The write is an update with a new run (base is current), a conflict resolution
+  (another run is current) or two writes (the current record is gone). The caches of
+  the runs are dropped afterwards.
+- The reset point must be the end of an event batch. Otherwise the error is
+  "this event must be at the boundary", as in Go.
+- Activities record their started event only when they end. So a replay almost never sees
+  a started activity, and the reset keeps activities as if they had not started.
+
+Not ported: post reset workflow options (needs the version check with Matching,
+UNIMPLEMENTED), runs whose kept events include Nexus operations or whose children only
+have a namespace name (very old events), callbacks of updates (CHASM).
+
+Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
+workflow between Go and the candidate and requires the same exact histories of both.
+Its cases: base is current, base is older than a closed or running current run,
+buffered signals, repeated request.
+
+### Pauses and activity options (wip/m6-commands)
+
+`engine/activity_control.rs` (pause, unpause, reset, new options of pending activities),
+`engine/activity_options.rs` (merge by field mask, then the checks of a new activity) and
+`engine/pause.rs` (whole workflow).
+
+- An activity that waits is always sent again by an ActivityRetry timer, never by a
+  transfer task. An unpaused workflow sends its activities by transfer tasks.
+- A field mask may use snake or camel case. A heartbeat timeout is cut to the
+  start-to-close timeout, as for a new activity.
+- A workflow task that no worker has started fails when the workflow is paused
+  (WorkflowTaskFailed precedes the buffered WorkflowExecutionPaused in persisted history). The unpause schedules a new one.
+- The frontend refuses workflow pauses unless `frontend.WorkflowPauseEnabled` is set
+  (`evals/config/pause.yaml`).
+
+Differences from Go: the metrics of these requests are missing, and an unknown activity
+is reported before a missing field mask.
+
+Tests: `shard/tests/activity_control.rs`; eval scenario `pause_handoff`, which moves a
+workflow between Go and the candidate while an activity or the workflow is paused.
+
+### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands after the merge of 521a0e6f)
+
+Compared service.proto with handler.rs: 40 of 79 RPCs exist. Everything else
+returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
+
+1. (Done: activity retry and timeout timers.)
+2. Commands: UpsertWorkflowSearchAttributes, Nexus operations.
+3. In respond_workflow_task_completed: eager activities, pagination. A task that only delivers
+   more updates is normal instead of speculative there.
+4. Start: execute_multi_operation (40), eager start, completion callbacks (see
+   "Starts on a workflow ID in use").
+5. force_delete, raw history. (Done: get_workflow_execution_history_reverse.)
+6. Versioned workflow and activity polls, versioned transfers.
+   update_workflow_execution_options refuses pinned and one-time overrides, which Matching
+   has to check, and time skipping.
+7. (Done: pauses, resets and options of activities, pauses of workflows.)
+8. rebuild_mutable_state, poll_mutable_state. (Done: refresh_workflow_tasks, and the two
+   verify_* checks without the resend from another cluster.)
+9. Nexus operations and invoke_state_machine_method (HSM and CHASM runtime), time skipping.
+10. Admin: describe_history_host, close_shard, get_shard, add_tasks, list_tasks,
+    remove_task, list_queues, DLQ methods, deep_health_check.
+11. Replication: replicate_events_v2, replicate_workflow_state, sync_*, reapply_events,
+    import_workflow_execution, stream_workflow_replication_messages, get_*replication*.
+
+History responses (both directions) do not translate search attribute aliases, which Go
+does in History (`ProcessOutgoingSearchAttributes`). Port it with UpsertWorkflowSearchAttributes.
+
+Existing methods still refuse: standalone activities, limited polls,
+cross-namespace, versioned or cron children, continue-as-new of a versioned run
+to another task queue, update completion callbacks.
+
+### Describe and handoff checks on wip/m6-commands
+
+- Go validates an embedded activity queue with an empty default name. A missing queue
+  and an empty queue name both fail. Use the workflow queue explicitly in session tests.
+- A reset history can span several persistence branches even with a page size larger
+  than the event count. Follow the public continuation token through the last page.
+- DescribeWorkflowExecution maps buffered request IDs to event ID zero with buffered
+  set. It reports the reset target on the base run and the start time as the last reset
+  time on the resulting run. The pause and reset handoff scenarios now check the public
+  response as well as persisted state. Pending activity options come from current state,
+  with normal_name set to the queue name. Rule pause descriptions use namespace rules.
+- Actions 51575374248 passed the Go/Rust CHASM workflow and callback snapshot round trip
+  at 8f295337. This check does not exercise the live pause or reset RPCs.
+- Manual dispatch of evals.yml cancels another manual eval on the same ref. Use
+  wip/m6-commands-reset for the concurrent reset_handoff run.
+- Actions 51575705723 passed 3,005 Go/Rust state cases at 378b884e. Live reset
+  handoff 51576212209 passed at 77f89987. In the all-Go pause baseline 51576147335,
+  the poll returned the original one-minute timeout after a change to 30 seconds.
+  Matching uses ActivityTaskScheduled attributes for poll responses. Check the new
+  timeout in DescribeWorkflowExecution and DescribeMutableState instead.
+- CI check job 159419275131 passed at 705896ab (435 History tests, five ignored).
+  At 0f450cf1 the all-Go pause baseline passed, but a frontend call 259 ms after
+  Rust took over got connection refused on port 7234 (51581163973). Probe the same
+  run through Frontend after each swap before sending a mutation. The poll checks
+  and state assertions still execute once.
+
+### Verified after merging History main 322ae5ed
+
+Both M6 branches tested the same commit, 764687e0. GitHub Actions passed:
+
+- 51583747911, CI including Clippy, 435 History tests (five ignored in the
+  ordinary run), Go harness checks and the production service matrix.
+- 51583752879, 3,005 mutable-state cases against Go, and 51583757762, Go to
+  Rust to Go workflow and callback CHASM snapshots.
+- 51585794579, pause_handoff, and 51585799302, reset_handoff, including public
+  descriptions across changes of History host.
+
+The matrix does not imply coverage of the unimplemented RPCs and commands above.

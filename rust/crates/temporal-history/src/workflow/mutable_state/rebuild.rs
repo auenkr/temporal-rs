@@ -248,7 +248,7 @@ impl MutableState {
             | EventType::NexusOperationCancelRequested
             | EventType::NexusOperationCancelRequestCompleted
             | EventType::NexusOperationCancelRequestFailed => {
-                return Err(Error::NotPorted("Nexus operations of workflows"));
+                self.apply_nexus_event(batch_id, event)?;
             }
             _ => {
                 if !self.apply_end_of_pending_item(event) {
