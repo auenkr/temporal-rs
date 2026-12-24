@@ -369,11 +369,21 @@ func runPrometheus(record func(string) metrics.Handler, address, path string) an
 	return []any{response.StatusCode, response.Header.Get("Content-Type"), text}
 }
 
+// statsdConns stay open until the process ends. Reporters can still send after they are stopped,
+// and another case would receive that if it got the same port.
+var statsdConns struct {
+	sync.Mutex
+	open []net.PacketConn
+}
+
 // runStatsd returns the last value of every gauge, the sum of every counter and all timers. For
 // OpenTelemetry it returns the last value of counters, because it sends totals.
 func runStatsd(record func(string) metrics.Handler, framework, separator string) any {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
 	check(err)
+	statsdConns.Lock()
+	statsdConns.open = append(statsdConns.open, conn)
+	statsdConns.Unlock()
 	received := make(chan []string)
 	go func() {
 		var packets []string
@@ -389,7 +399,7 @@ func runStatsd(record func(string) metrics.Handler, framework, separator string)
 	}()
 	handler := record(conn.LocalAddr().String())
 	time.Sleep(reportWait)
-	check(conn.Close())
+	check(conn.SetReadDeadline(time.Now()))
 	handler.Stop(log.NewNoopLogger())
 
 	out := map[string]any{}
