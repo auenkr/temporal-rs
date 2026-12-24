@@ -39,10 +39,6 @@ func queueExecutors(ctx context.Context, e *Env) error {
 		{"delete running", func(ctx context.Context, e *Env) error { return deleteWorkflow(ctx, e, true) }},
 		{"speculative timeout", speculativeTimeout},
 	}
-	// Diagnostic branch only. Sample multiple runs across the four shards.
-	for range 16 {
-		cases = append(cases, cases[5])
-	}
 	results := make(chan error, len(cases))
 	for _, c := range cases {
 		go func() {
