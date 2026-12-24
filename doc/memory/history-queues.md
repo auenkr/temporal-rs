@@ -121,14 +121,13 @@ Never return DependencyNotCompleted or Retry for a kind without code: those are
 retried for ever and fill the pending limit.
 
 Ported: workflow, activity, start child, close (with deletion), cancel, signal
-and delete transfers; workflow task, activity, run and execution timeouts, workflow
+delete and release limiter transfers; workflow task, activity, run and execution timeouts, workflow
 backoff, activity retry, user timers and retention; all visibility kinds; the
 retention step of archival; speculative workflow task timeouts.
 
 Not ported, so they go to the DLQ:
-- ResetWorkflow transfers wait for the port of the reset. ReleaseLimiter transfers call the
-  CHASM ConcurrencyService (`Batch` with `ReleaseSlots`). Both are no-ops in a standby
-  cluster.
+- ResetWorkflow checks eligibility. A reset that still needs history replay goes
+  to the DLQ. Standby skips both reset and limiter release transfers.
 - TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
 - StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer and CHASM
   tasks. M1 adds callbacks.
@@ -316,3 +315,44 @@ possible timeout, not an observed sequence for that run.
 Dispatch Evals with scenario=queue_executors for a focused comparison using the
 original 30 s interval. The full matrix checkpoints the transfer queue about three
 times as often, which also increases checkpoint writes and can advance cleanup.
+
+### Active transfer follow-up
+
+ReleaseLimiter runs before acquiring workflow state. A workflow can be deleted
+by the time its slots must be released. The active executor uses HistoryClient
+to route ConcurrencyService.Batch by namespace ID and limiter key. Each
+concurrency limiter gets one call with a single release slot, even when two
+keys match. Attempts share a three-second deadline. Wait for all calls, then
+report errors in input order. An unknown limiter type is terminal. With multiple
+ordinary RPC failures Rust retains the first service error code and joins the
+messages. Go errors.Join can expose every underlying error type.
+
+The Rust host does not serve the CHASM concurrency component yet. A Go owner
+can serve these requests. An Unimplemented response on any release preserves
+the transfer for DLQ redrive, even when dropping other terminal errors is enabled.
+Do not assume that a successful outbound comparison covers a Rust limiter owner.
+
+ResetWorkflow reads the current pointer for closed runs, ignores superseded
+runs and pending children, checks the global namespace start version, and
+rechecks bad binaries against the current namespace. A removed bad binary or
+expired reset point needs no reset. Eligible resets still require history replay
+and a new branch. They explicitly fail as unported.
+
+History compatibility overlays tests into the pinned Go history package.
+The release comparison checks ten lists including empty, repeated keys, multiple
+failed calls, unsupported types and mixed errors. It compares serialized Batch
+requests without relying on call order, terminal classification and messages.
+The Rust integration test is ignored in normal cargo test because it requires
+the Go-generated trace. The reset tests cover an obsolete reset on an execution
+without a bad binary. Rust also checks the closed current run.
+
+### Restart timing control
+
+With Matching's dropped-request guard enabled, 51569441020 passed 160/160
+restart_frontend iterations with a maximum of 5.14 s. Control 51572951115 at
+6674631b disabled the guard and passed 160/160, but rust_together had p50
+15.1 s, max 27.0 s and ten iterations above 15 s. rust_frontend_matching
+had two slow iterations and a 15.1 s maximum. The other six combinations
+stayed within 5.13 s. The guard addresses the observed delay. Neither run
+reproduced the original failure in 51540685604. Keep wip/m2-restart-control
+out of production branches.
