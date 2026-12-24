@@ -4,6 +4,7 @@ mod context;
 mod controller;
 mod queues;
 mod race;
+mod starts;
 mod workflow_tasks;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use prost::Message as _;
 use temporal_common::clock::EventTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_common::go::Duration;
@@ -22,6 +24,7 @@ use temporal_namespace::{
     ClusterMetadataPersistence, Lookup, Metadata, NamespacePage, NamespacePersistence,
     NamespaceRecord, Registry,
 };
+use temporal_persistence::error::CurrentWorkflowConditionFailed;
 use temporal_persistence::manager::calls::{Calls, RetryPolicy};
 use temporal_persistence::manager::execution::{ExecutionManager, ExecutionOptions};
 use temporal_persistence::manager::shard::ShardManager;
@@ -29,12 +32,13 @@ use temporal_persistence::store::{ExecutionStore, ShardStore};
 use temporal_persistence::tasks::{Category, Key};
 use temporal_persistence::types::{self, HistoryTask};
 use temporal_persistence::{DataBlob, PersistenceError, Stored};
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 
 use super::context::{Phase, ShardImpl};
 use super::{Config, Engine, EngineFactory, ShardContext, ShardServices, TaskMap};
 use crate::tasks::{CategoryRegistry, Task, TaskKind, WorkflowKey};
-use crate::time::{Time, add};
+use crate::time::{Time, add, time_value};
 
 type StoreResult<T> = Result<T, PersistenceError>;
 
@@ -91,7 +95,9 @@ enum Plan {
 #[derive(Default)]
 struct Rows {
     history: Vec<types::AppendHistoryNodesRequest>,
+    /// The current run.
     snapshot: Option<types::WorkflowSnapshot>,
+    previous_runs: Vec<types::WorkflowSnapshot>,
     buffered_events: Vec<DataBlob>,
     mutation: Option<types::WorkflowMutation>,
     /// Range ID and info.
@@ -152,6 +158,48 @@ impl Rows {
         }
         self.buffered_events
             .extend(change.new_buffered_events.iter().cloned());
+    }
+
+    /// The state in the current record. Only runs with a start event have a first run.
+    fn current(&self, namespace_id: &str, workflow_id: &str) -> Option<pb::WorkflowExecutionState> {
+        let row = self.snapshot.as_ref()?;
+        let state = pb::WorkflowExecutionState::decode(row.execution_state.data.as_slice());
+        let state = state.expect("a valid state");
+        let same = row.namespace_id == namespace_id && row.workflow_id == workflow_id;
+        (same && !state.first_execution_run_id.is_empty()).then_some(state)
+    }
+
+    fn check_current(&self, request: &types::CreateWorkflowExecutionRequest) -> StoreResult<()> {
+        let new = &request.new_workflow_snapshot;
+        let Some(state) = self.current(&new.namespace_id, &new.workflow_id) else {
+            return Ok(());
+        };
+        let last_write_version = self.snapshot.as_ref().unwrap().last_write_version;
+        if request.mode == types::CreateWorkflowMode::UpdateCurrent
+            && state.state() == WorkflowExecutionState::Completed
+            && state.run_id == request.previous_run_id
+            && last_write_version == request.previous_last_write_version
+        {
+            return Ok(());
+        }
+        let failed = CurrentWorkflowConditionFailed {
+            msg: "test".into(),
+            start_time: state.start_time.as_ref().map(|t| time_value(Some(t))),
+            request_ids: state.request_ids.into_iter().collect(),
+            run_id: state.run_id,
+            first_execution_run_id: state.first_execution_run_id,
+            state: state.state,
+            status: state.status,
+            last_write_version,
+        };
+        Err(PersistenceError::CurrentWorkflowConditionFailed(Box::new(
+            failed,
+        )))
+    }
+
+    fn set_current(&mut self, new: &types::WorkflowSnapshot) {
+        self.buffered_events.clear();
+        self.previous_runs.extend(self.snapshot.replace(new.clone()));
     }
 
     fn check_range(&self, shard_id: i32, range_id: i64) -> StoreResult<()> {
@@ -328,15 +376,14 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::CreateWorkflowExecutionRequest,
     ) -> StoreResult<()> {
+        self.rows().check_current(request)?;
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
             .await?;
         self.rows()
             .history
             .extend_from_slice(&request.new_workflow_new_events);
-        let mut rows = self.rows();
-        rows.buffered_events.clear();
-        rows.snapshot = Some(request.new_workflow_snapshot.clone());
+        self.rows().set_current(&request.new_workflow_snapshot);
         Ok(())
     }
 
@@ -356,6 +403,13 @@ impl ExecutionStore for FakeStore {
         let mut rows = self.rows();
         rows.apply_mutation(&request.update_workflow_mutation);
         rows.mutation = Some(request.update_workflow_mutation.clone());
+        if let Some(new) = &request.new_workflow_snapshot
+            && rows.snapshot.is_some()
+        {
+            rows.history
+                .extend_from_slice(&request.new_workflow_new_events);
+            rows.set_current(new);
+        }
         Ok(())
     }
 
@@ -395,10 +449,17 @@ impl ExecutionStore for FakeStore {
 
     async fn get_current_execution(
         &self,
-        _: &types::WorkflowKeyRequest,
+        request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetCurrentExecutionResponse> {
         self.call("get_current", |_| Ok(())).await?;
-        Err(PersistenceError::NotFound("no current run".into()))
+        let state = self
+            .rows()
+            .current(&request.namespace_id, &request.workflow_id)
+            .ok_or_else(|| PersistenceError::NotFound("no current run".into()))?;
+        Ok(types::GetCurrentExecutionResponse {
+            run_id: state.run_id.clone(),
+            execution_state: state,
+        })
     }
 
     async fn get_workflow_execution(
@@ -408,8 +469,9 @@ impl ExecutionStore for FakeStore {
         let rows = self.rows();
         let snapshot = rows
             .snapshot
-            .as_ref()
-            .filter(|s| {
+            .iter()
+            .chain(&rows.previous_runs)
+            .find(|s| {
                 s.namespace_id == request.namespace_id
                     && s.workflow_id == request.workflow_id
                     && s.run_id == request.run_id

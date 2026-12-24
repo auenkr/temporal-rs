@@ -231,6 +231,7 @@ workflow_methods! {
     get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,
     record_activity_task_started RecordActivityTaskStartedRequest RecordActivityTaskStartedResponse workflow_execution[component_ref],
     start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
+    signal_with_start_workflow_execution SignalWithStartWorkflowExecutionRequest SignalWithStartWorkflowExecutionResponse signal_with_start_request,
     record_workflow_task_started RecordWorkflowTaskStartedRequest RecordWorkflowTaskStartedResponse workflow_execution,
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,
     is_activity_task_valid IsActivityTaskValidRequest IsActivityTaskValidResponse execution[component_ref],

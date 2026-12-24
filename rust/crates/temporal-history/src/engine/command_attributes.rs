@@ -52,7 +52,7 @@ pub(super) fn start_timer(command: &mut StartTimerCommandAttributes, limit: i64)
 }
 
 /// The first of `value` and `limit` that is set, or the smaller one if both are.
-fn capped(value: Duration, limit: Duration) -> Duration {
+pub(super) fn capped(value: Duration, limit: Duration) -> Duration {
     if value.is_zero() || (!limit.is_zero() && value > limit) {
         limit
     } else {
@@ -61,7 +61,7 @@ fn capped(value: Duration, limit: Duration) -> Duration {
 }
 
 /// `overrideWorkflowTaskTimeout`.
-fn task_timeout(task: Duration, run: Duration, default: Duration) -> Duration {
+pub(super) fn task_timeout(task: Duration, run: Duration, default: Duration) -> Duration {
     let task = if task.is_zero() { default } else { task };
     let task = task.min(MAX_WORKFLOW_TASK_TIMEOUT);
     if run.is_zero() { task } else { task.min(run) }

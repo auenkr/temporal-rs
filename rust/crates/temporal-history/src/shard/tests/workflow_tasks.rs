@@ -1,7 +1,5 @@
 //! How workflow tasks and activities end, through the API of the engine and a real shard.
 
-use prost::Message as _;
-use temporal_common::error::ErrorKind;
 use temporal_proto::temporal::api::command::v1::command::Attributes;
 use temporal_proto::temporal::api::command::v1::{
     Command, FailWorkflowExecutionCommandAttributes, RecordMarkerCommandAttributes,
@@ -19,6 +17,7 @@ use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflowservice::v1 as frontend;
 use temporal_proto::temporal::server::api::historyservice::v1 as api;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
+use tonic::Code;
 
 use super::*;
 use crate::engine::WorkflowApi;
@@ -26,16 +25,16 @@ use crate::error::Error;
 use crate::time::to_proto_duration;
 use crate::workflow::cache::Cache;
 
-struct Run {
-    host: Host,
+pub(super) struct Run {
+    pub(super) host: Host,
     /// The API has only a weak reference.
     _shard: Arc<dyn ShardContext>,
-    api: WorkflowApi,
-    execution: WorkflowExecution,
+    pub(super) api: WorkflowApi,
+    pub(super) execution: WorkflowExecution,
     polls: usize,
 }
 
-fn queue() -> TaskQueue {
+pub(super) fn queue() -> TaskQueue {
     TaskQueue {
         name: "task-queue".into(),
         kind: 1,
@@ -43,7 +42,7 @@ fn queue() -> TaskQueue {
     }
 }
 
-fn command(kind: CommandType, attributes: Attributes) -> Command {
+pub(super) fn command(kind: CommandType, attributes: Attributes) -> Command {
     Command {
         command_type: kind as i32,
         attributes: Some(attributes),
@@ -74,24 +73,20 @@ fn activity(retry_policy: Option<ProtoRetryPolicy>) -> Command {
     )
 }
 
-fn message(error: &Error, kind: ErrorKind) -> &str {
+pub(super) fn message(error: &Error, code: Code) -> &str {
     let Error::Service(error) = error else {
         panic!("{error:?}")
     };
-    assert_eq!(
-        std::mem::discriminant(error.kind()),
-        std::mem::discriminant(&kind),
-        "{error:?}"
-    );
+    assert_eq!(error.code(), code, "{error:?}");
     error.message()
 }
 
-fn types(events: &[HistoryEvent]) -> Vec<EventType> {
+pub(super) fn types(events: &[HistoryEvent]) -> Vec<EventType> {
     events.iter().map(HistoryEvent::event_type).collect()
 }
 
 impl Run {
-    async fn start(retry_policy: Option<ProtoRetryPolicy>) -> Self {
+    pub(super) async fn start(retry_policy: Option<ProtoRetryPolicy>) -> Self {
         let host = Host::new().await;
         let shard: Arc<dyn ShardContext> = host.shard().await;
         let api = WorkflowApi::new(
@@ -143,7 +138,7 @@ impl Run {
         }
     }
 
-    async fn poll(&mut self) -> (api::RecordWorkflowTaskStartedResponse, Token) {
+    pub(super) async fn poll(&mut self) -> (api::RecordWorkflowTaskStartedResponse, Token) {
         let transfer = self.last_transfer();
         let dispatch = Box::pin(self.api.prepare_workflow_transfer(&transfer))
             .await
@@ -195,7 +190,7 @@ impl Run {
         .await
     }
 
-    async fn commands(&self, token: &Token, commands: Vec<Command>) -> Result<(), Error> {
+    pub(super) async fn commands(&self, token: &Token, commands: Vec<Command>) -> Result<(), Error> {
         let request = frontend::RespondWorkflowTaskCompletedRequest {
             commands,
             ..Default::default()
@@ -269,7 +264,7 @@ impl Run {
         .map(|_| ())
     }
 
-    async fn history(&self) -> Vec<HistoryEvent> {
+    pub(super) async fn history(&self) -> Vec<HistoryEvent> {
         let request = api::GetWorkflowExecutionHistoryRequest {
             namespace_id: LOCAL_NS.into(),
             request: Some(frontend::GetWorkflowExecutionHistoryRequest {
@@ -296,7 +291,7 @@ async fn invalid_commands_fail_the_workflow_task() {
         .commands(&token, vec![marker, invalid_timer()])
         .await
         .unwrap_err();
-    let error = message(&error, ErrorKind::InvalidArgument);
+    let error = message(&error, Code::InvalidArgument);
     assert!(error.starts_with("BadStartTimerAttributes: "), "{error}");
     let events = run.history().await;
     assert_eq!(events.len(), 4);
@@ -312,19 +307,19 @@ async fn invalid_commands_fail_the_workflow_task() {
     assert_eq!(task.attempt, 2);
     assert_eq!(task.history.unwrap().events.len(), 6);
     let error = run.commands(&token, Vec::new()).await.unwrap_err();
-    message(&error, ErrorKind::NotFound);
+    message(&error, Code::NotFound);
     // It is not failed again, but times out.
     let writes = run.host.store.count("update");
     let error = run
         .commands(&retry, vec![invalid_timer()])
         .await
         .unwrap_err();
-    message(&error, ErrorKind::InvalidArgument);
+    message(&error, Code::InvalidArgument);
     assert_eq!(run.host.store.count("update"), writes);
 
     run.fail_task(&retry).await.unwrap();
     let error = run.fail_task(&retry).await.unwrap_err();
-    message(&error, ErrorKind::NotFound);
+    message(&error, Code::NotFound);
     assert_eq!(run.history().await.len(), 4);
     let (task, token) = run.poll().await;
     assert_eq!(task.attempt, 3);
@@ -383,7 +378,7 @@ async fn worker_keeps_the_workflow_task() {
     run.host.time.update(now);
     let token = Token::decode(task.task_token).unwrap();
     let error = run.complete(&token, heartbeat).await.unwrap_err();
-    let error = message(&error, ErrorKind::NotFound);
+    let error = message(&error, Code::NotFound);
     assert_eq!(error, "workflow task heartbeat timeout");
     let events = run.history().await;
     assert_eq!(events[10].event_type(), EventType::WorkflowTaskTimedOut);
@@ -405,7 +400,7 @@ async fn activity_failures() {
         run.fail_activity(&token, non_retryable).await.unwrap();
         // The attempt of the token is over.
         let error = run.fail_activity(&token, non_retryable).await.unwrap_err();
-        message(&error, ErrorKind::NotFound);
+        message(&error, Code::NotFound);
         let timers = run.host.store.tasks(Category::TIMER);
         let retries = timers
             .iter()

@@ -142,7 +142,7 @@ impl WorkflowApi {
                 started_event_id: ai.started_event_id,
                 identity: request.identity,
                 retry_state: retry_state as i32,
-                worker_version: request.worker_version.clone(),
+                ..Default::default()
             };
             state.add_activity_task_failed(attributes, request.worker_version)?;
         }

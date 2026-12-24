@@ -845,9 +845,28 @@ the task times out, as in Go. Differences from Go, all intended to be closed lat
   again until M2's timer queue handles them.**
 - Canceling an activity whose worker has a control queue is UNIMPLEMENTED.
 
+### Starts on a workflow ID in use
+
+`engine/start.rs` and `engine/signal_with_start.rs` follow api/startworkflow and
+api/signalwithstartworkflow. A start always tries to create the run first. The
+conflict of the database (`CurrentWorkflowConditionFailed`) then decides: repeated
+request ID, conflict policy of a running workflow, reuse policy of a closed one.
+Terminate-existing writes the terminated run and the new one in one transaction
+(`Write::ContinueAsNew`). Signal-with-start loads the current run first, and keeps a
+closed run locked until the new run follows it. The frontend sets the default
+policies; an unspecified one is an Internal error here, as in Go.
+
+The fake store of the shard tests checks the current record only for runs with a
+first run ID, that is, runs that have a start event.
+
+Not ported: eager start (always declined, which clients must accept), the check of
+pinned versioning overrides with Matching, attached completion callbacks
+(UNIMPLEMENTED until the callbacks of M1), `EnableCrossRunRequestIDDedup` (off by
+default), replacement of orphaned children, time skipping.
+
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands)
 
-Compared service.proto with handler.rs: 24 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 25 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. Activity retry and timeout timers (see above).
@@ -855,8 +874,8 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
    RequestCancelExternalWorkflowExecution (the last two also need their transfer
    tasks, M2 side), Nexus operations.
 3. In respond_workflow_task_completed: eager activities, speculative tasks, pagination.
-4. Start: signal_with_start_workflow_execution (99), terminate existing on conflict
-   (21), execute_multi_operation (40), eager start, completion callbacks.
+4. Start: execute_multi_operation (40), eager start, completion callbacks (see
+   "Starts on a workflow ID in use").
 5. reset_workflow_execution (158), delete_workflow_execution (53), force_delete,
    describe_mutable_state (216), get_workflow_execution_history_reverse, raw history.
 6. Versioned workflow and activity polls, versioned transfers, sessions,
