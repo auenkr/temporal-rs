@@ -196,7 +196,7 @@ func (c *cases) metrics() {
 	slices.Sort(plain)
 	slices.Sort(histograms)
 
-	var runs []func() (string, any, any)
+	var runs []func(address string) (string, any, any)
 	for i := range 400 {
 		statsd := i%4 == 0
 		framework := pick(c, "tally", "opentelemetry", "")
@@ -303,13 +303,13 @@ func (c *cases) metrics() {
 			}
 			return handler
 		}
-		runs = append(runs, func() (string, any, any) {
+		runs = append(runs, func(address string) (string, any, any) {
 			if statsd {
 				separator := config["statsd"].(object)["reporter"].(object)["tagSeparator"].(string)
 				return "statsd", input, runStatsd(record, framework, separator)
 			}
 			path := config["prometheus"].(object)["handlerPath"].(string)
-			return "prometheus", input, runPrometheus(record, path)
+			return "prometheus", input, runPrometheus(record, address, path)
 		})
 	}
 
@@ -319,10 +319,11 @@ func (c *cases) metrics() {
 	runtime.GOMAXPROCS(1)
 	for batch := range slices.Chunk(runs, 50) {
 		emits := make([]func(), len(batch))
+		addresses := freeAddresses(len(batch))
 		var wait sync.WaitGroup
 		for i, run := range batch {
 			wait.Go(func() {
-				kind, in, out := run()
+				kind, in, out := run(addresses[i])
 				emits[i] = func() { c.emit(kind, in, out) }
 			})
 		}
@@ -336,11 +337,18 @@ func (c *cases) metrics() {
 // Tally and the exporter for StatsD report once a second.
 const reportWait = 3500 * time.Millisecond
 
-func runPrometheus(record func(string) metrics.Handler, path string) any {
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	check(err)
-	address := free.Addr().String()
-	check(free.Close())
+// freeAddresses keeps every port until it has all of them, so that no two cases get the same one.
+func freeAddresses(n int) (addresses []string) {
+	for range n {
+		free, err := net.Listen("tcp", "127.0.0.1:0")
+		check(err)
+		defer func() { check(free.Close()) }()
+		addresses = append(addresses, free.Addr().String())
+	}
+	return addresses
+}
+
+func runPrometheus(record func(string) metrics.Handler, address, path string) any {
 	record(address)
 	time.Sleep(reportWait)
 	if path == "" {

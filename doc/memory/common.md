@@ -86,7 +86,8 @@ and labels are). Go keeps tag sets in one shard per processor under a random see
 shard and spelling, so for tags that need sanitizing two runs of Go already differ. Rust counts each
 sanitized tag set once. For the same reason the generator runs with `GOMAXPROCS(1)`: otherwise the number of
 `prometheus_metric_definition_conflicts` is random too. Tags in StatsD names are sorted before
-comparing, because Go writes them in random order if there is a `tagSeparator`.
+comparing, because Go writes them in random order if there is a `tagSeparator`. The order of Prometheus series
+such as `m{a="x"}` and `m{b="x"}` is not compared either: Go sorts by label values only, so it is random.
 
 With OpenTelemetry two tags such as `a-b` and `a_b` become two labels with the same name in a scrape, which
 Prometheus rejects. That is Go's behaviour, and Rust does the same.

@@ -187,7 +187,39 @@ pub fn prometheus(input: &Json) -> Json {
     // Go's numbers are random where it sanitizes tags.
     let internal = Regex::new(r"(?m)^(tally_internal_\w+\{.*\}) \S+$").unwrap();
     let body = internal.replace_all(&body, "$1 NUMBER");
-    json!([status, content_type, body])
+    let mut out = json!([status, content_type, body]);
+    order_ties(&mut out);
+    out
+}
+
+/// Prometheus sorts the series of a metric by the values of their labels only. The order of
+/// `m{a="x"}` and `m{b="x"}` is random in Go, so this sorts such neighbors by their names, too.
+pub fn order_ties(out: &mut Json) {
+    let label = Regex::new(r#"\w+="((?:[^"\\]|\\.)*)""#).unwrap();
+    let bound = Regex::new(r#",?le="[^"]*"\}"#).unwrap();
+    // The labels, their values and the lines of each series. Comments are series of their own.
+    let mut series: Vec<(String, Vec<String>, String)> = Vec::new();
+    for line in out[2].as_str().unwrap().split_inclusive('\n') {
+        let labels = match line.find('{') {
+            Some(start) if !line.starts_with('#') => {
+                let end = line.rfind('}').unwrap();
+                bound.replace(&line[start..=end], "}").into_owned()
+            }
+            _ => String::new(),
+        };
+        match series.last_mut() {
+            Some((last, _, lines)) if *last == labels => lines.push_str(line),
+            _ => {
+                let values = label.captures_iter(&labels).map(|c| c[1].to_owned());
+                series.push((labels.clone(), values.collect(), line.to_owned()));
+            }
+        }
+    }
+    for ties in series.chunk_by_mut(|a, b| a.1 == b.1) {
+        ties.sort();
+    }
+    let text: String = series.into_iter().map(|(_, _, lines)| lines).collect();
+    out[2] = text.into();
 }
 
 /// Follows the tags.

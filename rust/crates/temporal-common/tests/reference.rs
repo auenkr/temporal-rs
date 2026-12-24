@@ -134,12 +134,22 @@ fn messages_match_go() {
 #[ignore = "needs cases from the Go server"]
 fn output_matches_go() {
     let expected = [("log", 5_000), ("prometheus", 300), ("statsd", 100)];
-    cases::check("OUTPUT_CASES", &expected, |kind, input| match kind {
-        "log" => output::log(input),
-        "prometheus" => output::prometheus(input),
-        "statsd" => output::statsd(input),
-        _ => panic!("unknown kind {kind}"),
-    });
+    let normalize = |kind: &str, out: &mut Json| {
+        if kind == "prometheus" {
+            output::order_ties(out);
+        }
+    };
+    cases::check_with(
+        "OUTPUT_CASES",
+        &expected,
+        normalize,
+        |kind, input| match kind {
+            "log" => output::log(input),
+            "prometheus" => output::prometheus(input),
+            "statsd" => output::statsd(input),
+            _ => panic!("unknown kind {kind}"),
+        },
+    );
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {
