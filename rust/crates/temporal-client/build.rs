@@ -8,7 +8,8 @@ use std::{env, fs};
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use prost_reflect::{
-    DescriptorPool, ExtensionDescriptor, FieldDescriptor, Kind, MessageDescriptor, MethodDescriptor,
+    DescriptorPool, DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind, MessageDescriptor,
+    MethodDescriptor,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -106,6 +107,9 @@ fn main() -> Result<()> {
     let routing = pool
         .get_extension_by_name("temporal.server.api.historyservice.v1.routing")
         .ok_or("no routing extension")?;
+    let chasm_routing = pool
+        .get_extension_by_name("temporal.server.api.routing.v1.routing")
+        .ok_or("no routing extension of CHASM")?;
     let mut out = String::new();
     for (prefix, name) in SERVICES {
         let service = pool
@@ -119,21 +123,6 @@ fn main() -> Result<()> {
         );
         let methods: Vec<_> = service
             .methods()
-            .filter(|method| match prefix {
-                "ActivityClient" => matches!(
-                    method.name(),
-                    "RequestCancelActivityExecution"
-                        | "TerminateActivityExecution"
-                        | "DeleteActivityExecution"
-                ),
-                "NexusOperationClient" => matches!(
-                    method.name(),
-                    "RequestCancelNexusOperation"
-                        | "TerminateNexusOperation"
-                        | "DeleteNexusOperation"
-                ),
-                _ => true,
-            })
             .map(|method| Method::new(method, prefix, &path))
             .collect();
         let client = match prefix {
@@ -148,39 +137,9 @@ fn main() -> Result<()> {
                 return Ok(method.forward_stream());
             }
             Ok(match prefix {
-                "ActivityClient" | "NexusOperationClient" => {
-                    let field = if prefix == "ActivityClient" {
-                        "activity_id"
-                    } else {
-                        "operation_id"
-                    };
-                    format!(
-                        r#"let m = request.get_ref();
-                    let id = m.frontend_request.as_ref().map(|r| r.{field}.as_str()).unwrap_or_default();
-                    let shard = self.workflow_shard(&m.namespace_id,id);
-                    self.unary("{}",shard,request,Limit::Default).await"#,
-                        method.path
-                    )
-                }
-                "SchedulerClient" => {
-                    let id = match method.name.as_str() {
-                        "CreateFromMigrationState" => {
-                            "m.state.as_ref().and_then(|s| s.scheduler_state.as_ref())\
-                             .map(|s| s.schedule_id.as_str()).unwrap_or_default()"
-                        }
-                        "CreateSentinel" | "MigrateToWorkflow" => "m.schedule_id.as_str()",
-                        _ => {
-                            "m.frontend_request.as_ref()\
-                             .map(|r| r.schedule_id.as_str()).unwrap_or_default()"
-                        }
-                    };
-                    format!(
-                        r#"let m = request.get_ref();
-                    let id = {id};
-                    let shard = self.workflow_shard(&m.namespace_id, id);
-                    self.unary("{}", shard, request, Limit::Default).await"#,
-                        method.path
-                    )
+                "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
+                    chasm(method, &chasm_routing)
+                        .map_err(|error| format!("{}: {error}", method.name))?
                 }
                 "HistoryClient" => history(method, &routing)
                     .map_err(|error| format!("{}: {error}", method.name))?,
@@ -220,6 +179,7 @@ struct Method {
     limit: &'static str,
     streaming: bool,
     service: String,
+    options: DynamicMessage,
 }
 
 impl Method {
@@ -231,6 +191,7 @@ impl Method {
             request: message_type(&method.input()),
             response: message_type(&method.output()),
             input: method.input(),
+            options: method.options(),
             limit: limit(prefix, &name),
             streaming: method.is_client_streaming(),
             service: service.to_owned(),
@@ -412,6 +373,32 @@ fn history(method: &Method, routing: &ExtensionDescriptor) -> Result<String> {
         "{message}let shard = {shard};\n        \
          self.unary(\"{}\", shard, request, Limit::{}).await",
         method.path, method.limit
+    ))
+}
+
+/// The shard comes from the first business ID that is set.
+fn chasm(method: &Method, routing: &ExtensionDescriptor) -> Result<String> {
+    let options = method.options.get_extension(routing);
+    let options = options.as_message().ok_or("the option is not a message")?;
+    let paths = options.get_field_by_name("business_id");
+    let paths = paths.as_deref().and_then(|paths| paths.as_list());
+    let ids = paths
+        .unwrap_or_default()
+        .iter()
+        .map(|path| access(&method.input, path.as_str().unwrap_or_default()).text())
+        .collect::<Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Err("no business ID to route by".into());
+    }
+    Ok(format!(
+        "let m = request.get_ref();\n        \
+         let id = [{}].into_iter().find(|id| !id.is_empty()).unwrap_or_default();\n        \
+         let shard = self.workflow_shard({}, id);\n        \
+         self.unary(\"{}\", shard, request, Limit::{}).await",
+        ids.join(", "),
+        access(&method.input, "namespace_id").text()?,
+        method.path,
+        method.limit
     ))
 }
 

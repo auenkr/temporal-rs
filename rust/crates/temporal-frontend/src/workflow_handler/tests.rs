@@ -453,11 +453,11 @@ mock! {
             }),
         };
     pause_activity_execution, pause: PauseActivityExecutionRequest
-        => PauseActivityExecutionResponse { ..Default::default() };
+        => PauseActivityExecutionResponse {};
     unpause_activity_execution, unpause: UnpauseActivityExecutionRequest
-        => UnpauseActivityExecutionResponse { ..Default::default() };
+        => UnpauseActivityExecutionResponse {};
     reset_activity_execution, reset: ResetActivityExecutionRequest
-        => ResetActivityExecutionResponse { ..Default::default() };
+        => ResetActivityExecutionResponse {};
     update_activity_execution_options, options: UpdateActivityExecutionOptionsRequest
         => UpdateActivityExecutionOptionsResponse {
             frontend_response: Some(UpdateActivityExecutionOptionsResponse {
@@ -473,7 +473,6 @@ mock! {
             frontend_response: Some(StartNexusOperationExecutionResponse {
                 run_id: "run".into(),
                 started: true,
-                ..Default::default()
             }),
         };
     describe_nexus_operation, describe_nexus: DescribeNexusOperationRequest
