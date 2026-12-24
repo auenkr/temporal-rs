@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	drainQueues = 15
+	drainQueues = 50
 	drainWait   = 75 * time.Second
 )
 
@@ -86,8 +86,9 @@ func decodeHex(text string, message proto.Message) error {
 }
 
 // MatchingDrain measures how many rows of completed tasks stay in the backlog while the worker
-// keeps polling. History and Matching restart between the write and the first poll. It only
-// reports the numbers, so that they can be compared between the implementations.
+// keeps polling. History and Matching restart between the write and the first poll. It
+// reports how many stay, so that the implementations can be compared, and fails if one of them is above
+// the stored ack level, because the next owner would deliver that task again.
 func MatchingDrain(matching, history string) Scenario {
 	return Scenario{Name: "matching_drain", Run: func(ctx context.Context, env *Env) error {
 		var queues []*drainQueue
@@ -159,6 +160,11 @@ func MatchingDrain(matching, history string) Scenario {
 		}
 		for group, n := range groups {
 			fmt.Printf("drain matching=%s history=%s %s queues=%d\n", matching, history, group, n)
+		}
+		for _, q := range queues {
+			if q.left != q.acked {
+				return fmt.Errorf("%s has %d rows above its ack level", q.name, q.left-q.acked)
+			}
 		}
 		return nil
 	}}
