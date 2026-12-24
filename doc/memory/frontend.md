@@ -146,10 +146,10 @@ From the `service.proto` files at the pinned API version. The status is that of 
 not ported at all. RPCs with status `no` answer `UNIMPLEMENTED`.
 
 Handlers call the other services through `workflow_handler::Services`: the generated server traits as
-`Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. What
-differs from Go:
+`Arc<dyn ...>`, and optionally `MatchingRoutes`, which avoids double requests to a matching host. They read
+visibility and the metadata of the cluster through `workflow_handler::Stores`. What differs from Go:
 
-- Archived histories are not read.
+- Archived histories are not read, and ListArchivedWorkflowExecutions is not ported.
 - An abandoned poll is cancelled in the background, not before the method returns.
 - Sizes of failures are those of prost. The warning about large payloads is not rate limited.
 - When the time for a query is over, tonic answers `CANCELLED`, which the handler turns into Go's
@@ -186,12 +186,12 @@ differs from Go:
 | ResetWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/reset` |
 | TerminateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/terminate` |
 | DeleteWorkflowExecution | yes |  |
-| ListOpenWorkflowExecutions | no |  |
-| ListClosedWorkflowExecutions | no |  |
-| ListWorkflowExecutions | no | GET `/namespaces/{namespace}/workflows` |
+| ListOpenWorkflowExecutions | yes |  |
+| ListClosedWorkflowExecutions | yes |  |
+| ListWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflows` |
 | ListArchivedWorkflowExecutions | no | GET `/namespaces/{namespace}/archived-workflows` |
-| ScanWorkflowExecutions | no |  |
-| CountWorkflowExecutions | no | GET `/namespaces/{namespace}/workflow-count` |
+| ScanWorkflowExecutions | yes |  |
+| CountWorkflowExecutions | yes | GET `/namespaces/{namespace}/workflow-count` |
 | GetSearchAttributes | yes |  |
 | RespondQueryTaskCompleted | yes |  |
 | ResetStickyTaskQueue | yes |  |
@@ -199,7 +199,7 @@ differs from Go:
 | QueryWorkflow | yes | POST `/namespaces/{namespace}/workflows/{execution.workflow_id}/query/{query.query_type}` |
 | DescribeWorkflowExecution | yes | GET `/namespaces/{namespace}/workflows/{execution.workflow_id}` |
 | DescribeTaskQueue | yes | GET `/namespaces/{namespace}/task-queues/{task_queue.name}` |
-| GetClusterInfo | no | GET `/cluster` |
+| GetClusterInfo | yes | GET `/cluster` |
 | GetSystemInfo | yes | GET `/system-info` |
 | ListTaskQueuePartitions | yes |  |
 | CreateSchedule | no | POST `/namespaces/{namespace}/schedules/{schedule_id}` |
@@ -214,7 +214,7 @@ differs from Go:
 | GetWorkerBuildIdCompatibility | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-build-id-compatibility` |
 | UpdateWorkerVersioningRules | yes |  |
 | GetWorkerVersioningRules | yes | GET `/namespaces/{namespace}/task-queues/{task_queue}/worker-versioning-rules` |
-| GetWorkerTaskReachability | no | GET `/namespaces/{namespace}/worker-task-reachability` |
+| GetWorkerTaskReachability | yes | GET `/namespaces/{namespace}/worker-task-reachability` |
 | DescribeDeployment | no | GET `/namespaces/{namespace}/deployments/{deployment.series_name}/{deployment.build_id}` |
 | DescribeWorkerDeploymentVersion | no | GET `/namespaces/{namespace}/worker-deployment-versions/{deployment_version.deployment_name}/{deployment_version.build_id}` |
 | ListDeployments | no | GET `/namespaces/{namespace}/deployments` |

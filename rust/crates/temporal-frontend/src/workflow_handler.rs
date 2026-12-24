@@ -8,6 +8,7 @@ mod executions;
 mod histories;
 mod polls;
 mod queries;
+mod reachability;
 mod start;
 mod task_queues;
 mod tasks;
@@ -15,6 +16,7 @@ mod tasks;
 mod tests;
 mod updates;
 mod versioning;
+mod visibility;
 mod workers;
 
 use std::{sync::Arc, time::Duration};
@@ -49,6 +51,7 @@ use temporal_validation::{
 };
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
 
+pub use self::visibility::Stores;
 use crate::{chain::RequestInfo, errors};
 
 struct Limits {
@@ -85,6 +88,7 @@ pub struct Services {
     pub matching_routes: Option<Arc<dyn MatchingRoutes>>,
     /// The state machines of workers in the history service.
     pub worker_states: Arc<dyn WorkerService>,
+    pub stores: Stores,
 }
 
 pub struct WorkflowHandler {
@@ -94,10 +98,13 @@ pub struct WorkflowHandler {
     matching: Arc<dyn MatchingService>,
     matching_routes: Option<Arc<dyn MatchingRoutes>>,
     worker_states: Arc<dyn WorkerService>,
+    stores: Stores,
     /// The HTTP API, which Nexus needs, is served.
     http_enabled: bool,
     limits: Limits,
     build_ids: build_ids::Settings,
+    reachability: reachability::Settings,
+    visibility: visibility::Settings,
     task_queues: task_queues::Settings,
     workers: workers::Settings,
     polls: polls::Polls,
@@ -184,8 +191,11 @@ impl WorkflowHandler {
             matching: services.matching,
             matching_routes: services.matching_routes,
             worker_states: services.worker_states,
+            stores: services.stores,
             http_enabled,
             build_ids: build_ids::Settings::new(config),
+            reachability: reachability::Settings::new(config),
+            visibility: visibility::Settings::new(config),
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
@@ -302,6 +312,7 @@ macro_rules! handlers {
 }
 
 handlers! {
+    count_workflow_executions: CountWorkflowExecutionsRequest => CountWorkflowExecutionsResponse,
     count_workers: CountWorkersRequest => CountWorkersResponse,
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
     describe_task_queue: DescribeTaskQueueRequest => DescribeTaskQueueResponse,
@@ -309,14 +320,19 @@ handlers! {
     describe_worker: DescribeWorkerRequest => DescribeWorkerResponse,
     execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
     fetch_worker_config: FetchWorkerConfigRequest => FetchWorkerConfigResponse,
+    get_cluster_info: GetClusterInfoRequest => GetClusterInfoResponse,
     get_search_attributes: GetSearchAttributesRequest => GetSearchAttributesResponse,
     get_system_info: GetSystemInfoRequest => GetSystemInfoResponse,
     get_worker_build_id_compatibility: GetWorkerBuildIdCompatibilityRequest => GetWorkerBuildIdCompatibilityResponse,
+    get_worker_task_reachability: GetWorkerTaskReachabilityRequest => GetWorkerTaskReachabilityResponse,
     get_worker_versioning_rules: GetWorkerVersioningRulesRequest => GetWorkerVersioningRulesResponse,
     get_workflow_execution_history: GetWorkflowExecutionHistoryRequest => GetWorkflowExecutionHistoryResponse,
     get_workflow_execution_history_reverse: GetWorkflowExecutionHistoryReverseRequest => GetWorkflowExecutionHistoryReverseResponse,
+    list_closed_workflow_executions: ListClosedWorkflowExecutionsRequest => ListClosedWorkflowExecutionsResponse,
+    list_open_workflow_executions: ListOpenWorkflowExecutionsRequest => ListOpenWorkflowExecutionsResponse,
     list_task_queue_partitions: ListTaskQueuePartitionsRequest => ListTaskQueuePartitionsResponse,
     list_workers: ListWorkersRequest => ListWorkersResponse,
+    list_workflow_executions: ListWorkflowExecutionsRequest => ListWorkflowExecutionsResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,
     pause_workflow_execution: PauseWorkflowExecutionRequest => PauseWorkflowExecutionResponse,
     poll_activity_task_queue: PollActivityTaskQueueRequest => PollActivityTaskQueueResponse,
@@ -343,6 +359,7 @@ handlers! {
     respond_query_task_completed: RespondQueryTaskCompletedRequest => RespondQueryTaskCompletedResponse,
     respond_workflow_task_completed: RespondWorkflowTaskCompletedRequest => RespondWorkflowTaskCompletedResponse,
     respond_workflow_task_failed: RespondWorkflowTaskFailedRequest => RespondWorkflowTaskFailedResponse,
+    scan_workflow_executions: ScanWorkflowExecutionsRequest => ScanWorkflowExecutionsResponse,
     shutdown_worker: ShutdownWorkerRequest => ShutdownWorkerResponse,
     signal_with_start_workflow_execution: SignalWithStartWorkflowExecutionRequest => SignalWithStartWorkflowExecutionResponse,
     signal_workflow_execution: SignalWorkflowExecutionRequest => SignalWorkflowExecutionResponse,

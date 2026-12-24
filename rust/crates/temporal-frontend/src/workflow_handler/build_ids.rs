@@ -31,7 +31,11 @@ impl Settings {
         }
     }
 
-    fn check_sets(&self, namespace: &str) -> Result<(), ServiceError> {
+    pub(super) fn is_too_long(&self, id: &str) -> bool {
+        i64::try_from(id.len()).unwrap_or(i64::MAX) > self.max_size.get()
+    }
+
+    pub(super) fn check_sets(&self, namespace: &str) -> Result<(), ServiceError> {
         if !self.sets.value(namespace) {
             return Err(errors::worker_versioning_sets_not_allowed());
         }
@@ -83,7 +87,7 @@ impl Settings {
         if let Some((id, name)) = id {
             if id.is_empty() {
                 problems.push(format!("{name} to be set"));
-            } else if i64::try_from(id.len()).unwrap_or(i64::MAX) > max {
+            } else if self.is_too_long(id) {
                 problems.push(format!(
                     " Worker build IDs to be no larger than {max} characters"
                 ));
@@ -136,7 +140,7 @@ fn validate_rules(request: &UpdateWorkerVersioningRulesRequest) -> Result<(), Se
 
 impl WorkflowHandler {
     /// Checks the name of a task queue, which is then used as it is.
-    fn validate_task_queue_name(&self, name: &str) -> Result<(), ServiceError> {
+    pub(super) fn validate_task_queue_name(&self, name: &str) -> Result<(), ServiceError> {
         let mut queue = TaskQueue {
             name: name.into(),
             kind: TaskQueueKind::Normal.into(),

@@ -20,6 +20,7 @@ invalid_arguments! {
     deserializing_token: "Error deserializing task token.",
     enhanced_describe_of_partition: "Enhanced DescribeTaskQueue is not valid for non-root queue partitions, use api_mode=UNSPECIFIED or a normal queue root name.",
     enhanced_describe_of_sticky_queue: "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.",
+    earliest_time_after_latest_time: "EarliestTime in StartTimeFilter should not be larger than LatestTime.",
     execution_not_set: "Execution is not set on request.",
     fairness_key_empty: "fairness weight override key must not be empty",
     fast_forward_id_not_set: "time-skipping config invalid: fast_forward_id must be set",
@@ -42,6 +43,7 @@ invalid_arguments! {
     request_id_too_long: "RequestId length exceeds limit.",
     signal_name_not_set: "SignalName is not set on request.",
     signal_name_too_long: "SignalName length exceeds limit.",
+    status_filter_must_be_not_running: "StatusFilter must be specified and must be not Running.",
     update_id_too_long: "UpdateId length exceeds limit.",
     update_input_not_set: "Update input is not set on request.",
     update_meta_not_set: "Update meta is not set on request.",
@@ -63,6 +65,7 @@ macro_rules! permissions_denied {
 }
 
 permissions_denied! {
+    list_not_allowed: "List is disabled on this namespace.",
     old_versioning_poller_not_allowed: "Deprecated worker versioning pollers are disabled on this namespace.",
     time_skipping_state_propagation_not_internal: "Time skipping state propagation is reserved for internal Temporal services.",
     updates_not_allowed: "UpdateWorkflowExecution operation is disabled on this namespace.",

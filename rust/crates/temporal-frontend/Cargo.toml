@@ -18,8 +18,11 @@ serde_json = "1"
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
+temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-sqlparser = { path = "../temporal-sqlparser" }
 temporal-validation = { path = "../temporal-validation" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

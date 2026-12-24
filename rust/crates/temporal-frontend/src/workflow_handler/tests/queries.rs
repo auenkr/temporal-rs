@@ -20,7 +20,7 @@ fn query() -> QueryWorkflowRequest {
     }
 }
 
-fn info(deadline: Option<DateTime<Utc>>, metrics: Handler) -> RequestInfo {
+pub(super) fn info(deadline: Option<DateTime<Utc>>, metrics: Handler) -> RequestInfo {
     RequestInfo {
         method: "QueryWorkflow",
         namespace: NAMESPACE.into(),

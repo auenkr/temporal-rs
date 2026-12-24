@@ -29,10 +29,12 @@ mod activities;
 mod histories;
 mod polls;
 mod queries;
+mod reachability;
 mod start;
 mod task_queues;
 mod tasks;
 mod updates;
+mod visibility;
 mod workers;
 
 use super::{
@@ -125,6 +127,8 @@ struct MatchingRequests {
     get_sets: Vec<matching::GetWorkerBuildIdCompatibilityRequest>,
     update_rules: Vec<matching::UpdateWorkerVersioningRulesRequest>,
     get_rules: Vec<matching::GetWorkerVersioningRulesRequest>,
+    user_data: Vec<matching::GetTaskQueueUserDataRequest>,
+    mapping: Vec<matching::GetBuildIdTaskQueueMappingRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -374,6 +378,12 @@ mock! {
                 ..Default::default()
             }),
         };
+    get_task_queue_user_data, user_data: GetTaskQueueUserDataRequest
+        => GetTaskQueueUserDataResponse { ..reachability::user_data() };
+    get_build_id_task_queue_mapping, mapping: GetBuildIdTaskQueueMappingRequest
+        => GetBuildIdTaskQueueMappingResponse {
+            task_queues: vec!["first".into(), "second".into()],
+        };
     get_worker_versioning_rules, get_rules: GetWorkerVersioningRulesRequest
         => GetWorkerVersioningRulesResponse {
             response: Some(GetWorkerVersioningRulesResponse {
@@ -394,6 +404,7 @@ fn new_handler(
         matching,
         matching_routes: None,
         worker_states: Arc::new(WorkerStates::default()),
+        stores: visibility::stores(),
     };
     handler_with(config, registry, services)
 }

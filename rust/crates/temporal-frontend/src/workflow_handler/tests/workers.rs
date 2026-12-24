@@ -183,6 +183,7 @@ async fn cancels_polls_once_per_host() {
             matching: matching.clone(),
             matching_routes: Some(routes),
             worker_states: Arc::new(WorkerStates::default()),
+            stores: visibility::stores(),
         };
         let config = testing::config(&[matching_fan_out(false), partitions(4)]);
         let store = testing::Store::new(vec![testing::namespace(NAMESPACE, CURRENT)]);
@@ -303,6 +304,7 @@ async fn record(
         matching: matching.clone(),
         matching_routes: None,
         worker_states: states.clone(),
+        stores: visibility::stores(),
     };
     let key = keys::worker::ENABLE_DURABLE_WORKER_HEARTBEATS.key();
     let config = testing::config(&[(key, Value::from(durable))]);
