@@ -287,3 +287,17 @@ was stopped. After restart, termination and completion counts matched.
 Both replayers accepted the 12 original system-queue events. The same job
 passed the isolated live worker suite in 10.14 seconds. This evidence is
 for edf99e3, before transplanting the worker files onto 55053f0.
+
+### Deployment manager handoff
+
+The isolated takeover queue registers the deployment workflow alongside the scheduler.
+The eval fixes the workflow version to VersionDataRevisionNumber (2). Creation with
+the original request ID returns the existing token. Manager changes replace it with
+workflow time encoded by Go time.Time.MarshalBinary. Manager identity is absent from
+the memo. Accepted changes continue as new, while validation failures leave state
+unchanged. Save the first run ID before waiting for the final result because the Go
+client follows continuations.
+
+Keep this off the shared namespace worker. Version creation and registration,
+routing, version summaries, asynchronous propagation and the version workflow
+are still missing. The isolated eval exercises an empty deployment only.
