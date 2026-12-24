@@ -6,6 +6,7 @@ use prost_types::Timestamp;
 use temporal_common::clock::EventTimeSource;
 use temporal_dynamicconfig::{Collection, MemoryClient, keys};
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
+use temporal_proto::temporal::server::api::historyservice::v1::UnbindSessionRequest;
 
 use super::*;
 use crate::clock::NANOS_PER_SECOND;
@@ -50,6 +51,10 @@ impl HistoryClient for History {
         deadline: Option<Instant>,
     ) -> Result<bool> {
         self.respond(Request::Activity(request), deadline)
+    }
+
+    async fn unbind_session(&self, _: UnbindSessionRequest, _: Option<Instant>) -> Result<()> {
+        panic!("unexpected request")
     }
 }
 

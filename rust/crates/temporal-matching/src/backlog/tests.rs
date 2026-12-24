@@ -3,7 +3,7 @@
 
 mod interop;
 mod standing;
-mod store;
+pub(crate) mod store;
 
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;

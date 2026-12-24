@@ -398,13 +398,14 @@ impl BacklogManager {
         self.core.db.scale_state()
     }
 
-    /// Changes the state, which is written now with `sync`, or else with the next update.
-    pub async fn update_scale_state(
-        &self,
-        state: Option<PartitionScaleState>,
-        sync: bool,
-    ) -> Result<()> {
-        let update = self.core.db.update_scale_state(state, sync);
+    /// Changes the state, which is written with the next update.
+    pub fn set_scale_state(&self, state: Option<PartitionScaleState>) {
+        self.core.db.set_scale_state(state);
+    }
+
+    /// Changes and writes the state. It changes even if it cannot be written yet.
+    pub async fn update_scale_state(&self, state: Option<PartitionScaleState>) -> Result<()> {
+        let update = self.core.db.update_scale_state(state);
         self.core.until_stopped(update).await
     }
 
@@ -554,4 +555,4 @@ async fn assign_exclusive_worker(core: &Core, workflow_id: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

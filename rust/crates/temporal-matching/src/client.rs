@@ -2,11 +2,15 @@
 //! current request go with it.
 
 use async_trait::async_trait;
+use temporal_namespace::Namespace;
+use temporal_proto::temporal::api::deployment::v1::Deployment;
+use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::server::api::historyservice::v1::{
-    IsActivityTaskValidRequest, IsWorkflowTaskValidRequest,
+    IsActivityTaskValidRequest, IsWorkflowTaskValidRequest, UnbindSessionRequest,
 };
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     AddActivityTaskRequest, AddWorkflowTaskRequest, DispatchNexusTaskRequest,
+    DescribeTaskQueuePartitionRequest, DescribeTaskQueuePartitionResponse,
     DispatchNexusTaskResponse, GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse,
     PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
     PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
@@ -66,6 +70,12 @@ pub trait MatchingClient: Send + Sync {
         request: PollNexusTaskQueueRequest,
         deadline: Deadline,
     ) -> Result<PollNexusTaskQueueResponse>;
+
+    async fn describe_task_queue_partition(
+        &self,
+        request: DescribeTaskQueuePartitionRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeTaskQueuePartitionResponse>;
 }
 
 /// The matching node that owns the task queue partition in the request, or for updates the user data
@@ -107,4 +117,22 @@ pub trait HistoryClient: Send + Sync {
         request: IsActivityTaskValidRequest,
         deadline: Deadline,
     ) -> Result<bool>;
+
+    /// Moves a workflow from the queue of its session worker back to the normal one.
+    async fn unbind_session(&self, request: UnbindSessionRequest, deadline: Deadline)
+    -> Result<()>;
+}
+
+/// The workflows that manage worker deployments.
+#[async_trait]
+pub trait DeploymentClient: Send + Sync {
+    /// Makes a task queue part of a deployment version, and the version part of its deployment.
+    async fn register_task_queue_worker(
+        &self,
+        namespace: &Namespace,
+        deployment: &Deployment,
+        task_queue: &str,
+        task_type: TaskQueueType,
+        deadline: Deadline,
+    ) -> Result<()>;
 }

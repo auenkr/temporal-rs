@@ -37,6 +37,8 @@ pub struct Queue {
     pub created_tasks: usize,
     pub created_batches: usize,
     pub reads: usize,
+    /// Including failed ones.
+    pub updates: usize,
 }
 
 #[derive(Default)]
@@ -134,6 +136,7 @@ impl TaskStore for FakeStore {
             return Err(Error::internal("Fake Internal").into());
         }
         let result = self.change(&queue.info.name, |stored| {
+            stored.updates += 1;
             if stored.range_id != prev_range_id {
                 return Err(lost_lease("update task queue"));
             }

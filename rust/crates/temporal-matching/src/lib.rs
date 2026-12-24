@@ -24,10 +24,14 @@ pub mod matcher;
 pub mod matcher_data;
 pub mod partition_scaler;
 pub mod persistence;
+pub mod physical_queue;
 pub mod poll;
 pub mod poller_history;
 pub mod queue_key;
 pub mod rate_limits;
+pub mod scale_manager;
+pub mod services;
+pub mod stats;
 pub mod task;
 pub mod task_tracker;
 #[cfg(test)]

@@ -417,20 +417,16 @@ impl Db {
         lock(&self.state).info.partition_scale_state.clone()
     }
 
-    /// Changes the state in memory in any case. With `sync` it also tries to write it.
-    pub async fn update_scale_state(
-        &self,
-        scale_state: Option<PartitionScaleState>,
-        sync: bool,
-    ) -> Result<()> {
-        {
-            let mut state = lock(&self.state);
-            state.info.partition_scale_state = scale_state;
-            state.changes += 1;
-        }
-        if !sync {
-            return Ok(());
-        }
+    /// Changes the state in memory. It is written with the next update.
+    pub fn set_scale_state(&self, scale_state: Option<PartitionScaleState>) {
+        let mut state = lock(&self.state);
+        state.info.partition_scale_state = scale_state;
+        state.changes += 1;
+    }
+
+    /// Changes the state in memory in any case, and tries to write it.
+    pub async fn update_scale_state(&self, scale_state: Option<PartitionScaleState>) -> Result<()> {
+        self.set_scale_state(scale_state);
         let _writes = self.writes.lock().await;
         self.write(false, |_| {}).await
     }

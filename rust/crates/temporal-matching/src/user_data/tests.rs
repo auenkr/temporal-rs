@@ -338,9 +338,10 @@ async fn owner_unloads_if_database_goes_back() {
 /// Starts a partition whose source always has version 1, and checks the requests.
 async fn check_fetches(partition: Partition, source: &str, source_type: TaskQueueType) {
     let is_root = partition.is_root();
-    let mut client = FakeClient::default();
-    client.last_reply = Some(reply(1).unwrap());
-    let client = Arc::new(client);
+    let client = Arc::new(FakeClient {
+        last_reply: Some(reply(1).unwrap()),
+        ..Default::default()
+    });
     let setup = Setup::new(partition, client.clone());
     let manager = setup.start().await;
     assert_eq!(current(&manager), Some(versioned(1)));
@@ -566,7 +567,7 @@ async fn get_ephemeral_data() {
             backlog_priority_levels: 10,
         }],
     };
-    assert_eq!(data.data.unwrap().partition, [expected.clone()]);
+    assert_eq!(data.data.unwrap().partition, std::slice::from_ref(&expected));
 
     let empty = GetTaskQueueUserDataResponse::default();
     for request in [get(0, -1, false), get(0, data.version, false)] {

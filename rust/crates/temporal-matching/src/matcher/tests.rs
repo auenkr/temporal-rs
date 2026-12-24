@@ -19,7 +19,8 @@ use temporal_proto::temporal::api::session::v1::{SingleSessionOptions, WorkerSes
 use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
-    AddActivityTaskRequest, AddWorkflowTaskRequest, DispatchNexusTaskRequest,
+    AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
+    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest,
     PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
     PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
     QueryWorkflowRequest,
@@ -41,7 +42,7 @@ use crate::testing::TokioTime;
 
 type StdDuration = std::time::Duration;
 type Deadline = Option<Instant>;
-type Handler<Q, R> = Box<dyn Fn(Q, Deadline) -> BoxFuture<'static, R> + Send + Sync>;
+pub(crate) type Handler<Q, R> = Box<dyn Fn(Q, Deadline) -> BoxFuture<'static, R> + Send + Sync>;
 
 const MINUTE: StdDuration = StdDuration::from_secs(60);
 const HOUR: StdDuration = StdDuration::from_secs(3600);
@@ -52,11 +53,11 @@ const UNLIMITED: Params = Params {
 
 /// Calls without a handler fail the test.
 #[derive(Default)]
-struct TestClient {
+pub(crate) struct TestClient {
     add_workflow_task: Option<Handler<AddWorkflowTaskRequest, Added>>,
     add_activity_task: Option<Handler<AddActivityTaskRequest, Added>>,
     query: Option<Handler<QueryWorkflowRequest, Result<QueryWorkflowResponse>>>,
-    poll: Option<Handler<PollWorkflowTaskQueueRequest, Result<PollWorkflowTaskQueueResponse>>>,
+    pub(crate) poll: Option<Handler<PollWorkflowTaskQueueRequest, Result<PollWorkflowTaskQueueResponse>>>,
 }
 
 #[async_trait]
@@ -106,6 +107,14 @@ impl MatchingClient for TestClient {
         request: PollNexusTaskQueueRequest,
         _: Deadline,
     ) -> Result<PollNexusTaskQueueResponse> {
+        panic!("unexpected {request:?}")
+    }
+
+    async fn describe_task_queue_partition(
+        &self,
+        request: DescribeTaskQueuePartitionRequest,
+        _: Deadline,
+    ) -> Result<DescribeTaskQueuePartitionResponse> {
         panic!("unexpected {request:?}")
     }
 }
@@ -322,7 +331,7 @@ impl Drop for Fixture {
 }
 
 /// Lets all tasks run until they wait, without letting time pass.
-async fn settle() {
+pub(crate) async fn settle() {
     for _ in 0..200 {
         yield_now().await;
     }
@@ -1053,7 +1062,7 @@ async fn forwarders_back_off_independently() {
     }
 }
 
-fn single_session(identity: &str) -> PollMetadata {
+pub(crate) fn single_session(identity: &str) -> PollMetadata {
     let options = SingleSessionOptions {
         stable_identity: identity.to_owned(),
     };
@@ -1065,7 +1074,7 @@ fn single_session(identity: &str) -> PollMetadata {
     }
 }
 
-fn no_wait(metadata: PollMetadata) -> PollMetadata {
+pub(crate) fn no_wait(metadata: PollMetadata) -> PollMetadata {
     PollMetadata {
         conditions: Some(PollConditions {
             no_wait: true,
@@ -1075,7 +1084,7 @@ fn no_wait(metadata: PollMetadata) -> PollMetadata {
     }
 }
 
-fn token_response(token: &'static str) -> PollWorkflowTaskQueueResponse {
+pub(crate) fn token_response(token: &'static str) -> PollWorkflowTaskQueueResponse {
     PollWorkflowTaskQueueResponse {
         task_token: token.into(),
         workflow_execution: Some(WorkflowExecution {
