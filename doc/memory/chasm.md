@@ -341,3 +341,41 @@ callbacks and non-successful workflow closes still need coverage.
 On 70df9760 the live registration comparison passed all eight configurations
 in 51631609995. History CHASM handoff 51630523733 and Worker components
 51630524506 also passed.
+
+## Incoming asynchronous Nexus completion through History
+
+CompleteNexusOperation targets an HSM operation under a workflow. Frontend
+decodes the HTTP token. History chooses the workflow shard from the token
+and passes the request ID, state machine reference, operation token, start
+time, links and outcome to the existing completion engine. A completion
+that beats its start response supplies the timestamp and workflow links
+for a fabricated start. A previously recorded start keeps its own token.
+The terminal event must occur exactly once.
+
+Keep the current-run fallback for resets. Only after that lookup fails
+does a stale reference become NotFound at the RPC boundary. In 51656683427
+the first Rust write succeeded but its duplicate returned Internal because
+the completed child was no longer present. For a modern nexus.OperationError
+use the encoded state and honor unwrap-error. For a legacy failure use the
+RPC state and keep the supplied failure as the cause.
+
+Use nexus_completion in evals.yml with iterations=1. StartNexusCompletion
+creates a Go workflow and obtains a real callback token from the Nexus
+worker. A retryable handler error leaves the early case eligible for a
+fabricated start. Control 51656321580 passed on Go and reached Unimplemented
+on Rust History. On b1ea9d6f, 51658568818 passed all eight configurations.
+Go reloaded 24 histories covering early success, ordinary failure and
+wrapped cancellation. Each case rejected malformed failure details, empty
+and wrong request IDs and a duplicate completion. The early case checked
+the start timestamp, token, workflow link and completed payload.
+
+This scenario calls History directly. Incoming HTTP routing is covered
+separately by Frontend. CompleteNexusOperationChasm uses a component ref
+and a different RPC. Rust scheduling and cancellation commands, the reset
+fallback with a real successor, and terminal metrics need separate checks.
+
+The NotFound text reaches the incoming HTTP error body. In M5 integration
+51659795693 both services returned HTTP 404 for a duplicate, but a generic
+"operation not found" lost the machine type and ID. Keep the engine's
+stale-reference message for a removed machine. An empty or mismatched
+request ID still returns the generic operation-not-found error.
