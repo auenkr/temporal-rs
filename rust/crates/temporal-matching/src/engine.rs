@@ -5,53 +5,47 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type, scope};
+use temporal_common::metrics::{Handler, Tag, defs, tags};
 use temporal_common::tqid::Partition;
-use temporal_dynamicconfig::{Collection, keys};
+use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_membership::ServiceResolver;
+use temporal_namespace::Lookup;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueueStats;
-use temporal_proto::temporal::server::api::persistence::v1::PartitionScaleState;
-use tokio::time::Instant;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    PartitionScaleState, TaskQueueTypeUserData,
+};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::QueueConfig;
+use crate::describe::{self, DescribeCache};
 use crate::error::{Error, Result};
-use crate::fc::client::{
-    BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse,
-};
 use crate::fc::{self, Readiness};
-use crate::fc_manager::FcManager;
+use crate::fc_manager::{ConcurrencyLimitSource, FcManager};
 use crate::force_load::load_children;
 use crate::lock;
+use crate::nexus_endpoints::{self, NexusEndpoints};
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
-use crate::physical_queue::{PhysicalQueue, PhysicalQueueParts, QueueHost};
+use crate::physical_queue::{PartitionStats, PhysicalQueue, PhysicalQueueParts, QueueHost};
 use crate::queue_key::{QueueKey, QueueVersion};
 use crate::rate_limits::RateLimits;
+use crate::reachability::WorkflowsExist;
+use crate::scale_manager::ScaleManager;
+use crate::scaling::scale_manager;
 use crate::services::NodeServices;
 use crate::task::Task;
 use crate::unload::UnloadCause;
 use crate::user_data::{UserDataManager, UserDataParts};
-
-struct RemoteSlots;
-
-#[async_trait]
-impl ConcurrencyClient for RemoteSlots {
-    async fn batch(&self, _: BatchRequest, _: Option<Instant>) -> Result<BatchResponse> {
-        Err(Error::unimplemented("matching concurrency reservations"))
-    }
-
-    async fn wait(&self, _: WaitRequest) -> Result<WaitResponse> {
-        Err(Error::unimplemented("matching concurrency wait"))
-    }
-}
+use crate::worker_polls::WorkerPolls;
+use crate::workers::{Workers, task_queue_tag};
 
 pub struct Engine {
     pub services: NodeServices,
     pub partitions: PartitionEngine<Manager>,
     pub(crate) config: Arc<Collection>,
     readiness: Arc<Readiness>,
-    stopping: TaskTracker,
+    pub(crate) stopping: TaskTracker,
     pub polls: Mutex<HashMap<String, CancellationToken>>,
     pub(crate) queries: crate::pending::Pending<
         temporal_proto::temporal::server::api::matchingservice::v1::QueryWorkflowResponse,
@@ -60,6 +54,13 @@ pub struct Engine {
         temporal_proto::temporal::server::api::matchingservice::v1::DispatchNexusTaskResponse,
     >,
     loaded: AtomicI64,
+    pub published: tokio::sync::Notify,
+    pub(crate) user_data_writer: crate::user_data_rpc::UserDataWriter,
+    pub(crate) workflows_exist: WorkflowsExist,
+    pub(crate) workers: Workers,
+    pub(crate) worker_polls: WorkerPolls,
+    pub nexus_endpoints: Arc<NexusEndpoints>,
+    stop: CancellationToken,
 }
 
 impl Engine {
@@ -68,18 +69,50 @@ impl Engine {
         config: Arc<Collection>,
         resolver: Arc<dyn ServiceResolver>,
     ) -> Arc<Self> {
+        let members = resolver.clone();
+        let table_key = nexus_endpoints::routing_key();
+        let local_host = services.local_host.clone();
+        let nexus_endpoints = NexusEndpoints::new(
+            &config,
+            services.nexus_endpoints.clone(),
+            services.cluster_id,
+            services.queues.time.clone(),
+            Box::new(move || {
+                let owner = resolver.lookup(&table_key).map_err(|e| {
+                    Error::unknown(format!(
+                        "cannot resolve Nexus endpoints partition owner: {e}"
+                    ))
+                })?;
+                Ok(owner.address() == local_host)
+            }),
+        );
         let limit = keys::MATCHING_MAX_LOADED_SINGLE_SESSION_QUEUES_GLOBAL.get(&config);
         let partitions = PartitionEngine::new(
             services.queues.namespaces.clone(),
-            move || resolver.member_count(),
+            move || members.member_count(),
             move || limit.get(),
         );
         let readiness = Readiness::new(
             services.queues.time.clone(),
-            Arc::new(RemoteSlots),
+            services.concurrency.clone(),
             fc::Config::new(&config),
         );
+        let user_data_writer =
+            crate::user_data_rpc::user_data_writer(services.user_data_store.clone());
+        let workers = Workers::new(
+            &config,
+            services.queues.metrics.clone(),
+            services.queues.time.clone(),
+        );
+        let workflows_exist =
+            WorkflowsExist::new(&config, services.visibility.clone(), &services.queues.time);
         Arc::new(Self {
+            workflows_exist,
+            workers,
+            worker_polls: WorkerPolls::default(),
+            nexus_endpoints: Arc::new(nexus_endpoints),
+            stop: CancellationToken::new(),
+            user_data_writer,
             services,
             partitions,
             config,
@@ -89,14 +122,19 @@ impl Engine {
             queries: Default::default(),
             polls: Mutex::default(),
             loaded: AtomicI64::new(0),
+            published: tokio::sync::Notify::new(),
         })
     }
 
-    pub fn start(&self) {
+    pub fn start(self: &Arc<Self>) {
         self.readiness.start();
+        self.stopping
+            .spawn(self.clone().evict_workers(self.stop.clone()));
     }
 
     pub async fn stop(&self) {
+        self.stop.cancel();
+        self.nexus_endpoints.stop();
         self.partitions.shutdown();
         self.stopping.close();
         self.stopping.wait().await;
@@ -104,9 +142,34 @@ impl Engine {
     }
 
     pub async fn load(self: &Arc<Self>, partition: &Partition) -> Result<(Arc<Manager>, bool)> {
-        self.partitions
+        let loaded = self
+            .partitions
             .load(partition, false, |ns| self.build(partition, ns.name()))
-            .await
+            .await?;
+        if loaded.1 {
+            self.published.notify_one();
+        }
+        Ok(loaded)
+    }
+
+    fn queue_metrics(&self, partition: &Partition, config: &QueueConfig) -> Handler {
+        let queues = &self.services.queues;
+        let namespace = queues
+            .namespaces
+            .cached(Lookup::Id(partition.namespace_id()));
+        let state = namespace.map_or("", |ns| {
+            if ns.is_active_in(&queues.current_cluster) {
+                "active"
+            } else {
+                "passive"
+            }
+        });
+        let mut all = vec![
+            tags::operation(defs::names::MATCHING_TASK_QUEUE_PARTITION_MANAGER_SCOPE),
+            tags::namespace_state(state),
+        ];
+        all.extend(partition_tags(partition, config));
+        queues.metrics.with_tags(&all)
     }
 
     fn build(self: &Arc<Self>, partition: &Partition, namespace: &str) -> Result<Arc<Manager>> {
@@ -116,6 +179,7 @@ impl Engine {
         let args = (namespace, tq.name(), kind);
         let config = Arc::new(QueueConfig::new(&self.config, namespace, tq));
         let services = self.services.queues.clone();
+        let metrics = self.queue_metrics(partition, &config);
         let rates = Arc::new(RateLimits::new(
             keys::ADMIN_MATCHING_NAMESPACE_TO_PARTITION_DISPATCH_RATE
                 .get(&self.config)
@@ -134,6 +198,12 @@ impl Engine {
                     partition.gradual_change_key().as_bytes(),
                     services.time.now().fixed_offset(),
                 );
+        let mut described = partition.is_root().then(|| {
+            let ttl = keys::TASK_QUEUE_INFO_BY_BUILD_ID_TTL
+                .get(&self.config)
+                .value(args);
+            describe::cache(ttl, services.time.clone())
+        });
         let manager = Arc::new_cyclic(|weak: &Weak<Manager>| {
             let owner = weak.clone();
             let user_data = UserDataManager::new(UserDataParts {
@@ -157,11 +227,14 @@ impl Engine {
                 queue: OnceLock::new(),
                 versions: Mutex::default(),
                 config: config.clone(),
+                metrics: metrics.clone(),
                 fair,
                 closed: CancellationToken::new(),
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
-                scale: Mutex::default(),
+                scale: scale_manager(partition, &config, &metrics, services.time.clone()),
+                concurrency_limits: OnceLock::new(),
+                described: described.take(),
             }
         });
         let host: Arc<dyn QueueHost> = manager.clone();
@@ -169,10 +242,10 @@ impl Engine {
             partition,
             rates.clone(),
             self.readiness.clone(),
-            Box::new(|| Ok(None)),
+            manager.concurrency_limit_source(self),
         );
         let queue = PhysicalQueue::new(PhysicalQueueParts {
-            metrics: services.metrics.clone(),
+            metrics: metrics.clone(),
             services,
             config,
             queue: QueueKey::unversioned(partition.clone()),
@@ -185,10 +258,7 @@ impl Engine {
         let weak = Arc::downgrade(&manager);
         rates.on_change(move || {
             if let Some(m) = weak.upgrade() {
-                m.queue().refresh_limiters();
-                for q in lock(&m.versions).values() {
-                    q.refresh_limiters();
-                }
+                m.refresh_limiters();
             }
         });
         manager.queue.get_or_init(|| queue);
@@ -196,21 +266,113 @@ impl Engine {
     }
 }
 
+/// The tags of metrics about a partition.
+pub(crate) fn partition_tags(partition: &Partition, config: &QueueConfig) -> Vec<Tag> {
+    let name = partition.task_queue().name();
+    let by_task_queue = config.breakdown_metrics_by_task_queue();
+    let mut all = vec![
+        tags::namespace(config.namespace()),
+        tags::unsafe_task_queue(task_queue_tag(name, by_task_queue)),
+        tags::partition(&partition.metric_tag(config.breakdown_metrics_by_partition())),
+    ];
+    if let Ok(kind) = TaskQueueType::try_from(partition.task_type()) {
+        all.push(tags::task_queue_type(kind));
+    }
+    all
+}
+
 pub struct Manager {
-    engine: Weak<Engine>,
+    pub(crate) engine: Weak<Engine>,
     this: Weak<Self>,
     pub(crate) partition: Partition,
     queue: OnceLock<Arc<PhysicalQueue>>,
     versions: Mutex<HashMap<QueueVersion, Arc<PhysicalQueue>>>,
     pub(crate) config: Arc<QueueConfig>,
-    fair: bool,
-    closed: CancellationToken,
+    /// With the tags of the partition.
+    pub(crate) metrics: Handler,
+    pub(crate) fair: bool,
+    pub(crate) closed: CancellationToken,
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
-    scale: Mutex<Option<PartitionScaleState>>,
+    /// Only the root partition has it.
+    pub(crate) scale: Option<ScaleManager>,
+    concurrency_limits: OnceLock<Subscription>,
+    /// Answers that needed other partitions. Only the root partition has it.
+    pub(crate) described: Option<DescribeCache>,
 }
 
 impl Manager {
+    /// Only activities are limited, if the namespace may use that.
+    fn concurrency_limit_source(&self, engine: &Engine) -> ConcurrencyLimitSource {
+        if self.partition.task_type() != TaskQueueType::Activity as i32 {
+            return Box::new(|| Ok(None));
+        }
+        let is_enabled = keys::MATCHING_ENABLE_TASK_QUEUE_CONCURRENCY_LIMITS.get(&engine.config);
+        let config = self.config.clone();
+        let user_data = self.user_data.clone();
+        Box::new(move || {
+            if !is_enabled.value(config.namespace()) {
+                return Ok(None);
+            }
+            let data = user_data.user_data()?;
+            Ok(data.as_ref().and_then(|versioned| {
+                let per_type = &versioned.data.as_ref()?.per_type;
+                let config = per_type
+                    .get(&(TaskQueueType::Activity as i32))?
+                    .config
+                    .as_ref()?;
+                let limit = config.queue_concurrency_limit.as_ref()?.concurrency_limit?;
+                Some((limit, versioned.version))
+            }))
+        })
+    }
+
+    fn refresh_limiters(&self) {
+        self.queue().refresh_limiters();
+        for queue in self.versioned_queues() {
+            queue.refresh_limiters();
+        }
+    }
+
+    pub(crate) fn active_versions(&self) -> Vec<QueueVersion> {
+        lock(&self.versions).keys().cloned().collect()
+    }
+    pub(crate) fn versioned_queues(&self) -> Vec<Arc<PhysicalQueue>> {
+        lock(&self.versions).values().cloned().collect()
+    }
+    /// The user data for the type of this partition.
+    pub(crate) fn per_type_data<T>(
+        &self,
+        f: impl FnOnce(Option<&TaskQueueTypeUserData>) -> T,
+    ) -> Result<T> {
+        let data = self.user_data.user_data()?;
+        let data = data.as_ref().and_then(|d| d.data.as_ref());
+        Ok(f(
+            data.and_then(|d| d.per_type.get(&self.partition.task_type()))
+        ))
+    }
+    /// Whether the default queue, or the one of a build ID, has had a poller since `earliest`.
+    pub(crate) fn has_poller_after(&self, build_id: &str, earliest: i64) -> bool {
+        if build_id.is_empty() {
+            return self.queue().has_poller_after(earliest);
+        }
+        let queue = lock(&self.versions)
+            .get(&QueueVersion::build_id(build_id))
+            .cloned();
+        queue.is_some_and(|q| q.has_poller_after(earliest))
+    }
+    pub(crate) fn remove_poller(&self, identity: &str) {
+        self.queue().remove_poller(identity);
+        for queue in lock(&self.versions).values() {
+            queue.remove_poller(identity);
+        }
+    }
+    pub(crate) fn default_priority(&self, task: &mut Task) {
+        if task.effective_priority == 0 {
+            task.effective_priority =
+                crate::task::EFFECTIVE_PRIORITY_FACTOR * self.config.default_priority_key();
+        }
+    }
     pub fn queue(&self) -> &Arc<PhysicalQueue> {
         self.queue
             .get()
@@ -243,10 +405,10 @@ impl Manager {
                     &self.partition,
                     self.rates.clone(),
                     engine.readiness.clone(),
-                    Box::new(|| Ok(None)),
+                    self.concurrency_limit_source(&engine),
                 );
                 let q = PhysicalQueue::new(PhysicalQueueParts {
-                    metrics: services.metrics.clone(),
+                    metrics: self.metrics.clone(),
                     services,
                     config: self.config.clone(),
                     queue: QueueKey::new(self.partition.clone(), version.clone()),
@@ -312,7 +474,7 @@ impl Manager {
                 read => read,
             };
             let client = &*services.matching;
-            load_children(&this.partition, partitions, client, &services.metrics).await;
+            load_children(&this.partition, partitions, client, &this.metrics).await;
         };
         tokio::spawn(scope::background(caller, async move {
             tokio::select! {
@@ -322,15 +484,13 @@ impl Manager {
         }));
     }
 
-    pub fn check_config(&self) -> Result<()> {
+    /// Applies the rate limits in the user data.
+    pub fn refresh_config(&self) -> Result<()> {
         let data = self.user_data.user_data()?;
-        let data = data.as_ref().and_then(|d| d.data.as_ref());
         let config = data
-            .and_then(|d| d.per_type.get(&self.partition.task_type()))
+            .as_ref()
+            .and_then(|d| d.data.as_ref()?.per_type.get(&self.partition.task_type()))
             .and_then(|d| d.config.as_ref());
-        if config.is_some_and(|c| c.queue_concurrency_limit.is_some()) {
-            return Err(Error::unimplemented("matching concurrency limits"));
-        }
         self.rates.set_task_queue_config(config);
         Ok(())
     }
@@ -342,6 +502,18 @@ impl ManagedPartition for Manager {
         &self.partition
     }
     fn start(&self) {
+        if let Some(engine) = self.engine.upgrade()
+            && self.partition.task_type() == TaskQueueType::Activity as i32
+        {
+            let weak = self.this.clone();
+            let setting = keys::MATCHING_ENABLE_TASK_QUEUE_CONCURRENCY_LIMITS.get(&engine.config);
+            let (_, subscription) = setting.subscribe(self.config.namespace(), move |_| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.refresh_limiters();
+                }
+            });
+            self.concurrency_limits.get_or_init(|| subscription);
+        }
         self.user_data.start();
         self.queue().start();
         let mut data = self.user_data.watch_user_data();
@@ -354,6 +526,8 @@ impl ManagedPartition for Manager {
                     changed = data.changed() => if changed.is_err() { return },
                 }
                 let Some(m) = weak.upgrade() else { return };
+                // Fails only if the partition is closed.
+                let _ = m.refresh_config();
                 m.queue().user_data_changed();
                 let queues: Vec<_> = lock(&m.versions).values().cloned().collect();
                 for q in queues {
@@ -362,6 +536,9 @@ impl ManagedPartition for Manager {
             }
         });
         self.load_children_when_ready();
+        if let (Some(engine), Some(this)) = (self.engine.upgrade(), self.this.upgrade()) {
+            this.start_jobs(&engine);
+        }
     }
     async fn initialized(&self) -> Result<()> {
         self.user_data.wait_until_initialized().await?;
@@ -369,11 +546,17 @@ impl ManagedPartition for Manager {
     }
     fn stop(&self, cause: UnloadCause) {
         self.closed.cancel();
+        if let Some(scale) = &self.scale {
+            scale.stop();
+        }
         let versions = std::mem::take(&mut *lock(&self.versions));
         let queue = self.queue().clone();
         let user_data = self.user_data.clone();
-        if let Some(engine) = self.engine.upgrade() {
+        if let (Some(engine), Some(this)) = (self.engine.upgrade(), self.this.upgrade()) {
             engine.stopping.spawn(async move {
+                if let Some(scale) = &this.scale {
+                    scale.stopped().await;
+                }
                 for q in versions.into_values() {
                     q.stop(cause).await;
                     q.stopped().await;
@@ -408,7 +591,9 @@ impl QueueHost for Manager {
         }
     }
     fn start_scale_manager(&self, state: Option<PartitionScaleState>) {
-        *lock(&self.scale) = state;
+        if let (Some(scale), Some(this)) = (&self.scale, self.this.upgrade()) {
+            scale.start(state, this);
+        }
     }
     async fn add_spooled_task(&self, task: Task, queue: &PhysicalQueue) -> Result<()> {
         let mut task = task;
@@ -427,6 +612,11 @@ impl QueueHost for Manager {
         }
     }
     async fn adjusted_stats(&self, queue: &PhysicalQueue) -> TaskQueueStats {
-        crate::stats::aggregate_stats(&queue.stats_by_priority(true))
+        // Fails only if the partition is closed.
+        let Ok(shares) = PartitionStats::capture(self.queue()) else {
+            return TaskQueueStats::default();
+        };
+        let info = queue.describe(Some(&shares), false, false);
+        info.task_queue_stats.unwrap_or_default()
     }
 }

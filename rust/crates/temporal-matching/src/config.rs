@@ -113,6 +113,10 @@ task_queue_settings! {
     configured_fairness_counter: keys::CounterParams = MATCHING_FAIRNESS_COUNTER;
     partition_scale_manager_settings: keys::PartitionScaleManagerSettings =
         MATCHING_PARTITION_SCALE_MANAGER;
+    /// How far off the numbers of a client may be.
+    partition_scale_allowed_drift: keys::PartitionScaleAllowedDrift =
+        MATCHING_PARTITION_SCALE_ALLOWED_DRIFT;
+    simple_partition_scaler: keys::SimplePartitionScalerSettings = MATCHING_PARTITION_SCALER;
     breakdown_metrics_by_task_queue: bool = METRICS_BREAKDOWN_BY_TASK_QUEUE;
     breakdown_metrics_by_partition: bool = METRICS_BREAKDOWN_BY_PARTITION;
     breakdown_metrics_by_build_id: bool = METRICS_BREAKDOWN_BY_BUILD_ID;
