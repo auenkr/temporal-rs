@@ -133,6 +133,12 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		compute, err := svc.UpdateWorkerDeploymentVersionComputeConfig(ctx, &workflowservice.UpdateWorkerDeploymentVersionComputeConfigRequest{Namespace: ns, DeploymentVersion: version, RequestId: "missing-config"})
 		add("update compute config "+version.GetDeploymentName()+":"+version.GetBuildId(), compute, err)
 	}
+	deleted, err := svc.DeleteWorkerDeployment(ctx, &workflowservice.DeleteWorkerDeploymentRequest{Namespace: ns, DeploymentName: "missing"})
+	add("delete missing worker deployment", deleted, err)
+	for _, version := range []string{"", "invalid", "missing.v1"} {
+		removed, err := svc.DeleteWorkerDeploymentVersion(ctx, &workflowservice.DeleteWorkerDeploymentVersionRequest{Namespace: ns, Version: version})
+		add("delete worker deployment version "+version, removed, err)
+	}
 	metadata, err := svc.UpdateWorkerDeploymentVersionMetadata(ctx, &workflowservice.UpdateWorkerDeploymentVersionMetadataRequest{Namespace: ns})
 	add("empty deployment metadata update", metadata, err)
 	for _, identity := range []string{"", "operator"} {

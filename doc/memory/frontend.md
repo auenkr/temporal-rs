@@ -625,3 +625,9 @@ Compute config updates use "_update_compute_config_" plus the caller's
 request ID (or one generated UUID). Missing workflows must identify both
 the build ID and deployment name. The comparison only targets absent
 deployments to avoid mutating state between the frontend swaps.
+
+Both delete RPCs target the parent deployment workflow. DeleteWorkerDeployment
+absorbs History NotFound. DeleteWorkerDeploymentVersion absorbs only the
+workflow's "Version not found in deployment" application failure. An absent
+parent stays an error on that RPC. The version delete uses the same UUID for
+identity and update ID when the caller omitted identity.

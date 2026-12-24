@@ -1,4 +1,5 @@
 //! Worker deployment mutations are updates on the system workflows in the user namespace.
+mod delete;
 use temporal_common::{
     backoff::{self, Exponential},
     error::{ErrorKind, ServiceError},
@@ -32,7 +33,7 @@ fn retryable(error: &ServiceError) -> bool {
     }
 }
 
-fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&str>, compute: bool) -> Result<Payloads, ServiceError> {
+fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&str>, operation: &str) -> Result<Payloads, ServiceError> {
     let response = response.ok_or_else(|| ServiceError::internal("failed to update deployment workflow"))?;
     if response.stage() != Stage::Completed {
         return Err(ServiceError::workflow_not_ready("deployment update in progress"));
@@ -42,6 +43,18 @@ fn outcome(response: Option<UpdateWorkflowExecutionResponse>, manager: Option<&s
         Some(Value::Failure(failure)) => failure,
         None => return Err(ServiceError::internal("outcome missing success and failure")),
     };
+    let compute = operation == "update-version-compute-config";
+    if operation == "delete-version" {
+        if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info.as_ref()
+            && info.r#type == "Version not found in deployment" {
+            return Ok(Payloads::default());
+        }
+        if let Some(cause) = failure.cause.as_ref()
+            && let Some(FailureInfo::ApplicationFailureInfo(info)) = cause.failure_info.as_ref()
+            && info.r#type == "FailedPrecondition" {
+            return Err(ServiceError::failed_precondition(cause.message.clone()));
+        }
+    }
     let internal = |message: String| if compute { ServiceError::internal(format!("update version compute config failed: {message}")) } else { ServiceError::internal(message) };
     let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info else {
         return Err(internal(failure.message));
@@ -82,7 +95,7 @@ fn input(name: &str, args: &(impl prost::Message + prost::Name), identity: Strin
 impl WorkflowHandler {
     async fn deployment_update(&self, context: Context, namespace: String, namespace_id: String,
         workflow_id: String, update: update::Request, manager: Option<&str>) -> Result<Payloads, ServiceError> {
-        let compute = update.input.as_ref().is_some_and(|input| input.name == "update-version-compute-config");
+        let operation = update.input.as_ref().map(|input| input.name.clone()).unwrap_or_default();
         let request = history::UpdateWorkflowExecutionRequest {
             namespace_id,
             request: Some(UpdateWorkflowExecutionRequest {
@@ -95,7 +108,7 @@ impl WorkflowHandler {
         };
         backoff::retry(Exponential::new(Duration::from_millis(100)), retryable, context.deadline(), || async {
             let response = self.history.update_workflow_execution(context.call(request.clone())).await?;
-            outcome(response.into_inner().response, manager, compute)
+            outcome(response.into_inner().response, manager, &operation)
         }).await
     }
 
