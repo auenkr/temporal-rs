@@ -200,24 +200,27 @@ impl WorkflowApi {
         };
         if let Some(sticky) = &request.sticky_attributes
             && let Some(queue) = &sticky.worker_task_queue
-            && !queue.name.is_empty() {
+            && !queue.name.is_empty()
+        {
             state.set_sticky_task_queue(&queue.name, sticky.schedule_to_start_timeout)?;
         }
         let event = state
             .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
             .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
         match &command.attributes {
-        Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
-            super::activity::schedule(state, event.event_id, activity.clone())?;
-        }
-        Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) => {
-        state.add_workflow_execution_completed(WorkflowExecutionCompletedEventAttributes {
-            workflow_task_completed_event_id: event.event_id,
-            result: complete.result.clone(),
-            ..Default::default()
-        })?;
-        }
-        _ => return Err(Error::NotPorted("workflow task command")),
+            Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
+                super::activity::schedule(state, event.event_id, activity.clone())?;
+            }
+            Some(Attributes::CompleteWorkflowExecutionCommandAttributes(complete)) => {
+                state.add_workflow_execution_completed(
+                    WorkflowExecutionCompletedEventAttributes {
+                        workflow_task_completed_event_id: event.event_id,
+                        result: complete.result.clone(),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            _ => return Err(Error::NotPorted("workflow task command")),
         }
         lease
             .persist(

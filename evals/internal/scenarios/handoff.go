@@ -30,8 +30,8 @@ type storedRun struct {
 	shard int32
 	epoch int64
 	nodes int
-	next int64
-	root *persistencepb.ChasmNodeMetadata
+	next  int64
+	root  *persistencepb.ChasmNodeMetadata
 }
 
 // Read the authoritative PostgreSQL row without altering ownership or CHASM.
@@ -122,48 +122,48 @@ func HistoryHandoff(original string) Scenario {
 		// lets the next host finish it and reloads on the original creator.
 		var goRoot *persistencepb.ChasmNodeMetadata
 		for _, pair := range [][2]string{{original, cluster.Go}, {cluster.Go, original}} {
-		if goRoot != nil {
-			if err := env.Cluster.SwapHistory(ctx, original); err != nil {
+			if goRoot != nil {
+				if err := env.Cluster.SwapHistory(ctx, original); err != nil {
+					return err
+				}
+			}
+			queue := "takeover-" + uuid.NewString()
+			input = uuid.NewString()
+			run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, completeWorkflow, input)
+			if err != nil {
 				return err
 			}
-		}
-		queue := "takeover-" + uuid.NewString()
-		input = uuid.NewString()
-		run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, completeWorkflow, input)
-		if err != nil {
-			return err
-		}
-		open, err := swap(pair[0], run)
-		if err != nil {
-			return err
-		}
-		if open.next != 3 {
-			return fmt.Errorf("unexpected next event before first poll: %d", open.next)
-		}
-		if goRoot == nil {
-			goRoot = open.root
-		} else if !proto.Equal(goRoot, open.root) {
-			return fmt.Errorf("new run root differs: Go %v, candidate %v", goRoot, open.root)
-		}
-		w := worker.New(env.Client, queue, worker.Options{})
-		w.RegisterWorkflow(completeWorkflow)
-		if err := w.Start(); err != nil {
-			return err
-		}
-		defer w.Stop()
-		if err := run.Get(ctx, &result); err != nil {
-			return err
-		}
-		row, err := swap(pair[1], run)
-		if err != nil {
-			return err
-		}
-		if row.next != 6 || !proto.Equal(open.root, row.root) {
-			return fmt.Errorf("unexpected completion next=%d, root before=%v after=%v", row.next, open.root, row.root)
-		}
-		if err := reread(ctx, env.Namespace, id, run, pair[1], row, "completed:"+input); err != nil {
-			return err
-		}
+			open, err := swap(pair[0], run)
+			if err != nil {
+				return err
+			}
+			if open.next != 3 {
+				return fmt.Errorf("unexpected next event before first poll: %d", open.next)
+			}
+			if goRoot == nil {
+				goRoot = open.root
+			} else if !proto.Equal(goRoot, open.root) {
+				return fmt.Errorf("new run root differs: Go %v, candidate %v", goRoot, open.root)
+			}
+			w := worker.New(env.Client, queue, worker.Options{})
+			w.RegisterWorkflow(completeWorkflow)
+			if err := w.Start(); err != nil {
+				return err
+			}
+			defer w.Stop()
+			if err := run.Get(ctx, &result); err != nil {
+				return err
+			}
+			row, err := swap(pair[1], run)
+			if err != nil {
+				return err
+			}
+			if row.next != 6 || !proto.Equal(open.root, row.root) {
+				return fmt.Errorf("unexpected completion next=%d, root before=%v after=%v", row.next, open.root, row.root)
+			}
+			if err := reread(ctx, env.Namespace, id, run, pair[1], row, "completed:"+input); err != nil {
+				return err
+			}
 		}
 		return nil
 	}}
@@ -186,8 +186,8 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 		}
 	}
 	request := &workflowservice.GetWorkflowExecutionHistoryRequest{
-		Namespace: namespace,
-		Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		Namespace:       namespace,
+		Execution:       &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
 		MaximumPageSize: 1, HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT,
 	}
 	var events []*historypb.HistoryEvent
