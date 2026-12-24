@@ -21,8 +21,11 @@ modes described under [Tests](#tests).
 | Nexus endpoints | tested | tested | tested | not ported |
 | Visibility | not ported | not ported | not ported | not applicable |
 
-The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported but not tested
-yet.
+The manager layer (`src/manager`, `src/serialization`, `src/version_history.rs`) is ported and tested on
+the three SQL databases, see `TestRustManagers`. Not run: the tests of Go's history task queue manager that
+use a failing store or call blob deserialization directly.
+
+`TestRustTaskQueueKeys` shows that Go and Rust put a task queue into the same row (farm hash).
 
 Not ported: all visibility stores including Elasticsearch, Cassandra.
 
