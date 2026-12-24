@@ -196,7 +196,6 @@ fn task_queue(partition: &Partition, kind: TaskQueueKind) -> TaskQueue {
 }
 
 /// Polls the normal partition `target` for a poll that `source` got. `None` if there is no task.
-#[allow(deprecated, reason = "older workers still send the deprecated fields")]
 pub async fn forward_poll(
     client: &dyn MatchingClient,
     metadata: &PollMetadata,

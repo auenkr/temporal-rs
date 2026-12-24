@@ -1,7 +1,10 @@
 //! The Temporal matching service, interchangeable with `go/service/matching`.
 //!
 //! The design, and the rules that keep tasks from getting lost, are in `doc/memory/matching.md`.
+// Older workers and nodes still use the deprecated fields.
+#![allow(deprecated)]
 
+pub mod backlog;
 pub mod backlog_age;
 pub mod bits;
 pub mod call;
@@ -17,17 +20,28 @@ pub mod fc;
 pub mod fc_manager;
 pub mod forwarder;
 pub mod hlc;
+pub mod hooks;
 pub mod limiter;
 pub mod liveness;
 pub mod matcher;
 pub mod matcher_data;
+pub mod partition_counts;
 pub mod partition_scaler;
+pub mod persistence;
+pub mod physical_queue;
 pub mod poll;
 pub mod poller_history;
 pub mod queue_key;
 pub mod rate_limits;
+pub mod scale_manager;
+pub mod services;
+pub mod stats;
 pub mod task;
 pub mod task_tracker;
+#[cfg(test)]
+mod testing;
+pub mod unload;
+pub mod user_data;
 pub mod user_data_merge;
 pub mod validator;
 pub mod version_rules;

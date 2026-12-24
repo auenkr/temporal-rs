@@ -6,11 +6,16 @@ use std::sync::Arc;
 
 use temporal_common::go::Duration;
 use temporal_common::tqid::TaskQueue as TaskQueueId;
-use temporal_dynamicconfig::{Collection, Global, Property, TaskQueue, keys};
+use temporal_dynamicconfig::{Collection, Global, Namespace, Property, TaskQueue, keys};
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
+
+use crate::counter::{CounterParams, GrowParams, ReseedInterval, SketchParams};
 
 /// The most priority levels that can be configured.
 pub const MAX_PRIORITY_LEVELS: i32 = 60;
+
+/// How many task IDs a lease of a queue has. Nodes have to agree on it.
+const RANGE_SIZE: i64 = 100_000;
 
 macro_rules! task_queue_settings {
     ($($(#[$doc:meta])* $name:ident: $type:ty = $key:ident;)*) => {
@@ -41,6 +46,13 @@ pub struct QueueConfig {
     task_type: TaskQueueType,
     settings: Settings,
     query_poller_unavailable_window: Property<Duration, Global>,
+    get_user_data_long_poll_timeout: Property<Duration, Global>,
+    get_user_data_refresh: Property<Duration, Global>,
+    poller_history_ttl: Property<Duration, Namespace>,
+    max_versions_in_task_queue: Property<i64, Namespace>,
+    enable_deployment_versions: Property<bool, Namespace>,
+    /// Always [`RANGE_SIZE`], except in tests.
+    pub(crate) range_size: i64,
 }
 
 task_queue_settings! {
@@ -61,7 +73,47 @@ task_queue_settings! {
     emit_dispatch_latency_at_poll: bool = MATCHING_EMIT_TASK_DISPATCH_LATENCY_AT_POLL;
     session_worker_queue_drain_max_rate_per_second: f64 =
         MATCHING_SESSION_WORKER_QUEUE_DRAIN_MAX_RATE_PER_SECOND;
+    configured_read_partitions: i64 = MATCHING_NUM_TASKQUEUE_READ_PARTITIONS;
+    configured_write_partitions: i64 = MATCHING_NUM_TASKQUEUE_WRITE_PARTITIONS;
     configured_priority_levels: i64 = MATCHING_PRIORITY_LEVELS;
+    /// How many tasks of a subqueue to keep in memory.
+    get_tasks_batch_size: i64 = MATCHING_GET_TASKS_BATCH_SIZE;
+    /// Reads more tasks once this many are left in memory.
+    get_tasks_reload_at: i64 = MATCHING_GET_TASKS_RELOAD_AT;
+    /// The most tasks in one write.
+    max_task_batch_size: i64 = MATCHING_MAX_TASK_BATCH_SIZE;
+    max_task_delete_batch_size: i64 = MATCHING_MAX_TASK_DELETE_BATCH_SIZE;
+    task_delete_interval: Duration = MATCHING_TASK_DELETE_INTERVAL;
+    /// How often to write the metadata of a queue.
+    update_ack_interval: Duration = MATCHING_UPDATE_ACK_INTERVAL;
+    metadata_update_on_append_interval: Duration = MATCHING_METADATA_UPDATE_ON_APPEND_INTERVAL;
+    /// How many tasks may wait to be written.
+    outstanding_task_appends_threshold: i64 = MATCHING_OUTSTANDING_TASK_APPENDS_THRESHOLD;
+    fairness_pass_dither: bool = MATCHING_FAIRNESS_PASS_DITHER;
+    /// If not zero, backlog metrics are attributed to versions by the partition.
+    backlog_metrics_emit_interval: Duration = MATCHING_BACKLOG_METRICS_EMIT_INTERVAL;
+    /// How long a queue stays in memory without use.
+    max_task_queue_idle_time: Duration = MATCHING_MAX_TASK_QUEUE_IDLE_TIME;
+    /// A poll that waited longer than this for a new task shows that there are too many pollers.
+    poller_scaling_wait_time: Duration = MATCHING_POLLER_SCALING_WAIT_TIME;
+    poller_scaling_decisions_per_second: f64 = MATCHING_POLLER_SCALING_DECISIONS_PER_SECOND;
+    /// The age of tasks above which there are too few pollers.
+    poller_scaling_backlog_age_scale_up: Duration = MATCHING_POLLER_SCALING_BACKLOG_AGE_SCALE_UP;
+    /// How much faster tasks may be added than dispatched before there are too few pollers.
+    poller_scaling_task_add_to_dispatch_ratio: f64 =
+        MATCHING_POLLER_SCALING_TASK_ADD_TO_DISPATCH_RATIO;
+    use_signals_v2_for_poller_scaling: bool = MATCHING_USE_SIGNALS_V2_FOR_POLLER_SCALING;
+    enable_poller_scaling_decision_metrics: bool =
+        MATCHING_ENABLE_POLLER_SCALING_DECISION_METRICS;
+    deployment_version_monitor_grace_period: Duration =
+        MATCHING_DEPLOYMENT_VERSION_MONITOR_GRACE_PERIOD;
+    deployment_version_monitor_interval: Duration = MATCHING_DEPLOYMENT_VERSION_MONITOR_INTERVAL;
+    configured_fairness_counter: keys::CounterParams = MATCHING_FAIRNESS_COUNTER;
+    partition_scale_manager_settings: keys::PartitionScaleManagerSettings =
+        MATCHING_PARTITION_SCALE_MANAGER;
+    breakdown_metrics_by_task_queue: bool = METRICS_BREAKDOWN_BY_TASK_QUEUE;
+    breakdown_metrics_by_partition: bool = METRICS_BREAKDOWN_BY_PARTITION;
+    breakdown_metrics_by_build_id: bool = METRICS_BREAKDOWN_BY_BUILD_ID;
 }
 
 impl QueueConfig {
@@ -73,11 +125,77 @@ impl QueueConfig {
                 .unwrap_or(TaskQueueType::Unspecified),
             settings: Settings::new(collection),
             query_poller_unavailable_window: keys::QUERY_POLLER_UNAVAILABLE_WINDOW.get(collection),
+            get_user_data_long_poll_timeout: keys::MATCHING_GET_USER_DATA_LONG_POLL_TIMEOUT
+                .get(collection),
+            get_user_data_refresh: keys::MATCHING_GET_USER_DATA_REFRESH.get(collection),
+            poller_history_ttl: keys::POLLER_HISTORY_TTL.get(collection),
+            max_versions_in_task_queue: keys::MATCHING_MAX_VERSIONS_IN_TASK_QUEUE.get(collection),
+            enable_deployment_versions: keys::ENABLE_DEPLOYMENT_VERSIONS.get(collection),
+            range_size: RANGE_SIZE,
+        }
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// How long pollers are remembered after their last poll.
+    pub fn poller_history_ttl(&self) -> Duration {
+        self.poller_history_ttl.value(&self.namespace)
+    }
+
+    /// How many deployment versions may have this task queue.
+    pub fn max_versions_in_task_queue(&self) -> i64 {
+        self.max_versions_in_task_queue.value(&self.namespace)
+    }
+
+    pub fn enable_deployment_versions(&self) -> bool {
+        self.enable_deployment_versions.value(&self.namespace)
+    }
+
+    /// The counters of tasks per fairness key.
+    pub fn fairness_counter(&self) -> CounterParams {
+        let params = self.configured_fairness_counter();
+        let size = |n: i64| usize::try_from(n).unwrap_or(0);
+        let grow = params.cms.grow;
+        // Zero turns it off.
+        let can_grow = grow.threshold != 0.0 && grow.ratio != 0.0;
+        CounterParams {
+            map_limit: size(params.map_limit),
+            sketch: SketchParams {
+                width: size(params.cms.w),
+                depth: size(params.cms.d),
+                grow: can_grow.then(|| GrowParams {
+                    skip_rate_decay: size(grow.skip_rate_decay),
+                    threshold: grow.threshold,
+                    ratio: grow.ratio,
+                    max_width: size(grow.max_w),
+                }),
+                reseed_interval: ReseedInterval::new(size(params.cms.reseed.interval)),
+            },
         }
     }
 
     pub fn query_poller_unavailable_window(&self) -> Duration {
         self.query_poller_unavailable_window.get()
+    }
+
+    /// How long partitions wait for new user data in one request.
+    pub fn get_user_data_long_poll_timeout(&self) -> Duration {
+        self.get_user_data_long_poll_timeout.get()
+    }
+
+    /// How often the owner of user data reads it from the database.
+    pub fn get_user_data_refresh(&self) -> Duration {
+        self.get_user_data_refresh.get()
+    }
+
+    pub fn num_read_partitions(&self) -> i64 {
+        self.configured_read_partitions().max(1)
+    }
+
+    pub fn num_write_partitions(&self) -> i64 {
+        self.configured_write_partitions().max(1)
     }
 
     /// The degree of the tree of partitions.

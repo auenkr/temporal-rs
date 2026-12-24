@@ -239,6 +239,20 @@ and ack levels, backlog age, version sets and rules, user data merging, poller h
 rate limits, partition scaling decisions, flow control, the matcher with its forwarder, the task
 validator.
 
-Missing: backlog managers and persistence, partition manager, engine, RPC handlers. The traits in
+Backlog managers, persistence and physical queues are ported on worker/m4-resume.
+Missing: partition manager lifecycle and routing, engine, RPC handlers. The traits in
 `client.rs` have no implementation that sends requests yet. Nothing is wired into `temporal-server`. See the M4 row in
 [plan.md](plan.md).
+
+## Physical queue and partition statistics
+
+The default ack sync period is one minute. Empty draining queues finish on the sync tick.
+Use a short explicit interval in the five-second drain test. Poller scaling defaults to V2
+(task latency and sync matches), so tests supplying backlog age and dispatch rates must select V1.
+
+For DescribeTaskQueuePartition, call stats::adjusted_stats before aggregate_stats. Go rounds
+both shares up separately per priority and retains the oldest age for each nonempty share.
+A ramp to unversioned leaves its share on the default queue. The Matching reference job overlays
+evals/testdata/matching/stats_test.go on Go to compare 2,000 splits including exact rate bits.
+PartitionStats::capture takes one default queue snapshot per describe request. Pass it to
+PhysicalQueue::describe for each loaded version. Queue selection and RPC wiring remain open.

@@ -24,7 +24,7 @@ use temporal_proto::temporal::api::taskqueue::v1::{
 use temporal_proto::temporal::server::api::persistence::v1::AssignmentRule;
 
 /// The least number of cases of each kind, so that a broken generator does not pass.
-const KINDS: [(&str, usize); 8] = [
+const KINDS: [(&str, usize); 9] = [
     ("queue_name", 10_000),
     ("build_id_hash", 10_000),
     ("ramp", 10_000),
@@ -33,6 +33,7 @@ const KINDS: [(&str, usize); 8] = [
     ("next_level", 10_000),
     ("limiter", 2_000),
     ("bits", 2_000),
+    ("stats_split", 2_000),
 ];
 
 #[test]
@@ -74,6 +75,7 @@ fn parse<T: DeserializeOwned>(input: &Json) -> T {
 fn run(kind: &str, input: &Json) -> Json {
     match kind {
         "queue_name" => queue_name(input),
+        "stats_split" => stats_split(input),
         "build_id_hash" => json!(hash_build_id(input.as_str().unwrap())),
         "ramp" => ramp(input),
         "compact8" => {
@@ -178,4 +180,26 @@ fn limiter(input: &Json) -> Json {
         out.extend([ready.0, ready.delay(now), ready.available(p, now).into()]);
     }
     json!(out)
+}
+
+fn stats_split(input: &Json) -> Json {
+    use temporal_proto::temporal::api::taskqueue::v1::TaskQueueStats;
+
+    let pct = f32::from_bits(parse(&input[0]));
+    let (count, seconds, add, dispatch, limited): (i64, i64, u32, u32, bool) = parse(&input[1]);
+    let stats = TaskQueueStats {
+        approximate_backlog_count: count,
+        approximate_backlog_age: Some(prost_types::Duration { seconds, nanos: 0 }),
+        tasks_add_rate: f32::from_bits(add),
+        tasks_dispatch_rate: f32::from_bits(dispatch),
+        rate_limiting_active: limited,
+    };
+    let (current, ramp) = temporal_matching::stats::split_stats(&stats, pct);
+    json!([current, ramp].map(|s| (
+        s.approximate_backlog_count,
+        s.approximate_backlog_age.unwrap().seconds,
+        s.tasks_add_rate.to_bits(),
+        s.tasks_dispatch_rate.to_bits(),
+        s.rate_limiting_active,
+    )))
 }
