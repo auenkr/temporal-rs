@@ -325,6 +325,32 @@ func globalRestore() (err error) {
 	if err != nil {
 		return err
 	}
+	// Go History schedules the operations. Keep them outside the restore
+	// namespace so the exact refresh counts remain independent of callbacks.
+	callbackNS := "callbacks-" + uuid.NewString()
+	var pending []httpCompletion
+	var goCallbacks []nexusHTTPResult
+	if mode := os.Getenv("RESTORE_RUST_PEERS"); mode == "go" || mode == "matching" {
+		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: callbackNS, IsGlobalNamespace: true, ActiveClusterName: active.name,
+			Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+			WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+		})
+		if err != nil {
+			return err
+		}
+		if err := standby.waitState(ctx, callbackNS, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+			return err
+		}
+		pending, err = prepareHTTPCompletions(ctx, callbackNS)
+		if err != nil {
+			return fmt.Errorf("prepare global callbacks: %w", err)
+		}
+		goCallbacks, err = completeHTTPAt(ctx, active.workflow, callbackNS, pending, 0, standby.httpPort)
+		if err != nil {
+			return fmt.Errorf("Go forwarded callbacks: %w", err)
+		}
+	}
 	if err := standby.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
@@ -345,6 +371,16 @@ func globalRestore() (err error) {
 	candidate, err := restoreRejections(ctx, active, standby, name, want)
 	if err != nil {
 		return err
+	}
+	if len(pending) > 0 {
+		got, err := completeHTTPAt(ctx, active.workflow, callbackNS, pending, 1, standby.httpPort)
+		if err != nil {
+			return fmt.Errorf("Rust forwarded callbacks: %w", err)
+		}
+		if !slices.Equal(goCallbacks, got) {
+			return fmt.Errorf("standby callbacks: Go %+v, Rust %+v", goCallbacks, got)
+		}
+		fmt.Printf("matched %d forwarded callback responses with terminal histories\n", len(got))
 	}
 	if err := compareAnswers("restore rejections", 0, baseline, candidate); err != nil {
 		return err
