@@ -439,7 +439,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 	if err != nil {
 		return fmt.Errorf("promote: %w", err)
 	}
-	var takeover *commonpb.WorkflowExecution
+	var takeover, competing *commonpb.WorkflowExecution
 	var namespaceID string
 	var terminatedAt time.Time
 	mode := os.Getenv("RESTORE_RUST_PEERS")
@@ -481,7 +481,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		}
 		if i > 0 {
 			previous := []*restoreCluster{active, standby}[i-1]
-			if err := checkFailoverRouting(ctx, name, previous, target, version); err != nil {
+			if err := checkFailoverRouting(ctx, name, previous, target, version, &competing); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
 			if i == sourceIndex+1 && takeover != nil {
@@ -547,7 +547,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		}
 	}
 	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
-		return observeFailback(ctx, active, standby, name, namespaceID, takeover, terminatedAt)
+		return observeFailback(ctx, active, standby, name, namespaceID, takeover, competing, terminatedAt)
 	}
 	return nil
 }
@@ -700,7 +700,7 @@ func waitForReplicationAcks(ctx context.Context, remote string, since, writeEpoc
 // DescribeNamespace reads persistence before the History caches converge.
 // Signal a nonexistent execution locally to probe ownership without creating
 // a workflow on a stale owner, then exercise forwarding from the old active.
-func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64) error {
+func checkFailoverRouting(ctx context.Context, name string, previous, target *restoreCluster, version int64, competing **commonpb.WorkflowExecution) error {
 	probe := &wf.SignalWorkflowExecutionRequest{
 		Namespace: name, WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: uuid.NewString()},
 		SignalName: "probe", RequestId: uuid.NewString(),
@@ -738,9 +738,13 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		// Isolate History convergence from the independent Frontend start cache.
 		starter = target.workflow
 	}
-	_, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
+	execution, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
+	}
+	if version == 2 {
+		*competing = execution
+		fmt.Printf("completed competing run %s\n", execution.RunId)
 	}
 	for _, event := range history.Events {
 		if event.Version != version {
@@ -761,7 +765,7 @@ func shardOneWorkflow(ns string) string {
 	}
 }
 
-func observeFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, original *commonpb.WorkflowExecution, terminated time.Time) error {
+func observeFailback(ctx context.Context, active, standby *restoreCluster, name, ns string, original, competing *commonpb.WorkflowExecution, terminated time.Time) error {
 	request := smokeStartRequest(name)
 	request.WorkflowId = shardOneWorkflow(ns)
 	start, err := active.workflow.StartWorkflowExecution(ctx, request)
@@ -801,12 +805,15 @@ func observeFailback(ctx context.Context, active, standby *restoreCluster, name,
 			if err != nil || !acked {
 				converged = false
 			}
-			for j, run := range []*commonpb.WorkflowExecution{original, canary} {
+			for j, run := range []*commonpb.WorkflowExecution{original, canary, competing} {
 				h, err := c.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: run})
 				events := h.GetHistory().GetEvents()
 				fmt.Printf("cell=%s run=%s error=%v history=", c.name, run.RunId, err)
 				for _, e := range events {
 					fmt.Printf("%d@%d:%s ", e.EventId, e.Version, e.EventType)
+					if f := e.GetWorkflowTaskFailedEventAttributes(); f != nil {
+						fmt.Printf("cause=%s ", f.Cause)
+					}
 				}
 				fmt.Println()
 				if j == 0 && (len(events) != 3 || events[2].Version != 2 || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED) {
