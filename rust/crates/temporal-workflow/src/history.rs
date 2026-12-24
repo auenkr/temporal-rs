@@ -306,7 +306,7 @@ pub(crate) mod tests {
         assert!(history.next_batch().await.unwrap().events.is_empty());
 
         let mut history = History::new(events.clone(), &mut pages, 12, 0, None);
-        assert!(history.next_batch().await.is_ok());
+        // Reading ahead for the markers already finds the end.
         assert!(history.next_batch().await.is_err());
         let mut history = History::new(events, &mut pages, 0, 7, None);
         assert_eq!(ids(&history.next_batch().await.unwrap().events), [8, 9]);

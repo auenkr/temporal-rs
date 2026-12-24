@@ -171,7 +171,7 @@ fn chain(execution: Option<WorkflowExecution>) -> (Option<WorkflowExecution>, St
 /// What one look at a workflow found.
 #[derive(Debug, PartialEq)]
 enum Seen {
-    Response(WatchWorkflowResponse),
+    Response(Box<WatchWorkflowResponse>),
     /// The run goes on in another one.
     Follow(String),
     StillRunning,
@@ -225,11 +225,11 @@ fn closed(status: Status, event: HistoryEvent, limit: i64) -> Result<Seen, Servi
     if !next_run.is_empty() {
         return Ok(Seen::Follow(next_run));
     }
-    Ok(Seen::Response(WatchWorkflowResponse {
+    Ok(Seen::Response(Box::new(WatchWorkflowResponse {
         status: status.into(),
         result_failure,
         close_time: event.event_time,
-    }))
+    })))
 }
 
 /// Whether a run is among the state that was not closed when the request was made.
@@ -309,7 +309,7 @@ impl Activities {
                     ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
                 ) =>
             {
-                return Ok(Seen::Response(WatchWorkflowResponse::default()));
+                return Ok(Seen::Response(Box::default()));
             }
             Err(error) => return Err(error),
         };
@@ -329,10 +329,10 @@ impl Activities {
             return Ok(if request.long_poll {
                 Seen::StillRunning
             } else {
-                Seen::Response(WatchWorkflowResponse {
+                Seen::Response(Box::new(WatchWorkflowResponse {
                     status: Status::Running.into(),
                     ..Default::default()
-                })
+                }))
             });
         }
         let last_event = GetWorkflowExecutionHistoryRequest {
@@ -383,7 +383,7 @@ impl Activities {
             };
             match self.try_watch(&context, until, &request).await {
                 Ok(Seen::Response(response)) => {
-                    return Ok(Some(value::single(value::message(&response))));
+                    return Ok(Some(value::single(value::message(&*response))));
                 }
                 Ok(Seen::Follow(run)) => request.execution.get_or_insert_default().run_id = run,
                 Ok(Seen::StillRunning) => {}

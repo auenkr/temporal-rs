@@ -82,7 +82,7 @@ pub(super) fn request(
         let id = Uuid::new_v4().to_string();
         let state = BackfillerState {
             backfill_id: id.clone(),
-            request: Some(Request::BackfillRequest(backfill.clone())),
+            request: Some(Request::BackfillRequest(*backfill)),
             ..Default::default()
         };
         (id, state)

@@ -252,7 +252,7 @@ impl Core {
         Schedule {
             spec: Some(self.spec.clone()),
             action: Some(self.action.clone()),
-            policies: Some(self.policies.clone()),
+            policies: Some(self.policies),
             state: Some(self.schedule_state.clone()),
         }
     }
