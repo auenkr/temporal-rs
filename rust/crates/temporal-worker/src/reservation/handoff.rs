@@ -87,10 +87,7 @@ pub async fn manual_trigger(
     });
     // The frontend refuses a long poll without a deadline.
     poll.set_timeout(std::time::Duration::from_secs(70));
-    let task = client
-        .poll_workflow_task_queue(poll)
-        .await?
-        .into_inner();
+    let task = client.poll_workflow_task_queue(poll).await?.into_inner();
     ensure!(
         task.workflow_type
             .as_ref()
