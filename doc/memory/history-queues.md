@@ -68,3 +68,18 @@ Run the workflow_timeout_visibility Evals scenario with history=rust and the oth
 three Go services. An isolated queue ensures the first poll goes unanswered. The
 scenario checks running visibility, a second delivery at attempt two, a single timeout,
 then close time and eight history events in the visibility row.
+
+## User timer execution on M6 dd2a634
+
+Go executeUserTimerTimeoutTask drains the ordered pending timer sequence using
+the later of queue fire time and shard time at millisecond precision. A canceled
+timer may leave a wakeup. A replay with no due timers releases the lease without
+writing. Persist all due TimerFired events together and schedule a workflow task
+only when one is missing. Transaction close creates the next timer task. The
+timer eval uses a one-second SDK timer and requires exactly one TimerFired.
+Time-skipping offsets remain outside this implementation.
+
+PostgreSQL queue_crash run 51515727660 on ec29c7a passed once on Go and twice
+on Rust History using Go Matching. The same transfer changed from unacknowledged
+to acknowledged across ranges 1 and 2. SQL rejected stale ownership and writes.
+Two Matching acceptances led to one committed start and five ordered events.
