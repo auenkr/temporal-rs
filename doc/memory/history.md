@@ -519,3 +519,29 @@ In the shard fake, a failed conditional update goes through the execution
 manager's trim_history_node path. Its read_history_branch needs an empty
 page when no history nodes were stored. An unimplemented read panics in
 the detached write and hides the original condition failure.
+
+### Worker deployment registration dependencies
+
+M4 routes generated HistoryService requests using the outer namespace ID
+and the annotated workflow ID. For DescribeWorkflowExecution it is
+request.execution.workflow_id. For ExecuteMultiOperation it is the outer
+workflow_id. The handler resolves that shard once for the whole request.
+
+1. Port service/history/api/describeworkflow/api.go. Split the consistency
+   check from WorkflowApi::running so a closed run can be described. Resolve
+   an omitted run under the current-pointer lock and recheck if closed.
+   The deployment client checks workflow_execution_info.status for Running
+   and treats NotFound as absent. Return the full config, pending items,
+   callbacks and extended info, including memo and search attributes from
+   visibility when relocated. Clone response fields before releasing the lease.
+2. Port the start and update handlers, then api/multioperation/api.go. Check
+   active namespace first. Require exactly two operations in start/update
+   order. Use one lease and a single atomic write with update effects, handling
+   retries against an existing run. The deployment client requests Completed
+   and retries successful incomplete responses. Preserve operation-specific
+   failures, attach a missing start vector clock as in handler.go and return
+   both response variants. Never dispatch two independent RPCs.
+3. Exercise Go deployment registration against the Rust handler, including
+   missing, running and closed deployments, duplicate request IDs, update
+   rejection, and rollback after a conditional write failure. Keep these
+   two methods unimplemented until their dependencies are available.
