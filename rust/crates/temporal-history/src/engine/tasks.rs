@@ -84,6 +84,7 @@ impl WorkflowApi {
             let is_bound_anew = super::session::bind(state, &poll)?;
             // A speculative task stays in memory if its start changed nothing else.
             if task.kind != WorkflowTaskType::Speculative || is_bound_anew || state.is_dirty() {
+                state.prepare_callback_workflow_task()?;
                 lease = lease
                     .persist(
                         shard.as_ref(),
@@ -372,6 +373,7 @@ impl WorkflowApi {
             state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
         }
         let mut committed = if completed.is_some() || needs_task {
+            state.prepare_callback_workflow_task()?;
             lease
                 .persist(
                     shard.as_ref(),

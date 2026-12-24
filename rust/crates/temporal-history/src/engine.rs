@@ -2,6 +2,7 @@
 //! this object, so keep only a weak reference back to the shard.
 mod activity;
 pub(crate) mod background;
+pub mod callback;
 pub mod child;
 mod continuation;
 mod delete;

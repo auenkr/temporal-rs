@@ -29,10 +29,11 @@ pub enum TaskError {
     #[error("{0}")]
     Terminal(String),
     /// The circuit breaker of the destination counts this. The rest of the queue sees the source.
-    #[error("destination down: {message}\n{source}")]
+    /// Without one the task is done: it saved that the destination is down, and what follows.
+    #[error("destination down: {message}{}", .source.as_ref().map_or(String::new(), |e| format!("\n{e}")))]
     DestinationDown {
         message: String,
-        source: Box<TaskError>,
+        source: Option<Box<TaskError>>,
     },
     /// The next attempt writes the task to the dead letter queue (`ErrTerminalTaskFailure`).
     #[error("original task failed and this task is now to send the original to the DLQ: {0}")]
@@ -61,17 +62,17 @@ impl From<ServiceError> for TaskError {
 }
 
 impl TaskError {
-    pub fn destination_down(message: impl Into<String>, source: impl Into<Self>) -> Self {
+    pub fn destination_down(message: impl Into<String>, source: Option<Self>) -> Self {
         Self::DestinationDown {
             message: message.into(),
-            source: Box::new(source.into()),
+            source: source.map(Box::new),
         }
     }
 
     pub fn service(&self) -> Option<&ServiceError> {
         match self {
             Self::History(Error::Service(err)) => Some(err),
-            Self::DestinationDown { source, .. } => source.service(),
+            Self::DestinationDown { source, .. } => source.as_ref()?.service(),
             _ => None,
         }
     }
@@ -112,7 +113,9 @@ impl TaskError {
                 | Error::Deserialization(_)
                 | Error::NotPorted(_),
             ) => true,
-            Self::DestinationDown { source, .. } => source.has_terminal_type(),
+            Self::DestinationDown { source, .. } => {
+                source.as_ref().is_some_and(|source| source.has_terminal_type())
+            }
             _ => false,
         }
     }
@@ -122,7 +125,9 @@ impl TaskError {
     pub fn is_not_ported(&self) -> bool {
         match self {
             Self::History(Error::NotPorted(_)) => true,
-            Self::DestinationDown { source, .. } => source.is_not_ported(),
+            Self::DestinationDown { source, .. } => {
+                source.as_ref().is_some_and(|source| source.is_not_ported())
+            }
             _ => false,
         }
     }
@@ -243,7 +248,7 @@ mod tests {
         assert!(busy.is_busy_workflow() && busy.is_user_error());
         assert!(TaskError::from(ServiceError::not_found("x")).is_not_found());
         assert_eq!(busy.go_type_name(), "serviceerror.ResourceExhausted");
-        let down = TaskError::destination_down("down", busy);
+        let down = TaskError::destination_down("down", Some(busy));
         assert!(down.is_busy_workflow());
         assert_eq!(down.to_string(), "destination down: down\nx");
         assert!(TaskError::from(ServiceError::namespace_handover()).is_namespace_handover());

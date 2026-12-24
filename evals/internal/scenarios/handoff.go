@@ -37,10 +37,10 @@ type storedRun struct {
 
 // Read the authoritative PostgreSQL row without altering ownership or CHASM.
 func inspectRun(ctx context.Context, ns string, run client.WorkflowRun) (storedRun, error) {
-	return inspectNodes(ctx, ns, run, false)
+	return inspectNodes(ctx, ns, run, 0)
 }
 
-func inspectNodes(ctx context.Context, ns string, run client.WorkflowRun, callback bool) (storedRun, error) {
+func inspectNodes(ctx context.Context, ns string, run client.WorkflowRun, expectedCallbacks int) (storedRun, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
@@ -63,7 +63,7 @@ GROUP BY e.shard_id,s.range_id,e.next_event_id;`)
 	if _, err := fmt.Sscan(string(out), &row.shard, &row.epoch, &row.nodes, &row.next, &metadata, &row.nodeBytes, &callbacks); err != nil {
 		return row, fmt.Errorf("invalid execution row %q: %w", out, err)
 	}
-	if metadata == "-" || (!callback && row.nodes != 1) || (callback && callbacks != 1) {
+	if metadata == "-" || (expectedCallbacks == 0 && row.nodes != 1) || callbacks != expectedCallbacks {
 		return row, fmt.Errorf("unexpected CHASM tree: nodes=%d callbacks=%d root present=%t", row.nodes, callbacks, metadata != "-")
 	}
 	data, err := hex.DecodeString(metadata)

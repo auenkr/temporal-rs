@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,7 +30,19 @@ import (
 // Go owns callback delivery. Rust may read this execution but must refuse
 // mutations that require running the callback state machine.
 func CallbackHandoff(original string) Scenario {
-	return Scenario{Name: "callback_handoff", Once: true, Run: func(ctx context.Context, env *Env) error {
+	return callbackScenario("callback_handoff", original, false)
+}
+
+func CallbackRetry(original string) Scenario {
+	return callbackScenario("callback_retry", original, true)
+}
+
+func CallbackMulti(original string) Scenario {
+	return callbackScenario("callback_multi", original, true)
+}
+
+func callbackScenario(name, original string, retry bool) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		if original != cluster.Go {
 			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 				return err
@@ -43,19 +56,28 @@ func CallbackHandoff(original string) Scenario {
 		input := uuid.NewString()
 		want := "completed:" + input
 		path := "/" + uuid.NewString()
-		delivered := make(chan error, 2)
+		multi := name == "callback_multi"
+		successPath := "/" + uuid.NewString()
+		delivered := make(chan error, 4)
 		ready := make(chan struct{})
-		var verifyInvocation func() error
+		var attempts, successes atomic.Int32
+		var verifyInvocation func(string, int32) error
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sibling := multi && r.URL.Path == successPath
+			counter := &attempts
+			if sibling {
+				counter = &successes
+			}
+			attempt := counter.Add(1)
 			var got string
 			err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&got)
-			if err == nil && (r.URL.Path != path || r.Method != http.MethodPost || r.Header.Get("Nexus-Operation-State") != "succeeded" || got != want) {
+			if err == nil && ((!sibling && r.URL.Path != path) || r.Method != http.MethodPost || r.Header.Get("Nexus-Operation-State") != "succeeded" || got != want) {
 				err = fmt.Errorf("unexpected callback %s %s state=%q result=%q", r.Method, r.URL.Path, r.Header.Get("Nexus-Operation-State"), got)
 			}
 			if err == nil {
 				select {
 				case <-ready:
-					err = verifyInvocation()
+					err = verifyInvocation(r.URL.Path, attempt-1)
 				case <-r.Context().Done():
 					err = r.Context().Err()
 				}
@@ -63,6 +85,11 @@ func CallbackHandoff(original string) Scenario {
 			select {
 			case delivered <- err:
 			default:
+			}
+			if retry && !sibling && attempt == 1 {
+				w.Header().Set("Nexus-Request-Retryable", "true")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
 			}
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -79,20 +106,31 @@ func CallbackHandoff(original string) Scenario {
 		if err != nil {
 			return err
 		}
+		callback := func(route string) *commonpb.Callback {
+			return &commonpb.Callback{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: server.URL + route}}}
+		}
+		callbacks := []*commonpb.Callback{callback(path)}
+		siblingURL := ""
+		if multi {
+			callbacks = append(callbacks, callback(successPath))
+			siblingURL = server.URL + successPath
+		}
 		start, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: uuid.NewString(),
 			WorkflowType: &commonpb.WorkflowType{Name: "completeWorkflow"},
 			TaskQueue:    &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
-			CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: server.URL + path}}}},
+			CompletionCallbacks: callbacks,
 		})
 		if err != nil {
 			return err
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
-		verifyInvocation = func() error { return inspectInvocation(ctx, id, run, server.URL) }
+		verifyInvocation = func(route string, attempt int32) error {
+			return inspectInvocation(ctx, id, run, server.URL, route, attempt)
+		}
 		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
-		open, err := inspectNodes(ctx, id, run, true)
+		open, err := inspectNodes(ctx, id, run, len(callbacks))
 		if err != nil {
 			return err
 		}
@@ -136,15 +174,17 @@ func CallbackHandoff(original string) Scenario {
 		if err := checkOpen(); err != nil {
 			return err
 		}
-		guarded, err := inspectNodes(ctx, id, run, true)
+		guarded, err := inspectNodes(ctx, id, run, len(callbacks))
 		if err != nil {
 			return err
 		}
 		if open.shard != guarded.shard || open.epoch >= guarded.epoch || open.next != 3 || guarded.next != 3 || open.nodeBytes != guarded.nodeBytes {
 			return fmt.Errorf("callback handoff failed ownership or persisted state check for %s", start.RunId)
 		}
-		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
-			return err
+		if !retry {
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
 		}
 		w := worker.New(env.Client, queue, worker.Options{})
 		w.RegisterWorkflow(completeWorkflow)
@@ -155,21 +195,53 @@ func CallbackHandoff(original string) Scenario {
 		if err := wantResult(ctx, run, want); err != nil {
 			return err
 		}
-		select {
-		case err := <-delivered:
-			if err != nil {
+		for range callbacks {
+			select {
+			case err := <-delivered:
+				if err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if retry {
+			var due time.Time
+			if err := eventually(ctx, 20*time.Second, func() error {
+				var err error
+				due, err = inspectStatuses(ctx, id, run, server.URL+path, siblingURL, false)
+				return err
+			}); err != nil {
 				return err
 			}
-		case <-ctx.Done():
-			return ctx.Err()
+			fmt.Printf("%s stored callback backoff for run %s due %s\n", original, start.RunId, due)
+			if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+				return err
+			}
+			if time.Now().After(due) || attempts.Load() != 1 || (multi && successes.Load() != 1) {
+				return fmt.Errorf("Go did not take ownership before retry")
+			}
+			select {
+			case err := <-delivered:
+				if err != nil {
+					return err
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		if err := eventually(ctx, 30*time.Second, func() error {
 			d, err := env.Client.DescribeWorkflowExecution(ctx, workflowID, start.RunId)
 			if err != nil {
 				return err
 			}
-			if len(d.Callbacks) != 1 || d.Callbacks[0].State != enumspb.CALLBACK_STATE_SUCCEEDED {
-				return fmt.Errorf("callback has not reached succeeded state")
+			if len(d.Callbacks) != len(callbacks) {
+				return fmt.Errorf("unexpected callback count %d", len(d.Callbacks))
+			}
+			for _, cb := range d.Callbacks {
+				if cb.State != enumspb.CALLBACK_STATE_SUCCEEDED {
+					return fmt.Errorf("callback has not reached succeeded state")
+				}
 			}
 			return nil
 		}); err != nil {
@@ -179,7 +251,7 @@ func CallbackHandoff(original string) Scenario {
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
-		closed, err := inspectNodes(ctx, id, run, true)
+		closed, err := inspectNodes(ctx, id, run, len(callbacks))
 		if err != nil {
 			return err
 		}
@@ -189,10 +261,19 @@ func CallbackHandoff(original string) Scenario {
 		if err := reread(ctx, env.Namespace, id, run, original, closed, want); err != nil {
 			return err
 		}
+		if retry {
+			if _, err := inspectStatuses(ctx, id, run, server.URL+path, siblingURL, true); err != nil {
+				return err
+			}
+		}
 		select {
 		case <-delivered:
 			return fmt.Errorf("duplicate callback after takeover")
-		default:
+		case <-time.After(3 * time.Second):
+			if multi && (attempts.Load() != 2 || successes.Load() != 1) {
+				return fmt.Errorf("unexpected independent delivery counts %d/%d", attempts.Load(), successes.Load())
+			}
+			fmt.Printf("run %s delivery counts primary=%d sibling=%d\n", start.RunId, attempts.Load(), successes.Load())
 			return nil
 		}
 	}}
