@@ -120,6 +120,9 @@ func namespaceSmoke() (err error) {
 				}
 				return targets.start(ctx, conn, client, goName)
 			}
+			if err := checkHTTPStart(ctx, client, deploymentName); err != nil {
+				return err
+			}
 			if i == 1 {
 				deployment, err = deploymentSmoke(ctx, client, deploymentName)
 				if err != nil {
@@ -360,4 +363,44 @@ func checkHTTPResult(ctx context.Context, ns string, execution *commonpb.Workflo
 		}
 	}
 	return nil
+}
+
+func checkHTTPStart(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) error {
+	id := uuid.NewString()
+	url := "http://127.0.0.1:7243/api/v1/namespaces/" + ns + "/workflows/" + id
+	body := fmt.Sprintf(`{"workflowType":{"name":"HTTPWorkflow"},"taskQueue":{"name":"http-%s"},"requestId":"%s","input":[{"answer":42},"text"]}`, id, id)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBufferString(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	var started struct{ RunID, Message string }
+	err = json.NewDecoder(resp.Body).Decode(&started)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || started.RunID == "" {
+		return fmt.Errorf("HTTP start %s: %s, response %+v, decode %v", url, resp.Status, started, err)
+	}
+	execution := &commonpb.WorkflowExecution{WorkflowId: id, RunId: started.RunID}
+	history, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: ns, Execution: execution,
+	})
+	if err != nil {
+		return err
+	}
+	if len(history.GetHistory().GetEvents()) == 0 {
+		return fmt.Errorf("empty history for HTTP start %s", id)
+	}
+	input := history.History.Events[0].GetWorkflowExecutionStartedEventAttributes().GetInput().GetPayloads()
+	if len(input) != 2 || string(input[0].Metadata["encoding"]) != "json/plain" ||
+		string(input[0].Data) != `{"answer":42}` || string(input[1].Data) != `"text"` {
+		return fmt.Errorf("unexpected HTTP workflow input %v", input)
+	}
+	_, err = client.TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace: ns, WorkflowExecution: execution, Reason: "HTTP input checked",
+	})
+	return err
 }
