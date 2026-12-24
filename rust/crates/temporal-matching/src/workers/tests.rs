@@ -101,8 +101,12 @@ fn hides_system_workers() {
     };
     f.workers
         .record_heartbeats("ns", "ns", Some(&principal("jwt")), vec![system]);
-    f.workers
-        .record_heartbeats("ns", "ns", Some(&principal("temporal")), vec![worker("user")]);
+    f.workers.record_heartbeats(
+        "ns",
+        "ns",
+        Some(&principal("temporal")),
+        vec![worker("user")],
+    );
     assert_eq!(f.keys("ns", &ListParams::default()), ["system"]);
 }
 
@@ -119,7 +123,13 @@ fn pages_are_ordered_by_key() {
     assert_eq!(page.workers[0].worker_instance_key, "a");
     params.next_page_token = page.next_page_token;
     assert_eq!(f.keys("ns", &params), ["d"]);
-    assert!(f.workers.list("ns", &params).unwrap().next_page_token.is_empty());
+    assert!(
+        f.workers
+            .list("ns", &params)
+            .unwrap()
+            .next_page_token
+            .is_empty()
+    );
     params.next_page_token = br#"{"l":"d"}"#.to_vec();
     assert!(f.keys("ns", &params).is_empty());
     for invalid in [&b"x"[..], b"[]", br#"{"l":1}"#] {

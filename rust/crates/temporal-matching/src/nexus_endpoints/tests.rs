@@ -4,9 +4,7 @@ use async_trait::async_trait;
 use temporal_dynamicconfig::MemoryClient;
 use temporal_persistence::manager::{Calls, RetryPolicy};
 use temporal_persistence::store::NexusEndpointStore;
-use temporal_persistence::types::{
-    ListNexusEndpointsResponse as StoredPage, NexusEndpoint as Row,
-};
+use temporal_persistence::types::{ListNexusEndpointsResponse as StoredPage, NexusEndpoint as Row};
 use tonic::Code;
 
 use super::*;
@@ -149,10 +147,7 @@ impl Fixture {
         self.endpoints.update(request, &call()).await
     }
 
-    async fn list(
-        &self,
-        request: ListNexusEndpointsRequest,
-    ) -> Result<ListNexusEndpointsResponse> {
+    async fn list(&self, request: ListNexusEndpointsRequest) -> Result<ListNexusEndpointsResponse> {
         self.endpoints.list(&request, &call()).await
     }
 }

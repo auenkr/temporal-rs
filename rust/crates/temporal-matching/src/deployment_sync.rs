@@ -277,7 +277,10 @@ mod tests {
         }
     }
 
-    fn apply(data: &mut TaskQueueUserData, request: &SyncDeploymentUserDataRequest) -> (bool, bool) {
+    fn apply(
+        data: &mut TaskQueueUserData,
+        request: &SyncDeploymentUserDataRequest,
+    ) -> (bool, bool) {
         let synced = sync(data, request, 100, at(1_000).unwrap());
         (synced.changed, synced.routing_config_changed)
     }
@@ -353,11 +356,7 @@ mod tests {
         r = request();
         r.operation = Some(forget);
         assert_eq!(apply(&mut data, &r), (true, false));
-        assert!(
-            deployments(&mut data, WORKFLOW)
-                .deployments_data
-                .is_empty()
-        );
+        assert!(deployments(&mut data, WORKFLOW).deployments_data.is_empty());
         assert_eq!(apply(&mut data, &r), (false, false));
     }
 
@@ -422,7 +421,10 @@ mod tests {
         assert_eq!(apply(&mut data, &r), (true, false));
         let data = deployments(&mut data, WORKFLOW);
         assert_eq!(data.unversioned_ramp_data, None);
-        let left = data.deployments_data["foo"].routing_config.as_ref().unwrap();
+        let left = data.deployments_data["foo"]
+            .routing_config
+            .as_ref()
+            .unwrap();
         assert_eq!(left.ramping_deployment_version, None);
         assert!(left.current_deployment_version.is_some());
     }
