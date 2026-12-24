@@ -3378,9 +3378,19 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "prost",
+ "prost-types",
  "temporal-common",
+ "temporal-namespace",
+ "temporal-nexus",
+ "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "thiserror",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3623,11 +3633,15 @@ name = "temporal-nexus"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
+ "http",
  "prost",
  "serde",
  "serde_json",
  "temporal-common",
+ "temporal-persistence",
  "temporal-proto",
+ "tracing",
 ]
 
 [[package]]
@@ -3808,6 +3822,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "prost",
+ "reqwest",
  "temporal-client",
  "temporal-common",
  "temporal-config",

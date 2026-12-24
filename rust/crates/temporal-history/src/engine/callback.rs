@@ -1,0 +1,227 @@
+//! Read invocation data under the run lock, release before external I/O, then
+//! validate the physical task again before persisting the delivery outcome.
+
+use std::collections::BTreeMap;
+
+use temporal_common::backoff::{Exponential, RetryPolicy};
+use temporal_proto::temporal::api::common::v1::Payload;
+use temporal_proto::temporal::api::common::v1::link::{
+    WorkflowEvent,
+    workflow_event::{EventReference, Reference, RequestIdReference},
+};
+use temporal_proto::temporal::api::enums::v1::EventType;
+use temporal_proto::temporal::api::history::v1::history_event::Attributes;
+use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::callback::Variant;
+
+use super::*;
+use crate::tasks::{Chasm, Task, TaskKind};
+use crate::time::{self, Duration};
+use crate::workflow::event_loader::EventLoader;
+use crate::workflow::mutable_state::callbacks::{CallbackEvent, Validation};
+
+pub struct CallbackInvocation {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub result: Option<Payload>,
+    pub link: WorkflowEvent,
+    pub start_time: String,
+    pub close_time: String,
+    pub request_id: String,
+    pub attempt: i32,
+    pub workflow_key: WorkflowKey,
+}
+
+pub enum CallbackOutcome {
+    Succeeded,
+    Retryable(String),
+    Failed(String),
+}
+
+fn invocation(task: &Task) -> Result<(&Chasm, &str)> {
+    let TaskKind::Chasm(callback) = &task.kind else {
+        return Err(Error::NotPorted("non-callback outbound task"));
+    };
+    let key = callback
+        .info
+        .path
+        .get(1)
+        .ok_or_else(|| Error::invalid_argument("missing callback key"))?;
+    Ok((callback, key))
+}
+
+impl WorkflowApi {
+    async fn callback_lease(&self, shard: &Arc<dyn ShardContext>, task: &Task) -> Result<Lease> {
+        let key = &task.workflow_key;
+        if key.run_id.is_empty() {
+            return Err(Error::invalid_argument("callback requires an exact run ID"));
+        }
+        let mut lease = self
+            .cache
+            .acquire_run(
+                shard.as_ref(),
+                key.clone(),
+                workflow_archetype_id(),
+                Priority::Low,
+            )
+            .await?
+            .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+            .await?;
+        let state = lease.state().expect("loaded");
+        if !state
+            .namespace()
+            .is_active_in(shard.services().clusters.current_cluster_name())
+        {
+            return Err(Error::unavailable("standby callback"));
+        }
+        Ok(lease)
+    }
+
+    pub async fn prepare_callback_invocation(
+        &self,
+        task: &Task,
+    ) -> Result<Option<CallbackInvocation>> {
+        let (outbound, key) = invocation(task)?;
+        let shard = self.shard()?;
+        let mut lease = self.callback_lease(&shard, task).await?;
+        let state = lease.state().expect("loaded");
+        if state.validate_callback_invocation(&outbound.info)? != Validation::Current {
+            lease.release()?;
+            return Ok(None);
+        }
+        let cb = state.checked_callback(key)?;
+        let Some(Variant::Nexus(nexus)) = cb.callback.as_ref().and_then(|c| c.variant.as_ref())
+        else {
+            return Err(Error::NotPorted("callback variant"));
+        };
+        let loader = EventLoader {
+            cache: shard.event_cache().clone(),
+            shard_id: shard.shard_id(),
+            shard_uuid: shard.owner().to_owned(),
+        };
+        let event = loader.completion_event(state).await?;
+        let Some(Attributes::WorkflowExecutionCompletedEventAttributes(completed)) =
+            &event.attributes
+        else {
+            return Err(Error::NotPorted("non-successful callback completion"));
+        };
+        let payloads = completed
+            .result
+            .as_ref()
+            .map(|p| p.payloads.as_slice())
+            .unwrap_or_default();
+        // Nexus has a single return value even when a workflow returns several.
+        let execution = state.execution_state();
+        let updated = EventType::WorkflowExecutionOptionsUpdated as i32;
+        let reference = if execution
+            .request_ids
+            .get(&cb.request_id)
+            .is_some_and(|info| info.event_type == updated)
+        {
+            Reference::RequestIdRef(RequestIdReference {
+                request_id: cb.request_id.clone(),
+                event_type: updated,
+            })
+        } else {
+            Reference::EventRef(EventReference {
+                event_id: 1,
+                event_type: EventType::WorkflowExecutionStarted as i32,
+            })
+        };
+        let link = WorkflowEvent {
+            namespace: state.namespace().name().to_owned(),
+            workflow_id: task.workflow_key.workflow_id.clone(),
+            run_id: task.workflow_key.run_id.clone(),
+            reference: Some(reference),
+        };
+        let start = time::from_proto_timestamp(execution.start_time.as_ref());
+        let close = time::from_proto_timestamp(event.event_time.as_ref());
+        let invocation = CallbackInvocation {
+            link,
+            start_time: start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            close_time: close.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            url: nexus.url.clone(),
+            headers: nexus.header.clone(),
+            result: payloads.first().cloned(),
+            request_id: cb.request_id.clone(),
+            attempt: cb.attempt,
+            workflow_key: state.workflow_key(),
+        };
+        lease.release()?;
+        Ok(Some(invocation))
+    }
+
+    pub async fn apply_callback_outcome(
+        &self,
+        task: &Task,
+        outcome: CallbackOutcome,
+    ) -> Result<()> {
+        let (outbound, key) = invocation(task)?;
+        let shard = self.shard()?;
+        let mut lease = self.callback_lease(&shard, task).await?;
+        let state = lease.state().expect("loaded");
+        let task = &outbound.info;
+        if state.validate_callback_invocation(task)? != Validation::Current {
+            return lease.release();
+        }
+        let at = state.now();
+        let event = match outcome {
+            CallbackOutcome::Succeeded => CallbackEvent::Succeeded { task, at },
+            CallbackOutcome::Failed(message) => CallbackEvent::Failed {
+                task,
+                at,
+                message,
+                retry_at: None,
+            },
+            CallbackOutcome::Retryable(message) => {
+                let settings = (self.settings)(state.namespace().id());
+                let policy = Exponential::new(settings.callback_retry_initial)
+                    .maximum(settings.callback_retry_max)
+                    .expiration(Duration::ZERO);
+                let cb = state.checked_callback(key)?;
+                let attempts = u32::try_from(cb.attempt)
+                    .map_err(|_| Error::internal("negative callback attempt"))?
+                    + 1;
+                let delay = policy
+                    .next_delay(Duration::ZERO, attempts, &message)
+                    .ok_or_else(|| Error::internal("invalid callback retry interval"))?;
+                CallbackEvent::Failed {
+                    task,
+                    at,
+                    message,
+                    retry_at: Some(time::add(at, delay)),
+                }
+            }
+        };
+        if !state.stage_callback(key, event, false)? {
+            return lease.release();
+        }
+        persist(lease, shard.as_ref()).await
+    }
+
+    pub async fn process_callback_backoff(&self, task: &Task) -> Result<()> {
+        if !matches!(task.kind, TaskKind::ChasmPure { archetype_id } if archetype_id == workflow_archetype_id())
+        {
+            return Err(Error::NotPorted("non-workflow CHASM timer"));
+        }
+        let shard = self.shard()?;
+        let mut lease = self.callback_lease(&shard, task).await?;
+        let state = lease.state().expect("loaded");
+        if !state.resume_callback_timers(task.visibility_time, state.now())? {
+            return lease.release();
+        }
+        persist(lease, shard.as_ref()).await
+    }
+}
+
+pub(super) async fn persist(lease: Lease, shard: &dyn ShardContext) -> Result<()> {
+    lease
+        .persist(
+            shard,
+            Write::Update(UpdateWorkflowMode::IgnoreCurrent),
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await?
+        .release()
+}

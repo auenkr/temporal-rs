@@ -1,0 +1,61 @@
+package nexusoperation
+
+import (
+	commonpb "go.temporal.io/api/common/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/rusttest"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/nexus/nexusrpc"
+)
+
+// This file only exists in the overlay of .github/workflows/chasm.yml. The fixture of the workflow
+// package needs what is not exported here.
+
+// NewRustLibrary returns a library whose operations can change, but that sends no requests.
+func NewRustLibrary() *Library {
+	return &Library{
+		metricTagConfig:                dynamicconfig.GetTypedPropertyFn(NexusMetricTagConfig{}),
+		operationBackoffTaskHandler:    &operationBackoffTaskHandler{},
+		operationInvocationTaskHandler: &operationInvocationTaskHandler{},
+		operationScheduleToCloseTimeoutTaskHandler: &operationScheduleToCloseTimeoutTaskHandler{},
+		operationScheduleToStartTimeoutTaskHandler: &operationScheduleToStartTimeoutTaskHandler{},
+		operationStartToCloseTimeoutTaskHandler:    &operationStartToCloseTimeoutTaskHandler{},
+		cancellationInvocationTaskHandler:          &cancellationInvocationTaskHandler{},
+		cancellationBackoffTaskHandler:             &cancellationBackoffTaskHandler{},
+	}
+}
+
+func rustSave(ctx chasm.MutableContext, op *Operation, result invocationResult) error {
+	_, err := op.saveInvocationResult(ctx, saveInvocationResultInput{result: result, retryPolicy: rusttest.RetryPolicy{}})
+	return err
+}
+
+// RustStarted saves that an attempt started the operation.
+func RustStarted(ctx chasm.MutableContext, op *Operation, token string) error {
+	return rustSave(ctx, op, invocationResultOK{
+		response: &nexusrpc.ClientStartOperationResponse[*commonpb.Payload]{
+			Pending: &nexusrpc.OperationHandle[*commonpb.Payload]{Token: token},
+		},
+		links: rusttest.Links("start"),
+	})
+}
+
+// RustFailed saves that an attempt failed for good.
+func RustFailed(ctx chasm.MutableContext, op *Operation, failure *failurepb.Failure) error {
+	return rustSave(ctx, op, invocationResultFail{failure: failure})
+}
+
+// RustCancellation saves the result of an attempt to cancel. It succeeded if there is no failure.
+func RustCancellation(ctx chasm.MutableContext, op *Operation, failure *failurepb.Failure) error {
+	var result cancellationResult = cancellationResultOK{}
+	if failure != nil {
+		result = cancellationResultFail{failure: failure}
+	}
+	_, err := op.Cancellation.Get(ctx).saveResult(ctx, saveCancellationResultInput{
+		result:      result,
+		retryPolicy: func() backoff.RetryPolicy { return rusttest.RetryPolicy{} },
+	})
+	return err
+}
