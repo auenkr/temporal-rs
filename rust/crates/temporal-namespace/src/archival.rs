@@ -277,7 +277,10 @@ mod tests {
 
         let history = metadata("enabled", &[]).history;
         assert!(history.is_enabled() && history.is_read_enabled());
-        assert_eq!((history.default_state(), history.default_uri()), (Enabled, "uri"));
+        assert_eq!(
+            (history.default_state(), history.default_uri()),
+            (Enabled, "uri")
+        );
 
         for (value, expected) in [
             ("disabled", ClusterState::Disabled),

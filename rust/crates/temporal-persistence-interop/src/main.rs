@@ -10,8 +10,8 @@
 mod dispatch;
 mod go_json;
 mod managers;
-mod visibility;
 mod registries;
+mod visibility;
 
 use std::sync::Arc;
 
@@ -24,8 +24,8 @@ use tokio::net::{UnixListener, UnixStream};
 
 use dispatch::Stores;
 use managers::Managers;
-use visibility::Visibility;
 use registries::Registries;
+use visibility::Visibility;
 
 struct Server {
     stores: Stores,
