@@ -763,7 +763,7 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatal(err)
 			}
 			deletedStart = current(deletedID)
-			if err := update(deletedID, workerdeployment.RegisterWorkerInDeploymentVersion, &deploymentspb.RegisterWorkerInVersionArgs{TaskQueueName: unused, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: spareKey}, nil); err != nil {
+			if err := update(deletedID, workerdeployment.RegisterWorkerInDeploymentVersion, &deploymentspb.RegisterWorkerInVersionArgs{TaskQueueName: unused, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: spareKey, RoutingConfig: deployment().RoutingConfig}, nil); err != nil {
 				t.Fatal(err)
 			}
 			present := func() bool {
@@ -775,8 +775,13 @@ func TestScheduleTakeover(t *testing.T) {
 				data := response.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData()
 				return data.GetDeploymentsData()[name].GetVersions()[spare] != nil
 			}
+			// Revisioned registration schedules its Matching write asynchronously.
+			// Continuation waits for that write, so check the exact stored version afterwards.
+			for current(deletedID) == deletedStart {
+				time.Sleep(200 * time.Millisecond)
+			}
 			if !present() {
-				t.Fatal("missing spare registration")
+				t.Fatal("missing revisioned spare registration after continuation")
 			}
 			deletion := &deploymentspb.DeleteVersionArgs{Identity: "operator", Version: spareKey}
 			if err := update(parent, workerdeployment.DeleteVersion, deletion, nil); err != nil {
