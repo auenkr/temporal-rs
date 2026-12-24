@@ -31,9 +31,14 @@ impl Transfer {
                 &task.workflow_key.namespace_id,
                 limiters,
                 |request| async {
-                    self.history.batch(tonic::Request::new(request)).await.map(drop).map_err(ServiceError::from)
+                    self.history
+                        .batch(tonic::Request::new(request))
+                        .await
+                        .map(drop)
+                        .map_err(ServiceError::from)
                 },
-            ).await;
+            )
+            .await;
         }
         if !matches!(
             task.kind,

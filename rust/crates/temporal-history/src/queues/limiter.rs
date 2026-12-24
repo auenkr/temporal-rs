@@ -26,7 +26,9 @@ where
             let name = LimiterType::try_from(limiter.limiter_type)
                 .map(|kind| format!("{kind:?}"))
                 .unwrap_or_else(|_| limiter.limiter_type.to_string());
-            return Err(TaskError::Terminal(format!("unexpected limiter type {name}")));
+            return Err(TaskError::Terminal(format!(
+                "unexpected limiter type {name}"
+            )));
         }
         let request = ConcurrencyServiceBatchRequest {
             namespace_id: namespace_id.to_owned(),
@@ -39,14 +41,22 @@ where
             .map_err(|_| ServiceError::deadline_exceeded("context deadline exceeded"))?
             .map_err(TaskError::from)
     });
-    let errors: Vec<_> = join_all(attempts).await.into_iter().filter_map(Result::err).collect();
+    let errors: Vec<_> = join_all(attempts)
+        .await
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
     let Some(first) = errors.first() else {
         return Ok(());
     };
     if errors.len() == 1 {
         return Err(first.clone());
     }
-    let message = errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    let message = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
     if errors.iter().any(TaskError::is_terminal) {
         return Err(TaskError::Terminal(message));
     }
@@ -75,8 +85,13 @@ mod tests {
                 barrier.wait().await;
                 std::future::pending().await
             }
-        }).await.unwrap_err();
+        })
+        .await
+        .unwrap_err();
         assert_eq!(start.elapsed(), Duration::from_secs(3));
-        assert_eq!(error.service().unwrap().message(), "context deadline exceeded\ncontext deadline exceeded");
+        assert_eq!(
+            error.service().unwrap().message(),
+            "context deadline exceeded\ncontext deadline exceeded"
+        );
     }
 }
