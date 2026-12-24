@@ -565,7 +565,7 @@ The server uses a shared client bean and FIFO worker pool. Each shard owns a
 transfer reader, monitor and rescheduler. Release the workflow lease before
 AddWorkflowTask because Matching can call RecordWorkflowTaskStarted on the
 same run synchronously. The dispatch clock uses the transfer task ID. Other
-transfer kinds still wait for their executors, including close tasks. No
+transfer kinds still wait for their executors. A root close without children or deletion needs no further RPC. No
 timer or visibility processor is registered yet. The health probe also uses
 Go's temporal.api.workflowservice.v1.HistoryService alias.
 

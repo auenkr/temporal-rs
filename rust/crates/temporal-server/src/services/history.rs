@@ -107,7 +107,7 @@ pub fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }),
     };
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter).add_service(Rpc::new(handler));
+    let routes = Routes::new(reporter).add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
     Ok(Box::new(History {
         workers,
         monitor: shared.monitor.clone(),

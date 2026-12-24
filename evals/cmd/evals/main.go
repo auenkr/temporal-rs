@@ -135,6 +135,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		result.Services[service] = report.Service{Impl: impl[service], PID: pid}
 	}
 
+	if os.Getenv("EVALS_SCENARIO") == "workflow_complete" {
+		if err := cluster.CheckAuthorities("127.0.0.1:7234", impl["history"]); err != nil {
+			return fmt.Errorf("history health: %w", err)
+		}
+	}
 	env, err := scenarios.Setup(ctx, c)
 	if err != nil {
 		return fmt.Errorf("set up scenarios: %w", err)
