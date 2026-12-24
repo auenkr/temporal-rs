@@ -9,6 +9,7 @@ pub mod constants;
 pub mod error;
 pub mod events;
 pub mod history_builder;
+pub mod queues;
 mod shared;
 pub mod tasks;
 pub mod time;
