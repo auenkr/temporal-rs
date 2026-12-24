@@ -152,6 +152,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
+		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_restart" {
+		selected = []scenarios.Scenario{scenarios.TimeoutRestart}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}

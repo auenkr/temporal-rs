@@ -378,3 +378,27 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	fmt.Printf("history takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
 	return nil
 }
+
+// CrashHistory bypasses graceful queue shutdown. The caller restarts the same implementation.
+func (c *Cluster) CrashHistory(ctx context.Context) error {
+	if err := c.checkRunning(); err != nil {
+		return err
+	}
+	p := c.processes["history"]
+	if p == nil {
+		return errors.New("history is not running")
+	}
+	if err := p.cmd.Process.Kill(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.done:
+	}
+	delete(c.processes, "history")
+	if p.cmd.ProcessState.Success() {
+		return errors.New("expected an abrupt History exit")
+	}
+	return nil
+}

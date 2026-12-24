@@ -18,7 +18,7 @@ pub struct Implementations;
 impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         if shared.name == ServiceName::History {
-            return history::build(shared);
+            return history::build(shared).await;
         }
         Err(format!(
             "not implemented in the Rust server: {}",

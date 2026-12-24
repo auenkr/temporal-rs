@@ -15,7 +15,7 @@ use temporal_history::queues::{
 };
 use temporal_history::scheduler::{FifoScheduler, Priority};
 use temporal_history::shard::{EngineFactory, ShardContext};
-use temporal_history::tasks::{Category, CategoryType, TaskKind};
+use temporal_history::tasks::{CategoryType, TaskKind};
 
 pub type Workers = FifoScheduler<dyn Executable>;
 
@@ -61,7 +61,10 @@ impl Executor for Transfer {
     }
 }
 
-pub fn build(shared: &Shared) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
+pub fn build(
+    shared: &Shared,
+    visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
+) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let workers = Arc::new(Workers::new(
         1024,
@@ -125,18 +128,15 @@ pub fn build(shared: &Shared) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), 
                 rules: Default::default(),
             },
         });
-        [(
-            Category::TRANSFER,
-            QueueOptions {
-                context,
-                monitor: Arc::new(monitor),
-                batch_size: 100.try_into().unwrap(),
-                max_pending: 2048.try_into().unwrap(),
-                poll_interval: Duration::from_secs(1),
-                compact: true,
-            },
-        )]
-        .into()
+        let transfer = QueueOptions {
+            context,
+            monitor: Arc::new(monitor),
+            batch_size: 100.try_into().unwrap(),
+            max_pending: 2048.try_into().unwrap(),
+            poll_interval: Duration::from_secs(1),
+            compact: true,
+        };
+        super::background::queues(shard, transfer, visibility.clone())
     });
     Ok((workers, Arc::new(factory)))
 }
