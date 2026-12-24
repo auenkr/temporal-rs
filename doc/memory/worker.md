@@ -356,3 +356,20 @@ user data version of each queue. Synchronous activation sends batches in sorted
 family and task-type order before applying the new routing state. The live eval
 reads the workflow queue user data back from Go Matching after Rust ramps to
 25% and Go promotes to current. It does not exercise production poller discovery.
+
+### Revision-based routing
+
+Version 2 registration with a routing config writes the root queue without
+waiting for every partition. Activation takes a snapshot of queue families
+inside the workflow lock, writes ordered batches, then checks the versions
+that changed. The version revision increases on status changes. The parent
+receives the routing config revision, which is independent. Count pending
+propagations before spawning work so automatic continuation cannot lose them.
+A forced continuation may bypass pending writes only via the explicit flag
+on current histories. Demotion into drainage, reviving and deleting a version
+and the parent routing APIs remain guarded.
+
+Job 159591712158 saw a schedule description RPC reset ten seconds after the
+sticky worker stopped. The unchanged rerun passed. Retry this read once on
+that transport reset while the test context is live. No command, workflow
+task failure, replay or state assertion is retried.

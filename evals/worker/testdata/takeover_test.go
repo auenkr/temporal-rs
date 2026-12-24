@@ -14,6 +14,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
@@ -181,6 +182,12 @@ func TestScheduleTakeover(t *testing.T) {
 	describe := func() *schedulespb.DescribeResponse {
 		t.Helper()
 		value, err := cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
+		// A stopped sticky worker can consume the first query RPC deadline. Retry
+		// only that read, once, while the test context remains live.
+		if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "RST_STREAM with error code: CANCEL") {
+			t.Logf("retrying schedule description after worker handoff: %v", err)
+			value, err = cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -702,8 +709,76 @@ func TestScheduleTakeover(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 		}
 		next(startGo)
+		// Run the revision-based path on both workers. Neither update waits for propagation.
 		if !proto.Equal(got, describe()) || deployment().GetVersions()[key].GetCreateRequestId() != create.RequestId {
 			t.Fatal("state changed across final Go takeover")
+		}
+		// Register another family with revisioned data, then propagate to both families.
+		next(rust)
+		secondQueue := applicationQueue + "-async"
+		external := &deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: build}
+		initial := &deploymentpb.RoutingConfig{
+			CurrentDeploymentVersion: external, CurrentVersion: key, CurrentVersionChangedTime: promoted, RevisionNumber: 10,
+		}
+		waitForRun := func(id, previous string) {
+			t.Helper()
+			for deadline := time.Now().Add(30 * time.Second); current(id) == previous; {
+				if time.Now().After(deadline) {
+					t.Fatalf("%s did not continue after propagation", id)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+		prior := current(version)
+		if err := update(version, workerdeployment.RegisterWorkerInDeploymentVersion, &deploymentspb.RegisterWorkerInVersionArgs{
+			TaskQueueName: secondQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: key, RoutingConfig: initial,
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		waitForRun(version, prior)
+		for i, status := range []enumspb.WorkerDeploymentVersionStatus{
+			enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
+		} {
+			if i == 1 {
+				next(startGo)
+			}
+			changed := timestamppb.Now()
+			routing := &deploymentpb.RoutingConfig{
+				RevisionNumber: int64(11 + i), CurrentVersionChangedTime: changed,
+				RampingVersionChangedTime: changed, RampingVersionPercentageChangedTime: changed,
+			}
+			args := &deploymentspb.SyncVersionStateUpdateArgs{RoutingUpdateTime: changed, RoutingConfig: routing}
+			if i == 0 {
+				routing.RampingDeploymentVersion, routing.RampingVersion, routing.RampingVersionPercentage = external, key, 30
+				routing.CurrentVersion = "__unversioned__"
+				args.RampingSinceTime, args.RampPercentage = changed, 30
+			} else {
+				routing.CurrentDeploymentVersion, routing.CurrentVersion = external, key
+				args.CurrentSinceTime = changed
+			}
+			oldParent, oldVersion := current(parent), current(version)
+			if err := update(version, workerdeployment.SyncVersionState, args, &routed); err != nil {
+				t.Fatal(err)
+			}
+			waitForRun(version, oldVersion)
+			waitForRun(parent, oldParent)
+			for _, family := range []string{applicationQueue, secondQueue} {
+				response, err := matching.GetTaskQueueUserData(ctx, &matchingservice.GetTaskQueueUserDataRequest{
+					NamespaceId: namespaceID, TaskQueue: family, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stored := response.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData().GetDeploymentsData()[name]
+				entry := stored.GetVersions()[build]
+				if entry.GetStatus() != status || entry.GetRevisionNumber() != int64(i+1) || stored.GetRoutingConfig().GetRevisionNumber() != routing.RevisionNumber {
+					t.Fatalf("wrong propagated revision for %s: %v", family, stored)
+				}
+			}
+		}
+		next(rust)
+		if v := describe(); v.RevisionNumber != 2 || v.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || len(v.TaskQueueFamilies) != 2 {
+			t.Fatalf("wrong final revision: %v", v)
 		}
 		stop()
 		stop = func() {}
@@ -711,7 +786,7 @@ func TestScheduleTakeover(t *testing.T) {
 			last := current(id)
 			count := 0
 			for runID := start; runID != last; {
-				if runID == "" || count > 5 {
+				if runID == "" || count > 8 {
 					t.Fatalf("broken continuation chain for %s", id)
 				}
 				events := cli.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -747,7 +822,7 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
-			if (id == parent && count != 3) || (id == version && count != 5) {
+			if (id == parent && count != 5) || (id == version && count != 8) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
