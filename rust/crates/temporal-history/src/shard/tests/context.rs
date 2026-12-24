@@ -1620,6 +1620,13 @@ async fn start_poll_complete_with_a_real_shard() {
     )
     .await
     .unwrap();
+    let snapshot = api.get_mutable_state(api::GetMutableStateRequest {
+        namespace_id: LOCAL_NS.into(),
+        execution: Some(execution.clone()),
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(snapshot.workflow_status, WorkflowExecutionStatus::Completed as i32);
+    assert_eq!(snapshot.next_event_id, 6);
     let response = api.get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
         namespace_id: LOCAL_NS.into(),
         request: Some(frontend::GetWorkflowExecutionHistoryRequest {

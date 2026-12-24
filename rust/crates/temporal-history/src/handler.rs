@@ -137,6 +137,7 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    get_mutable_state GetMutableStateRequest GetMutableStateResponse execution,
     start_workflow_execution StartWorkflowExecutionRequest StartWorkflowExecutionResponse start_request,
     record_workflow_task_started RecordWorkflowTaskStartedRequest RecordWorkflowTaskStartedResponse workflow_execution,
     is_workflow_task_valid IsWorkflowTaskValidRequest IsWorkflowTaskValidResponse execution,

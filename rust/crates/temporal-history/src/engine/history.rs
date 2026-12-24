@@ -73,3 +73,77 @@ impl WorkflowApi {
         }
     }
 }
+
+impl WorkflowApi {
+    pub async fn get_mutable_state(&self, req: api::GetMutableStateRequest) -> Result<api::GetMutableStateResponse> {
+        use temporal_chasm::transition_history::{check_staleness, StalenessError};
+        use temporal_persistence::version_history;
+        use temporal_proto::temporal::api::{common::v1::WorkflowType, enums::v1::TaskQueueKind, taskqueue::v1::TaskQueue};
+        use temporal_proto::temporal::server::api::{enums::v1::WorkflowTaskType, errordetails::v1::CurrentBranchChangedFailure};
+        let mut key = key(req.namespace_id, req.execution)?;
+        let shard = self.shard()?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut lease = self.cache.acquire_run(shard.as_ref(), key.clone(), workflow_archetype_id(), Priority::High).await?
+                .load_ready(shard.clone(), (self.settings)(&key.namespace_id)).await?;
+            let state = lease.state().expect("loaded");
+            let info = state.execution_info();
+            let execution = state.execution_state();
+            key.run_id.clone_from(&execution.run_id);
+            let branch = state.current_branch_token()?;
+            let changed = || ServiceError::current_branch_changed(CurrentBranchChangedFailure {
+                current_branch_token: branch.to_vec().into(),
+                request_branch_token: req.current_branch_token.clone(),
+                current_versioned_transition: info.transition_history.last().cloned(),
+                request_versioned_transition: req.versioned_transition,
+            });
+            if let Some(reference) = &req.versioned_transition {
+                match check_staleness(&info.transition_history, reference) {
+                    Err(StalenessError::StaleReference(_)) => return Err(changed().into()),
+                    Err(StalenessError::StaleState(_)) => return Err(Error::unavailable("mutable state is stale")),
+                    _ => {}
+                }
+            }
+            if let Some(item) = &req.version_history_item {
+                let histories = info.version_histories.as_ref().ok_or_else(|| Error::internal("missing version histories"))?;
+                if !version_history::contains_item(version_history::current(histories)?, item) {
+                    return Err(changed().into());
+                }
+            }
+            if req.expected_next_event_id >= state.next_event_id() && state.is_running() && tokio::time::Instant::now() < deadline {
+                lease.release()?;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+            let transient = state.pending_workflow_task().filter(|task| state.is_transient_workflow_task() || task.kind == WorkflowTaskType::Speculative)
+                .map(|task| state.transient_workflow_task_info(&task, ""));
+            let response = api::GetMutableStateResponse {
+                execution: Some(WorkflowExecution { workflow_id: key.workflow_id, run_id: key.run_id }),
+                workflow_type: Some(WorkflowType { name: info.workflow_type_name.clone() }),
+                next_event_id: state.next_event_id(),
+                previous_started_event_id: info.last_completed_workflow_task_started_event_id,
+                last_first_event_id: info.last_first_event_id,
+                last_first_event_txn_id: info.last_first_event_txn_id,
+                task_queue: Some(TaskQueue { name: info.task_queue.clone(), kind: TaskQueueKind::Normal as i32, ..Default::default() }),
+                sticky_task_queue: Some(TaskQueue { name: info.sticky_task_queue.clone(), kind: TaskQueueKind::Sticky as i32, normal_name: info.task_queue.clone() }),
+                sticky_task_queue_schedule_to_start_timeout: info.sticky_schedule_to_start_timeout,
+                current_branch_token: branch.to_vec().into(),
+                workflow_state: execution.state,
+                workflow_status: execution.status,
+                version_histories: info.version_histories.clone(),
+                is_sticky_task_queue_enabled: state.is_sticky_task_queue_set(),
+                first_execution_run_id: info.first_execution_run_id.clone(),
+                most_recent_worker_version_stamp: info.most_recent_worker_version_stamp.clone(),
+                assigned_build_id: info.assigned_build_id.clone(),
+                inherited_build_id: info.inherited_build_id.clone(),
+                transition_history: info.transition_history.clone(),
+                versioning_info: info.versioning_info.clone(),
+                transient_or_speculative_tasks: transient,
+                nexus_serialization_context: info.propagated_nexus_serialization_context.clone(),
+                session_state: info.session_state,
+            };
+            lease.release()?;
+            return Ok(response);
+        }
+    }
+}

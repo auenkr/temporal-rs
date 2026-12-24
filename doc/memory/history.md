@@ -577,3 +577,11 @@ current branch and check the continuation against it. Long polls temporarily
 recheck the cache every 200ms for up to 10s without holding the lease.
 Versioned transfers, sessions, active/standby failover, archival reads and
 full workflow commands are outside this first eval.
+
+GetMutableState snapshots the current run under its workflow lease and copies
+the response before releasing it. The expected event ID poll pins that run
+but releases the lease between reads. A stale transition reference or an
+event outside the current version history returns CurrentBranchChanged.
+The current implementation returns Unavailable on a newer transition,
+leaving a retry to the caller. PollMutableState and full notifier integration
+remain open.
