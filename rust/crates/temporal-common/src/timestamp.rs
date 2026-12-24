@@ -1,19 +1,27 @@
 //! Durations and timestamps of messages, and the duration syntax of configuration and command-line
 //! tools (`common/primitives/timestamp`).
 
+use std::sync::LazyLock;
+
 use chrono::{DateTime, Utc};
+use regex::{Captures, Regex};
 
 use crate::go::{Duration, ParseDurationError, strconv};
 
 const MAX_ALLOWED_DURATION: Duration = Duration::from_hours(100 * 365 * 24);
 
-/// `None` counts as zero; values out of range become the nearest one in range.
+/// `None` counts as zero; values out of range become the nearest one in range (`AsDuration`).
 pub fn from_proto_duration(d: Option<&prost_types::Duration>) -> Duration {
     let Some(d) = d else {
         return Duration::ZERO;
     };
-    let nanos = i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos);
-    Duration(nanos.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
+    let nanos = (d.seconds.checked_mul(Duration::SECOND.0))
+        .and_then(|seconds| seconds.checked_add(d.nanos.into()));
+    match nanos {
+        Some(nanos) => Duration(nanos),
+        None if d.seconds < 0 => Duration(i64::MIN),
+        None => Duration::MAX,
+    }
 }
 
 pub fn to_proto_duration(d: Duration) -> prost_types::Duration {
@@ -59,45 +67,23 @@ pub fn validate_and_cap(d: Option<&mut prost_types::Duration>) -> Result<(), &'s
     }
 }
 
-/// `\d+(\.\d*)?|\.\d+` at the start of `s`: the length of the match, or zero.
-fn leading_number(s: &str) -> usize {
-    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
-    let whole = digits(s);
-    match s[whole..].strip_prefix('.') {
-        Some(fraction) if whole > 0 => whole + 1 + digits(fraction),
-        Some(fraction) if digits(fraction) > 0 => 1 + digits(fraction),
-        _ => whole,
-    }
-}
+static UNITLESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$").expect("a valid pattern"));
+static DAYS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)d").expect("a valid pattern"));
 
 /// Go's duration syntax plus the unit `d` for exactly 24 hours.
 pub fn parse_duration(s: &str) -> Result<Duration, ParseDurationError> {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(c) = rest.chars().next() {
-        let number = leading_number(rest);
-        if number == 0 {
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        }
-        let (digits, tail) = rest.split_at(number);
-        match (tail.strip_prefix('d'), strconv::parse_float(digits)) {
-            (Some(tail), Some(days)) => {
-                out.push_str(&format!("{:.6}h", 24.0 * days));
-                rest = tail;
-            }
-            _ => {
-                out.push_str(digits);
-                rest = tail;
-            }
-        }
-    }
-    Duration::parse(&out)
+    let hours = DAYS.replace_all(s, |days: &Captures| match strconv::parse_float(&days[1]) {
+        Some(value) => format!("{:.6}h", 24.0 * value),
+        // Reported as a missing or unknown unit.
+        None => days[0].to_owned(),
+    });
+    Duration::parse(&hours)
 }
 
 fn with_default_unit(s: &str, unit: &str) -> Result<Duration, ParseDurationError> {
-    if !s.is_empty() && leading_number(s) == s.len() {
+    if UNITLESS.is_match(s) {
         parse_duration(&format!("{s}{unit}"))
     } else {
         parse_duration(s)
@@ -143,6 +129,9 @@ mod tests {
         };
         assert_eq!(seconds("10"), Some(10_000));
         assert_eq!(seconds("1.5"), Some(1_500));
+        // The number of days starts after the first dot.
+        let error = parse_duration("1.2.5d").unwrap_err().to_string();
+        assert!(error.contains("\"1.60.000000h\""), "{error}");
         assert_eq!(seconds(".5"), Some(500));
         assert_eq!(seconds("5."), Some(5_000));
         assert_eq!(seconds("1.5d2h"), Some(38 * 3_600_000));

@@ -293,7 +293,6 @@ checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
- "serde",
  "windows-link 0.2.1",
 ]
 
@@ -548,12 +547,6 @@ dependencies = [
  "parking",
  "pin-project-lite",
 ]
-
-[[package]]
-name = "farmhash"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f35ce9c8fb9891c75ceadbc330752951a4e369b50af10775955aeb9af3eee34b"
 
 [[package]]
 name = "fastrand"
@@ -1558,6 +1551,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1998,6 +2001,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
  "aws-lc-rs",
+ "pem",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -2802,16 +2806,16 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
- "farmhash",
  "libyaml-safer",
  "prost",
  "prost-types",
  "rand 0.9.5",
  "regex",
  "reqwest",
- "semver",
+ "ryu",
  "serde",
  "serde_json",
+ "temporal-membership",
  "temporal-proto",
  "thiserror",
  "tokio",
@@ -2831,6 +2835,7 @@ dependencies = [
  "temporal-common",
  "temporal-dynamicconfig",
  "thiserror",
+ "tokio",
  "tracing",
 ]
 
@@ -2840,6 +2845,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "regex",
+ "serde",
+ "serde_json",
  "temporal-common",
  "temporal-proto",
  "tokio",
@@ -2890,16 +2897,28 @@ dependencies = [
 name = "temporal-matching"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
+ "chrono",
+ "futures-util",
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "serde",
+ "serde_json",
  "sha2",
  "temporal-common",
+ "temporal-dynamicconfig",
  "temporal-membership",
+ "temporal-namespace",
  "temporal-proto",
+ "temporal-streambatcher",
+ "thiserror",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2966,43 +2985,15 @@ name = "temporal-persistence-interop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "chrono",
  "prost",
  "serde_json",
  "temporal-common",
  "temporal-config",
- "temporal-dynamicconfig",
  "temporal-persistence",
- "temporal-persistence-visibility",
- "temporal-persistence-visibility-manager",
  "temporal-proto",
- "temporal-searchattribute",
  "tokio",
-]
-
-[[package]]
-name = "temporal-persistence-visibility"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "prost",
- "serde",
- "serde_json",
- "temporal-common",
- "temporal-config",
- "temporal-dynamicconfig",
- "temporal-namespace",
- "temporal-persistence",
- "temporal-persistence-visibility-manager",
- "temporal-proto",
- "temporal-searchattribute",
- "temporal-sqlparser",
- "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -3011,10 +3002,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
- "temporal-common",
  "temporal-persistence",
  "temporal-proto",
- "temporal-searchattribute",
 ]
 
 [[package]]
@@ -3033,23 +3022,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "temporal-searchattribute"
+name = "temporal-rpc"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body-util",
+ "hyper-util",
+ "md-5",
  "prost",
  "rand 0.9.5",
- "serde",
- "serde_json",
+ "rcgen",
+ "rustls-native-certs",
+ "socket2",
+ "tempfile",
  "temporal-common",
- "temporal-dynamicconfig",
- "temporal-namespace",
+ "temporal-config",
  "temporal-proto",
- "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-health",
+ "tower",
+ "tower-service",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -3227,6 +3229,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3284,6 +3287,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tonic-health"
+version = "0.14.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7cd9356cb8f56ea35c60dcb8d09e9a2e33c19b886aa2d591a5ed9fb029e124"
+dependencies = [
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

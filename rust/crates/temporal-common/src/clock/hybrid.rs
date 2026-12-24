@@ -32,8 +32,10 @@ pub fn zero(cluster_id: i64) -> HybridLogicalClock {
 
 /// Order of two clocks. Go's `Compare` has the opposite sign.
 pub fn compare(a: &HybridLogicalClock, b: &HybridLogicalClock) -> Ordering {
-    let key = |c: &HybridLogicalClock| (c.wall_clock, c.version, c.cluster_id);
-    key(a).cmp(&key(b))
+    // Go takes the sign of the difference, which can wrap.
+    0.cmp(&b.wall_clock.wrapping_sub(a.wall_clock))
+        .then(0.cmp(&b.version.wrapping_sub(a.version)))
+        .then(0.cmp(&b.cluster_id.wrapping_sub(a.cluster_id)))
 }
 
 pub fn utc(clock: Option<&HybridLogicalClock>) -> DateTime<Utc> {

@@ -4,6 +4,7 @@
 mod duration;
 pub mod json;
 pub mod math;
+pub mod regexp;
 pub mod semver;
 pub mod strconv;
 pub mod template;

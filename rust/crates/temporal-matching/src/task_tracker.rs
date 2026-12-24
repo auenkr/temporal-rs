@@ -17,7 +17,7 @@ impl CircularBuffer {
     fn add(&mut self, ago: usize, n: i32) {
         let len = self.buffer.len();
         let position = (self.current + len - ago % len) % len;
-        self.buffer[position] += n;
+        self.buffer[position] = self.buffer[position].wrapping_add(n);
     }
 
     fn advance(&mut self) {
@@ -80,7 +80,7 @@ impl TaskTracker {
     /// Adds `n` tasks that arrived evenly over `(from, now]`, such as a flushed batch.
     pub fn inc_over(&mut self, now: i64, n: i32, from: i64) {
         self.advance_to(now);
-        let span = now - from;
+        let span = now.saturating_sub(from);
         if span <= 0 || n == 0 || now < self.bucket_start {
             self.tasks.add(0, n);
             return;
@@ -98,7 +98,7 @@ impl TaskTracker {
             covered += end - start;
             // Rounding the running total keeps the error of each bucket at 1 and the total exact.
             let through = (f64::from(n) * covered as f64 / span as f64 + 0.5) as i32;
-            self.tasks.add(ago, through - assigned);
+            self.tasks.add(ago, through.wrapping_sub(assigned));
             assigned = through;
             end = start;
             start -= self.bucket_size;
