@@ -224,7 +224,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip),
         );
     Ok(Box::new(History {
-        replication: replication::Receiver { clients: shared.clients.clone(), clusters: shared.cluster.clone(), config: shared.dynamic_config.clone(), shards: count },
+        replication: replication::Receiver {
+            clients: shared.clients.clone(),
+            clusters: shared.cluster.clone(),
+            config: shared.dynamic_config.clone(),
+            shards: count,
+        },
         readiness: Default::default(),
         schedulers,
         visibility,

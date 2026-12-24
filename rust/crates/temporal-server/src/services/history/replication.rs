@@ -1,5 +1,5 @@
 //! One inbound Admin replication stream per owned shard and enabled peer.
-use super::{ShardController, ShardContext};
+use super::{ShardContext, ShardController};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,9 +8,16 @@ use temporal_common::shard::workflow_shard;
 use temporal_dynamicconfig::keys;
 use temporal_history::error::{Error, Result};
 use temporal_proto::temporal::server::api::{
-    adminservice::v1::{StreamWorkflowReplicationMessagesRequest, stream_workflow_replication_messages_request::Attributes::SyncReplicationState as Sync, stream_workflow_replication_messages_response::Attributes::Messages},
-    enums::v1::{TaskPriority, ReplicationFlowControlCommand},
-    replication::v1::{ReplicationState, SyncReplicationState, WorkflowReplicationMessages, replication_task::Attributes::HistoryTaskAttributes},
+    adminservice::v1::{
+        StreamWorkflowReplicationMessagesRequest,
+        stream_workflow_replication_messages_request::Attributes::SyncReplicationState as Sync,
+        stream_workflow_replication_messages_response::Attributes::Messages,
+    },
+    enums::v1::{ReplicationFlowControlCommand, TaskPriority},
+    replication::v1::{
+        ReplicationState, SyncReplicationState, WorkflowReplicationMessages,
+        replication_task::Attributes::HistoryTaskAttributes,
+    },
 };
 use tokio_stream::StreamExt;
 use tokio_util::task::AbortOnDropHandle;
@@ -33,7 +40,9 @@ impl Receiver {
         loop {
             let mut wanted = HashSet::new();
             for (name, peer) in self.clusters.all_cluster_info() {
-                if name == self.clusters.current_cluster_name() || !peer.is_replication_enabled(flag.get()) {
+                if name == self.clusters.current_cluster_name()
+                    || !peer.is_replication_enabled(flag.get())
+                {
                     continue;
                 }
                 if peer.shard_count != self.shards {
@@ -41,7 +50,12 @@ impl Receiver {
                     continue;
                 }
                 for shard_id in controller.shard_ids() {
-                    let key = (name.clone(), peer.rpc_address.clone(), peer.initial_failover_version, shard_id);
+                    let key = (
+                        name.clone(),
+                        peer.rpc_address.clone(),
+                        peer.initial_failover_version,
+                        shard_id,
+                    );
                     wanted.insert(key.clone());
                     streams.entry(key).or_insert_with(|| {
                         let receiver = self.clone();
@@ -61,13 +75,26 @@ impl Receiver {
         }
     }
 
-    async fn consume(&self, controller: &ShardController, remote: &str, server: ClusterShardId) -> Result<()> {
-        let client = ClusterShardId { cluster_id: self.clusters.cluster_id() as i32, shard_id: server.shard_id };
+    async fn consume(
+        &self,
+        controller: &ShardController,
+        remote: &str,
+        server: ClusterShardId,
+    ) -> Result<()> {
+        let client = ClusterShardId {
+            cluster_id: self.clusters.cluster_id() as i32,
+            shard_id: server.shard_id,
+        };
         let shard = controller.shard(client.shard_id)?;
         let engine = shard.engine().await?;
-        let api = engine.workflows().ok_or(Error::NotPorted("replication without workflow engine"))?;
+        let api = engine
+            .workflows()
+            .ok_or(Error::NotPorted("replication without workflow engine"))?;
         let admin = self.clients.admin(remote)?;
-        let mut call = admin.open(encode_cluster_shards(client, server)).await.map_err(|e| Error::unavailable(e.to_string()))?;
+        let mut call = admin
+            .open(encode_cluster_shards(client, server))
+            .await
+            .map_err(|e| Error::unavailable(e.to_string()))?;
         let mut progress = Progress::default();
         while let Some(message) = call.responses.next().await {
             let message = message.map_err(|e| Error::unavailable(e.to_string()))?;
@@ -82,15 +109,24 @@ impl Receiver {
                 let Some(HistoryTaskAttributes(history)) = task.attributes else {
                     return Err(Error::NotPorted("non-history replication task"));
                 };
-                if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards) != client.shard_id {
-                    return Err(Error::invalid_argument("replicated workflow belongs to another shard"));
+                if workflow_shard(&history.namespace_id, &history.workflow_id, self.shards)
+                    != client.shard_id
+                {
+                    return Err(Error::invalid_argument(
+                        "replicated workflow belongs to another shard",
+                    ));
                 }
                 api.apply_replication_history(remote, history).await?;
             }
             // Do not advertise a watermark until every write in its batch has committed.
             if let Some(state) = ack {
-                let request = StreamWorkflowReplicationMessagesRequest { attributes: Some(Sync(state)) };
-                call.requests.send(request).await.map_err(|_| Error::unavailable("replication stream closed"))?;
+                let request = StreamWorkflowReplicationMessagesRequest {
+                    attributes: Some(Sync(state)),
+                };
+                call.requests
+                    .send(request)
+                    .await
+                    .map_err(|_| Error::unavailable("replication stream closed"))?;
             }
         }
         Ok(())
@@ -105,31 +141,58 @@ struct Progress {
 }
 
 impl Progress {
-    fn advance(&mut self, batch: &WorkflowReplicationMessages) -> Result<Option<SyncReplicationState>> {
+    fn advance(
+        &mut self,
+        batch: &WorkflowReplicationMessages,
+    ) -> Result<Option<SyncReplicationState>> {
         if !batch.isolated_namespace_id.is_empty() || batch.retire_isolated_lane {
             return Err(Error::NotPorted("isolated replication lanes"));
         }
-        let priority = TaskPriority::try_from(batch.priority).map_err(|_| Error::NotPorted("unknown replication priority"))?;
+        let priority = TaskPriority::try_from(batch.priority)
+            .map_err(|_| Error::NotPorted("unknown replication priority"))?;
         let tiered = priority != TaskPriority::Unspecified;
         if *self.tiered.get_or_insert(tiered) != tiered {
             return Err(Error::invalid_argument("replication stream changed modes"));
         }
-        let slot = if priority == TaskPriority::Low { &mut self.low } else { &mut self.high };
+        let slot = if priority == TaskPriority::Low {
+            &mut self.low
+        } else {
+            &mut self.high
+        };
         let end = batch.exclusive_high_watermark;
-        if end < 0 || slot.as_ref().is_some_and(|s| end < s.inclusive_low_watermark)
-            || batch.replication_tasks.iter().any(|t| t.source_task_id >= end || t.priority != batch.priority) {
-            return Err(Error::invalid_argument("invalid replication watermark or priority"));
+        if end < 0
+            || slot
+                .as_ref()
+                .is_some_and(|s| end < s.inclusive_low_watermark)
+            || batch
+                .replication_tasks
+                .iter()
+                .any(|t| t.source_task_id >= end || t.priority != batch.priority)
+        {
+            return Err(Error::invalid_argument(
+                "invalid replication watermark or priority",
+            ));
         }
         *slot = Some(ReplicationState {
             inclusive_low_watermark: end,
             inclusive_low_watermark_time: batch.exclusive_high_watermark_time,
             flow_control_command: ReplicationFlowControlCommand::Resume as i32,
         });
-        let Some(high) = self.high.as_ref() else { return Ok(None) };
+        let Some(high) = self.high.as_ref() else {
+            return Ok(None);
+        };
         let minimum = if tiered {
-            let Some(low) = self.low.as_ref() else { return Ok(None) };
-            if low.inclusive_low_watermark < high.inclusive_low_watermark { low } else { high }
-        } else { high };
+            let Some(low) = self.low.as_ref() else {
+                return Ok(None);
+            };
+            if low.inclusive_low_watermark < high.inclusive_low_watermark {
+                low
+            } else {
+                high
+            }
+        } else {
+            high
+        };
         Ok(Some(SyncReplicationState {
             inclusive_low_watermark: minimum.inclusive_low_watermark,
             inclusive_low_watermark_time: minimum.inclusive_low_watermark_time,
