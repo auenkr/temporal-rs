@@ -14,7 +14,7 @@ use prost_reflect::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The prefix of operation names in metrics, and the service.
-const SERVICES: [(&str, &str); 7] = [
+const SERVICES: [(&str, &str); 8] = [
     (
         "ActivityClient",
         "temporal.server.chasm.lib.activity.proto.v1.ActivityService",
@@ -22,6 +22,10 @@ const SERVICES: [(&str, &str); 7] = [
     (
         "NexusOperationClient",
         "temporal.server.chasm.lib.nexusoperation.proto.v1.NexusOperationService",
+    ),
+    (
+        "SchedulerClient",
+        "temporal.server.chasm.lib.scheduler.proto.v1.SchedulerService",
     ),
     (
         "HistoryClient",
@@ -133,7 +137,9 @@ fn main() -> Result<()> {
             .map(|method| Method::new(method, prefix, &path))
             .collect();
         let client = match prefix {
-            "HistoryClient" | "ActivityClient" | "NexusOperationClient" => "RoutedHistoryClient",
+            "HistoryClient" | "ActivityClient" | "NexusOperationClient" | "SchedulerClient" => {
+                "RoutedHistoryClient"
+            }
             "MatchingClient" => "RoutedMatchingClient",
             _ => "DirectClient",
         };
@@ -153,6 +159,26 @@ fn main() -> Result<()> {
                     let id = m.frontend_request.as_ref().map(|r| r.{field}.as_str()).unwrap_or_default();
                     let shard = self.workflow_shard(&m.namespace_id,id);
                     self.unary("{}",shard,request,Limit::Default).await"#,
+                        method.path
+                    )
+                }
+                "SchedulerClient" => {
+                    let id = match method.name.as_str() {
+                        "CreateFromMigrationState" => {
+                            "m.state.as_ref().and_then(|s| s.scheduler_state.as_ref())\
+                             .map(|s| s.schedule_id.as_str()).unwrap_or_default()"
+                        }
+                        "CreateSentinel" | "MigrateToWorkflow" => "m.schedule_id.as_str()",
+                        _ => {
+                            "m.frontend_request.as_ref()\
+                             .map(|r| r.schedule_id.as_str()).unwrap_or_default()"
+                        }
+                    };
+                    format!(
+                        r#"let m = request.get_ref();
+                    let id = {id};
+                    let shard = self.workflow_shard(&m.namespace_id, id);
+                    self.unary("{}", shard, request, Limit::Default).await"#,
                         method.path
                     )
                 }

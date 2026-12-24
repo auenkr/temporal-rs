@@ -61,6 +61,10 @@ pub async fn workflow_handler(
         custom_store: None,
         metrics: shared.metrics.clone(),
     };
+    let scheduler_fields = params
+        .chasm
+        .mapper(scheduler_archetype_id())
+        .ok_or("the scheduler has no search attributes")?;
     let limits = ManagerConfig {
         max_read_qps: keys::VISIBILITY_PERSISTENCE_MAX_READ_QPS.get(config),
         max_write_qps: keys::VISIBILITY_PERSISTENCE_MAX_WRITE_QPS.get(config),
@@ -111,14 +115,15 @@ pub async fn workflow_handler(
         translator,
         shared.metrics.clone(),
     )
-    .with_standalone(history.clone(), history)
+    .with_standalone(history.clone(), history.clone())
+    .with_scheduler(history, scheduler_fields)
     .with_endpoint_registry(endpoints))
 }
 
 // Resolve public standalone query names to the same preallocated columns
 // registered by go/chasm/lib/{activity,nexusoperation}/library.go.
 use temporal_common::farm;
-use temporal_persistence_visibility::query::ChasmMapper;
+use temporal_persistence_visibility::query::{ChasmMapper, scheduler_archetype_id};
 use temporal_proto::temporal::api::enums::v1::IndexedValueType;
 use temporal_searchattribute::TypeMap;
 
@@ -145,6 +150,27 @@ const NEXUS: &[(&str, &str)] = &[
     ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
 ];
 
+/// The names have no `Temporal` prefix here; the converter also finds them with it.
+const SCHEDULER: &[(&str, &str)] = &[
+    ("ScheduleId", "WorkflowId"),
+    ("ExecutionStatus", "TemporalLowCardinalityKeyword01"),
+    ("ScheduleNextActionTime", "TemporalDatetime01"),
+    ("ScheduleIdleCloseTime", "TemporalDatetime02"),
+    ("ScheduleRunningWorkflowCount", "TemporalInt01"),
+    ("ScheduleBufferedStartsCount", "TemporalInt02"),
+];
+
+/// The type of a preallocated column, which its name tells.
+fn column_type(field: &str) -> IndexedValueType {
+    if field.starts_with("TemporalDatetime") {
+        IndexedValueType::Datetime
+    } else if field.starts_with("TemporalInt") {
+        IndexedValueType::Int
+    } else {
+        IndexedValueType::Keyword
+    }
+}
+
 impl ChasmRegistry for StandaloneRegistry {
     fn mapper(&self, id: u32) -> Option<Arc<dyn ChasmMapper>> {
         let mut overrides = TypeMap::new();
@@ -154,6 +180,8 @@ impl ChasmRegistry for StandaloneRegistry {
             ACTIVITY
         } else if id == farm::fingerprint32(b"nexusoperation.operation") {
             NEXUS
+        } else if id == scheduler_archetype_id() {
+            SCHEDULER
         } else {
             return self.0.mapper(id);
         };
@@ -165,7 +193,7 @@ impl ChasmRegistry for StandaloneRegistry {
                     overrides
                         .get(field)
                         .copied()
-                        .unwrap_or(IndexedValueType::Keyword),
+                        .unwrap_or_else(|| column_type(field)),
                 )
             })
             .collect();
