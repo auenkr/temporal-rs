@@ -180,7 +180,7 @@ fn started_workflow_mut(schedule: Option<&mut Schedule>) -> Option<&mut NewWorkf
 fn may_be_workflow(status: &Status) -> bool {
     let error = ServiceError::from(status.clone());
     match error.kind() {
-        ErrorKind::NotFound => true,
+        ErrorKind::NotFound(_) => true,
         ErrorKind::FailedPrecondition => error.message() == SCHEDULE_CLOSED,
         _ => false,
     }
