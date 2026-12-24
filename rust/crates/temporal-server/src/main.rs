@@ -1,9 +1,8 @@
 //! Rust replacement for the Go `temporal-server` binary.
 
-mod cli;
-mod flags;
-
 use std::process::ExitCode;
+
+use temporal_server::cli;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os()

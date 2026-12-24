@@ -215,3 +215,28 @@ Different from Go, or not there yet:
 - `encoding/json` replaces invalid UTF-8 and half surrogate pairs and `json.Decoder` ignores what follows
   the value; `serde_json` rejects both. Use `go::json::from_slice` and `from_start` for data from users.
   Known difference: `serde_json` allows 127 nested levels, Go 10000.
+
+## Server startup (`temporal-server/src/startup`)
+
+Ported from `go/temporal/{fx,server_impl,cluster_metadata_loader}.go` and the persistence limits of
+`service/fx.go`. `cli.rs` calls `startup::run`; tests call `run_until` with services of their own
+(`tests/startup.rs`).
+
+To add a service, implement `startup::Service` in `src/services/<name>.rs`, add an arm to
+`Implementations::build` and the name to `IMPLEMENTED` (`src/services/mod.rs`). `build` gets a `Shared`:
+configuration, dynamic configuration, metrics, TLS, persistence managers, clusters, namespaces, membership,
+connections and authorization. Each service of a process has its own `Shared`, as in Go.
+
+| Step | Go's order, which `run_until` follows |
+| --- | --- |
+| Prepare | authorizer, claim mapper, schema versions, metrics, dynamic configuration, TLS, row in `cluster_metadata` |
+| Build | matching, history, internal-frontend, frontend, worker; the gRPC port is opened here |
+| Start | system namespace, then for each service: caches, `Service::start`, gRPC server, membership in the background after `join_delay` |
+| Stop | in reverse order: `drain`, gRPC server (closes connections after `grace`), `Service::stop`, caches, membership, connections, database |
+
+- The service leaves the membership itself in `drain`, because how and when is different for each.
+- `num_history_shards`, `failover_version_increment` and an enabled `enable_global_namespace` come from the
+  database if it has them. Read them from `Shared::config`, not from a configuration loaded elsewhere.
+- Not implemented, and an error at startup: Cassandra, custom data stores, fault injection, failpoints,
+  `otel.exporters`, `remoteClusterAuth.require` (Go cannot do that from a configuration file either).
+  `global.pprof` only logs a warning, because the usual configuration files set it.

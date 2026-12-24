@@ -81,7 +81,8 @@ pub const SUPPORTED_SERVER_RANGE: &str = ">=1.0.0 <2.0.0";
 pub const FEATURE_FOLLOWS_NEXT_RUN_ID: &str = "follows-next-run-id";
 const ALL_FEATURES: &str = FEATURE_FOLLOWS_NEXT_RUN_ID;
 
-const SUPPORTED_CLIENTS: [(&str, &str); 8] = [
+/// The versions of clients that may call this server.
+pub const SUPPORTED_CLIENTS: [(&str, &str); 8] = [
     (client_name::GO_SDK, "<2.0.0"),
     (client_name::JAVA_SDK, "<2.0.0"),
     (client_name::PHP_SDK, "<2.0.0"),

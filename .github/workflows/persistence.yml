@@ -3,13 +3,7 @@ name: Persistence
 on:
   push:
     branches: [main, "worker/**"]
-    paths:
-      - .github/workflows/persistence.yml
-      - go
-      - rust/Cargo.*
-      - rust/crates/temporal-common/**
-      - rust/crates/temporal-config/**
-      - rust/crates/temporal-persistence*/**
+    paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
 
 permissions:
@@ -20,7 +14,14 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  affected:
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-persistence temporal-persistence-interop
+
   suites:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     name: Go suites on ${{ matrix.database }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -55,8 +56,7 @@ jobs:
         env:
           RUST_STORE_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-persistence-interop
         run: |
-          set -o pipefail
-          rust/crates/temporal-persistence-interop/go/run.sh ${{ matrix.database }} 2>&1 | tee test.log
+          bash evals/scripts/compare-persistence.sh ${{ matrix.database }}
       - name: Summarize
         if: always()
         run: |

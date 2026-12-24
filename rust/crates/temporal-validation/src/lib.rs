@@ -3,9 +3,12 @@
 
 pub mod callbacks;
 pub mod defaults;
+pub mod histories;
 pub mod links;
 pub mod priorities;
-mod size;
+pub mod search_attributes;
+pub mod size;
+pub mod start;
 #[cfg(test)]
 mod testing;
 pub mod time_skipping;

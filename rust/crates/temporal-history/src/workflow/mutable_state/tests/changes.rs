@@ -45,7 +45,7 @@ fn pause_and_unpause() {
     state.schedule_workflow_task().unwrap();
     assert!(!state.has_pending_workflow_task());
     assert_eq!(state.pending.activity(SCHEDULED).unwrap().stamp, 1);
-    let list = &state.execution_info().search_attributes[attributes::PAUSE_INFO];
+    let list = &state.execution_info().search_attributes[attributes::TEMPORAL_PAUSE_INFO];
     let list = decode_keyword_list(list).unwrap();
     assert_eq!(list, ["Workflow:workflow", "Reason:reason"]);
 
@@ -63,7 +63,7 @@ fn pause_and_unpause() {
     };
     assert_eq!(last_task(&state, Category::TRANSFER).kind, expected);
     let search_attributes = &state.execution_info().search_attributes;
-    assert!(!search_attributes.contains_key(attributes::PAUSE_INFO));
+    assert!(!search_attributes.contains_key(attributes::TEMPORAL_PAUSE_INFO));
 }
 
 fn update_request(id: &str) -> Request {

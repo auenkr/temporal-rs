@@ -21,13 +21,13 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     ActivityInfo, ActivitySessionState, activity_session_state::Placement,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::BuildIdRedirectInfo;
+use temporal_searchattribute::{encode_keyword_list, sadefs as attributes};
 use temporal_worker_versioning::{capabilities, version};
 
 use super::{MutableState, caller_error, invalid_action};
 use crate::constants::{EMPTY_EVENT_ID, TRANSIENT_EVENT_ID};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
-use crate::shared::search_attributes::{self as attributes, encode_keyword_list};
 use crate::tasks::TaskKind;
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, to_proto_timestamp,
@@ -723,9 +723,6 @@ impl MutableState {
         self.change_and_reschedule_activity(scheduled_event_id, |ai| {
             unpause(ai);
             ai.attempt = 1;
-            if reset_heartbeats {
-                clear_heartbeat(ai);
-            }
             if schedule_new_run {
                 Reschedule::Now(jitter)
             } else if state(ai) == PendingActivityState::Scheduled {
@@ -733,7 +730,13 @@ impl MutableState {
             } else {
                 Reschedule::No
             }
-        })
+        })?;
+        // Go clears heartbeats after the nested retry update has accounted for its size.
+        if reset_heartbeats {
+            self.pending
+                .change_and_sync_activity(scheduled_event_id, clear_heartbeat)?;
+        }
+        Ok(())
     }
 
     fn change_and_reschedule_activity(
@@ -793,12 +796,12 @@ impl MutableState {
                 .iter()
                 .map(|name| format!("property:activityType={name}")),
         );
-        let payload = encode_keyword_list(&entries)?;
+        let payload = encode_keyword_list(&entries);
         let search_attributes = &self.execution_info.search_attributes;
-        if search_attributes.get(attributes::PAUSE_INFO) == Some(&payload) {
+        if search_attributes.get(attributes::TEMPORAL_PAUSE_INFO) == Some(&payload) {
             return Ok(());
         }
-        self.update_search_attributes([(attributes::PAUSE_INFO.to_owned(), payload)]);
+        self.update_search_attributes([(attributes::TEMPORAL_PAUSE_INFO.to_owned(), payload)]);
         self.generate_upsert_visibility_task();
         Ok(())
     }

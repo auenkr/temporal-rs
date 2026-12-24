@@ -3,8 +3,6 @@
 //! Go has one struct per task type behind an interface. Here the fields every task has are in
 //! [`Task`] and the rest is in [`TaskKind`]. The serialized form is in [`serialization`].
 
-mod category;
-mod key;
 pub mod predicates;
 pub mod serialization;
 
@@ -25,8 +23,7 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
-pub use category::{Category, CategoryRegistry, CategoryType};
-pub use key::Key;
+pub use temporal_persistence::tasks::{Category, CategoryRegistry, CategoryType, Key};
 
 use crate::constants::{EMPTY_EVENT_TASK_ID, FIRST_EVENT_ID};
 use crate::time::Time;
@@ -383,7 +380,7 @@ impl Task {
     }
 
     pub fn key(&self) -> Key {
-        match self.category().category_type() {
+        match self.category().category_type {
             CategoryType::Immediate => Key::immediate(self.task_id),
             CategoryType::Scheduled => Key::new(self.visibility_time, self.task_id),
         }

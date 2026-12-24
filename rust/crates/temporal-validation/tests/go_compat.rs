@@ -27,9 +27,10 @@ use temporal_proto::temporal::{
         NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
     },
 };
+use temporal_searchattribute::NoopMapper;
 use temporal_validation::{
-    callbacks, links, time_skipping,
-    workflow::{NoSearchAttributes, RequestValidator},
+    callbacks, links, search_attributes::testing::translator, time_skipping,
+    workflow::RequestValidator,
 };
 
 #[derive(Debug, Deserialize)]
@@ -239,9 +240,9 @@ fn check_time_skipping(case: &Case, diff: &mut Diff) {
     diff.check("populated", &config, &message(&case.after[0]));
 }
 
-fn check_request(case: &Case, validator: &RequestValidator, diff: &mut Diff) {
+async fn check_request(case: &Case, validator: &RequestValidator, diff: &mut Diff) {
     let mut request: SignalWithStartWorkflowExecutionRequest = message(&case.before);
-    let error = failure(validator.validate_signal_with_start(&mut request));
+    let error = failure(validator.validate_signal_with_start(&mut request).await);
     diff.check("error", &error, &case.error);
     diff.check("populated", &request, &message(&case.after[0]));
 }
@@ -270,7 +271,7 @@ fn request_validator() -> RequestValidator {
     });
     let config = Collection::new(Arc::new(StaticClient::new(settings.into())));
     let links = links::Validator::new(&config);
-    RequestValidator::new(&config, Arc::new(NoSearchAttributes), links)
+    RequestValidator::new(&config, translator(NoopMapper), links, Handler::noop())
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +305,7 @@ async fn validates_like_go() {
             "links" => check_links(&case, &mut diff),
             "callbacks" => check_callbacks(&case, &registry, &mut diff).await,
             "time_skipping" => check_time_skipping(&case, &mut diff),
-            "signal_with_start" => check_request(&case, &requests, &mut diff),
+            "signal_with_start" => check_request(&case, &requests, &mut diff).await,
             kind => panic!("unknown kind {kind}"),
         }
         if !diff.0.is_empty() {
