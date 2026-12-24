@@ -50,7 +50,7 @@ impl Executor for Transfer {
     }
 }
 
-pub fn build(shared: &Shared) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
+pub fn build(shared: &Shared, visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let workers = Arc::new(Workers::new(1024, keys::TRANSFER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(&shared.dynamic_config)));
     let scheduler = workers.clone();
@@ -88,13 +88,14 @@ pub fn build(shared: &Shared) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), 
                 rules: Default::default(),
             },
         });
-        [(Category::TRANSFER, QueueOptions {
+        let transfer = QueueOptions {
             context, monitor: Arc::new(monitor),
             batch_size: 100.try_into().unwrap(),
             max_pending: 2048.try_into().unwrap(),
             poll_interval: Duration::from_secs(1),
             compact: true,
-        })].into()
+        };
+        super::background::queues(shard, transfer, visibility.clone())
     });
     Ok((workers, Arc::new(factory)))
 }

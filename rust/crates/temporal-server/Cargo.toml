@@ -16,6 +16,9 @@ temporal-history = { path = "../temporal-history" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }
