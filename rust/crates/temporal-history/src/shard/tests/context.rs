@@ -60,7 +60,10 @@ async fn scheduled_times_are_later_than_what_queues_read() {
         (add(now, Duration::MINUTE), add(now, Duration::MINUTE + ms)),
     ] {
         let before = host.store.keys(Category::TIMER);
-        shard.add_tasks(add_request([timer_task(time)])).await.unwrap();
+        shard
+            .add_tasks(add_request([timer_task(time)]))
+            .await
+            .unwrap();
         let after = host.store.keys(Category::TIMER);
         let key = after.iter().find(|key| !before.contains(key)).unwrap();
         assert_eq!(key.fire_time, expected);
@@ -132,7 +135,10 @@ async fn unknown_result_renews_the_range() {
         assert_eq!(watermark, Key::immediate((RANGE + 2) << BITS));
         assert_eq!(host.engines.all().len(), 1, "the engine stays");
 
-        shard.add_tasks(add_request([transfer_task()])).await.unwrap();
+        shard
+            .add_tasks(add_request([transfer_task()]))
+            .await
+            .unwrap();
         let keys = host.store.keys(Category::TRANSFER);
         assert_eq!(keys.len(), 1 + usize::from(applied));
         assert_eq!(range_of(*keys.last().unwrap()), RANGE + 2);
@@ -147,7 +153,10 @@ async fn late_write_never_succeeds() {
     let late = Plan::Late(Duration::MINUTE);
     host.store.plan("add_tasks", [late]);
     let result = shard.add_tasks(add_request([transfer_task()])).await;
-    assert!(matches!(result, Err(Error::Persistence(PersistenceError::Timeout(_)))));
+    assert!(matches!(
+        result,
+        Err(Error::Persistence(PersistenceError::Timeout(_)))
+    ));
     acquired(&shard).await;
     tokio::time::sleep(Duration::HOUR.to_std()).await;
     assert!(host.store.keys(Category::TRANSFER).is_empty());
@@ -181,7 +190,10 @@ async fn previous_owner_cannot_write() {
     new.engine().await.unwrap();
     assert!(old.is_valid(), "it does not know yet");
 
-    let error = old.add_tasks(add_request([transfer_task()])).await.unwrap_err();
+    let error = old
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap_err();
     assert!(is_shard_ownership_lost(&error));
     assert!(!old.is_valid() && old.stopped_for_ownership_lost());
     assert!(host.store.keys(Category::TRANSFER).is_empty());
@@ -191,7 +203,10 @@ async fn previous_owner_cannot_write() {
 
     // No calls of the store any more.
     let calls = host.store.count("add_tasks");
-    let error = old.add_tasks(add_request([transfer_task()])).await.unwrap_err();
+    let error = old
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap_err();
     assert!(is_shard_ownership_lost(&error));
     assert_eq!(host.store.count("add_tasks"), calls);
 
@@ -246,7 +261,9 @@ async fn generated_ids_do_not_run_out() {
 
     // Without time for the renewal it fails with a retryable error.
     let results: Vec<_> = (0..40).map(|_| shard.generate_task_ids(1)).collect();
-    assert!(is_status_unknown(results.last().unwrap().as_ref().unwrap_err()));
+    assert!(is_status_unknown(
+        results.last().unwrap().as_ref().unwrap_err()
+    ));
     let range = shard.range_id();
     eventually("renewal", || shard.range_id() > range).await;
     assert!(shard.generate_task_ids(1).unwrap()[0] > previous);
@@ -272,8 +289,13 @@ fn delete_request(namespace_id: &str) -> DeleteWorkflowExecution {
 }
 
 fn delete_calls(host: &Host) -> [usize; 4] {
-    ["add_tasks", "delete_current", "delete_mutable_state", "delete_history"]
-        .map(|call| host.store.count(call))
+    [
+        "add_tasks",
+        "delete_current",
+        "delete_mutable_state",
+        "delete_history",
+    ]
+    .map(|call| host.store.count(call))
 }
 
 #[tokio::test(start_paused = true)]
@@ -396,7 +418,9 @@ async fn lost_ownership_ends_acquisition() {
     let host = host_with_attempts(5).await;
     failing(&host, "update_shard", ownership_lost(SHARD)).await;
     let shard = host.start_shard("owner");
-    assert!(is_shard_ownership_lost(&shard.engine().await.err().unwrap()));
+    assert!(is_shard_ownership_lost(
+        &shard.engine().await.err().unwrap()
+    ));
     stopped(&shard).await;
     assert!(shard.stopped_for_ownership_lost());
     assert_eq!(host.store.count("update_shard"), 1);
@@ -505,7 +529,9 @@ const LARGER: i64 = 2 << 20;
 
 async fn validating_host(validate: bool) -> Host {
     Host::with(FakeStore::new(), |services| {
-        services.config.enable_history_node_transaction_id_validation = Property::fixed(validate);
+        services
+            .config
+            .enable_history_node_transaction_id_validation = Property::fixed(validate);
     })
     .await
 }
@@ -555,7 +581,9 @@ fn is_invalid(error: &Error) -> bool {
 async fn append_checks_transaction_ids() {
     let host = validating_host(true).await;
     let shard = host.shard().await;
-    let size = shard.append_history_events(LOCAL_NS, append(SMALLER, SMALLER + 1)).await;
+    let size = shard
+        .append_history_events(LOCAL_NS, append(SMALLER, SMALLER + 1))
+        .await;
     assert!(size.unwrap() > 0);
     shard
         .append_raw_history_events(append_raw(SMALLER, SMALLER + 1))
@@ -565,16 +593,22 @@ async fn append_checks_transaction_ids() {
     assert_eq!(host.store.count("assert_shard_ownership"), 0);
 
     // As the owner.
-    let result = shard.append_history_events(LOCAL_NS, append(LARGER, SMALLER)).await;
+    let result = shard
+        .append_history_events(LOCAL_NS, append(LARGER, SMALLER))
+        .await;
     assert!(is_invalid(&result.unwrap_err()));
-    let result = shard.append_raw_history_events(append_raw(LARGER, SMALLER)).await;
+    let result = shard
+        .append_raw_history_events(append_raw(LARGER, SMALLER))
+        .await;
     assert!(is_invalid(&result.unwrap_err()));
     assert!(shard.is_valid());
     assert_eq!(host.store.count("assert_shard_ownership"), 2);
 
     // The larger ID is that of a new owner.
     failing(&host, "assert_shard_ownership", ownership_lost(SHARD)).await;
-    let result = shard.append_history_events(LOCAL_NS, append(LARGER, SMALLER)).await;
+    let result = shard
+        .append_history_events(LOCAL_NS, append(LARGER, SMALLER))
+        .await;
     assert!(is_shard_ownership_lost(&result.unwrap_err()));
     assert!(shard.stopped_for_ownership_lost());
     assert_eq!(host.store.count("append"), 2);
@@ -585,7 +619,10 @@ async fn append_without_check_of_transaction_ids() {
     let host = validating_host(false).await;
     let shard = host.shard().await;
     let request = append(LARGER, SMALLER);
-    shard.append_history_events(LOCAL_NS, request).await.unwrap();
+    shard
+        .append_history_events(LOCAL_NS, request)
+        .await
+        .unwrap();
     assert_eq!(host.store.count("assert_shard_ownership"), 0);
 }
 
@@ -718,7 +755,10 @@ async fn writes_check_transaction_ids() {
     assert!(is_invalid(&error));
 
     let request = || update(vec![good()], vec![bad()], TaskMap::new(), TaskMap::new());
-    let error = shard.update_workflow_execution(request()).await.unwrap_err();
+    let error = shard
+        .update_workflow_execution(request())
+        .await
+        .unwrap_err();
     assert!(is_invalid(&error));
 
     let request_conflict = ConflictResolveWorkflowExecutionRequest {
@@ -739,7 +779,10 @@ async fn writes_check_transaction_ids() {
     assert_eq!(host.store.count("assert_shard_ownership"), 3);
 
     failing(&host, "assert_shard_ownership", ownership_lost(SHARD)).await;
-    let error = shard.update_workflow_execution(request()).await.unwrap_err();
+    let error = shard
+        .update_workflow_execution(request())
+        .await
+        .unwrap_err();
     assert!(is_shard_ownership_lost(&error));
     assert!(shard.stopped_for_ownership_lost());
     for call in ["create", "update", "conflict_resolve"] {
@@ -752,11 +795,20 @@ async fn writes_check_transaction_ids() {
 async fn close_task_ids() {
     let host = Host::new().await;
     let shard = host.shard().await;
-    let visibility = || Task::new(key(LOCAL_NS), ZERO, TaskKind::CloseVisibility { version: 1 });
+    let visibility = || {
+        Task::new(
+            key(LOCAL_NS),
+            ZERO,
+            TaskKind::CloseVisibility { version: 1 },
+        )
+    };
     let first = (RANGE + 1) << BITS;
 
     let tasks = add_request([transfer_task(), visibility()]).tasks;
-    let written = shard.create_workflow_execution(create(Vec::new(), tasks)).await.unwrap();
+    let written = shard
+        .create_workflow_execution(create(Vec::new(), tasks))
+        .await
+        .unwrap();
     assert_eq!(written.close_transfer_task_id, Some(first));
     assert_eq!(written.close_visibility_task_id, Some(first + 1));
 
@@ -771,8 +823,14 @@ async fn close_task_ids() {
     assert_eq!(new.close_visibility_task_id, Some(first + 3));
 
     let ids = |category| host.store.keys(category).into_iter().map(|key| key.task_id);
-    assert_eq!(ids(Category::TRANSFER).collect::<Vec<_>>(), [first, first + 2]);
-    assert_eq!(ids(Category::VISIBILITY).collect::<Vec<_>>(), [first + 1, first + 3]);
+    assert_eq!(
+        ids(Category::TRANSFER).collect::<Vec<_>>(),
+        [first, first + 2]
+    );
+    assert_eq!(
+        ids(Category::VISIBILITY).collect::<Vec<_>>(),
+        [first + 1, first + 3]
+    );
     assert_eq!(host.engines.last().take().len(), 3);
 }
 
@@ -806,8 +864,14 @@ async fn handover_of_a_namespace() {
 
     // While the shard is not acquired, the last task is not known.
     host.store.plan("add_tasks", [Plan::LoseAnswer]);
-    host.store.plan("update_shard", [Plan::Slow(Duration::SECOND)]);
-    assert!(shard.add_tasks(add_request([transfer_task()])).await.is_err());
+    host.store
+        .plan("update_shard", [Plan::Slow(Duration::SECOND)]);
+    assert!(
+        shard
+            .add_tasks(add_request([transfer_task()]))
+            .await
+            .is_err()
+    );
     engine.take();
     shard.update_handover_namespace(&handover(2), false);
     assert_eq!(watermark(), Some(i64::MAX));
@@ -836,16 +900,24 @@ async fn remote_acks() {
         shard.update_remote_cluster_info(STANDBY, 100, time(1));
         assert_eq!(status(), expect(100, 1));
         let reader = |shard| replication_reader_id(STANDBY_ID, shard);
-        shard.update_remote_reader_info(reader(1), 300, time(3)).unwrap();
+        shard
+            .update_remote_reader_info(reader(1), 300, time(3))
+            .unwrap();
         if remote_shards == 8 {
             // Shards 1 and 5 of the other cluster have the workflows of this shard.
             assert_eq!(status(), expect(100, 1));
-            shard.update_remote_reader_info(reader(5), 200, time(2)).unwrap();
+            shard
+                .update_remote_reader_info(reader(5), 200, time(2))
+                .unwrap();
             assert_eq!(status(), expect(200, 2));
         } else {
             assert_eq!(status(), expect(300, 3));
         }
-        assert!(shard.update_remote_reader_info(replication_reader_id(9, 1), 1, ZERO).is_err());
+        assert!(
+            shard
+                .update_remote_reader_info(replication_reader_id(9, 1), 1, ZERO)
+                .is_err()
+        );
     }
 }
 
@@ -872,7 +944,9 @@ fn ack_state(key: Key) -> pb::QueueState {
 
 /// Sets the state of queues without writing it.
 fn set_acks(shard: &ShardImpl, acks: impl IntoIterator<Item = (Category, Key)>) {
-    let states = acks.into_iter().map(|(category, key)| (category.id, ack_state(key)));
+    let states = acks
+        .into_iter()
+        .map(|(category, key)| (category.id, ack_state(key)));
     shard.state().info.queue_states = states.collect();
 }
 
@@ -908,7 +982,10 @@ impl InfoTest {
             .await
             .unwrap();
         // It counts at once.
-        assert_eq!(self.shard.queue_state(Category::TRANSFER), Some(state.clone()));
+        assert_eq!(
+            self.shard.queue_state(Category::TRANSFER),
+            Some(state.clone())
+        );
         let writes = self.host.store.count("update_shard");
         let written = writes > self.writes;
         self.writes = writes;
@@ -955,7 +1032,10 @@ async fn info_is_written_again_after_an_error() {
     let mut test = InfoTest::new(1000).await;
     failing(&test.host, "update_shard", resource_exhausted()).await;
     let state = ack_state(Key::immediate(77));
-    let result = test.shard.set_queue_state(Category::TIMER, 1000, state.clone()).await;
+    let result = test
+        .shard
+        .set_queue_state(Category::TIMER, 1000, state.clone())
+        .await;
     assert!(result.is_err());
     test.writes += 1;
     assert!(test.shard.is_valid());
@@ -981,7 +1061,10 @@ async fn dlq_ack_level() {
     let host = Host::new().await;
     let shard = host.shard().await;
     assert_eq!(shard.replicator_dlq_ack_level(STANDBY), -1);
-    shard.update_replicator_dlq_ack_level(STANDBY, 42).await.unwrap();
+    shard
+        .update_replicator_dlq_ack_level(STANDBY, 42)
+        .await
+        .unwrap();
     assert_eq!(shard.replicator_dlq_ack_level(STANDBY), 42);
 }
 
@@ -1007,7 +1090,10 @@ async fn fields_of_newer_servers_survive() {
     let shard = host.shard().await;
     host.time.advance(Duration::HOUR);
     let state = ack_state(Key::immediate(1));
-    shard.set_queue_state(Category::TRANSFER, 1, state).await.unwrap();
+    shard
+        .set_queue_state(Category::TRANSFER, 1, state)
+        .await
+        .unwrap();
     let stored = host.store.rows().shards[&SHARD].1.data.to_vec();
     assert!(stored.windows(unknown.len()).any(|bytes| bytes == unknown));
 }
@@ -1032,7 +1118,10 @@ async fn sizes_of_the_info() {
     assert_eq!(named(&test, "shardinfo_size").len(), 1);
     for name in ["queue_state_size", "queue_state_size_total"] {
         let recordings = named(&test, name);
-        let categories: Vec<_> = recordings.iter().map(|r| &r.tags["task_category"]).collect();
+        let categories: Vec<_> = recordings
+            .iter()
+            .map(|r| &r.tags["task_category"])
+            .collect();
         assert_eq!(categories, ["transfer", "timer"], "{name}");
     }
 }
@@ -1055,7 +1144,11 @@ async fn queue_metrics(host: &Host, shard: &ShardImpl) -> (Vec<(String, Duration
         (recording.tags["task_category"].clone(), age)
     });
     let ages = ages.collect();
-    (ages, count(names[0]) - before[0], count(names[1]) - before[1])
+    (
+        ages,
+        count(names[0]) - before[0],
+        count(names[1]) - before[1],
+    )
 }
 
 #[tokio::test(start_paused = true)]
@@ -1063,7 +1156,10 @@ async fn age_of_the_backlog() {
     let host = Host::new().await;
     let shard = host.shard().await;
     let visibility = Task::new(key(LOCAL_NS), ZERO, TaskKind::UpsertVisibility);
-    shard.add_tasks(add_request([transfer_task()])).await.unwrap();
+    shard
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap();
     host.time.advance(Duration::from_mins(59));
     shard.add_tasks(add_request([visibility])).await.unwrap();
     host.time.advance(Duration::MINUTE);
@@ -1081,7 +1177,11 @@ async fn age_of_the_backlog() {
     let (mut ages, immediate, scheduled) = queue_metrics(&host, &shard).await;
     ages.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(ages, [transfer, visibility]);
-    assert_eq!((immediate, scheduled), (2, 1), "scheduled queues are not read");
+    assert_eq!(
+        (immediate, scheduled),
+        (2, 1),
+        "scheduled queues are not read"
+    );
     for (caller, request) in &host.store.rows().reads {
         assert_eq!(caller, caller_type::PREEMPTABLE);
         assert_eq!(request.shard_id, SHARD);
@@ -1089,7 +1189,10 @@ async fn age_of_the_backlog() {
         assert_eq!(request.batch_size, 1);
     }
     let watermark = shard.queue_exclusive_high_read_watermark(Category::TRANSFER);
-    assert_eq!(host.store.rows().reads[0].1.exclusive_max_task_key, watermark);
+    assert_eq!(
+        host.store.rows().reads[0].1.exclusive_max_task_key,
+        watermark
+    );
 
     // One of the reads fails.
     failing(&host, "get_tasks", unavailable()).await;

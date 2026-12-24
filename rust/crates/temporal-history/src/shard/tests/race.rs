@@ -89,16 +89,25 @@ async fn queues_miss_no_tasks() {
         tokio::time::sleep(Duration::MINUTE.to_std()).await;
 
         let seen = lock(&seen);
-        let total: usize = CATEGORIES.map(|category| store.keys(category).len()).iter().sum();
+        let total: usize = CATEGORIES
+            .map(|category| store.keys(category).len())
+            .iter()
+            .sum();
         assert!(total >= seen.written, "seed {seed}: a written task is gone");
         for (category, watermark, keys) in &seen.reads {
             let stored = store.keys(*category).into_iter();
             let below: BTreeSet<_> = stored.filter(|key| key < watermark).collect();
-            assert_eq!(&below, keys, "seed {seed}: {category} tasks below {watermark:?}");
+            assert_eq!(
+                &below, keys,
+                "seed {seed}: {category} tasks below {watermark:?}"
+            );
         }
         assert!(seen.written > 0);
         reads += seen.reads.len();
         failed += seen.failed;
     }
-    assert!(reads > 1000 && failed > 100, "{reads} reads, {failed} failures");
+    assert!(
+        reads > 1000 && failed > 100,
+        "{reads} reads, {failed} failures"
+    );
 }
