@@ -1,5 +1,5 @@
 //! Bind the CHASM workflow operation to the transaction holding its History lease.
-use temporal_chasm::backend::{NodeBackend, PhysicalTask, WorkflowBackend};
+use temporal_chasm::backend::{NodeBackend, PhysicalTask, SideEffectCategory, WorkflowBackend};
 use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
 use temporal_chasm::context::Intent;
 use temporal_chasm::live::Tree;
@@ -10,7 +10,7 @@ use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 
 use super::*;
-use crate::tasks::TaskKind;
+use crate::tasks::{Chasm, TaskKind};
 
 struct Backend<'a> {
     state: &'a mut MutableState,
@@ -60,10 +60,8 @@ impl NodeBackend for Backend<'_> {
     fn dlq_pure_task_on_validation(&self) -> bool {
         false
     }
-    fn update_state_status(&mut self, _: State, _: Status) -> Result<bool, ServiceError> {
-        Err(ServiceError::internal(
-            "workflow status is owned by History",
-        ))
+    fn update_state_status(&mut self, state: State, status: Status) -> Result<bool, ServiceError> {
+        self.state.update_state_status(state, status).map_err(|error| ServiceError::internal(error.to_string()))
     }
     fn add_task(&mut self, task: PhysicalTask) {
         self.tasks.push(task);
@@ -73,7 +71,11 @@ impl NodeBackend for Backend<'_> {
         // timers validate against the remaining logical tasks on dispatch.
     }
     fn workflow(&mut self) -> Option<&mut dyn WorkflowBackend> {
-        Some(self)
+        if self.state.root_archetype() == temporal_chasm::type_id::workflow_archetype_id() {
+            Some(self)
+        } else {
+            None
+        }
     }
 }
 
@@ -140,7 +142,8 @@ impl MutableState {
             metrics,
             tasks: Vec::new(),
         };
-        let mut tree = Tree::load(Arc::new(registry), &backend, nodes)?;
+        let registry = Arc::new(registry);
+        let mut tree = Tree::load(registry.clone(), &backend, nodes)?;
         tree.update(
             &mut backend,
             reference,
@@ -153,19 +156,31 @@ impl MutableState {
         let mutation = tree.close(&mut backend, None)?;
         let tasks = backend.tasks;
         for task in tasks {
-            let PhysicalTask::Pure {
-                scheduled_time,
-                archetype_id,
-            } = task
-            else {
-                return Err(Error::NotPorted(
-                    "CHASM sibling side effect during Nexus completion",
-                ));
+            let (time, kind) = match task {
+                PhysicalTask::Pure { scheduled_time, archetype_id } =>
+                    (scheduled_time, TaskKind::ChasmPure { archetype_id }),
+                PhysicalTask::SideEffect { category, scheduled_time, destination, info } => {
+                    let category = match category {
+                        SideEffectCategory::Visibility => Category::VISIBILITY,
+                        SideEffectCategory::Timer => Category::TIMER,
+                        SideEffectCategory::Transfer => Category::TRANSFER,
+                        SideEffectCategory::Outbound => Category::OUTBOUND,
+                    };
+                    let task_type = registry.task_type(info.type_id).ok_or(Error::NotPorted("unknown CHASM task"))?;
+                    let task = Chasm {
+                        category, destination, info: *info,
+                        outbound_task_group: task_type.task_group().to_owned(),
+                    };
+                    (scheduled_time, TaskKind::Chasm(Box::new(task)))
+                }
             };
-            self.add_task(self.new_task(
-                scheduled_time.unwrap_or(crate::time::ZERO),
-                TaskKind::ChasmPure { archetype_id },
-            ));
+            self.add_task(self.new_task(time.unwrap_or(crate::time::ZERO), kind));
+        }
+        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id()
+            && self.execution_state.state() == State::Completed && self.execution_state_updated {
+            let now = self.now();
+            self.execution_info.close_time = Some(to_proto_timestamp(now));
+            self.add_task(self.delete_history_event_task(now, self.retention()?)?);
         }
         for path in mutation.deleted {
             self.chasm_nodes.remove(&path);

@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use prost::Message as _;
-use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_proto::temporal::api::common::v1::{Link, Payloads};
 use temporal_proto::temporal::api::enums::v1::{
     ArchivalState, RetryState, WorkflowExecutionStatus as Status, WorkflowTaskFailedCause,
@@ -291,7 +290,7 @@ impl MutableState {
         let kind = TaskKind::DeleteHistoryEvent {
             version: self.close_version()?,
             branch_token: self.current_version_history()?.branch_token.clone(),
-            archetype_id: workflow_archetype_id(),
+            archetype_id: self.root_archetype(),
             stage: DeleteStage::default(),
         };
         Ok(self.new_task(delete_time, kind))

@@ -11,8 +11,9 @@ impl WorkflowApi {
         reference: ComponentRef,
         completion: ChasmNexusCompletion,
     ) -> Result<()> {
-        if reference.archetype_id != temporal_chasm::type_id::workflow_archetype_id() {
-            return Err(Error::NotPorted("non-workflow CHASM Nexus completion"));
+        let workflow = reference.archetype_id == workflow_archetype_id();
+        if !workflow && reference.archetype_id != temporal_chasm::type_id::generate_type_id("nexusoperation.operation") {
+            return Err(Error::NotPorted("unsupported CHASM completion archetype"));
         }
         let mut invoked = false;
         let creation = reference
@@ -21,7 +22,7 @@ impl WorkflowApi {
         let result = self
             .apply_chasm_completion(creation, &completion, &mut invoked)
             .await;
-        if !invoked && !completion.request_id.is_empty() && result.as_ref().is_err_and(is_not_found)
+        if workflow && !invoked && !completion.request_id.is_empty() && result.as_ref().is_err_and(is_not_found)
         {
             // A reset may have moved the operation. Only the operation request ID
             // can disambiguate reuse of its path after dropping both transitions.
@@ -42,7 +43,12 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let id = &reference.key;
         let key = WorkflowKey::new(&id.namespace_id, &id.business_id, &id.run_id);
-        let mut lease = self.load_target(&shard, &key).await?;
+        let workflow = reference.archetype_id == workflow_archetype_id();
+        let mut lease = if workflow {
+            self.load_target(&shard, &key).await?
+        } else {
+            self.any_run(&shard, &key, reference.archetype_id).await?
+        };
         if let Some(transition) = reference.execution_last_update {
             let check = |lease: &mut Lease| {
                 check_staleness(
@@ -79,6 +85,9 @@ impl WorkflowApi {
             &shard.services().metrics,
             invoked,
         )?;
-        super::callback::persist(lease, shard.as_ref()).await
+        if workflow {
+            return super::callback::persist(lease, shard.as_ref()).await;
+        }
+        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release()
     }
 }
