@@ -45,6 +45,7 @@ func namespaceSmoke() (err error) {
 	var goID, rustID string
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
+	var targets standaloneTargets
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
 			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
@@ -91,7 +92,13 @@ func namespaceSmoke() (err error) {
 				}
 				*id = info.GetId()
 			}
+			if i == 0 {
+				return targets.start(ctx, conn, client, goName)
+			}
 			if i == 1 {
+				if err := targets.check(ctx, client, goName); err != nil {
+					return err
+				}
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err
