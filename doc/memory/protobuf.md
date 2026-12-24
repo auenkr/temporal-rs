@@ -54,7 +54,8 @@ Go does not rely on preservation everywhere:
 - `DescribeTaskQueue` passes fields to pre-1.24 peers as unknown fields (`service/matching/handler.go`,
   `service/frontend/workflow_handler.go`). This only matters for peers older than 1.24.0-m3.
 
-Recommended approach (a proposal, not implemented):
+Approach. Step 3 is implemented for persisted messages, see
+[persistence.md](persistence.md#unknown-fields):
 
 1. Upgrade the `go/` and API pins together, and never run Rust from older protos than the Go nodes
    in the same cluster. Until 2 and 3 exist, this is a requirement for mixed clusters.
