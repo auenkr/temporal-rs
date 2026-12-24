@@ -3,9 +3,6 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use temporal_common::error::ServiceError;
-use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, tags};
 use temporal_common::primitives::service;
 use temporal_common::quotas::calculator::{QuotaLogger, cluster_aware_quota};
@@ -13,19 +10,13 @@ use temporal_config::{Config, DataStore, Persistence, Sql};
 use temporal_dynamicconfig::keys::{self, DynamicRateLimitingParams};
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, Setting};
 use temporal_membership::{ServiceName, ServiceResolver};
-use temporal_namespace::cluster::{ClusterMetadataPage, ClusterMetadataRecord};
-use temporal_namespace::{
-    ClusterMetadataPersistence, Lookup, NamespacePage, NamespacePersistence, NamespaceRecord,
-};
-use temporal_persistence::manager::metadata;
 use temporal_persistence::manager::xdc_cache::EventsBlobCache;
 use temporal_persistence::manager::{
-    Calls, ClientInterceptor, ClusterMetadataManager, ExecutionOptions, HealthSignals,
-    LimitOptions, ManagerFactory, MetadataManager, PersistenceLimits, RetryPolicy,
+    Calls, ClientInterceptor, ExecutionOptions, HealthSignals, LimitOptions, ManagerFactory,
+    PersistenceLimits, RetryPolicy,
 };
 use temporal_persistence::sql::db::{Db, Dialect};
 use temporal_persistence::sql::{DbKind, SqlFactory, connect};
-use temporal_persistence::types::{GetNamespaceRequest, PageRequest};
 
 const XDC_CACHE_TTL: Duration = Duration::from_secs(20);
 
@@ -229,77 +220,5 @@ fn limits(name: ServiceName, dynamic_config: &Arc<Collection>, members: &Members
         operator_ratio: Arc::new(move || operator_ratio.get()),
         burst_ratio: Arc::new(move || burst_ratio.get()),
         dynamic: keys.dynamic.get(dynamic_config),
-    }
-}
-
-/// Feeds the cluster metadata cache.
-pub(super) struct Clusters(pub ClusterMetadataManager);
-
-#[async_trait]
-impl ClusterMetadataPersistence for Clusters {
-    async fn list_cluster_metadata(
-        &self,
-        page_size: i32,
-        page_token: Vec<u8>,
-    ) -> Result<ClusterMetadataPage, ServiceError> {
-        let request = PageRequest {
-            page_size,
-            next_page_token: page_token,
-        };
-        let caller = CallerInfo::system(caller_type::BACKGROUND_HIGH);
-        let page = scope::background(caller, self.0.list_cluster_metadata(&request)).await?;
-        Ok(ClusterMetadataPage {
-            clusters: page
-                .cluster_metadata
-                .into_iter()
-                .map(|row| ClusterMetadataRecord {
-                    metadata: row.metadata.into_message(),
-                    version: row.version,
-                })
-                .collect(),
-            next_page_token: page.next_page_token,
-        })
-    }
-}
-
-/// Feeds the namespace registry.
-pub(super) struct Namespaces(pub MetadataManager);
-
-fn record(row: metadata::Namespace) -> NamespaceRecord {
-    NamespaceRecord {
-        namespace: row.detail.into_message(),
-        is_global: row.is_global,
-        notification_version: row.notification_version,
-    }
-}
-
-#[async_trait]
-impl NamespacePersistence for Namespaces {
-    async fn get_namespace(&self, lookup: Lookup<'_>) -> Result<NamespaceRecord, ServiceError> {
-        let mut request = GetNamespaceRequest::default();
-        match lookup {
-            Lookup::Id(id) => request.id = id.to_owned(),
-            Lookup::Name(name) => request.name = name.to_owned(),
-        }
-        let caller = CallerInfo::system(caller_type::API);
-        let row = scope::background(caller, self.0.get_namespace(&request)).await?;
-        Ok(record(row))
-    }
-
-    async fn list_namespaces(
-        &self,
-        page_size: i32,
-        page_token: Vec<u8>,
-    ) -> Result<NamespacePage, ServiceError> {
-        let request = PageRequest {
-            page_size,
-            next_page_token: page_token,
-        };
-        let caller = CallerInfo::system(caller_type::BACKGROUND_HIGH);
-        let page = scope::background(caller, self.0.list_namespaces(&request, true)).await?;
-        Ok(NamespacePage {
-            namespaces: page.namespaces.into_iter().map(record).collect(),
-            next_page_token: page.next_page_token,
-        })
     }
 }

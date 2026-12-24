@@ -6,6 +6,7 @@ mod activities;
 mod build_ids;
 mod executions;
 mod histories;
+mod namespaces;
 mod polls;
 mod queries;
 mod reachability;
@@ -92,6 +93,7 @@ pub struct Services {
 }
 
 pub struct WorkflowHandler {
+    namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     registry: Arc<Registry>,
     current_cluster: String,
     history: Arc<dyn HistoryService>,
@@ -179,6 +181,7 @@ impl WorkflowHandler {
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
+            namespaces: None,
             callbacks: callbacks::Validator::new(
                 callback_limits,
                 registry.clone(),
@@ -312,6 +315,10 @@ macro_rules! handlers {
 }
 
 handlers! {
+    register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,
+    list_namespaces: ListNamespacesRequest => ListNamespacesResponse,
+    describe_namespace: DescribeNamespaceRequest => DescribeNamespaceResponse,
+    deprecate_namespace: DeprecateNamespaceRequest => DeprecateNamespaceResponse,
     count_workflow_executions: CountWorkflowExecutionsRequest => CountWorkflowExecutionsResponse,
     count_workers: CountWorkersRequest => CountWorkersResponse,
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,

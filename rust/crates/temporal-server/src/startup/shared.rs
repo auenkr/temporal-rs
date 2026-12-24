@@ -75,13 +75,13 @@ impl Shared {
         let settings = config.cluster_metadata.clone().unwrap_or_default();
         let cluster = Metadata::new(
             &settings,
-            Some(Arc::new(persistence::Clusters(clusters))),
+            Some(Arc::new(temporal_namespace_store::Clusters(clusters))),
             keys::CLUSTER_METADATA_REFRESH_INTERVAL.get(&dynamic_config),
         )
         .map_err(|e| e.to_string())?;
         let namespaces = persistence.metadata_manager().map_err(|e| e.to_string())?;
         let namespaces = Registry::new(
-            Arc::new(persistence::Namespaces(namespaces)),
+            Arc::new(temporal_namespace_store::Namespaces(namespaces)),
             settings.current_cluster_name,
             keys::NAMESPACE_CACHE_REFRESH_INTERVAL.get(&dynamic_config),
             keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(&dynamic_config),
