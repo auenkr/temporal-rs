@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -441,6 +442,7 @@ func rustResponses() map[string]*rustResponse {
 }
 
 func TestRustNexusCalls(t *testing.T) {
+	recordCompletionFailures(t)
 	payload := func(data string, metadata ...string) *commonpb.Payload {
 		p := &commonpb.Payload{Data: []byte(data)}
 		for i := 0; i < len(metadata); i += 2 {
@@ -508,4 +510,29 @@ func TestRustNexusCalls(t *testing.T) {
 		}
 	}
 	require.NoError(t, os.WriteFile(os.Getenv("NEXUS_CALLS"), out.Bytes(), 0600))
+}
+
+// Compare the handler classification after a complete error body has been read.
+func recordCompletionFailures(t *testing.T) {
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	for name, response := range rustResponses() {
+		if response.Status < 400 || response.BodyError != "" {
+			continue
+		}
+		call := rustCall{Response: response}
+		client := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{
+			HTTPCaller: func(r *http.Request) (*http.Response, error) { return call.roundTrip(t, r) },
+			Serializer: commonnexus.PayloadSerializer,
+		})
+		err := client.CompleteOperation(t.Context(), "http://handler/callback", nexusrpc.CompleteOperationOptions{
+			Result: &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}},
+		})
+		require.Error(t, err, name)
+		handler, ok := errors.AsType[*nexus.HandlerError](err)
+		require.NoError(t, encoder.Encode(map[string]any{
+			"name": name, "response": response, "retryable": !ok || handler.Retryable(),
+		}))
+	}
+	require.NoError(t, os.WriteFile(os.Getenv("NEXUS_CALLS")+".completions", out.Bytes(), 0600))
 }

@@ -311,3 +311,29 @@ fn completion_retry_override_requires_a_recognized_status() {
     assert!(!retry(503, "503 Service Unavailable"));
     assert!(retry(418, "418 I'm a teapot"));
 }
+
+#[test]
+#[ignore = "needs the Go completion client recording"]
+fn completion_failures_like_go() {
+    #[derive(Deserialize)]
+    struct Completion {
+        name: String,
+        response: RecordedResponse,
+        retryable: bool,
+    }
+
+    let path = std::env::var("NEXUS_CALLS").unwrap() + ".completions";
+    let recording = std::fs::read_to_string(path).unwrap();
+    assert!(recording.lines().count() >= 13);
+    for line in recording.lines() {
+        let call: Completion = serde_json::from_str(line).unwrap();
+        let response = call.response;
+        let (_, retryable) = completion_failure(
+            response.status,
+            &response.status_text,
+            &headers(&response.headers),
+            unhex(&response.body),
+        );
+        assert_eq!(retryable, call.retryable, "{}", call.name);
+    }
+}
