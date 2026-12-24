@@ -195,6 +195,16 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 		return err
 	}
 	defer reconnected.Close()
+	// Health can precede membership bootstrap. Probe a read on this exact run
+	// before submitting a callback whose duplicate status is under test.
+	if err := awaitRestore(ctx, "Rust Frontend reached the new History owner", func(ctx context.Context) error {
+		_, err := reconnected.WorkflowService().GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: pending[1].run.GetID(), RunId: pending[1].run.GetRunID()},
+		})
+		return err
+	}); err != nil {
+		return err
+	}
 	got, err := pending[1].complete(ctx, reconnected.WorkflowService(), ns, false)
 	if err != nil {
 		return err
