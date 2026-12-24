@@ -415,3 +415,27 @@ root requires a separate execution lifecycle, visibility and retention.
 New sibling side effects fail before persistence. Real reset successors,
 multiple simultaneous operations and cross-cluster replication still
 need live comparisons.
+
+## Standalone Nexus completion
+
+The standalone extension on worker/m1-chasm-standalone handles an
+operation root separately from a child under a workflow. The root keeps
+its terminal state and its outcome. Acquire the operation archetype,
+persist with UpdateCurrent, and use the root archetype for retention.
+Do not retry against a different run of that operation. The tree closes
+the execution and produces visibility tasks. Pass its physical tasks to
+the corresponding queues with the registered task group.
+
+In nexus_standalone the Go Frontend and Go History issue a real token
+and wait for STARTED. The selected History owner handles the raw RPC.
+Go then reloads the outcome using both the explicit run and the current
+pointer. Control 51669200682 passed on Go and reached Unimplemented on
+the workflow-only Rust build. At eac93ec9 run 51669697036 passed all
+eight configurations and 24 terminal outcomes. Wrong request IDs gave
+NotFound. Duplicate attempts returned FailedPrecondition with the prior
+state Succeeded, Failed or Canceled, matching Go. A workflow operation
+instead returns NotFound after removal.
+
+The comparison covers completion and Go rereads. It does not establish
+Rust standalone start, describe or poll support, visibility indexing,
+execution of standalone callback tasks, or eventual retention deletion.
