@@ -132,7 +132,14 @@ fn main() -> Result<()> {
         })?;
         let generic = format!("<S: {path} + ?Sized>");
         implement(&mut out, &path, &generic, "Metered<S>", &methods, metered)?;
-        implement(&mut out, &path, &generic, "Retryable<S>", &methods, retryable)?;
+        implement(
+            &mut out,
+            &path,
+            &generic,
+            "Retryable<S>",
+            &methods,
+            retryable,
+        )?;
     }
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("clients.rs"), out)?;
     Ok(())
@@ -392,7 +399,9 @@ fn matching(method: &Method) -> Result<String> {
         | "CountWorkers"
         | "DescribeWorker" => named("\"not-applicable\"", &namespace()?, &kind("Unspecified")),
         // All requests go to the same host.
-        "CreateNexusEndpoint" | "UpdateNexusEndpoint" | "ListNexusEndpoints"
+        "CreateNexusEndpoint"
+        | "UpdateNexusEndpoint"
+        | "ListNexusEndpoints"
         | "DeleteNexusEndpoint" => named(
             "\"not-applicable\"",
             "\"not-applicable\"",
@@ -450,7 +459,13 @@ fn forwarded_source(input: &MessageDescriptor) -> Result<String> {
 
 /// The only field with this name in a message and the messages in it, up to a number of levels.
 fn find_one(message: &MessageDescriptor, name: &str, depth: usize) -> Result<String> {
-    fn find(message: &MessageDescriptor, name: &str, depth: usize, at: &str, out: &mut Vec<String>) {
+    fn find(
+        message: &MessageDescriptor,
+        name: &str,
+        depth: usize,
+        at: &str,
+        out: &mut Vec<String>,
+    ) {
         if depth == 0 {
             return;
         }

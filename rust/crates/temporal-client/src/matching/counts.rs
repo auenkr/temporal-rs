@@ -116,7 +116,10 @@ mod tests {
             Ok(PartitionCounts::default())
         );
         counts.set_trailer(&mut metadata);
-        assert_eq!(PartitionCounts::from_metadata(&metadata), Ok(counts.clone()));
+        assert_eq!(
+            PartitionCounts::from_metadata(&metadata),
+            Ok(counts.clone())
+        );
         assert_eq!(take(&mut metadata), counts);
         assert!(metadata.is_empty());
         counts.set_header(&mut metadata);

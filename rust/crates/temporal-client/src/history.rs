@@ -239,7 +239,9 @@ impl RoutedHistoryClient {
         let mut busy = None;
         for result in results {
             match result {
-                Ok(part) => response.shard_messages.extend(part.into_inner().shard_messages),
+                Ok(part) => response
+                    .shard_messages
+                    .extend(part.into_inner().shard_messages),
                 Err(status) => {
                     let error = ServiceError::from(status.clone());
                     tracing::warn!(

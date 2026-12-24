@@ -2777,6 +2777,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "heck",
+ "prost",
+ "prost-reflect",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-membership",
+ "temporal-namespace",
+ "temporal-proto",
+ "temporal-rpc",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "temporal-common"
 version = "0.1.0"
 dependencies = [

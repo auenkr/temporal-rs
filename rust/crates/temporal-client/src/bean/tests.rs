@@ -8,10 +8,10 @@ use temporal_proto::temporal::api::operatorservice::v1::operator_service_server:
 use temporal_rpc::client::{Connection, Options, Target};
 
 use super::*;
+use crate::DirectClient;
 use crate::history::RoutedHistoryClient;
 use crate::matching::RoutedMatchingClient;
 use crate::testing::{Hosts, connect};
-use crate::DirectClient;
 
 struct FakeFactory {
     hosts: Arc<Hosts>,

@@ -245,7 +245,12 @@ async fn replication_messages() {
     }
     let failing = &cluster.servers[0];
     failing.answer(Err(Status::internal("broken")));
-    let shards: BTreeSet<_> = cluster.replicate(1..31).await.unwrap().into_iter().collect();
+    let shards: BTreeSet<_> = cluster
+        .replicate(1..31)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
     for shard in 1..31 {
         let fails = cluster.owner(shard).address == failing.address;
         assert_eq!(shards.contains(&shard), !fails);

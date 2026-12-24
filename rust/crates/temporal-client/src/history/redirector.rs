@@ -240,7 +240,10 @@ mod tests {
     }
 
     /// Runs a request that gets these answers.
-    async fn execute(redirector: &Redirector, answers: Vec<Result<(), Status>>) -> Result<(), Status> {
+    async fn execute(
+        redirector: &Redirector,
+        answers: Vec<Result<(), Status>>,
+    ) -> Result<(), Status> {
         let count = answers.len();
         let mut answers = answers.into_iter();
         let answers = RefCell::new(&mut answers);

@@ -127,7 +127,10 @@ async fn learns_counts() {
     server.answer(Ok(trailer(8)));
     let metadata = cluster.add("q").await.unwrap();
     // The trailer is not for the caller.
-    assert_eq!(PartitionCounts::from_metadata(&metadata).unwrap(), counts(0));
+    assert_eq!(
+        PartitionCounts::from_metadata(&metadata).unwrap(),
+        counts(0)
+    );
     let sent = PartitionCounts::from_metadata(&cluster.seen().metadata).unwrap();
     assert_eq!(sent, counts(0));
     assert_eq!(cluster.cached(), counts(8));
@@ -139,7 +142,10 @@ async fn learns_counts() {
     assert_eq!(cluster.cached(), counts(4));
 
     let mut invalid = MetadataMap::new();
-    invalid.insert_bin("pcnt-bin", tonic::metadata::MetadataValue::from_bytes(b"xx"));
+    invalid.insert_bin(
+        "pcnt-bin",
+        tonic::metadata::MetadataValue::from_bytes(b"xx"),
+    );
     for answer in [trailer(0), MetadataMap::new(), invalid] {
         cluster.cache(4);
         server.answer(Ok(answer));
@@ -188,7 +194,8 @@ async fn routes_tasks_to_the_owners_of_partitions() {
         cluster.add("q").await.unwrap();
         for server in &cluster.servers {
             for seen in server.take() {
-                let owner = Partition::from_rpc_name(&seen.subject, NAMESPACE, TaskQueueType::Workflow);
+                let owner =
+                    Partition::from_rpc_name(&seen.subject, NAMESPACE, TaskQueueType::Workflow);
                 let owner = owner.unwrap();
                 assert_eq!(cluster.client.route(&owner).unwrap(), server.address);
                 assert_eq!(cluster.hosts.owner(&owner.routing_key(0).0), server.address);
@@ -219,7 +226,11 @@ async fn uses_the_partition_of_direct_requests() {
             ..poll()
         };
         let request = Request::new(request);
-        cluster.client.poll_workflow_task_queue(request).await.unwrap();
+        cluster
+            .client
+            .poll_workflow_task_queue(request)
+            .await
+            .unwrap();
         assert_eq!(cluster.seen().subject, "q");
     }
     // Without balancing, the counts do not matter.
@@ -237,7 +248,11 @@ async fn polls() {
         cluster.cache(4);
         let mut request = Request::new(poll());
         request.metadata_mut().insert("trace", "x".parse().unwrap());
-        cluster.client.poll_workflow_task_queue(request).await.unwrap();
+        cluster
+            .client
+            .poll_workflow_task_queue(request)
+            .await
+            .unwrap();
         let seen = cluster.seen();
         assert_eq!(seen.metadata.get("trace").unwrap(), "x");
         assert!(!seen.metadata.contains_key("etap"));
@@ -269,7 +284,11 @@ async fn grants() {
     let mut ids = Vec::new();
     for _ in 0..100 {
         cluster.cache(3);
-        cluster.client.grant_eager_dispatch(grant(None)).await.unwrap();
+        cluster
+            .client
+            .grant_eager_dispatch(grant(None))
+            .await
+            .unwrap();
         let seen = cluster.seen();
         assert!(!seen.metadata.contains_key("etap"));
         ids.push(seen.subject);
@@ -332,7 +351,10 @@ async fn wrappers() {
         server.answer(Err(Status::unavailable("try again")));
     }
     for _ in 0..3 {
-        client.add_workflow_task(Request::new(add("q"))).await.unwrap();
+        client
+            .add_workflow_task(Request::new(add("q")))
+            .await
+            .unwrap();
     }
     client.close();
     assert_eq!(cluster.hosts.listeners(), 0);

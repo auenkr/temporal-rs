@@ -132,9 +132,7 @@ impl ServiceResolver for Hosts {
 }
 
 pub fn connect() -> Connect {
-    Arc::new(|address: &str| {
-        Connection::new(Target::Host(address.to_owned()), Options::default())
-    })
+    Arc::new(|address: &str| Connection::new(Target::Host(address.to_owned()), Options::default()))
 }
 
 /// A request that a [`Server`] got.

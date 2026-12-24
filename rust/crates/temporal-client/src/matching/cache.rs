@@ -41,7 +41,9 @@ impl PartitionCache {
                     tokio::time::sleep(ROTATION / SHARDS as u32).await;
                     shards[index].rotate();
                     let size: usize = shards.iter().map(Shard::size).sum();
-                    defs::PARTITION_CACHE_SIZE.with(&metrics).record(size as f64);
+                    defs::PARTITION_CACHE_SIZE
+                        .with(&metrics)
+                        .record(size as f64);
                 }
             }
         });

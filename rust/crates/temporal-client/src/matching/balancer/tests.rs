@@ -127,7 +127,9 @@ fn polls_ignore_incomplete_backlogs() {
         counts(4, 32, &[0; 4]),
     ] {
         let balancer = balancer();
-        let polls: Vec<_> = (0..8).map(|_| balancer.pick_read(&queue, &counts)).collect();
+        let polls: Vec<_> = (0..8)
+            .map(|_| balancer.pick_read(&queue, &counts))
+            .collect();
         assert_eq!(polls[0].numbers(), [2; 4]);
     }
 }
