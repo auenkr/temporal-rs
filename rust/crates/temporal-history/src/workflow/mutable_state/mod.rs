@@ -5,6 +5,7 @@
 //! halfway, so the caller must drop it and load the run again.
 
 mod activities;
+pub mod callbacks;
 mod chain;
 mod chasm;
 mod children;

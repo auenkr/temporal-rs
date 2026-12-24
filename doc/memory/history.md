@@ -679,3 +679,14 @@ a long timer, cancels it, schedules a disconnected cleanup activity and
 ends with CancelWorkflowExecution. The signal_cancel focused eval exercises
 both through the production binaries. Timer firing and failed workflow task
 recovery remain separate.
+
+### Callback handoff
+
+Use workflow_callback for a stored workflow-level callback. Decode its
+Callbacks#key path with CHASM escaping. For callback.invoke, component
+creation transition, logical transition and offset establish identity.
+Older physical tasks lack a logical transition and carry their own payload.
+After matching identity, validate Scheduled and attempt. callback.backoff
+requires BackingOff and the same attempt. A validated task is not permission
+to dispatch. Keep all callback writes blocked until transaction close and
+outbound queue handling support them. Unknown children stay opaque.

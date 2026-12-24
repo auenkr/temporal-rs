@@ -1,0 +1,104 @@
+//! Read persisted callback components without granting permission to execute or rewrite them.
+
+use temporal_chasm::transition_history::compare;
+use temporal_chasm::type_id::generate_type_id;
+use temporal_persistence::blob::DataBlob;
+use temporal_persistence::serialization::decode;
+use temporal_proto::temporal::api::common::v1 as common;
+use temporal_proto::temporal::server::api::persistence::v1::{
+    ChasmTaskInfo, chasm_node_metadata::Attributes,
+};
+use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{
+    BackoffTask, CallbackState, CallbackStatus, InvocationTask,
+};
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Validation {
+    Missing,
+    InvalidAttempt,
+    Current,
+}
+
+fn invalid(error: impl ToString) -> Error {
+    Error::internal(error.to_string())
+}
+
+fn task_blob(data: Option<&common::DataBlob>) -> Result<DataBlob> {
+    match data {
+        Some(d) if !d.data.is_empty() => DataBlob::try_from(d.clone()).map_err(invalid),
+        _ => Ok(DataBlob::proto3(Vec::new())),
+    }
+}
+
+impl MutableState {
+    /// An explicit lookup can distinguish an absent callback from a future component type.
+    /// The original blob, including all unknown fields, stays in the mutable state.
+    pub fn workflow_callback(&self, key: &str) -> Result<Option<Stored<CallbackState>>> {
+        let path = temporal_chasm::path::encode(&["Callbacks", key], true)?;
+        let Some(node) = self.chasm_nodes.get(&path) else {
+            return Ok(None);
+        };
+        let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
+            return Err(Error::NotPorted("unknown callback node kind"));
+        };
+        if attrs.type_id != generate_type_id("callback.callback") {
+            return Err(Error::NotPorted("unknown callback component"));
+        }
+        let data = node.data.as_ref().ok_or_else(|| invalid("missing callback data"))?;
+        Stored::from_blob(data).map(Some).map_err(invalid)
+    }
+
+    /// Mirror Go's structural check separately from the component's attempt check.
+    pub fn validate_callback_invocation(&self, info: &ChasmTaskInfo) -> Result<Validation> {
+        if info.type_id != generate_type_id("callback.invoke") {
+            return Err(Error::NotPorted("unknown callback task"));
+        }
+        let [collection, key] = info.path.as_slice() else {
+            return Err(Error::NotPorted("nested callback path"));
+        };
+        if collection != "Callbacks" {
+            return Err(Error::NotPorted("unknown callback collection"));
+        }
+        let path = temporal_chasm::path::encode(&info.path, true)?;
+        let Some(node) = self.chasm_nodes.get(&path) else {
+            return Ok(Validation::Missing);
+        };
+        if !compare(info.component_initial_versioned_transition.as_ref(),
+                    node.metadata.initial_versioned_transition.as_ref()).is_eq() {
+            return Ok(Validation::Missing);
+        }
+        let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
+            return Err(Error::NotPorted("unknown callback node kind"));
+        };
+        let data = if let Some(id) = &info.task_versioned_transition {
+            let Some(task) = attrs.side_effect_tasks.iter().find(|task| {
+                compare(task.versioned_transition.as_ref(), Some(id)).is_eq()
+                    && task.versioned_transition_offset == info.task_versioned_transition_offset
+            }) else {
+                return Ok(Validation::Missing);
+            };
+            if task.type_id != info.type_id {
+                return Err(Error::NotPorted("mismatched callback task type"));
+            }
+            task.data.as_ref()
+        } else {
+            // Old physical tasks predate logical identity fields.
+            info.data.as_ref()
+        };
+        let task: InvocationTask = decode(&task_blob(data)?).map_err(invalid)?;
+        let state = self.workflow_callback(key)?.ok_or_else(|| invalid("missing callback"))?;
+        Ok(if state.status == CallbackStatus::Scheduled as i32 && state.attempt == task.attempt {
+            Validation::Current
+        } else {
+            Validation::InvalidAttempt
+        })
+    }
+
+    pub fn validate_callback_backoff(&self, key: &str, task: &BackoffTask) -> Result<bool> {
+        Ok(self.workflow_callback(key)?.is_some_and(|state| {
+            state.status == CallbackStatus::BackingOff as i32 && state.attempt == task.attempt
+        }))
+    }
+}
