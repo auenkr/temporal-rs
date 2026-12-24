@@ -12,7 +12,9 @@ use temporal_common::go::Duration;
 use temporal_common::metrics::{defs, tags};
 use temporal_common::tqid::Partition;
 use temporal_proto::temporal::api::common::v1::WorkerVersionCapabilities;
-use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, TaskQueueKind, TaskQueueType};
+use temporal_proto::temporal::api::enums::v1::{
+    ResourceExhaustedCause, TaskQueueKind, TaskQueueType,
+};
 use temporal_proto::temporal::api::workflowservice::v1 as workflow;
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::task_version_directive::BuildId;
@@ -92,8 +94,8 @@ impl Engine {
         m.refresh_config()?;
         let directive = info.version_directive.as_ref();
         let behavior = directive.map_or_else(Default::default, |d| d.behavior());
-        let assigns_build_id = directive
-            .is_some_and(|d| matches!(d.build_id, Some(BuildId::UseAssignmentRules(_))));
+        let assigns_build_id =
+            directive.is_some_and(|d| matches!(d.build_id, Some(BuildId::UseAssignmentRules(_))));
         let queues = &self.services.queues;
         let namespace = queues.namespaces.by_id(p.namespace_id()).await?;
         let mut was_forwarded = false;
@@ -559,8 +561,12 @@ mod tests {
         let exhausted =
             |cause| Error::resource_exhausted(cause, ResourceExhaustedScope::Namespace, "busy");
         assert!(goes_to_backlog(&Error::flow_control_blocked()));
-        assert!(goes_to_backlog(&exhausted(ResourceExhaustedCause::BusyWorkflow)));
-        assert!(!goes_to_backlog(&exhausted(ResourceExhaustedCause::RpsLimit)));
+        assert!(goes_to_backlog(&exhausted(
+            ResourceExhaustedCause::BusyWorkflow
+        )));
+        assert!(!goes_to_backlog(&exhausted(
+            ResourceExhaustedCause::RpsLimit
+        )));
         assert!(!goes_to_backlog(&Error::unavailable("starting")));
     }
 

@@ -118,9 +118,7 @@ impl MatchingService for Handler {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
             let incoming = incoming();
-            let applied = self
-                .engine
-                .apply_replicated_user_data(r, incoming.call());
+            let applied = self.engine.apply_replicated_user_data(r, incoming.call());
             Ok(Response::new(applied.await?))
         })
         .await
@@ -252,7 +250,11 @@ impl MatchingService for Handler {
                 deployment_options: poll.deployment_options,
                 ..Default::default()
             };
-            match self.engine.poll(p, meta, Poll::Nexus, incoming().call()).await? {
+            match self
+                .engine
+                .poll(p, meta, Poll::Nexus, incoming().call())
+                .await?
+            {
                 Some(StartedTask::Nexus(response)) => Ok(Response::new(*response)),
                 None => Ok(Response::new(Default::default())),
                 _ => Err(Status::internal("wrong forwarded task type")),
@@ -309,7 +311,9 @@ impl MatchingService for Handler {
     ) -> Result<Response<QueryWorkflowResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            Ok(Response::new(self.engine.query(r, incoming().call()).await?))
+            Ok(Response::new(
+                self.engine.query(r, incoming().call()).await?,
+            ))
         })
         .await
     }
@@ -514,7 +518,9 @@ impl MatchingService for Handler {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
             Ok(Response::new(
-                self.engine.update_versioning_rules(r, incoming().call()).await?,
+                self.engine
+                    .update_versioning_rules(r, incoming().call())
+                    .await?,
             ))
         })
         .await
@@ -616,7 +622,9 @@ impl MatchingService for Handler {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
             Ok(Response::new(
-                self.engine.update_queue_config(r, incoming().call()).await?,
+                self.engine
+                    .update_queue_config(r, incoming().call())
+                    .await?,
             ))
         })
         .await
@@ -671,7 +679,10 @@ impl MatchingService for Handler {
     ) -> Result<Response<CancelOutstandingWorkerPollsResponse>, Status> {
         let (headers, _, r) = request.into_parts();
         scope::scope(headers, async {
-            let cancelled_count = self.engine.cancel_worker_polls(r, incoming().call()).await?;
+            let cancelled_count = self
+                .engine
+                .cancel_worker_polls(r, incoming().call())
+                .await?;
             Ok(Response::new(CancelOutstandingWorkerPollsResponse {
                 cancelled_count,
             }))
@@ -986,7 +997,11 @@ mod tests {
             Ok::<_, Status>(engine(incoming().call()).await)
         });
         let mut handler = Box::pin(handler);
-        assert!(tokio::time::timeout(Duration::ZERO, &mut handler).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut handler)
+                .await
+                .is_err()
+        );
         let call = crate::lock(&seen).take().unwrap();
         assert!(!call.canceled.is_cancelled());
         // The client went away.
