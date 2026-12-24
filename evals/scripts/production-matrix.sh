@@ -51,6 +51,10 @@ run_candidate() {
 }
 
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == official_sdk ]]; then
+  run_candidate rust_frontend frontend
+  exit 0
+fi
 if (( ${#registered[@]} == 0 )); then
   echo 'No registered Rust services. Zero production swaps. Only Go baseline and negative checks apply.' | tee -a "$GITHUB_STEP_SUMMARY"
 else
