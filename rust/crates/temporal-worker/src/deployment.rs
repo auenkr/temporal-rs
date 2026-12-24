@@ -66,7 +66,7 @@ fn input<T: Name>(message: &T) -> Payloads {
     }])
 }
 
-fn start_workflow(
+pub fn start_workflow(
     namespace: &str,
     workflow_id: String,
     workflow_type: &str,
@@ -260,25 +260,35 @@ impl Registration<'_> {
             }),
             ..Default::default()
         };
-        let ops = [
-            Op::StartWorkflow(history::StartWorkflowExecutionRequest {
-                namespace_id: self.namespace_id.into(),
-                start_request: Some(start),
-                ..Default::default()
-            }),
-            Op::UpdateWorkflow(history::UpdateWorkflowExecutionRequest {
-                namespace_id: self.namespace_id.into(),
-                request: Some(update),
-            }),
-        ];
-        Ok(history::ExecuteMultiOperationRequest {
-            namespace_id: self.namespace_id.into(),
-            workflow_id,
-            operations: ops
-                .map(|operation| Operation {
-                    operation: Some(operation),
-                })
-                .into(),
-        })
+        Ok(update_with_start(self.namespace_id, start, update))
+    }
+}
+
+/// Start and update the same deployment atomically on History.
+pub fn update_with_start(
+    namespace_id: &str,
+    start: api::StartWorkflowExecutionRequest,
+    update: api::UpdateWorkflowExecutionRequest,
+) -> history::ExecuteMultiOperationRequest {
+    let workflow_id = start.workflow_id.clone();
+    let ops = [
+        Op::StartWorkflow(history::StartWorkflowExecutionRequest {
+            namespace_id: namespace_id.into(),
+            start_request: Some(start),
+            ..Default::default()
+        }),
+        Op::UpdateWorkflow(history::UpdateWorkflowExecutionRequest {
+            namespace_id: namespace_id.into(),
+            request: Some(update),
+        }),
+    ];
+    history::ExecuteMultiOperationRequest {
+        namespace_id: namespace_id.into(),
+        workflow_id,
+        operations: ops
+            .map(|operation| Operation {
+                operation: Some(operation),
+            })
+            .into(),
     }
 }

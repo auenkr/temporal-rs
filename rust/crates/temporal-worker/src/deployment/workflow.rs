@@ -2,6 +2,8 @@
 //! queue until version registration, routing and propagation are implemented.
 
 mod creation;
+mod activities;
+mod parent;
 pub(crate) mod propagation;
 pub use propagation::register_matching;
 mod version;
@@ -62,6 +64,7 @@ struct State {
     lock: temporal_workflow::Lock,
     data: WorkerDeploymentLocalState,
     dirty: bool,
+    revision: i64,
     deleted: bool,
 }
 
@@ -148,6 +151,7 @@ async fn updates(ctx: &Context, state: &Shared, name: &str) {
     )
     .await;
     creation::install(ctx, state, name).await;
+    parent::install(ctx, state, name).await;
 
     let check = state.clone();
     let apply = state.clone();
@@ -214,7 +218,7 @@ async fn updates(ctx: &Context, state: &Shared, name: &str) {
 async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
-    workflow_version(&ctx, version);
+    let revision = workflow_version(&ctx, version);
     let mut data = args.state.take().unwrap_or_default();
     if data.create_time.is_none() || data.routing_config.is_none() || data.conflict_token.is_empty()
     {
@@ -231,6 +235,7 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
     }
     let state = Arc::new(Mutex::new(State {
         data,
+        revision,
         ..Default::default()
     }));
     queries(&ctx, &state);

@@ -29,6 +29,7 @@ pub fn register_start(
     namespace_id: String,
     max_id_length: i64,
 ) {
+    super::activities::register(registry, history.clone(), namespace_id.clone(), max_id_length);
     registry.activity(START, move |ctx, input| {
         let history = history.clone();
         let namespace_id = namespace_id.clone();

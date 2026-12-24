@@ -19,6 +19,7 @@ use temporal_proto::temporal::server::api::matchingservice::v1::matching_service
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, history::v1::History},
     server::api::historyservice::v1::{
+        ExecuteMultiOperationRequest,ExecuteMultiOperationResponse,execute_multi_operation_request,UpdateWorkflowExecutionRequest,UpdateWorkflowExecutionResponse,
         PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
         RequestCancelWorkflowExecutionResponse, StartWorkflowExecutionRequest,
         StartWorkflowExecutionResponse, TerminateWorkflowExecutionRequest,
@@ -42,6 +43,13 @@ struct FlakyHistory {
 
 #[tonic::async_trait]
 impl HistoryService for FlakyHistory {
+    async fn execute_multi_operation(&self,mut request: Request<ExecuteMultiOperationRequest>)->Result<Response<ExecuteMultiOperationResponse>,Status>{
+        for op in &mut request.get_mut().operations {
+            if let Some(execute_multi_operation_request::operation::Operation::StartWorkflow(start))=&mut op.operation && let Some(q)=start.start_request.as_mut().and_then(|s|s.task_queue.as_mut()){q.name=env::var("TASK_QUEUE").map_err(|_|Status::internal("missing task queue"))?;}
+        }
+        self.client.clone().execute_multi_operation(request).await
+    }
+    async fn update_workflow_execution(&self,request:Request<UpdateWorkflowExecutionRequest>)->Result<Response<UpdateWorkflowExecutionResponse>,Status>{self.client.clone().update_workflow_execution(request).await}
     async fn start_workflow_execution(
         &self,
         mut request: Request<StartWorkflowExecutionRequest>,

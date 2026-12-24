@@ -1,0 +1,70 @@
+//! Parent activities issue version updates through History. A short wait may
+//! expire before completion, so retain both request IDs across RPC retries.
+use super::*;
+use crate::deployment::*;
+use temporal_proto::temporal::{
+ api::{failure::v1::failure::FailureInfo,update::v1::outcome::Value,enums::v1::WorkerDeploymentVersionStatus},
+ server::api::{deployment::v1::{RegisterWorkerInVersionArgs,SyncVersionStateActivityArgs,SyncVersionStateActivityResult,SyncVersionStateResponse,WorkerDeploymentVersionWorkflowArgs,VersionLocalState},historyservice::v1::{history_service_server::HistoryService,execute_multi_operation_response::response::Response}},
+};
+use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
+use temporal_worker_versioning::version as versions;
+
+pub(super) const REGISTER:&str="RegisterWorkerInVersion";
+pub(super) const SYNC:&str="SyncWorkerDeploymentVersion";
+
+fn invalid(e:impl ToString)->Error{Error::application(e.to_string(),"InvalidArgument",true)}
+
+#[allow(deprecated)]
+pub(super) fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,namespace_id:String,max:i64){
+ for action in [REGISTER,SYNC]{
+ let history=history.clone();
+ let namespace_id=namespace_id.clone();
+ registry.activity(action,move |ctx,args|{
+ let history=history.clone();
+ let namespace_id=namespace_id.clone();
+ async move{
+ let namespace=ctx.info.namespace.clone();
+ let identity=format!("worker-deployment workflow {}",ctx.info.workflow_execution.workflow_id);
+ let (key,id,method,arguments)=if action==REGISTER{
+ let a:RegisterWorkerInVersionArgs=decode(args.as_ref()).map_err(invalid)?;
+ (a.version.clone(),uuid::Uuid::new_v4().to_string(),"register-task-queue-worker",encode(&a))
+ }else{
+ let a:SyncVersionStateActivityArgs=decode(args.as_ref()).map_err(invalid)?;
+ (a.version,a.request_id,"sync-version-state",encode(&a.update_args.ok_or_else(||invalid("missing update"))?))
+ };
+ let v=versions::from_string_v31(&key).map_err(invalid)?.ok_or_else(||invalid("missing version"))?;
+ versions::validate_field(versions::DEPLOYMENT_NAME_FIELD,&v.deployment_name,max).map_err(invalid)?;
+ versions::validate_field(versions::BUILD_ID_FIELD,&v.build_id,max).map_err(invalid)?;
+ let workflow_id=format!("{}{}{}",WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX,versions::DELIMITER,versions::to_string_v32(Some(&v)));
+ let update=api::UpdateWorkflowExecutionRequest{
+ namespace:namespace.clone(),workflow_execution:Some(WorkflowExecution{workflow_id:workflow_id.clone(),..Default::default()}),
+ request:Some(Request{meta:Some(Meta{update_id:id.clone(),identity:identity.clone()}),input:Some(Input{name:method.into(),args:Some(arguments),..Default::default()}),..Default::default()}),
+ wait_policy:Some(WaitPolicy{lifecycle_stage:UpdateWorkflowExecutionLifecycleStage::Completed as i32}),..Default::default()};
+ let start=(action==REGISTER).then(||{
+ let args=WorkerDeploymentVersionWorkflowArgs{namespace_name:namespace.clone(),namespace_id:namespace_id.clone(),version_state:Some(VersionLocalState{version:Some(v),create_time:Some(std::time::SystemTime::now().into()),status:WorkerDeploymentVersionStatus::Inactive as i32,drainage_info:Some(Default::default()),sync_batch_size:25,..Default::default()})};
+ update_with_start(&namespace_id,start_workflow(&namespace,workflow_id,VERSION_WORKFLOW_TYPE,&identity,&id,encode(&args)),update.clone())
+ });
+ let request=history::UpdateWorkflowExecutionRequest{namespace_id,request:Some(update)};
+ loop{
+ let rpc=async{
+ if let Some(start)=&start{
+ history.execute_multi_operation(tonic::Request::new(start.clone())).await.map(|r|r.into_inner().responses.into_iter().find_map(|op| match op.response{Some(Response::UpdateWorkflow(u))=>u.response,_=>None}))
+ }else{history.update_workflow_execution(tonic::Request::new(request.clone())).await.map(|r|r.into_inner().response)}
+ };
+ let response=tokio::select!{()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r.map_err(|e|crate::service_error(&e.into()))?}.ok_or_else(||invalid("missing update response"))?;
+ if response.stage()!=UpdateWorkflowExecutionLifecycleStage::Completed{continue;}
+ let payloads=match response.outcome.and_then(|o|o.value){
+ Some(Value::Success(p))=>Some(p),
+ Some(Value::Failure(f))=>match f.failure_info{
+ Some(FailureInfo::ApplicationFailureInfo(info)) if info.r#type=="errNoChange"=>info.details,
+ Some(FailureInfo::ApplicationFailureInfo(info))=>return Err(Error::application(f.message,info.r#type,info.non_retryable)),
+ _=>return Err(Error::application(f.message,"Internal",false))},
+ None=>return Err(invalid("missing outcome"))};
+ if action==REGISTER{return Ok(None);}
+ let res:SyncVersionStateResponse=decode(payloads.as_ref()).map_err(invalid)?;
+ return Ok(Some(encode(&SyncVersionStateActivityResult{summary:res.summary,version_state:res.version_state})));
+ }
+ }
+ });
+ }
+}
