@@ -1,0 +1,53 @@
+# Compares temporal-schedule with the pinned Go server.
+name: Schedule compatibility
+
+on:
+  push:
+    branches: [main, "worker/m3-schedule*"]
+    paths:
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-schedule/**
+      - .github/workflows/schedule-compat.yml
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Seed of an earlier run, to repeat its cases
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: schedule-compat-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SCHEDULE_VECTORS: ${{ github.workspace }}/vectors.jsonl
+      SEED: ${{ inputs.seed || github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Run the cases in Go
+        run: |
+          rust/crates/temporal-schedule/reference/build.sh "$RUNNER_TEMP/reference"
+          echo "Seed $SEED"
+          "$RUNNER_TEMP/reference" "$SEED" > "$SCHEDULE_VECTORS"
+          wc "$SCHEDULE_VECTORS"
+      - name: Compare with Rust
+        working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --package temporal-schedule --locked
+          cargo test --package temporal-schedule --test go_compat --locked -- --ignored --nocapture
