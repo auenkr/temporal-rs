@@ -77,7 +77,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			if err == nil {
 				select {
 				case <-ready:
-					err = verifyInvocation(r.URL.Path, attempt - 1)
+					err = verifyInvocation(r.URL.Path, attempt-1)
 				case <-r.Context().Done():
 					err = r.Context().Err()
 				}
@@ -125,7 +125,9 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			return err
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
-		verifyInvocation = func(route string, attempt int32) error { return inspectInvocation(ctx, id, run, server.URL, route, attempt) }
+		verifyInvocation = func(route string, attempt int32) error {
+			return inspectInvocation(ctx, id, run, server.URL, route, attempt)
+		}
 		close(ready)
 		execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: start.RunId}
 		open, err := inspectNodes(ctx, id, run, len(callbacks))

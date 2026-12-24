@@ -157,7 +157,10 @@ impl MutableState {
             upsert_chasm_nodes: if self.new_chasm_root.is_some() {
                 self.chasm_nodes.clone()
             } else {
-                self.callback_updates.iter().map(|path| (path.clone(), self.chasm_nodes[path].clone())).collect()
+                self.callback_updates
+                    .iter()
+                    .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
+                    .collect()
             },
             delete_chasm_nodes: Default::default(),
             upsert_signal_requested_ids: pending.signal_requests().updated.clone(),
