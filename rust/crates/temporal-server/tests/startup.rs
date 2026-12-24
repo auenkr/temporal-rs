@@ -107,6 +107,7 @@ fn config(database: &str) -> Config {
         ..Default::default()
     };
     let [frontend, frontend_membership, matching, matching_membership] = free_ports();
+    let [history, history_membership] = free_ports();
     let section = |grpc_port, membership_port| Section {
         rpc: Rpc {
             grpc_port,
@@ -139,6 +140,7 @@ fn config(database: &str) -> Config {
         services: BTreeMap::from([
             ("frontend".into(), section(frontend, frontend_membership)),
             ("matching".into(), section(matching, matching_membership)),
+            ("history".into(), section(history, history_membership)),
         ]),
         ..Default::default()
     }
