@@ -59,6 +59,12 @@ func NexusCompletion(frontend, history string) Scenario {
 				req.Outcome = &historyservice.CompleteNexusOperationRequest_Success{Success: result}
 			} else {
 				req.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{Message: "operation " + state}}
+			if state == "canceled" {
+				req.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{
+					Message: "wrapper", Metadata: map[string]string{"type": "nexus.OperationError", "unwrap-error": "true"},
+					Details: []byte(`{"state":"canceled"}`), Cause: &nexuspb.Failure{Message: "operation canceled"},
+				}}
+			}
 			}
 			cases = append(cases, completionCase{req, early})
 		}
@@ -78,6 +84,14 @@ func NexusCompletion(frontend, history string) Scenario {
 		h := historyservice.NewHistoryServiceClient(conn)
 		for _, test := range cases {
 			req := test.request
+			malformed := proto.Clone(req).(*historyservice.CompleteNexusOperationRequest)
+			malformed.State = "failed"
+			malformed.Outcome = &historyservice.CompleteNexusOperationRequest_Failure{Failure: &nexuspb.Failure{
+				Metadata: map[string]string{"type": "nexus.OperationError"}, Details: []byte("{"),
+			}}
+			if _, err := h.CompleteNexusOperation(ctx, malformed); status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("malformed failure: want InvalidArgument, got %v", err)
+			}
 			for _, id := range []string{"", "wrong-request"} {
 				bad := proto.Clone(req).(*historyservice.CompleteNexusOperationRequest)
 				bad.Completion.RequestId = id
@@ -144,7 +158,7 @@ func (test completionCase) verify(ctx context.Context, env *Env) error {
 		}
 		if a := event.GetNexusOperationCanceledEventAttributes(); a != nil {
 			terminal++
-			if req.State != "canceled" || a.ScheduledEventId != scheduled || a.Failure.GetCause().GetCanceledFailureInfo() == nil {
+			if req.State != "canceled" || a.ScheduledEventId != scheduled || a.Failure.GetCause().GetMessage() != "operation canceled" || a.Failure.GetCause().GetCanceledFailureInfo() == nil {
 				return fmt.Errorf("invalid cancellation: %v", event)
 			}
 		}
