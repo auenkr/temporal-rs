@@ -200,12 +200,11 @@ async fn reads_activities() {
         .describe_activity_execution(Request::new(describe.clone()))
         .await;
     assert_eq!(result.unwrap().into_inner().run_id, "run");
-    let result = handler.describe_activity_execution(Request::new(
-        DescribeActivityExecutionRequest {
+    let result =
+        handler.describe_activity_execution(Request::new(DescribeActivityExecutionRequest {
             long_poll_token: vec![1].into(),
             ..describe.clone()
-        },
-    ));
+        }));
     assert_invalid(
         result.await,
         "run id is required when long poll token is provided",
@@ -267,21 +266,19 @@ async fn commands_must_be_enabled_without_a_workflow() {
 async fn checks_jitter() {
     let (handler, standalone) = standalone_handler(&commands());
     for (jitter, valid) in [(seconds(1), true), (seconds(-1), false)] {
-        let unpause = handler.unpause_activity_execution(Request::new(
-            UnpauseActivityExecutionRequest {
-                namespace: NAMESPACE.into(),
-                activity_id: "activity".into(),
-                jitter,
-                ..Default::default()
-            },
-        ));
-        let reset =
-            handler.reset_activity_execution(Request::new(ResetActivityExecutionRequest {
+        let unpause =
+            handler.unpause_activity_execution(Request::new(UnpauseActivityExecutionRequest {
                 namespace: NAMESPACE.into(),
                 activity_id: "activity".into(),
                 jitter,
                 ..Default::default()
             }));
+        let reset = handler.reset_activity_execution(Request::new(ResetActivityExecutionRequest {
+            namespace: NAMESPACE.into(),
+            activity_id: "activity".into(),
+            jitter,
+            ..Default::default()
+        }));
         let (unpause, reset) = (unpause.await, reset.await);
         if valid {
             unpause.unwrap();

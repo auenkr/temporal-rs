@@ -119,7 +119,9 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		"no timeout":         func(r *workflowservice.StartActivityExecutionRequest) { r.ScheduleToCloseTimeout = nil },
 		"negative heartbeat": func(r *workflowservice.StartActivityExecutionRequest) { r.HeartbeatTimeout = durationpb.New(-1) },
 		"negative delay":     func(r *workflowservice.StartActivityExecutionRequest) { r.StartDelay = durationpb.New(-1) },
-		"priority":           func(r *workflowservice.StartActivityExecutionRequest) { r.Priority = &commonpb.Priority{PriorityKey: -1} },
+		"priority": func(r *workflowservice.StartActivityExecutionRequest) {
+			r.Priority = &commonpb.Priority{PriorityKey: -1}
+		},
 		"retry policy": func(r *workflowservice.StartActivityExecutionRequest) {
 			r.RetryPolicy = &commonpb.RetryPolicy{BackoffCoefficient: 0.5}
 		},

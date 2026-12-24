@@ -63,7 +63,10 @@ mod tests {
             ("", ""),
             ("priority", "priority"),
             ("task_queue.name", "taskQueue.name"),
-            ("retry_policy.maximum_attempts", "retryPolicy.maximumAttempts"),
+            (
+                "retry_policy.maximum_attempts",
+                "retryPolicy.maximumAttempts",
+            ),
             ("retryPolicy.maximumAttempts", "retryPolicy.maximumAttempts"),
             ("Start_DELAY", "startDelay"),
         ] {

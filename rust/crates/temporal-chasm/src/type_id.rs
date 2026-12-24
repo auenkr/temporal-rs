@@ -64,7 +64,10 @@ mod tests {
             let id = component_id(name).unwrap();
             assert_eq!(component_name(id), Some(*name));
         }
-        assert_eq!(component_id("workflow.workflow"), Some(workflow_archetype_id()));
+        assert_eq!(
+            component_id("workflow.workflow"),
+            Some(workflow_archetype_id())
+        );
         assert_eq!(component_id("workflow"), None);
         assert_eq!(component_name(0), None);
     }

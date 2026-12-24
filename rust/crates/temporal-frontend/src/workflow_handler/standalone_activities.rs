@@ -10,9 +10,7 @@ use temporal_common::{
     timestamp::{from_proto_duration, to_proto_duration, validate_and_cap},
     tqid,
 };
-use temporal_dynamicconfig::{
-    Collection, Namespace, Property, converters::CallbackKind, keys,
-};
+use temporal_dynamicconfig::{Collection, Namespace, Property, converters::CallbackKind, keys};
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityOptions,
