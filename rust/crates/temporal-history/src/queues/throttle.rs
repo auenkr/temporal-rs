@@ -384,9 +384,7 @@ pub(super) mod tests {
                 let settings = self.settings.lock().unwrap().clone();
                 let now = self.time.now();
                 let mut state = self.state.state();
-                let budget = self
-                    .state
-                    .get_or_create(&mut state, key, now, &settings);
+                let budget = self.state.get_or_create(&mut state, key, now, &settings);
                 if let Some(budget) = budget {
                     let samples = (1.0 / settings.loss_threshold).ceil() as i64;
                     budget.releases += samples;

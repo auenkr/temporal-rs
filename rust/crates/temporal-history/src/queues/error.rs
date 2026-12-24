@@ -79,7 +79,10 @@ impl TaskError {
     pub fn is_internal(&self) -> bool {
         match self {
             Self::History(Error::Stale(StalenessError::EmptyHistory)) => true,
-            _ => matches!(self.service().map(ServiceError::kind), Some(ErrorKind::Internal)),
+            _ => matches!(
+                self.service().map(ServiceError::kind),
+                Some(ErrorKind::Internal)
+            ),
         }
     }
 
@@ -92,11 +95,14 @@ impl TaskError {
     pub fn is_terminal(&self) -> bool {
         match self {
             Self::Terminal(_)
-            | Self::History(Error::Stale(StalenessError::StaleState(_)) | Error::Deserialization(_)) => {
-                true
-            }
+            | Self::History(
+                Error::Stale(StalenessError::StaleState(_)) | Error::Deserialization(_),
+            ) => true,
             Self::DestinationDown { source, .. } => source.is_terminal(),
-            _ => matches!(self.service().map(ServiceError::kind), Some(ErrorKind::DataLoss)),
+            _ => matches!(
+                self.service().map(ServiceError::kind),
+                Some(ErrorKind::DataLoss)
+            ),
         }
     }
 
