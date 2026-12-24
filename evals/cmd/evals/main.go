@@ -171,6 +171,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
+		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
+	}
 	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "restarts" && !strings.HasPrefix(scenario.Name, "restart_") {
 			continue

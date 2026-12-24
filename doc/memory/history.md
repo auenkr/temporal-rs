@@ -864,9 +864,36 @@ pinned versioning overrides with Matching, attached completion callbacks
 (UNIMPLEMENTED until the callbacks of M1), `EnableCrossRunRequestIDDedup` (off by
 default), replacement of orphaned children, time skipping.
 
+### Resets (wip/m6-commands)
+
+`engine/reset.rs` reads and writes the runs; `mutable_state/reset.rs` changes the state.
+
+- The new run is a fork of the base branch at the reset point. It is rebuilt with
+  `apply_events` (tasks of the replay are discarded, then `refresh_tasks`), its
+  started workflow task fails with cause ResetWorkflow, and later events are applied again.
+- Events for the second step come from the token of the base run, then from the runs
+  that it continued as, then from the transaction that terminated the current run
+  (which can flush buffered signals).
+- The write is an update with a new run (base is current), a conflict resolution
+  (another run is current) or two writes (the current record is gone). The caches of
+  the runs are dropped afterwards.
+- The reset point must be the end of an event batch. Otherwise the error is
+  "this event must be at the boundary", as in Go.
+- Activities record their started event only when they end. So a replay almost never sees
+  a started activity, and the reset keeps activities as if they had not started.
+
+Not ported: post reset workflow options (needs the version check with Matching,
+UNIMPLEMENTED), runs whose kept events include Nexus operations or whose children only
+have a namespace name (very old events), callbacks of updates (CHASM).
+
+Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
+workflow between Go and the candidate and requires the same exact histories of both.
+Its cases: base is current, base is older than a closed or running current run,
+buffered signals, repeated request.
+
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands)
 
-Compared service.proto with handler.rs: 25 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 28 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. Activity retry and timeout timers (see above).
@@ -876,8 +903,7 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 3. In respond_workflow_task_completed: eager activities, speculative tasks, pagination.
 4. Start: execute_multi_operation (40), eager start, completion callbacks (see
    "Starts on a workflow ID in use").
-5. reset_workflow_execution (158), delete_workflow_execution (53), force_delete,
-   describe_mutable_state (216), get_workflow_execution_history_reverse, raw history.
+5. delete_workflow_execution (53), force_delete, get_workflow_execution_history_reverse, raw history.
 6. Versioned workflow and activity polls, versioned transfers, sessions,
    update_workflow_execution_options (74), unbind_session.
 7. pause/unpause/reset_activity, update_activity_options, pause/unpause_workflow_execution.
