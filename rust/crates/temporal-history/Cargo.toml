@@ -20,12 +20,12 @@ temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
