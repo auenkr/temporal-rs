@@ -4,10 +4,14 @@
 mod authorization;
 #[path = "reference/cases.rs"]
 mod cases;
+#[path = "reference/limiters.rs"]
+mod limiters;
 #[path = "reference/messages.rs"]
 mod messages;
 #[path = "reference/numbers.rs"]
 mod numbers;
+#[path = "reference/output.rs"]
+mod output;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -108,6 +112,9 @@ fn messages_match_go() {
         ("truncate", 5_000),
         ("task_token", 5_000),
         ("token_bucket", 5_000),
+        ("quota", 5_000),
+        ("limiter_tree", 5_000),
+        ("limiter_wait", 5_000),
         ("authorize", 3_000),
         ("claims", 6_000),
         ("claims_text", 300),
@@ -115,9 +122,34 @@ fn messages_match_go() {
     let run = |kind: &str, input: &Json| match kind {
         "authorize" => authorization::authorize(input),
         "claims" | "claims_text" => authorization::claims(input),
+        "quota" => limiters::quota(input),
+        "limiter_tree" => limiters::tree(input),
+        "limiter_wait" => limiters::wait(input),
         _ => messages::run(kind, input),
     };
     cases::check_with("MESSAGES_CASES", &expected, messages::normalize, run);
+}
+
+#[test]
+#[ignore = "needs cases from the Go server"]
+fn output_matches_go() {
+    let expected = [("log", 5_000), ("prometheus", 300), ("statsd", 100)];
+    let normalize = |kind: &str, out: &mut Json| {
+        if kind == "prometheus" {
+            output::order_ties(out);
+        }
+    };
+    cases::check_with(
+        "OUTPUT_CASES",
+        &expected,
+        normalize,
+        |kind, input| match kind {
+            "log" => output::log(input),
+            "prometheus" => output::prometheus(input),
+            "statsd" => output::statsd(input),
+            _ => panic!("unknown kind {kind}"),
+        },
+    );
 }
 
 fn error<T>(result: &Result<T, ServiceError>) -> Json {

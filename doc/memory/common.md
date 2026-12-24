@@ -16,17 +16,30 @@ not visible there.
 | `quotas`, `cache`, `locks`, `headers`, `tasktoken`, `failure`, `payload`, `tqid` | module of the same name (`task_token`) |
 | `authorization`, `api` | `authorization`, `api` |
 | `primitives` with `timestamp` | `primitives`, `timestamp` |
-| `util.go`: shard functions | `shard` |
+| `util.go`: shard functions; retry policies; error classes | `shard`; `backoff::policies`; methods of `ServiceError` |
+| `rpc` with `encryption`, `auth` | `temporal-rpc` |
+| `contextutil` metadata, `metrics` context | `baggage` |
+| building of the authorizer and claim mapper from the configuration | `temporal_config`, methods of `Authorization` |
 
 Replaced on purpose, do not port:
 
 - `future`, `goro`, `channel`, `locks.ConditionVariable`: Tokio (`watch`, `oneshot`, `JoinSet`, `Notify`)
 - `locks.PriorityMutex`, `locks.IDMutex`, `collection.SortedSetManager`: no user in the server
 - `collection` concurrent maps, queues, slice and map helpers: `Mutex<HashMap>`, `BinaryHeap`, iterators
+- `log.NewThrottledLogger`: keep a `DynamicRateLimiter::outgoing(rps)` (`history.throttledLogRPS` and so on) and
+  test `limiter.allow()` before the `tracing` event. Go never limits its fatal and panic levels.
+- `constants.go`: each constant is defined in the crate that uses it
 
-Not ported yet: `rpc` (TLS, client connections), the remaining gRPC interceptors, constructors of
-the authorizer and claim mapper from configuration, `collection.{PagingIterator, IndexedTakeList,
-OnceMap}`, throttled logging, remaining constants of `constants.go` and helpers of `util.go`.
+Not ported, and who needs it:
+
+| Go | Needed by |
+|---|---|
+| `rpc.CreateLocalFrontendHTTPClient`, `cluster.FrontendHTTPClientCache` | Nexus callbacks (M5, M6) |
+| `collection.{PagingIterator, IndexedTakeList, OnceMap}`, `circuitbreaker`, `effect`, `finalizer`, `predicates` | history (M6) |
+| `rpc/interceptor`: everything not in the RPC section below | frontend chain (M5) |
+| `util.go`: blob size limits, `GrantEagerDispatch`, merging and cloning of messages | the service that calls it |
+| `telemetry` (OpenTelemetry traces), `pprof`, `deadlock`, `wideevents`, `health`, `softassert` | operations; ask the orchestrator for an owner |
+| `rpc/{grpcfaults, httpfaults}`, failpoints | Go's own fault tests |
 
 ## Generated tables
 
@@ -55,14 +68,32 @@ number of cases of each kind. Rerun with that seed to reproduce a failure.
 | headers: client version check, propagation, caller info, principal, experiments | malformed versions and ranges, missing and repeated values |
 | payload helpers, failure truncation, task tokens | odd encodings, limits inside a character |
 | token bucket (`rate.Limiter`): allow, reserve, cancel, new limits | zero, infinite and changing limits |
+| rate and burst from configured limits, share of a cluster-wide quota | negative, huge, infinite and NaN limits |
+| random trees of rate limiters: single, multi, routing, per caller, priority, shared limit | delays of all reservations and the tokens of every limiter after each step |
+| waiting for a rate limiter on a simulated clock | deadlines that have passed or are too early, cancelled waits, recycled tokens |
+| log lines, a scrape of the Prometheus endpoint, StatsD packets (command `output`) | every kind of field; odd names and tags |
 | default authorizer for every API; claims from JSON web tokens | wrong keys and algorithms, damaged tokens, permission patterns; every form of a time and of a JSON text (`claims_text`) |
 
 The test orders the fields of a `Failure` before it compares a newly made status: Go writes them in another
 order than prost, which has no meaning.
 
-**Unit tests only**, so not yet proven equal to Go; M2 is not done before these are compared: rate limiters
-above the token bucket (priority, multi, request), metric and log output, rendered configurations.
-M5 compares rendered configurations in its evals.
+**Unit tests only**, so not yet proven equal to Go: waiting for several limits at once, which uses the
+real time. There Go's error texts also differ (`rate: Wait(n=1) would exceed context deadline`); Rust has the
+texts of the single limiter everywhere.
+
+**Not compared:** the values of Tally's four gauges about itself (`tally_internal_*`, only their names
+and labels are). Go keeps tag sets in one shard per processor under a random seed and counts them once per
+shard and spelling, so for tags that need sanitizing two runs of Go already differ. Rust counts each
+sanitized tag set once. For the same reason the generator runs with `GOMAXPROCS(1)`: otherwise the number of
+`prometheus_metric_definition_conflicts` is random too. Tags in StatsD names are sorted before
+comparing, because Go writes them in random order if there is a `tagSeparator`. The order of Prometheus series
+such as `m{a="x"}` and `m{b="x"}` is not compared either: Go sorts by label values only, so it is random.
+
+With OpenTelemetry two tags such as `a-b` and `a_b` become two labels with the same name in a scrape, which
+Prometheus rejects. That is Go's behaviour, and Rust does the same.
+
+The evals compare rendered configurations (`evals/scripts/compare-render-config.sh`): every file in
+`go/config`, byte for byte.
 
 ## Farm hash
 
