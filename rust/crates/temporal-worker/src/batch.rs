@@ -11,12 +11,18 @@ use temporalio_common::protos::{
     coresdk::{
         activity_result::activity_resolution::Status,
         workflow_activation::{InitializeWorkflow, ResolveActivity},
-        workflow_commands::{CompleteWorkflowExecution, FailWorkflowExecution, ModifyWorkflowProperties, ScheduleActivity, workflow_command::Variant as Command},
+        workflow_commands::{
+            CompleteWorkflowExecution, FailWorkflowExecution, ModifyWorkflowProperties,
+            ScheduleActivity, workflow_command::Variant as Command,
+        },
     },
     temporal::api::common::v1::{Memo, Payload, RetryPolicy},
 };
 
-pub const NAMES: [&str; 2] = ["temporal-sys-batch-workflow", "temporal-sys-batch-workflow-protobuf"];
+pub const NAMES: [&str; 2] = [
+    "temporal-sys-batch-workflow",
+    "temporal-sys-batch-workflow-protobuf",
+];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -36,18 +42,29 @@ struct Stats {
 }
 
 pub fn schedule(start: InitializeWorkflow, seq: u32, queue: &str) -> anyhow::Result<Command> {
-    let [mut payload]: [Payload; 1] = start.arguments.try_into().map_err(|_| anyhow::anyhow!("expected one batch input"))?;
-    let wire = payload.metadata.get(ENCODING).context("missing batch input encoding")?;
+    let [mut payload]: [Payload; 1] = start
+        .arguments
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected one batch input"))?;
+    let wire = payload
+        .metadata
+        .get(ENCODING)
+        .context("missing batch input encoding")?;
     let mut input: BatchOperationInput = if wire.as_slice() == encoding::PROTO_JSON.as_bytes() {
         temporal_persistence::serialization::json::decode(&payload.data, false)?
     } else {
-        ensure!(wire.as_slice() == encoding::PROTO.as_bytes(), "expected protobuf batch input");
+        ensure!(
+            wire.as_slice() == encoding::PROTO.as_bytes(),
+            "expected protobuf batch input"
+        );
         BatchOperationInput::decode(payload.data.as_slice())?
     };
     if input.attempts_on_retryable_error < 1 {
         input.attempts_on_retryable_error = 50;
     }
-    let timeout = input.activity_heartbeat_timeout.as_ref().map_or(0, |d| i128::from(d.seconds)*1_000_000_000 + i128::from(d.nanos));
+    let timeout = input.activity_heartbeat_timeout.as_ref().map_or(0, |d| {
+        i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos)
+    });
     let heartbeat = if timeout <= 0 {
         input.activity_heartbeat_timeout = Some(Default::default());
         input.activity_heartbeat_timeout.as_mut().unwrap().seconds = 10;
@@ -57,8 +74,13 @@ pub fn schedule(start: InitializeWorkflow, seq: u32, queue: &str) -> anyhow::Res
     };
     // Both frontends may submit JSON protobuf. The worker's PreferProtoDataConverter
     // always serializes activity arguments as binary protobuf.
-    payload.metadata.insert(ENCODING.to_owned(), encoding::PROTO.as_bytes().to_vec());
-    payload.metadata.insert(MESSAGE_TYPE.to_owned(), BatchOperationInput::full_name().into_bytes());
+    payload
+        .metadata
+        .insert(ENCODING.to_owned(), encoding::PROTO.as_bytes().to_vec());
+    payload.metadata.insert(
+        MESSAGE_TYPE.to_owned(),
+        BatchOperationInput::full_name().into_bytes(),
+    );
     payload.data = input.encode_to_vec();
     Ok(Command::ScheduleActivity(ScheduleActivity {
         seq,
@@ -81,24 +103,39 @@ pub fn schedule(start: InitializeWorkflow, seq: u32, queue: &str) -> anyhow::Res
 }
 
 pub fn resolve(activity: ResolveActivity) -> anyhow::Result<Vec<Command>> {
-    match activity.result.and_then(|v| v.status).context("missing batch result")? {
+    match activity
+        .result
+        .and_then(|v| v.status)
+        .context("missing batch result")?
+    {
         Status::Completed(success) => {
             let result = success.result.context("missing heartbeat details")?;
             let progress: Progress = serde_json::from_slice(&result.data)?;
             let stats = Payload {
                 metadata: [(ENCODING.to_owned(), encoding::JSON.as_bytes().to_vec())].into(),
-                data: serde_json::to_vec(&Stats {num_success: progress.success_count, num_failure: progress.error_count})?,
+                data: serde_json::to_vec(&Stats {
+                    num_success: progress.success_count,
+                    num_failure: progress.error_count,
+                })?,
                 ..Default::default()
             };
             Ok(vec![
                 Command::ModifyWorkflowProperties(ModifyWorkflowProperties {
-                    upserted_memo: Some(Memo {fields: [("batch_operation_stats".to_owned(), stats)].into()}),
+                    upserted_memo: Some(Memo {
+                        fields: [("batch_operation_stats".to_owned(), stats)].into(),
+                    }),
                 }),
-                Command::CompleteWorkflowExecution(CompleteWorkflowExecution {result: Some(result)}),
+                Command::CompleteWorkflowExecution(CompleteWorkflowExecution {
+                    result: Some(result),
+                }),
             ])
         }
         Status::Cancelled(_) => Ok(vec![Command::CancelWorkflowExecution(Default::default())]),
-        Status::Failed(error) => Ok(vec![Command::FailWorkflowExecution(FailWorkflowExecution {failure: error.failure})]),
+        Status::Failed(error) => Ok(vec![Command::FailWorkflowExecution(
+            FailWorkflowExecution {
+                failure: error.failure,
+            },
+        )]),
         Status::Backoff(_) => bail!("unexpected local batch activity backoff"),
     }
 }
@@ -108,7 +145,10 @@ use futures::{StreamExt, stream};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
 use temporal_proto::temporal::api::{
     common::v1::WorkflowExecution,
-    workflowservice::v1::{self as api, start_batch_operation_request::Operation, workflow_service_client::WorkflowServiceClient},
+    workflowservice::v1::{
+        self as api, start_batch_operation_request::Operation,
+        workflow_service_client::WorkflowServiceClient,
+    },
 };
 use temporalio_common::error::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -134,7 +174,10 @@ async fn apply(
     let namespace = request.namespace.clone();
     let workflow_execution = Some(execution.clone());
     let request_id = |action: &str, signal: Option<&str>| {
-        let mut key = format!("{}:{action}:{}:{}",request.job_id,execution.workflow_id,execution.run_id);
+        let mut key = format!(
+            "{}:{action}:{}:{}",
+            request.job_id, execution.workflow_id, execution.run_id
+        );
         if let Some(signal) = signal {
             key.push(':');
             key.push_str(signal);
@@ -143,25 +186,56 @@ async fn apply(
     };
     match request.operation.as_ref() {
         Some(Operation::TerminationOperation(op)) => {
-            client.terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
-                namespace, workflow_execution, reason:request.reason.clone(), identity:op.identity.clone(), details:op.details.clone(), ..Default::default()
-            }).await?;
+            client
+                .terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
+                    namespace,
+                    workflow_execution,
+                    reason: request.reason.clone(),
+                    identity: op.identity.clone(),
+                    details: op.details.clone(),
+                    ..Default::default()
+                })
+                .await?;
         }
         Some(Operation::CancellationOperation(op)) => {
-            client.request_cancel_workflow_execution(api::RequestCancelWorkflowExecutionRequest {
-                namespace, workflow_execution, reason:request.reason.clone(), identity:op.identity.clone(), request_id:request_id("cancel",None), ..Default::default()
-            }).await?;
+            client
+                .request_cancel_workflow_execution(api::RequestCancelWorkflowExecutionRequest {
+                    namespace,
+                    workflow_execution,
+                    reason: request.reason.clone(),
+                    identity: op.identity.clone(),
+                    request_id: request_id("cancel", None),
+                    ..Default::default()
+                })
+                .await?;
         }
         Some(Operation::SignalOperation(op)) => {
-            client.signal_workflow_execution(api::SignalWorkflowExecutionRequest {
-                namespace, workflow_execution, signal_name:op.signal.clone(), input:op.input.clone(), header:op.header.clone(),
-                identity:op.identity.clone(), request_id:request_id("signal",Some(&op.signal)), ..Default::default()
-            }).await?;
+            client
+                .signal_workflow_execution(api::SignalWorkflowExecutionRequest {
+                    namespace,
+                    workflow_execution,
+                    signal_name: op.signal.clone(),
+                    input: op.input.clone(),
+                    header: op.header.clone(),
+                    identity: op.identity.clone(),
+                    request_id: request_id("signal", Some(&op.signal)),
+                    ..Default::default()
+                })
+                .await?;
         }
         Some(Operation::DeletionOperation(_)) => {
-            client.delete_workflow_execution(api::DeleteWorkflowExecutionRequest { namespace, workflow_execution }).await?;
+            client
+                .delete_workflow_execution(api::DeleteWorkflowExecutionRequest {
+                    namespace,
+                    workflow_execution,
+                })
+                .await?;
         }
-        _ => return Err(tonic::Status::invalid_argument("unsupported workflow batch operation")),
+        _ => {
+            return Err(tonic::Status::invalid_argument(
+                "unsupported workflow batch operation",
+            ));
+        }
     }
     Ok(())
 }
@@ -179,111 +253,170 @@ pub async fn execute(
     if input.admin_request.is_some() {
         return Err(reject("admin batches require the system namespace worker"));
     }
-    let mut request = input.request.ok_or_else(|| reject("missing batch request"))?;
+    let mut request = input
+        .request
+        .ok_or_else(|| reject("missing batch request"))?;
     if input.namespace_id != namespace_id || request.namespace != namespace {
         return Err(reject("namespace mismatch"));
     }
     let running_only = match request.operation.as_ref() {
-        Some(Operation::TerminationOperation(_) | Operation::CancellationOperation(_) | Operation::SignalOperation(_)) => true,
+        Some(
+            Operation::TerminationOperation(_)
+            | Operation::CancellationOperation(_)
+            | Operation::SignalOperation(_),
+        ) => true,
         Some(Operation::DeletionOperation(_)) => false,
         _ => return Err(reject("unsupported workflow batch operation")),
     };
     let query = if !request.visibility_query.is_empty() && running_only {
-        format!("({}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",request.visibility_query)
+        format!(
+            "({}) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",
+            request.visibility_query
+        )
     } else {
         request.visibility_query.clone()
     };
     let explicit = if request.target_executions.is_empty() {
         std::mem::take(&mut request.executions)
     } else {
-        std::mem::take(&mut request.target_executions).into_iter().map(|target| WorkflowExecution {
-            workflow_id: target.business_id, run_id: target.run_id,
-        }).collect()
+        std::mem::take(&mut request.target_executions)
+            .into_iter()
+            .map(|target| WorkflowExecution {
+                workflow_id: target.business_id,
+                run_id: target.run_id,
+            })
+            .collect()
     };
     if explicit.is_empty() == query.is_empty() {
         return Err(reject("expected exactly one workflow batch selector"));
     }
-    let mut progress = match ctx.heartbeat_details().deserialize::<Progress>().ok().flatten() {
+    let mut progress = match ctx
+        .heartbeat_details()
+        .deserialize::<Progress>()
+        .ok()
+        .flatten()
+    {
         Some(value) => value,
         None => Progress {
             total_estimate: if query.is_empty() {
                 explicit.len() as i64
             } else {
-                frontend.clone().count_workflow_executions(api::CountWorkflowExecutionsRequest {
-                    namespace:namespace.into(), query:query.clone(),
-                }).await.map_err(visibility_error)?.into_inner().count
+                frontend
+                    .clone()
+                    .count_workflow_executions(api::CountWorkflowExecutionsRequest {
+                        namespace: namespace.into(),
+                        query: query.clone(),
+                    })
+                    .await
+                    .map_err(visibility_error)?
+                    .into_inner()
+                    .count
             },
             ..Default::default()
-        }
+        },
     };
     let requested = f64::from(request.max_operations_per_second);
-    let limiter = DynamicRateLimiter::outgoing(move || if requested > 0.0 {max_rps.min(requested)} else {max_rps});
-    let concurrency = usize::try_from(input.concurrency).ok().filter(|v| *v > 0).unwrap_or(default_concurrency.max(1));
+    let limiter = DynamicRateLimiter::outgoing(move || {
+        if requested > 0.0 {
+            max_rps.min(requested)
+        } else {
+            max_rps
+        }
+    });
+    let concurrency = usize::try_from(input.concurrency)
+        .ok()
+        .filter(|v| *v > 0)
+        .unwrap_or(default_concurrency.max(1));
     let mut explicit = Some(explicit);
-    let interval = ctx.info().heartbeat_timeout.unwrap_or(Duration::from_secs(10)) / 4;
+    let interval = ctx
+        .info()
+        .heartbeat_timeout
+        .unwrap_or(Duration::from_secs(10))
+        / 4;
     let mut heartbeat = tokio::time::interval(interval.max(Duration::from_millis(1)));
     heartbeat.tick().await;
     loop {
-    let (targets,next_token) = if query.is_empty() {
-        (explicit.take().unwrap_or_default(),None)
-    } else {
-        let mut visibility = frontend.clone();
-        let page = visibility.list_workflow_executions(api::ListWorkflowExecutionsRequest {
-            namespace:namespace.into(), query:query.clone(), page_size:1000,
-            next_page_token: STANDARD.decode(progress.page_token.as_deref().unwrap_or_default())?.into(),
-        });
-        tokio::pin!(page);
-        let response = loop {
-            tokio::select! {
-                () = ctx.cancelled() => return Err(ActivityError::cancelled()),
-                _ = heartbeat.tick() => ctx.record_heartbeat(progress.clone()).await?,
-                response = &mut page => break response.map_err(visibility_error)?.into_inner(),
-            }
-        };
-        let token = (!response.next_page_token.is_empty()).then(|| STANDARD.encode(response.next_page_token));
-        (response.executions.into_iter().filter_map(|e| e.execution).collect(),token)
-    };
-    let mut pending = stream::iter(targets).map(|execution| {
-        let mut client = frontend.clone();
-        let limiter = &limiter;
-        let terminal = &input.non_retryable_errors;
-        let attempts = input.attempts_on_retryable_error;
-        let request = &request;
-        async move {
-            for _ in 0..=attempts.max(0) {
-                let send = async {
-                    limiter.wait_n(1, None).await.map_err(|_| tonic::Status::resource_exhausted("batch rate limit"))?;
-                    apply(&mut client, request, &execution).await
-                };
-                match tokio::time::timeout(Duration::from_secs(30), send).await {
-                    Ok(Ok(_)) => return true,
-                    Ok(Err(err)) if err.code() == Code::NotFound => return true,
-                    Ok(Err(err)) if err.code() == Code::InvalidArgument || terminal.iter().any(|s| s == err.message()) => return false,
-                    _ => {}
+        let (targets, next_token) = if query.is_empty() {
+            (explicit.take().unwrap_or_default(), None)
+        } else {
+            let mut visibility = frontend.clone();
+            let page = visibility.list_workflow_executions(api::ListWorkflowExecutionsRequest {
+                namespace: namespace.into(),
+                query: query.clone(),
+                page_size: 1000,
+                next_page_token: STANDARD
+                    .decode(progress.page_token.as_deref().unwrap_or_default())?
+                    .into(),
+            });
+            tokio::pin!(page);
+            let response = loop {
+                tokio::select! {
+                    () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+                    _ = heartbeat.tick() => ctx.record_heartbeat(progress.clone()).await?,
+                    response = &mut page => break response.map_err(visibility_error)?.into_inner(),
                 }
+            };
+            let token = (!response.next_page_token.is_empty())
+                .then(|| STANDARD.encode(response.next_page_token));
+            (
+                response
+                    .executions
+                    .into_iter()
+                    .filter_map(|e| e.execution)
+                    .collect(),
+                token,
+            )
+        };
+        let mut pending = stream::iter(targets)
+            .map(|execution| {
+                let mut client = frontend.clone();
+                let limiter = &limiter;
+                let terminal = &input.non_retryable_errors;
+                let attempts = input.attempts_on_retryable_error;
+                let request = &request;
+                async move {
+                    for _ in 0..=attempts.max(0) {
+                        let send = async {
+                            limiter.wait_n(1, None).await.map_err(|_| {
+                                tonic::Status::resource_exhausted("batch rate limit")
+                            })?;
+                            apply(&mut client, request, &execution).await
+                        };
+                        match tokio::time::timeout(Duration::from_secs(30), send).await {
+                            Ok(Ok(_)) => return true,
+                            Ok(Err(err)) if err.code() == Code::NotFound => return true,
+                            Ok(Err(err))
+                                if err.code() == Code::InvalidArgument
+                                    || terminal.iter().any(|s| s == err.message()) =>
+                            {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                }
+            })
+            .buffer_unordered(concurrency);
+        // A heartbeat advances only once the entire page is complete. Retrying an
+        // interrupted page is safe because termination treats NotFound as success.
+        let checkpoint = progress.clone();
+        loop {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+                _ = heartbeat.tick() => ctx.record_heartbeat(checkpoint.clone()).await?,
+                result = pending.next() => match result {
+                    Some(true) => progress.success_count += 1,
+                    Some(false) => progress.error_count += 1,
+                    None => break,
+                },
             }
-            false
         }
-    }).buffer_unordered(concurrency);
-    // A heartbeat advances only once the entire page is complete. Retrying an
-    // interrupted page is safe because termination treats NotFound as success.
-    let checkpoint = progress.clone();
-    loop {
-        tokio::select! {
-            biased;
-            () = ctx.cancelled() => return Err(ActivityError::cancelled()),
-            _ = heartbeat.tick() => ctx.record_heartbeat(checkpoint.clone()).await?,
-            result = pending.next() => match result {
-                Some(true) => progress.success_count += 1,
-                Some(false) => progress.error_count += 1,
-                None => break,
-            },
+        progress.current_page += 1;
+        progress.page_token = next_token;
+        if progress.page_token.is_none() {
+            return Ok(progress);
         }
-    }
-    progress.current_page += 1;
-    progress.page_token = next_token;
-    if progress.page_token.is_none() {
-        return Ok(progress);
-    }
     }
 }
