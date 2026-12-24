@@ -20,6 +20,7 @@ pub mod machines;
 mod pause;
 mod query;
 pub(crate) mod query_deadline;
+mod replication;
 mod reset;
 pub mod reset_versions;
 mod session;

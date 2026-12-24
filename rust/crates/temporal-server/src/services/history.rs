@@ -86,6 +86,7 @@ pub fn shard_controller(
     ))
 }
 mod queues;
+mod replication;
 mod schedulers;
 mod transfer;
 mod worker_commands;
@@ -103,6 +104,7 @@ type Rpc = HistoryServiceServer<HistoryHandler>;
 const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
 
 struct History {
+    replication: replication::Receiver,
     readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     schedulers: Arc<schedulers::Schedulers>,
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
@@ -146,6 +148,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
     let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
     let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
+    let transitions = keys::ENABLE_TRANSITION_HISTORY.get(dynamic);
     let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
     let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let update_config = shared.dynamic_config.clone();
@@ -183,6 +186,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let archive_delay = archive_delay.clone();
             let retention_jitter = retention_jitter.clone();
             let execution_timer = execution_timer.clone();
+            let transitions = transitions.clone();
             let initial = initial.clone();
             let maximum = maximum.clone();
             WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
@@ -198,6 +202,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     archival_processor_archive_delay: archive_delay.get(),
                     retention_timer_jitter_duration: retention_jitter.get(),
                     enable_workflow_execution_timeout_timer: execution_timer.get(),
+                    enable_transition_history: transitions.value(name),
                     ..Default::default()
                 }
             })
@@ -232,6 +237,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip),
         );
     Ok(Box::new(History {
+        replication: replication::Receiver {
+            clients: shared.clients.clone(),
+            clusters: shared.cluster.clone(),
+            config: shared.dynamic_config.clone(),
+            shards: count,
+        },
         readiness: Default::default(),
         schedulers,
         visibility,
@@ -267,12 +278,14 @@ impl Service for History {
         // would prevent the resolver from ever assigning us any shards.
         let controller = self.controller.clone();
         let health = self.health.clone();
+        let replication = self.replication.clone();
         *self.readiness.lock().await = Some(tokio::spawn(async move {
             if controller.initial_shards_acquired().await.is_ok() {
                 health.set_serving::<Rpc>().await;
                 health
                     .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
                     .await;
+                replication.run(controller).await;
             }
         }));
         Ok(())
