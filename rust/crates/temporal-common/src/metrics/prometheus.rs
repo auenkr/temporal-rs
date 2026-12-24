@@ -181,10 +181,7 @@ impl Prometheus {
                 .series
                 .iter()
                 .map(|(tags, series)| {
-                    let labels = tags
-                        .iter()
-                        .map(|(k, v)| (escape(k), v.clone()))
-                        .collect();
+                    let labels = tags.iter().map(|(k, v)| (escape(k), v.clone())).collect();
                     let sample = match &**series {
                         Series::Counter(total) => Sample::Value(
                             total.load(std::sync::atomic::Ordering::Relaxed) as i64 as f64,
