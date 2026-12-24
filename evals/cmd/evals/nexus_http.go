@@ -20,7 +20,7 @@ import (
 )
 
 type nexusHTTPResult struct {
-	Status int
+	Status                           int
 	Type, Retry, State, Source, Body string
 }
 
