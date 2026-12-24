@@ -1,18 +1,28 @@
 //! Pause of the workflow, workflow updates and changed options.
 
+use prost_types::Any;
+use temporal_common::metrics::Handler;
 use temporal_proto::temporal::api::common::v1::{Callback, Priority};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
-use temporal_proto::temporal::api::enums::v1::{UpdateAdmittedEventOrigin, VersioningBehavior};
+use temporal_proto::temporal::api::enums::v1::{
+    UpdateAdmittedEventOrigin, UpdateWorkflowExecutionLifecycleStage as Stage, VersioningBehavior,
+};
 use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionOptionsUpdatedEventAttributes, WorkflowExecutionPausedEventAttributes,
     WorkflowExecutionUnpausedEventAttributes,
 };
-use temporal_proto::temporal::api::update::v1::{Meta, Request, Response};
+use temporal_proto::temporal::api::protocol::v1::Message;
+use temporal_proto::temporal::api::update::v1::{
+    Acceptance, Input, Meta, Outcome, Request, Response, outcome,
+};
 use temporal_proto::temporal::api::workflow::v1::VersioningOverride;
 use temporal_proto::temporal::server::api::persistence::v1::update_info::Value;
 
 use super::pending::{SCHEDULED, last_task, run_with_activity};
+use super::rebuild::{loader, write};
 use super::*;
+use crate::effect::Buffer;
+use crate::workflow::update::{Limits, Registry, StoredUpdates, WithEffects};
 
 #[test]
 fn pause_and_unpause() {
@@ -203,4 +213,85 @@ fn callbacks_are_refused() {
     };
     let refused = update_options(&mut state, attributes);
     assert!(matches!(refused, Err(Error::NotPorted(_))));
+}
+
+/// An update through the registry, and again after the run is loaded.
+#[tokio::test]
+async fn update_registry() {
+    fn registry(updates: &StoredUpdates<'_>) -> Registry {
+        let namespace = "namespace".to_owned();
+        Registry::new(
+            updates,
+            namespace,
+            Handler::noop(),
+            Box::new(Limits::default),
+        )
+    }
+    fn message(body: &impl prost::Name) -> Message {
+        Message {
+            protocol_instance_id: "u".to_owned(),
+            body: Some(Any::from_msg(body).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    let (mut state, _) = run_after_first_task();
+    let mut effects = Buffer::default();
+    let no_events = loader(Vec::new(), Vec::new());
+    let updates = StoredUpdates {
+        state: &state,
+        events: &no_events,
+    };
+    let updates_of_run = registry(&updates);
+    let (update, existed) = updates_of_run.find_or_create(&updates, "u").await.unwrap();
+    assert!(!existed);
+
+    let mut request = update_request("u");
+    request.input = Some(Input {
+        name: "name".to_owned(),
+        ..Default::default()
+    });
+    let mut store = WithEffects {
+        state: &mut state,
+        effects: &mut effects,
+    };
+    update.admit(&request, &mut store).unwrap();
+    assert!(effects.apply());
+    assert_eq!(updates_of_run.send(false, 3).len(), 1);
+
+    let acceptance = Acceptance {
+        accepted_request_message_id: "u/request".to_owned(),
+        accepted_request_sequencing_event_id: 2,
+        ..Default::default()
+    };
+    let outcome = Outcome {
+        value: Some(outcome::Value::Success(Default::default())),
+    };
+    let response = Response {
+        meta: Some(meta("u")),
+        outcome: Some(outcome.clone()),
+    };
+    let mut store = WithEffects {
+        state: &mut state,
+        effects: &mut effects,
+    };
+    for message in [message(&acceptance), message(&response)] {
+        update.on_protocol_message(&message, &mut store).unwrap();
+    }
+    let (_, events) = write(&mut state);
+    assert!(effects.apply());
+    assert!(update.is_completed() && updates_of_run.is_empty());
+
+    let events = loader(events, Vec::new());
+    let updates = StoredUpdates {
+        state: &state,
+        events: &events,
+    };
+    let updates_of_run = registry(&updates);
+    assert!(updates_of_run.is_empty());
+    let found = updates_of_run.find(&updates, "u").await.unwrap();
+    assert_eq!(found.accepted_event_id(), 5);
+    let status = found.wait_lifecycle_stage(Stage::Completed, std::time::Duration::ZERO, None);
+    assert_eq!(status.await.unwrap().outcome, Some(outcome));
+    assert!(updates_of_run.find(&updates, "other").await.is_none());
 }
