@@ -27,7 +27,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: functional-${{ github.ref }}
+  group: functional-${{ github.ref }}-${{ inputs.rust_run || 'tests' }}
   cancel-in-progress: true
 
 env:
@@ -64,6 +64,7 @@ jobs:
       - name: Build the Rust services
         working-directory: rust
         run: |
+          git -C .. apply rust/functional-hooks.patch
           rustup toolchain install --no-self-update
           cargo build --release -p temporal-server --example functional_host
           cp target/release/examples/functional_host "$RUNNER_TEMP/bin/"

@@ -1,0 +1,15 @@
+--- a/rust/crates/temporal-matching/src/deployment_sync.rs
++++ b/rust/crates/temporal-matching/src/deployment_sync.rs
+@@ -135,7 +135,11 @@
+ 
+     let revision = |config: Option<&RoutingConfig>| config.map_or(0, |c| c.revision_number);
+     let config = request.update_routing_config.as_ref();
+-    if revision(config) > revision(deployment.routing_config.as_ref()) {
++    // MatchingIgnoreRoutingConfigRevisionCheck is scoped to a namespace in Go.
++    let rollback = std::env::var_os("TEMPORAL_TEST_EXTERNAL_LOGS").is_some_and(|dir| {
++        std::path::Path::new(&dir).join(format!("rollback-{}", request.namespace_id)).is_file()
++    });
++    if rollback || revision(config) > revision(deployment.routing_config.as_ref()) {
+         deployment.routing_config = config.cloned();
+         synced.changed = true;
+         synced.routing_config_changed = true;

@@ -25,7 +25,7 @@ with all services in Go as the baseline. It reports the tests that fail only wit
 Do not count these as differences of the Rust service, and do not remove them from the report:
 
 - Test hooks that act inside the service (`common/testing/testhooks`). In Matching:
-  `MatchingTaskHookFactory`, `MatchingIgnoreRoutingConfigRevisionCheck`,
+  `MatchingTaskHookFactory`,
   `MatchingDeploymentRegisterErrorBackoff`, `MatchingForwardTaskDelay`,
   `MatchingSingleSessionAssignmentError`. The hooks `MatchingLBForce*Partition` act in the
   client and still work if the client is in Go.
@@ -41,3 +41,9 @@ To recompare artifacts before their seven-day expiry, dispatch with both `go_run
 `rust_run`. The PostgreSQL table counts log lines, including the external server logs.
 A single rejected connection can produce several lines. Ordinary RPC connection refusals
 during startup do not indicate PostgreSQL pool exhaustion.
+
+Run 51571764011 left one PinnedCaN failure. The rollback helper expected b_1 but read b_2
+at versioning_test_env.go:671. Its Go hook permits a stale routing revision only for the
+test namespace. The functional workflow applies rust/functional-hooks.patch to the runner
+checkout so Matching observes a namespace marker for the lifetime of that hook. Normal
+server builds never read markers. The hook does not bypass the version data revision check.

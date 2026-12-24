@@ -42,3 +42,26 @@
  	errs = append(errs, c.close()...)
  	return multierr.Combine(errs...)
  }
+--- a/tests/versioning_test_env.go
++++ b/tests/versioning_test_env.go
+@@ -4,6 +4,8 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -649,6 +651,11 @@
+ ) {
+ 	cleanup := env.InjectHook(testhooks.NewHook(testhooks.MatchingIgnoreRoutingConfigRevisionCheck, true))
+ 	defer cleanup()
++	if os.Getenv("TEMPORAL_TEST_EXTERNAL_SERVICES") != "" {
++		marker := filepath.Join(os.Getenv("TEMPORAL_TEST_EXTERNAL_LOGS"), "rollback-"+env.NamespaceID().String())
++		s.NoError(os.WriteFile(marker, nil, 0600))
++		defer os.Remove(marker)
++	}
+ 
+ 	rc := &deploymentpb.RoutingConfig{
+ 		CurrentDeploymentVersion:  worker_versioning.ExternalWorkerDeploymentVersionFromStringV31(tv.DeploymentVersionString()),
