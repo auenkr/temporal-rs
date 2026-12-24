@@ -2,6 +2,7 @@
 //! Only accept a fresh paused schedule with an exhausted next-time cache and
 //! exactly one manual trigger. Reject any other history before starting work.
 
+use crate::sdk::sdk_message;
 use anyhow::{Context, ensure};
 use prost::{Message, Name};
 use temporal_common::{
@@ -64,12 +65,6 @@ fn marker(name: &str, details: [(&str, Payload); 2]) -> Command {
         )),
         ..Default::default()
     }
-}
-
-// The SDK and server generate separate Rust types for the public protocol.
-// Keep internal marker construction and Go history checks on the server types.
-fn sdk_message<T: Message + Default>(message: &impl Message) -> Result<T, prost::DecodeError> {
-    T::decode(message.encode_to_vec().as_slice())
 }
 
 pub async fn manual_trigger(

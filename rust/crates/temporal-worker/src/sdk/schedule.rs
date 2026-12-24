@@ -1,7 +1,7 @@
 //! Scheduler activities. For cancel and terminate the run ID constrains the
 //! execution chain, while history resolves the latest run of that chain.
 
-use super::{ActivityContext, ActivityError, NamespaceMatching, RawValue, encode};
+use super::{ActivityContext, ActivityError, NamespaceMatching, RawValue, encode, sdk_message};
 use prost::Message;
 use std::time::{Duration, SystemTime};
 use temporal_common::{
@@ -76,8 +76,8 @@ pub(super) async fn start(
     req.namespace = deps.name.clone();
     let response = deps
         .frontend
-        .clone()
-        .start_workflow_execution(req)
+        .workflow_service()
+        .start_workflow_execution(Request::new(sdk_message(&req).map_err(|e|error("StartWorkflowExecution",e))?))
         .await
         .map_err(|e| error("StartWorkflowExecution", e))?
         .into_inner();
@@ -237,24 +237,22 @@ async fn poll(
             })
         });
     }
-    let result = deps
-        .frontend
-        .clone()
-        .get_workflow_execution_history(api::GetWorkflowExecutionHistoryRequest {
+    let request = api::GetWorkflowExecutionHistoryRequest {
             namespace: deps.name.clone(),
             execution: response.execution,
             maximum_page_size: 1,
             history_event_filter_type: HistoryEventFilterType::CloseEvent as i32,
             skip_archival: true,
             ..Default::default()
-        })
-        .await?
-        .into_inner();
+        };
+    let result = deps.frontend.workflow_service()
+        .get_workflow_execution_history(Request::new(sdk_message(&request)?))
+        .await?.into_inner();
     let event = result
         .history
         .and_then(|h| h.events.into_iter().next())
         .ok_or_else(|| Status::failed_precondition("GetEvents didn't return any events"))?;
-    closed(status, event, deps.max_blob_size.saturating_sub(1024))
+    closed(status, sdk_message(&event)?, deps.max_blob_size.saturating_sub(1024))
 }
 
 pub(super) async fn watch(
