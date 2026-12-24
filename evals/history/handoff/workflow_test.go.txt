@@ -1,0 +1,43 @@
+package workflow
+
+import (
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestRustHistoryHandoff(t *testing.T) {
+	backend := &chasm.MockNodeBackend{
+		HandleGetCurrentVersion:   func() int64 { return 1 },
+		HandleNextTransitionCount: func() int64 { return 1 },
+	}
+	path := os.Getenv("HANDOFF_ROOT")
+	if os.Getenv("READ_RUST") == "" {
+		root := newWorkflowTestTree(t, backend, nil)
+		ctx := chasm.NewMutableContext(t.Context(), root)
+		require.NoError(t, root.SetRootComponent(NewWorkflow(ctx, chasm.NewMSPointer(backend))))
+		change, err := root.CloseTransaction(t.Context(), true)
+		require.NoError(t, err)
+		require.Len(t, change.UpdatedNodes, 1)
+		data, err := proto.Marshal(change.UpdatedNodes[""])
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		return
+	}
+	read := func(name string) *persistencespb.ChasmNode {
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		node := &persistencespb.ChasmNode{}
+		require.NoError(t, proto.Unmarshal(data, node))
+		return node
+	}
+	result := read(path + ".rust")
+	require.True(t, proto.Equal(read(path), result))
+	wf := loadWorkflow(t, backend, map[string]*persistencespb.ChasmNode{"": result})
+	require.NotNil(t, wf.WorkflowState)
+	require.Empty(t, wf.Callbacks)
+}
