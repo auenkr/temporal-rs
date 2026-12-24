@@ -61,65 +61,138 @@ impl WorkflowHandler {
 }
 
 impl WorkflowHandler {
-    fn check_rule(&self, namespace: &str, method: &str, id: Option<&str>) -> Result<(), ServiceError> {
+    fn check_rule(
+        &self,
+        namespace: &str,
+        method: &str,
+        id: Option<&str>,
+    ) -> Result<(), ServiceError> {
         if !self.limits.workflow_rules.value(namespace) {
-            return Err(ServiceError::unimplemented(format!("method {method} not supported")));
+            return Err(ServiceError::unimplemented(format!(
+                "method {method} not supported"
+            )));
         }
         if id == Some("") {
-            return Err(ServiceError::invalid_argument("Workflow Rule ID is not set."));
+            return Err(ServiceError::invalid_argument(
+                "Workflow Rule ID is not set.",
+            ));
         }
         Ok(())
     }
 
-    pub(super) async fn create_workflow_rule(&self, _: Context, request: CreateWorkflowRuleRequest) -> Result<CreateWorkflowRuleResponse, Status> {
-        self.check_rule(&request.namespace, "CreateWorkflowRule", request.spec.as_ref().map(|s| s.id.as_str()))?;
-        let spec = request.spec.ok_or_else(|| ServiceError::invalid_argument("Rule Specification is not set."))?;
+    pub(super) async fn create_workflow_rule(
+        &self,
+        _: Context,
+        request: CreateWorkflowRuleRequest,
+    ) -> Result<CreateWorkflowRuleResponse, Status> {
+        self.check_rule(
+            &request.namespace,
+            "CreateWorkflowRule",
+            request.spec.as_ref().map(|s| s.id.as_str()),
+        )?;
+        let spec = request
+            .spec
+            .ok_or_else(|| ServiceError::invalid_argument("Rule Specification is not set."))?;
         if self.is_too_long(&spec.id) {
-            return Err(ServiceError::invalid_argument("Workflow Rule Id length exceeds limit.").into());
+            return Err(
+                ServiceError::invalid_argument("Workflow Rule Id length exceeds limit.").into(),
+            );
         }
         let id = spec.id.clone();
         let rule = temporal_proto::temporal::api::rules::v1::WorkflowRule {
-            spec: Some(spec), created_by_identity: request.identity, description: request.description, create_time: None,
+            spec: Some(spec),
+            created_by_identity: request.identity,
+            description: request.description,
+            create_time: None,
         };
         let max = self.limits.max_rules.value(&request.namespace);
-        let rule = self.namespaces()?.create_rule(&request.namespace, id, rule, max).await?;
-        Ok(CreateWorkflowRuleResponse { rule: Some(rule), job_id: String::new() })
+        let rule = self
+            .namespaces()?
+            .create_rule(&request.namespace, id, rule, max)
+            .await?;
+        Ok(CreateWorkflowRuleResponse {
+            rule: Some(rule),
+            job_id: String::new(),
+        })
     }
 
-    pub(super) async fn describe_workflow_rule(&self, _: Context, request: DescribeWorkflowRuleRequest) -> Result<DescribeWorkflowRuleResponse, Status> {
-        self.check_rule(&request.namespace, "DescribeWorkflowRule", Some(&request.rule_id))?;
+    pub(super) async fn describe_workflow_rule(
+        &self,
+        _: Context,
+        request: DescribeWorkflowRuleRequest,
+    ) -> Result<DescribeWorkflowRuleResponse, Status> {
+        self.check_rule(
+            &request.namespace,
+            "DescribeWorkflowRule",
+            Some(&request.rule_id),
+        )?;
         let mut rules = self.namespaces()?.rules(&request.namespace).await?;
-        let rule = rules.remove(&request.rule_id).ok_or_else(crate::namespace_handler::rules::missing_rule)?;
+        let rule = rules
+            .remove(&request.rule_id)
+            .ok_or_else(crate::namespace_handler::rules::missing_rule)?;
         Ok(DescribeWorkflowRuleResponse { rule: Some(rule) })
     }
 
-    pub(super) async fn delete_workflow_rule(&self, _: Context, request: DeleteWorkflowRuleRequest) -> Result<DeleteWorkflowRuleResponse, Status> {
-        self.check_rule(&request.namespace, "DeleteWorkflowRule", Some(&request.rule_id))?;
-        self.namespaces()?.delete_rule(&request.namespace, &request.rule_id).await?;
+    pub(super) async fn delete_workflow_rule(
+        &self,
+        _: Context,
+        request: DeleteWorkflowRuleRequest,
+    ) -> Result<DeleteWorkflowRuleResponse, Status> {
+        self.check_rule(
+            &request.namespace,
+            "DeleteWorkflowRule",
+            Some(&request.rule_id),
+        )?;
+        self.namespaces()?
+            .delete_rule(&request.namespace, &request.rule_id)
+            .await?;
         Ok(DeleteWorkflowRuleResponse {})
     }
 
-    pub(super) async fn list_workflow_rules(&self, _: Context, request: ListWorkflowRulesRequest) -> Result<ListWorkflowRulesResponse, Status> {
+    pub(super) async fn list_workflow_rules(
+        &self,
+        _: Context,
+        request: ListWorkflowRulesRequest,
+    ) -> Result<ListWorkflowRulesResponse, Status> {
         self.check_rule(&request.namespace, "ListWorkflowRules", None)?;
         let rules = self.namespaces()?.rules(&request.namespace).await?;
-        Ok(ListWorkflowRulesResponse { rules: rules.into_values().collect(), ..Default::default() })
+        Ok(ListWorkflowRulesResponse {
+            rules: rules.into_values().collect(),
+            ..Default::default()
+        })
     }
 
-    pub(super) async fn trigger_workflow_rule(&self, _: Context, _: TriggerWorkflowRuleRequest) -> Result<TriggerWorkflowRuleResponse, Status> {
+    pub(super) async fn trigger_workflow_rule(
+        &self,
+        _: Context,
+        _: TriggerWorkflowRuleRequest,
+    ) -> Result<TriggerWorkflowRuleResponse, Status> {
         Err(ServiceError::unimplemented("method TriggerWorkflowRule not supported").into())
     }
 }
 
 impl WorkflowHandler {
-    pub(super) async fn list_archived_workflow_executions(&self, _: Context, request: ListArchivedWorkflowExecutionsRequest) -> Result<ListArchivedWorkflowExecutionsResponse, Status> {
+    pub(super) async fn list_archived_workflow_executions(
+        &self,
+        _: Context,
+        request: ListArchivedWorkflowExecutionsRequest,
+    ) -> Result<ListArchivedWorkflowExecutionsResponse, Status> {
         let max = self.limits.archival_page_size.get() as i32;
         if request.page_size > 0 && request.page_size > max {
-            return Err(ServiceError::invalid_argument(format!("PageSize is larger than allowed {max}.")).into());
+            return Err(ServiceError::invalid_argument(format!(
+                "PageSize is larger than allowed {max}."
+            ))
+            .into());
         }
         self.namespaces()?.check_visibility_archival()?;
         let namespace = self.registry.by_name(&request.namespace).await?;
-        if namespace.visibility_archival().state != temporal_proto::temporal::api::enums::v1::ArchivalState::Enabled {
-            return Err(ServiceError::invalid_argument("Namespace is not configured for visibility archival.").into());
+        if namespace.visibility_archival().state
+            != temporal_proto::temporal::api::enums::v1::ArchivalState::Enabled
+        {
+            return Err(ServiceError::invalid_argument(
+                "Namespace is not configured for visibility archival.",
+            )
+            .into());
         }
         Err(ServiceError::unimplemented("visibility archiver unavailable").into())
     }

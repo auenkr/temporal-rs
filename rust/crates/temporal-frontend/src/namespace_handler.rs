@@ -3,8 +3,8 @@
 //!
 //! Go reports the changes as wide events too, which are not ported.
 
-mod transport;
 pub(crate) mod rules;
+mod transport;
 mod update;
 pub(crate) use update::ALLOCATED;
 
@@ -217,8 +217,16 @@ fn by_name(name: &str) -> GetNamespaceRequest {
 impl NamespaceHandler {
     pub(crate) fn check_visibility_archival(&self) -> Result<(), ServiceError> {
         let config = &self.parts.archival.visibility;
-        if !config.is_enabled() { return Err(ServiceError::invalid_argument("Cluster is not configured for visibility archival.")); }
-        if !config.is_read_enabled() { return Err(ServiceError::invalid_argument("Cluster is not configured for reading archived visibility records.")); }
+        if !config.is_enabled() {
+            return Err(ServiceError::invalid_argument(
+                "Cluster is not configured for visibility archival.",
+            ));
+        }
+        if !config.is_read_enabled() {
+            return Err(ServiceError::invalid_argument(
+                "Cluster is not configured for reading archived visibility records.",
+            ));
+        }
         Ok(())
     }
 

@@ -132,7 +132,9 @@ fn parse_host_id(id: &str) -> Result<Vec<u8>, ServiceError> {
 }
 
 impl AdminHandler {
-    pub fn database(&self) -> Arc<dyn Database> { self.parts.database.clone() }
+    pub fn database(&self) -> Arc<dyn Database> {
+        self.parts.database.clone()
+    }
 
     pub fn new(config: &Arc<Collection>, parts: Parts) -> Self {
         Self {

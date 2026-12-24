@@ -157,16 +157,37 @@ fn allocate(
 
 #[tonic::async_trait]
 impl OperatorService for Operator {
-    async fn list_clusters(&self, request: Request<ListClustersRequest>) -> Result<Response<ListClustersResponse>, Status> {
+    async fn list_clusters(
+        &self,
+        request: Request<ListClustersRequest>,
+    ) -> Result<Response<ListClustersResponse>, Status> {
         let request = request.into_inner();
-        let size = if request.page_size <= 0 { crate::admin_handler::LIST_CLUSTERS_PAGE_SIZE } else { request.page_size };
-        let (page, token) = self.database.clusters(size, request.next_page_token.into()).await?;
-        let clusters = page.into_iter().map(|c| ClusterMetadata {
-            cluster_name: c.cluster_name, cluster_id: c.cluster_id, address: c.cluster_address, http_address: c.http_address,
-            initial_failover_version: c.initial_failover_version, history_shard_count: c.history_shard_count,
-            is_connection_enabled: c.is_connection_enabled, is_replication_enabled: c.is_replication_enabled,
-        }).collect();
-        Ok(Response::new(ListClustersResponse { clusters, next_page_token: token.into() }))
+        let size = if request.page_size <= 0 {
+            crate::admin_handler::LIST_CLUSTERS_PAGE_SIZE
+        } else {
+            request.page_size
+        };
+        let (page, token) = self
+            .database
+            .clusters(size, request.next_page_token.into())
+            .await?;
+        let clusters = page
+            .into_iter()
+            .map(|c| ClusterMetadata {
+                cluster_name: c.cluster_name,
+                cluster_id: c.cluster_id,
+                address: c.cluster_address,
+                http_address: c.http_address,
+                initial_failover_version: c.initial_failover_version,
+                history_shard_count: c.history_shard_count,
+                is_connection_enabled: c.is_connection_enabled,
+                is_replication_enabled: c.is_replication_enabled,
+            })
+            .collect();
+        Ok(Response::new(ListClustersResponse {
+            clusters,
+            next_page_token: token.into(),
+        }))
     }
 
     async fn add_search_attributes(
