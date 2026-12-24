@@ -139,6 +139,10 @@ impl Cache {
         if key.workflow_id.is_empty() {
             return Err(Error::invalid_argument("WorkflowId is not set on request."));
         }
+        let archetype = match archetype {
+            temporal_persistence::types::UNSPECIFIED_ARCHETYPE_ID => temporal_persistence::types::workflow_archetype_id(),
+            id => id,
+        };
         let identity = (archetype, key);
         let entry = if let Some(entry) = self.entries.get(&identity) {
             entry
@@ -291,7 +295,25 @@ impl Lease {
         self.context = Context::default();
     }
 
-    pub async fn load(
+    /// Like Go LoadMutableState, persist a workflow task ended by failover
+    /// before returning control to the caller. The second begin must be clean.
+    pub async fn load_ready(mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Self> {
+        if self.load(shard.clone(), settings.clone()).await? == Start::FlushBeforeUse {
+            self = self.persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            ).await?;
+            if self.load(shard, settings).await? == Start::FlushBeforeUse {
+                return Err(Error::internal("workflow still requires a flush after failover"));
+            }
+        }
+        Ok(self)
+    }
+
+    async fn load(
         &mut self,
         shard: Arc<dyn ShardContext>,
         settings: Settings,
@@ -375,6 +397,16 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unspecified_archetype_locks_the_workflow() {
+        let cache = Cache::new(1, 2, Duration::HOUR);
+        let key = WorkflowKey::new("ns", "wf", "run");
+        let first = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
+        let second = cache.acquire(key, temporal_persistence::types::workflow_archetype_id(), Priority::High);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), second).await.is_err());
+        first.release().unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn expiration_never_splits_a_lock() {
