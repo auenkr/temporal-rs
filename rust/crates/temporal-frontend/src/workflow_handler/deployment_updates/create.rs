@@ -115,17 +115,31 @@ impl WorkflowHandler {
                     ) => {}
             Err(error) => return Err(error),
         }
-        self.check_deployment_count(context.clone(), &namespace).await?;
+        self.check_deployment_count(context.clone(), &namespace)
+            .await?;
         let identity = request.identity;
-        let args = deployment::CreateWorkerDeploymentArgs { identity: identity.clone(), request_id: request_id.clone() };
+        let args = deployment::CreateWorkerDeploymentArgs {
+            identity: identity.clone(),
+            request_id: request_id.clone(),
+        };
         let mut update = input("create-deployment", &args, identity);
         update.meta.get_or_insert_default().update_id = format!("_create_{request_id}");
-        let payloads = self.start_deployment_update(context, namespace, id, name, request_id, update).await?;
-        let result: deployment::CreateWorkerDeploymentResponse = value::to_message(value::first(Some(&payloads))).map_err(|e| Status::unknown(e.to_string()))?;
-        Ok(CreateWorkerDeploymentResponse { conflict_token: result.conflict_token })
+        let payloads = self
+            .start_deployment_update(context, namespace, id, name, request_id, update)
+            .await?;
+        let result: deployment::CreateWorkerDeploymentResponse =
+            value::to_message(value::first(Some(&payloads)))
+                .map_err(|e| Status::unknown(e.to_string()))?;
+        Ok(CreateWorkerDeploymentResponse {
+            conflict_token: result.conflict_token,
+        })
     }
 
-    pub(super) async fn check_deployment_count(&self, context: Context, namespace: &str) -> Result<(), Status> {
+    pub(super) async fn check_deployment_count(
+        &self,
+        context: Context,
+        namespace: &str,
+    ) -> Result<(), Status> {
         let count = self
             .count_workflow_executions(
                 context,
@@ -147,10 +161,26 @@ impl WorkflowHandler {
         Ok(())
     }
 
-    pub(super) async fn start_deployment_update(&self, context: Context, namespace: String, id: String, name: String, request_id: String, update: update::Request) -> Result<Payloads, Status> {
+    pub(super) async fn start_deployment_update(
+        &self,
+        context: Context,
+        namespace: String,
+        id: String,
+        name: String,
+        request_id: String,
+        update: update::Request,
+    ) -> Result<Payloads, Status> {
         let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{name}");
-        let identity = update.meta.as_ref().map(|m| m.identity.clone()).unwrap_or_default();
-        let operation = update.input.as_ref().map(|i| i.name.clone()).unwrap_or_default();
+        let identity = update
+            .meta
+            .as_ref()
+            .map(|m| m.identity.clone())
+            .unwrap_or_default();
+        let operation = update
+            .input
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
         let args = deployment::WorkerDeploymentWorkflowArgs {
             namespace_name: namespace.clone(),
             namespace_id: id.clone(),
@@ -158,7 +188,11 @@ impl WorkflowHandler {
             state: Some(deployment::WorkerDeploymentLocalState {
                 sync_batch_size: 25,
                 create_request_id: request_id.clone(),
-                last_modifier_identity: if operation == "create-deployment" { identity.clone() } else { String::new() },
+                last_modifier_identity: if operation == "create-deployment" {
+                    identity.clone()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             }),
         };

@@ -44,7 +44,8 @@ fn retryable(error: &ServiceError) -> bool {
 fn outcome(
     response: Option<UpdateWorkflowExecutionResponse>,
     target: Option<&str>,
-    operation: &str, routing: Option<&routing::Change>,
+    operation: &str,
+    routing: Option<&routing::Change>,
 ) -> Result<Payloads, ServiceError> {
     let response =
         response.ok_or_else(|| ServiceError::internal("failed to update deployment workflow"))?;
@@ -63,7 +64,11 @@ fn outcome(
         }
     };
     let creating_version = operation == "create-deployment-version";
-    if let Some(change) = routing && let Some(result) = change.failure(&failure) { return result; }
+    if let Some(change) = routing
+        && let Some(result) = change.failure(&failure)
+    {
+        return result;
+    }
     let compute = operation == "update-version-compute-config";
     if operation == "delete-version" {
         if let Some(FailureInfo::ApplicationFailureInfo(info)) = failure.failure_info.as_ref()
@@ -188,7 +193,12 @@ impl WorkflowHandler {
                     .history
                     .update_workflow_execution(context.call(request.clone()))
                     .await?;
-                outcome(response.into_inner().response, target, &operation, routing.as_ref())
+                outcome(
+                    response.into_inner().response,
+                    target,
+                    &operation,
+                    routing.as_ref(),
+                )
             },
         )
         .await
