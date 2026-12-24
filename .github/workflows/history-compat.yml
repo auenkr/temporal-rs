@@ -1,0 +1,56 @@
+# Runs random operations on the mutable state of the pinned Go server and replays them in Rust.
+name: History compatibility
+
+on:
+  push:
+    branches: [main, "worker/m6-*"]
+    paths:
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-chasm/**
+      - rust/crates/temporal-common/**
+      - rust/crates/temporal-history/**
+      - rust/crates/temporal-namespace/**
+      - rust/crates/temporal-persistence/**
+      - rust/crates/temporal-searchattribute/**
+      - rust/crates/temporal-worker-versioning/**
+      - .github/workflows/history-compat.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: history-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutable-state:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Build the reference program
+        run: rust/crates/temporal-history/reference/build.sh "$RUNNER_TEMP/historyref"
+
+      - name: Run operations in Go
+        run: |
+          echo "seed $GITHUB_RUN_ID"
+          "$RUNNER_TEMP/historyref" "$GITHUB_RUN_ID" 3000 "$RUNNER_TEMP/cases.jsonl"
+          ls -lh "$RUNNER_TEMP/cases.jsonl"
+
+      - name: Replay them in Rust
+        working-directory: rust
+        env:
+          HISTORY_REFERENCE: ${{ runner.temp }}/cases.jsonl
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --package temporal-history --test go_compat --locked -- --ignored --nocapture

@@ -53,7 +53,7 @@ fn size_of(message: &impl Message) -> i64 {
     message.encoded_len() as i64
 }
 
-fn stored_size(message: &Stored<impl Message + Default + Name>) -> i64 {
+fn stored_size(message: &Stored<impl Default + Name>) -> i64 {
     message.encoded_len() as i64
 }
 
