@@ -48,9 +48,7 @@ impl BusinessIdLimiters {
         let limiter = self.limiters.get(&key).unwrap_or_else(|| {
             let new = Arc::new(SimpleRateLimiter::new(rate, burst));
             // It fails only if the cache is full of entries in use, and this one has none.
-            self.limiters
-                .put_if_absent(key, new.clone())
-                .unwrap_or(new)
+            self.limiters.put_if_absent(key, new.clone()).unwrap_or(new)
         });
         if limiter.rate() != rate || limiter.burst() != burst {
             limiter.set_rate_burst(rate, burst);
@@ -82,7 +80,12 @@ mod tests {
 
     #[test]
     fn limits() {
-        let cases = [(0, 1.0, usize::MAX), (10, 1.0, 10), (1, 1.0, 1), (2, 3.0, 6)];
+        let cases = [
+            (0, 1.0, usize::MAX),
+            (10, 1.0, 10),
+            (1, 1.0, 1),
+            (2, 3.0, 6),
+        ];
         for (rate, ratio, expected) in cases {
             let config = config(rate, ratio);
             let limiters = BusinessIdLimiters::new(&config, Arc::new(RealTimeSource));
@@ -94,7 +97,12 @@ mod tests {
     fn independent_keys_and_new_settings() {
         let config_1 = config(1, 1.0);
         let limiters = BusinessIdLimiters::new(&config_1, Arc::new(RealTimeSource));
-        let keys = [("ns", "a", 1), ("ns", "b", 1), ("other", "a", 1), ("ns", "a", 2)];
+        let keys = [
+            ("ns", "a", 1),
+            ("ns", "b", 1),
+            ("other", "a", 1),
+            ("ns", "a", 2),
+        ];
         for (namespace, id, archetype) in keys {
             let limiter = limiters.get(&config_1, namespace, id, archetype);
             assert_eq!(allowed(limiter), 1);

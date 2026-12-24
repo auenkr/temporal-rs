@@ -65,8 +65,7 @@ impl ShardImpl {
             state.info.stolen_since_renew = 0;
 
             let now = self.services.time_source.now();
-            let too_early =
-                add(state.last_updated, config.shard_update_min_interval.get()) > now;
+            let too_early = add(state.last_updated, config.shard_update_min_interval.get()) > now;
             // 0 means that only the time counts.
             let min_tasks = usize::try_from(config.shard_update_min_tasks_completed.get());
             let enough_tasks = min_tasks.is_ok_and(|min| min > 0 && state.tasks_completed >= min);
@@ -93,7 +92,9 @@ impl ShardImpl {
             if let Some(category) = self.services.categories.get(*id) {
                 let size = queue.encoded_len() as i64;
                 let tags = [tags::task_category(category.name)];
-                defs::QUEUE_STATE_SIZE.with(metrics).record_with(size, &tags);
+                defs::QUEUE_STATE_SIZE
+                    .with(metrics)
+                    .record_with(size, &tags);
                 defs::QUEUE_STATE_SIZE_TOTAL
                     .with(metrics)
                     .record_with(size, &tags);
@@ -102,7 +103,10 @@ impl ShardImpl {
 
         // If the caller goes away here, the next update comes later. Nothing is lost.
         let _permit = self.acquire_io().await?;
-        let write = self.services.shard_manager.update_shard(&mut info, range_id);
+        let write = self
+            .services
+            .shard_manager
+            .update_shard(&mut info, range_id);
         if let Err(error) = self.shard_io(write).await {
             {
                 let mut state = self.state();
@@ -120,7 +124,10 @@ impl ShardImpl {
         reader: QueueReaderState,
     ) -> Result<()> {
         self.update_info(0, move |info| {
-            let queue = info.queue_states.entry(Category::REPLICATION.id).or_default();
+            let queue = info
+                .queue_states
+                .entry(Category::REPLICATION.id)
+                .or_default();
             queue.reader_states.insert(reader_id, reader);
         })
         .await
@@ -192,7 +199,11 @@ impl ShardImpl {
                     remote.acked.get(&shard).copied().unwrap_or((0, EPOCH))
                 });
                 let (task_id, time) = acked.min_by_key(|(task_id, _)| *task_id)?;
-                let time = if crate::time::is_zero(time) { EPOCH } else { time };
+                let time = if crate::time::is_zero(time) {
+                    EPOCH
+                } else {
+                    time
+                };
                 let status = ShardReplicationStatusPerCluster {
                     acked_task_id: task_id,
                     acked_task_visibility_time: Some(to_proto_timestamp(time)),
