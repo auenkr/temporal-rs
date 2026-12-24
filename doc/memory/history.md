@@ -1122,6 +1122,37 @@ status and version history.
 Scope is contiguous HistoryV2 batches on the active version. Unsupported frames
 stop the stream without acknowledging the failed batch. State-based replication,
 new runs, reset bases, divergent branches, partial batch overlaps, backfill,
-isolated lanes, unequal shard counts and a Rust outbound sender remain open.
+isolated lanes and unequal shard counts remain open.
 A blocked frame can delay later workflows on its shard. Namespace replication
 still needs the Go Worker.
+
+### Single-lane HistoryV2 sender
+
+Receiver verification at df86b3b9 passed all six namespace-smoke cases in
+51645226506. Both frontend stacks replicated a Go start to Rust before promotion
+and terminated that same execution on the promoted Rust owner at versions 2
+and 11 in the two physical directions.
+
+For the outbound path, sender runs Rust History on active with Go History on
+standby. sender-rust runs Rust History on both clusters. Both retain Go Workers
+for namespace replication. Rust History now reads history.enableTransitionHistory
+from namespace dynamic config. The event comparison opts out explicitly on both
+clusters. The normal default is true and state-based tasks are unsupported.
+
+The server reads committed replication queue tasks below the shard's exclusive
+high read watermark. On first connection it starts at that watermark, like Go.
+Reconnections use the peer's replication reader ID and saved inclusive minimum.
+The sender checks task range and version against the current branch and every
+event, forwarding original persisted blobs to preserve unknown fields.
+GetReplicationStatus reports the largest notified replication ID and timestamp
+with the immediate queue fallback before the first notification. The reader
+scope stores the next ID, while status reports that ID minus one. Shard writes
+are throttled, so repeated idle acknowledgements also update the checkpoint.
+Unsupported task kinds stop delivery before advancing through the task.
+
+The live comparisons check all four reader positions before the start and again
+after exact history and mutable-state equality. The new owner must terminate the
+original run after failover. The sender supports one lane and equal shard counts.
+Tiered sending, administrative backfill, replication queue cleanup, state-based
+tasks, reset branches, continue-as-new and activity-only sync remain unverified
+or unsupported. A stream failure can block other workflows on the same shard.
