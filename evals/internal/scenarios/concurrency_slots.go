@@ -90,17 +90,40 @@ func ConcurrencySlots(original string) Scenario {
 		if err := ReserveAndCommitSlot(ctx, id, key, slot, nil); err != nil {
 			return err
 		}
+		// A stale generation is retried inside the server. Timeout is a
+		// successful response with zero tokens, before the RPC deadline.
+		fullConn, err := slotClient()
+		if err != nil {
+			return err
+		}
+		fullCtx, stop := context.WithTimeout(ctx, 2*time.Second)
+		full, waitErr := fcpb.NewConcurrencyServiceClient(fullConn).Wait(fullCtx, &fcpb.ConcurrencyServiceWaitRequest{NamespaceId: id, Key: key})
+		stop()
+		fullConn.Close()
+		if waitErr != nil || full.GetGeneration() != 1 || full.GetWakeTokens() != 0 {
+			return fmt.Errorf("full limiter wait: %v, error %v", full, waitErr)
+		}
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
 		}
 		if err := CheckSlotAvailable(ctx, id, key, false); err != nil {
 			return fmt.Errorf("Go read of committed slot: %w", err)
 		}
+		goKey, goSlot := uuid.NewString(), uuid.NewString()
+		if err := ReserveAndCommitSlot(ctx, id, goKey, goSlot, nil); err != nil {
+			return fmt.Errorf("Go-created limiter: %w", err)
+		}
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
 		if err := CheckSlotAvailable(ctx, id, key, false); err != nil {
 			return fmt.Errorf("restored History read: %w", err)
+		}
+		if err := CheckSlotAvailable(ctx, id, goKey, false); err != nil {
+			return fmt.Errorf("read of Go-created limiter: %w", err)
+		}
+		if _, err := applySlots(ctx, &slotBatch{NamespaceId: id, Key: goKey, ReleaseSlots: []string{goSlot}}); err != nil {
+			return err
 		}
 		for range 2 {
 			if _, err := applySlots(ctx, &slotBatch{NamespaceId: id, Key: key, ReleaseSlots: []string{slot}}); err != nil {
