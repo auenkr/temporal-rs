@@ -14,6 +14,7 @@ import (
 
 	"github.com/dgryski/go-farm"
 	"github.com/google/uuid"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	historypb "go.temporal.io/api/history/v1"
 	persistencepb "go.temporal.io/server/api/persistence/v1"
@@ -498,11 +499,6 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 					return err
 				}
 				defer conn.Close()
-				if err := standby.frontend.Process.Signal(syscall.SIGSTOP); err != nil {
-					return err
-				}
-				defer standby.frontend.Process.Signal(syscall.SIGCONT)
-				time.AfterFunc(5*time.Second, func() { _ = standby.frontend.Process.Signal(syscall.SIGCONT) })
 				_, err = historyservice.NewHistoryServiceClient(conn).TerminateWorkflowExecution(local, &historyservice.TerminateWorkflowExecutionRequest{
 					NamespaceId: namespaceID,
 					TerminateRequest: &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover"},
@@ -737,19 +733,12 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
-	starter := previous.workflow
-	if os.Getenv("IMMEDIATE_FAILBACK") == "true" {
-		// Isolate History convergence from the independent Frontend start cache.
-		starter = target.workflow
+	if version == 2 {
+		return completeDuringPartition(ctx, previous, target, name, competing, prior)
 	}
-	execution, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
+	_, history, err := workflowSmokeFrom(ctx, target.workflow, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
-	}
-	if version == 2 {
-		*competing = execution
-		*prior = history
-		fmt.Printf("completed competing run %s\n", execution.RunId)
 	}
 	for _, event := range history.Events {
 		if event.Version != version {
@@ -838,6 +827,9 @@ func observeFailback(ctx context.Context, active, standby *restoreCluster, name,
 			}
 		}
 		if converged {
+			if proto.Equal(prior, observed[1][2]) {
+				return fmt.Errorf("expected higher-version conflict, original branch is still current")
+			}
 			if !proto.Equal(prior, observed[1][2]) {
 				if err := retainedCompletion(ctx, peers[1], ns, competing, prior, observed[1][2]); err != nil {
 					return err
@@ -905,5 +897,82 @@ func retainedCompletion(ctx context.Context, client historyservice.HistoryServic
 		return fmt.Errorf("retained completion history mismatch: %v", retained)
 	}
 	fmt.Println("verified retained five-event completion from original branch and winning history on both cells")
+	return nil
+}
+
+// Replicate through WorkflowTaskStarted on both implementations. Block only
+// the reverse Frontend stream before completing directly through History.
+func completeDuringPartition(ctx context.Context, previous, target *restoreCluster, name string, competing **commonpb.WorkflowExecution, prior **historypb.History) error {
+	ns, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	req := smokeStartRequest(name)
+	req.WorkflowId = shardOneWorkflow(ns.NamespaceInfo.Id)
+	started, err := target.workflow.StartWorkflowExecution(ctx, req)
+	if err != nil {
+		return err
+	}
+	execution := &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: started.RunId}
+	task, err := target.workflow.PollWorkflowTaskQueue(ctx, &wf.PollWorkflowTaskQueueRequest{
+		Namespace: name, TaskQueue: req.TaskQueue, Identity: req.Identity,
+	})
+	if err != nil || !proto.Equal(task.GetWorkflowExecution(), execution) {
+		return fmt.Errorf("poll competing task: %v", err)
+	}
+	read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: execution, MaximumPageSize: 100}
+	if err := awaitRestore(ctx, "shared version-2 prefix through task start", func(ctx context.Context) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		h, err := previous.workflow.GetWorkflowExecutionHistory(local, read)
+		if err != nil {
+			return err
+		}
+		if len(h.History.Events) != 3 || h.History.Events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED || h.History.Events[2].Version != 2 {
+			return fmt.Errorf("missing start: %v", h.History)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := historyservice.NewHistoryServiceClient(conn)
+	if err := target.frontend.Process.Signal(syscall.SIGSTOP); err != nil {
+		return err
+	}
+	time.AfterFunc(5*time.Second, func() { _ = target.frontend.Process.Signal(syscall.SIGCONT) })
+	_, err = client.RespondWorkflowTaskCompleted(ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
+		NamespaceId: ns.NamespaceInfo.Id,
+		CompleteRequest: &wf.RespondWorkflowTaskCompletedRequest{
+			Namespace: name, TaskToken: task.TaskToken, Identity: req.Identity,
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+						Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("retained completion")}}},
+					},
+				},
+			}},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	h, err := client.GetWorkflowExecutionHistory(ctx, &historyservice.GetWorkflowExecutionHistoryRequest{NamespaceId: ns.NamespaceInfo.Id, Request: read})
+	if err != nil {
+		return err
+	}
+	*prior = h.GetResponse().GetHistory()
+	if *prior == nil {
+		*prior = h.History
+	}
+	if len((*prior).GetEvents()) != 5 || (*prior).Events[4].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED {
+		return fmt.Errorf("missing original completion: %v", h)
+	}
+	*competing = execution
+	fmt.Printf("completed competing run %s under partition\n", execution.RunId)
 	return nil
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"context"
 	"fmt"
 	"time"
@@ -39,13 +38,6 @@ func smokeStartRequest(namespace string) *workflowservice.StartWorkflowExecution
 
 func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string, httpPort int) (*commonpb.WorkflowExecution, *historypb.History, error) {
 	req := smokeStartRequest(namespace)
-	if httpPort == 8243 && os.Getenv("IMMEDIATE_FAILBACK") == "true" {
-		ns, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: namespace})
-		if err != nil {
-			return nil, nil, err
-		}
-		req.WorkflowId = shardOneWorkflow(ns.NamespaceInfo.Id)
-	}
 	id, queue := req.WorkflowId, req.TaskQueue
 	// Let the Go peers learn the new namespace and the new frontend join
 	// membership. Keep the same request ID across transient startup failures.
