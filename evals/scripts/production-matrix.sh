@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Run from evals/ with a fresh database pair for each combination.
+set -euo pipefail
+services=(frontend history matching worker)
+registered=()
+unported=()
+manual=()
+for service in "${services[@]}"; do
+  if grep -Fxq "$service" "$RESULTS/registered.txt"; then
+    registered+=("$service")
+    implementation=rust
+  else
+    unported+=("$service")
+    implementation=go
+  fi
+  selection=${!service:-auto}
+  if [[ "$selection" != auto ]]; then implementation=$selection; fi
+  if [[ "$implementation" == rust ]]; then manual+=("$service"); fi
+done
+(IFS=,; echo "unported=${unported[*]}") >> "$GITHUB_OUTPUT"
+
+verify_processes() {
+  local label=$1 service expected binary
+  shift
+  echo "### $label" >> "$GITHUB_STEP_SUMMARY"
+  for service in "${services[@]}"; do
+    expected=go
+    binary=$GO_SERVER
+    if [[ " $* " == *" $service "* ]]; then
+      expected=rust
+      binary=$RUST_SERVER
+    fi
+    jq -er --arg service "$service" --arg impl "$expected" --arg exe "$(realpath "$binary")" '
+      .services[$service] | select(.impl == $impl and .pid > 0 and .executable == $exe)
+      | "- \($service) \(.impl) PID \(.pid) \(.executable)"
+    ' "$RESULTS/$label.json" >> "$GITHUB_STEP_SUMMARY"
+  done
+}
+
+run_candidate() {
+  local label=$1 service
+  shift
+  export DBNAME="temporal_$label" VISIBILITY_DBNAME="temporal_visibility_$label"
+  scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+  for service in "${services[@]}"; do export "${service^^}_IMPL=go"; done
+  for service in "$@"; do export "${service^^}_IMPL=rust"; done
+  ../bin/evals run -label "$label" -iterations "$ITERATIONS" \
+    -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs"
+  verify_processes "$label" "$@"
+  ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/$label.json" | tee -a "$GITHUB_STEP_SUMMARY"
+}
+
+verify_processes baseline
+if (( ${#registered[@]} == 0 )); then
+  echo 'No registered Rust services. Zero production swaps. Only Go baseline and negative checks apply.' | tee -a "$GITHUB_STEP_SUMMARY"
+else
+  [[ ! "$GO_SERVER" -ef "$RUST_SERVER" ]] || { echo "Go and Rust binaries are identical"; exit 1; }
+  for service in "${registered[@]}"; do run_candidate "rust_$service" "$service"; done
+  run_candidate rust_together "${registered[@]}"
+fi
+if [[ "${manual[*]}" != "${registered[*]}" ]]; then
+  run_candidate manual "${manual[@]}"
+fi

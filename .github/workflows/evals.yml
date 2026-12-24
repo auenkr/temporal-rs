@@ -8,19 +8,19 @@ on:
       frontend:
         description: Frontend implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       history:
         description: History implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       matching:
         description: Matching implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       worker:
         description: Worker implementation in the candidate run
         type: choice
-        options: [go, rust]
+        options: [auto, go, rust]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -37,7 +37,7 @@ concurrency:
 jobs:
   evals:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:17.5
@@ -95,7 +95,7 @@ jobs:
       - name: Install the schema
         run: |
           mkdir -p "$RESULTS"
-          for run in baseline candidate negative; do
+          for run in baseline negative; do
             evals/scripts/setup-postgres.sh "temporal_$run" "temporal_visibility_$run"
           done
       - name: Baseline (all services in Go)
@@ -106,30 +106,26 @@ jobs:
         run: >-
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
-      # Pushes run Go again, which shows how much the numbers vary between identical runs.
-      - name: Candidate
+      - name: Read production service registry
+        working-directory: rust
+        run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
+      - name: Compare individual and combined Rust swaps with the Go baseline
+        id: selection
         working-directory: evals
         env:
-          DBNAME: temporal_candidate
-          VISIBILITY_DBNAME: temporal_visibility_candidate
-          FRONTEND_IMPL: ${{ inputs.frontend || 'go' }}
-          HISTORY_IMPL: ${{ inputs.history || 'go' }}
-          MATCHING_IMPL: ${{ inputs.matching || 'go' }}
-          WORKER_IMPL: ${{ inputs.worker || 'go' }}
-        run: >-
-          ../bin/evals run -label candidate -iterations "$ITERATIONS"
-          -out "$RESULTS/candidate.json" -logs "$RESULTS/candidate-logs"
-      - name: Compare
-        if: ${{ !cancelled() && hashFiles('results/candidate.json') != '' }}
-        run: |
-          set -o pipefail
-          bin/evals compare "$RESULTS/baseline.json" "$RESULTS/candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          frontend: ${{ inputs.frontend || 'auto' }}
+          history: ${{ inputs.history || 'auto' }}
+          matching: ${{ inputs.matching || 'auto' }}
+          worker: ${{ inputs.worker || 'auto' }}
+        run: bash scripts/production-matrix.sh
       - name: Unported Rust services must fail the run
+        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
         working-directory: evals
         env:
           DBNAME: temporal_negative
           VISIBILITY_DBNAME: temporal_visibility_negative
-        run: ../bin/evals negative -out-dir "$RESULTS/negative"
+          UNPORTED: ${{ steps.selection.outputs.unported }}
+        run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
