@@ -134,6 +134,50 @@ struct OperationErrorDetails {
 }
 
 impl NexusFailure {
+    /// Decode an asynchronous completion. Older callers supply only the cause
+    /// and carry the operation state in the RPC instead of an OperationError.
+    pub fn completion_outcome(
+        failure: temporal_proto::temporal::api::nexus::v1::Failure,
+        state: String,
+    ) -> Result<(String, Failure), String> {
+        let original = Self::from_proto(failure)?;
+        if original.r#type() == OPERATION_ERROR {
+            Ok((
+                original.operation_state()?,
+                original.unwrapped().to_temporal()?,
+            ))
+        } else {
+            Ok((state, original.to_temporal()?))
+        }
+    }
+
+    fn from_proto(
+        failure: temporal_proto::temporal::api::nexus::v1::Failure,
+    ) -> Result<Self, String> {
+        let details = if failure.details.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice(&failure.details).map_err(|e| e.to_string())?)
+        };
+        let metadata = (!failure.metadata.is_empty()).then(|| {
+            failure
+                .metadata
+                .into_iter()
+                .map(|(k, v)| (k, Some(v)))
+                .collect()
+        });
+        Ok(Self {
+            message: failure.message,
+            stack_trace: failure.stack_trace,
+            metadata,
+            details,
+            cause: failure
+                .cause
+                .map(|cause| Self::from_proto(*cause).map(Box::new))
+                .transpose()?,
+        })
+    }
+
     /// Reads the body of a response, where `null` is an empty failure.
     pub fn from_json(body: &[u8]) -> Result<Self, String> {
         let failure: serde_json::Result<Option<Self>> = json::from_slice(body);

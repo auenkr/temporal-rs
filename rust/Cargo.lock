@@ -3539,6 +3539,7 @@ dependencies = [
  "temporal-dynamicconfig",
  "temporal-membership",
  "temporal-namespace",
+ "temporal-nexus",
  "temporal-persistence",
  "temporal-persistence-visibility-manager",
  "temporal-proto",
