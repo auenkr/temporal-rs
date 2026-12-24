@@ -1450,7 +1450,7 @@ async fn session_queues_are_drained_without_rate_limit() {
 async fn forwarded_polls_end_with_the_request() {
     let mut setup = Setup::new(child());
     let mut calls = answered_by_test(&mut setup);
-    let f = setup.build();
+    let f = setup.start().await;
     let request = call(None);
     let poll = f.start_poll(PollMetadata::default(), request.clone());
     let forwarded = recv(&mut calls).await;
