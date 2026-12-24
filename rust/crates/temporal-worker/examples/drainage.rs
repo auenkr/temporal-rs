@@ -41,6 +41,7 @@ async fn main() -> anyhow::Result<()> {
         frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?,
         batch_rps: 50.0,
         batch_concurrency: 5,
+        page_size: 1000,
         name: namespace.clone(),
         id: std::env::var("TEMPORAL_NAMESPACE_ID")?,
         metrics: temporal_common::metrics::Handler::noop(),

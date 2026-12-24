@@ -178,6 +178,15 @@ pub async fn run(
     // Offline replay needs the original queue name for scheduled activities.
     // Only live polling risks consuming work for an unported component.
     ensure!(!queue.is_empty() && !queue.starts_with("temporal-sys-"), "use an isolated queue");
+    run_registered(connection,namespace,queue,stop).await
+}
+
+pub(crate) async fn run_registered(
+    connection: Connection,
+    namespace: &str,
+    queue: &str,
+    stop: CancellationToken,
+) -> anyhow::Result<()> {
     let runtime = CoreRuntime::new_assume_tokio(Default::default())?;
     let worker = init_worker(&runtime, config(namespace, queue)?, connection)?;
     worker.validate().await?;

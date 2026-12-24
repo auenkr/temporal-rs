@@ -187,3 +187,20 @@ Stop joins the manager before the shared clients and registry shut down.
 The SQLite startup test uses a recording runtime to check real ownership
 of the system namespace. The CLI stays disabled until the global and shared
 queue components can handle every registered task.
+
+### Dedicated batch namespace CLI
+
+The worker-batch feature requires TEMPORAL_WORKER_BATCH_NAMESPACE and
+TEMPORAL_WORKER_FRONTEND_URL. Use only a dedicated batch namespace. No
+wildcards or system namespaces are registered. The regular server continues
+to reject worker startup. The default page size is 1000. For the recovery
+eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 14
+targets. The CLI identity contains the PID of the actual Rust server.
+
+TestWorkerCLI uses distinct clusters for the Go and Rust services with a Rust
+frontend and no SDK poller on the targets. It checks the worker executable,
+argument vector, activity heartbeat identity, initial and replacement
+workflow task identities, retried activity identity, completion memo,
+and one signal per target. Process loss is injected only after a nonempty
+page token is persisted. The replacement reuses the namespace, job and
+database. The original history is replayed through both SDKs.

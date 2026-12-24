@@ -32,6 +32,7 @@ pub struct NamespaceMatching {
     pub frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient<tonic::transport::Channel>,
     pub batch_rps: f64,
     pub batch_concurrency: usize,
+    pub page_size: i32,
     pub name: String,
     pub id: String,
     pub service: Arc<dyn MatchingService>,
@@ -138,7 +139,7 @@ impl VersionActivities {
     #[activity(name = "BatchActivityWithProtobuf")]
     async fn batch_activity(self: Arc<Self>, ctx: ActivityContext, input: RawValue) -> Result<crate::batch::Progress, ActivityError> {
         let deps = &self.matching;
-        crate::batch::execute(ctx, decode(input)?, &deps.name, &deps.id, &deps.frontend, deps.batch_rps, deps.batch_concurrency).await
+        crate::batch::execute(ctx, decode(input)?, &deps.name, &deps.id, &deps.frontend, deps.batch_rps, deps.batch_concurrency, deps.page_size).await
     }
 
     #[activity(name = "CheckIfTaskQueuesHavePollers")]
@@ -189,6 +190,10 @@ pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str, matching:
         !queue.starts_with("temporal-sys-") && !queue.is_empty(),
         "use an isolated queue"
     );
+    activity_worker(runtime,client,queue,matching)
+}
+
+fn activity_worker(runtime: &Runtime,client:Client,queue:&str,matching:NamespaceMatching)->anyhow::Result<Worker> {
     let options = WorkerOptions::new(queue)
         .register_activities(VersionActivities {
             client: client.clone(),
@@ -196,6 +201,67 @@ pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str, matching:
         })
         .build();
     Ok(Worker::new(runtime, client, options)?)
+}
+
+pub struct BatchRuntime {
+    pub namespace: String,
+    pub frontend: String,
+    pub page_size: i32,
+    pub matching: Arc<dyn MatchingService>,
+    pub config: Arc<temporal_dynamicconfig::Collection>,
+    pub metrics: temporal_common::metrics::Handler,
+}
+
+use crate::{per_namespace::WorkerPlan, runtime::{NamespaceRuntime, RuntimeError}};
+use temporal_dynamicconfig::keys;
+use temporal_namespace::Namespace;
+use tokio_util::sync::CancellationToken;
+
+#[async_trait::async_trait]
+impl NamespaceRuntime for BatchRuntime {
+    fn components(&self, ns:&Namespace)->Vec<&'static str>{
+        if ns.name()==self.namespace && keys::ENABLE_BATCHER_NAMESPACE.get(&self.config).value(ns.name()){
+            vec!["batcher"]
+        } else {
+            vec![]
+        }
+    }
+
+    async fn run(&self,ns:Arc<Namespace>,components:Vec<&'static str>,plan:WorkerPlan,stop:CancellationToken)->Result<(),RuntimeError>{
+        if ns.name()!=self.namespace || plan.namespace!=self.namespace || components!=["batcher"] {
+            return Err(RuntimeError::Fatal("batch worker namespace mismatch".into()));
+        }
+        self.serve(ns.id().to_owned(),plan,stop).await.map_err(|e|RuntimeError::Start(e.to_string()))
+    }
+}
+
+impl BatchRuntime {
+    async fn serve(&self,id:String,plan:WorkerPlan,stop:CancellationToken)->anyhow::Result<()> {
+        use temporalio_client::{ConnectionOptions,Connection,Url,ClientOptions};
+        use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
+        let runtime = Runtime::from_current_tokio(Default::default())?;
+        let url = Url::parse(&self.frontend)?;
+        let options = ConnectionOptions::new(url).identity(plan.options.identity.clone()).build();
+        let connection = Connection::connect(options).await?;
+        let client = Client::new(connection.clone(),ClientOptions::new(self.namespace.clone()).build())?;
+        let deps = NamespaceMatching {
+            frontend:WorkflowServiceClient::connect(self.frontend.clone()).await?,
+            batch_rps:keys::BATCHER_RPS.get(&self.config).value(&self.namespace) as f64,
+            batch_concurrency:usize::try_from(keys::BATCHER_CONCURRENCY.get(&self.config).value(&self.namespace))?,
+            page_size:self.page_size,
+            id,name:self.namespace.clone(),metrics:self.metrics.clone(),service:self.matching.clone(),
+        };
+        let activities = activity_worker(&runtime,client,plan.task_queue,deps)?;
+        let child=stop.child_token();
+        let _cancel=child.clone().drop_guard();
+        let workflow = crate::reservation::run_registered(connection,&self.namespace,plan.task_queue,child.clone());
+        let activity = async {
+            activities.run_until(child.cancelled()).await?;
+            Ok::<_,anyhow::Error>(())
+        };
+        tokio::try_join!(workflow,activity)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

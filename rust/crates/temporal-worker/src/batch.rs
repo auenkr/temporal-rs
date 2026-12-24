@@ -175,6 +175,7 @@ pub async fn execute(
     frontend: &WorkflowServiceClient<Channel>,
     max_rps: f64,
     default_concurrency: usize,
+    page_size: i32,
 ) -> Result<Progress, ActivityError> {
     if input.admin_request.is_some() {
         return Err(reject("admin batches require the system namespace worker"));
@@ -229,7 +230,7 @@ pub async fn execute(
     } else {
         let mut visibility = frontend.clone();
         let page = visibility.list_workflow_executions(api::ListWorkflowExecutionsRequest {
-            namespace:namespace.into(), query:query.clone(), page_size:1000,
+            namespace:namespace.into(), query:query.clone(), page_size,
             next_page_token: STANDARD.decode(progress.page_token.as_deref().unwrap_or_default())?.into(),
         });
         tokio::pin!(page);

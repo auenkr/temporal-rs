@@ -15,6 +15,30 @@ use crate::startup::{Listener, Service, Shared};
 
 pub const HEALTH_SERVICE: &str = "temporal.api.workflowservice.v1.WorkerService";
 
+/// Opt in for an isolated namespace dedicated to batch workflows. No wildcard
+/// registration is safe while other per-namespace components are incomplete.
+#[cfg(feature = "worker-batch")]
+pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    let namespace = std::env::var("TEMPORAL_WORKER_BATCH_NAMESPACE").map_err(|e|e.to_string())?;
+    if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
+        return Err("expected a dedicated non-system batch namespace".into());
+    }
+    let page_size = std::env::var("TEMPORAL_WORKER_BATCH_PAGE_SIZE").ok()
+        .map(|v|v.parse::<i32>()).transpose().map_err(|e|e.to_string())?.unwrap_or(1000);
+    if !(1..=1000).contains(&page_size) {
+        return Err("batch page size must be between 1 and 1000".into());
+    }
+    let runtime = temporal_worker::sdk::BatchRuntime {
+        namespace,
+        page_size,
+        frontend: std::env::var("TEMPORAL_WORKER_FRONTEND_URL").map_err(|e|e.to_string())?,
+        matching: shared.matching().map_err(|e|e.to_string())?,
+        metrics: shared.metrics.clone(),
+        config: shared.dynamic_config.clone(),
+    };
+    namespace_service(shared, format!("rust-worker-{}", std::process::id()), Arc::new(runtime)).await
+}
+
 struct Worker {
     shared: Shared,
     manager: Arc<NamespaceManager>,
