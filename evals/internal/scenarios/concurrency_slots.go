@@ -122,7 +122,7 @@ func ConcurrencySlots(original string) Scenario {
 		if err := CheckSlotAvailable(ctx, id, goKey, false); err != nil {
 			return fmt.Errorf("read of Go-created limiter: %w", err)
 		}
-		if _, err := applySlots(ctx, &slotBatch{NamespaceId: id, Key: goKey, ReleaseSlots: []string{goSlot}}); err != nil {
+		if err := waitForReleasedSlot(ctx, id, goKey, goSlot); err != nil {
 			return err
 		}
 		for range 2 {
@@ -146,4 +146,47 @@ func ConcurrencySlots(original string) Scenario {
 		}
 		return CheckSlotAvailable(ctx, id, key, true)
 	}}
+}
+
+// Exercise both immediate and staged wakeups. Neither waiter consumes the
+// slot, so even the lower priority must eventually observe it as available.
+func waitForReleasedSlot(ctx context.Context, id, key, slot string) error {
+	conn, err := slotClient()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := fcpb.NewConcurrencyServiceClient(conn)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	results := make(chan error, 2)
+	for _, priority := range []int64{1, 100} {
+		go func() {
+			res, err := client.Wait(ctx, &fcpb.ConcurrencyServiceWaitRequest{
+				NamespaceId: id, Key: key, Generation: 1, WakePriority: priority,
+			})
+			if err == nil && (res.WakeTokens != 1 || res.Generation != 1) {
+				err = fmt.Errorf("unexpected wake at priority %d: %v", priority, res)
+			}
+			results <- err
+		}()
+	}
+	// Give both long polls time to register. Correctness is independent of
+	// registration order, including a late waiter after the release.
+	select {
+	case err := <-results:
+		return fmt.Errorf("wait returned while slot committed: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if _, err := client.Batch(ctx, &slotBatch{NamespaceId: id, Key: key, ReleaseSlots: []string{slot}}); err != nil {
+		return err
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			return err
+		}
+	}
+	return nil
 }

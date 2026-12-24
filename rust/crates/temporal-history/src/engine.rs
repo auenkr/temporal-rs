@@ -39,6 +39,7 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    pub(crate) limiter_waiters: crate::handler::concurrency::Registry,
     shard: Weak<dyn ShardContext>,
     cache: Cache,
     dynamic: Arc<temporal_dynamicconfig::Collection>,
@@ -78,6 +79,7 @@ impl WorkflowApi {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            limiter_waiters: Default::default(),
             cache,
             dynamic,
             settings: Box::new(settings),

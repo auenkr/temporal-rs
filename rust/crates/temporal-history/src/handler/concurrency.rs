@@ -1,7 +1,6 @@
 //! History's internal CHASM concurrency RPCs.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use temporal_chasm::concurrency;
 use temporal_dynamicconfig::keys::flow_control;
@@ -27,12 +26,11 @@ struct Waiters {
 
 pub struct Handler {
     history: Arc<HistoryHandler>,
-    waiters: Arc<Groups>,
     batches: KeyedBatcher<Key, Batch, Result<BatchResponse, Status>>,
 }
 
 struct Registration<'a> {
-    handler: &'a Handler,
+    handler: &'a Registry,
     key: Key,
     priority: i64,
     tokens: i64,
@@ -74,24 +72,26 @@ impl Handler {
             idle_time: config.idle_time.to_std(),
             clear_interval: config.clear_interval.to_std(),
         };
-        let waiters = Arc::new(Mutex::default());
         let service = history.clone();
-        let groups = waiters.clone();
         let batches = KeyedBatcher::new(
             move |key, items| {
                 let service = service.clone();
-                let groups = groups.clone();
-                async move { process(&service, &groups, key, items).await }
+                async move { process(&service, key, items).await }
             },
             options,
         );
         Self {
             history,
-            waiters,
             batches,
         }
     }
 
+}
+
+#[derive(Default)]
+pub(crate) struct Registry { waiters: Groups }
+
+impl Registry {
     fn register(&self, input: &Wait) -> Registration<'_> {
         let key = (input.namespace_id.clone(), input.key.clone());
         let priority = input.wake_priority.max(1);
@@ -108,16 +108,6 @@ impl Handler {
         }
     }
 
-    fn eligible(&self, waiter: &Registration<'_>, free: i32, stage: i32) -> bool {
-        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        let group = &waiters[&waiter.key];
-        let higher: i64 = group
-            .priorities
-            .range(..waiter.priority)
-            .map(|(_, count)| count)
-            .sum();
-        higher < (i64::from(free.min(1_000_000)) << stage)
-    }
 }
 
 type Groups = Mutex<HashMap<Key, Waiters>>;
@@ -126,7 +116,6 @@ type Groups = Mutex<HashMap<Key, Waiters>>;
 /// separately, while all callers observe the same final generation and hint.
 async fn process(
     history: &HistoryHandler,
-    groups: &Groups,
     key: Key,
     items: Vec<Batch>,
 ) -> Vec<Result<BatchResponse, Status>> {
@@ -171,9 +160,6 @@ async fn process(
         Ok(response) => response,
         Err(error) => return vec![Err(error); counts.len()],
     };
-    if let Some(group) = groups.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-        group.changed.send_replace(());
-    }
     let mut reserved = response.reserve_success.into_iter();
     let mut committed = response.commit_success.into_iter();
     counts
@@ -204,7 +190,6 @@ impl ConcurrencyService for Handler {
     async fn wait(&self, request: Request<Wait>) -> Result<Response<WaitResponse>, Status> {
         let config = &self.history.dynamic_config;
         let options = flow_control::WAIT_LONG_POLL.get(config).get();
-        let wake = flow_control::STAGED_WAKE.get(config).get();
         let now = chrono::Utc::now();
         let mut timeout = options.timeout.to_std();
         if let Some(deadline) = query_deadline::deadline(request.metadata(), now) {
@@ -212,18 +197,11 @@ impl ConcurrencyService for Handler {
         }
         let input = request.into_inner();
         let mut generation = input.generation;
-        let mut waiter = self.register(&input);
         let poll = async {
-            let mut stage = 0;
+            let engine = self.history.engine(&input.namespace_id, &input.key).await.map_err(|e| self.history.status(e))?;
+            let api = engine.workflows().ok_or_else(|| Status::unavailable("History engine unavailable"))?;
+            let mut waiter = api.limiter_waiters.register(&input);
             loop {
-                let engine = self
-                    .history
-                    .engine(&input.namespace_id, &input.key)
-                    .await
-                    .map_err(|e| self.history.status(e))?;
-                let api = engine
-                    .workflows()
-                    .ok_or_else(|| Status::unavailable("History engine unavailable"))?;
                 let (state, seconds) = api
                     .read_limiter(&input.namespace_id, &input.key)
                     .await
@@ -231,25 +209,13 @@ impl ConcurrencyService for Handler {
                 generation = generation.max(state.generation);
                 let free =
                     concurrency::poll(&state, seconds, generation, waiter.priority, i32::MAX);
-                if let Some(tokens) = free
-                    && (tokens == 0
-                        || stage >= wake.max_stage.min(10)
-                        || self.eligible(&waiter, tokens, stage))
-                {
+                if let Some(tokens) = free {
                     return Ok(Response::new(WaitResponse {
                         generation,
                         wake_tokens: tokens.min(input.requested_wake_tokens.max(1)),
                     }));
                 }
-                let delay = if free.is_some() {
-                    wake.interval.to_std()
-                } else {
-                    Duration::from_secs(60)
-                };
-                tokio::select! {
-                    _ = waiter.changes.changed() => stage = 0,
-                    _ = tokio::time::sleep(delay) => stage += 1,
-                }
+                waiter.changes.changed().await.map_err(|_| Status::unavailable("shard closed"))?;
             }
         };
         match tokio::time::timeout(timeout, poll).await {
@@ -258,6 +224,20 @@ impl ConcurrencyService for Handler {
                 generation,
                 wake_tokens: 0,
             })),
+        }
+    }
+}
+
+impl Registry {
+    pub(crate) fn priorities(&self, namespace: &str, key: &str) -> BTreeMap<i64,i64> {
+        let groups = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        groups.get(&(namespace.to_owned(), key.to_owned())).map(|w| w.priorities.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn notify(&self, namespace: &str, key: &str) {
+        let groups = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = groups.get(&(namespace.to_owned(), key.to_owned())) {
+            group.changed.send_replace(());
         }
     }
 }

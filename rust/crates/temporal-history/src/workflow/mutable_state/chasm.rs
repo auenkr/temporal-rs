@@ -68,6 +68,13 @@ use temporal_chasm::concurrency;
 use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::ConcurrencyState;
 
 impl MutableState {
+    pub(super) fn root_archetype(&self) -> u32 {
+        self.chasm_nodes.get("").and_then(|root| match &root.metadata.attributes {
+            Some(Attributes::ComponentAttributes(attrs)) => Some(attrs.type_id),
+            _ => None,
+        }).unwrap_or_else(workflow_archetype_id)
+    }
+
     pub(crate) fn limiter(&self) -> Result<Stored<ConcurrencyState>> {
         let root = self
             .chasm_nodes
@@ -86,7 +93,7 @@ impl MutableState {
         Ok(Stored::from_blob(blob)?)
     }
 
-    pub(crate) fn store_limiter(&mut self, state: &Stored<ConcurrencyState>) -> Result<()> {
+    pub(crate) fn store_limiter(&mut self, state: &Stored<ConcurrencyState>, next: Option<Time>) -> Result<()> {
         let version = VersionedTransition {
             namespace_failover_version: self.current_version(),
             transition_count: self.next_transition_count(),
@@ -107,8 +114,38 @@ impl MutableState {
             });
         root.metadata.last_update_versioned_transition = Some(version);
         root.data = Some(state.to_blob()?);
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("limiter root must be a component"));
+        };
+        if attrs.pure_tasks.iter().any(|task| task.type_id != concurrency::wake_task_id()) {
+            return Err(Error::NotPorted("unknown limiter timer"));
+        }
+        if state.wake_all || concurrency::available(state) == 0 || next.is_some() {
+            attrs.pure_tasks.clear();
+        }
+        if let Some(due) = next {
+            attrs.pure_tasks.push(temporal_proto::temporal::server::api::persistence::v1::chasm_component_attributes::Task {
+                type_id: concurrency::wake_task_id(),
+                versioned_transition: Some(version),
+                versioned_transition_offset: 1,
+                scheduled_time: Some(to_proto_timestamp(due)),
+                physical_task_status: 1,
+                data: Some(DataBlob::proto3(Vec::new()).into()),
+                ..Default::default()
+            });
+            self.add_task(self.new_task(due, crate::tasks::TaskKind::ChasmPure { archetype_id: concurrency::archetype() }));
+        }
         self.chasm_updates.insert(String::new());
         self.update_state_status(State::Running, Status::Running)?;
         Ok(())
+    }
+}
+
+impl MutableState {
+    pub(crate) fn limiter_timer(&self) -> Option<Time> {
+        let root = self.chasm_nodes.get("")?;
+        let Attributes::ComponentAttributes(attrs) = root.metadata.attributes.as_ref()? else { return None };
+        attrs.pure_tasks.iter().find(|t| t.type_id == concurrency::wake_task_id())
+            .and_then(|t| t.scheduled_time.as_ref()).map(|at| from_proto_timestamp(Some(at)))
     }
 }

@@ -97,8 +97,12 @@ impl WorkflowApi {
             state.limiter()?
         };
         let timeout = flow_control::RESERVE_TIMEOUT.get(&self.dynamic).get();
+        let before = concurrency::available(&limiter);
         let response = concurrency::apply(&mut limiter, request, state.now(), timeout);
-        state.store_limiter(&limiter)?;
+        let next = if response.available_slots_hint > before {
+            self.wake_limiter(&mut limiter, state)
+        } else { None };
+        state.store_limiter(&limiter, next)?;
         lease
             .persist(
                 shard.as_ref(),
@@ -110,6 +114,7 @@ impl WorkflowApi {
             .await?
             .release()?;
         pointer.release()?;
+        self.limiter_waiters.notify(&request.namespace_id, &request.key);
         Ok(response)
     }
 
@@ -124,5 +129,45 @@ impl WorkflowApi {
         lease.release()?;
         pointer.release()?;
         Ok(result)
+    }
+}
+
+impl WorkflowApi {
+    fn wake_limiter(&self, limiter: &mut ConcurrencyState, state: &MutableState) -> Option<crate::time::Time> {
+        let key = state.workflow_key();
+        let options = flow_control::STAGED_WAKE.get(&self.dynamic).get();
+        let priorities = self.limiter_waiters.priorities(&key.namespace_id, &key.workflow_id);
+        concurrency::wake(limiter, options.max_stage, priorities)
+            .then(|| crate::time::add(state.now(), options.interval))
+    }
+
+    pub async fn process_chasm_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+        if !matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == archetype()) {
+            return self.process_callback_backoff(task).await;
+        }
+        let key = &task.workflow_key;
+        let shard = self.shard()?;
+        let (pointer, mut lease, write) = self.lock_limiter(&key.namespace_id, &key.workflow_id, false).await?;
+        let state = lease.state().expect("loaded limiter");
+        let Some(due) = state.limiter_timer().filter(|due| {
+            key.run_id == state.execution_state().run_id && due.timestamp_millis() == task.visibility_time.timestamp_millis()
+        }) else {
+            lease.release()?;
+            return pointer.release();
+        };
+        let now = state.now();
+        if now < due {
+            return Err(Error::unavailable("limiter wake timer not due"));
+        }
+        let mut limiter = state.limiter()?;
+        let next = if !limiter.wake_all && concurrency::available(&limiter) > 0 {
+            concurrency::advance_stage(&mut limiter, now);
+            self.wake_limiter(&mut limiter, state)
+        } else { None };
+        state.store_limiter(&limiter, next)?;
+        lease.persist(shard.as_ref(), write, TransactionPolicy::Active, None, WriteEffects::default()).await?.release()?;
+        pointer.release()?;
+        self.limiter_waiters.notify(&key.namespace_id, &key.workflow_id);
+        Ok(())
     }
 }
