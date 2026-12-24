@@ -37,7 +37,7 @@ concurrency:
 jobs:
   evals:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:17.5
@@ -95,7 +95,7 @@ jobs:
       - name: Install the schema
         run: |
           mkdir -p "$RESULTS"
-          for run in baseline candidate negative; do
+          for run in baseline negative; do
             evals/scripts/setup-postgres.sh "temporal_$run" "temporal_visibility_$run"
           done
       - name: Baseline (all services in Go)
@@ -106,48 +106,18 @@ jobs:
         run: >-
           ../bin/evals run -label baseline -iterations "$ITERATIONS"
           -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
-      - name: Select registered Rust services and identify unported services
-        id: selection
+      - name: Read production service registry
         working-directory: rust
+        run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
+      - name: Compare individual and combined Rust swaps with the Go baseline
+        id: selection
+        working-directory: evals
         env:
           frontend: ${{ inputs.frontend || 'auto' }}
           history: ${{ inputs.history || 'auto' }}
           matching: ${{ inputs.matching || 'auto' }}
           worker: ${{ inputs.worker || 'auto' }}
-        run: |
-          registered=$(cargo run --quiet --release --locked -p temporal-server --example implemented_services)
-          unported=()
-          for service in frontend history matching worker; do
-            selected=${!service}
-            if grep -Fxq "$service" <<<"$registered"; then
-              default=rust
-            else
-              default=go
-              unported+=("$service")
-            fi
-            if [[ "$selected" == auto ]]; then selected=$default; fi
-            echo "$service=$selected" >> "$GITHUB_OUTPUT"
-            echo "- $service uses $selected" >> "$GITHUB_STEP_SUMMARY"
-          done
-          IFS=,
-          echo "unported=${unported[*]}" >> "$GITHUB_OUTPUT"
-      - name: Candidate
-        working-directory: evals
-        env:
-          DBNAME: temporal_candidate
-          VISIBILITY_DBNAME: temporal_visibility_candidate
-          FRONTEND_IMPL: ${{ steps.selection.outputs.frontend }}
-          HISTORY_IMPL: ${{ steps.selection.outputs.history }}
-          MATCHING_IMPL: ${{ steps.selection.outputs.matching }}
-          WORKER_IMPL: ${{ steps.selection.outputs.worker }}
-        run: >-
-          ../bin/evals run -label candidate -iterations "$ITERATIONS"
-          -out "$RESULTS/candidate.json" -logs "$RESULTS/candidate-logs"
-      - name: Compare
-        if: ${{ !cancelled() && hashFiles('results/candidate.json') != '' }}
-        run: |
-          set -o pipefail
-          bin/evals compare "$RESULTS/baseline.json" "$RESULTS/candidate.json" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/production-matrix.sh
       - name: Unported Rust services must fail the run
         if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
         working-directory: evals

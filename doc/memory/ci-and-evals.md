@@ -143,3 +143,10 @@ Rust overrides are available on manual dispatch. The negative run always
 checks exactly the unregistered services. With an empty registry the positive
 candidate is all Go. A separate fixture running a subset of frontend RPCs
 does not count as a production implementation or change this selection.
+
+Each registered service is exercised alone with Go peers and again in the
+combined run. Manual overrides add a run when the selection differs. Each run
+has its own schema. The Linux harness checks /proc/PID/exe with os.SameFile
+after readiness and records executable and PID. The workflow verifies those
+records against the expected binaries. An empty registry explicitly reports
+zero production swaps and skips the combined candidate.
