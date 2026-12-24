@@ -9,8 +9,8 @@ use temporal_membership::ServiceName;
 
 use crate::startup::{Service, Services, Shared};
 
-/// Services that have a Rust implementation. Extended as milestones M4 to M7 land.
-pub const IMPLEMENTED: &[ServiceName] = &[ServiceName::Matching];
+/// Production entry points. Registration does not imply full API parity.
+pub const IMPLEMENTED: &[ServiceName] = &[ServiceName::Frontend, ServiceName::Matching];
 
 /// Creates the services in [`IMPLEMENTED`].
 pub struct Implementations;
@@ -18,6 +18,9 @@ pub struct Implementations;
 #[async_trait]
 impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        if shared.name == ServiceName::Frontend {
+            return frontend::build(shared).await;
+        }
         if shared.name == ServiceName::Matching {
             return matching::build(shared).await;
         }

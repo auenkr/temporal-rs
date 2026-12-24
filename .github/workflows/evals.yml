@@ -70,6 +70,11 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Inventory public frontend dispatch
+        run: |
+          mkdir -p "$RESULTS"
+          python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
+        shell: bash
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod

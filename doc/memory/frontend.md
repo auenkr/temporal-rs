@@ -235,10 +235,10 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
 | UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
 | PollWorkflowExecutionUpdate | yes |  |
-| StartBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
-| StopBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
-| DescribeBatchOperation | no | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
-| ListBatchOperations | no | GET `/namespaces/{namespace}/batch-operations` |
+| StartBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
+| StopBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
+| DescribeBatchOperation | partial | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
+| ListBatchOperations | partial | GET `/namespaces/{namespace}/batch-operations` |
 | PollNexusTaskQueue | yes |  |
 | RespondNexusTaskCompleted | yes |  |
 | RespondNexusTaskFailed | yes |  |
@@ -325,7 +325,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | AddSearchAttributes | no |
 | RemoveSearchAttributes | no |
 | GetSearchAttributes | no |
-| DescribeCluster | no |
+| DescribeCluster | partial |
 | ListClusters | no |
 | ListClusterMembers | no |
 | AddOrUpdateRemoteCluster | no |
@@ -388,3 +388,101 @@ then returns to Go. The example uses the server startup, auth chain and SQL
 namespace handler. Only local namespace operations are exposed. The fixture
 checks all four health services during the Rust phase and Go AdminService
 membership before and after it. It does not establish full frontend support.
+
+### Workflow round trip
+
+On worker/m5-workflow the frontend fixture uses WorkflowHandler, with M1
+ClientFactory history and matching clients, SQL visibility, and the namespace
+registry for queue routing and search attributes. The harness creates an
+isolated normal task queue, starts a workflow, polls with a deadline, sends a
+completion command using the returned token, and reads all five expected
+events. After the Go frontend replaces Rust, the harness compares both complete
+histories using proto.Equal. The same Go history, matching and worker processes
+stay up throughout. CHASM worker state, remote clusters and archival are outside
+the fixture.
+
+### Production CLI coverage
+
+The public frontend is registered for single-cluster SQL gRPC use. Registration
+selects the Rust server in production evals and does not assert interchangeability.
+The workflow table describes handler implementations. A handler marked yes can
+still require a backend that is unavailable in this binary.
+
+- AdminService exposes DescribeCluster through the same authorization chain,
+  using the live membership monitor and persisted cluster metadata. Other
+  admin methods use generated UNIMPLEMENTED defaults. OperatorService,
+  reflection, HTTP and internal-frontend are not registered.
+- Global namespace replication is rejected at startup. Archive destinations
+  have no provider, and archived history cannot be read. CHASM worker state
+  calls, including the heartbeat path, have no backend.
+- UpdateNamespace, schedules, worker deployment administration and other
+  workflow rows marked no remain unimplemented. The fixture is retained for
+  its Go → Rust → Go checks independently of production evals.
+
+The namespace swap fixture starts the Go worker against Go first. Production
+eval 51505778029 instead cold-started the Go SDK against Rust and hit
+RST_STREAM PROTOCOL_ERROR. Go's membership resolver URL has no path, so
+grpc-go uses an empty :authority. The h2 parser rejects this before tonic can
+dispatch GetSystemInfo. The production branch tests a scoped local h2 patch
+without changing peer configuration or Go code.
+
+### Cold startup evidence
+
+Run 51507861093 compared raw HPACK headers on Go and Rust. Both accepted
+ordinary and empty authorities. Rust rejected malformed, repeated, ambiguous
+Host and non-gRPC empty cases with PROTOCOL_ERROR. On a cold start with the
+Go worker, run 51507860660 logged an empty decoded gRPC authority and the
+upstream rejection reason "empty string". The request then reached tonic
+and exposed the need to accept gzip on the gRPC services. The Go peer
+configuration is unchanged. The h2 override is experimental.
+
+The production path exposes Health Check/Watch, WorkflowService handlers
+listed above, and AdminService DescribeCluster. Registered handlers forward
+workflow start, poll, completion and history reads to the shared history
+and matching clients. Run 51504179892 exercised these methods through the
+fixture, including a Go read of the same five events after the swap. This
+does not verify every endpoint or establish production cold-start parity.
+
+Run 51510467275 verified cold startup of the public Rust server with Go peers.
+13/14 core scenarios passed. RestartWorker failed on StartBatchOperation.
+The follow-up f7c400d adds all four workflow batch methods. The methods use
+the public authorization chain and the namespace batch feature flag. Start
+checks selector exclusivity, per-namespace execution and concurrency limits,
+standalone operation gates, reset and activity options. Explicit lists use
+the input as durable storage and optionally include a complete memo copy.
+Stop requires a matching workflow type, queue, division and pinned run ID.
+The Go worker still executes these jobs. Standalone activity and Nexus
+operations need downstream APIs that this frontend does not yet provide.
+
+The restart_worker eval stops the service, rejects stopping an ordinary
+workflow, inspects and stops an explicit job, then queues a visibility-based
+signal. It requires zero signal events while offline. After restart it checks
+the workflow result, two activity completions and the query job's counts.
+
+### Dispatch inventory
+
+Evals runs `python3 evals/scripts/frontend-inventory.py` and uploads
+`frontend-rpcs.tsv`. It compares the pinned Workflow and Operator API
+declarations and Go's Admin proto with production routes, the handler
+macro and explicit trait methods. A handler can still lack a backend or
+reject a variant. A tonic-default method returns UNIMPLEMENTED. An
+unregistered service has no route. The script does not infer implementation
+from generated interceptor methods.
+
+At f7c400d the totals were Workflow 70 of 123, Admin 1 of 52, Operator
+unregistered (15 methods). Missing groups include namespace updates,
+archived listing, schedules, deployments, workflow rules, standalone
+activities and standalone Nexus operations. Only DescribeCluster is
+explicit on Admin. See the per-method tables above for details.
+
+### Production frontend integration on fde652f
+
+Evals 51515064957 verified f7c400d against Go peers, including the offline
+explicit job and the completed signal job after restart. All 14 scenarios
+passed for Go, Rust frontend and the combined registry (frontend only).
+The integration retains the h2 override as an isolated commit, the authority
+probes, the workflow swap fixture and the RPC inventory. It excludes the
+unrelated CHASM changes inherited by the prototype. The follow-up Operator
+and local UpdateNamespace changes are separate. Evals 51515880627 passed
+all 14 scenarios for that follow-up on e94569a, including the additional
+metadata and alias checks. Neither result establishes a pass for a new SHA.

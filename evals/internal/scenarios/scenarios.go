@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -451,9 +452,63 @@ func restartWorker(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	_, err = e.Client.WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+	svc := e.Client.WorkflowService()
+	// A normal user workflow must never be stoppable through batch administration.
+	_, err = svc.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace: e.Namespace, JobId: run.GetID(), Reason: "wrong type"})
+	var invalid *serviceerror.InvalidArgument
+	if !errors.As(err, &invalid) {
+		return fmt.Errorf("stop non-batch workflow returned %v", err)
+	}
+	// The worker is offline. Inspect and stop a queued explicit job before
+	// starting the query job that must survive the restart.
+	explicit := uuid.NewString()
+	_, err = svc.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+		Namespace: e.Namespace, JobId: explicit, Reason: "stop before restart",
+		TargetExecutions: []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_WORKFLOW, BusinessId: run.GetID(), RunId: run.GetRunID()}},
+		Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{
+			SignalOperation: &batchpb.BatchOperationSignal{Signal: finishSignal, Input: input, Identity: "evals"},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("start explicit batch: %w", err)
+	}
+	job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: e.Namespace, JobId: explicit})
+	if err != nil {
+		return fmt.Errorf("describe explicit batch: %w", err)
+	}
+	if job.State != enumspb.BATCH_OPERATION_STATE_RUNNING || job.Identity != "evals" || job.Query != "" || len(job.Executions) != 1 || job.Executions[0].BusinessId != run.GetID() || job.Executions[0].RunId != run.GetRunID() {
+		return fmt.Errorf("unexpected explicit batch: %v", job)
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		list, err := svc.ListBatchOperations(ctx, &workflowservice.ListBatchOperationsRequest{Namespace: e.Namespace})
+		if err != nil {
+			return err
+		}
+		for _, item := range list.OperationInfo {
+			if item.JobId == explicit && item.OperationType == enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW {
+				return nil
+			}
+		}
+		return fmt.Errorf("batch %s missing from list", explicit)
+	}); err != nil {
+		return err
+	}
+	if _, err = svc.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace: e.Namespace, JobId: explicit, Reason: "evals"}); err != nil {
+		return fmt.Errorf("stop explicit batch: %w", err)
+	}
+	if err := eventually(ctx, 30*time.Second, func() error {
+		count, err := svc.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: e.Namespace, Query: "TemporalNamespaceDivision = 'TemporalBatcher' AND ExecutionStatus = 1"})
+		if err != nil {
+			return err
+		}
+		return equal("open batches", count.Count, int64(0))
+	}); err != nil {
+		return err
+	}
+	jobID := uuid.NewString()
+	_, err = svc.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
 		Namespace:       e.Namespace,
-		JobId:           uuid.NewString(),
+		JobId:           jobID,
 		VisibilityQuery: filter,
 		Reason:          "evals",
 		Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{
@@ -470,7 +525,19 @@ func restartWorker(ctx context.Context, e *Env) error {
 	if err := e.Cluster.StartService(ctx, "worker"); err != nil {
 		return err
 	}
-	return e.wantPhasedResult(ctx, run)
+	if err := e.wantPhasedResult(ctx, run); err != nil {
+		return err
+	}
+	return eventually(ctx, 30*time.Second, func() error {
+		job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: e.Namespace, JobId: jobID})
+		if err != nil {
+			return err
+		}
+		if job.State != enumspb.BATCH_OPERATION_STATE_COMPLETED || job.Query != filter || job.CompleteOperationCount != 1 || job.FailureOperationCount != 0 || job.TotalOperationCount != 1 {
+			return fmt.Errorf("unexpected completed batch: %v", job)
+		}
+		return nil
+	})
 }
 
 func (e *Env) wantPhasedResult(ctx context.Context, run client.WorkflowRun) error {
