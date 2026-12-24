@@ -2,7 +2,7 @@ use std::sync::{Mutex, PoisonError};
 
 use temporal_common::metrics::defs;
 use temporal_dynamicconfig::keys;
-use temporal_membership::{Monitor, ServiceName};
+use temporal_membership::ServiceName;
 use temporal_rpc::server::listen;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;

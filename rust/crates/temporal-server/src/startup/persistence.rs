@@ -23,9 +23,8 @@ use temporal_persistence::manager::{
     Calls, ClientInterceptor, ClusterMetadataManager, ExecutionOptions, HealthSignals,
     LimitOptions, ManagerFactory, MetadataManager, PersistenceLimits, RetryPolicy,
 };
-use temporal_persistence::sql::config::{DbKind, connect};
+use temporal_persistence::sql::{DbKind, SqlFactory, connect};
 use temporal_persistence::sql::db::{Db, Dialect};
-use temporal_persistence::sql::factory::SqlFactory;
 use temporal_persistence::types::{GetNamespaceRequest, PageRequest};
 
 const XDC_CACHE_TTL: Duration = Duration::from_secs(20);
