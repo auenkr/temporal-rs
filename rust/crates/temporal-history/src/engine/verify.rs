@@ -3,6 +3,8 @@
 use super::updates::loader;
 use super::*;
 use temporal_common::error::ErrorKind;
+use temporal_common::enums::GoEnum;
+use temporal_proto::temporal::api::enums::v1::NamespaceState;
 use temporal_dynamicconfig::keys;
 use temporal_persistence::version_history;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
@@ -122,7 +124,20 @@ impl WorkflowApi {
             return Err(Error::NotPorted("task refresh of CHASM executions"));
         }
         let shard = self.shard()?;
-        let key = key(req.namespace_id, req.request.unwrap_or_default().execution)?;
+        let request = req.request.unwrap_or_default();
+        let minimum = request.min_namespace_config_version;
+        if minimum != 0 {
+            // Restore tasks are discarded while a shard still sees SoftDeleted.
+            let ns = shard.services().namespaces.by_id(&req.namespace_id).await?;
+            let version = ns.config_version();
+            if version < minimum {
+                return Err(ServiceError::unavailable(format!("namespace {} is at config version {version} on this host, below the required {minimum}", ns.name())).into());
+            }
+            if ns.state() != NamespaceState::Registered {
+                return Err(ServiceError::failed_precondition(format!("namespace {} is in state {} at config version {version}", ns.name(), ns.state().go_name())).into());
+            }
+        }
+        let key = key(req.namespace_id, request.execution)?;
         let mut lease = self.located(&shard, key, None).await?;
         let events = loader(shard.as_ref());
         let state = lease.state().expect("loaded");

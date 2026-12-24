@@ -18,11 +18,11 @@ use temporal_server::{
     },
     startup::{self, Service, Services, Shared},
 };
-use tonic::transport::Channel;
+use temporal_rpc::client::Connection;
 
 struct Local;
 impl RemoteFrontends for Local {
-    fn channel(&self, _: &str) -> Result<Channel, ServiceError> {
+    fn channel(&self, _: &str) -> Result<Connection, ServiceError> {
         Err(ServiceError::unavailable("no remote cluster"))
     }
 }

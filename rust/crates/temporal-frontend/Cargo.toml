@@ -24,6 +24,7 @@ temporal-persistence = { path = "../temporal-persistence" }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
+temporal-rpc = { path = "../temporal-rpc" }
 temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }

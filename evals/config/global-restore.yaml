@@ -6,3 +6,5 @@ frontend.enableNamespaceSoftDelete:
   - value: true
 frontend.namespaceRestoreConvergenceWait:
   - value: 45s
+system.enableNamespaceNotActiveAutoForwarding:
+  - value: true

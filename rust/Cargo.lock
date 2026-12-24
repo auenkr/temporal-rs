@@ -3502,6 +3502,7 @@ dependencies = [
  "temporal-persistence-visibility",
  "temporal-persistence-visibility-manager",
  "temporal-proto",
+ "temporal-rpc",
  "temporal-schedule",
  "temporal-searchattribute",
  "temporal-sqlparser",

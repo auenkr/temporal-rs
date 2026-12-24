@@ -8,7 +8,7 @@ use temporal_proto::temporal::server::chasm::lib::{
     namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService,
     worker::proto::v1::worker_service_server::WorkerService,
 };
-use tonic::transport::Channel;
+use temporal_rpc::client::Connection;
 
 use super::{interceptor_chain, namespace_handler, workflow_handler, workflow_service};
 use crate::startup::{Service, Shared};
@@ -17,9 +17,11 @@ use crate::startup::{Service, Shared};
 /// archival destination without a provider capable of validating it.
 struct Unsupported;
 
-impl RemoteFrontends for Unsupported {
-    fn channel(&self, _: &str) -> Result<Channel, ServiceError> {
-        Err(ServiceError::unimplemented("remote frontend routing"))
+struct Remote(Arc<dyn temporal_client::Bean>);
+
+impl RemoteFrontends for Remote {
+    fn channel(&self, cluster: &str) -> Result<Connection, ServiceError> {
+        Ok(self.0.remote_frontend(cluster)?.connection)
     }
 }
 
@@ -53,21 +55,12 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                 "global namespaces require the legacy namespace replication transport".into(),
             );
         }
-        if !matches!(
-            shared.config.dc_redirection_policy.policy.as_str(),
-            "" | "noop"
-        ) {
-            return Err(
-                "global namespaces require noop DC redirection until remote routing is available"
-                    .into(),
-            );
-        }
     }
     tracing::warn!(
         "Rust frontend has partial gRPC coverage; HTTP transcoding is partial, and some OperatorService and AdminService methods, archival reads and worker state RPCs are unavailable"
     );
     let unsupported = Arc::new(Unsupported);
-    let chain = interceptor_chain(shared, unsupported.clone())?;
+    let chain = interceptor_chain(shared, Arc::new(Remote(shared.clients.clone())))?;
     let handler = namespace_handler(shared, unsupported.clone(), unsupported.clone()).await?;
     let workflow = workflow_handler(shared, unsupported.clone(), unsupported, false).await?;
     workflow_service(shared, chain, workflow, handler).await

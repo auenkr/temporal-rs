@@ -104,6 +104,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	config := strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)
+	config = strings.Replace(config, `policy: "noop"`, `policy: "selected-apis-forwarding"`, 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)
 		// Go validates master membership before the first remote-cluster upsert.
@@ -252,7 +253,7 @@ func globalRestore() (err error) {
 		return err
 	}
 	// Require actual execution refresh and nonzero final stats, not only the record.
-	if _, _, err := workflowSmoke(ctx, active.workflow, name); err != nil {
+	if _, _, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name); err != nil {
 		return fmt.Errorf("populate restore namespace: %w", err)
 	}
 	if err := awaitRestore(ctx, "workflow visible before restore", func(ctx context.Context) error {
@@ -281,6 +282,7 @@ func globalRestore() (err error) {
 	}
 	var want *op.DescribeNamespaceRestoreResponse
 	var previousRun string
+	expectedExecutions := int64(1)
 	check := func(c *restoreCluster) error {
 		return awaitRestore(ctx, c.name+" returned the completed restore job", func(ctx context.Context) error {
 			progress, err := c.operator.DescribeNamespaceRestore(ctx, &op.DescribeNamespaceRestoreRequest{Namespace: name})
@@ -290,8 +292,8 @@ func globalRestore() (err error) {
 			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.RunId == previousRun || progress.HostCluster != active.name {
 				return fmt.Errorf("missing host progress: %v", progress)
 			}
-			if progress.TotalExecutionCount != 1 || progress.ProcessedExecutionCount != 1 {
-				return fmt.Errorf("expected one refreshed execution: %v", progress)
+			if progress.TotalExecutionCount != expectedExecutions || progress.ProcessedExecutionCount != expectedExecutions {
+				return fmt.Errorf("expected %d refreshed executions: %v", expectedExecutions, progress)
 			}
 			if want == nil {
 				want = progress
@@ -345,6 +347,22 @@ func globalRestore() (err error) {
 	// A second restore runs through Rust on both clusters. Go still executes
 	// the job and must be able to close it through the Rust Admin service.
 	previousRun, want = want.RunId, nil
+	if _, _, err := workflowSmokeFrom(ctx, standby.workflow, active.workflow, name); err != nil {
+		return fmt.Errorf("Rust standby start: %w", err)
+	}
+	expectedExecutions++
+	if err := awaitRestore(ctx, "Rust standby start visible on active", func(ctx context.Context) error {
+		count, err := active.workflow.CountWorkflowExecutions(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: name})
+		if err != nil {
+			return err
+		}
+		if count.Count != expectedExecutions {
+			return fmt.Errorf("expected %d executions, got %d", expectedExecutions, count.Count)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("Rust soft delete: %w", err)
 	}

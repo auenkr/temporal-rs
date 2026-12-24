@@ -21,6 +21,11 @@ import (
 // Start on the Rust frontend, poll Go matching, then send the token back to
 // Go history via the Rust frontend. Use a private queue with no SDK worker.
 func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
+	return workflowSmokeFrom(ctx, client, client, namespace)
+}
+
+// A standby may forward the start, but poll and completion always go to the active cluster.
+func workflowSmokeFrom(ctx context.Context, starter, client workflowservice.WorkflowServiceClient, namespace string) (*commonpb.WorkflowExecution, *historypb.History, error) {
 	id := uuid.NewString()
 	queue := &taskqueuepb.TaskQueue{Name: "smoke-" + id, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 	req := &workflowservice.StartWorkflowExecutionRequest{
@@ -37,7 +42,7 @@ func workflowSmoke(ctx context.Context, client workflowservice.WorkflowServiceCl
 	var started *workflowservice.StartWorkflowExecutionResponse
 	for {
 		var err error
-		started, err = client.StartWorkflowExecution(startCtx, req)
+		started, err = starter.StartWorkflowExecution(startCtx, req)
 		if err == nil {
 			break
 		}
