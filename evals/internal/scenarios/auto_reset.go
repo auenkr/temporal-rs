@@ -9,6 +9,7 @@ import (
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"google.golang.org/grpc"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
@@ -60,7 +61,7 @@ func AutoReset(frontend, history string) Scenario {
 			Config: &namespacepb.NamespaceConfig{BadBinaries: &namespacepb.BadBinaries{
 				Binaries: map[string]*namespacepb.BadBinaryInfo{checksum: {Reason: reason, Operator: "evals"}},
 			}},
-		})
+		}, grpc.WaitForReady(true))
 		if err != nil {
 			return fmt.Errorf("mark bad binary: %w", err)
 		}
