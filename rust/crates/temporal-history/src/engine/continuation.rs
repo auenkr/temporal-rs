@@ -1,5 +1,6 @@
 //! Close the previous run and create its successor through one fenced shard update.
 use super::*;
+use crate::history_builder::EventAttributes;
 use crate::time::{
     Duration, from_proto_duration, sub, time_value, to_proto_duration, to_proto_timestamp,
 };
@@ -7,9 +8,10 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ContinueAsNew;
 use temporal_proto::temporal::api::command::v1::ContinueAsNewWorkflowExecutionCommandAttributes;
 use temporal_proto::temporal::api::common::v1::{Memo, SearchAttributes, WorkflowType};
-use temporal_proto::temporal::api::enums::v1::{PendingActivityState, PendingWorkflowTaskState, TaskQueueKind};
+use temporal_proto::temporal::api::enums::v1::{
+    PendingActivityState, PendingWorkflowTaskState, TaskQueueKind,
+};
 use temporal_proto::temporal::api::history::v1::ActivityTaskScheduledEventAttributes;
-use crate::history_builder::EventAttributes;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflow::v1::{
     PendingActivityInfo, PendingChildExecutionInfo, PendingWorkflowTaskInfo,
@@ -87,15 +89,22 @@ pub(super) async fn prepare(
     Ok(Write::ContinueAsNew(Box::new(next)))
 }
 
-async fn pending_activities(events: &EventLoader, state: &MutableState) -> Result<Vec<PendingActivityInfo>> {
+async fn pending_activities(
+    events: &EventLoader,
+    state: &MutableState,
+) -> Result<Vec<PendingActivityInfo>> {
     let now = state.now();
     let mut activities = Vec::new();
     for ai in state.pending().activities().items().values() {
         let activity_type = if let Some(kind) = &ai.activity_type {
             Some(kind.clone())
         } else {
-            let event = events.activity_scheduled_event(state, ai.scheduled_event_id).await?;
-            ActivityTaskScheduledEventAttributes::of(&event)?.activity_type.clone()
+            let event = events
+                .activity_scheduled_event(state, ai.scheduled_event_id)
+                .await?;
+            ActivityTaskScheduledEventAttributes::of(&event)?
+                .activity_type
+                .clone()
         };
         let status = match (crate::workflow::activity::state(ai), ai.paused) {
             (PendingActivityState::Scheduled, true) => PendingActivityState::Paused,
@@ -126,7 +135,9 @@ async fn pending_activities(events: &EventLoader, state: &MutableState) -> Resul
             pending.expiration_time = ai.retry_expiration_time;
             pending.last_failure = ai.retry_last_failure.clone();
             if pending.last_worker_identity.is_empty() {
-                pending.last_worker_identity.clone_from(&ai.retry_last_worker_identity);
+                pending
+                    .last_worker_identity
+                    .clone_from(&ai.retry_last_worker_identity);
             }
             let scheduled = time_value(ai.scheduled_time.as_ref());
             if status == PendingActivityState::Scheduled && now < scheduled {
@@ -172,16 +183,26 @@ impl WorkflowApi {
         };
         let response = api::DescribeWorkflowExecutionResponse {
             pending_activities: pending_activities(&events, state).await?,
-            pending_children: state.pending().children().items().values().map(|child| PendingChildExecutionInfo {
-                workflow_id: child.started_workflow_id.clone(),
-                run_id: child.started_run_id.clone(),
-                workflow_type_name: child.workflow_type_name.clone(),
-                initiated_id: child.initiated_event_id,
-                parent_close_policy: child.parent_close_policy,
-            }).collect(),
+            pending_children: state
+                .pending()
+                .children()
+                .items()
+                .values()
+                .map(|child| PendingChildExecutionInfo {
+                    workflow_id: child.started_workflow_id.clone(),
+                    run_id: child.started_run_id.clone(),
+                    workflow_type_name: child.workflow_type_name.clone(),
+                    initiated_id: child.initiated_event_id,
+                    parent_close_policy: child.parent_close_policy,
+                })
+                .collect(),
             pending_workflow_task: state.pending_workflow_task().map(|task| {
                 let started = task.started_event_id != EMPTY_EVENT_ID;
-                let status = if started { PendingWorkflowTaskState::Started } else { PendingWorkflowTaskState::Scheduled };
+                let status = if started {
+                    PendingWorkflowTaskState::Started
+                } else {
+                    PendingWorkflowTaskState::Scheduled
+                };
                 PendingWorkflowTaskInfo {
                     state: status as i32,
                     scheduled_time: Some(to_proto_timestamp(task.scheduled_time)),
