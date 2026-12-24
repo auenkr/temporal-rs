@@ -3,25 +3,31 @@ name: Validation
 
 on:
   push:
-    branches: [main, "worker/**"]
+    branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      selected:
+        type: boolean
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: validation-${{ github.ref }}
+  group: validation-${{ github.ref }}${{ inputs.selected && '-worker-push' || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   affected:
+    if: ${{ !inputs.selected }}
     uses: ./.github/workflows/affected.yml
     with:
       crates: temporal-nexus temporal-validation
 
   compare:
     needs: affected
-    if: needs.affected.outputs.run == 'true'
+    if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

@@ -1,0 +1,75 @@
+# Only worker pushes share a selector. Main and manual runs keep their own workflows.
+name: Worker components
+on:
+  push:
+    branches: ["worker/**"]
+    paths-ignore: ["doc/**", "**.md"]
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matching: ${{ steps.choose.outputs.matching }}
+      validation: ${{ steps.choose.outputs.validation }}
+      membership: ${{ steps.choose.outputs.membership }}
+      persistence: ${{ steps.choose.outputs.persistence }}
+      common: ${{ steps.choose.outputs.common }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: choose
+        shell: bash
+        run: |
+          if ! git diff --quiet origin/main...HEAD -- .github/scripts .github/workflows/worker-components.yml .github/workflows/affected.yml; then
+            python3 .github/scripts/test-worker-components.py
+          fi
+          python3 .github/scripts/worker_components.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  matching:
+    name: Matching
+    needs: select
+    if: ${{ !cancelled() && (needs.select.result != 'success' || needs.select.outputs.matching != 'false') }}
+    uses: ./.github/workflows/matching.yml
+    with:
+      selected: true
+
+  validation:
+    name: Validation
+    needs: select
+    if: ${{ !cancelled() && (needs.select.result != 'success' || needs.select.outputs.validation != 'false') }}
+    uses: ./.github/workflows/validation.yml
+    with:
+      selected: true
+
+  membership:
+    name: Membership interop
+    needs: select
+    if: ${{ !cancelled() && (needs.select.result != 'success' || needs.select.outputs.membership != 'false') }}
+    uses: ./.github/workflows/membership-interop.yml
+    with:
+      selected: true
+
+  persistence:
+    name: Persistence
+    needs: select
+    if: ${{ !cancelled() && (needs.select.result != 'success' || needs.select.outputs.persistence != 'false') }}
+    uses: ./.github/workflows/persistence.yml
+    with:
+      selected: true
+
+  common:
+    name: Common compatibility
+    needs: select
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/heads/worker/m2-') && (needs.select.result != 'success' || needs.select.outputs.common != 'false') }}
+    uses: ./.github/workflows/common-compat.yml
+    permissions:
+      contents: write
+      actions: write
+    with:
+      selected: true
