@@ -277,10 +277,13 @@ fn tombstones() {
         apply(vec![batch(2, unknown), batch(3, node)]),
         Ok((2, true))
     );
-    assert_eq!(
-        apply(vec![batch(2, None)]),
-        Err(Error::internal("unknown tombstone type"))
-    );
+    let update = Some(StateMachineKey::UpdateId("update".to_owned()));
+    for key in [update, None] {
+        assert_eq!(
+            apply(vec![batch(2, key)]),
+            Err(Error::internal("unknown tombstone type"))
+        );
+    }
 }
 
 #[test]

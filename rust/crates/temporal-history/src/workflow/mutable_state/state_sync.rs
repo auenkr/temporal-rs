@@ -146,7 +146,10 @@ impl MutableState {
             }
             // Runs with state machines or CHASM nodes are refused, so the item is unknown here.
             Some(Key::StateMachinePath(_) | Key::ChasmNodePath(_)) => {}
-            None => return Err(Error::internal("unknown tombstone type")),
+            // Go never writes a tombstone for an update and rejects one like an unknown type.
+            Some(Key::UpdateId(_)) | None => {
+                return Err(Error::internal("unknown tombstone type"));
+            }
         }
         Ok(())
     }
