@@ -14,11 +14,13 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"google.golang.org/protobuf/proto"
@@ -169,6 +171,15 @@ func TestRustVisibilityQueries(t *testing.T) {
 	for _, query := range visibilityQueries {
 		t.Run(query, func(t *testing.T) { s.compare(t, namespaceID, query) })
 	}
+	t.Run("union", func(t *testing.T) {
+		// Go has a nil pointer panic here, which it reports as an internal error.
+		_, err := s.VisibilityMgr.CountWorkflowExecutions(s.ctx, &manager.CountWorkflowExecutionsRequest{
+			NamespaceID: namespaceID,
+			Query:       "WorkflowId = 'go-1' union select 1",
+		})
+		var invalid *serviceerror.InvalidArgument
+		require.ErrorAs(t, err, &invalid)
+	})
 	s.checkDeletes(t, writers, namespaceID)
 }
 
@@ -273,12 +284,16 @@ func (s *rustVisibilitySuite) compare(t *testing.T, namespaceID namespace.ID, qu
 		for i := range want.Executions {
 			requireSameMessage(t, want.Executions[i], got.Executions[i])
 		}
-		require.Equal(t, string(want.NextPageToken), string(got.NextPageToken))
+		requireSamePageToken(t, page == 0, want.NextPageToken, got.NextPageToken)
 		if len(want.NextPageToken) == 0 {
 			t.Logf("%d records", 3*page+len(want.Executions))
 			break
 		}
+		// Each side reads tokens of the other.
 		pages = want.NextPageToken
+		if page%2 == 0 {
+			pages = got.NextPageToken
+		}
 	}
 
 	count := &manager.CountWorkflowExecutionsRequest{NamespaceID: namespaceID, Query: query}
@@ -291,6 +306,27 @@ func (s *rustVisibilitySuite) compare(t *testing.T, namespaceID namespace.ID, qu
 	}
 	require.Equal(t, want.Count, got.Count)
 	require.Equal(t, sortedMessages(t, want.Groups), sortedMessages(t, got.Groups))
+}
+
+// requireSamePageToken compares two tokens. On the first page each side sets the query time to its
+// own clock; later pages must keep it.
+func requireSamePageToken(t *testing.T, first bool, want, got []byte) {
+	t.Helper()
+	if len(want) == 0 || !first {
+		require.Equal(t, string(want), string(got))
+		return
+	}
+	wantToken, err := sqlplugin.DeserializeVisibilityPageToken(want)
+	require.NoError(t, err)
+	gotToken, err := sqlplugin.DeserializeVisibilityPageToken(got)
+	require.NoError(t, err)
+	require.NotNil(t, wantToken.QueryTime)
+	require.NotNil(t, gotToken.QueryTime)
+	require.WithinDuration(t, *wantToken.QueryTime, *gotToken.QueryTime, time.Minute)
+	gotToken.QueryTime = wantToken.QueryTime
+	got, err = sqlplugin.SerializeVisibilityPageToken(gotToken)
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(got))
 }
 
 func requireSameError(t *testing.T, want, got error) {
@@ -501,7 +537,6 @@ var visibilityQueries = []string{
 	"HistoryLength + 1 = 8",
 	"1 = 1",
 	"exists (select 1)",
-	"WorkflowId = 'go-1' union select 1",
 	"WorkflowId = 'go-1' having 1 = 1",
 	"Memo = 'after'",
 	"NamespaceId = 'x'",
