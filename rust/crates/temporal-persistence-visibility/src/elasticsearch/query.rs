@@ -60,7 +60,7 @@ fn object(field: &str, value: Json) -> Json {
 }
 
 impl EsQuery {
-    pub fn not(self) -> Self {
+    pub fn negate(self) -> Self {
         BoolQuery {
             must_not: vec![self],
             ..BoolQuery::default()
@@ -288,7 +288,7 @@ impl StoreQueryConverter for EsQueryConverter {
                 ..BoolQuery::default()
             }
             .into(),
-            other => other.not(),
+            other => other.negate(),
         }
     }
 
@@ -326,9 +326,9 @@ impl StoreQueryConverter for EsQueryConverter {
             (">" | ">=", _) => range(Some((value.clone(), operator == ">=")), None),
             ("<" | "<=", _) => range(None, Some((value.clone(), operator == "<="))),
             ("=", _) => EsQuery::Term(field, value.clone()),
-            ("!=", _) => EsQuery::Term(field, value.clone()).not(),
+            ("!=", _) => EsQuery::Term(field, value.clone()).negate(),
             ("in", Value::Tuple(values)) => EsQuery::Terms(field, values.clone()),
-            ("not in", Value::Tuple(values)) => EsQuery::Terms(field, values.clone()).not(),
+            ("not in", Value::Tuple(values)) => EsQuery::Terms(field, values.clone()).negate(),
             _ => {
                 return Err(Error::operator_not_supported(
                     &column.alias,
@@ -357,7 +357,7 @@ impl StoreQueryConverter for EsQueryConverter {
         let query = EsQuery::Prefix(column.field_name.clone(), prefix.clone());
         Ok(match operator {
             "starts_with" => query,
-            _ => query.not(),
+            _ => query.negate(),
         })
     }
 
@@ -374,7 +374,7 @@ impl StoreQueryConverter for EsQueryConverter {
         let query = EsQuery::Match(column.field_name.clone(), value.clone());
         match operator {
             "=" => Ok(query),
-            "!=" => Ok(query.not()),
+            "!=" => Ok(query.negate()),
             _ => Err(Error::operator_not_supported(
                 &column.alias,
                 column.value_type,
@@ -397,14 +397,14 @@ impl StoreQueryConverter for EsQueryConverter {
         });
         Ok(match operator {
             "between" => query,
-            _ => query.not(),
+            _ => query.negate(),
         })
     }
 
     fn is(&self, operator: &str, column: &SaColumn) -> Result<EsQuery> {
         let query = EsQuery::Exists(column.field_name.clone());
         Ok(match operator {
-            "is null" => query.not(),
+            "is null" => query.negate(),
             _ => query,
         })
     }
