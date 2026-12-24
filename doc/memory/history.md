@@ -332,7 +332,7 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 |---|---|
 | `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
 | `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
-| `workflow` | partial: start, workflow tasks, versioning, activities, timers, child workflows, external workflows, signals, memo and search attributes, closes, pause, update events, options, transactions. Missing: continue-as-new, applying replicated mutations and snapshots, rebuild, task refresh, update registry, time skipping, cache |
+| `workflow` | partial: all events of a run except the ones below, transactions, continue-as-new, retry and cron, rebuild from events, task refresh, event loading, applying replicated mutations, snapshots and activities. Missing: see "Before the engine can start" |
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
@@ -349,6 +349,26 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 - `go/tests/testdata` does not exist. Recorded histories for tests are in
   `go/service/worker/scheduler/testdata/` and
   `go/service/worker/workerdeployment/replaytester/testdata/`.
+
+### Before the engine can start
+
+Missing parts of `workflow`, and what they block:
+
+| Part | Go source | Blocks |
+|---|---|---|
+| Workflow context: load, create, update, conflict resolution, size limits | `context.go`, `transaction_impl.go` | the engine and every API handler |
+| Workflow cache and lock | `cache/cache.go` | the engine and every API handler |
+| Update registry | `update/` | completing workflow tasks, the update APIs |
+| Query registry | `query.go`, `query_registry.go` | `QueryWorkflow` and completing workflow tasks |
+| CHASM tree and HSM nodes in mutable state | `go/chasm`, `hsm` | every run written by Go, callbacks, Nexus operations |
+| Time skipping, migration to CHASM, workflow rules | `mutable_state_impl.go` | only runs that use them |
+
+The shard context and controller need only the task types and M3's stores. The engine can be written
+against the context and cache interfaces, but runs nothing before they exist.
+
+- The async caller has to ask matching for the version to check for continue-as-new before it starts
+  a workflow task (`version_to_check_for_continue_as_new`).
+- `HistoryReader` in `events/cache.rs` stands in for M3's execution manager.
 
 ### Open tests
 
