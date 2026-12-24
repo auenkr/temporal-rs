@@ -202,14 +202,25 @@ The SQLite startup test uses a recording runtime to check real ownership
 of the system namespace. The CLI stays disabled until the global and shared
 queue components can handle every registered task.
 
-### Dedicated batch namespace CLI
+### Worker service for one namespace
 
-The worker-batch feature requires TEMPORAL_WORKER_BATCH_NAMESPACE and
-TEMPORAL_WORKER_FRONTEND_URL. Use only a dedicated batch namespace. No
-wildcards or system namespaces are registered. The regular server continues
-to reject worker startup. The default page size is 1000. For the recovery
-eval TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 makes the cursor visible with 15
-targets. The CLI identity contains the PID of the actual Rust server.
+`components.rs` is the worker of a namespace on the own runtime (`workflow-runtime.md`): scheduler,
+batcher and the dummy workflow. The component for worker deployments is missing, and matching does
+not look at workflow types, so such a worker would fail deployment tasks. That is why the service
+starts only with the feature `worker-batch` and TEMPORAL_WORKER_BATCH_NAMESPACE, which must not be a
+system namespace. The regular server continues to reject worker startup. The feature needs no SDK Core.
+TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 (default 1000) makes the cursor visible with 15 targets in the
+recovery eval. The CLI identity contains the PID of the actual Rust server.
+
+- `batcher.rs` has all operations of Go, including standalone activities, Nexus operations and admin
+  batches. Admin batches run only in `temporal-system`, so the service does not reach them yet; only
+  tests in the crate do.
+- A migration of a schedule to CHASM fails: nothing implements `MigrationTarget` in the server.
+- All workers of the process share one sticky cache, one spec builder and one limit for admin batches.
+- The limit for starts of a scheduler follows the dynamic configuration while the worker runs. It is
+  the share of this host: rate * local / total.
+- `sdk.rs`, `batch*`, `reservation*` still use SDK Core, only for the example `drainage`. They go when
+  the deployment activities are on the own runtime.
 
 TestWorkerCLI uses distinct clusters for the Go and Rust services with a Rust
 frontend and no SDK poller on the targets. It checks the worker executable,

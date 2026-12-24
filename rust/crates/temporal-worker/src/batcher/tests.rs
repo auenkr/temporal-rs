@@ -477,7 +477,7 @@ async fn an_admin_batch_works_on_all_namespaces() {
             admin_request: Some(StartAdminBatchOperationRequest {
                 visibility_query: QUERY.to_owned(),
                 all_namespaces: true,
-                operation: Some(operation.clone()),
+                operation: Some(operation),
                 ..Default::default()
             }),
             ..Default::default()
