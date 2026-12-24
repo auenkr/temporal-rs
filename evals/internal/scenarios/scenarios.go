@@ -181,18 +181,24 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	}
 	svc := e.Client.WorkflowService()
 	_, err = svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
-		Namespace:name, UpdateInfo:&namespacepb.UpdateNamespaceInfo{Description:"updated", OwnerEmail:"evals@example.org", Data:map[string]string{"source":"evals"}},
-		Config:&namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl:durationpb.New(48*time.Hour)},
+		Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "updated", OwnerEmail: "evals@example.org", Data: map[string]string{"source": "evals"}},
+		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(48 * time.Hour)},
 	})
-	if err != nil { return fmt.Errorf("update namespace: %w", err) }
+	if err != nil {
+		return fmt.Errorf("update namespace: %w", err)
+	}
 	var invalid *serviceerror.InvalidArgument
 	_, err = svc.UpdateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
-		Namespace:name, UpdateInfo:&namespacepb.UpdateNamespaceInfo{Description:"must not persist"},
-		Config:&namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl:durationpb.New(-time.Hour)},
+		Namespace: name, UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "must not persist"},
+		Config: &namespacepb.NamespaceConfig{WorkflowExecutionRetentionTtl: durationpb.New(-time.Hour)},
 	})
-	if !errors.As(err,&invalid) { return fmt.Errorf("invalid retention returned %v",err) }
-	response, err = svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace:name})
-	if err != nil { return err }
+	if !errors.As(err, &invalid) {
+		return fmt.Errorf("invalid retention returned %v", err)
+	}
+	response, err = svc.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
 	info := response.GetNamespaceInfo()
 	if info.GetDescription() != "updated" || info.GetOwnerEmail() != "evals@example.org" || info.GetData()["source"] != "evals" || response.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 48*time.Hour {
 		return fmt.Errorf("unexpected persisted namespace: %v", response)
@@ -201,24 +207,38 @@ func namespaceRegistration(ctx context.Context, e *Env) error {
 	const alias = "EvalsKeyword"
 	kind := enumspb.INDEXED_VALUE_TYPE_KEYWORD
 	add := func(key string) error {
-		_, err := operator.AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{Namespace:name,SearchAttributes:map[string]enumspb.IndexedValueType{key:kind}})
+		_, err := operator.AddSearchAttributes(ctx, &operatorservice.AddSearchAttributesRequest{Namespace: name, SearchAttributes: map[string]enumspb.IndexedValueType{key: kind}})
 		return err
 	}
-	if err := add("WorkflowId"); !errors.As(err,&invalid) { return fmt.Errorf("reserved search attribute returned %v",err) }
-	for range 2 {
-		if err := add(alias); err != nil { return fmt.Errorf("add search attribute: %w",err) }
+	if err := add("WorkflowId"); !errors.As(err, &invalid) {
+		return fmt.Errorf("reserved search attribute returned %v", err)
 	}
-	list := &operatorservice.ListSearchAttributesRequest{Namespace:name}
-	before, err := operator.ListSearchAttributes(ctx,list)
-	if err != nil { return err }
-	if before.CustomAttributes[alias] != kind || before.SystemAttributes["WorkflowId"] != kind { return fmt.Errorf("missing search attribute: %v", before) }
 	for range 2 {
-		_, err = operator.RemoveSearchAttributes(ctx,&operatorservice.RemoveSearchAttributesRequest{Namespace:name, SearchAttributes:[]string{alias}})
-		if err != nil { return fmt.Errorf("remove search attribute: %w", err) }
+		if err := add(alias); err != nil {
+			return fmt.Errorf("add search attribute: %w", err)
+		}
 	}
-	after, err := operator.ListSearchAttributes(ctx,list)
-	if err != nil { return err }
-	if _, ok := after.CustomAttributes[alias]; ok { return fmt.Errorf("removed search attribute still present: %v",after) }
+	list := &operatorservice.ListSearchAttributesRequest{Namespace: name}
+	before, err := operator.ListSearchAttributes(ctx, list)
+	if err != nil {
+		return err
+	}
+	if before.CustomAttributes[alias] != kind || before.SystemAttributes["WorkflowId"] != kind {
+		return fmt.Errorf("missing search attribute: %v", before)
+	}
+	for range 2 {
+		_, err = operator.RemoveSearchAttributes(ctx, &operatorservice.RemoveSearchAttributesRequest{Namespace: name, SearchAttributes: []string{alias}})
+		if err != nil {
+			return fmt.Errorf("remove search attribute: %w", err)
+		}
+	}
+	after, err := operator.ListSearchAttributes(ctx, list)
+	if err != nil {
+		return err
+	}
+	if _, ok := after.CustomAttributes[alias]; ok {
+		return fmt.Errorf("removed search attribute still present: %v", after)
+	}
 	return nil
 }
 
@@ -497,28 +517,42 @@ func restartWorker(ctx context.Context, e *Env) error {
 			SignalOperation: &batchpb.BatchOperationSignal{Signal: finishSignal, Input: input, Identity: "evals"},
 		},
 	})
-	if err != nil { return fmt.Errorf("start explicit batch: %w", err) }
-	job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace:e.Namespace, JobId:explicit})
-	if err != nil { return fmt.Errorf("describe explicit batch: %w", err) }
+	if err != nil {
+		return fmt.Errorf("start explicit batch: %w", err)
+	}
+	job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: e.Namespace, JobId: explicit})
+	if err != nil {
+		return fmt.Errorf("describe explicit batch: %w", err)
+	}
 	if job.State != enumspb.BATCH_OPERATION_STATE_RUNNING || job.Identity != "evals" || job.Query != "" || len(job.Executions) != 1 || job.Executions[0].BusinessId != run.GetID() || job.Executions[0].RunId != run.GetRunID() {
 		return fmt.Errorf("unexpected explicit batch: %v", job)
 	}
 	if err := eventually(ctx, 30*time.Second, func() error {
-		list, err := svc.ListBatchOperations(ctx, &workflowservice.ListBatchOperationsRequest{Namespace:e.Namespace})
-		if err != nil { return err }
+		list, err := svc.ListBatchOperations(ctx, &workflowservice.ListBatchOperationsRequest{Namespace: e.Namespace})
+		if err != nil {
+			return err
+		}
 		for _, item := range list.OperationInfo {
-			if item.JobId == explicit && item.OperationType == enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW { return nil }
+			if item.JobId == explicit && item.OperationType == enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW {
+				return nil
+			}
 		}
 		return fmt.Errorf("batch %s missing from list", explicit)
-	}); err != nil { return err }
-	if _, err = svc.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace:e.Namespace, JobId:explicit, Reason:"evals"}); err != nil {
+	}); err != nil {
+		return err
+	}
+	if _, err = svc.StopBatchOperation(ctx, &workflowservice.StopBatchOperationRequest{Namespace: e.Namespace, JobId: explicit, Reason: "evals"}); err != nil {
 		return fmt.Errorf("stop explicit batch: %w", err)
 	}
 	if err := eventually(ctx, 30*time.Second, func() error {
-		count, err := svc.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace:e.Namespace, Query:"TemporalNamespaceDivision = 'TemporalBatcher' AND ExecutionStatus = 1"})
-		if err != nil { return err }
+		count, err := svc.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: e.Namespace, Query: "TemporalNamespaceDivision = 'TemporalBatcher' AND ExecutionStatus = 1"})
+		if err != nil {
+			return err
+		}
 		return equal("open batches", count.Count, int64(0))
-	}); err != nil { return err }
+	}); err != nil {
+		return err
+	}
 	jobID := uuid.NewString()
 	_, err = svc.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
 		Namespace:       e.Namespace,
@@ -539,10 +573,14 @@ func restartWorker(ctx context.Context, e *Env) error {
 	if err := e.Cluster.StartService(ctx, "worker"); err != nil {
 		return err
 	}
-	if err := e.wantPhasedResult(ctx, run); err != nil { return err }
+	if err := e.wantPhasedResult(ctx, run); err != nil {
+		return err
+	}
 	return eventually(ctx, 30*time.Second, func() error {
-		job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace:e.Namespace, JobId:jobID})
-		if err != nil { return err }
+		job, err := svc.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{Namespace: e.Namespace, JobId: jobID})
+		if err != nil {
+			return err
+		}
 		if job.State != enumspb.BATCH_OPERATION_STATE_COMPLETED || job.Query != filter || job.CompleteOperationCount != 1 || job.FailureOperationCount != 0 || job.TotalOperationCount != 1 {
 			return fmt.Errorf("unexpected completed batch: %v", job)
 		}

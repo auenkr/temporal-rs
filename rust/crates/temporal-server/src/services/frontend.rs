@@ -49,9 +49,14 @@ pub async fn workflow_service(
         stores: stores.clone(),
     });
     let admin = Intercepted::new(chain.clone(), admin);
-    let operator = Intercepted::new(chain.clone(), Arc::new(Operator {
-        workflow:workflow.clone(), namespaces, current_cluster:shared.cluster.current_cluster_name().to_owned(),
-    }));
+    let operator = Intercepted::new(
+        chain.clone(),
+        Arc::new(Operator {
+            workflow: workflow.clone(),
+            namespaces,
+            current_cluster: shared.cluster.current_cluster_name().to_owned(),
+        }),
+    );
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
     let routes = Routes::new(reporter.accept_compressed(CompressionEncoding::Gzip))
@@ -77,7 +82,12 @@ pub async fn workflow_service(
 
 impl Frontend {
     async fn set_status(&self, status: ServingStatus) {
-        for name in ["", WORKFLOW, "temporal.api.operatorservice.v1.OperatorService", "temporal.api.adminservice.v1.AdminService"] {
+        for name in [
+            "",
+            WORKFLOW,
+            "temporal.api.operatorservice.v1.OperatorService",
+            "temporal.api.adminservice.v1.AdminService",
+        ] {
             self.health.set_service_status(name, status).await;
         }
     }
