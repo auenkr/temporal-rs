@@ -945,3 +945,19 @@ does in History (`ProcessOutgoingSearchAttributes`). Port it with UpsertWorkflow
 Existing methods still refuse: standalone activities, limited polls,
 cross-namespace, versioned or cron children, continue-as-new of a versioned run
 to another task queue, update completion callbacks.
+
+### Describe and handoff checks on wip/m6-commands
+
+- Go validates an embedded activity queue with an empty default name. A missing queue
+  and an empty queue name both fail. Use the workflow queue explicitly in session tests.
+- A reset history can span several persistence branches even with a page size larger
+  than the event count. Follow the public continuation token through the last page.
+- DescribeWorkflowExecution maps buffered request IDs to event ID zero with buffered
+  set. It reports the reset target on the base run and the start time as the last reset
+  time on the resulting run. The pause and reset handoff scenarios now check the public
+  response as well as persisted state. Pending activity options come from current state,
+  with normal_name set to the queue name. Rule pause descriptions use namespace rules.
+- Actions 51575374248 passed the Go/Rust CHASM workflow and callback snapshot round trip
+  at 8f295337. This check does not exercise the live pause or reset RPCs.
+- Manual dispatch of evals.yml cancels another manual eval on the same ref. Use
+  wip/m6-commands-reset for the concurrent reset_handoff run.

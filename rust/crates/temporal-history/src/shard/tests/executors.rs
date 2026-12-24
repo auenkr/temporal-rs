@@ -281,7 +281,7 @@ async fn activity_timeout_wakes_the_workflow() {
             activity_type: Some(ActivityType {
                 name: "echo".into(),
             }),
-            task_queue: Some(TaskQueue::default()),
+            task_queue: Some(super::workflow_tasks::queue()),
             schedule_to_start_timeout: seconds(5),
             schedule_to_close_timeout: seconds(20),
             start_to_close_timeout: seconds(10),
@@ -477,7 +477,7 @@ fn session_activity() -> Attributes {
             name: "echo".into(),
         }),
         start_to_close_timeout: seconds(10),
-        task_queue: Some(TaskQueue::default()),
+        task_queue: Some(super::workflow_tasks::queue()),
         session_options: Some(ActivitySessionOptions {
             placement: Some(Placement::WorkflowSession(())),
         }),
