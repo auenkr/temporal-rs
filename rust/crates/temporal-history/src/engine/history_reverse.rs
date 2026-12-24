@@ -111,7 +111,8 @@ impl WorkflowApi {
                 next_page_token: token.persistence_token.to_vec(),
             })
             .await?;
-        self.translate_events(&mut page.history_events, &namespace).await?;
+        self.translate_events(&mut page.history_events, &namespace)
+            .await?;
         if let Some(event) = page.history_events.last() {
             token.next_event_id = event.event_id - 1;
         }

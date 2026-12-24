@@ -82,7 +82,10 @@ impl HistorySearchAttributes {
             limits,
             metrics,
         );
-        Self { translator, validator }
+        Self {
+            translator,
+            validator,
+        }
     }
 }
 
@@ -131,7 +134,11 @@ impl WorkflowApi {
         self
     }
 
-    async fn translate_events(&self, events: &mut [temporal_proto::temporal::api::history::v1::HistoryEvent], namespace: &str) -> Result<()> {
+    async fn translate_events(
+        &self,
+        events: &mut [temporal_proto::temporal::api::history::v1::HistoryEvent],
+        namespace: &str,
+    ) -> Result<()> {
         if let Some(search) = &self.search {
             search.translator.outgoing_events(events, namespace).await?;
         }

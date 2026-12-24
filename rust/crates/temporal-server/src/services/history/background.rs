@@ -32,7 +32,15 @@ impl ChasmRegistry for Workflows {
     }
 }
 
-pub(super) async fn visibility(shared: &Shared) -> Result<(Arc<dyn VisibilityManager>, temporal_validation::search_attributes::Translator), String> {
+pub(super) async fn visibility(
+    shared: &Shared,
+) -> Result<
+    (
+        Arc<dyn VisibilityManager>,
+        temporal_validation::search_attributes::Translator,
+    ),
+    String,
+> {
     let config = &shared.dynamic_config;
     let metadata = shared
         .persistence

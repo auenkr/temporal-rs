@@ -441,7 +441,8 @@ impl WorkflowApi {
         let mut history = History {
             events: super::tasks::read_history(shard.as_ref(), &started, true).await?,
         };
-        self.translate_events(&mut history.events, &namespace).await?;
+        self.translate_events(&mut history.events, &namespace)
+            .await?;
         response.new_workflow_task = Some(poll_response(&key, &started, history));
         response.started_response = Some(started);
         Ok(response)
