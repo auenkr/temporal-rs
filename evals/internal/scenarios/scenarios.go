@@ -310,18 +310,32 @@ func namespaceRateLimit(ctx context.Context, e *Env) error {
 	floodCtx, stop := context.WithCancel(ctx)
 	flood := make(chan error, 1)
 	go func() {
-		for floodCtx.Err() == nil {
-			if _, err := exhaustNamespaceLimit(floodCtx, e); err != nil && floodCtx.Err() == nil {
-				flood <- err
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-		flood <- nil
+		flood <- floodHostLimit(floodCtx, e)
 	}()
 	err = limitedSearchAttribute(ctx, e)
 	stop()
 	return errors.Join(err, <-flood)
+}
+
+// floodHostLimit takes the tokens of the host's limit until the context ends. Each request has a new
+// namespace, because the limit of one namespace also counts the requests that the host rejects. The
+// requests are invalid, so that they create nothing.
+func floodHostLimit(ctx context.Context, e *Env) error {
+	for ctx.Err() == nil {
+		_, err := e.Client.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{
+			Namespace: "evals-flood-" + uuid.NewString(),
+		})
+		var invalid *serviceerror.InvalidArgument
+		var exhausted *serviceerror.ResourceExhausted
+		switch {
+		case ctx.Err() != nil || errors.As(err, &invalid):
+		case errors.As(err, &exhausted) && exhausted.Scope == enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM:
+			time.Sleep(time.Millisecond)
+		default:
+			return fmt.Errorf("flood of invalid registrations returned %v", err)
+		}
+	}
+	return nil
 }
 
 func limitedSearchAttribute(ctx context.Context, e *Env) error {
