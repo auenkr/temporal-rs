@@ -1,0 +1,610 @@
+// Overlaid into the eval command to reuse its server configuration.
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	batchspb "go.temporal.io/server/api/batch/v1"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/worker/batcher"
+	"go.temporal.io/server/service/worker/dummy"
+	"go.temporal.io/server/service/worker/workerdeployment"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+const goQueue = "eval-go-drainage"
+const rustQueue = "eval-rust-drainage"
+const identity = "temporal-system@eval@worker"
+
+// A real frontend job must keep its original system queue, input and memo.
+// Only the complete Go service polls that queue. Both SDKs replay its history.
+func TestRustFrontendBatchReplay(t *testing.T) {
+	ctx,cancel:=context.WithTimeout(t.Context(),3*time.Minute)
+	defer cancel()
+	serverEnv,err:=serverEnvironment()
+	if err!=nil { t.Fatal(err) }
+	impl:=map[string]string{}
+	for _,service:=range cluster.Services {impl[service]=cluster.Go}
+	impl["frontend"]=cluster.Rust
+	c,err:=cluster.Start(ctx,cluster.Config{
+		Binaries: map[string]string{cluster.Go:os.Getenv("GO_SERVER"),cluster.Rust:os.Getenv("RUST_SERVER")},
+		Impl:impl,Env:serverEnv,LogDir:t.TempDir(),
+	})
+	if err!=nil {t.Fatal(err)}
+	defer c.Kill()
+	env,err:=scenarios.Setup(ctx,c)
+	if err!=nil {t.Fatal(err)}
+	defer env.Close()
+	cli:=env.Client
+	if err:=c.StopService("worker");err!=nil {t.Fatal(err)}
+	job:="eval-rust-frontend-"+env.Namespace
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:"batch-replay-target"},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	svc:=cli.WorkflowService()
+	_,err=svc.StartBatchOperation(ctx,&workflowservice.StartBatchOperationRequest{
+		Namespace:env.Namespace,JobId:job,Reason:"test worker recovery",
+		TargetExecutions:[]*commonpb.Execution{{BusinessId:target.GetID(),RunId:target.GetRunID(),Type:enumspb.EXECUTION_TYPE_WORKFLOW}},
+		Operation:&workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation:&batchpb.BatchOperationTermination{Identity:identity},
+		},
+	})
+	if err!=nil {t.Fatal(err)}
+	if err:=c.StartService(ctx,"worker");err!=nil {t.Fatal(err)}
+	if err:=target.Get(ctx,nil);!temporal.IsTerminatedError(err){t.Fatalf("target outcome: %v",err)}
+	run:=cli.GetWorkflow(ctx,job,"")
+	if err:=run.Get(ctx,nil);err!=nil {t.Fatal(err)}
+	desc,err:=svc.DescribeBatchOperation(ctx,&workflowservice.DescribeBatchOperationRequest{Namespace:env.Namespace,JobId:job})
+	if err!=nil {t.Fatal(err)}
+	if desc.State!=enumspb.BATCH_OPERATION_STATE_COMPLETED || desc.CompleteOperationCount!=1 || desc.TotalOperationCount!=1 || desc.FailureOperationCount!=0 {t.Fatalf("batch after restart: %v",desc)}
+	full:=&historypb.History{}
+	events:=cli.GetWorkflowHistory(ctx,job,"",false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for events.HasNext(){
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		full.Events=append(full.Events,event)
+	}
+	start:=full.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	if start.GetTaskQueue().GetName()!="temporal-sys-per-ns-tq" || start.GetWorkflowType().GetName()!=batcher.BatchWFTypeProtobufName || string(start.Input.Payloads[0].Metadata["encoding"])!="json/protobuf" {t.Fatalf("unexpected frontend start: %v",start)}
+	replayHistory(t,ctx,full,"rust-frontend-go-worker")
+}
+
+func compareMatching(ctx workflow.Context, name string) ([]bool, error) {
+	var results []bool
+	for _, queue := range []string{goQueue, rustQueue} {
+		act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 45 * time.Second,
+		})
+		for _, activity := range []string{"CheckWorkerDeploymentUserDataPropagation", "CheckUnversionedRampUserDataPropagation"} {
+			input := &deploymentspb.CheckWorkerDeploymentUserDataPropagationRequest{TaskQueueMaxVersions: map[string]int64{name: 1}}
+			if err := workflow.ExecuteActivity(act, activity, input).Get(ctx, nil); err != nil {
+				return nil, err
+			}
+		}
+		for _, taskQueue := range []string{name, "absent-queue"} {
+			input := &deploymentspb.CheckTaskQueuesHavePollersActivityArgs{
+				WorkerDeploymentVersion: &deploymentspb.WorkerDeploymentVersion{DeploymentName: "demo", BuildId: "1.2.3"},
+				TaskQueuesAndTypes: map[string]*deploymentspb.CheckTaskQueuesHavePollersActivityArgs_TaskQueueTypes{
+					taskQueue: {Types: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}},
+				},
+			}
+			var found bool
+			if err := workflow.ExecuteActivity(act, "CheckIfTaskQueuesHavePollers", input).Get(ctx, &found); err != nil {
+				return nil, err
+			}
+			results = append(results, found)
+		}
+	}
+	return results, nil
+}
+
+func compareDrainage(ctx workflow.Context, version *deploymentspb.WorkerDeploymentVersion) ([]*deploymentpb.VersionDrainageInfo, error) {
+	var results []*deploymentpb.VersionDrainageInfo
+	for _, queue := range []string{goQueue, rustQueue} {
+		act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+			TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 45 * time.Second,
+		})
+		var info deploymentpb.VersionDrainageInfo
+		if err := workflow.ExecuteActivity(act, "GetVersionDrainageStatus", version).Get(ctx, &info); err != nil {
+			return nil, err
+		}
+		results = append(results, &info)
+	}
+	return results, nil
+}
+
+func pinnedExecution(ctx workflow.Context) error {
+	return workflow.Sleep(ctx, time.Hour)
+}
+
+func awaitVisibleCount(t *testing.T, ctx context.Context, cli client.Client, namespace string, expected int64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	const query = "TemporalWorkerDeploymentVersion = 'demo:1.2.3' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'"
+	for {
+		response, err := cli.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: namespace, Query: query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.Count == expected {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("visibility count %d, wanted %d", response.Count, expected)
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func TestDeploymentDrainage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	serverEnv, err := serverEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	impl := map[string]string{}
+	for _, service := range cluster.Services {
+		impl[service] = cluster.Go
+	}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Kill()
+	env, err := scenarios.Setup(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer env.Close()
+	cli, err := client.DialContext(ctx, client.Options{
+		HostPort: cluster.FrontendAddress, Namespace: env.Namespace, Identity: identity, DataConverter: sdk.PreferProtoDataConverter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	ns, err := cli.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	versions, deployments := workerdeployment.DrainageForEval(env.Namespace, ns.NamespaceInfo.Id, cli, matchingservice.NewMatchingServiceClient(conn))
+	startGo := func(t *testing.T) func() {
+		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
+		w.RegisterWorkflow(compareDrainage)
+		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
+		w.RegisterWorkflow(compareMatching)
+		for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+			w.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: name})
+		}
+		w.RegisterActivity(batcher.BatchForEval(env.Namespace, ns.NamespaceInfo.Id, cli).BatchActivityWithProtobuf)
+		w.RegisterActivity(versions.GetVersionDrainageStatus)
+		w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
+		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
+		w.RegisterActivity(deployments.CheckUnversionedRampUserDataPropagation)
+		if err := w.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return w.Stop
+	}
+	startRust := func(t *testing.T) func() {
+		rust := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
+		rust.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+env.Namespace, "DRAINAGE_QUEUE="+rustQueue, "TEMPORAL_IDENTITY="+identity)
+		rust.Env = append(rust.Env, "TEMPORAL_NAMESPACE_ID="+ns.NamespaceInfo.Id)
+		rust.Stdout, rust.Stderr = os.Stdout, os.Stderr
+		if err := rust.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if err := rust.Process.Signal(os.Interrupt); err != nil {
+				t.Error(err)
+			}
+			if err := rust.Wait(); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	start := map[string]func(*testing.T) func(){goQueue: startGo, rustQueue: startRust}
+	stop := make(map[string]func())
+	for _, queue := range []string{goQueue, rustQueue} {
+		stop[queue] = start[queue](t)
+		defer func() {
+			if stop[queue] != nil {
+				stop[queue]()
+			}
+		}()
+	}
+	t.Run("visibility", func(t *testing.T) {
+		version := worker.WorkerDeploymentVersion{DeploymentName: "demo", BuildID: "1.2.3"}
+		const queue = "eval-versioned-worker"
+		pinned := worker.New(cli, queue, worker.Options{DeploymentOptions: worker.DeploymentOptions{
+			UseVersioning: true, Version: version, DefaultVersioningBehavior: workflow.VersioningBehaviorPinned,
+		}})
+		pinned.RegisterWorkflow(pinnedExecution)
+		if err := pinned.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer pinned.Stop()
+		// Worker.Start returns before matching processes its first versioned poll.
+		// Retry only that specific registration race, always with the same workflow ID.
+		startCtx, stopStart := context.WithTimeout(ctx, time.Minute)
+		defer stopStart()
+		var target client.WorkflowRun
+		for {
+			var startErr error
+			target, startErr = cli.ExecuteWorkflow(startCtx, client.StartWorkflowOptions{
+				ID: "pinned-execution", TaskQueue: queue, VersioningOverride: &client.PinnedVersioningOverride{Version: version},
+			}, pinnedExecution)
+			if startErr == nil {
+				break
+			}
+			if !strings.Contains(startErr.Error(), worker_versioning.ErrPinnedVersionNotInTaskQueueSubstring) {
+				t.Fatal(startErr)
+			}
+			select {
+			case <-startCtx.Done():
+				t.Fatalf("versioned worker did not register: %v", startErr)
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+		awaitVisibleCount(t, ctx, cli, env.Namespace, 1)
+		check, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "matching-activities", TaskQueue: goQueue}, compareMatching, queue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pollers []bool
+		if err := check.Get(ctx, &pollers); err != nil {
+			t.Fatal(err)
+		}
+		if len(pollers) != 4 || !pollers[0] || pollers[1] || !pollers[2] || pollers[3] {
+			t.Fatalf("Go and Rust versioned and absent pollers: %v", pollers)
+		}
+		verifyDrainage(t, ctx, cli, "active", "demo", enumspb.VERSION_DRAINAGE_STATUS_DRAINING)
+		verifyDrainage(t, ctx, cli, "absent", "missing", enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
+		if err := cli.CancelWorkflow(ctx, target.GetID(), target.GetRunID()); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.Get(ctx, nil); !temporal.IsCanceledError(err) {
+			t.Fatalf("expected canceled pinned workflow, got %v", err)
+		}
+		awaitVisibleCount(t, ctx, cli, env.Namespace, 0)
+		verifyDrainage(t, ctx, cli, "closed", "demo", enumspb.VERSION_DRAINAGE_STATUS_DRAINED)
+	})
+	for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+		for _, queue := range []string{goQueue, rustQueue} {
+			t.Run(name+"-"+queue,func(t *testing.T) {
+				verifyBatch(t,ctx,cli,env.Namespace, ns.NamespaceInfo.Id,queue,name)
+			})
+		}
+	}
+	for _, queue:=range []string{goQueue,rustQueue} {
+		t.Run("signal-query-"+queue,func(t *testing.T) {
+			verifySignalBatch(t,ctx,cli,env.Namespace,ns.NamespaceInfo.Id,queue)
+		})
+	}
+	for _, suffix := range []string{"", "-restart", "-retry"} {
+		timers := make(map[string]timerEvents)
+		for _, queue := range []string{goQueue, rustQueue} {
+			t.Run(queue+suffix, func(t *testing.T) {
+				pause := func() {
+					stop[queue]()
+					stop[queue] = nil
+				}
+				resume := func() {
+					stop[queue] = start[queue](t)
+				}
+				timers[queue] = verifyReservation(t, ctx, cli, env.Namespace, queue, suffix, pause, resume)
+			})
+		}
+		goEvents, rustEvents := timers[goQueue], timers[rustQueue]
+		if !proto.Equal(goEvents.started, rustEvents.started) || !proto.Equal(goEvents.canceled, rustEvents.canceled) {
+			t.Errorf("timer attributes%s differ: Go started=%v canceled=%v, Rust started=%v canceled=%v", suffix, goEvents.started, goEvents.canceled, rustEvents.started, rustEvents.canceled)
+		}
+	}
+}
+
+func verifyDrainage(t *testing.T, ctx context.Context, cli client.Client, label, name string, expected enumspb.VersionDrainageStatus) {
+	t.Helper()
+	started := time.Now()
+	version := &deploymentspb.WorkerDeploymentVersion{DeploymentName: name, BuildId: "1.2.3"}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: goQueue, ID: "eval-drainage-" + label}, compareDrainage, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []*deploymentpb.VersionDrainageInfo
+	if err := run.Get(ctx, &results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 2 {
+		t.Fatalf("expected two activity results, got %d", len(results))
+	}
+	for i, info := range results {
+		if info.GetStatus() != expected || info.GetLastChangedTime() != nil || !info.GetLastCheckedTime().IsValid() || info.GetLastCheckedTime().AsTime().Before(started) || info.GetLastCheckedTime().AsTime().After(time.Now()) {
+			t.Fatalf("%s result %d: %v, wanted %v", label, i, info, expected)
+		}
+	}
+	t.Logf("%s Go and Rust both reported %v", label, expected)
+}
+
+// Observe the timer in real server history. Cancel after it is committed so we can
+// compare the full cancellation path without sleeping for the reservation interval.
+type timerEvents struct {
+	started  *historypb.TimerStartedEventAttributes
+	canceled *historypb.TimerCanceledEventAttributes
+}
+
+func verifyReservation(t *testing.T, ctx context.Context, cli client.Client, namespace, queue, suffix string, pause, resume func()) timerEvents {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if suffix == "-retry" {
+		pause()
+	}
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID: "reservation-" + queue + suffix, TaskQueue: queue,
+	}, dummy.DummyWFTypeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suffix == "-retry" {
+		task, err := cli.WorkflowService().PollWorkflowTaskQueue(ctx,&workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:namespace, TaskQueue:&taskqueuepb.TaskQueue{Name:queue}, Identity:identity,
+		})
+		if err != nil { t.Fatal(err) }
+		if task.GetWorkflowExecution().GetRunId()!=run.GetRunID() { t.Fatal("failed task belonged to another run") }
+		_,err = cli.WorkflowService().RespondWorkflowTaskFailed(ctx,&workflowservice.RespondWorkflowTaskFailedRequest{
+			Namespace:namespace, Identity:identity, TaskToken:task.TaskToken,
+			Cause:enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+		})
+		if err!=nil { t.Fatal(err) }
+		resume()
+	}
+	history := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	expectedFailure := suffix=="-retry"
+	started := false
+	for history.HasNext() {
+		event, err := history.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			if expectedFailure || timer.TimerId != strconv.FormatInt(event.EventId,10) {
+				t.Errorf("Go timer ID must equal timer event ID %d after retry=%v, got %v",event.EventId, suffix=="-retry",timer)
+			}
+			if timer.StartToFireTimeout.AsDuration() != 15*time.Minute {
+				t.Fatalf("timer: %v", timer)
+			}
+			started = true
+			break
+		}
+		if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+			if expectedFailure && failed.Cause==enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE {
+				expectedFailure=false
+				continue
+			}
+			t.Fatalf("workflow task failed: %v", failed)
+		}
+	}
+	if !started {
+		t.Fatal("missing schedule reservation timer")
+	}
+	if suffix == "-retry" {
+		// While no worker can close the execution, redeliver exactly the same cancel
+		// request. The server must persist one request and the replacement one cancel.
+		pause()
+		request := &workflowservice.RequestCancelWorkflowExecutionRequest{
+			Namespace:namespace,Identity:identity,RequestId:"cancel-"+queue,
+			WorkflowExecution:&commonpb.WorkflowExecution{WorkflowId:run.GetID(),RunId:run.GetRunID()},
+		}
+		for range 2 {
+			if _,err:=cli.WorkflowService().RequestCancelWorkflowExecution(ctx,request); err!=nil { t.Fatal(err) }
+		}
+		resume()
+	} else {
+		if suffix=="-restart" { pause(); resume() }
+		if err := cli.CancelWorkflow(ctx, run.GetID(), run.GetRunID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run.Get(ctx, nil); !temporal.IsCanceledError(err) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	events := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	full := &historypb.History{}
+	var timers timerEvents
+	var startedID, requestedID, canceledID int64
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.EventId != int64(len(full.Events)+1) { t.Fatalf("history event out of order: %v",event) }
+		full.Events = append(full.Events, event)
+		if timer := event.GetTimerStartedEventAttributes(); timer != nil {
+			if startedID!=0 { t.Fatal("duplicate timer start") }
+			startedID=event.EventId
+			t.Logf("TimerStarted event %d: %v", event.EventId, timer)
+			timers.started = timer
+		}
+		if event.GetWorkflowExecutionCancelRequestedEventAttributes()!=nil {
+			if requestedID!=0 || startedID==0 { t.Fatal("duplicate or premature cancellation request") }
+			requestedID=event.EventId
+		}
+		if timer := event.GetTimerCanceledEventAttributes(); timer != nil {
+			if canceledID!=0 || requestedID==0 || timer.StartedEventId!=startedID || timer.TimerId!=timers.started.GetTimerId() {
+				t.Errorf("timer cancellation out of order or mismatched: %v",timer)
+			}
+			canceledID=event.EventId
+			t.Logf("TimerCanceled event %d: %v", event.EventId, timer)
+			timers.canceled = timer
+		}
+	}
+	if timers.started == nil || timers.canceled == nil {
+		t.Error("missing timer events")
+	}
+	if len(full.Events) == 0 || full.Events[len(full.Events)-1].GetWorkflowExecutionCanceledEventAttributes() == nil {
+		t.Fatal("expected complete, canceled workflow history")
+	}
+	replayHistory(t, ctx, full, queue)
+	return timers
+}
+
+func replayHistory(t *testing.T, ctx context.Context, full *historypb.History, queue string) {
+	encoded, err := proto.Marshal(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayer := worker.NewWorkflowReplayer()
+	for _, name := range []string{batcher.BatchWFTypeName, batcher.BatchWFTypeProtobufName} {
+		replayer.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: name})
+	}
+	replayer.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
+	if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), full); err != nil {
+		t.Errorf("Go replay: %v", err)
+	} else {
+		t.Logf("Go replayed %d events from %s", len(full.Events), queue)
+	}
+	replay := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"), "--replay-reservation")
+	replay.Stdin = bytes.NewReader(encoded)
+	if output, err := replay.CombinedOutput(); err != nil {
+		t.Errorf("Rust replay: %v: %s", err, output)
+	} else {
+		t.Logf("Rust replayed %d events from %s", len(full.Events), queue)
+	}
+}
+
+func verifySignalBatch(t *testing.T, ctx context.Context, cli client.Client, namespace,id,queue string) {
+	ctx,cancel:=context.WithTimeout(ctx,time.Minute)
+	defer cancel()
+	job:="signal-query-"+queue
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:"signal-batch-target"},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	defer cli.TerminateWorkflow(ctx,target.GetID(),target.GetRunID(),"cleanup")
+	query:="WorkflowId = '"+target.GetID()+"'"
+	for {
+		visible,err:=cli.CountWorkflow(ctx,&workflowservice.CountWorkflowExecutionsRequest{Namespace:namespace,Query:query})
+		if err!=nil {t.Fatal(err)}
+		if visible.Count==1 {break}
+		select {
+		case <-ctx.Done(): t.Fatal(ctx.Err())
+		case <-time.After(100*time.Millisecond):
+		}
+	}
+	data,err:=sdk.PreferProtoDataConverter.ToPayloads("payload")
+	if err!=nil {t.Fatal(err)}
+	input:=&batchspb.BatchOperationInput{
+		NamespaceId:id,BatchType:enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW,
+		Request:&workflowservice.StartBatchOperationRequest{
+			Namespace:namespace,JobId:job,Reason:"query signal",VisibilityQuery:query,
+			Operation:&workflowservice.StartBatchOperationRequest_SignalOperation{
+				SignalOperation:&batchpb.BatchOperationSignal{Identity:identity,Signal:"check",Input:data},
+			},
+		},
+	}
+	// Two different activity executions for the same job must use one
+	// stable signal request ID. This models retry from a page checkpoint.
+	for _,suffix:=range []string{"-first","-retry"} {
+		run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+suffix,TaskQueue:queue},batcher.BatchWFTypeProtobufName,input)
+		if err!=nil {t.Fatal(err)}
+		var result batcher.HeartBeatDetails
+		if err:=run.Get(ctx,&result);err!=nil {t.Fatal(err)}
+		if result.TotalEstimate!=1 || result.SuccessCount!=1 || result.ErrorCount!=0 {t.Fatalf("query signal result: %+v",result)}
+	}
+	events:=cli.GetWorkflowHistory(ctx,target.GetID(),target.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	signals:=0
+	for events.HasNext() {
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		if signal:=event.GetWorkflowExecutionSignaledEventAttributes();signal!=nil {
+			signals++
+			if signal.SignalName!="check" || signal.Identity!=identity || !proto.Equal(signal.Input,data) {t.Fatalf("signal: %v",signal)}
+		}
+	}
+	if signals!=1 {t.Fatalf("wanted one deduplicated signal, got %d",signals)}
+}
+
+func verifyBatch(t *testing.T, ctx context.Context, cli client.Client, namespace,id,queue,name string) {
+	ctx,cancel:=context.WithTimeout(ctx,time.Minute)
+	defer cancel()
+	job:="eval-"+queue+"-"+name
+	target,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job+"-target",TaskQueue:"batch-target"},pinnedExecution)
+	if err!=nil {t.Fatal(err)}
+	req:=&workflowservice.StartBatchOperationRequest{
+		Namespace:namespace,JobId:job,Reason:"verify batch termination",
+		Operation:&workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation:&batchpb.BatchOperationTermination{Identity:identity},
+		},
+	}
+	if name==batcher.BatchWFTypeName {
+		req.Executions=[]*commonpb.WorkflowExecution{{WorkflowId:target.GetID(),RunId:target.GetRunID()},{WorkflowId:job+"-absent"}}
+	} else {
+		req.TargetExecutions=[]*commonpb.Execution{{BusinessId:target.GetID(),RunId:target.GetRunID(),Type:enumspb.EXECUTION_TYPE_WORKFLOW},{BusinessId:job+"-absent",Type:enumspb.EXECUTION_TYPE_WORKFLOW}}
+	}
+	input:=&batchspb.BatchOperationInput{NamespaceId:id,Request:req,BatchType:enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW}
+	run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:job,TaskQueue:queue},name,input)
+	if err!=nil {t.Fatal(err)}
+	var result batcher.HeartBeatDetails
+	if err:=run.Get(ctx,&result);err!=nil {t.Fatal(err)}
+	if result.SuccessCount!=2 || result.ErrorCount!=0 || result.CurrentPage!=1 || result.TotalEstimate!=2 || result.PageToken!=nil { t.Fatalf("batch result: %+v",result) }
+	if err:=target.Get(ctx,nil);!temporal.IsTerminatedError(err) { t.Fatalf("expected terminated target: %v",err) }
+	full:=&historypb.History{}
+	events:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var scheduled,memos int
+	for events.HasNext(){
+		event,err:=events.Next()
+		if err!=nil {t.Fatal(err)}
+		full.Events=append(full.Events,event)
+		if a:=event.GetActivityTaskScheduledEventAttributes();a!=nil {
+			scheduled++
+			var actual batchspb.BatchOperationInput
+			if err:=sdk.PreferProtoDataConverter.FromPayloads(a.Input,&actual);err!=nil {t.Fatal(err)}
+			if actual.AttemptsOnRetryableError!=50 || actual.ActivityHeartbeatTimeout.AsDuration()!=10*time.Second || !proto.Equal(actual.Request,req) ||
+				a.ActivityType.Name!="BatchActivityWithProtobuf" || a.ActivityId!=strconv.FormatInt(event.EventId,10) || a.TaskQueue.Name!=queue ||
+				a.HeartbeatTimeout.AsDuration()!=10*time.Second || a.ScheduleToStartTimeout.AsDuration()!=5*time.Minute ||
+				a.RetryPolicy.GetBackoffCoefficient()!=1.7 || a.RetryPolicy.GetInitialInterval().AsDuration()!=10*time.Second || a.RetryPolicy.GetMaximumInterval().AsDuration()!=5*time.Minute {
+				t.Fatalf("scheduled activity: %v, input: %v",a,&actual)
+			}
+		}
+		if attrs:=event.GetWorkflowPropertiesModifiedEventAttributes();attrs!=nil {
+			memos++
+			var stats batcher.BatchOperationStats
+			if err:=sdk.PreferProtoDataConverter.FromPayload(attrs.UpsertedMemo.Fields[batcher.BatchOperationStatsMemo],&stats);err!=nil || stats.NumSuccess!=2 || stats.NumFailure!=0 {t.Fatalf("batch memo: %v %v",stats,err)}
+		}
+	}
+	if scheduled!=1 || memos!=1 {t.Fatalf("scheduled %d activities and wrote %d memos",scheduled,memos)}
+	replayHistory(t,ctx,full,queue)
+}

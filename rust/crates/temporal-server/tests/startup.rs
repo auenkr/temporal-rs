@@ -2,6 +2,8 @@
 
 #[path = "startup/history.rs"]
 mod history;
+#[path = "startup/worker.rs"]
+mod worker;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,10 @@ use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
 
 const CLUSTER: &str = "active";
+
+// Config stores ports, not listeners. Keep another fixture from reusing a port
+// between constructing this fixture's config and binding its services.
+static STARTUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type Events = Arc<Mutex<Vec<String>>>;
 
@@ -106,8 +112,16 @@ fn config(database: &str) -> Config {
         sql: Some(sql),
         ..Default::default()
     };
-    let [frontend, frontend_membership, matching, matching_membership] = free_ports();
-    let [history, history_membership] = free_ports();
+    let [
+        frontend,
+        frontend_membership,
+        matching,
+        matching_membership,
+        history,
+        history_membership,
+        worker,
+        worker_membership,
+    ] = free_ports();
     let section = |grpc_port, membership_port| Section {
         rpc: Rpc {
             grpc_port,
@@ -141,6 +155,7 @@ fn config(database: &str) -> Config {
             ("frontend".into(), section(frontend, frontend_membership)),
             ("matching".into(), section(matching, matching_membership)),
             ("history".into(), section(history, history_membership)),
+            ("worker".into(), section(worker, worker_membership)),
         ]),
         ..Default::default()
     }
@@ -172,18 +187,19 @@ async fn with_server(config: Config, test: impl AsyncFnOnce(Vec<Shared>)) -> Vec
     let stubs = Arc::new(Stubs::default());
     let (stop, stopped) = oneshot::channel::<()>();
     let names = [ServiceName::Frontend, ServiceName::Matching];
-    let server = tokio::spawn({
+    let mut server = tokio::spawn({
         let stubs = stubs.clone();
         async move {
             let stopped = async { stopped.await.unwrap() };
             run_until(config, &names, true, &*stubs, stopped).await
         }
     });
-    eventually("both services start", async || {
-        assert!(!server.is_finished(), "the server stopped");
-        (stubs.events.lock().unwrap().len() == 2).then_some(())
-    })
-    .await;
+    tokio::select! {
+        result = &mut server => panic!("server exited during startup: {result:?}"),
+        () = eventually("both services start", async || {
+            (stubs.events.lock().unwrap().len() == 2).then_some(())
+        }) => {}
+    }
     let shared = stubs.shared.lock().unwrap().clone();
     test(shared).await;
     stop.send(()).unwrap();
@@ -193,6 +209,7 @@ async fn with_server(config: Config, test: impl AsyncFnOnce(Vec<Shared>)) -> Vec
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serves_until_it_is_told_to_stop() {
+    let _guard = STARTUP.lock().await;
     let config = config("serves");
     let managers = managers(&config).await;
     let mut watching = None;
@@ -262,6 +279,7 @@ async fn serves_until_it_is_told_to_stop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn keeps_settings_that_the_database_has() {
+    let _guard = STARTUP.lock().await;
     let first = config("keeps");
     // Keeps the database in memory.
     let _managers = managers(&first).await;
@@ -282,6 +300,7 @@ async fn keeps_settings_that_the_database_has() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_what_is_missing() {
+    let _guard = STARTUP.lock().await;
     let start = async |config: Config| {
         let names = [ServiceName::Matching];
         let stop = std::future::pending();
