@@ -3,6 +3,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod activities;
+mod batch;
 mod build_ids;
 mod executions;
 mod histories;
@@ -56,6 +57,8 @@ pub use self::visibility::Stores;
 use crate::{chain::RequestInfo, errors};
 
 struct Limits {
+    batch_enabled: Property<bool, Namespace>,
+    max_batches: Property<i64, Namespace>,
     max_id_length: Property<i64, Global>,
     blob_size_error: Property<i64, Namespace>,
     blob_size_warn: Property<i64, Namespace>,
@@ -206,6 +209,8 @@ impl WorkflowHandler {
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
             limits: Limits {
+                batch_enabled: keys::FRONTEND_ENABLE_BATCHER.get(config),
+                max_batches: keys::FRONTEND_MAX_CONCURRENT_BATCH_OPERATION_PER_NAMESPACE.get(config),
                 max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
                 blob_size_error: keys::BLOB_SIZE_LIMIT_ERROR.get(config),
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
@@ -319,6 +324,7 @@ macro_rules! handlers {
 }
 
 handlers! {
+    start_batch_operation: StartBatchOperationRequest => StartBatchOperationResponse,
     register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,
     list_namespaces: ListNamespacesRequest => ListNamespacesResponse,
     describe_namespace: DescribeNamespaceRequest => DescribeNamespaceResponse,

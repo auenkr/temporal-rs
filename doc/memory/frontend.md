@@ -235,7 +235,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | SetWorkerDeploymentManager | no | POST `/namespaces/{namespace}/worker-deployments/{deployment_name}/set-manager` |
 | UpdateWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/update/{request.input.name}` |
 | PollWorkflowExecutionUpdate | yes |  |
-| StartBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
+| StartBatchOperation | partial | POST `/namespaces/{namespace}/batch-operations/{job_id}` |
 | StopBatchOperation | no | POST `/namespaces/{namespace}/batch-operations/{job_id}/stop` |
 | DescribeBatchOperation | no | GET `/namespaces/{namespace}/batch-operations/{job_id}` |
 | ListBatchOperations | no | GET `/namespaces/{namespace}/batch-operations` |
@@ -442,3 +442,11 @@ workflow start, poll, completion and history reads to the shared history
 and matching clients. Run 51504179892 exercised these methods through the
 fixture, including a Go read of the same five events after the swap. This
 does not verify every endpoint or establish production cold-start parity.
+
+Run 51510467275 verified cold startup of the public Rust server with Go peers.
+13/14 core scenarios passed. RestartWorker failed on StartBatchOperation.
+The new path starts the Go protobuf batch workflow on temporal-sys-per-ns-tq
+with visibility query selectors, Go-compatible legacy operation numbers, JSON
+protobuf input, memo, search attributes and the namespace concurrency limit.
+Signal, terminate, cancel and delete are handled. Explicit execution lists,
+other batch operation types and batch administration remain unsupported.
