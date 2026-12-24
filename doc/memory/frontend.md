@@ -864,3 +864,15 @@ barrier. Both Go and Rust Frontends returned FailedPrecondition and the
 expected NamespaceNotActiveFailure namespace, current cluster and active
 cluster on opt-out. Both Go History cases returned identical five-event
 histories from standby before and after the swap.
+
+Run 51625211011 found two fixture hazards. PostgreSQL could run out of
+connections during replacement. Bound each process to six primary and
+three visibility connections. An idle shard can retain the timestamp
+from its first acknowledgement, so compare against the launch epoch
+of the active Frontend, not the later time of the first status query.
+
+Run 51626409007 at d3093d3b passed all four combinations. Both Go History
+cases confirmed fresh acknowledgements for all four shards via direct
+History GetReplicationStatus before both writes, plus identical five-event
+standby histories. The Rust code matches 93755746, which passed the check
+job of 51624852736.
