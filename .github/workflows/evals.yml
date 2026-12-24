@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, query, workflow_complete, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, workflow_timeout_visibility]
+        options: [all, restarts, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, workflow_timeout_visibility]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -70,6 +70,11 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Inventory public frontend dispatch
+        run: |
+          mkdir -p "$RESULTS"
+          python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
+        shell: bash
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod

@@ -22,6 +22,8 @@ temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
 temporal-streambatcher = { path = "../temporal-streambatcher" }
+temporal-worker = { path = "../temporal-worker" }
+temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

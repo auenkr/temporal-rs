@@ -420,6 +420,8 @@ mod tests {
         ("POSTGRES_SEEDS", "db"),
         ("POSTGRES_PWD", "secret"),
     ];
+    /// Declares the only service besides the worker that has no Rust implementation.
+    const INTERNAL_FRONTEND: &[(&str, &str)] = &[("USE_INTERNAL_FRONTEND", "true")];
 
     fn run_with(args: &[&str], env: &[(&str, &str)]) -> Outcome {
         run_with_env(args, &[DATABASE, env].concat())
@@ -448,37 +450,40 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(&run_with(&["start"], &[]), "frontend, matching, worker");
+        assert_missing(&run_with(&["start"], &[]), "worker");
     }
 
     #[test]
     fn service_flag_spellings() {
         for args in [
-            ["start", "--service", "frontend"].as_slice(),
-            &["start", "-service", "frontend"],
-            &["start", "--svc=frontend"],
-            &["start", "-svc", "frontend"],
+            ["start", "--service", "internal-frontend"].as_slice(),
+            &["start", "-service", "internal-frontend"],
+            &["start", "--svc=internal-frontend"],
+            &["start", "-svc", "internal-frontend"],
         ] {
-            assert_missing(&run_with(args, &[]), "frontend");
+            assert_missing(&run_with(args, INTERNAL_FRONTEND), "internal-frontend");
         }
         assert_missing(
             &run_with(
                 &[
                     "start",
                     "--service",
-                    "history, worker",
+                    "internal-frontend, worker",
                     "--service=matching",
                 ],
-                &[],
+                INTERNAL_FRONTEND,
             ),
-            "worker, matching",
+            "internal-frontend, worker",
         );
     }
 
     #[test]
     fn command_line_services_replace_environment() {
-        let env = [("TEMPORAL_SERVICES", "history,matching")];
-        assert_missing(&run_with(&["start"], &env), "matching");
+        let env = [
+            ("TEMPORAL_SERVICES", "internal-frontend,matching"),
+            INTERNAL_FRONTEND[0],
+        ];
+        assert_missing(&run_with(&["start"], &env), "internal-frontend");
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 
@@ -490,16 +495,16 @@ mod tests {
                 "--service",
                 "worker",
                 "--services",
-                "frontend,history",
+                "frontend,internal-frontend",
             ],
-            &[],
+            INTERNAL_FRONTEND,
         );
         assert!(
             outcome
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "frontend");
+        assert_missing(&outcome, "internal-frontend");
     }
 
     #[test]

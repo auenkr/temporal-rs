@@ -22,6 +22,13 @@ use tokio::time::Instant;
 
 use crate::error::Result;
 
+pub mod activity;
+mod registration;
+pub mod workflow;
+pub use registration::{DeploymentVisibility, Deployments};
+pub(crate) mod rpc;
+pub use rpc::{HistoryRpc, MatchingRpc};
+
 type Deadline = Option<Instant>;
 
 /// The answer to an added task.
