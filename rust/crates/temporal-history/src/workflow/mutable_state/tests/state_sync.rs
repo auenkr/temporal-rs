@@ -25,13 +25,8 @@ fn transition(version: i64, count: i64) -> Option<VersionedTransition> {
 fn copy_of(state: &MutableState) -> MutableState {
     let shard: Arc<dyn Shard> = Arc::new(TestShard::default());
     let namespace = Arc::new(Namespace::new(namespace_detail(), false, 0));
-    let copy = MutableState::from_record(
-        shard,
-        Settings::default(),
-        namespace,
-        state.to_record(),
-        1,
-    );
+    let copy =
+        MutableState::from_record(shard, Settings::default(), namespace, state.to_record(), 1);
     copy.unwrap()
 }
 
@@ -94,7 +89,11 @@ fn drift(state: &MutableState) -> i64 {
 fn mutation() {
     let mut source = written_run();
     let mut target = copy_of(&source);
-    let task_status = target.pending().activity(SCHEDULED).unwrap().timer_task_status;
+    let task_status = target
+        .pending()
+        .activity(SCHEDULED)
+        .unwrap()
+        .timer_task_status;
     assert_ne!(task_status, timer_status::NONE);
 
     source.pending.delete_timer("timer");
@@ -260,7 +259,10 @@ fn tombstones() {
     let timer = || Some(StateMachineKey::TimerId("timer".to_owned()));
     let apply = |batches: Vec<_>| -> Result<(usize, bool)> {
         let mut target = copy_of(&source);
-        let before = target.execution_info().sub_state_machine_tombstone_batches.len();
+        let before = target
+            .execution_info()
+            .sub_state_machine_tombstone_batches
+            .len();
         let mut mutation = mutation_of(&source);
         mutation.updated_timer_infos.clear();
         mutation.sub_state_machine_tombstone_batches = batches;
@@ -400,12 +402,22 @@ async fn reset() {
     assert!(state.is_state_dirty());
 
     let seconds = |seconds| Some(to_proto_duration(Duration::from_secs(seconds)));
-    let after = |seconds| Some(to_proto_timestamp(NOW + chrono::TimeDelta::seconds(seconds)));
+    let after = |seconds| {
+        Some(to_proto_timestamp(
+            NOW + chrono::TimeDelta::seconds(seconds),
+        ))
+    };
     let events = loader(events, Vec::new());
     state.execution_info.workflow_run_timeout = seconds(100);
     state.restart_timeouts(&events).await.unwrap();
-    assert_eq!(state.execution_info().workflow_run_expiration_time, after(100));
-    assert_eq!(state.execution_info().workflow_execution_expiration_time, None);
+    assert_eq!(
+        state.execution_info().workflow_run_expiration_time,
+        after(100)
+    );
+    assert_eq!(
+        state.execution_info().workflow_execution_expiration_time,
+        None
+    );
     let timers = kinds(state.insert_tasks(), Category::TIMER);
     assert!(timers.contains(&TaskKind::WorkflowRunTimeout { version: 0 }));
 
