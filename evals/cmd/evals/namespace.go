@@ -14,6 +14,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -51,7 +52,7 @@ func namespaceSmoke() (err error) {
 	deprecatedName := goName + "-deprecated"
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
-	var deployment *workflowservice.DescribeWorkerDeploymentResponse
+	var deployment deploymentState
 	var targets standaloneTargets
 	var rustAnswers, rustAdmin, rustEndpoints []standaloneAnswer
 	var admin adminTarget
@@ -167,8 +168,8 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return fmt.Errorf("replay deployment through Go: %w", err)
 				}
-				if !proto.Equal(deployment, replayed) {
-					return fmt.Errorf("deployment changed across frontend swap: Rust %v, Go %v", deployment, replayed)
+				if !proto.Equal(deployment.parent, replayed.parent) || !proto.Equal(deployment.version, replayed.version) {
+					return fmt.Errorf("deployment changed across frontend swap: Rust %v %v, Go %v %v", deployment.parent, deployment.version, replayed.parent, replayed.version)
 				}
 				fmt.Println("Go replayed Rust deployment creation and returned the same state")
 				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
@@ -252,8 +253,13 @@ func checkHTTPMissingNamespace(ctx context.Context, name string) error {
 	return nil
 }
 
+type deploymentState struct {
+	parent  *workflowservice.DescribeWorkerDeploymentResponse
+	version *workflowservice.DescribeWorkerDeploymentVersionResponse
+}
+
 // Replay the same request through both frontends against a single deployment workflow.
-func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) (*workflowservice.DescribeWorkerDeploymentResponse, error) {
+func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowServiceClient, ns string) (deploymentState, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	req := &workflowservice.CreateWorkerDeploymentRequest{
@@ -261,17 +267,40 @@ func deploymentSmoke(ctx context.Context, client workflowservice.WorkflowService
 	}
 	created, err := client.CreateWorkerDeployment(ctx, req)
 	if err != nil {
-		return nil, err
+		return deploymentState{}, err
 	}
 	state, err := client.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{
 		Namespace: ns, DeploymentName: req.DeploymentName,
 	})
 	if err != nil {
-		return nil, err
+		return deploymentState{}, err
 	}
 	if state.GetWorkerDeploymentInfo().GetName() != req.DeploymentName || len(state.GetConflictToken()) == 0 ||
 		!bytes.Equal(created.GetConflictToken(), state.GetConflictToken()) {
-		return nil, fmt.Errorf("inconsistent deployment create %v and describe %v", created, state)
+		return deploymentState{}, fmt.Errorf("inconsistent deployment create %v and describe %v", created, state)
 	}
-	return state, nil
+	version := &deploymentpb.WorkerDeploymentVersion{DeploymentName: req.DeploymentName, BuildId: "evals-v1"}
+	_, err = client.CreateWorkerDeploymentVersion(ctx, &workflowservice.CreateWorkerDeploymentVersionRequest{
+		Namespace: ns, DeploymentVersion: version, Identity: req.Identity, RequestId: "evals-version",
+	})
+	if err != nil {
+		return deploymentState{}, fmt.Errorf("create version: %w", err)
+	}
+	detail, err := client.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace: ns, DeploymentVersion: version, ReportTaskQueueStats: true,
+	})
+	if err != nil {
+		return deploymentState{}, fmt.Errorf("describe version: %w", err)
+	}
+	state, err = client.DescribeWorkerDeployment(ctx, &workflowservice.DescribeWorkerDeploymentRequest{
+		Namespace: ns, DeploymentName: req.DeploymentName,
+	})
+	if err != nil {
+		return deploymentState{}, err
+	}
+	if !proto.Equal(version, detail.GetWorkerDeploymentVersionInfo().GetDeploymentVersion()) ||
+		len(state.GetWorkerDeploymentInfo().GetVersionSummaries()) != 1 {
+		return deploymentState{}, fmt.Errorf("missing version in %v or %v", detail, state)
+	}
+	return deploymentState{state, detail}, nil
 }
