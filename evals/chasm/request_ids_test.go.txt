@@ -1,0 +1,60 @@
+package chasm
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"time"
+
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func (s *nodeSuite) TestRustRequestIDs() {
+	root, err := s.newTestTree(s.partitionedSnapshotTestNodes())
+	s.Require().NoError(err)
+	clean, local := root.PartitionedSnapshot(nil)
+	write := func(suffix string, message proto.Message) {
+		data, err := proto.Marshal(message)
+		s.Require().NoError(err)
+		s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS")+"."+suffix, data, 0600))
+	}
+	write("live", &persistencespb.WorkflowMutableState{ChasmNodes: root.Snapshot(nil).Nodes})
+	write("clean", &persistencespb.WorkflowMutableState{ChasmNodes: clean.Nodes})
+	write("local", local)
+	incoming := proto.CloneOf(clean.Nodes[""])
+	incoming.Metadata.LastUpdateVersionedTransition.TransitionCount++
+	attrs := incoming.Metadata.GetComponentAttributes()
+	inserted := proto.CloneOf(attrs.SideEffectTasks[0])
+	inserted.VersionedTransitionOffset = 0
+	inserted.PhysicalTaskStatus = physicalTaskStatusCreated
+	attrs.SideEffectTasks = []*persistencespb.ChasmComponentAttributes_Task{inserted, attrs.SideEffectTasks[0]}
+	attrs.PureTasks[0].ScheduledTime.Seconds++
+	attrs.PureTasks[0].PhysicalTaskStatus = physicalTaskStatusCreated
+	updates := map[string]*persistencespb.ChasmNode{"": incoming}
+	write("updates", &persistencespb.WorkflowMutableState{ChasmNodes: updates})
+	s.Require().NoError(root.applyUpdates(updates, false))
+	write("applied", &persistencespb.WorkflowMutableState{ChasmNodes: root.Snapshot(nil).Nodes})
+
+	var types bytes.Buffer
+	for id, component := range s.registry.Components() {
+		fmt.Fprintf(&types, "component %d %s\n", id, component.FullyQualifiedName())
+	}
+	for id, task := range s.registry.Tasks() {
+		fmt.Fprintf(&types, "task %d %s\n", id, task.fqType())
+	}
+	s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS")+".types", types.Bytes(), 0600))
+	node := s.testComponentTree()
+	for _, entry := range []struct {
+		id string
+		seconds int64
+	}{{"b", 10}, {"d", 10}, {"c", 10}, {"e", 9}, {"a", 10}} {
+		s.timeSource.Update(time.Unix(entry.seconds, 123))
+		s.Require().NoError(node.AttachRequestID(entry.id, 4, 0))
+	}
+	ids, err := node.requestIDs(false)
+	s.Require().NoError(err)
+	data, err := proto.Marshal(ids)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(os.Getenv("CHASM_IDS"), data, 0600))
+}

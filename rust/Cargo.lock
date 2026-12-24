@@ -2794,9 +2794,46 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "prost",
+ "prost-types",
  "temporal-common",
+ "temporal-namespace",
+ "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "temporal-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "heck",
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-membership",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-proto",
+ "temporal-rpc",
+ "temporal-tchannel",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3122,6 +3159,7 @@ dependencies = [
  "h2",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "md-5",
  "prost",
