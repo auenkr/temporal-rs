@@ -5,12 +5,16 @@ mod cache;
 mod eager;
 mod rpc;
 
+pub use cache::WorkflowCache;
+pub use rpc::Frontend;
+
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use temporal_common::{
     backoff,
     error::{ErrorKind, ServiceError},
+    quotas::{RateLimiter, SimpleRateLimiter},
 };
 use temporal_proto::temporal::api::{
     common::v1::WorkerVersionCapabilities,
@@ -20,7 +24,7 @@ use temporal_proto::temporal::api::{
         DescribeNamespaceRequest, GetSystemInfoRequest, PollActivityTaskQueueRequest,
         PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
         RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskCompletedResponse,
-        ShutdownWorkerRequest, workflow_service_client::WorkflowServiceClient,
+        ShutdownWorkerRequest,
     },
 };
 use tokio::{
@@ -29,13 +33,15 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Channel;
 
 use crate::{
     Completion, Duration, Error, Heartbeat, Registry, Responder, Run, TaskError, WorkerOptions,
-    WorkflowTask, env::lock, task::has_full_history,
+    WorkflowTask,
+    env::lock,
+    local::LocalLimits,
+    task::{SDK_NAME, SDK_VERSION, has_full_history},
 };
-use cache::Cache;
+use cache::CachedRuns;
 use eager::EagerActivity;
 use rpc::{Client, Pages, is_too_large};
 
@@ -51,12 +57,19 @@ pub struct WorkerConfig {
     /// The worker deployment. Empty for a worker outside of one.
     pub deployment_name: String,
     pub use_versioning: bool,
-    /// How many workflow runs stay in memory. With 0 each workflow task replays its workflow.
-    pub cached_workflows: usize,
+    /// Who the server takes this worker for. Not part of the histories.
+    pub client_name: &'static str,
+    pub client_version: &'static str,
+    /// The workflow runs that stay in memory, possibly together with those of other workers.
+    pub cache: Arc<WorkflowCache>,
     pub workflow_pollers: usize,
     pub activity_pollers: usize,
     pub concurrent_workflow_tasks: usize,
     pub concurrent_activities: usize,
+    pub concurrent_local_activities: usize,
+    /// How many activities may start. Those that come with a workflow task do not count.
+    pub activities_per_second: f64,
+    pub local_activities_per_second: f64,
     pub sticky_timeout: Duration,
     /// How long running tasks may go on after the worker is told to stop.
     pub stop_timeout: Duration,
@@ -72,11 +85,16 @@ impl WorkerConfig {
             build_id: String::new(),
             deployment_name: String::new(),
             use_versioning: false,
-            cached_workflows: 10_000,
+            client_name: SDK_NAME,
+            client_version: SDK_VERSION,
+            cache: WorkflowCache::new(10_000),
             workflow_pollers: 2,
             activity_pollers: 2,
             concurrent_workflow_tasks: 1000,
             concurrent_activities: 1000,
+            concurrent_local_activities: 1000,
+            activities_per_second: 100_000.0,
+            local_activities_per_second: 100_000.0,
             sticky_timeout: Duration::from_secs(5),
             stop_timeout: Duration::ZERO,
         }
@@ -117,9 +135,10 @@ struct Shared {
     options: Arc<WorkerOptions>,
     registry: Arc<Registry>,
     client: Client,
-    cache: Cache,
+    cache: CachedRuns,
     balance: Mutex<Balance>,
     activity_slots: Arc<Semaphore>,
+    activity_limiter: SimpleRateLimiter,
     /// To the task that runs what the server hands out along with other answers.
     eager_activities: mpsc::UnboundedSender<EagerActivity>,
     /// Tells the server which polls end when the worker stops.
@@ -130,12 +149,12 @@ struct Shared {
 
 /// Runs until `stop` is cancelled or the server refuses the worker for good.
 pub async fn run(
-    client: WorkflowServiceClient<Channel>,
+    client: Frontend,
     config: WorkerConfig,
     registry: Arc<Registry>,
     stop: CancellationToken,
 ) -> Result<(), ServiceError> {
-    let client = Client::new(client);
+    let client = Client::new(client, &config);
     let info = tokio::select! {
         () = stop.cancelled() => return Ok(()),
         info = client.call(GetSystemInfoRequest::default(), |mut c, r| async move {
@@ -159,7 +178,7 @@ pub async fn run(
         .is_some_and(|capabilities| capabilities.worker_poll_complete_on_shutdown);
 
     let instance_key = uuid::Uuid::new_v4().to_string();
-    let sticky_queue = if config.cached_workflows > 0 {
+    let sticky_queue = if config.cache.is_enabled() {
         format!("{}:{}", config.identity, uuid::Uuid::new_v4())
     } else {
         String::new()
@@ -175,12 +194,17 @@ pub async fn run(
         supports_sdk_metadata: capabilities.sdk_metadata,
         supports_build_id_versioning: capabilities.build_id_based_versioning,
         replay_only: false,
+        local_limits: Some(Arc::new(LocalLimits::new(
+            config.concurrent_local_activities,
+            config.local_activities_per_second,
+        ))),
     };
     let (eager_activities, eager) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
         activity_slots: Arc::new(Semaphore::new(config.concurrent_activities)),
         eager_activities,
-        cache: Cache::new(config.cached_workflows),
+        activity_limiter: SimpleRateLimiter::new(config.activities_per_second, 1),
+        cache: CachedRuns::new(config.cache.clone()),
         config,
         options: Arc::new(options),
         registry,
@@ -445,8 +469,14 @@ impl Shared {
                 Ok(response) => {
                     retry = PollRetry::default();
                     if !response.task_token.is_empty() {
-                        let shared = self.clone();
+                        let (shared, stop) = (self.clone(), stop.clone());
                         tasks.spawn(async move {
+                            tokio::select! {
+                                // The server gives the activity to somebody else later.
+                                () = stop.cancelled() => return,
+                                // A burst of one is always enough for one.
+                                _ = shared.activity_limiter.wait_n(1, None) => {}
+                            }
                             shared.process_activity_task(response).await;
                             drop(slot);
                         });

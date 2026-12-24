@@ -4,8 +4,24 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+#[cfg(feature = "worker-batch")]
+use temporal_common::quotas::{
+    DynamicRateLimiter, RateLimiter,
+    calculator::{QuotaLogger, cluster_aware_quota},
+};
+#[cfg(feature = "worker-batch")]
+use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::ServiceName;
+#[cfg(feature = "worker-batch")]
+use temporal_membership::ServiceResolver;
 use temporal_worker::runtime::{NamespaceManager, NamespaceRuntime};
+#[cfg(feature = "worker-batch")]
+use temporal_worker::{
+    batcher::PAGE_SIZE,
+    components::{Components, Dependencies},
+};
+#[cfg(feature = "worker-batch")]
+use temporal_workflow::worker::Frontend;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 use tonic::service::Routes;
@@ -18,8 +34,24 @@ use crate::startup::{Listener, Service, Shared};
 
 pub const HEALTH_SERVICE: &str = "temporal.api.workflowservice.v1.WorkerService";
 
-/// Opt in for an isolated namespace dedicated to batch workflows. No wildcard
-/// registration is safe while other per-namespace components are incomplete.
+/// The limit for all admin batches on this host.
+#[cfg(feature = "worker-batch")]
+fn admin_batch_limiter(
+    config: &Arc<Collection>,
+    resolver: Arc<dyn ServiceResolver>,
+) -> Arc<dyn RateLimiter> {
+    let host = keys::ADMIN_BATCHER_HOST_RPS.get(config);
+    let all_hosts = keys::ADMIN_BATCHER_GLOBAL_RPS.get(config);
+    let count = move || resolver.available_member_count();
+    let log = QuotaLogger::new("admin-batcher");
+    Arc::new(DynamicRateLimiter::outgoing(move || {
+        let quota = cluster_aware_quota(Some(&count), host.get(), all_hosts.get());
+        log.observe("", quota)
+    }))
+}
+
+/// Opt in for one namespace. No wildcard registration is safe while other per-namespace components
+/// are incomplete.
 #[cfg(feature = "worker-batch")]
 pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let namespace = std::env::var("TEMPORAL_WORKER_BATCH_NAMESPACE").map_err(|e| e.to_string())?;
@@ -31,19 +63,25 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
         .map(|v| v.parse::<i32>())
         .transpose()
         .map_err(|e| e.to_string())?
-        .unwrap_or(1000);
-    if !(1..=1000).contains(&page_size) {
-        return Err("batch page size must be between 1 and 1000".into());
+        .unwrap_or(PAGE_SIZE);
+    if !(1..=PAGE_SIZE).contains(&page_size) {
+        return Err(format!("batch page size must be between 1 and {PAGE_SIZE}"));
     }
-    let runtime = temporal_worker::sdk::BatchRuntime {
-        history: shared.clients.history(),
+    let resolver = (shared.monitor.resolver(ServiceName::Worker)).map_err(|e| e.to_string())?;
+    let admin = (shared.clients)
+        .admin(shared.cluster.current_cluster_name())
+        .map_err(|e| e.to_string())?;
+    let runtime = Components::new(Dependencies {
         namespace,
-        page_size,
-        frontend: std::env::var("TEMPORAL_WORKER_FRONTEND_URL").map_err(|e| e.to_string())?,
-        matching: shared.matching().map_err(|e| e.to_string())?,
-        metrics: shared.metrics.clone(),
         config: shared.dynamic_config.clone(),
-    };
+        metrics: shared.metrics.clone(),
+        local_frontend: Frontend::new(shared.rpc.local_frontend()),
+        frontend: shared.clients.frontend(),
+        admin,
+        history: shared.clients.history(),
+        admin_batch_limiter: admin_batch_limiter(&shared.dynamic_config, resolver),
+        batch_page_size: page_size,
+    });
     namespace_service(
         shared,
         format!("rust-worker-{}", std::process::id()),

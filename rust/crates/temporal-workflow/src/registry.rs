@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 
+use temporal_common::headers::{CallerInfo, scope};
 use temporal_proto::temporal::api::common::v1::{Payloads, RetryPolicy};
 
 use crate::{ActivityContext, Context, Duration, Error};
@@ -48,6 +49,7 @@ pub(crate) type Activity = Arc<
 pub struct Registry {
     workflows: BTreeMap<String, Workflow>,
     activities: BTreeMap<String, Activity>,
+    caller: Option<CallerInfo>,
 }
 
 impl Registry {
@@ -77,6 +79,11 @@ impl Registry {
         self.activities.insert(name.to_owned(), Arc::new(run));
     }
 
+    /// Whom the calls of the activities come from, for the limits of the other services.
+    pub fn run_activities_as(&mut self, caller: CallerInfo) {
+        self.caller = Some(caller);
+    }
+
     pub(crate) fn has_workflows(&self) -> bool {
         !self.workflows.is_empty()
     }
@@ -93,10 +100,14 @@ impl Registry {
     }
 
     pub(crate) fn find_activity(&self, name: &str) -> Result<Activity, String> {
-        self.activities
-            .get(name)
-            .cloned()
-            .ok_or_else(|| missing("activity", name, &self.activities))
+        let activity = self.activities.get(name).cloned();
+        let activity = activity.ok_or_else(|| missing("activity", name, &self.activities))?;
+        let Some(caller) = self.caller.clone() else {
+            return Ok(activity);
+        };
+        Ok(Arc::new(move |context, input| -> Boxed<_> {
+            Box::pin(scope::background(caller.clone(), activity(context, input)))
+        }))
     }
 }
 

@@ -5,13 +5,14 @@ use std::{any::Any, sync::Arc, time::Instant};
 use chrono::{DateTime, Utc};
 use temporal_common::{
     go::math,
+    quotas::{RateLimiter, SimpleRateLimiter},
     timestamp::{from_proto_duration, to_proto_duration},
 };
 use temporal_proto::temporal::api::{
     common::v1::{Payloads, RetryPolicy, WorkflowExecution},
     enums::v1::TimeoutType,
 };
-use tokio::sync::{mpsc::UnboundedSender, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc::UnboundedSender, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -45,8 +46,8 @@ pub struct ActivityContext {
     pub info: ActivityInfo,
     /// Cancelled when nobody waits for the result any more, also after the deadline.
     pub cancel: CancellationToken,
-    /// Nothing for a local activity.
-    pub(crate) heartbeat: Option<watch::Sender<Option<Payloads>>>,
+    /// Where [`Self::heartbeat`] puts the details. Nothing for a local activity.
+    pub heartbeat: Option<watch::Sender<Option<Payloads>>>,
 }
 
 impl ActivityContext {
@@ -186,7 +187,13 @@ impl LocalTask {
     }
 
     /// Runs the current attempt in the background.
-    fn attempt(&mut self, info: &Info, activity: Result<Activity, String>, events: &Events) {
+    fn attempt(
+        &mut self,
+        info: &Info,
+        activity: Result<Activity, String>,
+        limits: Option<&Arc<LocalLimits>>,
+        events: &Events,
+    ) {
         let (id, events) = (self.id.clone(), events.clone());
         if self.cancel.is_cancelled() {
             let _ = events.send(LocalEvent::Finished {
@@ -204,16 +211,11 @@ impl LocalTask {
                 return;
             }
         };
-        let started_time = Utc::now();
         let to_close = self.options.schedule_to_close;
+        let to_start = self.options.start_to_close;
         let closes = plus(self.scheduled, to_close);
-        let mut deadline = plus(started_time, self.options.start_to_close).min(closes);
-        if self.attempt > 1
-            && let Some(expires) = self.expires
-        {
-            deadline = deadline.min(expires);
-        }
-        let info = ActivityInfo {
+        let expires = self.expires.filter(|_| self.attempt > 1);
+        let mut info = ActivityInfo {
             activity_id: id.clone(),
             activity_type: self.activity_type.clone(),
             attempt: self.attempt,
@@ -222,24 +224,44 @@ impl LocalTask {
             workflow_type: info.workflow_type.clone(),
             workflow_execution: info.execution.clone(),
             scheduled_time: self.scheduled,
-            started_time,
-            deadline,
+            started_time: self.scheduled,
+            deadline: closes,
             heartbeat_timeout: Duration::ZERO,
             is_local: true,
             heartbeat_details: None,
         };
         let cancel = self.cancel.child_token();
-        let left = (deadline - started_time).to_std().unwrap_or_default();
-        let deadline = tokio::time::Instant::now() + left;
-        let context = ActivityContext {
-            info,
-            cancel: cancel.clone(),
-            heartbeat: None,
-        };
-        // A task of its own, so that a panic does not reach the workflow, and so that an activity
-        // that ignores its cancellation does not hold up the workflow.
-        let run = tokio::spawn(activity(context, self.input.clone()));
+        let (input, limits) = (self.input.clone(), limits.cloned());
         tokio::spawn(async move {
+            let slot = async {
+                match &limits {
+                    Some(limits) => limits.slot().await,
+                    None => None,
+                }
+            };
+            let _slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    let result = Err(Error::canceled(None));
+                    let _ = events.send(LocalEvent::Finished { id, result });
+                    return;
+                }
+                slot = slot => slot,
+            };
+            // Waiting for a slot does not take from the time of the attempt.
+            info.started_time = Utc::now();
+            let deadline = plus(info.started_time, to_start).min(closes);
+            info.deadline = expires.map_or(deadline, |expires| deadline.min(expires));
+            let left = (info.deadline - info.started_time).to_std();
+            let deadline = tokio::time::Instant::now() + left.unwrap_or_default();
+            let context = ActivityContext {
+                info,
+                cancel: cancel.clone(),
+                heartbeat: None,
+            };
+            // A task of its own, so that a panic does not reach the workflow, and so that an
+            // activity that ignores its cancellation does not hold up the workflow.
+            let run = tokio::spawn(activity(context, input));
             let result = tokio::select! {
                 biased;
                 result = run => result.unwrap_or_else(|error| Err(panicked(error))),
@@ -256,6 +278,28 @@ impl LocalTask {
             };
             let _ = events.send(LocalEvent::Finished { id, result });
         });
+    }
+}
+
+/// How many local activities a worker runs at once, and how many it starts in a second.
+pub(crate) struct LocalLimits {
+    slots: Arc<Semaphore>,
+    limiter: SimpleRateLimiter,
+}
+
+impl LocalLimits {
+    pub fn new(slots: usize, per_second: f64) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots)),
+            limiter: SimpleRateLimiter::new(per_second, 1),
+        }
+    }
+
+    async fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        let slot = self.slots.clone().acquire_owned().await.ok();
+        // A burst of one is always enough for one.
+        let _ = self.limiter.wait_n(1, None).await;
+        slot
     }
 }
 
@@ -276,25 +320,38 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
 }
 
 /// Starts the local activities that the workflow asked for since the last call.
-pub(crate) fn start_new(env: &mut Env, registry: &Arc<Registry>, events: &Events) {
+pub(crate) fn start_new(
+    env: &mut Env,
+    registry: &Arc<Registry>,
+    limits: Option<&Arc<LocalLimits>>,
+    events: &Events,
+) {
     for task in env.local.iter_mut().filter(|task| !task.started) {
         task.started = true;
         task.scheduled = Utc::now();
         task.attempt(
             &env.info,
             registry.find_activity(&task.activity_type),
+            limits,
             events,
         );
     }
 }
 
 /// Runs an activity again after its backoff.
-pub(crate) fn start_again(env: &mut Env, id: &str, registry: &Arc<Registry>, events: &Events) {
+pub(crate) fn start_again(
+    env: &mut Env,
+    id: &str,
+    registry: &Arc<Registry>,
+    limits: Option<&Arc<LocalLimits>>,
+    events: &Events,
+) {
     if let Some(task) = env.local.iter_mut().find(|task| task.id == id) {
         task.attempt += 1;
         task.attempt(
             &env.info,
             registry.find_activity(&task.activity_type),
+            limits,
             events,
         );
     }

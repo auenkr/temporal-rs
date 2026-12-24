@@ -19,7 +19,7 @@ use temporal_proto::temporal::{
         history::v1::{HistoryEvent, history_event::Attributes},
         workflowservice::v1::{
             GetWorkflowExecutionHistoryRequest, RequestCancelWorkflowExecutionRequest,
-            TerminateWorkflowExecutionRequest, workflow_service_client::WorkflowServiceClient,
+            TerminateWorkflowExecutionRequest,
         },
     },
     server::{
@@ -36,11 +36,12 @@ use temporal_proto::temporal::{
         },
     },
 };
-use temporal_workflow::{ActivityContext, Error, Registry, value};
+use temporal_workflow::{ActivityContext, Error, Registry, value, worker::Frontend};
 use tokio::time::{Instant, timeout_at};
-use tonic::{Request, Response, transport::Channel};
+use tonic::{Request, Response};
 
 use super::workflow::Settings;
+use crate::service_error;
 
 pub(super) const START_WORKFLOW: &str = "StartWorkflow";
 pub(super) const WATCH_WORKFLOW: &str = "WatchWorkflow";
@@ -81,7 +82,7 @@ pub struct Activities {
     pub settings: Settings,
     /// For all schedules of the namespace on this worker.
     pub start_limiter: Arc<dyn RateLimiter>,
-    pub frontend: WorkflowServiceClient<Channel>,
+    pub frontend: Frontend,
     pub history: Arc<dyn HistoryService>,
     /// Migrations fail without it, and the schedule stays as it is.
     pub migration: Option<Arc<dyn MigrationTarget>>,
@@ -118,10 +119,8 @@ fn translate(error: ServiceError, prefix: &str) -> Error {
     let name = error.type_name();
     let retryable =
         error.is_service_transient() || matches!(error.kind(), ErrorKind::DeadlineExceeded);
-    // The SDK names the type of a cause without its package.
-    let short = name.rsplit('.').next().unwrap_or_default().to_owned();
-    let cause = Error::application(error.to_string(), short, false);
-    Error::application(format!("{prefix}: {error}"), name, !retryable).with_cause(cause)
+    Error::application(format!("{prefix}: {error}"), name, !retryable)
+        .with_cause(service_error(&error))
 }
 
 fn deadline_exceeded() -> ServiceError {
@@ -501,7 +500,7 @@ fn migration_blocked(
     }
     if !settings.migration_enabled() {
         let message = "MigrateScheduleToChasm: migration is currently disabled";
-        return Some(Error::application(message, "errorString", false));
+        return Some(Error::application(message, "", false));
     }
     let state = request.state.as_ref()?;
     // The start of a backfill is not in the backfill any more, so its position would be lost.
@@ -607,6 +606,6 @@ mod tests {
         };
         assert_eq!(blocked(&request).as_deref(), Some("namespace_mismatch"));
         request.namespace_id = "id".to_owned();
-        assert_eq!(blocked(&request).as_deref(), Some("errorString"));
+        assert_eq!(blocked(&request).as_deref(), Some(""));
     }
 }

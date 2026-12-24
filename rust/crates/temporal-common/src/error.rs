@@ -532,36 +532,6 @@ impl ServiceError {
         )
     }
 
-    /// The name of the error's type in Go, as `util.ErrorType` returns it.
-    pub fn type_name(&self) -> String {
-        /// Takes the leading identifier, which is the name of the variant in derived `Debug` output.
-        struct Variant(String);
-
-        impl fmt::Write for Variant {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                for c in s.chars() {
-                    if !c.is_ascii_alphanumeric() {
-                        return Err(fmt::Error);
-                    }
-                    self.0.push(c);
-                }
-                Ok(())
-            }
-        }
-
-        match self.kind() {
-            ErrorKind::Unknown => "errors.errorString".into(),
-            ErrorKind::Grpc(_) => "status.Error".into(),
-            ErrorKind::Cancelled => "serviceerror.Canceled".into(),
-            kind => {
-                let mut name = Variant(String::new());
-                // The error only means that the name is complete.
-                let _ = fmt::write(&mut name, format_args!("{kind:?}"));
-                format!("serviceerror.{}", name.0)
-            }
-        }
-    }
-
     /// `common.IsServiceTransientError`.
     pub fn is_service_transient(&self) -> bool {
         !matches!(

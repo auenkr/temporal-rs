@@ -16,6 +16,7 @@ serde_json = "1"
 temporal-common = { path = "../temporal-common" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto.workspace = true
+temporal-rpc = { path = "../temporal-rpc" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

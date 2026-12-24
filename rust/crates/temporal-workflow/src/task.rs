@@ -38,7 +38,7 @@ use crate::{
     env::{Env, lock},
     execution::{self, End, Execution},
     history::{History, Query, is_command_event},
-    local::{self, LocalEvent},
+    local::{self, LocalEvent, LocalLimits},
     matching::match_replay,
     registry::WorkflowResult,
 };
@@ -90,7 +90,7 @@ impl TaskError {
 }
 
 /// What the worker says about itself.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct WorkerOptions {
     pub namespace: String,
     pub identity: String,
@@ -106,6 +106,7 @@ pub struct WorkerOptions {
     pub supports_build_id_versioning: bool,
     /// Only replays, and starts no local activities.
     pub replay_only: bool,
+    pub(crate) local_limits: Option<Arc<LocalLimits>>,
 }
 
 impl WorkerOptions {
@@ -379,7 +380,9 @@ impl Run {
                 Some(LocalEvent::Finished { id, result }) => (id, result),
                 Some(LocalEvent::TryAgain { id }) => {
                     let mut env = lock(&execution.env);
-                    local::start_again(&mut env, &id, &execution.registry, &execution.local_events);
+                    let limits = self.options.local_limits.as_ref();
+                    let events = &execution.local_events;
+                    local::start_again(&mut env, &id, &execution.registry, limits, events);
                     continue;
                 }
                 None => return Ok(None),
@@ -605,7 +608,9 @@ impl Run {
         let mut env = lock(&execution.env);
         let waits = execution.ended.is_none() && task.query.is_none() && !env.local.is_empty();
         if waits && !self.options.replay_only {
-            local::start_new(&mut env, &execution.registry, &execution.local_events);
+            let limits = self.options.local_limits.as_ref();
+            let events = &execution.local_events;
+            local::start_new(&mut env, &execution.registry, limits, events);
             if wait {
                 return None;
             }

@@ -4,7 +4,7 @@ use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
 use prost::{Message, bytes::Bytes};
-use temporal_common::{backoff, error::ServiceError, go};
+use temporal_common::{backoff, error::ServiceError, go, headers};
 use temporal_proto::temporal::api::{
     common::v1::WorkflowExecution,
     enums::v1::EncodingType,
@@ -14,23 +14,30 @@ use temporal_proto::temporal::api::{
         workflow_service_client::WorkflowServiceClient,
     },
 };
+use temporal_rpc::client::Connection;
 use tokio::time::Instant;
-use tonic::{Code, Request, Response, Status, metadata::MetadataValue, transport::Channel};
-
-use crate::{
-    HistoryPages,
-    task::{SDK_NAME, SDK_VERSION},
+use tonic::{
+    Code, Request, Response, Status,
+    metadata::{Ascii, MetadataValue},
 };
+
+use super::WorkerConfig;
+use crate::HistoryPages;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// The frontend refuses polls without a deadline. It answers after a minute.
 const POLL_TIMEOUT: Duration = Duration::from_secs(70);
 const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
 
-type Service = WorkflowServiceClient<Channel>;
+/// The connection of a worker.
+pub type Frontend = WorkflowServiceClient<Connection>;
 
 #[derive(Clone)]
-pub(super) struct Client(Service);
+pub(super) struct Client {
+    frontend: Frontend,
+    name: MetadataValue<Ascii>,
+    version: MetadataValue<Ascii>,
+}
 
 /// The errors that the Go SDK repeats a call after.
 pub(super) fn is_retryable(error: &ServiceError) -> bool {
@@ -54,28 +61,32 @@ pub(super) fn is_too_large(error: &ServiceError) -> bool {
 }
 
 impl Client {
-    pub fn new(client: Service) -> Self {
-        Self(client.max_decoding_message_size(MAX_MESSAGE_SIZE))
+    pub fn new(frontend: Frontend, config: &WorkerConfig) -> Self {
+        Self {
+            frontend: frontend.max_decoding_message_size(MAX_MESSAGE_SIZE),
+            name: MetadataValue::from_static(config.client_name),
+            version: MetadataValue::from_static(config.client_version),
+        }
     }
 
     async fn send<Q, T, F>(
         &self,
         message: Q,
         timeout: Duration,
-        send: impl FnOnce(Service, Request<Q>) -> F,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
     ) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
         let mut request = Request::new(message);
         request.set_timeout(timeout);
-        let headers = request.metadata_mut();
-        headers.insert("client-name", MetadataValue::from_static(SDK_NAME));
-        headers.insert("client-version", MetadataValue::from_static(SDK_VERSION));
+        let metadata = request.metadata_mut();
+        metadata.insert(headers::CLIENT_NAME, self.name.clone());
+        metadata.insert(headers::CLIENT_VERSION, self.version.clone());
         let versions = MetadataValue::from_static(">=1.0.0 <2.0.0");
-        headers.insert("supported-server-versions", versions);
+        metadata.insert(headers::SUPPORTED_SERVER_VERSIONS, versions);
         // The deadline of the request only counts for the server.
-        match tokio::time::timeout(timeout, send(self.0.clone(), request)).await {
+        match tokio::time::timeout(timeout, send(self.frontend.clone(), request)).await {
             Ok(result) => Ok(result?.into_inner()),
             Err(_) => Err(Status::deadline_exceeded("context deadline exceeded").into()),
         }
@@ -84,7 +95,7 @@ impl Client {
     pub async fn poll<Q, T, F>(
         &self,
         request: Q,
-        send: impl FnOnce(Service, Request<Q>) -> F,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
     ) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<Response<T>, Status>>,
@@ -96,7 +107,7 @@ impl Client {
     pub async fn once<Q, T, F>(
         &self,
         request: Q,
-        send: impl FnOnce(Service, Request<Q>) -> F,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
     ) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<Response<T>, Status>>,
@@ -107,7 +118,7 @@ impl Client {
     pub async fn call<Q: Clone, T, F>(
         &self,
         request: Q,
-        send: impl Fn(Service, Request<Q>) -> F,
+        send: impl Fn(Frontend, Request<Q>) -> F,
     ) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<Response<T>, Status>>,
@@ -120,7 +131,7 @@ impl Client {
         &self,
         timeout: Duration,
         request: Q,
-        send: impl Fn(Service, Request<Q>) -> F,
+        send: impl Fn(Frontend, Request<Q>) -> F,
     ) -> Result<T, ServiceError>
     where
         F: Future<Output = Result<Response<T>, Status>>,

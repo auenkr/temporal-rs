@@ -15,7 +15,6 @@ use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
 use temporal_proto::temporal::{
     api::{
         common::v1::WorkflowExecution, history::v1::History,
-        workflowservice::v1::workflow_service_client::WorkflowServiceClient,
     },
     server::api::historyservice::v1::{
         PollMutableStateRequest, PollMutableStateResponse, RequestCancelWorkflowExecutionRequest,
@@ -24,6 +23,7 @@ use temporal_proto::temporal::{
         history_service_server::HistoryService,
     },
 };
+use temporal_rpc::client::{Connection, Options, Target};
 use temporal_schedule::{DEFAULT_WARN_ITERATIONS, SpecBuilder};
 use temporal_worker::scheduler::{Activities, Settings, register_activities, register_workflow};
 use temporal_workflow::{Registry, replay, worker};
@@ -93,7 +93,10 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let frontend = WorkflowServiceClient::connect(env::var("TEMPORAL_ADDRESS")?).await?;
+    let address = env::var("TEMPORAL_ADDRESS")?;
+    let address = address.trim_start_matches("http://").to_owned();
+    let connection = Connection::new(Target::Host(address), Options::default());
+    let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
     let history = HistoryServiceClient::connect(env::var("HISTORY_ADDRESS")?).await?;
     let activities = Activities {
         namespace_id: env::var("TEMPORAL_NAMESPACE_ID")?,
