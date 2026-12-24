@@ -418,3 +418,10 @@ still require a backend that is unavailable in this binary.
 - UpdateNamespace, schedules, worker deployment administration and other
   workflow rows marked no remain unimplemented. The fixture is retained for
   its Go → Rust → Go checks independently of production evals.
+
+The namespace swap fixture starts the Go worker against Go first. Production
+eval 51505778029 instead cold-started the Go SDK against Rust and hit
+RST_STREAM PROTOCOL_ERROR. Go's membership resolver URL has no path, so
+grpc-go uses an empty :authority. The h2 parser rejects this before tonic can
+dispatch GetSystemInfo. The production branch tests a scoped local h2 patch
+without changing peer configuration or Go code.
