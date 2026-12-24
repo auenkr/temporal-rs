@@ -9,12 +9,12 @@ use std::str::FromStr;
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use chrono::{DateTime, SecondsFormat, Utc};
-use prost::Message as _;
+use prost::{Message, Name};
 use serde_json::{Map, Value, json};
 use temporal_persistence::tasks::{Category, CategoryType, Key};
 use temporal_persistence::types::*;
 use temporal_persistence::wire::{HistoryBranch, HistoryBranchRange};
-use temporal_persistence::{DataBlob, EncodingType, PersistenceError};
+use temporal_persistence::{DataBlob, EncodingType, PersistenceError, Stored};
 
 /// A Go value.
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ impl<'a> Go<'a> {
         Go(&self.0[key])
     }
 
-    fn set(self) -> Option<Self> {
+    pub fn set(self) -> Option<Self> {
         (!self.0.is_null()).then_some(self)
     }
 
@@ -66,6 +66,24 @@ impl<'a> Go<'a> {
         BASE64_STANDARD.decode(self.str(key)).expect(key)
     }
 
+    /// A message as the base64 of its encoding, which is how manager requests have them.
+    pub fn to_message<T: Message + Default + Name>(self) -> Stored<T> {
+        let bytes = BASE64_STANDARD.decode(self.0.as_str().unwrap_or_default());
+        Stored::from_blob(&DataBlob::proto3(bytes.expect("base64"))).expect("message")
+    }
+
+    pub fn message<T: Message + Default + Name>(self, key: &str) -> Stored<T> {
+        self.get(key).to_message()
+    }
+
+    pub fn opt_message<T: Message + Default + Name>(self, key: &str) -> Option<Stored<T>> {
+        self.get(key).set().map(Go::to_message)
+    }
+
+    pub fn messages<T: Message + Default + Name>(self, key: &str) -> Vec<Stored<T>> {
+        self.list(key).map(Go::to_message).collect()
+    }
+
     pub fn list(self, key: &str) -> impl Iterator<Item = Go<'a>> {
         self.0[key].as_array().into_iter().flatten().map(Go)
     }
@@ -78,7 +96,7 @@ impl<'a> Go<'a> {
             .map(|(k, v)| (k, Go(v)))
     }
 
-    fn map<K: FromStr<Err: Debug> + Ord, V>(
+    pub fn map<K: FromStr<Err: Debug> + Ord, V>(
         self,
         key: &str,
         value: impl Fn(Go<'a>) -> V,
@@ -92,7 +110,7 @@ impl<'a> Go<'a> {
         self.map(key, Go::to_blob)
     }
 
-    fn keys<K: FromStr<Err: Debug> + Ord>(self, key: &str) -> BTreeSet<K> {
+    pub fn keys<K: FromStr<Err: Debug> + Ord>(self, key: &str) -> BTreeSet<K> {
         self.object(key)
             .map(|(k, _)| k.parse().expect(key))
             .collect()
@@ -134,8 +152,11 @@ impl<'a> Go<'a> {
     }
 
     pub fn task_key(self, key: &str) -> Key {
-        let key = self.get(key);
-        Key::new(key.time("FireTime"), key.i64("TaskID"))
+        self.get(key).to_task_key()
+    }
+
+    pub fn to_task_key(self) -> Key {
+        Key::new(self.time("FireTime"), self.i64("TaskID"))
     }
 
     pub fn page(self, token: &str) -> PageRequest {
@@ -312,7 +333,7 @@ impl<'a> Go<'a> {
     }
 }
 
-fn category(text: &str) -> Category {
+pub fn category(text: &str) -> Category {
     let name = text.split('(').next().unwrap_or_default();
     [
         Category::TRANSFER,
@@ -329,6 +350,10 @@ fn category(text: &str) -> Category {
     .into_iter()
     .find(|c| c.name == name)
     .unwrap_or_else(|| panic!("unknown task category {text:?}"))
+}
+
+pub fn base64(data: impl AsRef<[u8]>) -> Value {
+    BASE64_STANDARD.encode(data).into()
 }
 
 /// Go reads an empty token as `[]byte{}`, but its stores return nil for "no more pages".
@@ -433,6 +458,10 @@ pub fn error(e: &PersistenceError) -> Value {
         E::WorkflowRunAlreadyExists { run_id, status, .. } => {
             fields["RunID"] = run_id.clone().into();
             fields["Status"] = (*status).into();
+        }
+        E::ResourceExhausted { cause, scope, .. } => {
+            fields["Cause"] = (*cause as i32).into();
+            fields["Scope"] = (*scope as i32).into();
         }
         E::ShardOwnershipLost { shard_id, .. } => fields["ShardID"] = (*shard_id).into(),
         E::NamespaceNotFound(name) => fields["Msg"] = name.clone().into(),
