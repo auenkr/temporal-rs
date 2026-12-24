@@ -15,6 +15,7 @@ use temporal_proto::temporal::api::common::v1::{
 };
 use temporal_proto::temporal::api::deployment::v1::WorkerDeploymentOptions;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
+use temporal_proto::temporal::api::session::v1::worker_session_options::Admission;
 use temporal_proto::temporal::api::session::v1::{SingleSessionOptions, WorkerSessionOptions};
 use temporal_proto::temporal::api::taskqueue::v1::ConcurrencyLimit;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;

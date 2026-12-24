@@ -357,20 +357,22 @@ RPCs: every RPC has a Rust handler, and none returns UNIMPLEMENTED for a part of
 
 Dynamic config that has no effect:
 
-- `matching.fairnessKeyRateLimitCacheSize`, `matching.queryWorkflowTaskTimeoutLogRate`,
-  `matching.throttledLogRPS`, `matching.workerControllerNoPollerHookWindow`, `system.enableDeployments`.
-- `system.visibilityDisableOrderByClause`, `system.visibilityEnableManualPagination`.
+- `matching.throttledLogRPS`: Rust has no throttled logger.
 - Wide events, which need an OTEL logger: `matching.enableWorkerConfigEvents`,
   `matching.enableWorkerMetricsEvents`, `matching.workerMetricsEventInterval`,
   `system.taskQueueUserDataReplicationEvents`.
 
-`matching.maxTaskQueuesInDeployment` is loaded in Go too, but not used there.
+These have no effect in Go's Matching either: `matching.maxTaskQueuesInDeployment` and
+`system.enableDeployments` are loaded but not used, `matching.fairnessKeyRateLimitCacheSize` is only the
+size of a cache that nothing but tests reads, and `system.visibilityDisableOrderByClause` and
+`system.visibilityEnableManualPagination` only change list queries on Elasticsearch, while Matching only
+counts.
 
 Task hooks (`hooks.rs`) are never called. The Go server has no implementation of them either, except in
 tests, and `matching.workerControllerNoPollerHookWindow` is only for them.
 
-Background jobs: all are ported. The latest are the scale manager (`scaling.rs`), and `emitLogicalBacklogMetrics`, `updateEphemeralData` and
-`ephemeralDataChanged` (`partition_jobs.rs`).
+Background jobs: all are ported. The latest are the scale manager (`scaling.rs`), and
+`emitLogicalBacklogMetrics`, `updateEphemeralData` and `ephemeralDataChanged` (`partition_jobs.rs`).
 
 ## Sessions
 
