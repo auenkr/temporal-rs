@@ -132,3 +132,9 @@ statuses without modifying the source. Restore by position only on a final
 local snapshot. Replication mutations require task identity matching instead.
 The Go overlay supplies live and clean WorkflowMutableState messages plus
 ChasmLocalState from the same Go tree to check the split and round trip.
+
+For replication, compare side effects by versioned transition and offset.
+Pure tasks compare scheduled time first. Equal keys reuse local data and
+status, while inserts clear incoming statuses. The overlay compares Go
+applyUpdates against Rust after an insertion, removal, and reschedule.
+Persisted-node mutation does not yet maintain visibility or runtime caches.

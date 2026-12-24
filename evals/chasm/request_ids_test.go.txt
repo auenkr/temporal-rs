@@ -22,6 +22,19 @@ func (s *nodeSuite) TestRustRequestIDs() {
 	write("live", &persistencespb.WorkflowMutableState{ChasmNodes: root.Snapshot(nil).Nodes})
 	write("clean", &persistencespb.WorkflowMutableState{ChasmNodes: clean.Nodes})
 	write("local", local)
+	incoming := proto.CloneOf(clean.Nodes[""])
+	incoming.Metadata.LastUpdateVersionedTransition.TransitionCount++
+	attrs := incoming.Metadata.GetComponentAttributes()
+	inserted := proto.CloneOf(attrs.SideEffectTasks[0])
+	inserted.VersionedTransitionOffset = 0
+	inserted.PhysicalTaskStatus = physicalTaskStatusCreated
+	attrs.SideEffectTasks = []*persistencespb.ChasmComponentAttributes_Task{inserted, attrs.SideEffectTasks[0]}
+	attrs.PureTasks[0].ScheduledTime.Seconds++
+	attrs.PureTasks[0].PhysicalTaskStatus = physicalTaskStatusCreated
+	updates := map[string]*persistencespb.ChasmNode{"": incoming}
+	write("updates", &persistencespb.WorkflowMutableState{ChasmNodes: updates})
+	s.Require().NoError(root.applyUpdates(updates, false))
+	write("applied", &persistencespb.WorkflowMutableState{ChasmNodes: root.Snapshot(nil).Nodes})
 
 	var types bytes.Buffer
 	for id, component := range s.registry.Components() {

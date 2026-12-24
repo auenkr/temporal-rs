@@ -1,5 +1,7 @@
 //! Persisted CHASM tree snapshots and their cluster-local physical task state.
 
+mod replication;
+pub use replication::NodesMutation;
 use std::collections::BTreeMap;
 
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -105,6 +107,14 @@ mod tests {
         assert_eq!(local, ChasmLocalState::decode(read("local").as_slice()).unwrap());
         assert_eq!(clean.merge_cluster_local_state(&local), MergeResult::default());
         assert_eq!(clean, live);
+        let mut replicated = live.clone();
+        replicated.apply_mutation(NodesMutation {
+            updated: snapshot("updates").nodes,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(replicated, snapshot("applied"));
+        replicated.apply_snapshot(NodesSnapshot::default()).unwrap();
+        assert_eq!(replicated.nodes.into_keys().collect::<Vec<_>>(), [""]);
         let min = VersionedTransition { namespace_failover_version: 0, transition_count: 1 };
         assert!(live.snapshot(Some(&min)).nodes.is_empty());
 
