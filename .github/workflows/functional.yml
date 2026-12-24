@@ -10,6 +10,9 @@ on:
       services:
         description: Services that run in Rust, separated by commas
         default: matching
+      binary_run:
+        description: Reuse the functional binaries from this run
+        default: ''
       rust_run:
         description: Recompare existing Rust artifacts (also supply go_run)
         default: ''
@@ -37,7 +40,7 @@ env:
 
 jobs:
   build:
-    if: ${{ !inputs.rust_run }}
+    if: ${{ !inputs.rust_run && !inputs.binary_run }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -71,12 +74,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bin
-          path: ${{ runner.temp }}/bin
+          github-token: ${{ github.token }}
           retention-days: 3
 
   test:
     name: ${{ matrix.group }} (${{ matrix.matching }})
     needs: build
+    if: always() && !cancelled() && !inputs.rust_run && (inputs.binary_run || needs.build.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
@@ -98,6 +102,8 @@ jobs:
         with:
           name: bin
           path: ${{ runner.temp }}/bin
+          run-id: ${{ inputs.binary_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Start the database
         run: docker compose -f go/develop/github/docker-compose.yml up --detach --wait postgresql
       - name: Test
@@ -124,11 +130,12 @@ jobs:
           export TEMPORAL_TEST_EXTERNAL_SERVER="$RUNNER_TEMP/bin/functional_host"
           export TEMPORAL_TEST_EXTERNAL_LOGS="$logs/external"
           status=0
-          "$RUNNER_TEMP/bin/functional.test" -test.v=test2json -test.timeout 40m -test.run "$tests" \
+          "$RUNNER_TEMP/bin/functional.test" -test.count=5 -test.v=test2json -test.timeout 40m -test.run "$tests" \
             -persistenceType=sql -persistenceDriver=postgres12 > "$logs/output.txt" 2>&1 || status=$?
           go tool test2json -t < "$logs/output.txt" > "$logs/results.jsonl"
           grep -aE '^\S?\s*--- (FAIL|SKIP)|^panic:|^FAIL|^ok|^PASS' "$logs/output.txt" | head -300 || true
           echo "exit status $status"
+          test "$status" = 0
           # The comparison decides. Without any result the test did not run at all.
           grep -q '"Action":"\(pass\|fail\)","Test"\|"Action":"\(pass\|fail\)".*"Test"' "$logs/results.jsonl"
       - name: Compress the logs
