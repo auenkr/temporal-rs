@@ -432,7 +432,7 @@ for_both_kinds! {
     throttles_writes
     writes_although_the_caller_gave_up
     next_owner_gets_unfinished_tasks
-    lease_is_retried
+    next_owner_starts_after_failed_lease
     initialization_fails
     gauges_are_cleared
 }
@@ -561,7 +561,7 @@ async fn deletes_in_batches(is_fair: bool) {
     setup.wait_for_tasks(7).await;
     let mut tasks = setup.host.tasks();
     tasks.sort_by_key(|task| task.fair_level());
-    for (i, batch) in tasks.chunks_exact(3).enumerate() {
+    for (i, batch) in tasks.as_chunks::<3>().0.iter().enumerate() {
         finish(&batch[0], Ok(()));
         finish(&batch[1], Ok(()));
         sleep(StdDuration::from_millis(50)).await;
@@ -1162,7 +1162,8 @@ async fn drains(is_fair: bool) {
         finish(task, Ok(()));
     }
     eventually(|| setup.host.drained.load(SeqCst) == 1).await;
-    assert_eq!(setup.stored().tasks.len(), 2);
+    // The FIFO reader of a new owner does not know what is deleted, so it deletes at once.
+    assert_eq!(setup.stored().tasks.len(), if is_fair { 2 } else { 0 });
     setup.manager.final_deletion().await;
     assert_eq!(setup.stored().tasks.len(), 0);
     sleep(StdDuration::from_secs(1)).await;
@@ -1410,7 +1411,7 @@ async fn next_owner_gets_unfinished_tasks(is_fair: bool) {
     assert_eq!(setup.stored().tasks.len(), 5);
 }
 
-async fn lease_is_retried(is_fair: bool) {
+async fn next_owner_starts_after_failed_lease(is_fair: bool) {
     let setup = Setup::new(is_fair);
     setup.create_queue(Vec::new()).await;
     let store = setup.store.clone();
