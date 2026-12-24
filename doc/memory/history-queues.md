@@ -213,6 +213,8 @@ goes to the DLQ, ordinary ones too, for example workflow tasks and timeouts, unt
 Also those that Go had finished before the swap, because Go saves its queue state only now and
 then. Merging them with Go is safe: it drops the finished ones. Do not swap a cluster with
 running Nexus operations to Rust before that, unless you merge the DLQ afterwards.
+Green in run 51559795067 on 883f6729: Go read and merged all nine tasks of the run (transfer 2,
+timer 4, visibility 2, outbound 1), and the operation then timed out exactly once.
 
 Two traps for scenarios: the server sends an SDK worker a made-up close event of type
 continued-as-new for some history filters, so read all events to see the real one. Go also appends
