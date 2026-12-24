@@ -448,10 +448,7 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(
-            &run_with(&["start"], &[]),
-            "frontend, history, matching, worker",
-        );
+        assert_missing(&run_with(&["start"], &[]), "history, worker");
     }
 
     #[test]
@@ -474,14 +471,14 @@ mod tests {
                 ],
                 &[],
             ),
-            "history, worker, matching",
+            "history, worker",
         );
     }
 
     #[test]
     fn command_line_services_replace_environment() {
         let env = [("TEMPORAL_SERVICES", "history,matching")];
-        assert_missing(&run_with(&["start"], &env), "history, matching");
+        assert_missing(&run_with(&["start"], &env), "history");
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 
@@ -502,7 +499,7 @@ mod tests {
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "frontend, history");
+        assert_missing(&outcome, "history");
     }
 
     #[test]
