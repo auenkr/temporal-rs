@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Each push is compared with main, not with the push before it, so an older run has nothing to add.
+concurrency:
+  group: worker-components-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   select:
     runs-on: ubuntu-24.04

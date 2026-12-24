@@ -49,6 +49,9 @@ eligible components. Selector failure also runs all eligible components and
 leaves a failed selector check. A synthetic Git history in Actions compares
 the decisions against each old component CLI whenever selector logic changes.
 
+Before this, each push to a worker branch started five workflows that each needed a runner to
+decide, and the three backlog jobs of `matching.yml` ran on every push, affected or not.
+
 Main pushes and manual focused dispatches retain the original workflows,
 job names and independent affected.yml entry points. Worker reusable jobs
 are grouped under Worker components with the original component names.
@@ -146,7 +149,6 @@ New scenarios go into `evals/internal/scenarios`.
 
 ### Production service selection
 
-Matching and validation run affected-crate discovery on every worker branch.
 Main and manual dispatch always run the full component checks. Core evals read
 temporal_server::services::IMPLEMENTED from a Rust example built in Actions.
 Auto selects Rust for registered services and Go otherwise. Explicit Go and
