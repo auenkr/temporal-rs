@@ -18,6 +18,7 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     history_service_server::HistoryService,
 };
 use temporal_worker::deployment::{Registration, VISIBILITY_QUERY};
+use temporal_worker_versioning::search_attributes::WorkflowCounter;
 
 use super::rpc::call;
 use super::*;
@@ -25,16 +26,17 @@ use crate::error::{Error, ErrorKind};
 
 #[async_trait]
 pub trait DeploymentVisibility: Send + Sync {
-    async fn count(&self, namespace: &Namespace) -> Result<i64>;
+    /// Counts the workflows that a query finds.
+    async fn count(&self, namespace_id: &str, namespace: &str, query: &str) -> Result<i64>;
 }
 
 #[async_trait]
 impl<T: VisibilityManager + ?Sized> DeploymentVisibility for T {
-    async fn count(&self, namespace: &Namespace) -> Result<i64> {
+    async fn count(&self, namespace_id: &str, namespace: &str, query: &str) -> Result<i64> {
         let request = CountWorkflowExecutionsRequest {
-            namespace_id: namespace.id().into(),
-            namespace: namespace.name().into(),
-            query: VISIBILITY_QUERY.into(),
+            namespace_id: namespace_id.into(),
+            namespace: namespace.into(),
+            query: query.into(),
         };
         Ok(self.count_workflow_executions(&request).await?.count)
     }
@@ -45,6 +47,18 @@ pub struct Deployments<V: ?Sized> {
     pub config: Arc<Collection>,
     pub metrics: Handler,
     pub visibility: Arc<V>,
+}
+
+#[async_trait]
+impl<V: DeploymentVisibility + ?Sized> WorkflowCounter for Deployments<V> {
+    async fn count_workflows(
+        &self,
+        namespace_id: &str,
+        namespace: &str,
+        query: &str,
+    ) -> Result<i64> {
+        self.visibility.count(namespace_id, namespace, query).await
+    }
 }
 
 fn limit(metrics: &Handler, namespace: &str, kind: &'static str, message: String) -> Error {
@@ -175,7 +189,9 @@ impl<V: DeploymentVisibility + ?Sized> DeploymentClient for Deployments<V> {
             Err(status) => return Err(status.into()),
         };
         if !exists {
-            let count = self.visibility.count(namespace);
+            let count = self
+                .visibility
+                .count(namespace.id(), name, VISIBILITY_QUERY);
             let count = match deadline {
                 Some(end) => tokio::time::timeout_at(end, count)
                     .await
@@ -277,8 +293,8 @@ mod tests {
 
     #[async_trait]
     impl DeploymentVisibility for Count {
-        async fn count(&self, namespace: &Namespace) -> Result<i64> {
-            assert_eq!(namespace.name(), "active");
+        async fn count(&self, _: &str, namespace: &str, query: &str) -> Result<i64> {
+            assert_eq!((namespace, query), ("active", VISIBILITY_QUERY));
             Ok(self.0)
         }
     }

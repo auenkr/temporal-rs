@@ -8,6 +8,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use temporal_common::tqid::{Partition, PartitionKind};
 use temporal_proto::temporal::api::deployment::v1::Deployment;
 use temporal_proto::temporal::server::api::deployment::v1::WorkerDeploymentVersion;
+use temporal_worker_versioning::version::to_string_v32;
 
 /// Starts all names that are not the plain name of a queue.
 const PREFIX: &str = "/_sys/";
@@ -95,6 +96,14 @@ impl QueueVersion {
         match self {
             Self::BuildId(id) => id,
             _ => "",
+        }
+    }
+
+    /// The name in the response of DescribeTaskQueuePartition. Empty for the unversioned queue.
+    pub fn describe_key(&self) -> String {
+        match self.to_deployment_version() {
+            Some(version) => to_string_v32(Some(&version)),
+            None => self.v2_build_id().into(),
         }
     }
 

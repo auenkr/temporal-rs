@@ -17,6 +17,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [validation.md](validation.md): request checks shared by services, URL parsing, comparison with Go
 - [functional-tests.md](functional-tests.md): Go's functional tests with services in Rust: approach, limits, results
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
+- [schedule.md](schedule.md): schedule specs and time zones, for the scheduler workflow, CHASM and the frontend
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
 
 Rules: record facts verified from Go source or a CI run (cite path or run URL). Mark guesses as guesses.

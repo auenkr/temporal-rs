@@ -169,33 +169,44 @@ impl Manager {
         }
         let build = directive.and_then(|d| d.build_id.as_ref());
         if !matches!(build, Some(BuildId::AssignedBuildId(_))) {
-            if sticky
-                && scheduled.as_ref() != target
-                && !(kind == TaskQueueType::Activity as i32
-                    && scheduled.as_ref().is_some_and(|v| {
-                        !deployments.is_some_and(|d| deployment_data::has_version(d, v))
-                    }))
-            {
-                return Err(Error::sticky_worker_unavailable());
+            // The version of the task if the user data here is older than that. The task stays on it.
+            let newer = match (scheduled.as_ref(), directive, target) {
+                (Some(s), Some(d), Some(target))
+                    if s.deployment_name == target.deployment_name
+                        && d.revision_number > revision
+                        && self.revisions() =>
+                {
+                    Some((s, d.revision_number))
+                }
+                _ => None,
+            };
+            if sticky {
+                let is_current = scheduled.as_ref() == target;
+                // An activity whose task queue does not belong to the version of the workflow.
+                let is_foreign_activity = || {
+                    kind == TaskQueueType::Activity as i32
+                        && scheduled.as_ref().is_some_and(|v| {
+                            !deployments.is_some_and(|d| deployment_data::has_version(d, v))
+                        })
+                };
+                let (chosen, revision) = match newer {
+                    _ if is_current || is_foreign_activity() => (target, 0),
+                    Some((version, revision)) => (Some(version), revision),
+                    // Only a normal queue moves the workflow to its new version.
+                    None => return Err(Error::sticky_worker_unavailable()),
+                };
+                if let Some(chosen) = chosen {
+                    return Ok(Route {
+                        queues: route(QueueVersion::Unversioned, QueueVersion::Unversioned),
+                        target: Some(chosen.clone()),
+                        revision,
+                    });
+                }
             }
             if let Some(target) = target {
-                let (chosen, revision) = match (scheduled.as_ref(), directive) {
-                    (Some(s), Some(d))
-                        if self.revisions()
-                            && s.deployment_name == target.deployment_name
-                            && d.revision_number > revision =>
-                    {
-                        (s, d.revision_number)
-                    }
-                    _ => (target, revision),
-                };
-                let dispatch = if sticky {
-                    QueueVersion::Unversioned
-                } else {
-                    queue(chosen)
-                };
+                let (chosen, revision) = newer.unwrap_or((target, revision));
                 return Ok(Route {
-                    queues: route(QueueVersion::Unversioned, dispatch),
+                    queues: route(QueueVersion::Unversioned, queue(chosen)),
                     target: Some(chosen.clone()),
                     revision,
                 });
@@ -216,18 +227,21 @@ impl Manager {
         })
     }
 
-    pub(crate) async fn poll_version(&self, meta: &PollMetadata) -> Result<QueueVersion> {
+    /// The queue for a poll, and whether history must not get the build ID of the poller. That tells
+    /// it that no redirect rules apply, as with version sets and on sticky queues.
+    pub(crate) async fn poll_version(&self, meta: &PollMetadata) -> Result<(QueueVersion, bool)> {
         let caps = meta.worker_version_capabilities.as_ref();
-        let sticky = self.partition.sticky_name().is_some();
+        let versioned = self.partition.supports_versioning();
         if let Some(d) = capabilities::deployment(caps, meta.deployment_options.as_ref())? {
-            return Ok(if sticky {
-                QueueVersion::Unversioned
-            } else {
+            let version = if versioned {
                 QueueVersion::deployment(&d.series_name, &d.build_id)
-            });
+            } else {
+                QueueVersion::Unversioned
+            };
+            return Ok((version, false));
         }
         let Some(c) = caps.filter(|c| c.use_versioning) else {
-            return Ok(QueueVersion::Unversioned);
+            return Ok((QueueVersion::Unversioned, false));
         };
         let user = self.user_data.user_data()?;
         let empty = VersioningData::default();
@@ -238,29 +252,38 @@ impl Manager {
         let id = &c.build_id;
         if id.is_empty() {
             return Err(Error::invalid_argument(
-                "versioned poll requires a build ID",
+                "build ID must be provided when using worker versioning",
             ));
         }
-        if sticky {
-            version_sets::check_sticky_poll(data, id)?;
-            return Ok(QueueVersion::Unversioned);
+        let check_redirect = || {
+            let target = version_rules::find_redirect_build_id(id, &data.redirect_rules);
+            if target == id {
+                Ok(())
+            } else {
+                Err(Error::newer_build_exists(target))
+            }
+        };
+        if !versioned {
+            let sticky = self.partition.sticky_name().is_some();
+            if sticky && !version_sets::check_sticky_poll(data, id)? {
+                check_redirect()?;
+            }
+            return Ok((QueueVersion::Unversioned, sticky));
         }
         let set = version_sets::lookup_set_for_poll(data, id)?;
         if !set.unknown_build_id {
             for demoted in set.demoted_set_ids {
-                self.physical(QueueVersion::version_set(&demoted)).await?;
+                // It may still have a backlog. Polls work without it.
+                let _ = self.physical(QueueVersion::version_set(&demoted)).await;
             }
-            return Ok(QueueVersion::version_set(&set.set_id));
+            return Ok((QueueVersion::version_set(&set.set_id), true));
         }
-        let target = version_rules::find_redirect_build_id(id, &data.redirect_rules);
-        if target != id {
-            return Err(Error::newer_build_exists(target));
-        }
+        check_redirect()?;
         let rules: Vec<_> = version_rules::active_redirect_rules(&data.redirect_rules).collect();
         for source in version_rules::upstream_build_ids(id, &rules) {
-            self.physical(QueueVersion::build_id(source)).await?;
+            let _ = self.physical(QueueVersion::build_id(source)).await;
         }
-        Ok(QueueVersion::build_id(id))
+        Ok((QueueVersion::build_id(id), false))
     }
 }
 

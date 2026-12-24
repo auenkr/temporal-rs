@@ -2,7 +2,7 @@ use crate::{
     call::CallContext,
     engine::Engine,
     error::{Error, Result},
-    task::{NexusTask, Task},
+    task::{NexusTask, Task, reprocess_error},
 };
 use prost::Message;
 use std::sync::Arc;
@@ -51,6 +51,11 @@ impl Engine {
         if end <= now {
             return Ok(timeout());
         }
+        let _counts = m.report_counts();
+        m.check_counts(true)?;
+        if request.forward_info.is_none() {
+            m.count_added_task();
+        }
         let req = request
             .request
             .as_ref()
@@ -61,16 +66,23 @@ impl Engine {
             .and_then(|v| Duration::parse(v).ok())
             .and_then(|d| now.checked_add(d.to_std()));
         let wait = self.nexus.register(&request.namespace_id);
-        let (task, reply) = Task::nexus(wait.id(), request, end, operation, self.timestamp());
-        let route = m.route(&Default::default(), None)?;
-        let q = m.physical(route.queues.dispatch).await?;
-        let result = match q
-            .dispatch_nexus_task(Arc::new(task), reply, call.clone())
-            .await
-        {
-            Ok(Some(response)) => Ok(*response),
-            Ok(None) => wait.receive(&call).await,
-            Err(e) => Err(e),
+        let created = self.timestamp();
+        let result = loop {
+            let route = m.route(&Default::default(), None)?;
+            let q = m.physical(route.queues.dispatch).await?;
+            let (mut task, reply) =
+                Task::nexus(wait.id(), request.clone(), end, operation, created);
+            m.default_priority(&mut task);
+            match q
+                .dispatch_nexus_task(Arc::new(task), reply, call.clone())
+                .await
+            {
+                Ok(Some(response)) => break Ok(*response),
+                Ok(None) => break wait.receive(&call).await,
+                // The user data changed while the task waited.
+                Err(e) if e == reprocess_error() => {}
+                Err(e) => break Err(e),
+            }
         };
         match result {
             Err(e) if e.code() == tonic::Code::DeadlineExceeded => Ok(timeout()),

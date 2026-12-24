@@ -9,13 +9,16 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     IsActivityTaskValidRequest, IsWorkflowTaskValidRequest, UnbindSessionRequest,
 };
 use temporal_proto::temporal::server::api::matchingservice::v1::{
-    AddActivityTaskRequest, AddWorkflowTaskRequest, DescribeTaskQueuePartitionRequest,
-    DescribeTaskQueuePartitionResponse, DispatchNexusTaskRequest, DispatchNexusTaskResponse,
-    ForceLoadTaskQueuePartitionRequest, ForceLoadTaskQueuePartitionResponse,
-    GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse, PollActivityTaskQueueRequest,
-    PollActivityTaskQueueResponse, PollNexusTaskQueueRequest, PollNexusTaskQueueResponse,
-    PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse, QueryWorkflowRequest,
-    QueryWorkflowResponse, ReplicateTaskQueueUserDataRequest, UpdateTaskQueueUserDataRequest,
+    AddActivityTaskRequest, AddWorkflowTaskRequest, CancelOutstandingWorkerPollsPartitionRequest,
+    DescribeTaskQueuePartitionRequest, DescribeTaskQueuePartitionResponse,
+    DescribeTaskQueueRequest, DescribeTaskQueueResponse, DescribeWorkerRequest,
+    DescribeWorkerResponse, DispatchNexusTaskRequest,
+    DispatchNexusTaskResponse, DrainSessionWorkerQueueRequest, ForceLoadTaskQueuePartitionRequest,
+    ForceLoadTaskQueuePartitionResponse, GetTaskQueueUserDataRequest, GetTaskQueueUserDataResponse,
+    PollActivityTaskQueueRequest, PollActivityTaskQueueResponse, PollNexusTaskQueueRequest,
+    PollNexusTaskQueueResponse, PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
+    QueryWorkflowRequest, QueryWorkflowResponse, ReplicateTaskQueueUserDataRequest,
+    UpdateTaskQueueUserDataRequest,
 };
 use temporal_proto::temporal::server::api::taskqueue::v1::LimiterHint;
 use tokio::time::Instant;
@@ -27,7 +30,7 @@ mod registration;
 pub mod workflow;
 pub use registration::{DeploymentVisibility, Deployments};
 pub(crate) mod rpc;
-pub use rpc::{HistoryRpc, MatchingRpc};
+pub use rpc::{ConcurrencyRpc, HistoryRpc, MatchingRpc};
 
 type Deadline = Option<Instant>;
 
@@ -112,6 +115,37 @@ pub trait UserDataClient: Send + Sync {
     async fn replicate_task_queue_user_data(
         &self,
         request: ReplicateTaskQueueUserDataRequest,
+        deadline: Deadline,
+    ) -> Result<()>;
+}
+
+/// The matching node that owns the task queue partition in the request.
+#[async_trait]
+pub trait WorkerClient: Send + Sync {
+    /// Returns how many polls were canceled.
+    async fn cancel_worker_polls(
+        &self,
+        request: CancelOutstandingWorkerPollsPartitionRequest,
+        deadline: Deadline,
+    ) -> Result<i32>;
+
+    /// This one goes to the owner of the root partition.
+    async fn describe_task_queue(
+        &self,
+        request: DescribeTaskQueueRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeTaskQueueResponse>;
+
+    /// This one goes to the node that has the heartbeats of the namespace.
+    async fn describe_worker(
+        &self,
+        request: DescribeWorkerRequest,
+        deadline: Deadline,
+    ) -> Result<DescribeWorkerResponse>;
+
+    async fn drain_worker_queue(
+        &self,
+        request: DrainSessionWorkerQueueRequest,
         deadline: Deadline,
     ) -> Result<()>;
 }

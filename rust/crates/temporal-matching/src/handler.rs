@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use temporal_common::headers::scope;
+use temporal_common::headers::{get_principal, scope};
 use temporal_common::tqid::TaskQueueFamily;
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_membership::ServiceResolver;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueuePartitionMetadata;
+use temporal_proto::temporal::api::worker::v1::{WorkerHeartbeat, WorkerInfo, WorkerListInfo};
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_proto::temporal::server::api::matchingservice::v1::{
     GetBuildIdTaskQueueMappingRequest, GetBuildIdTaskQueueMappingResponse,
@@ -21,6 +22,7 @@ use crate::{
     dispatch::Poll,
     engine::Engine,
     poll::{PollMetadata, StartedTask},
+    workers::ListParams,
 };
 use std::time::Duration;
 use temporal_common::tqid::Partition;
@@ -57,6 +59,156 @@ fn partitions(
 
 #[tonic::async_trait]
 impl MatchingService for Handler {
+    async fn force_unload_task_queue(
+        &self,
+        request: Request<ForceUnloadTaskQueueRequest>,
+    ) -> Result<Response<ForceUnloadTaskQueueResponse>, Status> {
+        let r = request.into_inner();
+        let p = Partition::from_rpc_name(&r.task_queue, &r.namespace_id, r.task_queue_type())?;
+        let was_loaded = self
+            .engine
+            .partitions
+            .unload(&p, None, crate::unload::UnloadCause::Force);
+        Ok(Response::new(ForceUnloadTaskQueueResponse { was_loaded }))
+    }
+
+    async fn describe_task_queue(
+        &self,
+        request: Request<DescribeTaskQueueRequest>,
+    ) -> Result<Response<DescribeTaskQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let deadline = context().deadline;
+            Ok(Response::new(
+                self.engine.describe_task_queue(r, deadline).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn describe_versioned_task_queues(
+        &self,
+        request: Request<DescribeVersionedTaskQueuesRequest>,
+    ) -> Result<Response<DescribeVersionedTaskQueuesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let deadline = context().deadline;
+            let described = self.engine.describe_versioned_task_queues(r, deadline);
+            Ok(Response::new(described.await?))
+        })
+        .await
+    }
+
+    async fn grant_eager_dispatch(
+        &self,
+        request: Request<GrantEagerDispatchRequest>,
+    ) -> Result<Response<GrantEagerDispatchResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.grant_eager_dispatch(r).await?))
+        })
+        .await
+    }
+
+    async fn apply_task_queue_user_data_replication_event(
+        &self,
+        request: Request<ApplyTaskQueueUserDataReplicationEventRequest>,
+    ) -> Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let applied = self.engine.apply_replicated_user_data(r, context());
+            Ok(Response::new(applied.await?))
+        })
+        .await
+    }
+
+    async fn replicate_task_queue_user_data(
+        &self,
+        request: Request<ReplicateTaskQueueUserDataRequest>,
+    ) -> Result<Response<ReplicateTaskQueueUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.replicate_user_data(r).await?))
+        })
+        .await
+    }
+
+    async fn describe_task_queue_partition(
+        &self,
+        request: Request<DescribeTaskQueuePartitionRequest>,
+    ) -> Result<Response<DescribeTaskQueuePartitionResponse>, Status> {
+        use crate::{physical_queue::PartitionStats, queue_key::QueueVersion};
+        use temporal_proto::temporal::server::api::taskqueue::v1::TaskQueueVersionInfoInternal;
+        use temporal_worker_versioning::version;
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let selection = r
+                .versions
+                .ok_or_else(|| Status::invalid_argument("versions must not be nil"))?;
+            let p = Partition::from_partition_proto(
+                &r.task_queue_partition.unwrap_or_default(),
+                &r.namespace_id,
+            );
+            let m = if r.only_if_loaded {
+                self.engine
+                    .partitions
+                    .lookup(&p)
+                    .ok_or_else(|| Status::failed_precondition("partition was not loaded"))?
+            } else {
+                self.engine.load(&p).await?.0
+            };
+            let active = m.active_versions();
+            let mut versions = std::collections::HashSet::new();
+            if selection.all_active {
+                versions.extend(active.iter().cloned());
+            }
+            if selection.unversioned {
+                versions.insert(QueueVersion::Unversioned);
+            }
+            for id in selection.build_ids {
+                let existing = active.iter().find(|v| {
+                    v.to_deployment_version()
+                        .is_some_and(|d| version::to_string_v31(Some(&d)) == id)
+                });
+                let queue = if let Some(v) = existing {
+                    v.clone()
+                } else if let Ok(Some(d)) = version::from_string_v32(&id) {
+                    QueueVersion::deployment(&d.deployment_name, &d.build_id)
+                } else {
+                    QueueVersion::build_id(&id)
+                };
+                versions.insert(queue);
+            }
+            let stats = r
+                .report_stats
+                .then(|| PartitionStats::capture(m.queue()))
+                .transpose()?;
+            let mut response = DescribeTaskQueuePartitionResponse {
+                scale_info: m.user_data.partition_scale(),
+                ..Default::default()
+            };
+            for v in versions {
+                let key = v.describe_key();
+                let q = m.physical(v).await?;
+                if !r.only_if_loaded {
+                    q.mark_alive();
+                }
+                let info = q.describe(
+                    stats.as_ref(),
+                    r.report_pollers,
+                    r.report_internal_task_queue_status,
+                );
+                response.versions_info_internal.insert(
+                    key,
+                    TaskQueueVersionInfoInternal {
+                        physical_task_queue_info: Some(info),
+                    },
+                );
+            }
+            Ok(Response::new(response))
+        })
+        .await
+    }
     async fn dispatch_nexus_task(
         &self,
         request: Request<DispatchNexusTaskRequest>,
@@ -210,7 +362,7 @@ impl MatchingService for Handler {
 
                 ..Default::default()
             };
-            let (hints, assigned_build_id) = self
+            let assigned_build_id = self
                 .engine
                 .add(
                     p,
@@ -220,9 +372,7 @@ impl MatchingService for Handler {
                     context(),
                 )
                 .await?;
-            let mut response = Response::new(AddWorkflowTaskResponse { assigned_build_id });
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
-            Ok(response)
+            Ok(Response::new(AddWorkflowTaskResponse { assigned_build_id }))
         })
         .await
     }
@@ -296,7 +446,7 @@ impl MatchingService for Handler {
                 component_ref: r.component_ref,
                 ..Default::default()
             };
-            let (hints, assigned_build_id) = self
+            let assigned_build_id = self
                 .engine
                 .add(
                     p,
@@ -306,9 +456,7 @@ impl MatchingService for Handler {
                     context(),
                 )
                 .await?;
-            let mut response = Response::new(AddActivityTaskResponse { assigned_build_id });
-            crate::fc_manager::set_hints_trailer(response.metadata_mut(), hints);
-            Ok(response)
+            Ok(Response::new(AddActivityTaskResponse { assigned_build_id }))
         })
         .await
     }
@@ -355,6 +503,129 @@ impl MatchingService for Handler {
         .await
     }
 
+    async fn update_worker_versioning_rules(
+        &self,
+        request: Request<UpdateWorkerVersioningRulesRequest>,
+    ) -> Result<Response<UpdateWorkerVersioningRulesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.update_versioning_rules(r, context()).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn get_worker_versioning_rules(
+        &self,
+        request: Request<GetWorkerVersioningRulesRequest>,
+    ) -> Result<Response<GetWorkerVersioningRulesResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.versioning_rules(r).await?))
+        })
+        .await
+    }
+
+    async fn update_worker_build_id_compatibility(
+        &self,
+        request: Request<UpdateWorkerBuildIdCompatibilityRequest>,
+    ) -> Result<Response<UpdateWorkerBuildIdCompatibilityResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.update_build_ids(r, context()).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn get_worker_build_id_compatibility(
+        &self,
+        request: Request<GetWorkerBuildIdCompatibilityRequest>,
+    ) -> Result<Response<GetWorkerBuildIdCompatibilityResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(self.engine.build_ids(r).await?))
+        })
+        .await
+    }
+
+    async fn sync_deployment_user_data(
+        &self,
+        request: Request<SyncDeploymentUserDataRequest>,
+    ) -> Result<Response<SyncDeploymentUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.sync_deployment(r, context()).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn update_task_queue_user_data(
+        &self,
+        request: Request<UpdateTaskQueueUserDataRequest>,
+    ) -> Result<Response<UpdateTaskQueueUserDataResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.write_user_data(r, context()).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn check_task_queue_user_data_propagation(
+        &self,
+        request: Request<CheckTaskQueueUserDataPropagationRequest>,
+    ) -> Result<Response<CheckTaskQueueUserDataPropagationResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine
+                    .check_user_data_propagation(r, context())
+                    .await?,
+            ))
+        })
+        .await
+    }
+
+    async fn check_task_queue_version_membership(
+        &self,
+        request: Request<CheckTaskQueueVersionMembershipRequest>,
+    ) -> Result<Response<CheckTaskQueueVersionMembershipResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.check_version_membership(r).await?,
+            ))
+        })
+        .await
+    }
+
+    async fn update_task_queue_config(
+        &self,
+        request: Request<UpdateTaskQueueConfigRequest>,
+    ) -> Result<Response<UpdateTaskQueueConfigResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            Ok(Response::new(
+                self.engine.update_queue_config(r, context()).await?,
+            ))
+        })
+        .await
+    }
+
+    /// Has no effect in Go either.
+    async fn update_fairness_state(
+        &self,
+        _: Request<UpdateFairnessStateRequest>,
+    ) -> Result<Response<UpdateFairnessStateResponse>, Status> {
+        Ok(Response::new(UpdateFairnessStateResponse {}))
+    }
+
     async fn get_task_queue_user_data(
         &self,
         request: Request<GetTaskQueueUserDataRequest>,
@@ -366,7 +637,7 @@ impl MatchingService for Handler {
                 self.engine
                     .partitions
                     .lookup(&p)
-                    .ok_or_else(|| Status::not_found("partition not loaded"))?
+                    .ok_or_else(|| Status::failed_precondition("partition was not loaded"))?
             } else {
                 self.engine.load(&p).await?.0
             };
@@ -388,6 +659,159 @@ impl MatchingService for Handler {
             token.cancel();
         }
         Ok(Response::new(Default::default()))
+    }
+
+    async fn cancel_outstanding_worker_polls(
+        &self,
+        request: Request<CancelOutstandingWorkerPollsRequest>,
+    ) -> Result<Response<CancelOutstandingWorkerPollsResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let cancelled_count = self.engine.cancel_worker_polls(r, context()).await?;
+            Ok(Response::new(CancelOutstandingWorkerPollsResponse {
+                cancelled_count,
+            }))
+        })
+        .await
+    }
+
+    async fn cancel_outstanding_worker_polls_partition(
+        &self,
+        request: Request<CancelOutstandingWorkerPollsPartitionRequest>,
+    ) -> Result<Response<CancelOutstandingWorkerPollsPartitionResponse>, Status> {
+        let cancelled_count = self.engine.cancel_worker_polls_here(request.into_inner());
+        Ok(Response::new(
+            CancelOutstandingWorkerPollsPartitionResponse { cancelled_count },
+        ))
+    }
+
+    async fn drain_session_worker_queue(
+        &self,
+        request: Request<DrainSessionWorkerQueueRequest>,
+    ) -> Result<Response<DrainSessionWorkerQueueResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, self.engine.drain_session_queue(r)).await?;
+        Ok(Response::new(DrainSessionWorkerQueueResponse {}))
+    }
+
+    async fn record_worker_heartbeat(
+        &self,
+        request: Request<RecordWorkerHeartbeatRequest>,
+    ) -> Result<Response<RecordWorkerHeartbeatResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        let principal = get_principal(&headers);
+        let namespaces = &self.engine.services.queues.namespaces;
+        let namespace = scope::scope(headers, namespaces.by_id(&r.namespace_id)).await;
+        let name = namespace.as_ref().map_or("", |ns| ns.name());
+        // Sic: the name of the field is misspelled.
+        let heartbeats = r.heartbeart_request.unwrap_or_default().worker_heartbeat;
+        self.engine.workers.record_heartbeats(
+            &r.namespace_id,
+            name,
+            principal.as_ref(),
+            heartbeats,
+        );
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn list_workers(
+        &self,
+        request: Request<ListWorkersRequest>,
+    ) -> Result<Response<ListWorkersResponse>, Status> {
+        let r = request.into_inner();
+        let list = r.list_request.unwrap_or_default();
+        let params = ListParams {
+            query: list.query,
+            page_size: usize::try_from(list.page_size).unwrap_or_default(),
+            next_page_token: list.next_page_token.into(),
+            include_system_workers: list.include_system_workers,
+        };
+        let page = self.engine.workers.list(&r.namespace_id, &params)?;
+        let workers = page.workers.iter();
+        Ok(Response::new(ListWorkersResponse {
+            workers: workers.clone().map(|w| worker_list_info(w)).collect(),
+            workers_info: workers.map(|w| worker_info(w)).collect(),
+            next_page_token: page.next_page_token.into(),
+        }))
+    }
+
+    async fn count_workers(
+        &self,
+        request: Request<CountWorkersRequest>,
+    ) -> Result<Response<CountWorkersResponse>, Status> {
+        let r = request.into_inner();
+        let count = r.count_request.unwrap_or_default();
+        let count = self.engine.workers.count(
+            &r.namespace_id,
+            &count.query,
+            count.include_system_workers,
+        )?;
+        Ok(Response::new(CountWorkersResponse {
+            count: count as i64,
+        }))
+    }
+
+    async fn describe_worker(
+        &self,
+        request: Request<DescribeWorkerRequest>,
+    ) -> Result<Response<DescribeWorkerResponse>, Status> {
+        let r = request.into_inner();
+        let key = r.request.unwrap_or_default().worker_instance_key;
+        let worker = self.engine.workers.describe(&r.namespace_id, &key)?;
+        Ok(Response::new(DescribeWorkerResponse {
+            worker_info: Some(worker_info(&worker)),
+        }))
+    }
+
+    async fn create_nexus_endpoint(
+        &self,
+        request: Request<CreateNexusEndpointRequest>,
+    ) -> Result<Response<CreateNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            let entry = Some(endpoints.create(r.spec, &context()).await?);
+            Ok(Response::new(CreateNexusEndpointResponse { entry }))
+        })
+        .await
+    }
+
+    async fn update_nexus_endpoint(
+        &self,
+        request: Request<UpdateNexusEndpointRequest>,
+    ) -> Result<Response<UpdateNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            let entry = Some(endpoints.update(r, &context()).await?);
+            Ok(Response::new(UpdateNexusEndpointResponse { entry }))
+        })
+        .await
+    }
+
+    async fn delete_nexus_endpoint(
+        &self,
+        request: Request<DeleteNexusEndpointRequest>,
+    ) -> Result<Response<DeleteNexusEndpointResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            endpoints.delete(&r.id, &context()).await?;
+            Ok(Response::new(DeleteNexusEndpointResponse {}))
+        })
+        .await
+    }
+
+    async fn list_nexus_endpoints(
+        &self,
+        request: Request<ListNexusEndpointsRequest>,
+    ) -> Result<Response<ListNexusEndpointsResponse>, Status> {
+        let (headers, _, r) = request.into_parts();
+        scope::scope(headers, async {
+            let endpoints = &self.engine.nexus_endpoints;
+            Ok(Response::new(endpoints.list(&r, &context()).await?))
+        })
+        .await
     }
 
     async fn force_load_task_queue_partition(
@@ -468,6 +892,33 @@ impl MatchingService for Handler {
         Ok(Response::new(GetBuildIdTaskQueueMappingResponse {
             task_queues,
         }))
+    }
+}
+
+fn worker_info(worker: &WorkerHeartbeat) -> WorkerInfo {
+    WorkerInfo {
+        worker_heartbeat: Some(worker.clone()),
+    }
+}
+
+/// Without the parts that change with every heartbeat.
+fn worker_list_info(worker: &WorkerHeartbeat) -> WorkerListInfo {
+    let worker = worker.clone();
+    let host = worker.host_info.unwrap_or_default();
+    WorkerListInfo {
+        worker_instance_key: worker.worker_instance_key,
+        worker_identity: worker.worker_identity,
+        task_queue: worker.task_queue,
+        deployment_version: worker.deployment_version,
+        sdk_name: worker.sdk_name,
+        sdk_version: worker.sdk_version,
+        status: worker.status,
+        start_time: worker.start_time,
+        host_name: host.host_name,
+        worker_grouping_key: host.worker_grouping_key,
+        process_id: host.process_id,
+        plugins: worker.plugins,
+        drivers: worker.drivers,
     }
 }
 
