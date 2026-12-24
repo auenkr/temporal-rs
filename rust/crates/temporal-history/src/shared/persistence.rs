@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use temporal_persistence::Stored;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::server::api::persistence::v1::{
-    ActivityInfo, Checksum, ChildExecutionInfo, RequestCancelInfo, SignalInfo,
-    TimerInfo, WorkflowExecutionInfo, WorkflowExecutionState,
+    ActivityInfo, Checksum, ChildExecutionInfo, RequestCancelInfo, SignalInfo, TimerInfo,
+    WorkflowExecutionInfo, WorkflowExecutionState,
 };
 
 use crate::tasks::{Category, Key, Task};

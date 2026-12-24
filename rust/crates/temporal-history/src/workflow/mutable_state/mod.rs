@@ -554,8 +554,8 @@ impl MutableState {
 
     fn current_version_history(&self) -> Result<&VersionHistory> {
         let histories = self.execution_info.version_histories.as_ref();
-        let histories = histories
-            .ok_or_else(|| Error::internal("version histories index is out of range."))?;
+        let histories =
+            histories.ok_or_else(|| Error::internal("version histories index is out of range."))?;
         Ok(version_history::current(histories)?)
     }
 
