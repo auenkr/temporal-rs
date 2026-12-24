@@ -106,9 +106,18 @@ impl Cache {
         }
     }
 
-    pub(crate) async fn current_run_id(&self, shard: &dyn ShardContext, key: WorkflowKey, archetype: ArchetypeId, priority: Priority) -> Result<String> {
+    pub(crate) async fn current_run_id(
+        &self,
+        shard: &dyn ShardContext,
+        key: WorkflowKey,
+        archetype: ArchetypeId,
+        priority: Priority,
+    ) -> Result<String> {
         let pointer = self.acquire(key, archetype, priority).await?;
-        let id = shard.get_current_execution(pointer.request.clone()).await?.run_id;
+        let id = shard
+            .get_current_execution(pointer.request.clone())
+            .await?
+            .run_id;
         pointer.release()?;
         Ok(id)
     }
@@ -123,7 +132,9 @@ impl Cache {
         priority: Priority,
     ) -> Result<Lease> {
         if key.run_id.is_empty() {
-            key.run_id = self.current_run_id(shard, key.clone(), archetype, priority).await?;
+            key.run_id = self
+                .current_run_id(shard, key.clone(), archetype, priority)
+                .await?;
             if key.run_id.is_empty() {
                 return Err(Error::internal("current execution has no run ID"));
             }
