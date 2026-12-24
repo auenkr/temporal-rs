@@ -7,5 +7,6 @@ pub mod per_namespace;
 #[cfg(feature = "sdk")]
 pub mod reservation;
 pub mod runtime;
+pub mod scheduler;
 #[cfg(feature = "sdk")]
 pub mod sdk;
