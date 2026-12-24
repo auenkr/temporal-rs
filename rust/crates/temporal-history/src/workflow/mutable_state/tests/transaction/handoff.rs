@@ -162,3 +162,73 @@ fn go_callback_handoff() {
         std::fs::write(format!("{prefix}.{stage}.rust"), result.encode_to_vec()).unwrap();
     }
 }
+
+#[test]
+#[ignore = "Go callback mutations from evals/history/handoff"]
+fn go_callback_mutations() {
+    use crate::workflow::mutable_state::callbacks::CallbackEvent;
+    use crate::time;
+    use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
+
+    let prefix = std::env::var("HANDOFF_ROOT").unwrap();
+    let read = |name: &str| std::fs::read(format!("{prefix}.{name}")).unwrap();
+    let task = |name: &str| pb::ChasmTaskInfo::decode(read(name).as_slice()).unwrap();
+    let nodes = |name: &str| {
+        pb::WorkflowMutableState::decode(read(name).as_slice()).unwrap().chasm_nodes.into_iter()
+            .map(|(key, value)| (key, ChasmNode {
+                metadata: Stored::new(value.metadata.unwrap()),
+                data: value.data.map(DataBlob::try_from).transpose().unwrap(),
+            })).collect::<BTreeMap<_, _>>()
+    };
+    let key = "req-1-0";
+    let path = "Callbacks#req-1-0";
+    let first = task("scheduled.task");
+    let retry = task("rescheduled.task");
+    let at = |seconds| Time::from_timestamp(seconds, 0).unwrap();
+    let backoff = load(nodes("backoff")).workflow_callback(key).unwrap().unwrap();
+    let retry_at = time::time_value(backoff.next_attempt_schedule_time.as_ref());
+    let mut state = load(nodes("standby"));
+    state.execution_info.transition_history = vec![transition(1, 1)];
+    state.current_version = 1;
+    for (name, event) in [
+        ("scheduled", CallbackEvent::Schedule),
+        ("backoff", CallbackEvent::Failed { task: &first, at: at(103), message: "retry".into(), retry_at: Some(retry_at) }),
+        ("rescheduled", CallbackEvent::Resume { attempt: 1, now: retry_at }),
+        ("succeeded", CallbackEvent::Succeeded { task: &retry, at: at(105) }),
+    ] {
+        let (mutation, events) = state.close_callback_transaction(key, event).unwrap().unwrap();
+        assert!(events.is_empty());
+        assert_eq!(mutation.upsert_chasm_nodes, nodes(&format!("{name}.delta")), "{name}");
+        assert!(mutation.delete_chasm_nodes.is_empty());
+        assert_eq!(state.to_record().chasm_nodes, nodes(name), "{name}");
+        let tasks: Vec<_> = mutation.tasks.values().flatten().filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. })).collect();
+        assert_eq!(tasks.len(), usize::from(name != "succeeded"));
+        if name == "scheduled" || name == "rescheduled" {
+            let TaskKind::Chasm(outbound) = &tasks[0].kind else { panic!("expected callback invocation") };
+            assert_eq!(outbound.info, task(&format!("{name}.task")));
+            assert_eq!(outbound.destination, "http://cb-1");
+            let mut stale = outbound.info.clone();
+            stale.task_versioned_transition_offset += 1;
+            assert!(state.close_callback_transaction(key, CallbackEvent::Succeeded { task: &stale, at: at(105) }).unwrap().is_none());
+        } else if name == "backoff" {
+            assert_eq!(tasks[0].visibility_time, retry_at);
+        }
+        assert!(state.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().is_none());
+        if name != "succeeded" {
+            let mut lost = nodes(name);
+            let node = lost.get_mut(path).unwrap();
+            let Some(Attributes::ComponentAttributes(attrs)) = &mut node.metadata.attributes else { panic!("missing component") };
+            for t in attrs.side_effect_tasks.iter_mut().chain(&mut attrs.pure_tasks) {
+                t.physical_task_status = 0;
+            }
+            let mut recovered = load(lost);
+            recovered.current_version = 1;
+            let (regen, _) = recovered.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().unwrap();
+            assert_eq!(regen.upsert_chasm_nodes[path], nodes(name)[path]);
+            let regenerated: Vec<_> = regen.tasks.values().flatten().filter(|t| matches!(t.kind, TaskKind::Chasm(_) | TaskKind::ChasmPure { .. })).collect();
+            assert_eq!(regenerated, tasks);
+            assert!(recovered.close_callback_transaction(key, CallbackEvent::Regenerate).unwrap().is_none());
+        }
+    }
+    assert!(state.close_callback_transaction(key, CallbackEvent::Succeeded { task: &retry, at: at(106) }).unwrap().is_none());
+}

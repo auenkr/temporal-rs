@@ -541,3 +541,13 @@ After matching identity, validate Scheduled and attempt. callback.backoff
 requires BackingOff and the same attempt. A validated task is not permission
 to dispatch. Keep all callback writes blocked until transaction close and
 outbound queue handling support them. Unknown children stay opaque.
+
+### Callback mutation boundary
+
+close_callback_transaction is a dedicated active transaction for a single
+workflow-level callback. It returns the persistence mutation and tasks
+together. Persist them atomically using the run's normal DB record version.
+The general write guard still rejects callback-bearing workflows.
+Regeneration acts only on a missing physical creation mark and preserves
+the logical transition and offset. A terminal callback has no pending
+tasks. Queue delivery and history RPC wiring remain separate work.

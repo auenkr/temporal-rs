@@ -156,6 +156,8 @@ impl MutableState {
             delete_signal_infos,
             upsert_chasm_nodes: if self.new_chasm_root.is_some() {
                 self.chasm_nodes.clone()
+            } else if let Some(path) = &self.callback_update {
+                BTreeMap::from([(path.clone(), self.chasm_nodes[path].clone())])
             } else {
                 BTreeMap::new()
             },
@@ -214,7 +216,9 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
-        self.check_chasm_write()?;
+        if self.callback_update.is_none() {
+            self.check_chasm_write()?;
+        }
         self.persist_new_chasm_root();
         let is_active = policy == TransactionPolicy::Active;
         if is_active {
@@ -558,6 +562,7 @@ impl MutableState {
     /// Makes the state equal to one that was loaded after the transaction.
     fn clean_up_transaction(&mut self) {
         self.new_chasm_root = None;
+        self.callback_update = None;
         self.pending.clear_changes();
         self.updated_updates.clear();
         self.visibility_updated = false;
