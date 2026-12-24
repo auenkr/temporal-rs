@@ -144,7 +144,7 @@ async fn standby_checks() {
     let error = Box::pin(run.api.verify_first_workflow_task_scheduled(request))
         .await
         .unwrap_err();
-    message(&error, Code::NotFound);
+    assert!(crate::workflow::event_loader::is_not_found(&error));
 
     let child = |initiated| api::VerifyChildExecutionCompletionRecordedRequest {
         namespace_id: LOCAL_NS.into(),

@@ -6,7 +6,6 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::{ActivityStart, is_session_activity};
 use temporal_common::error::ErrorKind;
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
-use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
 use temporal_proto::temporal::api::history::v1::ActivityTaskCompletedEventAttributes;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;

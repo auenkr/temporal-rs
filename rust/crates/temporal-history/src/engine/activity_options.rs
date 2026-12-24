@@ -82,7 +82,8 @@ fn merge(into: &mut ActivityOptions, from: &ActivityOptions, fields: &Fields) ->
     if fields.has("priority") {
         into.priority.clone_from(&from.priority);
     }
-    let priority_fields: [(&str, fn(&mut Priority, &Priority)); 3] = [
+    type Field<T> = (&'static str, fn(&mut T, &T));
+    let priority_fields: [Field<Priority>; 3] = [
         ("priority.priorityKey", |into, from| {
             into.priority_key = from.priority_key;
         }),
@@ -101,7 +102,7 @@ fn merge(into: &mut ActivityOptions, from: &ActivityOptions, fields: &Fields) ->
         let policy = from.retry_policy.as_ref();
         into.retry_policy = Some(policy.ok_or_else(absent("RetryPolicy"))?.clone());
     }
-    let policy_fields: [(&str, fn(&mut RetryPolicy, &RetryPolicy)); 4] = [
+    let policy_fields: [Field<RetryPolicy>; 4] = [
         ("retryPolicy.initialInterval", |into, from| {
             into.initial_interval = from.initial_interval;
         }),

@@ -680,7 +680,7 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        let nodes = self
+        let mut nodes: Vec<_> = self
             .rows()
             .history
             .iter()
@@ -690,9 +690,28 @@ impl ExecutionStore for FakeStore {
             })
             .map(|batch| batch.node.clone())
             .collect();
+        if request.reverse_order {
+            nodes.reverse();
+        }
+        if !request.next_page_token.is_empty() {
+            let cursor = i64::from_be_bytes(request.next_page_token[..].try_into().unwrap());
+            nodes.retain(|node| {
+                if request.reverse_order {
+                    node.node_id < cursor
+                } else {
+                    node.node_id > cursor
+                }
+            });
+        }
+        let mut next_page_token = Vec::new();
+        let limit = request.page_size.max(1) as usize;
+        if nodes.len() > limit {
+            nodes.truncate(limit);
+            next_page_token = nodes[limit - 1].node_id.to_be_bytes().to_vec();
+        }
         Ok(types::ReadHistoryBranchResponse {
             nodes,
-            next_page_token: Vec::new(),
+            next_page_token,
         })
     }
 
