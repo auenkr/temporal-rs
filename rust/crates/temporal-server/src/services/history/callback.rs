@@ -2,7 +2,6 @@
 //! History validates the physical task again when persisting the response.
 use std::sync::Arc;
 
-use prost::Message;
 use reqwest::{
     Client, Url,
     header::{HeaderMap, HeaderName, HeaderValue},
@@ -13,7 +12,7 @@ use temporal_history::{
     queues::TaskError,
     tasks::Task,
 };
-use temporal_proto::temporal::api::common::v1::Payload;
+use temporal_nexus::{client, content};
 
 use crate::startup::Shared;
 
@@ -68,6 +67,18 @@ impl Delivery {
             .value((namespace, destination))
             .to_std();
         let mut headers = HeaderMap::new();
+        let (content_headers, body) = content::serialize(invocation.result.as_ref());
+        for (key, value) in content_headers {
+            if key.eq_ignore_ascii_case("length") {
+                continue;
+            }
+            let name = format!("content-{key}");
+            let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) else {
+                return Ok(CallbackOutcome::Failed("invalid Nexus content header".into()));
+            };
+            headers.insert(name, value);
+        }
+        headers.insert("user-agent", HeaderValue::from_static("temporalio/server"));
         for (name, value) in invocation.headers {
             let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
                 return Ok(CallbackOutcome::Failed(
@@ -96,10 +107,6 @@ impl Delivery {
             "nexus-operation-state",
             HeaderValue::from_static("succeeded"),
         );
-        let (content_type, body) = encode_result(invocation.result);
-        if let Some(value) = content_type {
-            headers.insert("content-type", HeaderValue::from_static(value));
-        }
         let response = self
             .http
             .post(url)
@@ -113,46 +120,37 @@ impl Delivery {
             Err(err) => return Ok(CallbackOutcome::Retryable(err.without_url().to_string())),
         };
         let status = response.status();
-        let retry = response
-            .headers()
-            .get("nexus-request-retryable")
-            .and_then(|h| h.to_str().ok())
-            .map(str::to_ascii_lowercase);
+        if status.is_redirection() {
+            return Ok(CallbackOutcome::Failed(status.to_string()));
+        }
+        let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.transpose() {
-            if let Err(err) = chunk {
-                return Ok(CallbackOutcome::Retryable(err.without_url().to_string()));
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(err) => return Ok(CallbackOutcome::Retryable(err.without_url().to_string())),
+            };
+            if !status.is_success() {
+                if chunk.len() > client::MAX_BODY_SIZE - body.len() {
+                    return Ok(CallbackOutcome::Retryable(
+                        client::CallError::ResponseTooLarge.to_string(),
+                    ));
+                }
+                body.extend_from_slice(&chunk);
             }
         }
-        Ok(if status.is_success() {
-            CallbackOutcome::Succeeded
-        } else if status.is_redirection()
-            || retry.as_deref() == Some("false")
-            || (retry.as_deref() != Some("true")
-                && matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 501))
-        {
-            CallbackOutcome::Failed(status.to_string())
+        if status.is_success() {
+            return Ok(CallbackOutcome::Succeeded);
+        }
+        let (message, retryable) = client::completion_failure(
+            status.as_u16(),
+            &status.to_string(),
+            response.headers(),
+            body.into(),
+        );
+        Ok(if retryable {
+            CallbackOutcome::Retryable(message)
         } else {
-            CallbackOutcome::Retryable(status.to_string())
+            CallbackOutcome::Failed(message)
         })
     }
-}
-
-fn encode_result(result: Option<Payload>) -> (Option<&'static str>, Vec<u8>) {
-    let Some(payload) = result else {
-        return (None, Vec::new());
-    };
-    if payload.metadata.len() == 1
-        && let Some(encoding) = payload.metadata.get("encoding")
-    {
-        match encoding.as_ref() {
-            b"json/plain" => return (Some("application/json"), payload.data.to_vec()),
-            b"binary/plain" => return (Some("application/octet-stream"), payload.data.to_vec()),
-            b"binary/null" => return (None, payload.data.to_vec()),
-            _ => {}
-        }
-    }
-    (
-        Some("application/x-temporal-payload"),
-        payload.encode_to_vec(),
-    )
 }

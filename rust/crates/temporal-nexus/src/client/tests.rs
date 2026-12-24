@@ -302,3 +302,12 @@ fn needs_an_http_url() {
     assert_eq!(error(""), "empty BaseURL");
     assert_eq!(error("ftp://h"), "invalid URL scheme: ftp");
 }
+
+#[test]
+fn completion_retry_override_requires_a_recognized_status() {
+    let mut headers = HeaderMap::new();
+    headers.insert("nexus-request-retryable", HeaderValue::from_static("false"));
+    let retry = |status, text| completion_failure(status, text, &headers, Bytes::new()).1;
+    assert!(!retry(503, "503 Service Unavailable"));
+    assert!(retry(418, "418 I'm a teapot"));
+}

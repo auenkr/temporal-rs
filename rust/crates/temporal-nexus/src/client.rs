@@ -791,5 +791,28 @@ pub fn read_cancel(response: HttpResponse<'_>) -> Result<(), CallError> {
     }
 }
 
+/// Interpret a non-success completion response using the same handler failures as start and cancel.
+pub fn completion_failure(
+    status: u16,
+    status_text: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> (String, bool) {
+    let error = Response {
+        status,
+        status_text,
+        headers,
+        body,
+    }
+    .handler_error();
+    let retryable = match &error {
+        CallError::Handler(error) => error
+            .handler_error()
+            .is_none_or(|(.., retryable)| retryable),
+        _ => true,
+    };
+    (error.to_string(), retryable)
+}
+
 #[cfg(test)]
 mod tests;

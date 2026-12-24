@@ -239,3 +239,10 @@ Run 51574290997 panicked in the pinned Go nexusrpc.newUnexpectedResponseError
 when a 201 JSON body was literal null. Decoding into **Failure succeeds with
 a nil pointer which Go dereferences. Compare a null token inside a running
 operation instead. Literal null has no Go outcome to compare.
+
+CompletionHTTPClient applies the shared Nexus payload serializer before
+callback headers. Keep Content-Length under transport control. For non-2xx
+responses, bestEffortHandlerErrorFromResponse gives structured handler
+failures priority over HTTP status. A legacy retry override applies only
+to a recognized status. Redirects remain terminal. Rust buffers only error
+responses, up to the Nexus body limit.
