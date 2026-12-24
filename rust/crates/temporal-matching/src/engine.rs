@@ -39,7 +39,7 @@ use crate::task::Task;
 use crate::unload::UnloadCause;
 use crate::user_data::{UserDataManager, UserDataParts};
 use crate::worker_polls::WorkerPolls;
-use crate::workers::Workers;
+use crate::workers::{Workers, task_queue_tag};
 
 struct RemoteSlots;
 

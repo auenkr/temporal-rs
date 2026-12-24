@@ -730,7 +730,7 @@ impl MatchingService for Handler {
         let params = ListParams {
             query: list.query,
             page_size: usize::try_from(list.page_size).unwrap_or_default(),
-            next_page_token: list.next_page_token,
+            next_page_token: list.next_page_token.into(),
             include_system_workers: list.include_system_workers,
         };
         let page = self.engine.workers.list(&r.namespace_id, &params)?;
@@ -738,7 +738,7 @@ impl MatchingService for Handler {
         Ok(Response::new(ListWorkersResponse {
             workers: workers.clone().map(|w| worker_list_info(w)).collect(),
             workers_info: workers.map(|w| worker_info(w)).collect(),
-            next_page_token: page.next_page_token,
+            next_page_token: page.next_page_token.into(),
         }))
     }
 

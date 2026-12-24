@@ -438,16 +438,19 @@ impl Engine {
     ) -> Result<GetWorkerBuildIdCompatibilityResponse> {
         let r = request.request.unwrap_or_default();
         let manager = match self.load_owner(&request.namespace_id, &r.task_queue).await {
-            Err(error) if *error.kind() == ErrorKind::NotFound => return Ok(Default::default()),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound(_)) => return Ok(Default::default()),
             manager => manager?,
         };
         let data = manager.user_data.user_data()?;
         let data = data.as_ref().and_then(|d| d.data.as_ref());
         let sets = data.and_then(|d| d.versioning_data.clone());
-        Ok(version_sets::to_build_id_ordering_response(
+        let response = version_sets::to_build_id_ordering_response(
             &sets.unwrap_or_default(),
             limit(r.max_sets.into()),
-        ))
+        );
+        Ok(GetWorkerBuildIdCompatibilityResponse {
+            response: Some(response),
+        })
     }
 
     pub(crate) async fn sync_deployment(
