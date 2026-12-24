@@ -18,8 +18,21 @@ pub fn task_priority(task_type: i32, standby: bool) -> Priority {
         return Priority::Preemptable;
     }
     match TaskType::try_from(task_type) {
-        Ok(ActivityTimeout | WorkflowTaskTimeout | WorkflowRunTimeout | WorkflowExecutionTimeout | WorkerCommands) => Priority::Low,
-        Ok(DeleteHistoryEvent | TransferDeleteExecution | VisibilityDeleteExecution | ArchivalArchiveExecution | Unspecified) | Err(_) => Priority::Preemptable,
+        Ok(
+            ActivityTimeout
+            | WorkflowTaskTimeout
+            | WorkflowRunTimeout
+            | WorkflowExecutionTimeout
+            | WorkerCommands,
+        ) => Priority::Low,
+        Ok(
+            DeleteHistoryEvent
+            | TransferDeleteExecution
+            | VisibilityDeleteExecution
+            | ArchivalArchiveExecution
+            | Unspecified,
+        )
+        | Err(_) => Priority::Preemptable,
         _ => Priority::High,
     }
 }
@@ -57,7 +70,8 @@ impl Executor for ActiveStandbyExecutor {
             scope::with_caller(
                 CallerInfo::background("", caller_type::PREEMPTABLE),
                 self.standby.execute(task),
-            ).await
+            )
+            .await
         } else {
             self.active.execute(task).await
         }
@@ -73,9 +87,18 @@ pub struct NamespaceStateGate {
 impl NamespaceStateGate {
     fn discard(&self, executable: &dyn Executable) -> bool {
         let task = executable.task();
-        if !matches!((self.state)(&task.workflow_key.namespace_id), Some(NamespaceState::SoftDeleted | NamespaceState::Deleted))
-            || matches!(&task.kind, TaskKind::DeleteHistoryEvent { .. } | TaskKind::DeleteExecution { .. } | TaskKind::CloseExecution { delete_after_close: true, .. })
-        {
+        if !matches!(
+            (self.state)(&task.workflow_key.namespace_id),
+            Some(NamespaceState::SoftDeleted | NamespaceState::Deleted)
+        ) || matches!(
+            &task.kind,
+            TaskKind::DeleteHistoryEvent { .. }
+                | TaskKind::DeleteExecution { .. }
+                | TaskKind::CloseExecution {
+                    delete_after_close: true,
+                    ..
+                }
+        ) {
             return false;
         }
         executable.ack();
@@ -118,7 +141,8 @@ mod tests {
 
     #[test]
     fn priorities_match_go() {
-        for line in include_str!("../../../../../evals/internal/historyqueues/priority.txt").lines() {
+        for line in include_str!("../../../../../evals/internal/historyqueues/priority.txt").lines()
+        {
             let (id, expected) = line.split_once(' ').unwrap();
             let id = id.parse().unwrap();
             assert_eq!(task_priority(id, false).name(), expected);
@@ -150,7 +174,10 @@ mod tests {
             assert!(gate.handle_busy_workflow(busy.clone()));
             assert_eq!(busy.state(), TaskState::Acked);
             let mut deletion = namespace_task(id, 2);
-            deletion.kind = TaskKind::DeleteExecution { archetype_id: 0, stage: Default::default() };
+            deletion.kind = TaskKind::DeleteExecution {
+                archetype_id: 0,
+                stage: Default::default(),
+            };
             assert!(!gate.try_submit(TestExecutable::new(deletion)));
         }
         assert!(!gate.try_submit(TestExecutable::new(namespace_task("missing", 3))));

@@ -28,7 +28,9 @@ pub use grouper::{GroupKey, Grouper};
 pub use iterator::{Iterator, Page, TaskSource};
 pub use monitor::{Alert, AlertType, Monitor, MonitorOptions, WATERMARK_PRECISION};
 pub use rescheduler::Rescheduler;
-pub use routing::{ActiveCluster, ActiveStandbyExecutor, Executor, NamespaceStateGate, StateLookup, task_priority};
+pub use routing::{
+    ActiveCluster, ActiveStandbyExecutor, Executor, NamespaceStateGate, StateLookup, task_priority,
+};
 pub use scheduler::{ChannelKey, QueueScheduler};
 pub use scope::{Range, Scope};
 pub use slice::{Slice, SliceContext, SliceId};
