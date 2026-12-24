@@ -72,16 +72,63 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(shared: &Shared,visibility:
     .accept_compressed(tonic::codec::CompressionEncoding::Gzip),engine))
 }
 
-struct PendingVisibility;
+use temporal_common::clock::RealTimeSource;
+use temporal_namespace_store::SearchAttributes;
+use temporal_persistence_visibility::{ManagerConfig, ManagerParams, new_manager, query::ChasmMapper,store::{ChasmRegistry, SearchAttributeSources}};
+use temporal_persistence_visibility_manager::VisibilityManager;
+use temporal_searchattribute::{CachedManager, NamespaceMapperProvider};
 
-#[async_trait]
-impl DeploymentVisibility for PendingVisibility {
-    async fn count(&self,_:&temporal_namespace::Namespace) -> Result<i64,ServiceError> {
-        Err(ServiceError::unimplemented("deployment visibility count"))
-    }
+// Deployment counts query workflow executions only.
+struct WorkflowExecutions;
+impl ChasmRegistry for WorkflowExecutions {
+    fn mapper(&self, _:u32) -> Option<Arc<dyn ChasmMapper>> { None }
+}
+
+async fn visibility(shared:&Shared) -> Result<Arc<dyn VisibilityManager>,String> {
+    let config = &shared.dynamic_config;
+    let persistence = &shared.config.persistence;
+    let metadata = shared
+        .persistence
+        .cluster_metadata_manager()
+        .map_err(|e| e.to_string())?;
+    let cluster_metadata = Arc::new(SearchAttributes(metadata));
+    let provider = Arc::new(CachedManager::new(
+        Arc::new(RealTimeSource),
+        cluster_metadata.clone(),
+        keys::FORCE_SEARCH_ATTRIBUTES_CACHE_REFRESH_ON_READ.get(config),
+    ));
+    let mappers = Arc::new(NamespaceMapperProvider::new(
+        None,
+        shared.namespaces.clone(),
+        provider.clone(),
+        "",
+    ));
+    let params = ManagerParams {
+        attributes: SearchAttributeSources {
+            types: provider.clone(),
+            mappers: mappers.clone(),
+        },
+        namespaces: shared.namespaces.clone(),
+        chasm: Arc::new(WorkflowExecutions),
+        custom_store: None,
+        metrics: shared.metrics.clone(),
+    };
+    let limits = ManagerConfig {
+        max_read_qps: keys::VISIBILITY_PERSISTENCE_MAX_READ_QPS.get(config),
+        max_write_qps: keys::VISIBILITY_PERSISTENCE_MAX_WRITE_QPS.get(config),
+        operator_rps_ratio: keys::OPERATOR_RPS_RATIO.get(config),
+        slow_query_threshold: keys::VISIBILITY_PERSISTENCE_SLOW_QUERY_THRESHOLD.get(config),
+        read_from_secondary: keys::ENABLE_READ_FROM_SECONDARY_VISIBILITY.get(config),
+        shadow_read: keys::VISIBILITY_ENABLE_SHADOW_READ_MODE.get(config),
+        secondary_writing_mode: keys::SECONDARY_VISIBILITY_WRITING_MODE.get(config),
+    };
+    new_manager(persistence, &params, &limits)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 struct Matching {
+    visibility: Arc<dyn VisibilityManager>,
     shared: Shared,
     routes: Routes,
     health: HealthReporter,
@@ -89,9 +136,10 @@ struct Matching {
 }
 
 pub async fn build(shared:&Shared) -> Result<Box<dyn Service>,String> {
-    let (server,engine) = parts(shared,Arc::new(PendingVisibility))?;
+    let visibility = visibility(shared).await?;
+    let (server,engine) = parts(shared,visibility.clone())?;
     let (health,reporter) = health_reporter();
-    let service = Matching {shared:shared.clone(),routes:Routes::new(reporter).add_service(server),health,engine};
+    let service = Matching {visibility,shared:shared.clone(),routes:Routes::new(reporter).add_service(server),health,engine};
     service.status(ServingStatus::NotServing).await;
     Ok(Box::new(service))
 }
@@ -119,7 +167,7 @@ impl Service for Matching {
             tracing::warn!(%error,"failed to drain matching membership");
         }
     }
-    async fn stop(&self) {self.engine.stop().await;}
+    async fn stop(&self) {self.engine.stop().await;self.visibility.close().await;}
     fn grace(&self) -> std::time::Duration {
         keys::MATCHING_SHUTDOWN_DRAIN_DURATION.get(&self.shared.dynamic_config).get().to_std()
     }
