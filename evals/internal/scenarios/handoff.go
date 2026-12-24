@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,8 +18,10 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 )
@@ -27,6 +30,8 @@ type storedRun struct {
 	shard int32
 	epoch int64
 	nodes int
+	next int64
+	root *persistencepb.ChasmNodeMetadata
 }
 
 // Read the authoritative PostgreSQL row without altering ownership or CHASM.
@@ -35,20 +40,36 @@ func inspectRun(ctx context.Context, ns string, run client.WorkflowRun) (storedR
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader(`SELECT e.shard_id, s.range_id, count(c.chasm_path)
+	cmd.Stdin = strings.NewReader(`SELECT e.shard_id, s.range_id, count(c.chasm_path), e.next_event_id,
+coalesce(max(encode(c.metadata,'hex')) FILTER (WHERE octet_length(c.chasm_path)=0),'-')
 FROM executions e JOIN shards s USING (shard_id)
 LEFT JOIN chasm_node_maps c USING (shard_id, namespace_id, workflow_id, run_id)
 WHERE e.namespace_id=uuid_send(:'ns'::uuid) AND e.workflow_id=:'wid' AND e.run_id=uuid_send(:'rid'::uuid)
-GROUP BY e.shard_id,s.range_id;`)
+GROUP BY e.shard_id,s.range_id,e.next_event_id;`)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return storedRun{}, fmt.Errorf("read execution: %w (%s)", err, out)
 	}
 	var row storedRun
-	if _, err := fmt.Sscan(string(out), &row.shard, &row.epoch, &row.nodes); err != nil {
+	var metadata string
+	if _, err := fmt.Sscan(string(out), &row.shard, &row.epoch, &row.nodes, &row.next, &metadata); err != nil {
 		return row, fmt.Errorf("invalid execution row %q: %w", out, err)
 	}
-	fmt.Printf("namespace=%s workflow=%s run=%s shard=%d range=%d chasm_nodes=%d\n", ns, run.GetID(), run.GetRunID(), row.shard, row.epoch, row.nodes)
+	if row.nodes != 1 || metadata == "-" {
+		return row, fmt.Errorf("expected one default workflow root, got %d nodes and root present=%t", row.nodes, metadata != "-")
+	}
+	data, err := hex.DecodeString(metadata)
+	if err != nil {
+		return row, err
+	}
+	row.root = &persistencepb.ChasmNodeMetadata{}
+	if err := proto.Unmarshal(data, row.root); err != nil {
+		return row, err
+	}
+	if row.root.GetComponentAttributes() == nil {
+		return row, fmt.Errorf("workflow root has no component attributes")
+	}
+	fmt.Printf("namespace=%s workflow=%s run=%s shard=%d range=%d chasm_nodes=%d next=%d root=%v\n", ns, run.GetID(), run.GetRunID(), row.shard, row.epoch, row.nodes, row.next, row.root)
 	return row, nil
 }
 
@@ -83,7 +104,7 @@ func HistoryHandoff(original string) Scenario {
 			if err != nil {
 				return after, err
 			}
-			if before.shard != after.shard || after.epoch <= before.epoch || before.nodes != after.nodes {
+			if before.shard != after.shard || after.epoch <= before.epoch || before.next != after.next || !proto.Equal(before.root, after.root) {
 				return after, fmt.Errorf("invalid shard handoff %+v -> %+v", before, after)
 			}
 			return after, nil
@@ -97,16 +118,32 @@ func HistoryHandoff(original string) Scenario {
 				return err
 			}
 		}
-		// Leave a default Go-created workflow awaiting its first poll. Start
-		// the worker only after the replacement has acquired the shard.
+		// Go owns the shard now. Each pass starts a run without a worker,
+		// lets the next host finish it and reloads on the original creator.
+		var goRoot *persistencepb.ChasmNodeMetadata
+		for _, pair := range [][2]string{{original, cluster.Go}, {cluster.Go, original}} {
+		if goRoot != nil {
+			if err := env.Cluster.SwapHistory(ctx, original); err != nil {
+				return err
+			}
+		}
 		queue := "takeover-" + uuid.NewString()
 		input = uuid.NewString()
 		run, err = env.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue}, completeWorkflow, input)
 		if err != nil {
 			return err
 		}
-		if _, err := swap(original, run); err != nil {
+		open, err := swap(pair[0], run)
+		if err != nil {
 			return err
+		}
+		if open.next != 3 {
+			return fmt.Errorf("unexpected next event before first poll: %d", open.next)
+		}
+		if goRoot == nil {
+			goRoot = open.root
+		} else if !proto.Equal(goRoot, open.root) {
+			return fmt.Errorf("new run root differs: Go %v, candidate %v", goRoot, open.root)
 		}
 		w := worker.New(env.Client, queue, worker.Options{})
 		w.RegisterWorkflow(completeWorkflow)
@@ -117,11 +154,18 @@ func HistoryHandoff(original string) Scenario {
 		if err := run.Get(ctx, &result); err != nil {
 			return err
 		}
-		row, err := swap(cluster.Go, run)
+		row, err := swap(pair[1], run)
 		if err != nil {
 			return err
 		}
-		return reread(ctx, env.Namespace, id, run, cluster.Go, row, "completed:"+input)
+		if row.next != 6 || !proto.Equal(open.root, row.root) {
+			return fmt.Errorf("unexpected completion next=%d, root before=%v after=%v", row.next, open.root, row.root)
+		}
+		if err := reread(ctx, env.Namespace, id, run, pair[1], row, "completed:"+input); err != nil {
+			return err
+		}
+		}
+		return nil
 	}}
 }
 

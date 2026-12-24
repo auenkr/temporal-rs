@@ -629,3 +629,15 @@ then reread after wake or timeout. Notify only after persistence commits and
 the stored task keys are applied. The shard tests race a GetMutableState
 wait with the final completion and require it to return within one second,
 well before the ten-second long poll expires.
+
+Production evals run 51511062654 job 159192336667 at 4fd5264 passed
+workflow_complete ten times per selection, and history_handoff once on a
+separate run per selection. Only History was registered for both rust_history
+and rust_together. The first Rust-created run had zero CHASM nodes, shard 2
+range 1→2→3 through Rust restart then Go. Direct reads saw five ordered
+events and the exact payload. A default Go-created open run on shard 4
+range 3→4→5 retained its single CHASM node while Rust started and completed
+its workflow task, then Go read the closed run. That job did not test Go
+writing a Rust-created workflow. The follow-up adds that reverse mutation
+and requires one persisted root, comparing decoded metadata across creators
+and swaps. Keep the original job evidence separate from the new assertions.
