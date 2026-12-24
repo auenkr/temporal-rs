@@ -18,7 +18,10 @@ Ports `common/searchattribute` and `sadefs`. History, frontend, matching, archiv
 | `test_provider.go` | module `testing` |
 
 `ClusterMetadataStore` is what `CachedManager` needs from persistence. Its implementation must apply the
-given `CallerInfo` to the rate limits of the database and must keep unknown fields of the metadata.
+given `CallerInfo` to the rate limits of the database and must keep unknown fields of the metadata. It is
+`temporal_namespace_store::SearchAttributes`. To keep unknown fields it reads the row again before it saves.
+A version conflict is `Unavailable`, as in Go. `TestRustSearchAttributes` in `temporal-persistence-interop`
+lets Go and Rust read and change each other's attributes, also at the same time.
 
 ## Rules that are easy to miss
 
