@@ -73,3 +73,8 @@ was dispatching three RPCs. Tonic mapped the transport's Canceled error
 to Cancelled and the retry policy correctly declined ordinary cancellations.
 Map Hyper dispatch cancellation and channel closure to Unavailable in
 temporal-rpc. A gRPC cancellation with no such source remains Cancelled.
+
+Run 51505577905 exposed a nondeterministic wrapper fixture. Matching allows
+two attempts. Injecting a failure on each of two servers lets a randomly
+rerouted retry hit another failure. Use a single host and verify exactly
+four attempts for three successful logical requests.
