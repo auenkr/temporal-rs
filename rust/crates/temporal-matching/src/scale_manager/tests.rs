@@ -868,7 +868,6 @@ async fn background() {
     let scaler = SharedScaler::default();
     let (host, metrics) = (Arc::new(TestHost::default()), Arc::new(Capture::default()));
     host.set_partitions([(500, false); 4]);
-    let metrics = Arc::new(metrics);
     let parts = parts(settings, scaler.clone(), &metrics, TokioTime::started_now());
     let manager = ScaleManager::new(parts);
     // Tasks count before the start.
