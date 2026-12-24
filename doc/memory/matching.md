@@ -270,14 +270,19 @@ readers reach the end. In Matching run 51503781911 PostgreSQL returned 50 such t
 next lease. Use the final owner's draining signal, then check the count and reopen with both
 implementations to verify that neither receives tasks.
 
+The draining signal does not hide lost tasks: the test first waits until every task that was written
+has been delivered, and only then for the signal. Repeats are expected only when an owner is replaced
+before its acks are persisted. So the test fails if one owner delivers a task twice, or if a task is
+repeated while draining.
+
 ## Shared clients and registration
 
 Use Shared.matching() for the raw matching client and Shared.clients.history() with the history
 retry policy. Shared owns shutdown. The server factory accepts the visibility manager used for
 new deployment counts. Incomplete updates must reuse the original ExecuteMultiOperation request
 so a retry on another partition cannot start a second logical update. The Go worker runs the
-deployment workflow. A real deployment registration against that worker remains an integration
-test gap. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
+deployment workflow. Go's functional tests (deployment and versioning) register against it with
+Matching in Rust and History in Go; registration against a Rust History is not tested yet. Do not use the earlier worker/m4-registration candidate with the unrelated CHASM tree.
 
 ## Matching transport
 
