@@ -125,6 +125,10 @@ impl Call<'_> {
             }
             body.extend_from_slice(&chunk);
         }
-        Ok((remote.status(), headers, body).into_response())
+        // A Vec response would synthesize application/octet-stream even on empty 202s.
+        let mut response = Response::new(axum::body::Body::from(body));
+        *response.status_mut() = remote.status();
+        *response.headers_mut() = headers;
+        Ok(response)
     }
 }
