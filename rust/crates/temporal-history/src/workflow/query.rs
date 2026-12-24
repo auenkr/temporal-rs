@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug, PartialEq)]
 pub enum QueryCompletion {
     /// The worker answered, possibly with an error.
-    Succeeded(WorkflowQueryResult),
+    Succeeded(Box<WorkflowQueryResult>),
     /// Matching can dispatch the query without a new workflow task.
     Unblocked,
     Failed(Error),
@@ -146,12 +146,12 @@ mod tests {
     use super::*;
 
     fn result(kind: QueryResultType, has_answer: bool, error: &str) -> QueryCompletion {
-        QueryCompletion::Succeeded(WorkflowQueryResult {
+        QueryCompletion::Succeeded(Box::new(WorkflowQueryResult {
             result_type: kind as i32,
             answer: has_answer.then(Payloads::default),
             error_message: error.to_owned(),
             ..Default::default()
-        })
+        }))
     }
 
     fn query(name: &str) -> WorkflowQuery {
