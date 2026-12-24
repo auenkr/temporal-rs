@@ -37,7 +37,11 @@ impl Allocation {
 
     /// Go repeats the ordered owners and takes the first `count` entries. Counting whole
     /// repetitions and the remaining prefix avoids building an array as large as the setting.
-    pub fn from_hosts(count: i64, local: &str, hosts: &[HostInfo]) -> Result<Self, AllocationError> {
+    pub fn from_hosts(
+        count: i64,
+        local: &str,
+        hosts: &[HostInfo],
+    ) -> Result<Self, AllocationError> {
         if count < 0 {
             return Err(AllocationError::InvalidConfiguration);
         }
@@ -48,17 +52,24 @@ impl Allocation {
             return Err(AllocationError::InsufficientHosts);
         }
         let size = hosts.len() as i64;
-        let local = hosts.iter().enumerate()
+        let local = hosts
+            .iter()
+            .enumerate()
             .filter(|(_, host)| host.address() == local)
             .map(|(i, _)| count / size + i64::from((i as i64) < count % size))
             .sum();
-        Ok(Self { total: count, local })
+        Ok(Self {
+            total: count,
+            local,
+        })
     }
 }
 
 pub fn eligible(namespace: &Namespace, cluster: &str) -> bool {
-    !matches!(namespace.state(), NamespaceState::Deleted | NamespaceState::SoftDeleted)
-        && namespace.is_active_in(cluster)
+    !matches!(
+        namespace.state(),
+        NamespaceState::Deleted | NamespaceState::SoftDeleted
+    ) && namespace.is_active_in(cluster)
 }
 
 /// Settings supplied to a Go-compatible SDK runtime. Only the options copied by
@@ -86,11 +97,21 @@ impl WorkerPlan {
         let pollers = |value: i64| value.max(2).wrapping_mul(n);
         let options = SdkWorkerOptions {
             identity: format!("temporal-system@{hostname}@{namespace}"),
-            max_concurrent_activity_execution_size: executions(configured.max_concurrent_activity_execution_size),
-            max_concurrent_local_activity_execution_size: executions(configured.max_concurrent_local_activity_execution_size),
-            max_concurrent_workflow_task_execution_size: executions(configured.max_concurrent_workflow_task_execution_size),
-            max_concurrent_activity_task_pollers: pollers(configured.max_concurrent_activity_task_pollers),
-            max_concurrent_workflow_task_pollers: pollers(configured.max_concurrent_workflow_task_pollers),
+            max_concurrent_activity_execution_size: executions(
+                configured.max_concurrent_activity_execution_size,
+            ),
+            max_concurrent_local_activity_execution_size: executions(
+                configured.max_concurrent_local_activity_execution_size,
+            ),
+            max_concurrent_workflow_task_execution_size: executions(
+                configured.max_concurrent_workflow_task_execution_size,
+            ),
+            max_concurrent_activity_task_pollers: pollers(
+                configured.max_concurrent_activity_task_pollers,
+            ),
+            max_concurrent_workflow_task_pollers: pollers(
+                configured.max_concurrent_workflow_task_pollers,
+            ),
             worker_activities_per_second: configured.worker_activities_per_second,
             worker_local_activities_per_second: configured.worker_local_activities_per_second,
             sticky_schedule_to_start_timeout: configured.sticky_schedule_to_start_timeout,
@@ -124,15 +145,27 @@ mod tests {
         assert_eq!(plan.options.max_concurrent_workflow_task_pollers, 6);
         assert_eq!(plan.options.max_concurrent_activity_task_pollers, 15);
         assert_eq!(plan.options.max_concurrent_activity_execution_size, 30);
-        assert_eq!(plan.options.max_concurrent_local_activity_execution_size, 3000);
+        assert_eq!(
+            plan.options.max_concurrent_local_activity_execution_size,
+            3000
+        );
         assert_eq!(plan.options.worker_activities_per_second, 12.5);
         assert!(WorkerPlan::new("ns", "host", Allocation::default(), &settings).is_none());
     }
 
     #[test]
     fn empty_ring_only_matters_for_positive_counts() {
-        assert_eq!(Allocation::from_hosts(-1, "a", &[]), Err(AllocationError::InvalidConfiguration));
-        assert_eq!(Allocation::from_hosts(0, "a", &[]), Ok(Allocation::default()));
-        assert_eq!(Allocation::from_hosts(1, "a", &[]), Err(AllocationError::InsufficientHosts));
+        assert_eq!(
+            Allocation::from_hosts(-1, "a", &[]),
+            Err(AllocationError::InvalidConfiguration)
+        );
+        assert_eq!(
+            Allocation::from_hosts(0, "a", &[]),
+            Ok(Allocation::default())
+        );
+        assert_eq!(
+            Allocation::from_hosts(1, "a", &[]),
+            Err(AllocationError::InsufficientHosts)
+        );
     }
 }
