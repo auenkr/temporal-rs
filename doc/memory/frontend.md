@@ -586,3 +586,8 @@ Things to know:
   `retry_policy` and `retryPolicy` are accepted.
 - `standalone_reads.go` sends the same requests to both frontends and
   compares responses and errors, including error details.
+
+Keep a separate namespace for the deprecation check. The second Go frontend
+reloads namespace state on startup. If the standalone namespace is deprecated
+between passes, its start RPCs fail before request validation on Go.
+The poll shutdown test needs the concrete Setup handler for its task tracker.

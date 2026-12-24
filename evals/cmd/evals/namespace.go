@@ -44,7 +44,8 @@ func namespaceSmoke() (err error) {
 	}
 	defer func() { err = errors.Join(err, c.Stop()) }()
 	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
-	var goID, rustID string
+	var goID, rustID, deprecatedID string
+	deprecatedName := goName + "-deprecated"
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
 	var targets standaloneTargets
@@ -76,8 +77,8 @@ func namespaceSmoke() (err error) {
 					return fmt.Errorf("duplicate registration returned %v", err)
 				}
 			}
-			for j, name := range []string{goName, rustName} {
-				if j > i {
+			for j, name := range []string{goName, rustName, deprecatedName} {
+				if i == 0 && j != 0 {
 					continue
 				}
 				resp, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
@@ -85,18 +86,23 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				info := resp.GetNamespaceInfo()
-				id := []*string{&goID, &rustID}[j]
+				id := []*string{&goID, &rustID, &deprecatedID}[j]
 				want := enumspb.NAMESPACE_STATE_REGISTERED
-				if i == 2 && j == 0 {
+				if i == 2 && j == 2 {
 					want = enumspb.NAMESPACE_STATE_DEPRECATED
 				}
 				if info.GetId() == "" || (*id != "" && *id != info.GetId()) || info.GetState() != want ||
-					info.GetDescription() != []string{cluster.Go, cluster.Rust}[j] || resp.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
+					info.GetDescription() != []string{cluster.Go, cluster.Rust, cluster.Go}[j] || resp.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
 					return fmt.Errorf("unexpected namespace %s: %v", name, resp)
 				}
 				*id = info.GetId()
 			}
 			if i == 0 {
+				// Keep the standalone targets registered across both comparison passes.
+				_, err := client.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: deprecatedName, Description: cluster.Go, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+				if err != nil {
+					return err
+				}
 				return targets.start(ctx, conn, client, goName)
 			}
 			if i == 1 {
@@ -142,7 +148,7 @@ func namespaceSmoke() (err error) {
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
-				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
+				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
 				return err
 			}
 			if i == 2 {
