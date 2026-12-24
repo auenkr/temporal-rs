@@ -150,3 +150,14 @@ Other differences from Go:
 - Metric tags of executors are empty, and the failure metrics of external
   signals are missing.
 - Deletion uses the start time as create time, which is wrong with time skipping.
+
+DeleteWorkflowExecution is ported with the executors. A running workflow is
+terminated and its close task deletes it. A closed one gets a DeleteExecution
+task. The metric for forced terminations is missing.
+
+Evals: queue_executors is part of every full run. It covers run and execution
+timeouts, start delay, the four activity timeouts, activity retry, external
+signals and cancels, deletion and the timeout of a speculative workflow task.
+retention only runs by itself (-f scenario=retention), because it needs
+config/retention.yaml: the default minimum is an hour. Neither covers standby
+clusters, archival or tasks in the DLQ.
