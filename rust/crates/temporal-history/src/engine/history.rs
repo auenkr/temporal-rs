@@ -1,0 +1,231 @@
+//! Read the current branch from a snapshot of the run, including closed runs.
+use super::*;
+use prost::Message;
+use temporal_persistence::manager::history::ReadHistoryBranchRequest;
+use temporal_proto::temporal::api::{
+    enums::v1::HistoryEventFilterType, history::v1::History, workflowservice::v1 as frontend,
+};
+use temporal_proto::temporal::server::api::token::v1::HistoryContinuation;
+
+impl WorkflowApi {
+    pub async fn get_workflow_execution_history(
+        &self,
+        input: api::GetWorkflowExecutionHistoryRequest,
+    ) -> Result<api::GetWorkflowExecutionHistoryResponse> {
+        let req = input
+            .request
+            .ok_or_else(|| Error::invalid_argument("Missing history request"))?;
+        let close = req.history_event_filter_type() == HistoryEventFilterType::CloseEvent;
+        let mut key = key(input.namespace_id, req.execution)?;
+        let mut token = HistoryContinuation::decode(&req.next_page_token[..])
+            .map_err(|_| Error::invalid_argument("Invalid history token"))?;
+        let continuation = !req.next_page_token.is_empty();
+        if continuation {
+            if token.run_id.is_empty() || (!key.run_id.is_empty() && token.run_id != key.run_id) {
+                return Err(Error::invalid_argument("Invalid history run"));
+            }
+            key.run_id.clone_from(&token.run_id);
+        }
+        let shard = self.shard()?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut lease = self
+                .cache
+                .acquire_run(
+                    shard.as_ref(),
+                    key.clone(),
+                    workflow_archetype_id(),
+                    Priority::High,
+                )
+                .await?
+                .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+                .await?;
+            let state = lease.state().expect("loaded");
+            key.run_id = state.workflow_key().run_id;
+            let branch = state.current_branch_token()?.to_vec();
+            let next = state.next_event_id();
+            let running = state.is_running();
+            let last_batch = state.execution_info().last_first_event_id;
+            if continuation
+                && (token.branch_token[..] != branch[..]
+                    || token.next_event_id > next
+                    || token.first_event_id < 1
+                    || token.next_event_id < token.first_event_id)
+            {
+                return Err(Error::invalid_argument("Invalid history continuation"));
+            }
+            if !continuation {
+                token.run_id.clone_from(&key.run_id);
+                token.branch_token = branch.clone().into();
+                token.first_event_id = 1;
+            } else if token.persistence_token.is_empty() {
+                token.first_event_id = token.next_event_id;
+            }
+            if token.persistence_token.is_empty() {
+                token.next_event_id = next;
+                token.is_workflow_running = running;
+            }
+            let waiting = running && (close || token.first_event_id == token.next_event_id);
+            if waiting && req.wait_new_event && tokio::time::Instant::now() < deadline {
+                // Subscribe under the lease to close the read-to-watch race.
+                let mut watch = self.cache.notifier.watch(key.clone());
+                lease.release()?;
+                let _ = tokio::time::timeout_at(deadline, watch.next()).await;
+                continue;
+            }
+            lease.release()?;
+            let mut events = Vec::new();
+            if !waiting && token.first_event_id < token.next_event_id {
+                let page = shard
+                    .services()
+                    .execution_manager
+                    .read_history_branch(&ReadHistoryBranchRequest {
+                        shard_id: shard.shard_id(),
+                        branch_token: branch,
+                        min_event_id: if close {
+                            last_batch
+                        } else {
+                            token.first_event_id
+                        },
+                        max_event_id: token.next_event_id,
+                        page_size: req.maximum_page_size.clamp(1, 1000),
+                        next_page_token: token.persistence_token.to_vec(),
+                    })
+                    .await?;
+                events = page.history_events;
+                token.persistence_token = page.next_page_token.into();
+                if close {
+                    events = events.pop().into_iter().collect();
+                }
+            }
+            let mut response = frontend::GetWorkflowExecutionHistoryResponse::default();
+            if !token.persistence_token.is_empty()
+                || (req.wait_new_event && token.is_workflow_running)
+            {
+                response.next_page_token = token.encode_to_vec().into();
+            }
+            return Ok(api::GetWorkflowExecutionHistoryResponse {
+                response: Some(response),
+                history: Some(History { events }),
+            });
+        }
+    }
+}
+
+impl WorkflowApi {
+    pub async fn get_mutable_state(
+        &self,
+        req: api::GetMutableStateRequest,
+    ) -> Result<api::GetMutableStateResponse> {
+        use temporal_chasm::transition_history::{StalenessError, check_staleness};
+        use temporal_persistence::version_history;
+        use temporal_proto::temporal::api::{
+            common::v1::WorkflowType, enums::v1::TaskQueueKind, taskqueue::v1::TaskQueue,
+        };
+        use temporal_proto::temporal::server::api::{
+            enums::v1::WorkflowTaskType, errordetails::v1::CurrentBranchChangedFailure,
+        };
+        let mut key = key(req.namespace_id, req.execution)?;
+        let shard = self.shard()?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut lease = self
+                .cache
+                .acquire_run(
+                    shard.as_ref(),
+                    key.clone(),
+                    workflow_archetype_id(),
+                    Priority::High,
+                )
+                .await?
+                .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
+                .await?;
+            let state = lease.state().expect("loaded");
+            let info = state.execution_info();
+            let execution = state.execution_state();
+            key.run_id.clone_from(&execution.run_id);
+            let branch = state.current_branch_token()?;
+            let changed = || {
+                ServiceError::current_branch_changed(CurrentBranchChangedFailure {
+                    current_branch_token: branch.to_vec().into(),
+                    request_branch_token: req.current_branch_token.clone(),
+                    current_versioned_transition: info.transition_history.last().cloned(),
+                    request_versioned_transition: req.versioned_transition,
+                })
+            };
+            if let Some(reference) = &req.versioned_transition {
+                match check_staleness(&info.transition_history, reference) {
+                    Err(StalenessError::StaleReference(_)) => return Err(changed().into()),
+                    Err(StalenessError::StaleState(_)) => {
+                        return Err(Error::unavailable("mutable state is stale"));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(item) = &req.version_history_item {
+                let histories = info
+                    .version_histories
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("missing version histories"))?;
+                if !version_history::contains_item(version_history::current(histories)?, item) {
+                    return Err(changed().into());
+                }
+            }
+            if req.expected_next_event_id >= state.next_event_id()
+                && state.is_running()
+                && tokio::time::Instant::now() < deadline
+            {
+                let mut watch = self.cache.notifier.watch(key.clone());
+                lease.release()?;
+                let _ = tokio::time::timeout_at(deadline, watch.next()).await;
+                continue;
+            }
+            let transient = state
+                .pending_workflow_task()
+                .filter(|task| {
+                    state.is_transient_workflow_task() || task.kind == WorkflowTaskType::Speculative
+                })
+                .map(|task| state.transient_workflow_task_info(&task, ""));
+            let response = api::GetMutableStateResponse {
+                execution: Some(WorkflowExecution {
+                    workflow_id: key.workflow_id,
+                    run_id: key.run_id,
+                }),
+                workflow_type: Some(WorkflowType {
+                    name: info.workflow_type_name.clone(),
+                }),
+                next_event_id: state.next_event_id(),
+                previous_started_event_id: info.last_completed_workflow_task_started_event_id,
+                last_first_event_id: info.last_first_event_id,
+                last_first_event_txn_id: info.last_first_event_txn_id,
+                task_queue: Some(TaskQueue {
+                    name: info.task_queue.clone(),
+                    kind: TaskQueueKind::Normal as i32,
+                    ..Default::default()
+                }),
+                sticky_task_queue: Some(TaskQueue {
+                    name: info.sticky_task_queue.clone(),
+                    kind: TaskQueueKind::Sticky as i32,
+                    normal_name: info.task_queue.clone(),
+                }),
+                sticky_task_queue_schedule_to_start_timeout: info.sticky_schedule_to_start_timeout,
+                current_branch_token: branch.to_vec().into(),
+                workflow_state: execution.state,
+                workflow_status: execution.status,
+                version_histories: info.version_histories.clone(),
+                is_sticky_task_queue_enabled: state.is_sticky_task_queue_set(),
+                first_execution_run_id: info.first_execution_run_id.clone(),
+                most_recent_worker_version_stamp: info.most_recent_worker_version_stamp.clone(),
+                assigned_build_id: info.assigned_build_id.clone(),
+                inherited_build_id: info.inherited_build_id.clone(),
+                transition_history: info.transition_history.clone(),
+                versioning_info: info.versioning_info.clone(),
+                transient_or_speculative_tasks: transient,
+                nexus_serialization_context: info.propagated_nexus_serialization_context.clone(),
+                session_state: info.session_state,
+            };
+            lease.release()?;
+            return Ok(response);
+        }
+    }
+}

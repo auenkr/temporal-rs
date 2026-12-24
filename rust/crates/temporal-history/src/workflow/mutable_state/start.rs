@@ -16,7 +16,7 @@ use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as 
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
 use temporal_worker_versioning::version;
 
-use super::{EMPTY_UUID, MutableState, invalid_action};
+use super::{EMPTY_UUID, MutableState, VersionedTransition, invalid_action};
 use crate::constants::{EMPTY_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
@@ -122,6 +122,12 @@ impl MutableState {
         self.execution_state.first_execution_run_id = event.first_execution_run_id.clone();
         self.update_state_status(State::Created, Status::Running)?;
         self.set_versioning_of_start(event)?;
+        if self.settings.chasm_workflow_root_on_start && self.chasm_nodes.is_empty() {
+            self.new_chasm_root = Some(VersionedTransition {
+                namespace_failover_version: self.namespace.failover_version(),
+                transition_count: i64::from(self.transition_history_enabled),
+            });
+        }
         self.base_size += super::size_of(&self.execution_info, &self.execution_state);
         self.cache_event(start_event);
         Ok(())

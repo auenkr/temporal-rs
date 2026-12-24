@@ -201,7 +201,7 @@ impl EventLoader {
     }
 }
 
-pub(super) fn is_not_found(error: &Error) -> bool {
+pub(crate) fn is_not_found(error: &Error) -> bool {
     match error {
         Error::Service(error) => matches!(error.kind(), ErrorKind::NotFound(_)),
         Error::Persistence(error) => matches!(error, PersistenceError::NotFound(_)),

@@ -1,0 +1,131 @@
+package workflow
+
+import (
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/callback"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/service/history/tasks"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestRustHistoryHandoff(t *testing.T) {
+	backend := &chasm.MockNodeBackend{
+		HandleGetCurrentVersion:   func() int64 { return 0 },
+		HandleNextTransitionCount: func() int64 { return 1 },
+	}
+	path := os.Getenv("HANDOFF_ROOT")
+	if os.Getenv("READ_RUST") == "" {
+		root := newWorkflowTestTree(t, backend, nil)
+		ctx := chasm.NewMutableContext(t.Context(), root)
+		require.NoError(t, root.SetRootComponent(NewWorkflow(ctx, chasm.NewMSPointer(backend))))
+		change, err := root.CloseTransaction(t.Context(), true)
+		require.NoError(t, err)
+		require.Len(t, change.UpdatedNodes, 1)
+		data, err := proto.Marshal(change.UpdatedNodes[""])
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		return
+	}
+	read := func(name string) *persistencespb.ChasmNode {
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		node := &persistencespb.ChasmNode{}
+		require.NoError(t, proto.Unmarshal(data, node))
+		return node
+	}
+	result := read(path + ".rust")
+	require.True(t, proto.Equal(read(path), result))
+	wf := loadWorkflow(t, backend, map[string]*persistencespb.ChasmNode{"": result})
+	require.NotNil(t, wf.WorkflowState)
+	require.Empty(t, wf.Callbacks)
+	created := read(path + ".created")
+	require.True(t, proto.Equal(read(path), created))
+	backend.HandleNextTransitionCount = func() int64 { return 2 }
+	nodes := map[string]*persistencespb.ChasmNode{"": created}
+	tree := newWorkflowTestTree(t, backend, nodes)
+	require.NoError(t, tree.AttachRequestID("go-after-rust", 0, 0))
+	change, err := tree.CloseTransaction(t.Context(), true)
+	require.NoError(t, err)
+	require.NotEmpty(t, change.UpdatedNodes)
+	for key, node := range change.UpdatedNodes {
+		nodes[key] = node
+	}
+	reloaded := newWorkflowTestTree(t, backend, cloneNodes(nodes))
+	found, err := reloaded.HasRequestID("go-after-rust", 0)
+	require.NoError(t, err)
+	require.True(t, found)
+}
+
+func TestRustCallbackHandoff(t *testing.T) {
+	path := os.Getenv("HANDOFF_ROOT")
+	var count int64 = 1
+	backend := &chasm.MockNodeBackend{
+		HandleGetCurrentVersion: func() int64 { return 1 },
+		HandleNextTransitionCount: func() int64 { return count },
+		HandleNow: func() time.Time { return time.Unix(100+count, 0) },
+	}
+	stages := []string{"standby", "scheduled", "backoff", "rescheduled", "succeeded"}
+	if os.Getenv("READ_RUST") != "" {
+		for _, stage := range stages {
+			raw, err := os.ReadFile(path + "." + stage + ".rust")
+			require.NoError(t, err)
+			state := &persistencespb.WorkflowMutableState{}
+			require.NoError(t, proto.Unmarshal(raw, state))
+			wf := loadWorkflow(t, backend, state.ChasmNodes)
+			require.Contains(t, wf.Callbacks, "req-1-0")
+			want := &persistencespb.WorkflowMutableState{}
+			original, err := os.ReadFile(path + "." + stage)
+			require.NoError(t, err)
+			require.NoError(t, proto.Unmarshal(original, want))
+			require.True(t, proto.Equal(want, state))
+		}
+		return
+	}
+	write := func(name string, msg proto.Message) {
+		raw, err := proto.Marshal(msg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path+"."+name, raw, 0600))
+	}
+	nodes := persistWorkflowWithCallback(t, backend)
+	for i, stage := range stages {
+		count = int64(i + 1)
+		if i != 0 {
+			tree := newWorkflowTestTree(t, backend, cloneNodes(nodes))
+			ctx := chasm.NewMutableContext(t.Context(), tree)
+			component, err := tree.ComponentByPath(ctx, []string{"Callbacks", "req-1-0"})
+			require.NoError(t, err)
+			cb := component.(*callback.Callback)
+			switch stage {
+			case "scheduled":
+				err = callback.TransitionScheduled.Apply(cb, ctx, callback.EventScheduled{})
+			case "backoff":
+				err = callback.TransitionAttemptFailed.Apply(cb, ctx, callback.EventAttemptFailed{
+					Time: backend.Now(), Err: errors.New("retry"), RetryPolicy: backoff.NewExponentialRetryPolicy(time.Second),
+				})
+			case "rescheduled":
+				err = callback.TransitionRescheduled.Apply(cb, ctx, callback.EventRescheduled{})
+			case "succeeded":
+				err = callback.TransitionSucceeded.Apply(cb, ctx, callback.EventSucceeded{Time: backend.Now()})
+			}
+			require.NoError(t, err)
+			_, err = tree.CloseTransaction(t.Context(), true)
+			require.NoError(t, err)
+			nodes = tree.Snapshot(nil).Nodes
+			for _, group := range backend.TasksByCategory {
+				for _, task := range group {
+					if physical, ok := task.(*tasks.ChasmTask); ok {
+						write(stage+".task", physical.Info)
+					}
+				}
+			}
+		}
+		write(stage, &persistencespb.WorkflowMutableState{ChasmNodes: nodes})
+	}
+}

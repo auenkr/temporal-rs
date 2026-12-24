@@ -2,6 +2,7 @@
 
 mod context;
 mod controller;
+mod executors;
 mod queues;
 mod race;
 
@@ -44,7 +45,7 @@ const SHARD: i32 = 1;
 /// The range ID of shards in the store before a test starts.
 const RANGE: i64 = 5;
 
-const LOCAL_NS: &str = "local-ns-id";
+const LOCAL_NS: &str = "07f740a0-f6bb-4157-a30f-22063109b9e6";
 /// Replicated, and active here.
 const ACTIVE_NS: &str = "active-ns-id";
 /// Replicated, and active in the other cluster.
@@ -89,7 +90,9 @@ enum Plan {
 
 #[derive(Default)]
 struct Rows {
+    history: Vec<types::AppendHistoryNodesRequest>,
     snapshot: Option<types::WorkflowSnapshot>,
+    buffered_events: Vec<DataBlob>,
     mutation: Option<types::WorkflowMutation>,
     /// Range ID and info.
     shards: HashMap<i32, (i64, DataBlob)>,
@@ -99,11 +102,61 @@ struct Rows {
     plans: HashMap<&'static str, VecDeque<Plan>>,
     /// Chooses plans for the calls without one.
     chaos: Option<Random>,
+    /// Pages of tasks end after an ID that is a multiple of this, and an empty page comes before a
+    /// page that starts with the ID after. Zero means that only the batch size counts.
+    page_window: i64,
     /// The caller type and request of all reads of tasks.
     reads: Vec<(String, types::GetHistoryTasksRequest)>,
 }
 
 impl Rows {
+    // A rejected task may evict the run. A subsequent read must see the
+    // committed mutation, including removed activities and the next task.
+    fn apply_mutation(&mut self, change: &types::WorkflowMutation) {
+        let Some(row) = self.snapshot.as_mut().filter(|row| {
+            row.namespace_id == change.namespace_id
+                && row.workflow_id == change.workflow_id
+                && row.run_id == change.run_id
+        }) else {
+            return;
+        };
+        row.execution_info.clone_from(&change.execution_info);
+        row.execution_state.clone_from(&change.execution_state);
+        row.next_event_id = change.next_event_id;
+        row.db_record_version = change.db_record_version;
+        row.last_write_version = change.last_write_version;
+        row.checksum.clone_from(&change.checksum);
+        macro_rules! patch {
+            ($field:ident, $upsert:ident, $delete:ident) => {
+                row.$field.retain(|key, _| !change.$delete.contains(key));
+                row.$field.extend(change.$upsert.clone());
+            };
+        }
+        patch!(activity_infos, upsert_activity_infos, delete_activity_infos);
+        patch!(timer_infos, upsert_timer_infos, delete_timer_infos);
+        patch!(
+            child_execution_infos,
+            upsert_child_execution_infos,
+            delete_child_execution_infos
+        );
+        patch!(signal_infos, upsert_signal_infos, delete_signal_infos);
+        patch!(
+            request_cancel_infos,
+            upsert_request_cancel_infos,
+            delete_request_cancel_infos
+        );
+        patch!(chasm_nodes, upsert_chasm_nodes, delete_chasm_nodes);
+        row.signal_requested_ids
+            .retain(|key| !change.delete_signal_requested_ids.contains(key));
+        row.signal_requested_ids
+            .extend(change.upsert_signal_requested_ids.iter().cloned());
+        if change.clear_buffered_events {
+            self.buffered_events.clear();
+        }
+        self.buffered_events
+            .extend(change.new_buffered_events.iter().cloned());
+    }
+
     fn check_range(&self, shard_id: i32, range_id: i64) -> StoreResult<()> {
         match self.shards.get(&shard_id) {
             Some((current, _)) if *current == range_id => Ok(()),
@@ -281,7 +334,12 @@ impl ExecutionStore for FakeStore {
         let tasks = request.new_workflow_snapshot.tasks.clone();
         self.write("create", request.shard_id, request.range_id, tasks)
             .await?;
-        self.rows().snapshot = Some(request.new_workflow_snapshot.clone());
+        self.rows()
+            .history
+            .extend_from_slice(&request.new_workflow_new_events);
+        let mut rows = self.rows();
+        rows.buffered_events.clear();
+        rows.snapshot = Some(request.new_workflow_snapshot.clone());
         Ok(())
     }
 
@@ -295,7 +353,12 @@ impl ExecutionStore for FakeStore {
         let tasks = tasks.into_iter().chain(new);
         self.write("update", request.shard_id, request.range_id, tasks)
             .await?;
-        self.rows().mutation = Some(request.update_workflow_mutation.clone());
+        self.rows()
+            .history
+            .extend_from_slice(&request.update_workflow_new_events);
+        let mut rows = self.rows();
+        rows.apply_mutation(&request.update_workflow_mutation);
+        rows.mutation = Some(request.update_workflow_mutation.clone());
         Ok(())
     }
 
@@ -335,10 +398,23 @@ impl ExecutionStore for FakeStore {
 
     async fn get_current_execution(
         &self,
-        _: &types::WorkflowKeyRequest,
+        request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetCurrentExecutionResponse> {
         self.call("get_current", |_| Ok(())).await?;
-        Err(PersistenceError::NotFound("no current run".into()))
+        // The only run that the store keeps is the current one.
+        let rows = self.rows();
+        let snapshot = rows
+            .snapshot
+            .as_ref()
+            .filter(|s| {
+                s.namespace_id == request.namespace_id && s.workflow_id == request.workflow_id
+            })
+            .ok_or_else(|| PersistenceError::NotFound("no current run".into()))?;
+        let state = snapshot.execution_state.data.as_slice();
+        Ok(types::GetCurrentExecutionResponse {
+            run_id: snapshot.run_id.clone(),
+            execution_state: prost::Message::decode(state).unwrap(),
+        })
     }
 
     async fn get_workflow_execution(
@@ -370,7 +446,7 @@ impl ExecutionStore for FakeStore {
                 signal_requested_ids: snapshot.signal_requested_ids.iter().cloned().collect(),
                 chasm_nodes: snapshot.chasm_nodes.clone(),
                 checksum: snapshot.checksum.clone(),
-                buffered_events: Vec::new(),
+                buffered_events: rows.buffered_events.clone(),
             },
         })
     }
@@ -397,18 +473,46 @@ impl ExecutionStore for FakeStore {
         self.rows().reads.push((caller, request.clone()));
         self.call("get_tasks", |_| Ok(())).await?;
         let rows = self.rows();
-        let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
-        let range = request.inclusive_min_task_key..request.exclusive_max_task_key;
-        let tasks = tasks
-            .into_iter()
-            .flat_map(|tasks| tasks.range(range.clone()));
-        Ok(types::GetHistoryTasksResponse {
-            tasks: tasks
-                .take(request.batch_size as usize)
-                .map(|(_, task)| task.clone())
-                .collect(),
+        let token = std::str::from_utf8(&request.next_page_token).unwrap();
+        let (start, was_empty) = match token.strip_suffix('!') {
+            Some(start) => (start, true),
+            None => (token, false),
+        };
+        let min = match start.split_once(':') {
+            Some((nanos, id)) => Key::new(
+                chrono::DateTime::from_timestamp_nanos(nanos.parse().unwrap()),
+                id.parse().unwrap(),
+            ),
+            None => request.inclusive_min_task_key,
+        };
+        let token = |key: Key| {
+            let nanos = key.fire_time.timestamp_nanos_opt().unwrap();
+            format!("{nanos}:{}", key.task_id)
+        };
+        let window = rows.page_window;
+        let mut page = types::GetHistoryTasksResponse {
+            tasks: Vec::new(),
             next_page_token: Vec::new(),
-        })
+        };
+        let tasks = rows.tasks.get(&(request.shard_id, request.task_category));
+        let range = min..request.exclusive_max_task_key;
+        for (key, task) in tasks
+            .into_iter()
+            .flat_map(|tasks| tasks.range(range.clone()))
+        {
+            let is_first = page.tasks.is_empty();
+            if is_first && !was_empty && window > 0 && key.task_id % window == 1 {
+                page.next_page_token = format!("{}!", token(*key)).into_bytes();
+                break;
+            }
+            page.tasks.push(task.clone());
+            let is_full = page.tasks.len() >= request.batch_size as usize;
+            if is_full || window > 0 && key.task_id % window == 0 {
+                page.next_page_token = token(key.next()).into_bytes();
+                break;
+            }
+        }
+        Ok(page)
     }
 
     async fn complete_history_task(
@@ -420,9 +524,18 @@ impl ExecutionStore for FakeStore {
 
     async fn range_complete_history_tasks(
         &self,
-        _: &types::RangeCompleteHistoryTasksRequest,
+        request: &types::RangeCompleteHistoryTasksRequest,
     ) -> StoreResult<()> {
-        unimplemented!()
+        let request = *request;
+        self.call("range_complete", move |rows| {
+            let range = request.inclusive_min_task_key..request.exclusive_max_task_key;
+            let queue = (request.shard_id, request.task_category);
+            if let Some(tasks) = rows.tasks.get_mut(&queue) {
+                tasks.retain(|key, _| !range.contains(key));
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn put_replication_task_to_dlq(
@@ -470,10 +583,22 @@ impl ExecutionStore for FakeStore {
 
     async fn read_history_branch(
         &self,
-        _: &types::ReadHistoryBranchRequest,
+        request: &types::ReadHistoryBranchRequest,
     ) -> StoreResult<types::ReadHistoryBranchResponse> {
-        // A failed conditional write checks for history nodes to trim.
-        Ok(Default::default())
+        let nodes = self
+            .rows()
+            .history
+            .iter()
+            .filter(|batch| {
+                batch.branch_token == request.branch_token
+                    && (request.min_node_id..request.max_node_id).contains(&batch.node.node_id)
+            })
+            .map(|batch| batch.node.clone())
+            .collect();
+        Ok(types::ReadHistoryBranchResponse {
+            nodes,
+            next_page_token: Vec::new(),
+        })
     }
 
     async fn fork_history_branch(&self, _: &types::ForkHistoryBranchRequest) -> StoreResult<()> {
