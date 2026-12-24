@@ -77,8 +77,12 @@ fn outcome(
         }
     }
     let internal = |message: String| {
-        if creating_version { return ServiceError::internal(format!("create deployment version failed: {message}")); }
-        if operation == "create-deployment" { return ServiceError::internal(format!("create deployment failed {message}")); }
+        if creating_version {
+            return ServiceError::internal(format!("create deployment version failed: {message}"));
+        }
+        if operation == "create-deployment" {
+            return ServiceError::internal(format!("create deployment failed {message}"));
+        }
         if compute {
             ServiceError::internal(format!("update version compute config failed: {message}"))
         } else {
@@ -89,15 +93,26 @@ fn outcome(
         return Err(internal(failure.message));
     };
     Err(match info.r#type.as_str() {
-        "worker deployment version already exists" if creating_version => ServiceError::already_exists(format!("Worker Deployment Version {} already exists", temporal_common::go::strconv::quote(target.unwrap_or_default()))),
-        "errTooManyVersions" if creating_version => ServiceError::resource_exhausted(ResourceExhaustedCause::WorkerDeploymentLimits, temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace, failure.message),
+        "worker deployment version already exists" if creating_version => {
+            ServiceError::already_exists(format!(
+                "Worker Deployment Version {} already exists",
+                temporal_common::go::strconv::quote(target.unwrap_or_default())
+            ))
+        }
+        "errTooManyVersions" if creating_version => ServiceError::resource_exhausted(
+            ResourceExhaustedCause::WorkerDeploymentLimits,
+            temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace,
+            failure.message,
+        ),
         "errLongHistory" => ServiceError::workflow_not_ready(failure.message),
         "worker deployment version deleted" => {
             ServiceError::not_found("Worker Deployment Version not found")
         }
         "worker deployment deleted" => ServiceError::not_found("Worker Deployment not found"),
         "FailedPrecondition" => ServiceError::failed_precondition(failure.message),
-        "errInvalidComputeConfig" if compute || creating_version => ServiceError::invalid_argument(failure.message),
+        "errInvalidComputeConfig" if compute || creating_version => {
+            ServiceError::invalid_argument(failure.message)
+        }
         "errWCILimitExceeded" if compute || creating_version => ServiceError::resource_exhausted(
             ResourceExhaustedCause::WorkerDeploymentLimits,
             temporal_proto::temporal::api::enums::v1::ResourceExhaustedScope::Namespace,
@@ -116,11 +131,7 @@ fn outcome(
     })
 }
 
-fn input(
-    name: &str,
-    args: &impl prost::Name,
-    identity: String,
-) -> update::Request {
+fn input(name: &str, args: &impl prost::Name, identity: String) -> update::Request {
     update::Request {
         input: Some(update::Input {
             name: name.into(),

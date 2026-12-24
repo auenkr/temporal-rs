@@ -220,7 +220,9 @@ impl WorkflowHandler {
 
 impl WorkflowHandler {
     pub(crate) async fn create_worker_deployment_version(
-        &self, context: Context, request: CreateWorkerDeploymentVersionRequest,
+        &self,
+        context: Context,
+        request: CreateWorkerDeploymentVersionRequest,
     ) -> Result<CreateWorkerDeploymentVersionResponse, Status> {
         if request.namespace.is_empty() {
             return Err(crate::errors::namespace_not_set().into());
@@ -237,8 +239,15 @@ impl WorkflowHandler {
         let max = self.limits.max_id_length.get();
         version::validate_field(version::DEPLOYMENT_NAME_FIELD, &v.deployment_name, max)?;
         version::validate_field(version::BUILD_ID_FIELD, &v.build_id, max)?;
-        let request_id = if request.request_id.is_empty() { uuid::Uuid::new_v4().to_string() } else { request.request_id };
-        let workflow = format!("{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}", v.deployment_name);
+        let request_id = if request.request_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            request.request_id
+        };
+        let workflow = format!(
+            "{WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX}:{}",
+            v.deployment_name
+        );
         let args = deployment::CreateWorkerDeploymentVersionArgs {
             identity: request.identity.clone(),
             request_id,
@@ -246,8 +255,19 @@ impl WorkflowHandler {
             compute_config: request.compute_config,
         };
         let mut update = input("create-deployment-version", &args, request.identity);
-        update.meta.get_or_insert_default().update_id = format!("_create_version_{}", args.request_id);
-        if let Err(error) = self.deployment_update(context, request.namespace, id, workflow, update, Some(&args.version)).await {
+        update.meta.get_or_insert_default().update_id =
+            format!("_create_version_{}", args.request_id);
+        if let Err(error) = self
+            .deployment_update(
+                context,
+                request.namespace,
+                id,
+                workflow,
+                update,
+                Some(&args.version),
+            )
+            .await
+        {
             if matches!(error.kind(), ErrorKind::NotFound(_)) {
                 return Err(ServiceError::not_found(format!("no Worker Deployment found with name '{}'; does your Worker Deployment have pollers?", v.deployment_name)).into());
             }
