@@ -37,7 +37,7 @@ pub struct ServiceParts {
 /// A node shares one matching client across task forwarding and user data requests.
 pub struct NodeServices {
     pub queues: Arc<Services>,
-    pub user_data_store: Arc<dyn crate::user_data::UserDataStore>,
+    pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
     pub user_data_client: Arc<dyn crate::client::UserDataClient>,
 }
 

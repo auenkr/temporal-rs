@@ -1,5 +1,7 @@
 //! The services that this binary can run.
 
+pub mod matching;
+
 use async_trait::async_trait;
 use temporal_membership::ServiceName;
 
