@@ -67,3 +67,13 @@ a burst of one token with a 100 second refill interval to catch erroneous reserv
 The builder does not perform history calls. The matching adapter holds the deadline, routed
 history client, visibility manager and dynamic settings. The Go system worker can execute these
 workflows during a matching swap before a Rust workflow runtime is available.
+
+### Server startup
+
+The namespace service registers the namespace callback and membership listener
+before reporting the Go WorkerService health name. Ring ownership follows the
+server's membership join. Drain marks health unavailable and cancels processing,
+then stop joins the manager before shared clients and the registry shut down.
+The SQLite startup test injects a recording runtime to check real ownership
+of the system namespace. The CLI remains disabled until all shared-queue
+components and global work are available.

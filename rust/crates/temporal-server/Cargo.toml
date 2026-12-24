@@ -21,6 +21,7 @@ temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
 temporal-rpc = { path = "../temporal-rpc" }
 temporal-tchannel = { path = "../temporal-tchannel" }
+temporal-worker = { path = "../temporal-worker" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 tokio-util = "0.7"

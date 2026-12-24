@@ -89,6 +89,16 @@ type Active = (
 impl NamespaceManager {
     /// The registry and dynamic configuration must already be running.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) -> Result<(), ResolverError> {
+        self.run_with_ready(stop, || {}).await
+    }
+
+    /// Report readiness after listener registration. Namespace ownership is
+    /// established later, once the process joins the membership ring.
+    pub async fn run_with_ready(
+        self: Arc<Self>,
+        stop: CancellationToken,
+        ready: impl FnOnce() + Send,
+    ) -> Result<(), ResolverError> {
         let stop = stop.child_token();
         let _cancel_on_drop = stop.clone().drop_guard();
         let listener = format!("PerNamespaceWorkerManager-{:p}", Arc::as_ptr(&self));
@@ -106,6 +116,7 @@ impl NamespaceManager {
         let mut slots = HashMap::<String, Slot>::new();
         let mut workers = JoinSet::new();
         let mut refresh = tokio::time::interval(Duration::from_secs(600));
+        ready();
         loop {
             tokio::select! {
                 biased;

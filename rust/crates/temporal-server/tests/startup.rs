@@ -2,6 +2,8 @@
 
 #[path = "startup/history.rs"]
 mod history;
+#[path = "startup/worker.rs"]
+mod worker;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -117,6 +119,8 @@ fn config(database: &str) -> Config {
         matching_membership,
         history,
         history_membership,
+        worker,
+        worker_membership,
     ] = free_ports();
     let section = |grpc_port, membership_port| Section {
         rpc: Rpc {
@@ -151,6 +155,7 @@ fn config(database: &str) -> Config {
             ("frontend".into(), section(frontend, frontend_membership)),
             ("matching".into(), section(matching, matching_membership)),
             ("history".into(), section(history, history_membership)),
+            ("worker".into(), section(worker, worker_membership)),
         ]),
         ..Default::default()
     }

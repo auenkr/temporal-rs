@@ -3212,6 +3212,7 @@ dependencies = [
  "temporal-proto",
  "temporal-rpc",
  "temporal-tchannel",
+ "temporal-worker",
  "tokio",
  "tokio-stream",
  "tokio-util",
