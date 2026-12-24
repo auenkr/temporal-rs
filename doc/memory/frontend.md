@@ -903,3 +903,7 @@ Actions 51632167692 at 61d1b263 passed all four configurations with
 the ownership probes, both failover directions, five versioned events
 per workflow and HTTP reads on the current owner, in addition to the
 restore and stream checks above.
+
+Full CI passed at ad14473a in 51627923741 and at 6e49be0b in 51629743608.
+The latter has the same Rust code as the final four-way namespace run.
+Only the comparison harness and these notes changed afterward.
