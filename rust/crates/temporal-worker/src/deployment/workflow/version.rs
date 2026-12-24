@@ -24,22 +24,36 @@ fn state(handle: &Handle) -> MutexGuard<'_, Version> {
 }
 
 fn unsupported(operation: &str) -> Error {
-    Error::application(format!("{operation} is not implemented"), "Unimplemented", true)
+    Error::application(
+        format!("{operation} is not implemented"),
+        "Unimplemented",
+        true,
+    )
 }
 
 fn check_history(ctx: &Context) -> Result<(), Error> {
     if ctx.info().continue_as_new_suggested {
-        return Err(Error::application("errLongHistory", "errLongHistory", false));
+        return Err(Error::application(
+            "errLongHistory",
+            "errLongHistory",
+            false,
+        ));
     }
     Ok(())
 }
 
 #[allow(deprecated)]
 fn validate(data: &VersionLocalState, args: &SyncVersionStateUpdateArgs) -> Result<(), Error> {
-    if args.routing_update_time.unwrap_or_default() == data.routing_update_time.unwrap_or_default() {
-        return Err(Error::application("no change", "errNoChange", false).with_details(encode(&SyncVersionStateResponse {
-            version_state: Some(data.clone()), ..Default::default()
-        })));
+    if args.routing_update_time.unwrap_or_default() == data.routing_update_time.unwrap_or_default()
+    {
+        return Err(
+            Error::application("no change", "errNoChange", false).with_details(encode(
+                &SyncVersionStateResponse {
+                    version_state: Some(data.clone()),
+                    ..Default::default()
+                },
+            )),
+        );
     }
     if args.routing_config.is_some() || !data.task_queue_families.is_empty() {
         return Err(unsupported("task queue propagation"));
@@ -51,14 +65,29 @@ fn validate(data: &VersionLocalState, args: &SyncVersionStateUpdateArgs) -> Resu
 }
 
 #[allow(deprecated)]
-fn sync(data: &mut VersionLocalState, args: SyncVersionStateUpdateArgs) -> SyncVersionStateResponse {
+fn sync(
+    data: &mut VersionLocalState,
+    args: SyncVersionStateUpdateArgs,
+) -> SyncVersionStateResponse {
     let current = args.current_since_time.is_some();
-    data.status = if current { Status::Current } else { Status::Ramping } as i32;
+    data.status = if current {
+        Status::Current
+    } else {
+        Status::Ramping
+    } as i32;
     data.routing_update_time = args.routing_update_time;
     data.current_since_time = args.current_since_time;
     data.ramping_since_time = args.ramping_since_time;
     data.ramp_percentage = args.ramp_percentage;
-    if current && data.last_current_time.is_none_or(|t| (t.seconds, t.nanos) < args.routing_update_time.map(|t| (t.seconds,t.nanos)).unwrap_or_default()) {
+    if current
+        && data.last_current_time.is_none_or(|t| {
+            (t.seconds, t.nanos)
+                < args
+                    .routing_update_time
+                    .map(|t| (t.seconds, t.nanos))
+                    .unwrap_or_default()
+        })
+    {
         data.last_current_time = args.routing_update_time;
     }
     if data.first_activation_time.is_none() {
@@ -86,46 +115,66 @@ fn sync(data: &mut VersionLocalState, args: SyncVersionStateUpdateArgs) -> SyncV
 
 async fn handlers(ctx: &Context, handle: &Handle) {
     let query = handle.clone();
-    ctx.set_query_handler("describe-version", move |_| Ok(encode(&QueryDescribeVersionResponse {
-        version_state: Some(state(&query).data.clone())
-    })));
+    ctx.set_query_handler("describe-version", move |_| {
+        Ok(encode(&QueryDescribeVersionResponse {
+            version_state: Some(state(&query).data.clone()),
+        }))
+    });
     let check = handle.clone();
     let apply = handle.clone();
-    ctx.set_update_handler("sync-version-state", decode, move |args| validate(&state(&check).data, args), move |ctx, args| {
-        let apply = apply.clone();
-        async move {
-            check_history(&ctx)?;
-            let mut version = state(&apply);
-            version.dirty = true;
-            validate(&version.data, &args)?;
-            Ok(Some(encode(&sync(&mut version.data, args))))
-        }
-    }).await;
+    ctx.set_update_handler(
+        "sync-version-state",
+        decode,
+        move |args| validate(&state(&check).data, args),
+        move |ctx, args| {
+            let apply = apply.clone();
+            async move {
+                check_history(&ctx)?;
+                let mut version = state(&apply);
+                version.dirty = true;
+                validate(&version.data, &args)?;
+                Ok(Some(encode(&sync(&mut version.data, args))))
+            }
+        },
+    )
+    .await;
     let apply = handle.clone();
-    ctx.set_update_handler("update-version-metadata", decode::<UpdateVersionMetadataArgs>, |_| Ok(()), move |ctx, args| {
-        let apply = apply.clone();
-        async move {
-            check_history(&ctx)?;
-            let mut version = state(&apply);
-            version.dirty = true;
-            let data = &mut version.data;
-            if !args.upsert_entries.is_empty() {
-                data.metadata.get_or_insert_default().entries.extend(args.upsert_entries);
-            }
-            if let Some(metadata) = &mut data.metadata {
-                for key in args.remove_entries {
-                    metadata.entries.remove(&key);
+    ctx.set_update_handler(
+        "update-version-metadata",
+        decode::<UpdateVersionMetadataArgs>,
+        |_| Ok(()),
+        move |ctx, args| {
+            let apply = apply.clone();
+            async move {
+                check_history(&ctx)?;
+                let mut version = state(&apply);
+                version.dirty = true;
+                let data = &mut version.data;
+                if !args.upsert_entries.is_empty() {
+                    data.metadata
+                        .get_or_insert_default()
+                        .entries
+                        .extend(args.upsert_entries);
                 }
+                if let Some(metadata) = &mut data.metadata {
+                    for key in args.remove_entries {
+                        metadata.entries.remove(&key);
+                    }
+                }
+                data.last_modifier_identity = args.identity;
+                Ok(Some(encode(&UpdateVersionMetadataResponse {
+                    metadata: data.metadata.clone(),
+                })))
             }
-            data.last_modifier_identity = args.identity;
-            Ok(Some(encode(&UpdateVersionMetadataResponse { metadata: data.metadata.clone() })))
-        }
-    }).await;
+        },
+    )
+    .await;
 }
 
 #[allow(deprecated)]
 pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64) -> WorkflowResult {
-    let mut args: WorkerDeploymentVersionWorkflowArgs = decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
+    let mut args: WorkerDeploymentVersionWorkflowArgs =
+        decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
     let version = workflow_version(&ctx, get);
     let mut data = args.version_state.take().unwrap_or_default();
     if data.version.is_none() {
@@ -134,10 +183,16 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
     if version < 2 && !data.started_deployment_workflow {
         return Err(unsupported("legacy deployment startup").into());
     }
-    if data.compute_config.is_some() || data.drainage_info.as_ref().is_some_and(|d| d.status == VersionDrainageStatus::Draining as i32) {
+    if data.compute_config.is_some()
+        || data
+            .drainage_info
+            .as_ref()
+            .is_some_and(|d| d.status == VersionDrainageStatus::Draining as i32)
+    {
         return Err(unsupported("compute controllers and drainage").into());
     }
-    data.create_time.get_or_insert_with(|| to_proto_timestamp(ctx.now()));
+    data.create_time
+        .get_or_insert_with(|| to_proto_timestamp(ctx.now()));
     if data.status == Status::Unspecified as i32 {
         data.status = Status::Inactive as i32;
     }
@@ -147,10 +202,18 @@ pub(super) async fn run(ctx: Context, input: Option<Payloads>, get: fn() -> i64)
     ctx.get_version("wait-for-pending-propagations", -1, 1);
     let force = ctx.signal_channel("force-continue-as-new", decode::<ForceCanVersionSignalArgs>);
     // In Go these markers are recorded by the signal coroutine after the main coroutine waits.
-    for id in ["reactivation-signal", "demote-version-signal", "sync-validation-status-signal"] {
+    for id in [
+        "reactivation-signal",
+        "demote-version-signal",
+        "sync-validation-status-signal",
+    ] {
         ctx.get_version(id, -1, 0);
     }
-    ctx.wait_until(|| ctx.all_handlers_finished() && (state(&handle).dirty || ctx.info().continue_as_new_suggested || !force.is_empty())).await?;
+    ctx.wait_until(|| {
+        ctx.all_handlers_finished()
+            && (state(&handle).dirty || ctx.info().continue_as_new_suggested || !force.is_empty())
+    })
+    .await?;
     args.version_state = Some(state(&handle).data.clone());
     while let Some(signal) = force.try_receive() {
         if signal.override_state.is_some() {

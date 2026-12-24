@@ -17,10 +17,10 @@ use temporal_proto::temporal::{
     },
     server::api::deployment::v1::{
         CreateRequestIdQueryResponse, CreateWorkerDeploymentArgs, CreateWorkerDeploymentResponse,
-        ForceCanDeploymentSignalArgs, QueryDescribeWorkerDeploymentResponse,
-        PropagationCompletionInfo, WorkerDeploymentVersionSummary,
-        SetManagerIdentityArgs, SetManagerIdentityResponse, WorkerDeploymentLocalState,
-        WorkerDeploymentWorkflowArgs, WorkerDeploymentWorkflowMemo,
+        ForceCanDeploymentSignalArgs, PropagationCompletionInfo,
+        QueryDescribeWorkerDeploymentResponse, SetManagerIdentityArgs, SetManagerIdentityResponse,
+        WorkerDeploymentLocalState, WorkerDeploymentVersionSummary, WorkerDeploymentWorkflowArgs,
+        WorkerDeploymentWorkflowMemo,
     },
 };
 use temporal_workflow::{Context, ContinueAsNew, Error, Exit, Registry, WorkflowResult, value};
@@ -31,7 +31,9 @@ const DELETED: &str = "worker deployment deleted";
 const EXISTS: &str = "worker deployment already exists";
 
 pub fn register(registry: &mut Registry, version: fn() -> i64) {
-    registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| version::run(ctx, input, version));
+    registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
+        version::run(ctx, input, version)
+    });
     registry.workflow(WORKFLOW_TYPE, move |ctx, input| run(ctx, input, version));
 }
 
@@ -236,8 +238,12 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
         "force-continue-as-new",
         decode::<ForceCanDeploymentSignalArgs>,
     );
-    let summaries = ctx.signal_channel("sync-version-summary", decode::<WorkerDeploymentVersionSummary>);
-    let propagated = ctx.signal_channel("propagation-complete", decode::<PropagationCompletionInfo>);
+    let summaries = ctx.signal_channel(
+        "sync-version-summary",
+        decode::<WorkerDeploymentVersionSummary>,
+    );
+    let propagated =
+        ctx.signal_channel("propagation-complete", decode::<PropagationCompletionInfo>);
     loop {
         ctx.wait_until(|| {
             let finished = ctx.all_handlers_finished();
@@ -246,8 +252,11 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
             let forced = !force.is_empty();
             let state = read(&state);
             state.deleted || pending || (finished && (state.dirty || suggested || forced))
-        }).await?;
-        if read(&state).deleted { return Ok(None); }
+        })
+        .await?;
+        if read(&state).deleted {
+            return Ok(None);
+        }
         if let Some(mut summary) = summaries.try_receive() {
             let mut state = read(&state);
             state.dirty = true;
@@ -266,8 +275,11 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
             state.dirty = true;
             let pending = &mut state.data.propagating_revisions;
             if let Some(revs) = pending.get_mut(&done.build_id) {
-                revs.revision_numbers.retain(|rev| *rev != done.revision_number);
-                if revs.revision_numbers.is_empty() { pending.remove(&done.build_id); }
+                revs.revision_numbers
+                    .retain(|rev| *rev != done.revision_number);
+                if revs.revision_numbers.is_empty() {
+                    pending.remove(&done.build_id);
+                }
             }
             continue;
         }
@@ -304,8 +316,17 @@ async fn acquire(ctx: &Context, state: &Shared) -> Result<Guard, Error> {
 }
 
 fn recorded(ctx: &Context, id: &str, get: fn() -> i64) -> i64 {
-    let result = ctx.mutable_side_effect(id, get, |v| value::single(value::json(v)),
-        |old, new| value::from_json::<i64>(value::first(Some(old))).ok().as_ref() == Some(new));
+    let result = ctx.mutable_side_effect(
+        id,
+        get,
+        |v| value::single(value::json(v)),
+        |old, new| {
+            value::from_json::<i64>(value::first(Some(old)))
+                .ok()
+                .as_ref()
+                == Some(new)
+        },
+    );
     value::from_json(value::first(Some(&result))).unwrap_or_default()
 }
 
