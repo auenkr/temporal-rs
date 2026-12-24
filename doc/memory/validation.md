@@ -1,0 +1,21 @@
+# Request validation
+
+`temporal-validation` ports `common/callbacks`, `common/links`, `common/priorities`, `common/enums`
+(the defaults) and the request checks of `chasm/lib/workflow`. `temporal-nexus` ports what these need
+from `common/nexus`. Clients see the error texts, so they are the same as in Go.
+
+- `temporal_nexus::url::Url` is a port of Go's `net/url`, because the `url` crate normalizes
+  differently (punycode, default ports, `127.1`). The check of callback addresses depends on this: use
+  `callbacks::validate_address`, never another parser. Whoever connects to a checked URL must make sure
+  that the HTTP client goes to the same host.
+- Sizes of messages in limits are Go sizes. Go always writes the key and value of a map entry, also if
+  they are empty, and prost does not.
+- `.github/workflows/validation.yml` compares both with the Go server on generated requests. The
+  generator is `rust/crates/temporal-validation/reference`. The seed is the ID of the run.
+
+Not ported, or different:
+
+- Search attributes are refused until `temporal-searchattribute` is on main (`NoSearchAttributes`).
+- `callbacks/chasm.rs` stands in for the token functions of the CHASM framework.
+- Conversion of links to and from Nexus links (`common/nexus/link_converter.go`).
+- The JSON keys of callback tokens are case-sensitive. In Go they are not.

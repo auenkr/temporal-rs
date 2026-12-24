@@ -2,7 +2,7 @@
 
 use temporal_common::backoff::exponential;
 use temporal_proto::temporal::api::common::v1::RetryPolicy;
-use temporal_proto::temporal::api::enums::v1::RetryState;
+use temporal_proto::temporal::api::enums::v1::{RetryState, TimeoutType};
 use temporal_proto::temporal::api::failure::v1::{Failure, failure::FailureInfo};
 
 use crate::time::{Duration, Time, add, from_proto_duration, is_zero};
@@ -49,6 +49,24 @@ pub fn requested_delay(failure: Option<&Failure>) -> Option<Duration> {
             .as_ref()
             .map(|delay| from_proto_duration(Some(delay))),
         _ => None,
+    }
+}
+
+/// `retrypolicy.IsRetryableFailure`.
+pub fn is_retryable(failure: Option<&Failure>, non_retryable_types: &[String]) -> bool {
+    let is_listed = |name: &str| non_retryable_types.iter().any(|listed| listed == name);
+    match failure.and_then(|failure| failure.failure_info.as_ref()) {
+        Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => false,
+        Some(FailureInfo::TimeoutFailureInfo(info)) => match info.timeout_type() {
+            TimeoutType::StartToClose => !is_listed("TemporalTimeout:StartToClose"),
+            TimeoutType::Heartbeat => !is_listed("TemporalTimeout:Heartbeat"),
+            _ => false,
+        },
+        Some(FailureInfo::ServerFailureInfo(info)) => !info.non_retryable,
+        Some(FailureInfo::ApplicationFailureInfo(info)) => {
+            !info.non_retryable && !is_listed(&info.r#type)
+        }
+        _ => true,
     }
 }
 

@@ -2771,6 +2771,7 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "temporal-common",
  "temporal-proto",
  "thiserror",
 ]
@@ -2865,10 +2866,13 @@ dependencies = [
  "serde",
  "temporal-chasm",
  "temporal-common",
+ "temporal-namespace",
  "temporal-proto",
+ "temporal-worker-versioning",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2931,6 +2935,18 @@ dependencies = [
  "temporal-proto",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "temporal-nexus"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "prost",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-proto",
 ]
 
 [[package]]
@@ -3049,6 +3065,26 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "temporal-validation"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-namespace",
+ "temporal-nexus",
+ "temporal-proto",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
