@@ -7,6 +7,7 @@ Nothing runs on development machines. All commands below use `gh`.
 | `ci.yml`, job `check` | pushes to `main` and `worker/**`, pull requests, dispatch | API pin, fmt, clippy with warnings denied, tests, protobuf comparison with Go |
 | `ci.yml`, job `evals` | after a green `check` | Calls `evals.yml`: Go baseline, candidate, comparison, negative check |
 | `evals.yml` | dispatch | The same by hand, with a choice of Go or Rust per service |
+| `persistence.yml`, `membership-interop.yml`, `common-compat.yml`, `matching.yml`, `validation.yml` | pushes to `main` and to `worker/**` (the last three only to the branches of their owner: `m2-*`, `m4-*`, `m5-*`), dispatch | Each compares one component with Go or tests it with real databases. See below for when |
 | `lock.yml` | pushes to `worker/**` that change a `Cargo.toml` or `evals/go.mod`, dispatch | Commits `Cargo.lock`, `cargo fmt`, `go mod tidy` and `gofmt` to the branch, then starts CI |
 
 A push that changes a manifest starts `lock.yml` by itself. If it commits something, it starts CI for
@@ -37,6 +38,16 @@ Runs on `main` check everything. Runs on other branches compare the branch with 
 - the protobuf comparison and the harness tests if `temporal-proto` or `evals/` is affected;
 - the evals if `temporal-server`, `evals/` or `evals.yml` is affected;
 - everything if `go/`, `rust/third_party/`, the toolchain, `ci.yml` or its scripts differ.
+
+The workflows that test one component start with a short job, `affected.yml`, that asks the same script.
+On a branch their other jobs run only if one of the crates they name is affected, directly or through a
+dependency, or if the workflow's own file differs. On main they always run. To force a run on a branch,
+use `gh workflow run <file> --ref <branch>`. Do not use a `paths` filter for this: a push that merges
+main contains all of main's files, so the filter matches on branches that do not touch the component. A
+new workflow of this kind calls `affected.yml` with its crates, and each of its other jobs has
+`needs: affected` and `if: needs.affected.outputs.run == 'true'`.
+
+A green run whose jobs were skipped tested nothing. The summary then says `This workflow: NOT run`.
 
 A crate that reads files outside its own directory, other than from `go/` and `rust/third_party/`, needs
 a dependency on the crate that owns them or a rule in the script.
@@ -121,3 +132,21 @@ New scenarios go into `evals/internal/scenarios`.
 - The evals step "Compare rendered configurations" requires byte-identical `render-config` output.
   `temporal_common::go::yaml::to_string` therefore follows the style selection of `yaml.v3`
   (`emitterc.go`), including its uneven indentation inside list items.
+
+### Production service selection
+
+Matching and validation run affected-crate discovery on every worker branch.
+Main and manual dispatch always run the full component checks. Core evals read
+temporal_server::services::IMPLEMENTED from a Rust example built in Actions.
+Auto selects Rust for registered services and Go otherwise. Explicit Go and
+Rust overrides are available on manual dispatch. The negative run always
+checks exactly the unregistered services. With an empty registry the positive
+candidate is all Go. A separate fixture running a subset of frontend RPCs
+does not count as a production implementation or change this selection.
+
+Each registered service is exercised alone with Go peers and again in the
+combined run. Manual overrides add a run when the selection differs. Each run
+has its own schema. The Linux harness checks /proc/PID/exe with os.SameFile
+after readiness and records executable and PID. The workflow verifies those
+records against the expected binaries. An empty registry explicitly reports
+zero production swaps and skips the combined candidate.

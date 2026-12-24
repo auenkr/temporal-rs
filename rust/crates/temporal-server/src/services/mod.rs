@@ -1,0 +1,28 @@
+//! The services that this binary can run.
+
+pub mod frontend;
+pub mod history;
+
+use async_trait::async_trait;
+use temporal_membership::ServiceName;
+
+use crate::startup::{Service, Services, Shared};
+
+/// Services that have a Rust implementation. Extended as milestones M4 to M7 land.
+pub const IMPLEMENTED: &[ServiceName] = &[ServiceName::History];
+
+/// Creates the services in [`IMPLEMENTED`].
+pub struct Implementations;
+
+#[async_trait]
+impl Services for Implementations {
+    async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
+        if shared.name == ServiceName::History {
+            return history::build(shared).await;
+        }
+        Err(format!(
+            "not implemented in the Rust server: {}",
+            shared.name
+        ))
+    }
+}

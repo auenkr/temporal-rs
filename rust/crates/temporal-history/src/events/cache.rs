@@ -8,6 +8,10 @@ use prost::Message;
 use temporal_common::cache::{Lru, Options};
 use temporal_common::clock::TimeSource;
 use temporal_common::metrics::Handler;
+use temporal_persistence::manager::execution::ExecutionManager;
+use temporal_persistence::manager::history::{
+    ReadHistoryBranchRequest, ReadHistoryBranchReverseRequest,
+};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 
 use crate::constants::FIRST_EVENT_ID;
@@ -39,7 +43,6 @@ impl EventKey {
 }
 
 /// The part of the execution manager that the cache needs.
-// TODO(shared): implement for, or replace with, the execution manager of `temporal_persistence` (M3).
 #[async_trait]
 pub trait HistoryReader: Send + Sync {
     /// Reads the first page, of one batch, of the events in `min_event_id..max_event_id`.
@@ -59,6 +62,48 @@ pub trait HistoryReader: Send + Sync {
         max_event_id: i64,
         last_first_transaction_id: i64,
     ) -> Result<Vec<HistoryEvent>>;
+}
+
+#[async_trait]
+impl HistoryReader for ExecutionManager {
+    async fn read_history_branch(
+        &self,
+        shard_id: i32,
+        branch_token: &[u8],
+        min_event_id: i64,
+        max_event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let request = ReadHistoryBranchRequest {
+            shard_id,
+            branch_token: branch_token.to_vec(),
+            min_event_id,
+            max_event_id,
+            page_size: 1,
+            next_page_token: Vec::new(),
+        };
+        Ok(Self::read_history_branch(self, &request)
+            .await?
+            .history_events)
+    }
+
+    async fn read_last_history_batch(
+        &self,
+        shard_id: i32,
+        branch_token: &[u8],
+        max_event_id: i64,
+        last_first_transaction_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let request = ReadHistoryBranchReverseRequest {
+            shard_id,
+            branch_token: branch_token.to_vec(),
+            max_event_id,
+            last_first_transaction_id,
+            page_size: 1,
+            next_page_token: Vec::new(),
+        };
+        let page = self.read_history_branch_reverse(&request).await?;
+        Ok(page.history_events)
+    }
 }
 
 /// Shared by a shard or by all shards of a host, depending on the configuration.

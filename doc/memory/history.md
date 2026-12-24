@@ -306,14 +306,11 @@ and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common
 `temporal-nexus` (both M5). Do not port them here. In return, M5 needs `NexusCompletionHandlerURL` and
 `UnpackNexusCallbackToken` from the CHASM framework, so port those first in M6.1c.
 
-| File in `temporal-history/src` | Replacement | Owner |
-|---|---|---|
-| `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
-| `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
-| `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
-| `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
-| `shared/search_attributes.rs` | `temporal-searchattribute` | M1 |
-| `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
+Mutable state now emits M3’s generic WorkflowMutation<Task> and WorkflowSnapshot<Task> directly.
+The CHASM maps stay empty while from_record rejects runs with CHASM nodes.
+
+`tasks/serialization.rs` is the only serializer of history tasks; `temporal-persistence` stores the blobs
+as they are. The shard assigns the task keys and then serializes, never before.
 
 ## Hashes
 
@@ -335,7 +332,6 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 | `workflow` | partial: all events of a run except the ones below, transactions, continue-as-new, retry and cron, rebuild from events, task refresh, event loading, applying replicated mutations, snapshots and activities. Missing: see "Before the engine can start" |
 | everything else | missing |
 
-- Task blobs with JSON encoding are refused. Only Go test servers write them.
 - Workflow rules are not ported: an activity retry in a namespace that has any fails with
   `Error::NotPorted`.
 - Metrics are missing: activity payload size, notifier, everything in mutable state.
@@ -458,3 +454,318 @@ M6 connects both when they are on main; the refusals are the uses of `Error::Not
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
 - With the CHASM registry: compare the type IDs of all registered components and tasks between Go and
   Rust.
+
+### M6 resume — comparison and workflow cache
+
+Run 51485047814 exposed Go map iteration in SyncActivity tasks, worker cancellation
+commands and tombstones. Compare the contents with multiplicity, retaining task key
+positions and tombstone batch boundaries. Go's UnpauseActivityWithReset clears
+heartbeats after nested retry regeneration. Clearing them first can change the
+nested size delta when ResetHeartbeats was already set. The Go overlay now lives
+under evals/history/testdata so go mod tidy skips the overlay packages. The
+history compatibility action builds them against the pinned server.
+
+Create one workflow::cache::Cache per shard acquisition. An empty run locks the
+current pointer. acquire_run releases that lock before locking the concrete run.
+A Lease owns the context until release. Drop it on any error or cancellation.
+load uses ExecutionManager and preserves the DB record version. FlushBeforeUse
+requires writing the failover mutation and starting another transaction. The
+caller still needs the shard write path to assign keys, fence writes and notify
+queues. Capacity counts entries or bytes via the shared pinned LRU. Pagination buffers remain open.
+
+### M6 shard follow-up
+
+The independent comparison in Actions run 51500110605 replayed 3,000 Go
+traces (169,503 steps, 67 operation names, 18,791 mutation closes, 4,305
+snapshot closes, 27,552 reloads, 16,584 matching error outcomes). Run
+51500840172 passed 3,005 including the five fixed regression seeds. These
+compare server mutable state in memory, not RPCs or database implementations.
+
+The shard follow-up uses M3 c5d16f5. Lease::persist consumes the lease,
+submits a single-run create or update to ShardContext, applies assigned timeout
+keys, close task IDs and history bytes to the cached state, then commits
+effects. Dropping the future or an error discards the lease. The Go replay
+also passes records through Stored and buffered event codecs at close and
+reload. The shard test uses an in-memory store with the real ExecutionManager,
+injects a future protobuf field after create and inspects the encoded update.
+Atomic multi-run writes, conflict resolution and pagination are still open.
+
+### SQL round trip on the M3/M5 integration branch
+
+TestRustHistoryMutableStateRoundTrip in evals/history/testdata/persistence
+uses the Go SQL execution manager to create a running workflow, the Rust
+execution manager and MutableState to change its sticky queue and add a signal
+request, then Go again to check DB record version, signal IDs, the original
+queue and unknown protobuf fields on both execution columns, execution stats
+and the version history item. This complements the older manager-only
+TestRustUnknownFields. It runs in the persistence matrix on SQLite, PostgreSQL
+and MySQL. The test shard only supplies a local clock and cluster identity.
+The signal request advances LastRunningClock even without a history batch.
+The fixture reserves one clock ID in the shard range and rejects emitted tasks or events.
+
+### Engine API follow-up
+
+WorkflowApi is a per-shard API surface for matching validity checks, reset
+sticky queue and remove signal mutable state. A future vector clock only
+triggers an ownership check if cluster and shard IDs both match. For an
+implicit current run which has closed, reread the pointer under its own lock.
+Go returns a retryable error when that pointer moved. ResetStickyTaskQueue
+changes the cache only. RemoveSignalMutableState commits an active mutation.
+Standalone activity component validation and server startup
+registration remain open. HistoryHandler implements four tonic HistoryService methods.
+WorkflowEngineFactory wraps the existing queue factory and forwards notifications and shutdown.
+
+In the shard fake, a failed conditional update goes through the execution
+manager's trim_history_node path. Its read_history_branch needs an empty
+page when no history nodes were stored. An unimplemented read panics in
+the detached write and hides the original condition failure.
+
+### Worker deployment registration dependencies
+
+M4 routes generated HistoryService requests using the outer namespace ID
+and the annotated workflow ID. For DescribeWorkflowExecution it is
+request.execution.workflow_id. For ExecuteMultiOperation it is the outer
+workflow_id. The handler resolves that shard once for the whole request.
+
+1. Port service/history/api/describeworkflow/api.go. Split the consistency
+   check from WorkflowApi::running so a closed run can be described. Resolve
+   an omitted run under the current-pointer lock and recheck if closed.
+   The deployment client checks workflow_execution_info.status for Running
+   and treats NotFound as absent. Return the full config, pending items,
+   callbacks and extended info, including memo and search attributes from
+   visibility when relocated. Clone response fields before releasing the lease.
+2. Port the start and update handlers, then api/multioperation/api.go. Check
+   active namespace first. Require exactly two operations in start/update
+   order. Use one lease and a single atomic write with update effects, handling
+   retries against an existing run. The deployment client requests Completed
+   and retries successful incomplete responses. Preserve operation-specific
+   failures, attach a missing start vector clock as in handler.go and return
+   both response variants. Never dispatch two independent RPCs.
+3. Exercise Go deployment registration against the Rust handler, including
+   missing, running and closed deployments, duplicate request IDs, update
+   rejection, and rollback after a conditional write failure. Keep these
+   two methods unimplemented until their dependencies are available.
+
+### Start and first workflow task
+
+worker/m6-start builds the History routes from Shared and an injected queue
+factory. Start persists a normal first task, RecordWorkflowTaskStarted reads
+the persisted history, and RespondWorkflowTaskCompleted supports a single
+complete-workflow command. The shard test uses the real manager with in-memory
+rows and retries the same poll. This is not yet an end-to-end worker test.
+The CLI still needs the concrete queue factory and dispatch to Matching.
+Unsupported work includes versioned/limited dispatch, eager execution,
+termination on conflict, multi-command workflows, long polling and paging
+for large task histories. A Go frontend needs the current-state/history
+read path to wait for a result.
+
+### First mixed-service workflow
+
+The server uses a shared client bean and FIFO worker pool. Each shard owns a
+transfer reader, monitor and rescheduler. Release the workflow lease before
+AddWorkflowTask because Matching can call RecordWorkflowTaskStarted on the
+same run synchronously. The dispatch clock uses the transfer task ID. Other
+transfer kinds still wait for their executors. A root close without children or deletion needs no further RPC. No
+timer or visibility processor is registered yet. The health probe also uses
+Go's temporal.api.workflowservice.v1.HistoryService alias.
+
+Run evals.yml with history=rust, scenario=workflow_complete and iterations=1.
+Both sides start an SDK workflow, return an input-dependent payload and read
+back five ordered event IDs and types. A default CI eval uses Go on both
+sides and is insufficient evidence of Rust dispatch. History reads use the
+current branch and check the continuation against it. Long polls temporarily
+recheck the cache every 200ms for up to 10s without holding the lease.
+Versioned transfers, sessions, active/standby failover, archival reads and
+full workflow commands are outside this first eval.
+
+History readiness must run asynchronously because Running starts membership
+only after Service.start returns. Both the tonic service name and Go alias
+wait for Controller.initial_shards_acquired. Join the readiness task before
+marking the service unavailable to avoid racing drain. ClientBean creates
+its History client eagerly, so even startup tests serving other roles need
+a History resolver in the configuration.
+
+Run 51508931073, job 159185377779, commit fe59d5d passed the first focused
+mixed-service eval on PostgreSQL. Logs show frontend=go history=rust
+matching=go worker=go and workflow_complete passed once on each side.
+The case verified SDK input/result and the five history events. This run
+used upstream h2. Keep M5's experimental authority changes and probe in the
+separate integration experiment until independently required.
+### Go workflow CHASM handoff
+
+History keeps persistence-manager CHASM nodes (Stored metadata and opaque
+data) in MutableState. Ordinary updates leave their upsert/delete sets empty.
+Snapshots and to_record carry the map, and checksums include sorted paths.
+An empty map or a single default workflow root with absent or zero-length
+state can close a transaction. Child nodes, unknown metadata, other types,
+tasks or nonempty state require the runtime and block both close paths
+before Lease::persist calls the shard. State sync with local nodes is
+also blocked. Never clear the node map to bypass this guard.
+
+The history_handoff dispatch option runs repeated workflow_complete cases,
+then restarts the selected History binary and swaps to Go on the same DB.
+It checks process identity, membership removal, the persisted shard range,
+node counts and direct paginated reads. A second workflow starts in Go on a
+fresh queue with no worker until takeover. Its persisted CHASM node count
+is measured, never normalized. The default production matrix remains full.
+
+### Embedded activities
+
+The focused workflow_activity scenario uses the production registry, Go
+Matching and the SDK worker. It checks the result, one scheduled, started
+and completed activity, and two completed workflow tasks. The transfer
+request clock uses the task ID. An activity start creates a fresh clock,
+records the request ID for redelivery and reads the scheduling event through
+EventLoader. Go Matching sets activity_attempt_stamp only for standalone
+component tokens. Embedded completions validate the activity ID, attempt
+and version. The mutable state builder postpones retryable started events
+until completion. The current command path handles a single unversioned
+activity without eager return. Failure, retry dispatch, heartbeat, sessions,
+multi-command batches and cancellation still need their own handlers.
+
+The activity branch replaces the initial 200ms polling loop with the shard's
+workflow notifier. Register under the lease, drop the lease while waiting,
+then reread after wake or timeout. Notify only after persistence commits and
+the stored task keys are applied. The shard tests race a GetMutableState
+wait with the final completion and require it to return within one second,
+well before the ten-second long poll expires.
+
+Production evals run 51511062654 job 159192336667 at 4fd5264 passed
+workflow_complete ten times per selection, and history_handoff once on a
+separate run per selection. Only History was registered for both rust_history
+and rust_together. The first Rust-created run had zero CHASM nodes, shard 2
+range 1→2→3 through Rust restart then Go. Direct reads saw five ordered
+events and the exact payload. A default Go-created open run on shard 4
+range 3→4→5 retained its single CHASM node while Rust started and completed
+its workflow task, then Go read the closed run. That job did not test Go
+writing a Rust-created workflow. The follow-up adds that reverse mutation
+and requires one persisted root, comparing decoded metadata across creators
+and swaps. Keep the original job evidence separate from the new assertions.
+### Default root creation
+
+The Go constructor assigns the root initial transition using namespace
+failover version and count 1 (0 with transition history disabled). Applying
+WorkflowExecutionStarted marks it dirty when EnableChasm and
+EnableCHASMWorkflowRootOnStart are true. Serialize on first close before
+advancing transition history. WorkflowState encodes to an empty Proto3 blob.
+Subsequent ordinary mutations leave the root untouched. The random Go
+historyref world explicitly disables CHASM, so its Rust settings do too.
+The dedicated handoff suite compares initial mutations and snapshots, then
+Go attaches a request ID to the Rust-created tree and reloads the change.
+Activity eval 51511685981 reported RST_STREAM CANCEL at the three-minute
+deadline. Earlier SDK logs showed the actionable error, versioned or
+session activity. Go SDK uses UseWorkflowBuildId on same-queue activities
+even when the workflow worker is unversioned. Check actual workflow
+versioning and session placement, allow the compatibility bit on that
+queue, and reject a different queue as Go does. The persisted activity
+can therefore have use_compatible_version even without a versioned worker.
+
+### Signals, cancellation and activity routing
+
+Go checks UseWorkflowBuildId across queues only when the workflow has no
+assigned build ID, even if it has a legacy worker stamp. Same or omitted
+queue is valid. Assignment rules apply to independent activities, whereas
+compatible ones route to the assigned build ID, then the legacy stamp, or
+unversioned. Deployment behavior overrides these choices. Polling an
+actual versioned worker still requires version and redirect handling.
+
+Signal deduplication uses pending signal request IDs before the closed-state
+check. Cancellation of a closed run succeeds. first_execution_run_id selects
+the current run and verifies the chain. Both methods schedule only when a
+task is needed, preserving first-task backoff for signals. The Go signal
+scenario races the first task, so empty task completions must schedule
+another task when the signal was buffered. The cancellation workflow starts
+a long timer, cancels it, schedules a disconnected cleanup activity and
+ends with CancelWorkflowExecution. The signal_cancel focused eval exercises
+both through the production binaries. Timer firing and failed workflow task
+recovery remain separate.
+
+### Callback handoff
+
+Use workflow_callback for a stored workflow-level callback. Decode its
+Callbacks#key path with CHASM escaping. For callback.invoke, component
+creation transition, logical transition and offset establish identity.
+Older physical tasks lack a logical transition and carry their own payload.
+After matching identity, validate Scheduled and attempt. callback.backoff
+requires BackingOff and the same attempt. A validated task is not permission
+to dispatch. Keep all callback writes blocked until transaction close and
+outbound queue handling support them. Unknown children stay opaque.
+
+Expanded handoff run 51514223294, job 159202604384, commit c682823 passed
+ten completions and one restart sequence per selection. Rust and Go stored
+one root with type ID 2918170192 and both transition counts 1. Protobuf
+metadata matched across creators and mutations. Shard 3 ranges 3→4→5 saw
+Go start, Rust close, Go reload. Ranges 6→7→8 saw Rust start, Go close,
+Rust reload. Each mutation advanced next event ID 3→6. Direct paginated
+rereads verified all five events and decoded the completion result.
+
+callback_handoff uses a separate dynamic config allowing only the harness
+receiver on 127.0.0.1:18988. Go starts the workflow with a Nexus callback,
+Rust reads the exact run and rejects a signal before any write, then Go
+finishes the workflow and delivers the callback. The harness checks payload,
+state, persisted callback success and a post-delivery reload. The default
+production matrix retains its original dynamic config and scenario set.
+
+The callback reload check compares the ordered PostgreSQL CHASM rows for
+the root and callback byte-for-byte across the read-only takeover. A fresh
+shard range and unchanged next event ID exclude a stale host or committed
+signal. After Go delivery, require changed persisted nodes and next ID 6,
+then reread all five events and decode the result on the replacement host.
+
+Production activity run 51515308798 job 159206123224 on 1700a54 passed
+three iterations each of Go, Rust History, and the repeated Rust History
+selection. The harness checks one scheduled/started/completed activity, two
+completed workflow tasks and the result. Rust p95 was 1079.9 ms in the first
+selection and 109.3 ms in the second. This sample does not prove latency parity.
+
+For callback.invoke, inspect history_immediate_tasks category 7 while the
+HTTP handler is still holding the response. Match outbound namespace, run,
+workflow, destination, decoded CHASM path, component initial transition,
+logical task transition and offset. The logical task holds the attempt.
+After success only a stale physical task may remain. This compares the live
+Go invocation after handoff. Forced regeneration is a separate fixture.
+### Callback mutation boundary
+
+close_callback_transaction is a dedicated active transaction for a single
+workflow-level callback. It returns the persistence mutation and tasks
+together. Persist them atomically using the run's normal DB record version.
+The general write guard still rejects callback-bearing workflows.
+Regeneration acts only on a missing physical creation mark and preserves
+the logical transition and offset. A terminal callback has no pending
+tasks. Queue delivery and history RPC wiring remain separate work.
+
+Service callback_handoff passed 51518057685 job 159215045444 at 5c3dd8a
+with one Go baseline and two mixed runs. Rust read the open run next=3,
+refused a signal and read next=3 again. Go delivered the expected HTTP
+result and reported success. Rust then reread the close event.
+
+callback_retry deliberately holds the first HTTP response until checking
+the outbound SQL task, returns 503 and requires a persisted backing-off
+node with a future deadline. The original host owns first delivery. Swap
+to Go before retry, verify the same namespace, workflow, run, path, task
+identity and result, then reload on the original implementation. Only this
+scenario sets callback retry intervals to 45 seconds. It exercises a single
+successful workflow payload and external Nexus callbacks. It does not
+cover internal endpoints, failed workflows, multiple callbacks or prove
+exactly-once delivery.
+
+Rust outbound proof 51522110239 job 159228136395 on 6361297 passed Go once
+and two mixed selections. Each Rust delivery used task 3145738 transition 3
+offset 1, got HTTP 503 and persisted attempt 1 with a future retry time.
+Go acquired before the deadline and retried via task 4194304 transition 5
+offset 1 for the original run. Go reported success and Rust reread the same
+five events and completion result. The terminal duplicate observation window
+was three seconds.
+
+callback_multi identifies two callbacks by full URL because destination alone
+is shared. Correlate each URL to its CHASM path, persisted attempt and physical
+task before responding. Require a succeeded sibling and backing-off primary
+before swapping. Verify independent terminal attempts 1 and 2 after reload.
+Multi-callback CHASM transactions check the root, collection and every callback
+before scheduling or external I/O. Go tree.closeTransactionUpdateComponentTasks
+uses offsets starting at one across the transaction, not per callback. Paths
+identify siblings even when Go's map traversal assigns offsets in a different
+order. Only the earliest pure task needs a physical timer. When it fires,
+resume all due callbacks and arm the next unmaterialized deadline atomically.
+The three-callback handoff fixture exercises immediate success, retry success
+and permanent failure after retry, stale tasks and an unknown sibling.

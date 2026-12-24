@@ -1,0 +1,50 @@
+name: History CHASM handoff
+on:
+  push:
+    branches: [main, "worker/**"]
+    paths:
+      - go
+      - evals/history/handoff/**
+      - rust/crates/temporal-history/src/workflow/mutable_state/**
+      - .github/workflows/history-chasm-handoff.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  handoff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HANDOFF_ROOT: ${{ github.workspace }}/workflow-root.pb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Persist the default Go workflow component
+        working-directory: go
+        run: |
+          printf '{"Replace":{"%s/chasm/lib/workflow/rust_handoff_test.go":"%s/evals/history/handoff/workflow_test.go.txt"}}' \
+            "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRust(History|Callback)Handoff$' -count=1
+          test -s "$HANDOFF_ROOT"
+      - name: Update history and return a Rust snapshot
+        working-directory: rust
+        run: cargo test --locked -p temporal-history --lib transaction::handoff -- --ignored
+      - name: Reload the returned node in Go
+        working-directory: go
+        env:
+          READ_RUST: "1"
+        run: |
+          test -s "$HANDOFF_ROOT.rust"
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRust(History|Callback)Handoff$' -count=1

@@ -1,0 +1,36 @@
+# Tells a workflow that tests one component whether the branch can change its result. Not to be started
+# by itself.
+name: Affected
+
+on:
+  workflow_call:
+    inputs:
+      crates:
+        description: The crates that the calling workflow tests, separated by spaces
+        type: string
+        required: true
+    outputs:
+      run:
+        description: "'true' if one of the crates is affected, and always on main or if started by hand"
+        value: ${{ jobs.affected.outputs.run }}
+
+jobs:
+  affected:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.affected.outputs.component }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: affected
+        env:
+          BASE: ${{ (github.ref != 'refs/heads/main' && github.event_name != 'workflow_dispatch') && 'origin/main' || '' }}
+          COMPONENT_CRATES: ${{ inputs.crates }}
+          # In a called workflow this is the caller: <owner>/<repo>/<path>@<ref>
+          COMPONENT_WORKFLOW: ${{ github.workflow_ref }}
+        run: |
+          set -o pipefail
+          .github/scripts/affected.py $BASE | tee -a "$GITHUB_STEP_SUMMARY"

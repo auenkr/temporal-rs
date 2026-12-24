@@ -5,8 +5,11 @@ use std::fmt::Write as _;
 use std::path::{Component, PathBuf};
 
 use temporal_config::{Config, LoadError, Source};
+use temporal_membership::ServiceName;
 
 use crate::flags::{self, Env, Flag, Kind, Parsed};
+use crate::services::{IMPLEMENTED, Implementations};
+use crate::startup;
 
 /// Version of the Go server being ported (`go/common/headers/version_checker.go`).
 pub const SERVER_VERSION: &str = "1.34.0";
@@ -19,9 +22,6 @@ const SERVICES: &[&str] = &[
     "matching",
     "worker",
 ];
-
-/// Services that have a Rust implementation. Extended as milestones M4 to M7 land.
-const IMPLEMENTED_SERVICES: &[&str] = &[];
 
 const HELP_FLAG: Flag = Flag {
     names: &["help", "h"],
@@ -382,17 +382,32 @@ fn start(global: &Parsed, local: &Parsed, env: Env<'_>) -> Outcome {
         return Outcome::fail(stderr, 1);
     }
 
+    let implemented = |service: &str| IMPLEMENTED.iter().any(|name| name.as_str() == service);
     let missing: Vec<&str> = services
         .iter()
         .map(String::as_str)
-        .filter(|service| !IMPLEMENTED_SERVICES.contains(service))
+        .filter(|service| !implemented(service))
         .collect();
-    let _ = write!(
-        stderr,
-        "Unable to start server. Error: not implemented in the Rust server: {}",
-        missing.join(", ")
-    );
-    Outcome::fail(stderr, 1)
+    if !missing.is_empty() {
+        let _ = write!(
+            stderr,
+            "Unable to start server. Error: not implemented in the Rust server: {}",
+            missing.join(", ")
+        );
+        return Outcome::fail(stderr, 1);
+    }
+    let names: Vec<ServiceName> = services.iter().filter_map(|s| s.parse().ok()).collect();
+    let allow_no_auth = global.bool("allow-no-auth");
+    match startup::run(config, &names, allow_no_auth, &Implementations) {
+        Ok(()) => {
+            stderr.push_str("All services are stopped.");
+            Outcome::fail(stderr, 0)
+        }
+        Err(error) => {
+            stderr.push_str(&error);
+            Outcome::fail(stderr, 1)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,21 +448,18 @@ mod tests {
 
     #[test]
     fn starts_default_services() {
-        assert_missing(
-            &run_with(&["start"], &[]),
-            "frontend, history, matching, worker",
-        );
+        assert_missing(&run_with(&["start"], &[]), "frontend, matching, worker");
     }
 
     #[test]
     fn service_flag_spellings() {
         for args in [
-            ["start", "--service", "history"].as_slice(),
-            &["start", "-service", "history"],
-            &["start", "--svc=history"],
-            &["start", "-svc", "history"],
+            ["start", "--service", "frontend"].as_slice(),
+            &["start", "-service", "frontend"],
+            &["start", "--svc=frontend"],
+            &["start", "-svc", "frontend"],
         ] {
-            assert_missing(&run_with(args, &[]), "history");
+            assert_missing(&run_with(args, &[]), "frontend");
         }
         assert_missing(
             &run_with(
@@ -459,14 +471,14 @@ mod tests {
                 ],
                 &[],
             ),
-            "history, worker, matching",
+            "worker, matching",
         );
     }
 
     #[test]
     fn command_line_services_replace_environment() {
         let env = [("TEMPORAL_SERVICES", "history,matching")];
-        assert_missing(&run_with(&["start"], &env), "history, matching");
+        assert_missing(&run_with(&["start"], &env), "matching");
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 
@@ -487,7 +499,7 @@ mod tests {
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "frontend, history");
+        assert_missing(&outcome, "frontend");
     }
 
     #[test]

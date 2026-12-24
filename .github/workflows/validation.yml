@@ -3,16 +3,7 @@ name: Validation
 
 on:
   push:
-    branches: [main, "worker/m5-*"]
-    paths:
-      - go
-      - rust/Cargo.lock
-      - rust/crates/temporal-common/**
-      - rust/crates/temporal-dynamicconfig/**
-      - rust/crates/temporal-namespace/**
-      - rust/crates/temporal-nexus/**
-      - rust/crates/temporal-validation/**
-      - .github/workflows/validation.yml
+    branches: [main, "worker/**"]
   workflow_dispatch:
 
 permissions:
@@ -20,10 +11,17 @@ permissions:
 
 concurrency:
   group: validation-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  affected:
+    uses: ./.github/workflows/affected.yml
+    with:
+      crates: temporal-nexus temporal-validation
+
   compare:
+    needs: affected
+    if: needs.affected.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

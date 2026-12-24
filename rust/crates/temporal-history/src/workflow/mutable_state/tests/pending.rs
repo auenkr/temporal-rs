@@ -79,7 +79,7 @@ fn assert_pending_size(state: &MutableState) {
     assert_eq!(pending.size(), sizes.iter().sum::<usize>() as i64);
 }
 
-fn size_of_items<'a, T: prost::Message + 'a>(
+fn size_of_items<'a, T: prost::Message + Default + prost::Name + 'a>(
     items: impl Iterator<Item = &'a Stored<T>>,
     key: impl Fn(&T) -> usize,
 ) -> usize {
@@ -281,7 +281,7 @@ fn paused_activity() {
     let ai = state.pending.activity(SCHEDULED).unwrap();
     assert!(ai.paused);
     assert_eq!(ai.stamp, 1);
-    let list = &state.execution_info().search_attributes[attributes::PAUSE_INFO];
+    let list = &state.execution_info().search_attributes[attributes::TEMPORAL_PAUSE_INFO];
     assert_eq!(
         decode_keyword_list(list).unwrap(),
         ["property:activityType=activity"]
@@ -303,7 +303,7 @@ fn paused_activity() {
     ));
     assert_eq!(task.visibility_time, state.now());
     let search_attributes = &state.execution_info().search_attributes;
-    assert!(!search_attributes.contains_key(attributes::PAUSE_INFO));
+    assert!(!search_attributes.contains_key(attributes::TEMPORAL_PAUSE_INFO));
 }
 
 #[test]
@@ -367,6 +367,27 @@ fn user_timers() {
     assert_eq!(state.pending.size(), -2);
     let unknown = state.add_timer_canceled(4, "late".to_owned(), String::new());
     assert!(unknown.is_err());
+}
+
+#[test]
+fn user_timer_wakeup_drains_only_due_timers_once() {
+    let (mut state, _) = run_after_first_task();
+    for (id, seconds) in [("late", 20), ("one", 10), ("two", 10), ("canceled", 9)] {
+        start_timer(&mut state, id, seconds).unwrap();
+    }
+    state
+        .add_timer_canceled(4, "canceled".to_owned(), String::new())
+        .unwrap();
+    let due = state.now() + chrono::Duration::seconds(10);
+    assert_eq!(state.fire_due_user_timers(due), Ok(true));
+    assert_eq!(state.fire_due_user_timers(due), Ok(false));
+    assert_eq!(state.pending.timers().items().len(), 1);
+    assert!(state.pending.timer("late").is_some());
+    assert_eq!(state.create_next_user_timer(), Ok(true));
+    assert_eq!(
+        last_task(&state, Category::TIMER).kind,
+        TaskKind::UserTimer { event_id: 5 }
+    );
 }
 
 #[test]

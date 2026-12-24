@@ -1,0 +1,70 @@
+# M2 history queues
+
+The queue and scheduler foundations from fc1b4c4 merge with shared startup a005f50.
+Wrap the rate limiter with NamespaceStateGate so every submission, including busy workflow
+retries, checks current namespace state before consuming capacity. Unknown namespaces pass
+through. Only retention, transfer deletion and close with delete-after-close bypass deletion.
+Visibility deletion is a separate task and has no exemption.
+
+ActiveStandbyExecutor takes a workflow-key lookup because Go routes by workflow ID. Resolve
+the cluster again on execution even after assigning priority. A missing entry means active.
+The synchronous callbacks need a cached registry view. Do not block a Tokio worker on by_id.
+The shared priority fixture in evals/internal/historyqueues exercises Go's real assigner and
+Rust's task_priority, including an unknown wire number.
+
+Recovered f84cfa2 adds QueuedTask, DLQ rules and persistence, and registry routing. The
+executor returns metric tags and active status alongside the result. Scheduling uses cached
+lookup while execution can await the registry. This foundation preceded the readers and checkpoints below,
+category executors, namespace cache wiring, discard metrics and startup integration. The Go
+passive replication test hook is not implemented.
+
+## M3 and M6 integration
+
+The follow-up combines the M3 controller (c5d16f5) with the M6 integration through
+807938a. M3's Category and DataBlob are now the History types too. Pass serialized tasks
+directly to the DLQ manager and use the category fields. M6's WorkflowEngineFactory in
+be14775 wraps an Arc<dyn EngineFactory> in its queues field. Supply QueueEngineFactory
+there. Its closure builds a map of QueueOptions per shard. Each category needs its own
+monitor and rescheduler. The host must start the shared scheduler before creating shards
+and stop it after all shards stop. Only register categories with real executors.
+
+M3 creates the engine before acquisition and then calls notify_all_queues. Wait for the
+first notification before consulting the high watermark. A timer query widens the end by
+one millisecond and clears both task IDs, then checks the decoded keys against the exact
+half-open range. Reader shrink retains the earliest pending or unloaded key. A failed
+checkpoint leaves the completion count for the next attempt. Shutdown cancels pending
+executables and releases the shard. It can replay uncheckpointed work on restart.
+
+The priority and acknowledgement files in evals/internal/historyqueues are shared
+expectations checked by independent Go and Rust tests. The acknowledgement fixture covers
+two readers, half-open ranges, gaps and the exclusive high watermark. Rust also tries both
+checkpoint encodings. This is not a cross-language persisted-store round trip. The shard
+retry test uses an in-memory store and an executor that fails once. The history-compat
+workflow compares mutable-state traces. The default service eval compares two Go servers.
+
+Remaining work includes concrete category executors, host construction in the service
+binary, persistence range deletion, scheduled lookahead, reader rate limits, slice
+mitigation and Go-equivalent checkpoint cadence. The current loop polls and checkpoints
+after each batch. Replication and in-memory timers need their own paths.
+
+## Timer and visibility execution
+
+The production branch worker/m2-history-background is based on M6 3e11968 and includes
+the b47d766 startup fixture. Retire the earlier worker/m2-timer-visibility experiment
+which includes an unrelated HTTP/2 override. M6 owns all Matching dispatch. The timer
+executor checks event, stamp, attempt, version and start state under the run lease. A
+timeout and the next transfer task are persisted together. M6 then submits it through
+Shared.matching(). An obsolete timeout completes without another dispatch.
+
+History opens the configured SQL visibility manager with the cluster metadata and
+namespace search attribute mappers. Start, upsert and close copy the workflow fields
+under the lease and release it before the visibility RPC. The task ID orders writes.
+Unsupported timer and visibility kinds remain pending via DependencyNotCompleted.
+This includes retention deletes and activity, user and run timers. Missing category
+support can eventually consume pending capacity. Speculative timers, CHASM, time
+skipping, external payload indexing and standby redelivery remain out of scope here.
+
+Run the workflow_timeout_visibility Evals scenario with history=rust and the other
+three Go services. An isolated queue ensures the first poll goes unanswered. The
+scenario checks running visibility, a second delivery at attempt two, a single timeout,
+then close time and eight history events in the visibility row.

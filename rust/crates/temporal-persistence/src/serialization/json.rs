@@ -20,7 +20,8 @@ fn descriptor<T: Name>() -> Result<MessageDescriptor> {
         .ok_or_else(|| PersistenceError::Internal(format!("no descriptor for message {name}")))
 }
 
-pub(super) fn decode<T: Message + Default + Name>(data: &[u8], discard_unknown: bool) -> Result<T> {
+/// Fails for unknown fields unless they are to be discarded.
+pub fn decode<T: Message + Default + Name>(data: &[u8], discard_unknown: bool) -> Result<T> {
     let error = |e: &dyn std::fmt::Display| {
         PersistenceError::Deserialization(format!("error deserializing using Json encoding: {e}"))
     };

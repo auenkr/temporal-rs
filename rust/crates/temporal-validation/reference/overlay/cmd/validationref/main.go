@@ -388,6 +388,11 @@ func generateCallbackCase() testCase {
 	for _, kind := range kinds {
 		c.Kinds = append(c.Kinds, kind.String())
 	}
+	return validateCallbacks(c, cbs, kinds)
+}
+
+func validateCallbacks(c testCase, cbs []*commonpb.Callback, kinds []callbacks.Kind) testCase {
+	limits := c.Limits
 	rules := toRules(c.Rules)
 	v, err := callbacks.NewValidator(callbacks.ValidatorConfig{
 		MaxCallbacksPerExecution:         limit(limits[0]),
@@ -526,5 +531,37 @@ func main() {
 			check(encoder.Encode(generate()))
 		}
 	}
+	check(callbackWireCases(encoder))
 	check(out.Flush())
+}
+
+// Keep these independent of the random seed. Go determines both the error
+// category and the post-validation callback for the Rust comparison.
+func callbackWireCases(out *json.Encoder) error {
+	valid := encode(&persistencespb.ChasmComponentRef{NamespaceId: "ns-id", BusinessId: "business"})
+	for _, ref := range [][]byte{
+		append(append([]byte{}, valid...), 0x98, 0x06, 1), // unknown field 99
+		{9, 0, 0, 0, 0, 0, 0, 0, 0, 18, 1, 'b'},       // field 1 as fixed64
+		{9, 0, 0, 0},                                   // truncated fixed64
+		{10, 4, 'n'},                                   // truncated string
+		{0},                                            // illegal field number
+	} {
+		for _, envelope := range []bool{false, true} {
+			cb, err := chasm.GenerateNexusCallback(ref, "request-id", envelope)
+			check(err)
+			cbs := []*commonpb.Callback{cb}
+			c := testCase{
+				Kind:      "callbacks",
+				Namespace: "ns",
+				Callbacks: encodeAll(cbs),
+				Limits:    []int{2, 5000, 30, 1000, 500, 100, 100, 100, 0, 0},
+				Reject:    true,
+				Kinds:     []string{callbacks.KindNexus.String()},
+			}
+			if err := out.Encode(validateCallbacks(c, cbs, []callbacks.Kind{callbacks.KindNexus})); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

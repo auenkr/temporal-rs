@@ -19,6 +19,7 @@ const (
 )
 
 func register(w worker.Worker) {
+	w.RegisterWorkflow(completeWorkflow)
 	w.RegisterActivity(echo)
 	w.RegisterWorkflow(activityWorkflow)
 	w.RegisterWorkflow(waitWorkflow)
@@ -130,4 +131,8 @@ func phasedWorkflow(ctx workflow.Context, timer time.Duration) (string, error) {
 	}
 	after, err := runEcho(ctx, "after")
 	return before + "," + signal + "," + after, err
+}
+
+func completeWorkflow(_ workflow.Context, input string) (string, error) {
+	return "completed:" + input, nil
 }

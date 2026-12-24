@@ -958,11 +958,16 @@ impl Managers {
                     .await?;
                 Ok(Value::Null)
             }
+            "HistoryMutableState" => {
+                crate::workflow::modify(&self.execution, a.workflow_key(), a.i64("RangeID"))
+                    .await?;
+                Ok(Value::Null)
+            }
             "Workflow" => {
                 let key = a.workflow_key();
                 let response = self.execution.get_workflow_execution(&key).await?;
                 let state = response.state;
-                let mut mutation = WorkflowMutation {
+                let mut mutation: WorkflowMutation = WorkflowMutation {
                     execution_info: state.execution_info,
                     execution_state: state.execution_state,
                     next_event_id: state.next_event_id,

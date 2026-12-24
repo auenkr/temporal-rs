@@ -12,10 +12,11 @@ use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::history::v1::{self as history, HistoryEvent};
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 
+use temporal_persistence::Stored;
+
 use super::attributes::EventAttributes;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_EVENT_ID, EMPTY_EVENT_TASK_ID, FIRST_EVENT_ID};
 use crate::error::{Error, Result};
-use crate::shared::persistence::Stored;
 use crate::time::{Time, to_proto_timestamp};
 
 /// Allocates the given number of shard-unique, increasing task ids.

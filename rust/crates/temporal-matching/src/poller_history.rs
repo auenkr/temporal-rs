@@ -53,6 +53,12 @@ impl<T> PollerHistory<T> {
         self.next += 1;
     }
 
+    /// The number of pollers, with those that were not seen for too long until somebody asks for the
+    /// others.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn remove(&mut self, identity: &str) {
         if let Some(sequence) = self.pollers.remove(identity) {
             self.entries.remove(&sequence);

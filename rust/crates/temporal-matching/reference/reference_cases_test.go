@@ -58,6 +58,7 @@ func TestReferenceCases(t *testing.T) {
 	for range 2_000 {
 		g.limiter(emit)
 		g.bits(emit)
+		g.statsSplit(emit)
 	}
 }
 

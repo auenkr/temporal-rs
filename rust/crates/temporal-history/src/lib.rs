@@ -7,10 +7,14 @@
 pub mod checksum;
 pub mod constants;
 pub mod effect;
+pub mod engine;
 pub mod error;
 pub mod events;
+pub mod handler;
 pub mod history_builder;
-mod shared;
+pub mod queues;
+pub mod scheduler;
+pub mod shard;
 pub mod tasks;
 pub mod time;
 pub mod workflow;

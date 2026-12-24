@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -29,6 +30,8 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "namespace-smoke":
+		err = namespaceSmoke()
 	case "run":
 		err = runCommand(args)
 	case "compare":
@@ -132,7 +135,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		}
 	}()
 	for service, pid := range c.PIDs() {
-		result.Services[service] = report.Service{Impl: impl[service], PID: pid}
+		entry := report.Service{Impl: impl[service], PID: pid}
+		if runtime.GOOS == "linux" {
+			path, err := verifiedExecutable(pid, impl[service])
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", service, err)
+			}
+			entry.Executable = path
+		}
+		result.Services[service] = entry
 	}
 
 	env, err := scenarios.Setup(ctx, c)
@@ -140,7 +151,39 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return fmt.Errorf("set up scenarios: %w", err)
 	}
 	defer env.Close()
-	for _, scenario := range scenarios.All {
+	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_retry" {
+		selected = []scenarios.Scenario{scenarios.CallbackRetry(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "signal_timers" {
+		selected = []scenarios.Scenario{}
+		for _, scenario := range scenarios.All {
+			switch scenario.Name {
+			case "signal", "timer", "cancellation":
+				selected = append(selected, scenario)
+			}
+		}
+		selected = append(selected, scenarios.TimeoutVisibility)
+	}
+	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
+		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
+		selected = []scenarios.Scenario{scenarios.CallbackHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
+		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	for _, scenario := range selected {
+		if os.Getenv("EVALS_SCENARIO") == "signal_cancel" && scenario.Name != "signal" && scenario.Name != "cancellation" {
+			continue
+		}
+		if focus := os.Getenv("EVALS_SCENARIO"); (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
+			continue
+		}
 		n := iterations
 		if scenario.Once {
 			n = 1
@@ -171,6 +214,12 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+		dynamicConfig, err = filepath.Abs("config/callback-retry.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
+		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -258,4 +307,22 @@ func getenv(name, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// On Actions, verify the live process after readiness, before any restarts.
+func verifiedExecutable(pid int, impl string) (string, error) {
+	path := fmt.Sprintf("/proc/%d/exe", pid)
+	actual, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	expected := os.Getenv(strings.ToUpper(impl) + "_SERVER")
+	binary, err := os.Stat(expected)
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(actual, binary) {
+		return "", fmt.Errorf("pid %d is not running %s", pid, expected)
+	}
+	return os.Readlink(path)
 }

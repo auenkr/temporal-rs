@@ -6,7 +6,7 @@ mod sketch;
 
 pub use hybrid::{CounterParams, HybridCounter};
 pub use map::MapCounter;
-pub use sketch::{CountMinSketch, GrowParams, SketchParams};
+pub use sketch::{CountMinSketch, GrowParams, ReseedInterval, SketchParams};
 
 /// Tracks a value per key, which may be lossy or approximate.
 pub trait Counter: Send {

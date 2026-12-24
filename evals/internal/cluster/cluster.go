@@ -313,3 +313,68 @@ func tail(s string, n int) string {
 	}
 	return s
 }
+
+// SwapNamespaceFrontend replaces only the frontend. The Rust namespace fixture
+// exposes WorkflowService health but has no AdminService. On the way back to Go
+// require the normal membership check again.
+func (c *Cluster) SwapNamespaceFrontend(ctx context.Context, impl string) error {
+	if err := c.StopService("frontend"); err != nil {
+		return err
+	}
+	c.cfg.Impl["frontend"] = impl
+	if impl == Go {
+		return c.StartService(ctx, "frontend")
+	}
+	if err := c.launch("frontend"); err != nil {
+		return err
+	}
+	return c.waitFor(ctx, func(ctx context.Context) error {
+		for _, service := range Services {
+			if err := probeHealth(ctx, service); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// SwapHistory waits for exit and ring removal before reusing the same listen address.
+func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
+	if err := c.StopService("history"); err != nil {
+		return err
+	}
+	if err := c.waitFor(ctx, func(ctx context.Context) error {
+		return withConn(FrontendAddress, func(conn *grpc.ClientConn) error {
+			response, err := adminservice.NewAdminServiceClient(conn).DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+			if err != nil {
+				return err
+			}
+			for _, ring := range response.GetMembershipInfo().GetRings() {
+				if ring.GetRole() == "history" && ring.GetMemberCount() != 0 {
+					return fmt.Errorf("previous history host still registered")
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	c.cfg.Impl["history"] = impl
+	if err := c.StartService(ctx, "history"); err != nil {
+		return err
+	}
+	pid := c.PIDs()["history"]
+	actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return err
+	}
+	expected, err := os.Stat(c.cfg.Binaries[impl])
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(actual, expected) {
+		return fmt.Errorf("unexpected history binary at pid %d", pid)
+	}
+	fmt.Printf("history takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
+	return nil
+}

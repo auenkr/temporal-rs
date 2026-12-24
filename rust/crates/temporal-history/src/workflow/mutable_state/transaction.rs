@@ -1,7 +1,6 @@
 //! Start and end of a transaction: from the state in memory to what is written to the database.
 //!
-//! Not ported: parts that need the CHASM tree, state machines (HSM) or time skipping. Records with
-//! any of these are refused when they are loaded.
+//! Persisted workflow roots pass through unchanged. Writes requiring the CHASM runtime are refused.
 
 use temporal_proto::temporal::api::common::v1::Principal;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
@@ -155,6 +154,15 @@ impl MutableState {
             delete_request_cancel_infos,
             upsert_signal_infos,
             delete_signal_infos,
+            upsert_chasm_nodes: if self.new_chasm_root.is_some() {
+                self.chasm_nodes.clone()
+            } else {
+                self.callback_updates
+                    .iter()
+                    .map(|path| (path.clone(), self.chasm_nodes[path].clone()))
+                    .collect()
+            },
+            delete_chasm_nodes: Default::default(),
             upsert_signal_requested_ids: pending.signal_requests().updated.clone(),
             delete_signal_requested_ids: pending.signal_requests().deleted.clone(),
             new_buffered_events: closed.buffered_events,
@@ -192,6 +200,7 @@ impl MutableState {
             child_execution_infos: pending.children().items().clone(),
             request_cancel_infos: pending.request_cancels().items().clone(),
             signal_infos: pending.signals().items().clone(),
+            chasm_nodes: self.chasm_nodes.clone(),
             signal_requested_ids: pending.signal_requests().ids.clone(),
             tasks: std::mem::take(&mut self.insert_tasks),
             condition: self.next_event_id_in_db,
@@ -208,6 +217,10 @@ impl MutableState {
         policy: TransactionPolicy,
         principal: Option<&Principal>,
     ) -> Result<ClosedTransaction> {
+        if self.callback_updates.is_empty() && !self.callback_workflow_task {
+            self.check_chasm_write()?;
+        }
+        self.persist_new_chasm_root();
         let is_active = policy == TransactionPolicy::Active;
         if is_active {
             self.check_active()?;
@@ -310,7 +323,7 @@ impl MutableState {
                 namespace_id: info.namespace_id.clone(),
                 workflow_id: info.workflow_id.clone(),
                 run_id: self.execution_state.run_id.clone(),
-                branch_token: branch_token.clone(),
+                branch_token: branch_token.to_vec(),
                 prev_transaction_id: previous,
                 transaction_id,
                 events: batch,
@@ -542,13 +555,17 @@ impl MutableState {
                 state: self.execution_state.state,
                 next_event_id: self.next_event_id(),
                 pending: &self.pending,
-                chasm_node_paths: &[],
+                chasm_node_paths: &self.chasm_nodes.keys().cloned().collect::<Vec<_>>(),
             })
         })
     }
 
     /// Makes the state equal to one that was loaded after the transaction.
     fn clean_up_transaction(&mut self) {
+        self.new_chasm_root = None;
+        self.callback_updates.clear();
+        self.callback_workflow_task = false;
+        self.callback_regeneration = false;
         self.pending.clear_changes();
         self.updated_updates.clear();
         self.visibility_updated = false;

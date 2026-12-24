@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func namespaceSmoke() (err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+	env, err := serverEnvironment()
+	if err != nil {
+		return err
+	}
+	impl := map[string]string{}
+	for _, service := range cluster.Services {
+		impl[service] = cluster.Go
+	}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("NAMESPACE_FRONTEND")},
+		Impl:     impl, Env: env, LogDir: filepath.Join(os.Getenv("RESULTS"), "namespace-logs"),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, c.Stop()) }()
+	goName, rustName := "go-"+uuid.NewString(), "rust-"+uuid.NewString()
+	var goID, rustID string
+	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
+		if i > 0 {
+			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
+				return err
+			}
+		}
+		conn, err := grpc.NewClient(cluster.FrontendAddress, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		client := workflowservice.NewWorkflowServiceClient(conn)
+		err = func() error {
+			defer conn.Close()
+			if i < 2 {
+				name := []string{goName, rustName}[i]
+				req := &workflowservice.RegisterNamespaceRequest{Namespace: name, Description: implementation, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)}
+				if _, err := client.RegisterNamespace(ctx, req); err != nil {
+					return err
+				}
+				if _, err := client.RegisterNamespace(ctx, req); status.Code(err) != codes.AlreadyExists {
+					return fmt.Errorf("duplicate registration returned %v", err)
+				}
+			}
+			for j, name := range []string{goName, rustName} {
+				if j > i {
+					continue
+				}
+				resp, err := client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: name})
+				if err != nil {
+					return err
+				}
+				info := resp.GetNamespaceInfo()
+				id := []*string{&goID, &rustID}[j]
+				want := enumspb.NAMESPACE_STATE_REGISTERED
+				if i == 2 && j == 0 {
+					want = enumspb.NAMESPACE_STATE_DEPRECATED
+				}
+				if info.GetId() == "" || (*id != "" && *id != info.GetId()) || info.GetState() != want ||
+					info.GetDescription() != []string{cluster.Go, cluster.Rust}[j] || resp.GetConfig().GetWorkflowExecutionRetentionTtl().AsDuration() != 24*time.Hour {
+					return fmt.Errorf("unexpected namespace %s: %v", name, resp)
+				}
+				*id = info.GetId()
+			}
+			if i == 1 {
+				seen := map[string]bool{}
+				req := &workflowservice.ListNamespacesRequest{PageSize: 1}
+				for {
+					page, err := client.ListNamespaces(ctx, req)
+					if err != nil {
+						return err
+					}
+					for _, ns := range page.GetNamespaces() {
+						id := ns.GetNamespaceInfo().GetId()
+						if seen[id] {
+							return fmt.Errorf("duplicate namespace in pagination: %s", id)
+						}
+						seen[id] = true
+					}
+					req.NextPageToken = page.GetNextPageToken()
+					if len(req.NextPageToken) == 0 {
+						break
+					}
+				}
+				if !seen[goID] || !seen[rustID] {
+					return fmt.Errorf("missing namespace in list: %v", seen)
+				}
+				_, err := client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: goName})
+				return err
+			}
+			return nil
+		}()
+		if err != nil {
+			return fmt.Errorf("frontend %s step %d: %w", implementation, i, err)
+		}
+		fmt.Printf("namespace RPCs passed on %s frontend, step %d\n", implementation, i)
+	}
+	return nil
+}

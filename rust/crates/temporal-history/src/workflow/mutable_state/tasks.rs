@@ -32,7 +32,7 @@ impl MutableState {
 
     pub fn add_task(&mut self, task: Task) {
         let category = task.category();
-        if category.category_type() == CategoryType::Scheduled
+        if category.category_type == CategoryType::Scheduled
             && time::sub(task.visibility_time, self.now()) > MAX_SCHEDULED_TASK_DURATION
         {
             tracing::info!(?task, "Dropped long duration scheduled task.");

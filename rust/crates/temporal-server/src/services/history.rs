@@ -1,0 +1,247 @@
+//! History service and shared shard controller wiring.
+mod background;
+mod callback;
+use std::sync::Arc;
+
+use temporal_common::clock::RealTimeSource;
+use temporal_config::ARCHIVAL_ENABLED;
+use temporal_dynamicconfig::keys;
+use temporal_history::events::EventCache;
+use temporal_history::shard::{
+    Config, Controller, EngineFactory, ShardContext, ShardImplFactory, ShardServices,
+};
+use temporal_history::tasks::{Category, CategoryRegistry};
+use temporal_membership::{Monitor, ServiceName};
+
+pub type ShardController = Controller<ShardImplFactory>;
+
+/// Creates the controller before the node joins the membership ring. Start it from
+/// `Service::start`, but wait for initial acquisition only after joining the ring.
+pub fn shard_controller(
+    shared: &Shared,
+    engine_factory: Arc<dyn EngineFactory>,
+) -> Result<Arc<ShardController>, String> {
+    if shared.name != ServiceName::History {
+        return Err(format!("cannot start history shards on {}", shared.name));
+    }
+    let persistence = &shared.config.persistence;
+    if persistence.num_history_shards <= 0 {
+        return Err("history requires a positive number of shards".into());
+    }
+    let resolver = shared
+        .monitor
+        .resolver(ServiceName::History)
+        .map_err(|e| e.to_string())?;
+    let shard_manager = shared
+        .persistence
+        .shard_manager()
+        .map_err(|e| e.to_string())?;
+    let execution_manager = shared
+        .persistence
+        .execution_manager()
+        .map_err(|e| e.to_string())?;
+    let dc = &shared.dynamic_config;
+    let config = Config::new(dc, persistence.num_history_shards);
+    let time_source = Arc::new(RealTimeSource);
+    let host_event_cache = keys::ENABLE_HOST_LEVEL_EVENTS_CACHE.get(dc).get().then(|| {
+        Arc::new(EventCache::new(
+            Arc::new(execution_manager.clone()),
+            time_source.clone(),
+            shared.metrics.clone(),
+            keys::EVENTS_HOST_LEVEL_CACHE_MAX_SIZE_BYTES.get(dc).get(),
+            config.events_cache_ttl.get(),
+            false,
+        ))
+    });
+    let mut categories = CategoryRegistry::default();
+    let archival = &shared.config.archival;
+    if archival.history.state == ARCHIVAL_ENABLED || archival.visibility.state == ARCHIVAL_ENABLED {
+        categories.add(Category::ARCHIVAL);
+    }
+    let services = ShardServices {
+        config: config.clone(),
+        time_source,
+        metrics: shared.metrics.clone(),
+        namespaces: shared.namespaces.clone(),
+        clusters: shared.cluster.clone(),
+        categories,
+        shard_manager,
+        execution_manager,
+        host_event_cache,
+        engine_factory,
+        host_identity: shared.host.address().to_owned(),
+        serialize_writes: persistence
+            .data_stores
+            .get(&persistence.default_store)
+            .is_some_and(|store| store.cassandra.is_some()),
+    };
+    Ok(Controller::new(
+        config,
+        ShardImplFactory::new(Arc::new(services)),
+        resolver,
+        shared.host.clone(),
+        &shared.metrics,
+    ))
+}
+mod transfer;
+use async_trait::async_trait;
+use temporal_history::engine::WorkflowApi;
+use temporal_history::handler::{HistoryHandler, WorkflowEngineFactory};
+use temporal_history::scheduler::Scheduler;
+use temporal_history::workflow::cache::Cache;
+use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryServiceServer;
+use tonic::service::Routes;
+use tonic_health::server::{HealthReporter, health_reporter};
+
+use crate::startup::{Listener, Service, Shared};
+
+type Rpc = HistoryServiceServer<HistoryHandler>;
+const GO_HEALTH: &str = "temporal.api.workflowservice.v1.HistoryService";
+
+struct History {
+    readiness: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    workers: Arc<transfer::Workers>,
+    visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
+    monitor: Arc<dyn Monitor>,
+    controller: Arc<Controller<ShardImplFactory>>,
+    health: HealthReporter,
+    routes: Routes,
+}
+
+pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    let resolver = shared
+        .monitor
+        .resolver(ServiceName::History)
+        .map_err(|e| e.to_string())?;
+    let count = shared.config.persistence.num_history_shards;
+    if count <= 0 {
+        return Err("History needs a positive shard count".into());
+    }
+    let dynamic = &shared.dynamic_config;
+    let ttl = keys::HISTORY_CACHE_TTL.get(dynamic).get();
+    let bytes = keys::HISTORY_CACHE_SIZE_BASED_LIMIT.get(dynamic).get();
+    let capacity = if bytes {
+        keys::HISTORY_CACHE_HOST_LEVEL_MAX_SIZE_BYTES
+            .get(dynamic)
+            .get()
+    } else {
+        keys::HISTORY_CACHE_HOST_LEVEL_MAX_SIZE.get(dynamic).get()
+    };
+    // Each shard has its own lock table. Allow concurrent current/run locks.
+    let capacity = (capacity / i64::from(count)).max(if bytes { 1024 * 1024 } else { 2 });
+    let visibility = background::visibility(shared).await?;
+    let (workers, queues) = transfer::build(shared, visibility.clone())?;
+    let chasm = keys::ENABLE_CHASM.get(dynamic);
+    let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
+    let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
+    let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
+    let factory = WorkflowEngineFactory {
+        queues,
+        workflows: move |shard: &Arc<dyn ShardContext>| {
+            let services = shard.services();
+            let cache = Cache::with_options(
+                shard.shard_id(),
+                capacity,
+                ttl,
+                bytes,
+                services.time_source.clone(),
+                services.metrics.clone(),
+            );
+            let namespaces = services.namespaces.clone();
+            let chasm = chasm.clone();
+            let on_start = on_start.clone();
+            let initial = initial.clone();
+            let maximum = maximum.clone();
+            WorkflowApi::new(shard, cache, move |id| {
+                let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
+                let name = entry.as_ref().map_or("", |ns| ns.name());
+                temporal_history::workflow::mutable_state::Settings {
+                    callback_retry_initial: initial.get(),
+                    callback_retry_max: maximum.get(),
+                    chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
+                    ..Default::default()
+                }
+            })
+        },
+    };
+    let controller = shard_controller(shared, Arc::new(factory))?;
+    let handler = HistoryHandler {
+        controller: controller.clone(),
+        current_host: shared.host.address().to_owned(),
+        owner: Box::new(move |id| {
+            resolver
+                .lookup(&id.to_string())
+                .ok()
+                .map(|host| host.address().to_owned())
+        }),
+    };
+    let (health, reporter) = health_reporter();
+    let routes = Routes::new(reporter)
+        .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+    Ok(Box::new(History {
+        readiness: Default::default(),
+        workers,
+        visibility,
+        monitor: shared.monitor.clone(),
+        controller,
+        health,
+        routes,
+    }))
+}
+
+#[async_trait]
+impl Service for History {
+    fn routes(&self) -> Routes {
+        self.routes.clone()
+    }
+
+    fn listener(&self) -> Listener {
+        Listener::Internode
+    }
+
+    async fn start(&self) -> Result<(), String> {
+        self.workers.start();
+        if let Err(error) = self.controller.start() {
+            self.workers.stop().await;
+            self.visibility.close().await;
+            return Err(error.to_string());
+        }
+        self.health.set_not_serving::<Rpc>().await;
+        self.health
+            .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
+            .await;
+        // Membership joins after start returns. Awaiting acquisition here
+        // would prevent the resolver from ever assigning us any shards.
+        let controller = self.controller.clone();
+        let health = self.health.clone();
+        *self.readiness.lock().await = Some(tokio::spawn(async move {
+            if controller.initial_shards_acquired().await.is_ok() {
+                health.set_serving::<Rpc>().await;
+                health
+                    .set_service_status(GO_HEALTH, tonic_health::ServingStatus::Serving)
+                    .await;
+            }
+        }));
+        Ok(())
+    }
+
+    async fn drain(&self) {
+        if let Some(task) = self.readiness.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.health.set_not_serving::<Rpc>().await;
+        self.health
+            .set_service_status(GO_HEALTH, tonic_health::ServingStatus::NotServing)
+            .await;
+        if let Err(error) = self.monitor.evict_self().await {
+            tracing::warn!(%error, "history membership eviction failed");
+        }
+    }
+
+    async fn stop(&self) {
+        self.controller.stop().await;
+        self.workers.stop().await;
+        self.visibility.close().await;
+    }
+}

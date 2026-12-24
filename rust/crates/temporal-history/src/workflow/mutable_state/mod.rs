@@ -5,7 +5,9 @@
 //! halfway, so the caller must drop it and load the run again.
 
 mod activities;
+pub mod callbacks;
 mod chain;
+mod chasm;
 mod children;
 mod close;
 mod external;
@@ -32,6 +34,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use temporal_chasm::transition_history;
 use temporal_common::error::{ErrorKind, ServiceError};
+use temporal_persistence::version_history;
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
@@ -44,6 +47,8 @@ use temporal_proto::temporal::server::api::persistence::v1::{
 };
 
 pub use temporal_namespace::Namespace;
+pub use temporal_persistence::Stored;
+pub use temporal_persistence::manager::execution::{WorkflowEvents, WorkflowMutableState};
 
 pub use self::activities::ActivityStart;
 pub use self::chain::{ContinueAsNew, RetryOrCron};
@@ -63,14 +68,13 @@ use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::persistence::{
-    Stored, WorkflowEvents, WorkflowMutableState, WorkflowMutation, WorkflowSnapshot,
-};
-use crate::shared::version_history;
 use crate::tasks::{Category, Key, Task, WorkflowKey};
 use crate::time::{
     Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
 };
+
+pub type WorkflowMutation = temporal_persistence::manager::execution::WorkflowMutation<Task>;
+pub type WorkflowSnapshot = temporal_persistence::manager::execution::WorkflowSnapshot<Task>;
 
 /// Request ID of a workflow task that has not started.
 const EMPTY_UUID: &str = "emptyUuid";
@@ -125,6 +129,10 @@ pub struct Settings {
     pub enable_send_target_version_changed: bool,
     pub enable_workflow_execution_timeout_timer: bool,
     pub enable_transition_history: bool,
+    /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
+    pub chasm_workflow_root_on_start: bool,
+    pub callback_retry_initial: Duration,
+    pub callback_retry_max: Duration,
     pub enable_activity_retry_stamp_increment: bool,
     pub enable_cancel_activity_worker_command: bool,
     pub activity_failure_size_limit_warn: usize,
@@ -163,6 +171,9 @@ impl Default for Settings {
             enable_send_target_version_changed: true,
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
+            chasm_workflow_root_on_start: true,
+            callback_retry_initial: Duration::from_secs(1),
+            callback_retry_max: Duration::from_secs(3600),
             enable_activity_retry_stamp_increment: false,
             enable_cancel_activity_worker_command: true,
             activity_failure_size_limit_warn: 2 << 10,
@@ -192,6 +203,11 @@ pub struct MutableState {
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
     pending: Pending,
+    chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
+    new_chasm_root: Option<VersionedTransition>,
+    callback_updates: BTreeSet<String>,
+    callback_regeneration: bool,
+    callback_workflow_task: bool,
     /// Approximate size of the execution info and state. Like Go, only some changes adjust it.
     base_size: i64,
 
@@ -278,6 +294,11 @@ impl MutableState {
             execution_info,
             execution_state,
             pending: Pending::default(),
+            chasm_nodes: BTreeMap::new(),
+            new_chasm_root: None,
+            callback_updates: BTreeSet::new(),
+            callback_regeneration: false,
+            callback_workflow_task: false,
             history,
             current_version,
             transition_history_enabled: settings.enable_transition_history,
@@ -346,7 +367,7 @@ impl MutableState {
                         state: execution_state.state,
                         next_event_id: record.next_event_id,
                         pending: &pending,
-                        chasm_node_paths: &[],
+                        chasm_node_paths: &record.chasm_nodes.keys().cloned().collect::<Vec<_>>(),
                     };
                     if let Err(error) = checksum::verify(content, &stored) {
                         tracing::error!(%error, "mutable state checksum mismatch");
@@ -372,6 +393,7 @@ impl MutableState {
             execution_info,
             execution_state,
             pending,
+            chasm_nodes: record.chasm_nodes,
             history,
             current_version: EMPTY_VERSION,
             buffered_events_in_db: record.buffered_events,
@@ -394,6 +416,7 @@ impl MutableState {
             next_event_id: self.next_event_id(),
             buffered_events: self.buffered_events_in_db.clone(),
             checksum: self.checksum.clone(),
+            chasm_nodes: self.chasm_nodes.clone(),
             ..Default::default()
         };
         self.pending.copy_to(&mut record);
@@ -488,6 +511,19 @@ impl MutableState {
 
     /// Counts events that were written. Go's persistence layer does this in the execution info that
     /// it shares with mutable state.
+    pub(crate) fn record_write(&mut self, written: &crate::shard::Written) {
+        self.record_task_keys(&written.workflow_timeouts);
+        if let Some(id) = written.close_transfer_task_id {
+            self.execution_info.close_transfer_task_id = id;
+        }
+        if let Some(id) = written.close_visibility_task_id {
+            self.execution_info.close_visibility_task_id = id;
+        }
+        if let Some(history) = &written.stats.history_statistics {
+            self.add_history_size(history.size_diff as i64);
+        }
+    }
+
     pub fn add_history_size(&mut self, size: i64) {
         let stats = self.execution_info.execution_stats.get_or_insert_default();
         stats.history_size += size;
@@ -554,9 +590,9 @@ impl MutableState {
 
     fn current_version_history(&self) -> Result<&VersionHistory> {
         let histories = self.execution_info.version_histories.as_ref();
-        histories
-            .ok_or_else(|| Error::internal("version histories index is out of range."))
-            .and_then(version_history::current)
+        let histories =
+            histories.ok_or_else(|| Error::internal("version histories index is out of range."))?;
+        Ok(version_history::current(histories)?)
     }
 
     pub fn current_branch_token(&self) -> Result<&[u8]> {
@@ -565,7 +601,8 @@ impl MutableState {
 
     /// The version of the cluster that wrote an event of this run.
     pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
-        version_history::event_version(self.current_version_history()?, event_id)
+        let history = self.current_version_history()?;
+        Ok(version_history::event_version(history, event_id)?)
     }
 
     /// The latest state transition, if transition history is enabled.
@@ -690,7 +727,8 @@ impl MutableState {
 
     /// Whether anything changed that other clusters must see.
     pub fn is_state_dirty(&self) -> bool {
-        self.history.is_dirty()
+        (!self.callback_updates.is_empty() && !self.callback_regeneration)
+            || self.history.is_dirty()
             || self.pending.is_user_data_dirty()
             || self.visibility_updated
             || self.execution_state_updated
@@ -780,9 +818,6 @@ fn history_builder(
 fn check_ported(record: &WorkflowMutableState) -> Result<()> {
     let info = &record.execution_info;
     let mut machines = info.sub_state_machines_by_type.values();
-    if !record.chasm_nodes.is_empty() {
-        return Err(Error::NotPorted("a run with CHASM nodes"));
-    }
     if machines.any(|m| !m.machines_by_id.is_empty()) || !info.state_machine_timers.is_empty() {
         return Err(Error::NotPorted("a run with state machines (HSM)"));
     }
