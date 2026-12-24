@@ -450,12 +450,13 @@ impl Shared {
             let keep = cached.is_some() || !is_query;
             let mut run =
                 cached.unwrap_or_else(|| Run::new(self.registry.clone(), self.options.clone()));
+            let attempt = task.response.attempt;
             let log = |message: &str, error: &dyn std::fmt::Display| {
                 tracing::warn!(
                     namespace = self.config.namespace,
                     workflow_id = execution.workflow_id,
                     run_id = execution.run_id,
-                    attempt = task.response.attempt,
+                    attempt,
                     %error,
                     "{message}"
                 );

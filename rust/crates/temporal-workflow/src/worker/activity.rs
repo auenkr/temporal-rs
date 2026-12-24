@@ -49,7 +49,8 @@ impl Shared {
     pub(super) async fn process_activity_task(&self, mut task: PollActivityTaskQueueResponse) {
         let cancel = self.end_activities.child_token();
         let (heartbeat, mut beats) = watch::channel(None);
-        let interval = heartbeat_interval(from_proto_duration(task.heartbeat_timeout.as_ref()));
+        let heartbeat_timeout = from_proto_duration(task.heartbeat_timeout.as_ref());
+        let interval = heartbeat_interval(heartbeat_timeout);
         let scheduled_time = time(task.scheduled_time.as_ref());
         let now = Utc::now();
         let mut left = from_proto_duration(task.start_to_close_timeout.as_ref()).to_std();
@@ -73,6 +74,7 @@ impl Shared {
                 .ok()
                 .and_then(|left| now.checked_add_signed(left))
                 .unwrap_or(DateTime::<Utc>::MAX_UTC),
+            heartbeat_timeout,
             is_local: false,
             heartbeat_details: task.heartbeat_details.take(),
         };

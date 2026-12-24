@@ -32,6 +32,8 @@ pub struct ActivityInfo {
     pub scheduled_time: DateTime<Utc>,
     pub started_time: DateTime<Utc>,
     pub deadline: DateTime<Utc>,
+    /// Zero for a local activity, which has none.
+    pub heartbeat_timeout: Duration,
     pub is_local: bool,
     /// What the attempt before reported last.
     pub heartbeat_details: Option<Payloads>,
@@ -222,6 +224,7 @@ impl LocalTask {
             scheduled_time: self.scheduled,
             started_time,
             deadline,
+            heartbeat_timeout: Duration::ZERO,
             is_local: true,
             heartbeat_details: None,
         };
