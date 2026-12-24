@@ -489,3 +489,15 @@ also passes records through Stored and buffered event codecs at close and
 reload. The shard test uses an in-memory store with the real ExecutionManager,
 injects a future protobuf field after create and inspects the encoded update.
 Atomic multi-run writes, conflict resolution and pagination are still open.
+
+### SQL round trip on the M3/M5 integration branch
+
+TestRustHistoryMutableStateRoundTrip in evals/history/testdata/persistence
+uses the Go SQL execution manager to create a running workflow, the Rust
+execution manager and MutableState to change its sticky queue and add a signal
+request, then Go again to check DB record version, signal IDs, the original
+queue and unknown protobuf fields on both execution columns, execution stats
+and the version history item. This complements the older manager-only
+TestRustUnknownFields. It runs in the persistence matrix on SQLite, PostgreSQL
+and MySQL. The test shard only supplies a local clock and cluster identity.
+It rejects transactions that would need event or task allocation.

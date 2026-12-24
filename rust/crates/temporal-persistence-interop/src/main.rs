@@ -10,6 +10,7 @@
 mod dispatch;
 mod go_json;
 mod managers;
+mod workflow;
 mod registries;
 mod visibility;
 
