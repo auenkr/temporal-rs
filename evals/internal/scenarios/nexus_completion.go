@@ -194,6 +194,11 @@ func (test completionCase) completeChasm(ctx context.Context, h historyservice.H
 	if len(req.Completion.ComponentRef) == 0 {
 		return fmt.Errorf("expected CHASM token for %s", req.State)
 	}
+	_, id, _, err := commonnexus.CompletionTarget(req.Completion)
+	if err != nil {
+		return err
+	}
+	want := "workflow not found for ID: " + id
 	in := &historyservice.CompleteNexusOperationChasmRequest{
 		Completion: req.Completion, StartTime: req.StartTime, CloseTime: timestamppb.Now(),
 		OperationToken: req.OperationToken, Links: req.Links,
@@ -220,7 +225,7 @@ func (test completionCase) completeChasm(ctx context.Context, h historyservice.H
 	if _, err := h.CompleteNexusOperationChasm(ctx, in); err != nil {
 		return fmt.Errorf("%s CHASM completion: %w", req.State, err)
 	}
-	if _, err := h.CompleteNexusOperationChasm(ctx, in); status.Code(err) != codes.NotFound {
+	if _, err := h.CompleteNexusOperationChasm(ctx, in); status.Code(err) != codes.NotFound || status.Convert(err).Message() != want {
 		return fmt.Errorf("%s duplicate: want NotFound, got %v", req.State, err)
 	} else {
 		fmt.Printf("CHASM %s duplicate: %s\n", req.State, status.Convert(err).Message())

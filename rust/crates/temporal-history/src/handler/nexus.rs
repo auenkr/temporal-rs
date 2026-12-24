@@ -103,9 +103,16 @@ impl HistoryHandler {
         let api = engine
             .workflows()
             .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+        let id = reference.key.business_id.clone();
         api.complete_chasm_operation(reference, completion)
             .await
-            .map_err(|e| self.status(e))?;
+            .map_err(|error| {
+                if crate::workflow::event_loader::is_not_found(&error) {
+                    Status::not_found(format!("workflow not found for ID: {id}"))
+                } else {
+                    self.status(error)
+                }
+            })?;
         Ok(Response::new(CompleteNexusOperationChasmResponse {}))
     }
 }
