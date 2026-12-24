@@ -167,9 +167,8 @@ impl Prometheus {
                         format!("metric {name} was first recorded with different labels or type"),
                     "error in prometheus reporter"
                 );
-                if metric.name != CONFLICTS {
-                    self.count_conflicts(1);
-                }
+                // Does not recurse further: `new` has registered the counter with these labels.
+                self.count_conflicts(1);
             }
         }
     }

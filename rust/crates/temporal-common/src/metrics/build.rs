@@ -134,6 +134,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::Definition;
+    use super::super::defs;
     use super::super::tags::{self, Tag};
     use super::*;
     use crate::go::Duration;
@@ -209,8 +210,12 @@ mod tests {
         for value in ["a", "a", "b", "a"] {
             counter.record_with(1, &[Tag::new("kind", value)]);
         }
+        // The counter of the conflicts can have one itself.
+        handler
+            .counter(defs::PROMETHEUS_METRIC_DEFINITION_CONFLICTS.0)
+            .record_with(5, &[Tag::new("kind", "a")]);
         let text = recorder.render();
-        for line in ["my_requests 1", "prometheus_metric_definition_conflicts 2"] {
+        for line in ["my_requests 1", "prometheus_metric_definition_conflicts 3"] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
     }
