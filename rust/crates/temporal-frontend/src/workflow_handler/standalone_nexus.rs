@@ -198,8 +198,9 @@ impl WorkflowHandler {
         let max = self.limits.max_id_length.get();
         if request.request_id.is_empty() {
             request.request_id = Uuid::new_v4().to_string();
+        } else {
+            check_length("request_id", &request.request_id, max)?;
         }
-        check_length("request_id", &request.request_id, max)?;
         Kind::Nexus.validate(&request.operation_id, "", None, max, 0)?;
         check_length("identity", &request.identity, max)?;
         settings.check_target(request)?;
