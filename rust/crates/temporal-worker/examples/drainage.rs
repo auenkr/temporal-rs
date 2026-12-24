@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
     let client = Client::new(connection, options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
     temporal_worker::sdk::drainage_worker(&runtime, client, &queue)?
-        .run_until(tokio::signal::ctrl_c()).await?;
+        .run_until(tokio::signal::ctrl_c())
+        .await?;
     Ok(())
 }
