@@ -13,10 +13,17 @@ import (
 )
 
 // ResetNexus keeps the started operation but forks before its timeout.
-func ResetNexus(original string) Scenario {
+func ResetNexus(frontend, original string) Scenario {
 	return Scenario{Name: "reset_nexus", Once: true, Run: func(ctx context.Context, env *Env) error {
 		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
 			return err
+		}
+		// The Rust operator service does not create endpoints. Restore the
+		// selected frontend before resetting the completed Go fixture.
+		if frontend != cluster.Go {
+			if err := env.Cluster.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+				return err
+			}
 		}
 		run, stop, err := startUnfinishedOperation(ctx, env)
 		if err != nil {
@@ -45,6 +52,11 @@ func ResetNexus(original string) Scenario {
 		}
 		if finish == 0 || timeout == nil {
 			return fmt.Errorf("missing reset point or Nexus timeout")
+		}
+		if frontend != cluster.Go {
+			if err := env.Cluster.SwapNamespaceFrontend(ctx, frontend); err != nil {
+				return err
+			}
 		}
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
