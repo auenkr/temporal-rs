@@ -202,3 +202,8 @@ signals and cancels, deletion and the timeout of a speculative workflow task.
 retention only runs by itself (-f scenario=retention), because it needs
 config/retention.yaml: the default minimum is an hour. Neither covers standby
 clusters, archival or tasks in the DLQ.
+
+The eval `dlq_handoff` (dispatch evals.yml with that scenario and history=rust) proves the DLQ
+across languages: the timer of a Nexus operation (StateMachineTimer) fires while Rust owns the
+shard, Rust writes it to the DLQ, and Go reads, merges and runs it. It needs a Go frontend, for
+AdminService. Give it another unported kind once Rust runs StateMachineTimer.
