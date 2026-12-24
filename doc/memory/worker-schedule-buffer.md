@@ -73,3 +73,8 @@ execution, the identity and command events of the Rust worker task, and
 Go's continuation. The direct handler does not support arbitrary histories,
 repeated actions, timers, mixed queries, or CHASM schedules. This experiment
 is separate from the SDK Core worker and is never registered on system queues.
+
+Focused Actions run 51530766989 passed Go capture, registration and
+placement, then failed compiling the library tests because the runtime's
+paused Tokio clock needs the test-util feature. Declare it directly as a dev
+dependency. Workspace tests can otherwise mask this via feature unification.
