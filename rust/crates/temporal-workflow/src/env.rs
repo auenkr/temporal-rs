@@ -252,10 +252,7 @@ impl Env {
         let mut env = Self {
             info,
             commands: Commands::default(),
-            flags: Flags {
-                supported: flags_supported,
-                ..Default::default()
-            },
+            flags: Flags::new(flags_supported),
             replaying: false,
             replay_time: DateTime::<Utc>::MIN_UTC,
             replay_time_set: Instant::now(),

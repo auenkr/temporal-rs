@@ -97,6 +97,11 @@ impl Error {
         self
     }
 
+    pub fn with_cause(mut self, cause: Error) -> Self {
+        self.0.cause = Some(cause.0);
+        self
+    }
+
     pub fn timeout(message: impl Into<String>, timeout_type: TimeoutType) -> Self {
         let info = TimeoutFailureInfo {
             timeout_type: timeout_type.into(),

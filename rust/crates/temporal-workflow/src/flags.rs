@@ -40,6 +40,13 @@ pub(crate) struct Flags {
 }
 
 impl Flags {
+    pub fn new(supported: bool) -> Self {
+        Self {
+            supported,
+            ..Default::default()
+        }
+    }
+
     /// Whether the behaviour of a flag applies. `record` is false during a replay.
     pub fn try_use(&mut self, flag: u32, record: bool) -> bool {
         if self.current.contains(&flag) || self.new.contains(&flag) {

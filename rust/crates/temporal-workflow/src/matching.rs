@@ -255,7 +255,7 @@ mod tests {
             &[e1.clone(), e2.clone(), closed]
         ));
         assert!(!check(&[c2.clone(), c1.clone()], &[e1.clone(), e2.clone()]));
-        assert!(!check(&[c1.clone()], &[e1.clone(), e2]));
+        assert!(!check(std::slice::from_ref(&c1), &[e1.clone(), e2]));
         assert!(!check(&[c1, c2], &[e1]));
     }
 
