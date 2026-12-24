@@ -56,7 +56,7 @@ pub(crate) fn boxed<T: Message + Default + Name + 'static>(data: T) -> Box<dyn A
     Box::new(Stored::new(data))
 }
 
-fn cast<T: 'static>(value: &(dyn AnyValue + 'static)) -> Result<&T, ServiceError> {
+fn cast<'a, T: 'static>(value: &'a (dyn AnyValue + 'static)) -> Result<&'a T, ServiceError> {
     (value as &dyn Any)
         .downcast_ref::<Stored<T>>()
         .map(|stored| &**stored)
