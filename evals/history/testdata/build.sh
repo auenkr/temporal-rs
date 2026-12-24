@@ -4,7 +4,7 @@
 # the files listed below. Usage: build.sh <output>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-go=$(cd "$here/../../../../go" && pwd)
+go=$(cd "$here/../../../go" && pwd)
 patched="$1.patched"
 rm -rf "$patched"
 

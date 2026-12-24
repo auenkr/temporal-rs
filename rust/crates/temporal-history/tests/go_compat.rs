@@ -1,4 +1,4 @@
-//! Replays the operations that `reference/` ran on the mutable state of the pinned Go server, and
+//! Replays the operations that `evals/history/testdata/` ran on the mutable state of the pinned Go server, and
 //! compares events, errors, tasks and the written state. `.github/workflows/history-compat.yml`
 //! runs it.
 
@@ -431,10 +431,10 @@ impl Differences {
         }
     }
 
-    fn task(&mut self, go: &TaskRecord, category: Category, rust: &Task) {
+    fn task(&mut self, go_category: i32, go: &Blob, category: Category, rust: &Task) {
         let blob = serialization::serialize(rust).expect("serialized task").data;
-        self.compare("category", &go.category, &category.id);
-        if go.category != category.id || go.blob.0 == blob {
+        self.compare("category", &go_category, &category.id);
+        if go_category != category.id || go.0 == blob {
             return;
         }
         let blob = Blob(blob);
@@ -444,10 +444,17 @@ impl Differences {
             categories::CATEGORY_ID_VISIBILITY => |b| format!("{:#?}", b.decode::<pb::VisibilityTaskInfo>()),
             categories::CATEGORY_ID_REPLICATION => |b| format!("{:#?}", b.decode::<pb::ReplicationTaskInfo>()),
             categories::CATEGORY_ID_ARCHIVAL => |b| format!("{:#?}", b.decode::<pb::ArchivalTaskInfo>()),
-            categories::CATEGORY_ID_OUTBOUND => |b| format!("{:#?}", b.decode::<pb::OutboundTaskInfo>()),
+            categories::CATEGORY_ID_OUTBOUND => |b| {
+                let mut info = b.decode::<pb::OutboundTaskInfo>();
+                if let Some(pb::outbound_task_info::TaskDetails::WorkerCommandsTask(task)) = &mut info.task_details {
+                    // Go groups activity cancellations by queue while iterating a map.
+                    task.commands.sort_by_cached_key(Message::encode_to_vec);
+                }
+                format!("{info:#?}")
+            },
             id => panic!("unknown category {id}"),
         };
-        let (go, rust) = (decode(&go.blob), decode(&blob));
+        let (go, rust) = (decode(go), decode(&blob));
         // Go writes fields of a oneof last, so equal tasks can have different bytes.
         let lines = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();
         self.compare(format!("{} task", category.name), &lines(&go), &lines(&rust));
@@ -598,12 +605,31 @@ impl Replay {
         // The shard assigns keys.
         let count = tasks.values().map(Vec::len).sum::<usize>();
         out.compare("number of tasks", &go.tasks.len(), &count);
-        let mut go_tasks = go.tasks.iter();
+        // SyncActivity is produced from a Go map and a Rust BTreeSet. Keep
+        // assignment keys positional and order only the corresponding payloads.
+        let mut sync = BTreeMap::new();
+        for (index, task) in go.tasks.iter().enumerate() {
+            if task.category == categories::CATEGORY_ID_REPLICATION {
+                let info = task.blob.decode::<pb::ReplicationTaskInfo>();
+                if info.scheduled_event_id != 0 {
+                    sync.insert(index, (info.scheduled_event_id, &task.blob));
+                }
+            }
+        }
+        let mut blobs: Vec<_> = sync.values().copied().collect();
+        blobs.sort_by_key(|entry| entry.0);
+        let mut blobs = blobs.into_iter();
+        let mut go_tasks = go.tasks.iter().enumerate();
         let mut assigned = Vec::new();
         for (category, tasks) in tasks {
             for mut task in tasks {
-                let Some(go) = go_tasks.next() else { break };
-                out.task(go, category, &task);
+                let Some((index, go)) = go_tasks.next() else { break };
+                let blob = if sync.contains_key(&index) {
+                    blobs.next().unwrap().1
+                } else {
+                    &go.blob
+                };
+                out.task(go.category, blob, category, &task);
                 task.task_id = self.shard.generate_task_ids(1)?[0];
                 if category.category_type == CategoryType::Immediate {
                     task.visibility_time = self.shard.now();
@@ -1037,8 +1063,21 @@ fn load(details: &[pb::NamespaceDetail], is_global: bool) -> Vec<Arc<Namespace>>
     details.iter().map(namespace).map(Arc::new).collect()
 }
 
+fn compare_info(go: &pb::WorkflowExecutionInfo, rust: &pb::WorkflowExecutionInfo, out: &mut Differences) {
+    let normalize = |info: &pb::WorkflowExecutionInfo| {
+        let mut info = info.clone();
+        for batch in &mut info.sub_state_machine_tombstone_batches {
+            batch.state_machine_tombstones.sort_by_cached_key(Message::encode_to_vec);
+        }
+        info
+    };
+    if go != rust {
+        out.compare("execution info", &normalize(go), &normalize(rust));
+    }
+}
+
 fn compare_mutation(go: &Closed, rust: &WorkflowMutation, out: &mut Differences) {
-    out.blob("execution info", &go.info, &rust.execution_info);
+    compare_info(&go.info.decode(), &rust.execution_info, out);
     out.blob("execution state", &go.state, &rust.execution_state);
     let go_numbers = (go.next, go.condition, go.version);
     let numbers = (rust.next_event_id, rust.condition, rust.db_record_version);
@@ -1074,7 +1113,7 @@ fn compare_mutation(go: &Closed, rust: &WorkflowMutation, out: &mut Differences)
 }
 
 fn compare_snapshot(go: &Closed, rust: &WorkflowSnapshot, out: &mut Differences) {
-    out.blob("execution info", &go.info, &rust.execution_info);
+    compare_info(&go.info.decode(), &rust.execution_info, out);
     out.blob("execution state", &go.state, &rust.execution_state);
     let go_numbers = (go.next, go.condition, go.version);
     let numbers = (rust.next_event_id, rust.condition, rust.db_record_version);
@@ -1136,7 +1175,7 @@ fn compare_records(
     rust: &WorkflowMutableState,
     out: &mut Differences,
 ) {
-    out.compare("record: execution info", &go.execution_info, &rust.execution_info);
+    compare_info(&go.execution_info, &rust.execution_info, out);
     out.compare("record: execution state", &go.execution_state, &rust.execution_state);
     out.compare("record: next event ID", &go.next_event_id, &rust.next_event_id);
     out.compare("record: checksum", &go.checksum, &rust.checksum);

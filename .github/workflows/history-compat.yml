@@ -6,6 +6,7 @@ on:
     branches: [main, "worker/m6-*"]
     paths:
       - go
+      - evals/history/**
       - rust/Cargo.lock
       - rust/crates/temporal-chasm/**
       - rust/crates/temporal-common/**
@@ -39,7 +40,7 @@ jobs:
           cache-dependency-path: go/go.sum
 
       - name: Build the reference program
-        run: rust/crates/temporal-history/reference/build.sh "$RUNNER_TEMP/historyref"
+        run: evals/history/testdata/build.sh "$RUNNER_TEMP/historyref"
 
       - name: Run operations in Go
         run: |

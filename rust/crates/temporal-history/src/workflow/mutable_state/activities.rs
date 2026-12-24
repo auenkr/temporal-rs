@@ -723,9 +723,6 @@ impl MutableState {
         self.change_and_reschedule_activity(scheduled_event_id, |ai| {
             unpause(ai);
             ai.attempt = 1;
-            if reset_heartbeats {
-                clear_heartbeat(ai);
-            }
             if schedule_new_run {
                 Reschedule::Now(jitter)
             } else if state(ai) == PendingActivityState::Scheduled {
@@ -733,7 +730,12 @@ impl MutableState {
             } else {
                 Reschedule::No
             }
-        })
+        })?;
+        // Go clears heartbeats after the nested retry update has accounted for its size.
+        if reset_heartbeats {
+            self.pending.change_and_sync_activity(scheduled_event_id, clear_heartbeat)?;
+        }
+        Ok(())
     }
 
     fn change_and_reschedule_activity(
