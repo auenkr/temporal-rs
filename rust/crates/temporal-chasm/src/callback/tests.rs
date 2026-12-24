@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use temporal_common::backoff;
+use temporal_common::go::Duration;
 use temporal_common::timestamp::from_proto_timestamp;
 use temporal_proto::temporal::server::api::persistence::v1::WorkflowExecutionState as Data;
 

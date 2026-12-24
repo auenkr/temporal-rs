@@ -182,3 +182,35 @@ skipping, request links and user metadata, running side effect tasks, values and
 execution info in contexts, context metadata, and the mapper for search attribute
 aliases and business ID aliases. Nothing implements `NodeBackend` yet, so no service
 uses the live tree.
+
+### Callback library
+
+`callback.rs` ports `go/chasm/lib/callback` on the live tree: the state machine, the
+`invoke` and `backoff` tasks, API conversions, attaching callbacks to a component, and
+scheduling them when it closes. A component that owns callbacks implements `Holder`.
+Executing `callback.invoke` (HTTP, internal and Nexus handler deliveries), request links,
+`ToAPICallbackInfo` and metrics are not ported. History still delivers workflow callbacks
+with the older code in `temporal-history/src/workflow/mutable_state/callbacks`, which
+changes persisted nodes directly and refuses every tree shape it does not know.
+
+### Nexus operation library
+
+`nexus_operation.rs` ports `go/chasm/lib/nexusoperation` on the live tree: `operation` and
+`cancellation` with their transitions and all seven tasks, results of attempts,
+asynchronous completions, cancel requests, termination, search attributes, callbacks of
+standalone operations, and the poll response. A component that owns operations implements
+`OperationStore` and is registered with `ComponentType::implements`. `transition.rs` has what
+the state machines share.
+
+Go reads the workflow type through the mutable context when it records metrics of a started
+or closed operation. That marks the parent as changed, so `touch_store` does the same without
+the metrics. A failure of an attempt is stored as `last_attempt_failure`, any other as `Outcome`.
+
+`evals/chasm/nexus_operation_test.go.txt` records every transaction of 12 scenarios with
+the operation at the root (with visibility, with a callback, for the system endpoint) or
+below a store. `nexus_operation::tests::go_transactions` compares them. The store has no
+terminated scenario, as Go's test store ignores termination.
+
+Not ported: sending start and cancel requests (`Execute` of `invocation` and
+`cancellation`), loading their arguments, the RPC service, the describe response, links of
+start requests (refused with UNIMPLEMENTED), completions for callbacks, and metrics.

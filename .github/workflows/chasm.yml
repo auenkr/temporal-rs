@@ -30,10 +30,12 @@ jobs:
       - name: Record IDs and transactions with the Go tree
         working-directory: go
         run: |
-          printf '{"Replace":{"%s/chasm/rust_ids_test.go":"%s/evals/chasm/request_ids_test.go.txt","%s/chasm/rust_live_test.go":"%s/evals/chasm/live_tree_test.go.txt"}}' \
-            "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
+          printf '{"Replace":{"%s/chasm/rust_ids_test.go":"%s/evals/chasm/request_ids_test.go.txt","%s/chasm/rust_live_test.go":"%s/evals/chasm/live_tree_test.go.txt","%s/chasm/lib/nexusoperation/rust_live_test.go":"%s/evals/chasm/nexus_operation_test.go.txt"}}' \
+            "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" "$PWD" "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/overlay.json"
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/nexusoperation -run '^TestRustNexusOperations$' -count=1
           test -s "$CHASM_IDS.live-tree"
+          test -s "$CHASM_IDS.nexus-operations"
           test -s "$CHASM_IDS"
       - name: Compare with the Rust tree
         working-directory: rust

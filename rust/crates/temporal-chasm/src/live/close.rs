@@ -361,6 +361,7 @@ impl Tree {
         let enabled = self
             .component_type(NodeId::ROOT)?
             .record_principals
+            .as_ref()
             .is_some_and(|enabled| enabled(&env.namespace));
         if !enabled {
             return Ok(());

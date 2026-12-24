@@ -456,15 +456,16 @@ pub(crate) enum Line {
     Pure(Option<i64>, u32),
 }
 
+/// What a transaction did, and whether the tree was clean before it.
 #[derive(Debug, PartialEq)]
-struct Step {
-    name: String,
-    clean: bool,
-    lines: Vec<Line>,
+pub(crate) struct Step {
+    pub name: String,
+    pub clean: bool,
+    pub lines: Vec<Line>,
 }
 
 /// Go visits siblings in random order.
-fn sort(lines: &mut [Line]) {
+pub(crate) fn sort(lines: &mut [Line]) {
     lines.sort_by_cached_key(|line| format!("{line:?}"));
 }
 
@@ -520,7 +521,9 @@ fn parse(recorded: &str) -> Vec<Step> {
     steps
 }
 
-fn node_lines(nodes: &BTreeMap<String, ChasmNode>) -> impl Iterator<Item = Line> + '_ {
+pub(crate) fn node_lines(
+    nodes: &BTreeMap<String, ChasmNode>,
+) -> impl Iterator<Item = Line> + '_ {
     nodes.iter().map(|(path, node)| {
         Line::Node(
             path.clone(),
@@ -532,11 +535,11 @@ fn node_lines(nodes: &BTreeMap<String, ChasmNode>) -> impl Iterator<Item = Line>
     })
 }
 
-fn base() -> DateTime<Utc> {
+pub(crate) fn base() -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000, 0).unwrap()
 }
 
-fn seconds(seconds: i64) -> DateTime<Utc> {
+pub(crate) fn seconds(seconds: i64) -> DateTime<Utc> {
     base() + TimeDelta::seconds(seconds)
 }
 
@@ -943,14 +946,19 @@ fn scenario(skip: bool, clean: Clean) -> Vec<Step> {
 #[test]
 #[ignore = "needs the Go tree fixture from evals/chasm"]
 fn go_transactions() {
-    let path = std::env::var("CHASM_IDS").unwrap() + ".live-tree";
-    let go = parse(&std::fs::read_to_string(path).unwrap());
     let mut rust = Vec::new();
     for skip in [false, true] {
         for clean in [Clean::Never, Clean::Skip, Clean::Verify] {
             rust.extend(scenario(skip, clean));
         }
     }
+    compare(&rust, ".live-tree");
+}
+
+/// Compares steps with those that a Go test recorded.
+pub(crate) fn compare(rust: &[Step], fixture: &str) {
+    let path = std::env::var("CHASM_IDS").unwrap() + fixture;
+    let go = parse(&std::fs::read_to_string(path).unwrap());
     let mut different = Vec::new();
     for (rust, go) in rust.iter().zip(&go) {
         assert_eq!(rust.name, go.name);

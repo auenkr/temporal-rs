@@ -3,14 +3,10 @@
 //! This has the state machine, its tasks and how callbacks are attached to other components. The
 //! delivery itself is not ported to the live tree yet, see `doc/memory/chasm.md`.
 
-use std::time::Duration as StdDuration;
-
-use chrono::{DateTime, Utc};
 use prost::Message;
 use prost_types::Timestamp;
 use temporal_common::backoff::RetryPolicy;
 use temporal_common::error::ServiceError;
-use temporal_common::go::Duration;
 use temporal_common::timestamp::to_proto_timestamp;
 use temporal_nexus::url::Url;
 use temporal_proto::temporal::api::common::v1::{self as common, callback as api};
@@ -29,6 +25,7 @@ use crate::registry::{ComponentType, Library};
 use crate::task::{
     PureTaskHandler, SideEffectTaskHandler, TaskAttributes, TaskHandler, TaskInvocation, TaskType,
 };
+use crate::transition;
 
 /// Rate limits and circuit breakers of the outbound queue are by this and the destination.
 pub const INVOCATION_TASK_GROUP: &str = "callback.invoke";
@@ -91,16 +88,6 @@ pub fn destination(callback: Option<&pb::Callback>) -> Result<String, ServiceErr
     }
 }
 
-fn expect_status(state: &CallbackState, expected: Status) -> Result<(), ServiceError> {
-    if state.status() == expected {
-        return Ok(());
-    }
-    Err(ServiceError::failed_precondition(format!(
-        "invalid transition from {:?}",
-        state.status()
-    )))
-}
-
 fn invoke(ctx: &mut MutableContext<'_>, this: Handle<Callback>) -> Result<(), ServiceError> {
     let state = ctx.data_mut(this)?;
     let destination = destination(state.callback.as_ref())?;
@@ -115,14 +102,14 @@ fn invoke(ctx: &mut MutableContext<'_>, this: Handle<Callback>) -> Result<(), Se
 
 /// `TransitionScheduled`: the execution closed.
 pub fn schedule(ctx: &mut MutableContext<'_>, this: Handle<Callback>) -> Result<(), ServiceError> {
-    expect_status(ctx.data_mut(this)?, Status::Standby)?;
+    transition::check(ctx.data_mut(this)?.status(), &[Status::Standby])?;
     invoke(ctx, this)
 }
 
 /// `TransitionRescheduled`: the callback waited long enough after a failed attempt.
 fn reschedule(ctx: &mut MutableContext<'_>, this: Handle<Callback>) -> Result<(), ServiceError> {
     let state = ctx.data_mut(this)?;
-    expect_status(state, Status::BackingOff)?;
+    transition::check(state.status(), &[Status::BackingOff])?;
     state.next_attempt_schedule_time = None;
     invoke(ctx, this)
 }
@@ -158,7 +145,7 @@ pub fn save_result(
 ) -> Result<(), ServiceError> {
     let now = ctx.now();
     let state = ctx.data_mut(this)?;
-    expect_status(state, Status::Scheduled)?;
+    transition::check(state.status(), &[Status::Scheduled])?;
     state.attempt += 1;
     state.last_attempt_complete_time = Some(to_proto_timestamp(now));
     let message = match outcome {
@@ -175,21 +162,11 @@ pub fn save_result(
         Outcome::AttemptFailed(message) => message,
     };
     let attempt = state.attempt;
-    // Retries are not limited by time.
-    let next = u32::try_from(attempt)
-        .ok()
-        .and_then(|attempts| retry_policy.next_delay(Duration(0), attempts, &message))
-        .and_then(|delay| add(now, delay))
-        .ok_or_else(|| ServiceError::internal("invalid callback retry interval"))?;
+    let next = transition::next_attempt(now, attempt, retry_policy, &message)?;
     state.next_attempt_schedule_time = Some(to_proto_timestamp(next));
     state.last_attempt_failure = Some(failure(message, false));
     state.set_status(Status::BackingOff);
     ctx.add_task::<Backoff>(this, TaskAttributes::at(next), BackoffTask { attempt })
-}
-
-fn add(time: DateTime<Utc>, delay: Duration) -> Option<DateTime<Utc>> {
-    let delay = StdDuration::from_nanos(u64::try_from(delay.0).ok()?);
-    time.checked_add_signed(chrono::TimeDelta::from_std(delay).ok()?)
 }
 
 /// Delivers a callback. The attempt in the task is the number of earlier attempts.

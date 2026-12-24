@@ -54,6 +54,8 @@ impl Library {
     }
 }
 
+type PrincipalsEnabled = Box<dyn Fn(&Namespace) -> bool + Send + Sync>;
+
 type Shared = Box<dyn Any + Send + Sync>;
 
 /// A type of components for [`Library::component`].
@@ -65,7 +67,7 @@ pub struct ComponentType {
     rust_type: TypeId,
     pub(crate) fields: &'static [&'static str],
     pub(crate) detached: bool,
-    pub(crate) record_principals: Option<fn(&Namespace) -> bool>,
+    pub(crate) record_principals: Option<PrincipalsEnabled>,
     /// `&'static T` by the type of `T`.
     implementations: HashMap<TypeId, Shared>,
     pub(crate) functions: Functions,
@@ -121,8 +123,11 @@ impl ComponentType {
     }
 
     /// Records who started and closed an execution with this root component.
-    pub fn record_principals(mut self, enabled: fn(&Namespace) -> bool) -> Self {
-        self.record_principals = Some(enabled);
+    pub fn record_principals(
+        mut self,
+        enabled: impl Fn(&Namespace) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.record_principals = Some(Box::new(enabled));
         self
     }
 
