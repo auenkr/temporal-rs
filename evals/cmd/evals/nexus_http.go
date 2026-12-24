@@ -183,39 +183,46 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status != 200 || results[3].Status != 404 {
 		return nil, fmt.Errorf("Nexus callback statuses %+v", results)
 	}
+	if err := c.verify(ctx, wf, ns); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+func (c httpCompletion) verify(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string) error {
 	history, err := wf.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: c.run.GetID(), RunId: c.run.GetRunID()},
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	count := 0
 	for _, event := range history.GetHistory().GetEvents() {
 		if attrs := event.GetNexusOperationFailedEventAttributes(); attrs != nil {
 			count++
 			if c.state != "failed" || attrs.Failure.GetCause().GetMessage() != "operation failed" {
-				return nil, fmt.Errorf("unexpected failure: %v", attrs)
+				return fmt.Errorf("unexpected failure: %v", attrs)
 			}
 		}
 		if attrs := event.GetNexusOperationCanceledEventAttributes(); attrs != nil {
 			count++
 			cause := attrs.Failure.GetCause()
 			if c.state != "canceled" || cause.GetMessage() != "operation canceled" || cause.GetCanceledFailureInfo() == nil {
-				return nil, fmt.Errorf("unexpected cancellation: %v", attrs)
+				return fmt.Errorf("unexpected cancellation: %v", attrs)
 			}
 		}
 		if attrs := event.GetNexusOperationCompletedEventAttributes(); attrs != nil {
 			count++
 			want := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"delivered"`)}
 			if c.state != "succeeded" || !proto.Equal(attrs.Result, want) {
-				return nil, fmt.Errorf("unexpected HTTP completion payload %v", attrs.Result)
+				return fmt.Errorf("unexpected HTTP completion payload %v", attrs.Result)
 			}
 		}
 	}
 	if count != 1 {
-		return nil, fmt.Errorf("expected exactly one Nexus completion, got %d", count)
+		return fmt.Errorf("expected exactly one Nexus completion, got %d", count)
 	}
-	return results, nil
+	return nil
 }
 
 // Issue both tokens with Go and keep the databases and workflow runs intact
@@ -241,8 +248,18 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 	if err != nil {
 		return err
 	}
-	if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+	standalone, err := prepareStandaloneHTTP(ctx, ns)
+	if err != nil {
 		return err
+	}
+	if err := standalone.complete(ctx, ns, 0); err != nil {
+		return fmt.Errorf("Go standalone: %w", err)
+	}
+	swapHistory := os.Getenv("KEEP_GO_HISTORY") != "true"
+	if swapHistory {
+		if err := c.SwapHistory(ctx, cluster.Rust); err != nil {
+			return err
+		}
 	}
 	if err := c.SwapNamespaceFrontend(ctx, cluster.Rust); err != nil {
 		return err
@@ -271,6 +288,24 @@ func nexusHistorySwap(ctx context.Context, c *cluster.Cluster) error {
 			return fmt.Errorf("HTTP completion %d Go %+v Rust %+v", i, want[i], got[i])
 		}
 	}
-	fmt.Println("Rust Frontend and History completed the Go-issued callback exactly once")
+	if err := standalone.complete(ctx, ns, 1); err != nil {
+		return fmt.Errorf("Rust standalone: %w", err)
+	}
+	if err := c.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+		return err
+	}
+	// Reload from storage even when Go handled both sets of History calls.
+	if err := c.SwapHistory(ctx, cluster.Go); err != nil {
+		return err
+	}
+	for _, op := range pending {
+		if err := op.verify(ctx, wf, ns); err != nil {
+			return fmt.Errorf("Go reread of %s: %w", op.state, err)
+		}
+	}
+	if err := standalone.verify(ctx, wf, ns); err != nil {
+		return err
+	}
+	fmt.Printf("Go reloaded all workflow and standalone outcomes after HTTP callbacks, Rust History=%v\n", swapHistory)
 	return nil
 }
