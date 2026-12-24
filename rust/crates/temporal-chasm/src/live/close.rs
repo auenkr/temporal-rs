@@ -295,7 +295,9 @@ impl Tree {
                 State::Clean => continue,
                 State::Dirty => {}
                 State::Structure => {
-                    return Err(internal("the structure of a CHASM node is not synchronized"));
+                    return Err(internal(
+                        "the structure of a CHASM node is not synchronized",
+                    ));
                 }
             }
             node.state = State::Clean;

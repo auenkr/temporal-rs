@@ -153,12 +153,10 @@ impl Tree {
         }
 
         self.touch_component(id)?;
-        let result = task_type.handler.execute(
-            &mut MutableContext::new(self, &env),
-            id,
-            attributes,
-            task,
-        );
+        let result =
+            task_type
+                .handler
+                .execute(&mut MutableContext::new(self, &env), id, attributes, task);
         let archetype = registry.component_type(self.archetype_id());
         let archetype = archetype.map_or("", |archetype| &archetype.fqn);
         let tags = [
@@ -225,7 +223,10 @@ impl Tree {
                 continue;
             };
             let tasks = component.pure_tasks.iter();
-            let tasks: Vec<_> = tasks.take_while(|task| is_due(task, time)).cloned().collect();
+            let tasks: Vec<_> = tasks
+                .take_while(|task| is_due(task, time))
+                .cloned()
+                .collect();
             if !tasks.is_empty() {
                 due.push((id, tasks));
             }
@@ -434,7 +435,11 @@ impl Tree {
             let Some(component) = node.component_mut() else {
                 continue;
             };
-            for task in component.side_effect_tasks.iter().chain(&component.pure_tasks) {
+            for task in component
+                .side_effect_tasks
+                .iter()
+                .chain(&component.pure_tasks)
+            {
                 let task_type = registry.task_type(task.type_id);
                 if task_type.is_some_and(|task_type| task_type.count_threshold.is_some()) {
                     *counts.entry(task.type_id).or_insert(0i64) += 1;

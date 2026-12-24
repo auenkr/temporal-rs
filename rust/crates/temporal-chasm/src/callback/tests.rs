@@ -218,8 +218,14 @@ fn callbacks_are_retried_until_they_are_delivered() {
     let state = test.state("request-0");
     assert_eq!(state.status(), Status::BackingOff);
     assert_eq!(state.attempt, 1);
-    assert_eq!(state.last_attempt_failure, Some(failure("test".into(), false)));
-    assert_eq!(state.last_attempt_complete_time, Some(to_proto_timestamp(now)));
+    assert_eq!(
+        state.last_attempt_failure,
+        Some(failure("test".into(), false))
+    );
+    assert_eq!(
+        state.last_attempt_complete_time,
+        Some(to_proto_timestamp(now))
+    );
     let next = from_proto_timestamp(state.next_attempt_schedule_time.as_ref());
     let delay = (next - now).num_milliseconds();
     assert!((800..=1000).contains(&delay), "{delay}");
@@ -245,7 +251,10 @@ fn callbacks_are_retried_until_they_are_delivered() {
     assert_eq!(state.last_attempt_failure, None);
     let state = test.state("request-1");
     assert_eq!(state.status(), Status::Failed);
-    assert_eq!(state.last_attempt_failure, Some(failure("failed".into(), true)));
+    assert_eq!(
+        state.last_attempt_failure,
+        Some(failure("failed".into(), true))
+    );
 
     let error = test.save("request-0", Outcome::Succeeded).unwrap_err();
     assert_eq!(error.message(), "invalid transition from Succeeded");

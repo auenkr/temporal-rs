@@ -100,7 +100,10 @@ pub trait Component: Sized + 'static {
     /// changes, as in Go after a field was removed from the struct.
     const FIELDS: &'static [&'static str] = &[];
 
-    fn lifecycle_state(ctx: &Context<'_>, this: Handle<Self>) -> Result<LifecycleState, ServiceError>;
+    fn lifecycle_state(
+        ctx: &Context<'_>,
+        this: Handle<Self>,
+    ) -> Result<LifecycleState, ServiceError>;
 
     /// For root components: `None` if the archetype has no search attributes of its own.
     fn search_attributes(

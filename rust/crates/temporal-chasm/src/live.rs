@@ -363,12 +363,7 @@ impl Tree {
             .ok_or_else(|| internal("expect chasm node to have ComponentAttributes"))?;
         self.registry
             .component_type(component.type_id)
-            .ok_or_else(|| {
-                internal(format!(
-                    "unknown component type ID: {}",
-                    component.type_id
-                ))
-            })
+            .ok_or_else(|| internal(format!("unknown component type ID: {}", component.type_id)))
     }
 
     /// Checks the type of a component.
@@ -851,11 +846,7 @@ impl Tree {
         let root = self.component_type(NodeId::ROOT)?;
         let archetype = root.fqn.clone();
         let terminate = root.functions.terminate;
-        terminate(
-            &mut MutableContext::new(self, &env),
-            NodeId::ROOT,
-            request,
-        )?;
+        terminate(&mut MutableContext::new(self, &env), NodeId::ROOT, request)?;
         self.terminated = true;
         defs::EXECUTION_FORCE_TERMINATIONS
             .with(backend.metrics())
@@ -940,9 +931,7 @@ impl Tree {
             .nodes
             .get(&NodeId::ROOT)
             .is_some_and(|root| root.lineage_dirty);
-        root_dirty
-            || !self.transaction.updated.is_empty()
-            || !self.transaction.deleted.is_empty()
+        root_dirty || !self.transaction.updated.is_empty() || !self.transaction.deleted.is_empty()
     }
 
     /// The persisted nodes that changed after a transition, or all of them. Call this only between

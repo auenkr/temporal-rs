@@ -15,9 +15,7 @@ use crate::context::{Context, MutableContext};
 use crate::live::AnyValue;
 use crate::search_attribute::SearchAttribute;
 use crate::task::{TaskHandler, TaskType};
-use crate::type_id::{
-    callback_component_id, fully_qualified_name, generate_type_id,
-};
+use crate::type_id::{callback_component_id, fully_qualified_name, generate_type_id};
 
 #[derive(Default)]
 pub struct Registry {
@@ -255,10 +253,7 @@ impl Registry {
             .get(&TypeId::of::<H>())
             .and_then(|id| self.task_types.get(id))
             .ok_or_else(|| {
-                ServiceError::internal(format!(
-                    "task type is not registered: {}",
-                    type_name::<H>()
-                ))
+                ServiceError::internal(format!("task type is not registered: {}", type_name::<H>()))
             })
     }
 }

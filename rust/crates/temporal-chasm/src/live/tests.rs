@@ -7,7 +7,9 @@ use temporal_common::metrics::Handler;
 use temporal_common::timestamp::from_proto_timestamp;
 use temporal_namespace::Namespace;
 use temporal_proto::temporal::api::common::v1::{Payload, Principal};
-use temporal_proto::temporal::api::enums::v1::{IndexedValueType, WorkflowExecutionStatus as Status};
+use temporal_proto::temporal::api::enums::v1::{
+    IndexedValueType, WorkflowExecutionStatus as Status,
+};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as ExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmNode as ProtoNode, ChasmTaskInfo, WorkflowExecutionInfo, WorkflowExecutionState as Data,
@@ -1113,12 +1115,11 @@ fn snapshots_replace_the_tree() {
     let mut source = Execution::create(false, base());
     source.close();
     let nodes = source.tree.snapshot(None);
-    let mut target =
-        Execution {
-            tree: Tree::load(registry(), &source.backend, nodes.clone()).unwrap(),
-            backend: Backend::new(false),
-            active: false,
-        };
+    let mut target = Execution {
+        tree: Tree::load(registry(), &source.backend, nodes.clone()).unwrap(),
+        backend: Backend::new(false),
+        active: false,
+    };
     source.sub1(|ctx, this| {
         ctx.remove_component(this, SUB_COMPONENT11)?;
         ctx.set_component(this, SUB_COMPONENT11_2, named("new"))

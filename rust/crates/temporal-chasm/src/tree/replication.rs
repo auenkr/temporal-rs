@@ -39,7 +39,11 @@ pub(crate) fn pure_order(a: &Task, b: &Task) -> Ordering {
         .then_with(|| task_order(a, b))
 }
 
-pub(crate) fn carry_over(mut source: &[Task], target: &mut [Task], order: fn(&Task, &Task) -> Ordering) {
+pub(crate) fn carry_over(
+    mut source: &[Task],
+    target: &mut [Task],
+    order: fn(&Task, &Task) -> Ordering,
+) {
     for task in target {
         task.physical_task_status = 0;
         while let Some((local, rest)) = source.split_first() {

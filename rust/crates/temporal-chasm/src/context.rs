@@ -483,8 +483,7 @@ impl<'a> MutableContext<'a> {
         map: ComponentMap<K, C>,
         key: &K,
     ) -> Result<(), ServiceError> {
-        self.tree
-            .remove_item(parent.id, map.name(), &key.to_name())
+        self.tree.remove_item(parent.id, map.name(), &key.to_name())
     }
 
     pub fn remove_data_item<P: Component, K: MapKey, T>(
@@ -493,8 +492,7 @@ impl<'a> MutableContext<'a> {
         map: DataMap<K, T>,
         key: &K,
     ) -> Result<(), ServiceError> {
-        self.tree
-            .remove_item(parent.id, map.name(), &key.to_name())
+        self.tree.remove_item(parent.id, map.name(), &key.to_name())
     }
 
     /// Adds a task of the type that `H` handles. An immediate pure task runs when the transaction is

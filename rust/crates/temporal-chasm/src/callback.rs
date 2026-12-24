@@ -139,10 +139,12 @@ pub enum Outcome {
 fn failure(message: String, non_retryable: bool) -> Failure {
     Failure {
         message,
-        failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
-            non_retryable,
-            ..Default::default()
-        })),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(
+            ApplicationFailureInfo {
+                non_retryable,
+                ..Default::default()
+            },
+        )),
         ..Default::default()
     }
 }
@@ -354,9 +356,7 @@ pub fn has_callbacks_for_request<H: Holder>(
     request_id: &str,
 ) -> Result<bool, ServiceError> {
     let first = completion_callback_id(request_id, 0);
-    Ok(ctx
-        .item(holder, H::COMPLETION_CALLBACKS, &first)?
-        .is_some())
+    Ok(ctx.item(holder, H::COMPLETION_CALLBACKS, &first)?.is_some())
 }
 
 /// How many callbacks an execution has and how large they are.

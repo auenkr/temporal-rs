@@ -14,9 +14,7 @@ use temporal_searchattribute::sadefs;
 use crate::component::{Component, ComponentField, DataField, Handle, LifecycleState};
 use crate::context::{Context, MutableContext};
 use crate::registry::{ComponentType, Library};
-use crate::task::{
-    SideEffectTaskHandler, TaskAttributes, TaskHandler, TaskInvocation, TaskType,
-};
+use crate::task::{SideEffectTaskHandler, TaskAttributes, TaskHandler, TaskInvocation, TaskType};
 use crate::type_id::generate_type_id;
 
 pub type Fields = BTreeMap<String, Payload>;
@@ -130,7 +128,9 @@ pub fn search_attributes(
     this: Handle<Visibility>,
 ) -> Result<Fields, ServiceError> {
     let data = ctx.data_field(this, SEARCH_ATTRIBUTES)?;
-    Ok(data.map(|data| data.indexed_fields.clone()).unwrap_or_default())
+    Ok(data
+        .map(|data| data.indexed_fields.clone())
+        .unwrap_or_default())
 }
 
 pub fn memo(ctx: &Context<'_>, this: Handle<Visibility>) -> Result<Fields, ServiceError> {
