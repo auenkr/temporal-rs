@@ -59,7 +59,7 @@ impl Settings {
         }
     }
 
-    fn check_filters(&self, namespace: &str) -> Result<(), ServiceError> {
+    pub(super) fn check_filters(&self, namespace: &str) -> Result<(), ServiceError> {
         if self.disallow_filters.value(namespace) {
             return Err(errors::list_not_allowed());
         }
@@ -108,7 +108,7 @@ fn with_status(operator: &str, status: i32) -> String {
 }
 
 impl WorkflowHandler {
-    async fn list(
+    pub(super) async fn list(
         &self,
         namespace: String,
         namespace_id: String,

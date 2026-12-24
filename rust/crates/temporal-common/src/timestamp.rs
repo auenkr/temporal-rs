@@ -48,6 +48,54 @@ pub fn to_proto_timestamp(t: DateTime<Utc>) -> prost_types::Timestamp {
     }
 }
 
+/// The compact text format of messages with seconds and nanos.
+fn seconds_and_nanos(seconds: i64, nanos: i32) -> String {
+    let mut fields = Vec::new();
+    if seconds != 0 {
+        fields.push(format!("seconds:{seconds}"));
+    }
+    if nanos != 0 {
+        fields.push(format!("nanos:{nanos}"));
+    }
+    fields.join(" ")
+}
+
+/// `CheckValid` of protobuf-go, which changes the kind of its spaces from build to build.
+pub fn check_duration(d: &prost_types::Duration) -> Result<(), String> {
+    /// Of 10000 years.
+    const MAX_SECONDS: i64 = 315_576_000_000;
+    let problem = if d.seconds < -MAX_SECONDS {
+        "exceeds -10000 years"
+    } else if d.seconds > MAX_SECONDS {
+        "exceeds +10000 years"
+    } else if !(-999_999_999..=999_999_999).contains(&d.nanos) {
+        "has out-of-range nanos"
+    } else if d.seconds > 0 && d.nanos < 0 || d.seconds < 0 && d.nanos > 0 {
+        "has seconds and nanos with different signs"
+    } else {
+        return Ok(());
+    };
+    let text = seconds_and_nanos(d.seconds, d.nanos);
+    Err(format!("proto: duration ({text}) {problem}"))
+}
+
+/// Like [`check_duration`].
+pub fn check_timestamp(t: &prost_types::Timestamp) -> Result<(), String> {
+    const MIN_SECONDS: i64 = -62_135_596_800;
+    const MAX_SECONDS: i64 = 253_402_300_799;
+    let problem = if t.seconds < MIN_SECONDS {
+        "before 0001-01-01"
+    } else if t.seconds > MAX_SECONDS {
+        "after 9999-12-31"
+    } else if !(0..=999_999_999).contains(&t.nanos) {
+        "has out-of-range nanos"
+    } else {
+        return Ok(());
+    };
+    let text = seconds_and_nanos(t.seconds, t.nanos);
+    Err(format!("proto: timestamp ({text}) {problem}"))
+}
+
 /// Rejects negative durations and lowers those above 100 years.
 pub fn validate_and_cap(d: Option<&mut prost_types::Duration>) -> Result<(), &'static str> {
     let Some(d) = d else {
@@ -118,6 +166,45 @@ mod tests {
         assert!(validate_and_cap(Some(&mut negative)).is_err());
         let time = DateTime::from_timestamp(-1, 5).unwrap();
         assert_eq!(from_proto_timestamp(Some(&to_proto_timestamp(time))), time);
+    }
+
+    #[test]
+    fn valid_messages() {
+        let duration = |seconds, nanos| check_duration(&prost_types::Duration { seconds, nanos });
+        assert_eq!(duration(315_576_000_000, 999_999_999), Ok(()));
+        assert_eq!(duration(-1, -1), Ok(()));
+        assert_eq!(
+            duration(315_576_000_001, 0).unwrap_err(),
+            "proto: duration (seconds:315576000001) exceeds +10000 years"
+        );
+        assert_eq!(
+            duration(-315_576_000_001, 0).unwrap_err(),
+            "proto: duration (seconds:-315576000001) exceeds -10000 years"
+        );
+        assert_eq!(
+            duration(0, 1_000_000_000).unwrap_err(),
+            "proto: duration (nanos:1000000000) has out-of-range nanos"
+        );
+        assert_eq!(
+            duration(1, -1).unwrap_err(),
+            "proto: duration (seconds:1 nanos:-1) has seconds and nanos with different signs"
+        );
+        let timestamp =
+            |seconds, nanos| check_timestamp(&prost_types::Timestamp { seconds, nanos });
+        assert_eq!(timestamp(-62_135_596_800, 0), Ok(()));
+        assert_eq!(timestamp(253_402_300_799, 999_999_999), Ok(()));
+        assert_eq!(
+            timestamp(-62_135_596_801, 0).unwrap_err(),
+            "proto: timestamp (seconds:-62135596801) before 0001-01-01"
+        );
+        assert_eq!(
+            timestamp(253_402_300_800, 0).unwrap_err(),
+            "proto: timestamp (seconds:253402300800) after 9999-12-31"
+        );
+        assert_eq!(
+            timestamp(0, -1).unwrap_err(),
+            "proto: timestamp (nanos:-1) has out-of-range nanos"
+        );
     }
 
     #[test]

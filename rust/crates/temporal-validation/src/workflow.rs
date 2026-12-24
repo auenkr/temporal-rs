@@ -109,6 +109,18 @@ impl RequestValidator {
         Ok(attributes)
     }
 
+    /// Checks search attributes that keep their aliases. Their size is not limited.
+    pub async fn validate_aliased_search_attributes(
+        &self,
+        attributes: Option<SearchAttributes>,
+        namespace: &str,
+    ) -> Result<(), ServiceError> {
+        let attributes = unalias_fields(&*self.mappers, attributes, namespace).await?;
+        self.search_attributes
+            .validate(attributes.as_ref(), namespace)
+            .await
+    }
+
     /// Checks the request and fills in defaults.
     pub async fn validate_signal_with_start(
         &self,

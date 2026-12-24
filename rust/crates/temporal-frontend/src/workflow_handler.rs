@@ -10,14 +10,17 @@ mod standalone_nexus;
 use temporal_proto::temporal::server::chasm::lib::{
     activity::proto::v1::activity_service_server::ActivityService,
     nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
+    scheduler::proto::v1::scheduler_service_server::SchedulerService,
 };
 mod build_ids;
+mod deployments;
 mod executions;
 mod histories;
 mod namespaces;
 mod polls;
 mod queries;
 mod reachability;
+mod schedules;
 mod start;
 mod task_queues;
 mod tasks;
@@ -46,6 +49,7 @@ use temporal_dynamicconfig::{
 };
 use temporal_namespace::Registry;
 use temporal_nexus::endpoint_registry::EndpointRegistry;
+use temporal_persistence_visibility::query::ChasmMapper;
 use temporal_proto::temporal::{
     api::{common::v1::WorkflowExecution, workflowservice::v1::*},
     server::{
@@ -114,6 +118,9 @@ pub struct Services {
 pub struct WorkflowHandler {
     activity_client: Option<Arc<dyn ActivityService>>,
     nexus_client: Option<Arc<dyn NexusOperationService>>,
+    scheduler_client: Option<Arc<dyn SchedulerService>>,
+    /// The search attributes of the scheduler.
+    scheduler_fields: Option<Arc<dyn ChasmMapper>>,
     endpoint_registry: Option<Arc<EndpointRegistry>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     registry: Arc<Registry>,
@@ -130,6 +137,7 @@ pub struct WorkflowHandler {
     nexus_operations: standalone_nexus::Settings,
     build_ids: build_ids::Settings,
     reachability: reachability::Settings,
+    schedules: schedules::Settings,
     visibility: visibility::Settings,
     task_queues: task_queues::Settings,
     workers: workers::Settings,
@@ -230,6 +238,8 @@ impl WorkflowHandler {
         Self {
             activity_client: None,
             nexus_client: None,
+            scheduler_client: None,
+            scheduler_fields: None,
             endpoint_registry: None,
             nexus_operations: standalone_nexus::Settings::new(config, metrics.clone()),
             namespaces: None,
@@ -250,6 +260,7 @@ impl WorkflowHandler {
             activities: standalone_activities::Settings::new(config),
             build_ids: build_ids::Settings::new(config),
             reachability: reachability::Settings::new(config),
+            schedules: schedules::Settings::new(config),
             visibility: visibility::Settings::new(config),
             task_queues: task_queues::Settings::new(config),
             workers: workers::Settings::new(config),
@@ -381,6 +392,19 @@ macro_rules! handlers {
 }
 
 handlers! {
+    count_schedules: CountSchedulesRequest => CountSchedulesResponse,
+    create_schedule: CreateScheduleRequest => CreateScheduleResponse,
+    delete_schedule: DeleteScheduleRequest => DeleteScheduleResponse,
+    describe_deployment: DescribeDeploymentRequest => DescribeDeploymentResponse,
+    describe_schedule: DescribeScheduleRequest => DescribeScheduleResponse,
+    get_current_deployment: GetCurrentDeploymentRequest => GetCurrentDeploymentResponse,
+    get_deployment_reachability: GetDeploymentReachabilityRequest => GetDeploymentReachabilityResponse,
+    list_deployments: ListDeploymentsRequest => ListDeploymentsResponse,
+    list_schedule_matching_times: ListScheduleMatchingTimesRequest => ListScheduleMatchingTimesResponse,
+    list_schedules: ListSchedulesRequest => ListSchedulesResponse,
+    patch_schedule: PatchScheduleRequest => PatchScheduleResponse,
+    set_current_deployment: SetCurrentDeploymentRequest => SetCurrentDeploymentResponse,
+    update_schedule: UpdateScheduleRequest => UpdateScheduleResponse,
     start_activity_execution: StartActivityExecutionRequest => StartActivityExecutionResponse,
     describe_activity_execution: DescribeActivityExecutionRequest => DescribeActivityExecutionResponse,
     poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,

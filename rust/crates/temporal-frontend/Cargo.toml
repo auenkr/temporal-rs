@@ -21,12 +21,16 @@ temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-nexus = { path = "../temporal-nexus" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }
 temporal-persistence-visibility-manager = { path = "../temporal-persistence-visibility-manager" }
 temporal-proto = { workspace = true }
+temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
 temporal-validation = { path = "../temporal-validation" }
+temporal-worker = { path = "../temporal-worker" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
+temporal-workflow = { path = "../temporal-workflow" }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
