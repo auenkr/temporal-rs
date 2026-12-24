@@ -109,7 +109,7 @@ impl NamespaceRuntime for Runtime {
         components: Vec<&'static str>,
         plan: WorkerPlan,
         stop: CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), RuntimeError> {
         assert_eq!(ns.id(), "id");
         assert_eq!(components, ["deployment"]);
         assert_eq!(plan.options.identity, "temporal-system@node@test");

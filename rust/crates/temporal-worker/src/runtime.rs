@@ -24,8 +24,17 @@ use crate::per_namespace::{Allocation, AllocationError, WorkerPlan, eligible};
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug)]
+pub enum RuntimeError {
+    /// A failure before the worker began polling.
+    Start(String),
+    /// A namespace can reach the worker registry before it reaches the frontend.
+    NamespaceNotFound(String),
+    /// Invalid arguments and unsupported client versions require a fresh configuration.
+    Fatal(String),
+}
+
 /// The SDK boundary. Registration, polling, draining and cleanup all belong to one invocation.
-/// Returning before cancellation is a fatal worker error and schedules another attempt.
 #[async_trait]
 pub trait NamespaceRuntime: Send + Sync + 'static {
     /// Stable component names in registration order.
@@ -37,7 +46,7 @@ pub trait NamespaceRuntime: Send + Sync + 'static {
         components: Vec<&'static str>,
         plan: WorkerPlan,
         stop: CancellationToken,
-    ) -> Result<(), String>;
+    ) -> Result<(), RuntimeError>;
 }
 
 pub struct NamespaceManager {
@@ -74,7 +83,7 @@ struct Slot {
 type Active = (
     Desired,
     CancellationToken,
-    tokio::task::JoinHandle<Result<(), String>>,
+    tokio::task::JoinHandle<Result<(), RuntimeError>>,
 );
 
 impl NamespaceManager {
@@ -174,6 +183,7 @@ impl NamespaceManager {
         let mut subscriptions = None;
         let mut subscribed_name = String::new();
         let mut active: Option<Active> = None;
+        let mut reserved = false;
         while let Some(ns) = self.registry.cached(Lookup::Id(id)) {
             if stop.is_cancelled() {
                 break;
@@ -189,34 +199,42 @@ impl NamespaceManager {
             let mut failed = None;
             match self.desired(&ns) {
                 Err(error) => failed = Some(error.to_string()),
-                Ok(desired) if active.as_ref().map(|a| &a.0) != desired.as_ref() => {
+                Ok(None) => {
+                    reserved = false;
+                    retry.reset();
                     if let Some((_, token, worker)) = active.take() {
                         token.cancel();
                         let _ = worker.await;
                     }
-                    if let Some(next) = desired {
+                }
+                Ok(Some(next)) if active.as_ref().map(|a| &a.0) != Some(&next) => {
+                    // Go reserves once per ownership period. A failed start must not spend
+                    // another token, and a changed plan must not stop polling while waiting.
+                    if !reserved {
+                        tokio::select! {
+                            () = stop.cancelled() => break,
+                            () = signal.notified() => continue,
+                            result = limiter.wait_n(1, None) => {
+                                match result {
+                                    Ok(()) => reserved = true,
+                                    Err(error) => failed = Some(error.to_string()),
+                                }
+                            }
+                        }
+                    }
+                    if reserved {
+                        if let Some((_, token, worker)) = active.take() {
+                            token.cancel();
+                            let _ = worker.await;
+                        }
                         let token = stop.child_token();
                         let runtime = self.runtime.clone();
                         let started = next.clone();
                         let child = token.clone();
-                        let limiter_wait = limiter.wait_n(1, None);
-                        tokio::select! {
-                            () = stop.cancelled() => break,
-                            () = signal.notified() => continue,
-                            result = limiter_wait => {
-                                if let Err(error) = result {
-                                    failed = Some(error.to_string());
-                                }
-                            }
-                        }
-                        if failed.is_none() {
-                            let task = tokio::spawn(async move {
-                                runtime
-                                    .run(ns, started.components, started.plan, child)
-                                    .await
-                            });
-                            active = Some((next, token, task));
-                        }
+                        let task = tokio::spawn(async move {
+                            runtime.run(ns, started.components, started.plan, child).await
+                        });
+                        active = Some((next, token, task));
                     }
                 }
                 Ok(_) => {}
@@ -239,7 +257,11 @@ impl NamespaceManager {
                     result = worker => {
                         active = None;
                         tracing::warn!(namespace_id = id, ?result, "Namespace worker exited");
-                        if let Some(delay) = retry.next_delay(&result) {
+                        let delay = match &result {
+                            Ok(Err(RuntimeError::Start(_) | RuntimeError::NamespaceNotFound(_))) => retry.next_delay(&result),
+                            _ => None,
+                        };
+                        if let Some(delay) = delay {
                             tokio::select! {
                                 () = stop.cancelled() => break,
                                 () = signal.notified() => {}
