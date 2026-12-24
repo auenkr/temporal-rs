@@ -964,8 +964,7 @@ and the unchanged current run after Go takeover in all eight combinations.
 The separate reset_refreshes_name_only_transfers_with_the_resolved_namespace
 test checks the target IDs of pending transfers after passive close.
 
-Remaining gaps include Matching checks for pinned or targeted overrides, time
-skipping and CHASM update callbacks.
+Remaining gaps include time skipping and CHASM update callbacks.
 The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
@@ -1118,3 +1117,21 @@ runs passed on that exact merge: callback_handoff 51595137451, callback_retry
 reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
 suite timing note in chasm.md. The additional RPCs and search upsert command
 stay on wip/m6-live-followup for separate integration.
+
+### Reset version override membership
+
+Go resetworkflow/api.go checks each operation against the base execution's normal
+workflow queue before acquiring the current run or forking. History owns the decision.
+Matching owns the queue's deployment data. ResetVersions uses the existing worker
+versioning checker, including the GetTaskQueueUserData fallback for older Matching
+hosts. The host cache stores positive and negative answers for at least one second
+(history/fx.go). A v0.30 deployment bypasses membership, while a v0.31 pinned string,
+a pinned override or a one-time target must be present. A missing version returns
+FailedPrecondition. After persistence, potentially inactive versions receive the
+best-effort reactivate-version signal with the same revision-based UUID as Go.
+
+The reset_overrides scenario registers an activity-only build and a draining workflow
+build through Matching. For both pinned and one-time overrides it checks the exact
+rejection and unchanged current run, then the accepted update event and persisted
+override after Go History takes over. It does not exercise delivery to a versioned
+worker, the independent running-workflow options RPC, or inactive-version reactivation.

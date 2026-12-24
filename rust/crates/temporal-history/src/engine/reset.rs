@@ -143,7 +143,11 @@ fn close_as_mutation(lease: &mut Lease) -> Result<Closed> {
 }
 
 /// Validate every operation before taking the current lease or forking history.
-fn post_reset_updates(
+async fn post_reset_updates(
+    versions: Option<&reset_versions::ResetVersions>,
+    namespace: &str,
+    queue: &str,
+    signals: &mut Vec<(String, i64)>,
     operations: Vec<PostResetOperation>,
 ) -> Result<Vec<(WorkflowExecutionOptions, prost_types::FieldMask)>> {
     let mut updates = Vec::with_capacity(operations.len());
@@ -151,7 +155,11 @@ fn post_reset_updates(
         let name = match operation.variant {
             Some(Variant::UpdateWorkflowOptions(update)) => {
                 let options = update.workflow_execution_options.unwrap_or_default();
-                workflow_options::validate(&options)?;
+                if let (Some(versions), Some(value)) = (versions, &options.versioning_override) {
+                    signals.extend(versions.validate(namespace, queue, value).await?);
+                } else {
+                    workflow_options::validate(&options)?;
+                }
                 updates.push((options, update.update_mask.unwrap_or_default()));
                 continue;
             }
@@ -245,7 +253,15 @@ impl WorkflowApi {
             ));
         }
         let excluded = excluded_types(&request);
-        let updates = post_reset_updates(request.post_reset_operations)?;
+        let mut signals = Vec::new();
+        let updates = post_reset_updates(
+            self.reset_versions.as_deref(),
+            &key.namespace_id,
+            &state.execution_info().task_queue,
+            &mut signals,
+            request.post_reset_operations,
+        )
+        .await?;
         let mut runs = self.lock_current(&shard, base, key).await?;
         if let Some(lease) = runs.current() {
             let execution = loaded(lease).execution_state();
@@ -302,6 +318,15 @@ impl WorkflowApi {
             );
         let run_id = reset.workflow.run_id.clone();
         Box::pin(self.reset(&shard, &namespace, runs, reset)).await?;
+        if let Some(versions) = &self.reset_versions
+            && keys::ENABLE_VERSION_REACTIVATION_SIGNALS
+                .get(&self.dynamic)
+                .get()
+        {
+            for (id, revision) in signals {
+                versions.reactivate(namespace.id(), name, id, revision);
+            }
+        }
         Ok(api::ResetWorkflowExecutionResponse { run_id })
     }
 
