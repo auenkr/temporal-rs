@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use temporal_common::backoff::Exponential;
 use temporal_common::go::Duration;
 use temporal_dynamicconfig::{Collection, Global, Namespace, Property, keys};
 
@@ -17,6 +18,8 @@ macro_rules! config {
             pub shard_count: i32,
             /// [`RANGE_SIZE_BITS`], except in tests.
             pub(super) range_size_bits: u32,
+            /// How a shard tries to take a range ID before it gives up.
+            pub(super) acquire_retry_policy: Exponential,
             $(pub $name: Property<$type, $scope>,)*
         }
 
@@ -25,6 +28,8 @@ macro_rules! config {
                 Self {
                     shard_count,
                     range_size_bits: RANGE_SIZE_BITS,
+                    acquire_retry_policy: Exponential::new(Duration::SECOND)
+                        .expiration(Duration::from_mins(5)),
                     $($name: keys::$key.get(collection),)*
                 }
             }
