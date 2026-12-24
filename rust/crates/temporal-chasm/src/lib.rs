@@ -3,6 +3,7 @@
 //! `doc/memory/chasm.md` describes the design and what is ported.
 
 pub mod backend;
+pub mod callback;
 pub mod component;
 pub mod component_ref;
 pub mod context;

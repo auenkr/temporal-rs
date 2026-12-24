@@ -8,7 +8,7 @@ mod close;
 mod replication;
 mod tasks;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use tasks::SideEffectTaskState;
 

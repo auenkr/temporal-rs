@@ -301,18 +301,45 @@ fn registry() -> Arc<Registry> {
     Arc::new(registry)
 }
 
-struct Backend {
-    state: Data,
+pub(crate) struct Backend {
+    pub state: Data,
     info: WorkflowExecutionInfo,
     namespace: Namespace,
     metrics: Handler,
-    now: DateTime<Utc>,
+    pub now: DateTime<Utc>,
     skip_persistence: bool,
     version: i64,
     transition: i64,
     committed: Option<VersionedTransition>,
     /// What the tree did since the last transaction.
-    calls: Vec<Line>,
+    pub calls: Vec<Line>,
+}
+
+impl Backend {
+    pub fn new(skip_persistence: bool) -> Self {
+        Self {
+            state: Default::default(),
+            info: Default::default(),
+            namespace: Namespace::default(),
+            metrics: Handler::noop(),
+            now: base(),
+            skip_persistence,
+            version: 1,
+            transition: 0,
+            committed: None,
+            calls: Vec::new(),
+        }
+    }
+
+    /// Call this after a transaction was closed. Returns what the tree did in it.
+    pub fn commit(&mut self) -> Vec<Line> {
+        self.transition += 1;
+        self.committed = Some(VersionedTransition {
+            namespace_failover_version: self.version,
+            transition_count: self.transition,
+        });
+        std::mem::take(&mut self.calls)
+    }
 }
 
 impl NodeBackend for Backend {
@@ -413,7 +440,7 @@ fn nanos(time: DateTime<Utc>) -> i64 {
 
 /// One effect of a transaction.
 #[derive(Clone, Debug, PartialEq)]
-enum Line {
+pub(crate) enum Line {
     Node(String, ProtoNode),
     Deleted(String),
     State(i32, i32),
@@ -537,24 +564,9 @@ struct Execution {
 }
 
 impl Execution {
-    fn backend(skip_persistence: bool) -> Backend {
-        Backend {
-            state: Default::default(),
-            info: Default::default(),
-            namespace: Namespace::default(),
-            metrics: Handler::noop(),
-            now: base(),
-            skip_persistence,
-            version: 1,
-            transition: 0,
-            committed: None,
-            calls: Vec::new(),
-        }
-    }
-
     /// Go's `testComponentTree` with visibility and tasks.
     fn create(skip_persistence: bool, now: DateTime<Utc>) -> Self {
-        let mut backend = Self::backend(skip_persistence);
+        let mut backend = Backend::new(skip_persistence);
         backend.now = now;
         let tree = Tree::create::<Root>(registry(), &backend, named("component-data")).unwrap();
         let mut execution = Self {
@@ -622,14 +634,8 @@ impl Execution {
     /// Returns the mutation and everything that the transaction did.
     fn close(&mut self) -> (Mutation, Vec<Line>) {
         let mutation = self.try_close().unwrap();
-        let backend = &mut self.backend;
-        backend.transition += 1;
-        backend.committed = Some(VersionedTransition {
-            namespace_failover_version: backend.version,
-            transition_count: backend.transition,
-        });
         assert!(!self.tree.is_dirty());
-        let mut lines = std::mem::take(&mut backend.calls);
+        let mut lines = self.backend.commit();
         lines.extend(node_lines(&mutation.updated));
         lines.extend(mutation.deleted.iter().cloned().map(Line::Deleted));
         sort(&mut lines);
@@ -681,7 +687,7 @@ impl Scenario {
         let (mutation, lines) = self.active.close();
         self.record(name, clean, lines);
 
-        let mut backend = Execution::backend(self.skip);
+        let mut backend = Backend::new(self.skip);
         let source = &self.active.backend;
         backend.now = self.now;
         backend.state = source.state.clone();
@@ -1110,7 +1116,7 @@ fn snapshots_replace_the_tree() {
     let mut target =
         Execution {
             tree: Tree::load(registry(), &source.backend, nodes.clone()).unwrap(),
-            backend: Execution::backend(false),
+            backend: Backend::new(false),
             active: false,
         };
     source.sub1(|ctx, this| {
