@@ -1,15 +1,18 @@
 //! Workflow locks and cached execution contexts. A cache belongs to one shard
 //! acquisition. Discard it when ownership changes, even for the same shard ID.
 
-use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use temporal_common::cache::{Lru, Options};
+use temporal_common::clock::{RealTimeSource, TimeSource};
+use crate::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+
 
 use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
 use temporal_common::metrics::Handler;
 use temporal_persistence::manager::execution::ExecutionManager;
 use temporal_persistence::types::{ArchetypeId, WorkflowKeyRequest};
-use tokio::time::Instant;
+
 
 use super::event_loader::EventLoader;
 use super::mutable_state::{MutableState, Namespace, Settings, Shard};
@@ -37,53 +40,44 @@ impl Drop for Context {
 struct Entry {
     lock: PrioritySemaphore,
     context: Mutex<Context>,
+    key_size: i64,
+    size: AtomicI64,
 }
 
-struct Slot {
-    touched: Instant,
-    entry: Arc<Entry>,
+type Identity = (ArchetypeId, WorkflowKey);
+type Entries = Lru<Identity, Arc<Entry>>;
+
+// Created before waiting for a permit so cancellation unpins even a waiter.
+struct Pin {
+    entries: Arc<Entries>,
+    key: Identity,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.entries.release(&self.key);
+    }
 }
 
 pub struct Cache {
     shard_id: i32,
-    capacity: usize,
-    ttl: Duration,
-    slots: Mutex<HashMap<(ArchetypeId, WorkflowKey), Slot>>,
+    entries: Arc<Entries>,
 }
 
 impl Cache {
-    pub fn new(shard_id: i32, capacity: usize, ttl: Duration) -> Self {
-        Self { shard_id, capacity, ttl, slots: Mutex::default() }
+    pub fn new(shard_id: i32, capacity: i64, ttl: Duration) -> Self {
+        Self::with_options(shard_id, capacity, ttl, false, Arc::new(RealTimeSource), Handler::noop())
     }
 
-    fn pin(&self, key: &(ArchetypeId, WorkflowKey)) -> Result<Arc<Entry>> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if let Some(slot) = slots.get_mut(key)
-            && (Arc::strong_count(&slot.entry) > 1 || now.duration_since(slot.touched) < self.ttl)
-        {
-            slot.touched = now;
-            return Ok(slot.entry.clone());
-        }
-        // Both holders and waiters pin the same entry, including while awaiting
-        // the permit. Never create a second lock for a pinned run.
-        let expired = slots.remove(key);
-        let evicted = if slots.len() >= self.capacity {
-            let victim = slots.iter()
-                .filter(|(_, slot)| Arc::strong_count(&slot.entry) == 1)
-                .min_by_key(|(_, slot)| slot.touched)
-                .map(|(key, _)| key.clone())
-                .ok_or_else(|| Error::unavailable("workflow cache is full"))?;
-            slots.remove(&victim)
-        } else {
-            None
+    pub fn with_options(shard_id: i32, capacity: i64, ttl: Duration, bytes: bool, time_source: Arc<dyn TimeSource>, metrics: Handler) -> Self {
+        // A disabled LRU would give concurrent callers different locks.
+        assert!(capacity > 0);
+        let options = Options::<Arc<Entry>> {
+            ttl, pin: true, time_source, metrics,
+            size: if bytes { |entry| entry.size.load(Ordering::Relaxed) } else { |_| 1 },
+            ..Options::default()
         };
-        let entry = Arc::new(Entry { lock: PrioritySemaphore::new(1), context: Mutex::default() });
-        slots.insert(key.clone(), Slot { touched: now, entry: entry.clone() });
-        drop(slots);
-        // Clearing registries can wake other requests.
-        drop((expired, evicted));
-        Ok(entry)
+        Self { shard_id, entries: Arc::new(Lru::new(capacity, options)) }
     }
 
     /// Resolve the current pointer under its own lock. Release it before
@@ -108,7 +102,19 @@ impl Cache {
             return Err(Error::invalid_argument("WorkflowId is not set on request."));
         }
         let identity = (archetype, key);
-        let entry = self.pin(&identity)?;
+        let entry = if let Some(entry) = self.entries.get(&identity) {
+            entry
+        } else {
+            let key = &identity.1;
+            let key_size = (key.namespace_id.len() + key.workflow_id.len() + key.run_id.len()) as i64;
+            self.entries.put_if_absent(identity.clone(), Arc::new(Entry {
+                lock: PrioritySemaphore::new(1),
+                context: Mutex::default(),
+                key_size,
+                size: AtomicI64::new(key_size),
+            }))?
+        };
+        let pin = Pin { entries: self.entries.clone(), key: identity.clone() };
         let permit = entry.lock.acquire(priority, 1).await?;
         let context = std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
         let (archetype_id, key) = identity;
@@ -120,7 +126,7 @@ impl Cache {
                 run_id: key.run_id,
                 archetype_id,
             },
-            context, _permit: permit, entry,
+            context, _permit: permit, entry, _pin: pin,
         })
     }
 }
@@ -133,6 +139,19 @@ pub struct Lease {
     context: Context,
     _permit: Permit,
     entry: Arc<Entry>,
+    _pin: Pin,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The context slot is empty on cancellation. On success release()
+        // restored it. Publish the size before the next owner gets the permit.
+        let context = self.entry.context.lock().unwrap_or_else(PoisonError::into_inner);
+        let size = self.entry.key_size
+            + context.state.as_ref().map_or(0, MutableState::approximate_persisted_size)
+            + context.updates.as_ref().map_or(0, Registry::size) as i64;
+        self.entry.size.store(size, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -207,13 +226,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn expiration_never_splits_a_lock() {
-        let cache = Cache::new(1, 1, Duration::from_secs(1));
+        let clock = Arc::new(temporal_common::clock::EventTimeSource::new());
+        let cache = Cache::with_options(1, 1, Duration::SECOND, false, clock.clone(), Handler::noop());
         let key = WorkflowKey::new("ns", "wf", "run");
         let first = cache.acquire(key.clone(), 1, Priority::Low).await.unwrap();
         let old = Arc::downgrade(&first.entry);
-        tokio::time::advance(Duration::from_secs(2)).await;
+        clock.advance(Duration::from_secs(2));
         assert!(cache.acquire(key.clone(), 2, Priority::High).await.is_err());
-        assert!(tokio::time::timeout(Duration::from_secs(1), cache.acquire(key.clone(), 1, Priority::High)).await.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), cache.acquire(key.clone(), 1, Priority::High)).await.is_err());
         first.release().unwrap();
         let second = cache.acquire(key, 1, Priority::High).await.unwrap();
         assert!(old.upgrade().is_none());

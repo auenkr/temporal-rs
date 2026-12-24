@@ -66,11 +66,13 @@ use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::persistence::{WorkflowMutation, WorkflowSnapshot};
 use crate::tasks::{Category, Key, Task, WorkflowKey};
 use crate::time::{
     Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
 };
+
+pub type WorkflowMutation = temporal_persistence::manager::execution::WorkflowMutation<Task>;
+pub type WorkflowSnapshot = temporal_persistence::manager::execution::WorkflowSnapshot<Task>;
 
 /// Request ID of a workflow task that has not started.
 const EMPTY_UUID: &str = "emptyUuid";

@@ -563,7 +563,7 @@ async fn only_clean_successful_leases_reuse_the_record() {
     use crate::workflow::cache::Cache;
     use temporal_common::locks::Priority;
 
-    let cache = Cache::new(1, 1, std::time::Duration::from_secs(60));
+    let cache = Cache::new(1, 1, crate::time::Duration::from_secs(60));
     let (state, _) = written_run(local());
     let key = state.workflow_key();
     let expected = state.update_condition();

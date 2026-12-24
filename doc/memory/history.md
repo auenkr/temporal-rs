@@ -306,9 +306,8 @@ and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common
 `temporal-nexus` (both M5). Do not port them here. In return, M5 needs `NexusCompletionHandlerURL` and
 `UnpackNexusCallbackToken` from the CHASM framework, so port those first in M6.1c.
 
-| File in `temporal-history/src` | Replacement | Owner |
-|---|---|---|
-| `shared/persistence.rs`: what a transaction writes, with typed tasks | `temporal_persistence::manager::execution`, once its tasks are generic (branch `wip/m3-shard`) | M3 |
+Mutable state now emits M3’s generic WorkflowMutation<Task> and WorkflowSnapshot<Task> directly.
+The CHASM maps stay empty while from_record rejects runs with CHASM nodes.
 
 `tasks/serialization.rs` is the only serializer of history tasks; `temporal-persistence` stores the blobs
 as they are. The shard assigns the task keys and then serializes, never before.
@@ -472,4 +471,4 @@ A Lease owns the context until release. Drop it on any error or cancellation.
 load uses ExecutionManager and preserves the DB record version. FlushBeforeUse
 requires writing the failover mutation and starting another transaction. The
 caller still needs the shard write path to assign keys, fence writes and notify
-queues. Capacity is currently in entries, with no byte limit or pagination buffer.
+queues. Capacity counts entries or bytes via the shared pinned LRU. Pagination buffers remain open.

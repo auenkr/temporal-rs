@@ -10,7 +10,6 @@ pub mod effect;
 pub mod error;
 pub mod events;
 pub mod history_builder;
-mod shared;
 pub mod tasks;
 pub mod time;
 pub mod workflow;
