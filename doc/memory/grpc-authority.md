@@ -13,3 +13,11 @@ against a running gRPC health service. This is separate from gzip support.
 The experimental h2 override is isolated in e2cf732. See rust/vendor/h2/TEMPORAL.md
 for provenance, upstream alternatives and security boundaries. Do not infer
 production frontend coverage from this transport regression.
+
+The override pins the workspace to a vendored h2 0.4.21 (roughly 23,000
+source lines). Cargo will not automatically incorporate upstream security
+fixes into that copy. Each h2 advisory or upgrade requires comparing the
+pinned sources and manifest against upstream, reapplying only the narrow
+server-side exception, updating license and provenance, and running both
+the negative HPACK probes and the unmodified Go worker cold start. Track
+hyperium/h2#487. Drop the override when both checks pass upstream.
