@@ -45,11 +45,7 @@ func completionCaller(ctx workflow.Context, endpoint string) (string, error) {
 	return result, err
 }
 
-// StartNexusCompletion uses Go History and Frontend to issue a real callback token.
-// Stop the SDK worker before returning so terminal history stays available for inspection.
-func StartNexusCompletion(ctx context.Context, c client.Client, namespace string, early bool) (client.WorkflowRun, string, *tokenpb.NexusOperationCompletion, error) {
-	id := uuid.NewString()
-	queue := "completion-" + id
+func completionWorker(ctx context.Context, c client.Client, namespace, queue string, early bool) (worker.Worker, *completionOperation, error) {
 	_, err := c.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexuspb.EndpointSpec{
 			Name: queue,
@@ -59,17 +55,29 @@ func StartNexusCompletion(ctx context.Context, c client.Client, namespace string
 		},
 	}, grpc.WaitForReady(true))
 	if err != nil {
-		return nil, "", nil, err
+		return nil, nil, err
 	}
 	op := &completionOperation{early: early, token: make(chan string, 1)}
 	service := nexus.NewService("completion")
 	if err := service.Register(op); err != nil {
-		return nil, "", nil, err
+		return nil, nil, err
 	}
 	w := worker.New(c, queue, worker.Options{})
 	w.RegisterWorkflow(completionCaller)
 	w.RegisterNexusService(service)
 	if err := w.Start(); err != nil {
+		return nil, nil, err
+	}
+	return w, op, nil
+}
+
+// StartNexusCompletion uses Go History and Frontend to issue a real callback token.
+// Stop the SDK worker before returning so terminal history stays available for inspection.
+func StartNexusCompletion(ctx context.Context, c client.Client, namespace string, early bool) (client.WorkflowRun, string, *tokenpb.NexusOperationCompletion, error) {
+	id := uuid.NewString()
+	queue := "completion-" + id
+	w, op, err := completionWorker(ctx, c, namespace, queue, early)
+	if err != nil {
 		return nil, "", nil, err
 	}
 	defer w.Stop()

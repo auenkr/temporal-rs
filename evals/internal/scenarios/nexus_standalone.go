@@ -1,0 +1,161 @@
+package scenarios
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/server/api/historyservice/v1"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+)
+
+func standaloneRequest(ctx context.Context, env *Env, state enumspb.NexusOperationExecutionStatus) (*historyservice.CompleteNexusOperationChasmRequest, error) {
+	id := uuid.NewString()
+	queue := "standalone-" + id
+	w, op, err := completionWorker(ctx, env.Client, env.Namespace, queue, false)
+	if err != nil {
+		return nil, err
+	}
+	defer w.Stop()
+	wf := env.Client.WorkflowService()
+	input, err := converter.GetDefaultDataConverter().ToPayload("input")
+	if err != nil {
+		return nil, err
+	}
+	start, err := wf.StartNexusOperationExecution(ctx, &workflowservice.StartNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: id, Endpoint: queue, Service: "completion", Operation: "capture",
+		Input: input, RequestId: uuid.NewString(), ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var raw string
+	select {
+	case raw = <-op.token:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(30 * time.Second):
+		return nil, fmt.Errorf("no callback for standalone operation %s", id)
+	}
+	token, err := commonnexus.DecodeCallbackToken(raw)
+	if err != nil {
+		return nil, err
+	}
+	completion, err := commonnexus.NewCallbackTokenGenerator().DecodeCompletion(token)
+	if err != nil {
+		return nil, err
+	}
+	_, business, run, err := commonnexus.CompletionTarget(completion)
+	if err != nil || business != id || run != start.RunId {
+		return nil, fmt.Errorf("wrong standalone completion target: %s %s %v", business, run, err)
+	}
+	_, err = wf.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{
+		Namespace: env.Namespace, OperationId: id, RunId: run, WaitStage: enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req := &historyservice.CompleteNexusOperationChasmRequest{Completion: completion}
+	if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED {
+		result, err := converter.GetDefaultDataConverter().ToPayload("standalone result")
+		if err != nil {
+			return nil, err
+		}
+		req.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Success{Success: result}
+	} else {
+		failure := &failurepb.Failure{Message: "standalone " + state.String()}
+		if state == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED {
+			failure.FailureInfo = &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}}
+		}
+		req.Outcome = &historyservice.CompleteNexusOperationChasmRequest_Failure{Failure: failure}
+	}
+	return req, nil
+}
+
+func NexusStandalone(frontend, history string) Scenario {
+	return Scenario{Name: "nexus_standalone", Once: true, Run: func(ctx context.Context, env *Env) error {
+		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+		if frontend != cluster.Go {
+			if err := env.Cluster.SwapNamespaceFrontend(ctx, cluster.Go); err != nil {
+				return err
+			}
+		}
+		cases := map[enumspb.NexusOperationExecutionStatus]*historyservice.CompleteNexusOperationChasmRequest{}
+		for _, state := range []enumspb.NexusOperationExecutionStatus{
+			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_COMPLETED,
+			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED,
+			enumspb.NEXUS_OPERATION_EXECUTION_STATUS_CANCELED,
+		} {
+			req, err := standaloneRequest(ctx, env, state)
+			if err != nil {
+				return fmt.Errorf("standalone setup: %w", err)
+			}
+			cases[state] = req
+		}
+		if err := env.Cluster.SwapHistory(ctx, history); err != nil {
+			return err
+		}
+		conn, err := grpc.NewClient("127.0.0.1:7234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		h := historyservice.NewHistoryServiceClient(conn)
+		for state, req := range cases {
+			bad := proto.Clone(req).(*historyservice.CompleteNexusOperationChasmRequest)
+			bad.Completion.RequestId = "wrong-request"
+			if _, err := h.CompleteNexusOperationChasm(ctx, bad); status.Code(err) != codes.NotFound {
+				return fmt.Errorf("%s wrong request: %v", state, err)
+			}
+			if _, err := h.CompleteNexusOperationChasm(ctx, req); err != nil {
+				return fmt.Errorf("%s completion: %w", state, err)
+			}
+			if _, err := h.CompleteNexusOperationChasm(ctx, req); status.Code(err) != codes.FailedPrecondition {
+				return fmt.Errorf("%s duplicate: %v", state, err)
+			} else {
+				fmt.Printf("%s standalone duplicate: %v\n", state, err)
+			}
+		}
+		if err := env.Cluster.SwapHistory(ctx, cluster.Go); err != nil {
+			return err
+		}
+		for state, req := range cases {
+			_, id, run, err := commonnexus.CompletionTarget(req.Completion)
+			if err != nil {
+				return err
+			}
+			for _, runID := range []string{run, ""} {
+				desc, err := env.Client.WorkflowService().DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{
+					Namespace: env.Namespace, OperationId: id, RunId: runID, IncludeOutcome: true,
+				})
+				if err != nil {
+					return err
+				}
+				if desc.RunId != run || desc.GetInfo().GetStatus() != state || !proto.Equal(desc.GetResult(), req.GetSuccess()) || !proto.Equal(desc.GetFailure(), req.GetFailure()) {
+					return fmt.Errorf("%s standalone mismatch: %v", state, desc)
+				}
+			}
+		}
+		if frontend != cluster.Go {
+			if err := env.Cluster.SwapNamespaceFrontend(ctx, frontend); err != nil {
+				return err
+			}
+		}
+		return env.Cluster.SwapHistory(ctx, history)
+	}}
+}
