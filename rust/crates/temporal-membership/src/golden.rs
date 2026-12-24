@@ -54,7 +54,7 @@ fn time(nanos: Nanos) -> SystemTime {
 
 #[test]
 fn hashes() {
-    each("hash", 532, |v| {
+    each("hash", 550, |v| {
         let input = text(&v["input"]);
         assert_eq!(
             u64::from(fingerprint32(input.as_bytes())),

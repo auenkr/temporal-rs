@@ -6,6 +6,7 @@
 
 pub mod checksum;
 pub mod constants;
+pub mod effect;
 pub mod error;
 pub mod events;
 pub mod history_builder;
