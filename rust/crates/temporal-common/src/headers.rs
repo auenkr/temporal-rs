@@ -172,8 +172,11 @@ pub fn propagate(incoming: &MetadataMap, outgoing: &mut MetadataMap) {
             outgoing.insert(name, value);
         }
     }
-    // Never mixes parts of two principals.
-    if get_principal(outgoing).is_none() {
+    // Never mixes parts of two principals. Empty headers count too.
+    let has_principal = outgoing.contains_key(PRINCIPAL_TYPE)
+        || outgoing.contains_key(PRINCIPAL_NAME)
+        || outgoing.contains_key(PRINCIPAL_AUTH_CONTEXT);
+    if !has_principal {
         for name in [PRINCIPAL_TYPE, PRINCIPAL_NAME] {
             if let Some(value) = incoming.get(name) {
                 outgoing.insert(name, value.clone());
@@ -270,8 +273,7 @@ pub fn check_client_version(metadata: &MetadataMap) -> Result<(), ServiceError> 
                 "Unable to parse supported server versions: {e}"
             ))
         })?;
-        let version =
-            Version::parse(SERVER_VERSION).map_err(|e| ServiceError::internal(e.to_string()))?;
+        let version = Version::parse(SERVER_VERSION).map_err(ServiceError::internal)?;
         if !range.contains(&version) {
             return Err(ServiceError::server_version_not_supported(
                 SERVER_VERSION,
