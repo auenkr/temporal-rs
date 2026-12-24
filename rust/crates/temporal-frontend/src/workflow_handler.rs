@@ -5,6 +5,7 @@
 mod activities;
 mod batch;
 mod standalone;
+mod standalone_activities;
 use temporal_proto::temporal::server::chasm::lib::{
     activity::proto::v1::activity_service_server::ActivityService,
     nexusoperation::proto::v1::nexus_operation_service_server::NexusOperationService,
@@ -122,6 +123,7 @@ pub struct WorkflowHandler {
     /// The HTTP API, which Nexus needs, is served.
     http_enabled: bool,
     limits: Limits,
+    activities: standalone_activities::Settings,
     build_ids: build_ids::Settings,
     reachability: reachability::Settings,
     visibility: visibility::Settings,
@@ -225,6 +227,7 @@ impl WorkflowHandler {
             worker_states: services.worker_states,
             stores: services.stores,
             http_enabled,
+            activities: standalone_activities::Settings::new(config),
             build_ids: build_ids::Settings::new(config),
             reachability: reachability::Settings::new(config),
             visibility: visibility::Settings::new(config),
@@ -358,6 +361,15 @@ macro_rules! handlers {
 }
 
 handlers! {
+    start_activity_execution: StartActivityExecutionRequest => StartActivityExecutionResponse,
+    describe_activity_execution: DescribeActivityExecutionRequest => DescribeActivityExecutionResponse,
+    poll_activity_execution: PollActivityExecutionRequest => PollActivityExecutionResponse,
+    pause_activity_execution: PauseActivityExecutionRequest => PauseActivityExecutionResponse,
+    unpause_activity_execution: UnpauseActivityExecutionRequest => UnpauseActivityExecutionResponse,
+    reset_activity_execution: ResetActivityExecutionRequest => ResetActivityExecutionResponse,
+    update_activity_execution_options: UpdateActivityExecutionOptionsRequest => UpdateActivityExecutionOptionsResponse,
+    describe_nexus_operation_execution: DescribeNexusOperationExecutionRequest => DescribeNexusOperationExecutionResponse,
+    poll_nexus_operation_execution: PollNexusOperationExecutionRequest => PollNexusOperationExecutionResponse,
     list_activity_executions: ListActivityExecutionsRequest => ListActivityExecutionsResponse,
     list_nexus_operation_executions: ListNexusOperationExecutionsRequest => ListNexusOperationExecutionsResponse,
     count_activity_executions: CountActivityExecutionsRequest => CountActivityExecutionsResponse,

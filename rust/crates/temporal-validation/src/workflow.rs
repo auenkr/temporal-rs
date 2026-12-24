@@ -89,13 +89,7 @@ impl RequestValidator {
         let Some(policy) = policy else {
             return Ok(());
         };
-        let defaults = self.default_retry_policy.value(namespace);
-        let defaults = DefaultRetrySettings {
-            initial_interval: defaults.initial_interval,
-            maximum_interval_coefficient: defaults.maximum_interval_coefficient,
-            backoff_coefficient: defaults.backoff_coefficient,
-            maximum_attempts: defaults.maximum_attempts,
-        };
+        let defaults = retry_settings(&self.default_retry_policy.value(namespace));
         retry_policy::ensure_defaults(policy, &defaults);
         retry_policy::validate(Some(policy))
     }
@@ -174,6 +168,16 @@ impl RequestValidator {
             .await?;
         priorities::validate(request.priority.as_ref())?;
         self.links.validate(&request.namespace, &request.links, &[])
+    }
+}
+
+/// The configured values for the fields that a policy leaves out.
+pub fn retry_settings(configured: &keys::DefaultRetrySettings) -> DefaultRetrySettings {
+    DefaultRetrySettings {
+        initial_interval: configured.initial_interval,
+        maximum_interval_coefficient: configured.maximum_interval_coefficient,
+        backoff_coefficient: configured.backoff_coefficient,
+        maximum_attempts: configured.maximum_attempts,
     }
 }
 

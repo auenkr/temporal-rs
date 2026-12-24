@@ -46,6 +46,7 @@ func namespaceSmoke() (err error) {
 	var execution *commonpb.WorkflowExecution
 	var rustHistory *historypb.History
 	var targets standaloneTargets
+	var rustAnswers []standaloneAnswer
 	for i, implementation := range []string{cluster.Go, cluster.Rust, cluster.Go} {
 		if i > 0 {
 			if err := c.SwapNamespaceFrontend(ctx, implementation); err != nil {
@@ -99,6 +100,10 @@ func namespaceSmoke() (err error) {
 				if err := targets.check(ctx, client, goName); err != nil {
 					return err
 				}
+				if err := startThroughRust(ctx, client, goName); err != nil {
+					return fmt.Errorf("standalone through Rust: %w", err)
+				}
+				rustAnswers = targets.standaloneAnswers(ctx, client, goName)
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err
@@ -130,6 +135,9 @@ func namespaceSmoke() (err error) {
 				return err
 			}
 			if i == 2 {
+				if err := compareStandalone(targets.standaloneAnswers(ctx, client, goName), rustAnswers); err != nil {
+					return err
+				}
 				goHistory, err := smokeHistory(ctx, client, rustName, execution)
 				if err != nil {
 					return err

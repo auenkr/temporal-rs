@@ -261,12 +261,12 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | DescribeWorker | yes | GET `/namespaces/{namespace}/workers/describe/{worker_instance_key}` |
 | PauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/pause` |
 | UnpauseWorkflowExecution | yes | POST `/namespaces/{namespace}/workflows/{workflow_id}/unpause` |
-| StartActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}` |
+| StartActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}` |
 | StartNexusOperationExecution | no | POST `/namespaces/{namespace}/nexus-operations/{operation_id}` |
-| DescribeActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}` |
-| DescribeNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
-| PollActivityExecution | no | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
-| PollNexusOperationExecution | no | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
+| DescribeActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}` |
+| DescribeNexusOperationExecution | partial | GET `/namespaces/{namespace}/nexus-operations/{operation_id}` |
+| PollActivityExecution | partial | GET `/namespaces/{namespace}/activities/{activity_id}/outcome` |
+| PollNexusOperationExecution | partial | GET `/namespaces/{namespace}/nexus-operations/{operation_id}/poll` |
 | ListActivityExecutions | partial | GET `/namespaces/{namespace}/activities` |
 | ListNexusOperationExecutions | partial | GET `/namespaces/{namespace}/nexus-operations` |
 | CountActivityExecutions | partial | GET `/namespaces/{namespace}/activity-count` |
@@ -275,10 +275,10 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | RequestCancelNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/cancel` |
 | TerminateActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/terminate` |
 | DeleteActivityExecution | partial |  |
-| PauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
-| ResetActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
-| UnpauseActivityExecution | no | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
-| UpdateActivityExecutionOptions | no | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
+| PauseActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/pause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/pause` |
+| ResetActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/reset`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/reset` |
+| UnpauseActivityExecution | partial | POST `/namespaces/{namespace}/activities/{activity_id}/unpause`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/unpause` |
+| UpdateActivityExecutionOptions | partial | POST `/namespaces/{namespace}/activities/{activity_id}/update-options`<br>POST `/namespaces/{namespace}/workflows/{workflow_id}/activities/{activity_id}/update-options` |
 | TerminateNexusOperationExecution | partial | POST `/namespaces/{namespace}/nexus-operations/{operation_id}/terminate` |
 | DeleteNexusOperationExecution | partial |  |
 | PollWorkflowExecutionTimeSkipping | yes | GET `/namespaces/{namespace}/workflows/{workflow_execution.workflow_id}/time-skipping/poll` |
@@ -539,6 +539,19 @@ RequestCancel, Terminate and Delete send the frontend request and namespace
 ID to the CHASM services on the owning History shard. They reuse the same
 routing, connection pool, retry and metrics layers as workflow operations.
 The Activity gate and Nexus gate (also requires CHASM) are independent.
-Standalone start, describe and poll are still unavailable on Rust. The
-namespace swap fixture therefore creates real targets on Go before
-checking filtered, paginated reads and mutations through Rust.
+The namespace swap fixture creates targets on Go before checking filtered,
+paginated reads and mutations through Rust.
+
+Start, describe, poll, pause, unpause, reset and update options of standalone
+activities are in `workflow_handler/standalone_activities.rs`. Describe and
+poll of standalone Nexus operations are in `standalone.rs`; starting one is
+still UNIMPLEMENTED, because it needs the endpoint registry. Things to know:
+
+- Search attributes of a start are only checked. History gets the aliases.
+- Operator commands without a workflow ID are off by default
+  (`history.enableStandaloneActivityOperatorCommands`). With a workflow ID
+  they are always sent on.
+- The mask of an option update is compared in camel case, so both
+  `retry_policy` and `retryPolicy` are accepted.
+- `standalone_reads.go` sends the same requests to both frontends and
+  compares responses and errors, including error details.

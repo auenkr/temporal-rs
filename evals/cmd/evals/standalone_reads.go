@@ -1,0 +1,187 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	activitypb "go.temporal.io/api/activity/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
+)
+
+const rustActivity = "from-rust"
+
+func activityStart(ns, id string) *workflowservice.StartActivityExecutionRequest {
+	return &workflowservice.StartActivityExecutionRequest{
+		Namespace: ns, ActivityId: id, RequestId: uuid.NewString(),
+		ActivityType:           &commonpb.ActivityType{Name: "StartedByRust"},
+		TaskQueue:              &taskqueuepb.TaskQueue{Name: "standalone-reads"},
+		ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
+	}
+}
+
+// startThroughRust leaves a closed activity for standaloneAnswers.
+func startThroughRust(ctx context.Context, svc workflowservice.WorkflowServiceClient, ns string) error {
+	req := activityStart(ns, rustActivity)
+	first, err := svc.StartActivityExecution(ctx, req)
+	if err != nil {
+		return fmt.Errorf("start activity: %w", err)
+	}
+	if !first.GetStarted() || first.GetRunId() == "" {
+		return fmt.Errorf("unexpected start: %v", first)
+	}
+	again, err := svc.StartActivityExecution(ctx, req)
+	if err != nil || again.GetRunId() != first.GetRunId() {
+		return fmt.Errorf("repeated start returned %v: %v", again, err)
+	}
+	described, err := svc.DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: rustActivity, RunId: first.GetRunId()})
+	if err != nil {
+		return fmt.Errorf("describe activity: %w", err)
+	}
+	if described.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_RUNNING || len(described.GetLongPollToken()) == 0 {
+		return fmt.Errorf("unexpected description: %v", described)
+	}
+	// Both long polls must end because of the termination.
+	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	errs := make(chan error, 2)
+	go func() {
+		resp, err := svc.DescribeActivityExecution(pollCtx, &workflowservice.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: rustActivity, RunId: first.GetRunId(), LongPollToken: described.GetLongPollToken()})
+		if err == nil && resp.GetInfo().GetStatus() != enumspb.ACTIVITY_EXECUTION_STATUS_TERMINATED {
+			err = fmt.Errorf("long poll of the description returned %v", resp)
+		}
+		errs <- err
+	}()
+	go func() {
+		resp, err := svc.PollActivityExecution(pollCtx, &workflowservice.PollActivityExecutionRequest{Namespace: ns, ActivityId: rustActivity, RunId: first.GetRunId()})
+		if err == nil && resp.GetOutcome().GetFailure() == nil {
+			err = fmt.Errorf("poll of the outcome returned %v", resp)
+		}
+		errs <- err
+	}()
+	time.Sleep(500 * time.Millisecond)
+	_, err = svc.TerminateActivityExecution(ctx, &workflowservice.TerminateActivityExecutionRequest{Namespace: ns, ActivityId: rustActivity, RunId: first.GetRunId(), Reason: "eval"})
+	if err != nil {
+		return fmt.Errorf("terminate activity: %w", err)
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type standaloneAnswer struct {
+	name string
+	resp proto.Message
+	err  error
+}
+
+// standaloneAnswers sends requests that change nothing, so that both frontends must answer the same.
+func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflowservice.WorkflowServiceClient, ns string) []standaloneAnswer {
+	var answers []standaloneAnswer
+	add := func(name string, resp proto.Message, err error) {
+		answers = append(answers, standaloneAnswer{name, resp, err})
+	}
+	for _, id := range []string{rustActivity, "target-1", "missing", "", strings.Repeat("a", 1001)} {
+		describe, err := svc.DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: id, IncludeInput: true, IncludeOutcome: true})
+		add("describe activity "+id, describe, err)
+		poll, err := svc.PollActivityExecution(ctx, &workflowservice.PollActivityExecutionRequest{Namespace: ns, ActivityId: id})
+		add("poll activity "+id, poll, err)
+	}
+	for _, id := range []string{"target-1", "missing", ""} {
+		describe, err := svc.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: ns, OperationId: id, IncludeInput: true, IncludeOutcome: true})
+		add("describe Nexus "+id, describe, err)
+		poll, err := svc.PollNexusOperationExecution(ctx, &workflowservice.PollNexusOperationExecutionRequest{Namespace: ns, OperationId: id})
+		add("poll Nexus "+id, poll, err)
+	}
+	token, err := svc.DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{Namespace: ns, ActivityId: "target-1", LongPollToken: []byte("x")})
+	add("token without run", token, err)
+	nexusToken, err := svc.DescribeNexusOperationExecution(ctx, &workflowservice.DescribeNexusOperationExecutionRequest{Namespace: ns, OperationId: "target-1", RunId: s.nexus[1], LongPollToken: []byte("x")})
+	add("invalid Nexus token", nexusToken, err)
+
+	for name, change := range map[string]func(*workflowservice.StartActivityExecutionRequest){
+		"no ID":              func(r *workflowservice.StartActivityExecutionRequest) { r.ActivityId = "" },
+		"no type":            func(r *workflowservice.StartActivityExecutionRequest) { r.ActivityType = nil },
+		"no queue":           func(r *workflowservice.StartActivityExecutionRequest) { r.TaskQueue = nil },
+		"no timeout":         func(r *workflowservice.StartActivityExecutionRequest) { r.ScheduleToCloseTimeout = nil },
+		"negative heartbeat": func(r *workflowservice.StartActivityExecutionRequest) { r.HeartbeatTimeout = durationpb.New(-1) },
+		"negative delay":     func(r *workflowservice.StartActivityExecutionRequest) { r.StartDelay = durationpb.New(-1) },
+		"priority":           func(r *workflowservice.StartActivityExecutionRequest) { r.Priority = &commonpb.Priority{PriorityKey: -1} },
+		"retry policy": func(r *workflowservice.StartActivityExecutionRequest) {
+			r.RetryPolicy = &commonpb.RetryPolicy{BackoffCoefficient: 0.5}
+		},
+		"callbacks": func(r *workflowservice.StartActivityExecutionRequest) {
+			r.CompletionCallbacks = []*commonpb.Callback{{}}
+		},
+		"search attribute": func(r *workflowservice.StartActivityExecutionRequest) {
+			r.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"Unknown": {}}}
+		},
+		"rejected duplicate": func(r *workflowservice.StartActivityExecutionRequest) {
+			r.ActivityId = rustActivity
+			r.IdReusePolicy = enumspb.ACTIVITY_ID_REUSE_POLICY_REJECT_DUPLICATE
+		},
+	} {
+		req := activityStart(ns, "invalid")
+		change(req)
+		resp, err := svc.StartActivityExecution(ctx, req)
+		add("start with "+name, resp, err)
+	}
+
+	// Commands are off for standalone activities, but not for those of workflows.
+	for _, workflow := range []string{"", "missing"} {
+		pause, err := svc.PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{Namespace: ns, WorkflowId: workflow, ActivityId: "a"})
+		add("pause "+workflow, pause, err)
+		unpause, err := svc.UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{Namespace: ns, WorkflowId: workflow, ActivityId: "a"})
+		add("unpause "+workflow, unpause, err)
+		reset, err := svc.ResetActivityExecution(ctx, &workflowservice.ResetActivityExecutionRequest{Namespace: ns, WorkflowId: workflow, ActivityId: "a", Jitter: durationpb.New(-1)})
+		add("reset "+workflow, reset, err)
+		for _, path := range []string{"task_queue", "task_queue.name", "heartbeat_timeout", "retry_policy.backoff_coefficient"} {
+			update, err := svc.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{Namespace: ns, WorkflowId: workflow, ActivityId: "a", ActivityOptions: &activitypb.ActivityOptions{}, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{path}}})
+			add("update "+path+" "+workflow, update, err)
+		}
+	}
+	return answers
+}
+
+func compareStandalone(goAnswers, rustAnswers []standaloneAnswer) error {
+	byName := map[string]standaloneAnswer{}
+	for _, answer := range rustAnswers {
+		byName[answer.name] = answer
+	}
+	succeeded := 0
+	for _, want := range goAnswers {
+		got, ok := byName[want.name]
+		if !ok {
+			return fmt.Errorf("%s: Rust was not asked", want.name)
+		}
+		if !proto.Equal(status.Convert(want.err).Proto(), status.Convert(got.err).Proto()) {
+			return fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.err, got.err)
+		}
+		if want.err == nil {
+			succeeded++
+			if !proto.Equal(want.resp, got.resp) {
+				return fmt.Errorf("%s: Go returned %v, Rust %v", want.name, want.resp, got.resp)
+			}
+		} else if code := status.Code(want.err); code == codes.Unavailable || code == codes.DeadlineExceeded {
+			return fmt.Errorf("%s: no real answer: %v", want.name, want.err)
+		}
+	}
+	// Two activities and one Nexus operation are described and polled.
+	if succeeded < 6 {
+		return fmt.Errorf("only %d requests succeeded", succeeded)
+	}
+	fmt.Printf("Go and Rust frontends answered %d standalone requests alike, %d of them without an error\n", len(goAnswers), succeeded)
+	return nil
+}

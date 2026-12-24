@@ -2,18 +2,22 @@
 use super::{ActivityService, Context, NexusOperationService, WorkflowHandler};
 use crate::errors;
 use std::sync::Arc;
+use prost::Message;
 use temporal_common::{enums::GoEnum, error::ServiceError, farm, payload, timestamp};
 use temporal_proto::temporal::{
     api::{
         activity::v1::ActivityExecutionListInfo,
         common::v1::ActivityType,
-        enums::v1::{ActivityExecutionStatus, NexusOperationExecutionStatus},
+        enums::v1::{
+            ActivityExecutionStatus, NexusOperationExecutionStatus, NexusOperationWaitStage,
+        },
         nexus::v1::NexusOperationExecutionListInfo,
         workflowservice::v1::*,
     },
     server::{
         api::{
             chasm::v1::VisibilityExecutionInfo,
+            persistence::v1::ChasmComponentRef,
             visibilityservice::v1::{CountChasmExecutionsRequest, ListChasmExecutionsRequest},
         },
         chasm::lib::{activity::proto::v1 as activity, nexusoperation::proto::v1 as nexus},
@@ -97,7 +101,7 @@ impl Kind {
             if activity {
                 if i64::try_from(reason.len()).unwrap_or(i64::MAX) > reason_limit {
                     return Err(ServiceError::invalid_argument(
-                        "Blob data size exceeds limit.",
+                        "reason exceeds length limit",
                     ));
                 }
             } else {
@@ -179,6 +183,20 @@ fn nexus_info(info: VisibilityExecutionInfo) -> NexusOperationExecutionListInfo 
         // Go currently leaves this field unset for standalone Nexus operations.
         state_size_bytes: 0,
     }
+}
+
+/// Tokens are references to a component of an execution (`DeserializeComponentRef`).
+fn check_poll_token(token: &[u8], namespace_id: &str) -> Result<(), ServiceError> {
+    let reference = ChasmComponentRef::decode(token)
+        .ok()
+        .filter(|r| !r.business_id.is_empty() && !r.namespace_id.is_empty())
+        .ok_or_else(|| ServiceError::invalid_argument("invalid long poll token"))?;
+    if reference.namespace_id != namespace_id {
+        return Err(ServiceError::invalid_argument(
+            "long poll token does not match execution",
+        ));
+    }
+    Ok(())
 }
 
 impl WorkflowHandler {
@@ -454,6 +472,75 @@ impl WorkflowHandler {
             }))
             .await?;
         Ok(TerminateNexusOperationExecutionResponse::default())
+    }
+
+    pub(super) async fn describe_nexus_operation_execution(
+        &self,
+        context: Context,
+        request: DescribeNexusOperationExecutionRequest,
+    ) -> Result<DescribeNexusOperationExecutionResponse, Status> {
+        let kind = Kind::Nexus;
+        self.check_standalone(kind, &request.namespace)?;
+        let namespace_id = self.namespace_id(&request.namespace).await?;
+        let max = self.limits.max_id_length.get();
+        // The ID comes before the token, and the token before the run.
+        kind.validate(&request.operation_id, "", None, max, 0)?;
+        let token = &request.long_poll_token;
+        if !token.is_empty() && request.run_id.is_empty() {
+            return Err(ServiceError::invalid_argument(
+                "run_id is required when long_poll_token is provided",
+            )
+            .into());
+        }
+        kind.validate(&request.operation_id, &request.run_id, None, max, 0)?;
+        if !token.is_empty() {
+            check_poll_token(token, &namespace_id)?;
+        }
+        let client = self
+            .nexus_client
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("standalone nexus client unavailable"))?;
+        let response = client
+            .describe_nexus_operation(context.call(nexus::DescribeNexusOperationRequest {
+                namespace_id,
+                frontend_request: Some(request),
+            }))
+            .await?;
+        Ok(response.into_inner().frontend_response.unwrap_or_default())
+    }
+
+    pub(super) async fn poll_nexus_operation_execution(
+        &self,
+        context: Context,
+        mut request: PollNexusOperationExecutionRequest,
+    ) -> Result<PollNexusOperationExecutionResponse, Status> {
+        let kind = Kind::Nexus;
+        self.check_standalone(kind, &request.namespace)?;
+        match NexusOperationWaitStage::try_from(request.wait_stage) {
+            Ok(NexusOperationWaitStage::Unspecified) => {
+                request.wait_stage = NexusOperationWaitStage::Closed.into();
+            }
+            Ok(NexusOperationWaitStage::Started | NexusOperationWaitStage::Closed) => {}
+            _ => {
+                let stage = NexusOperationWaitStage::go_name_of(request.wait_stage);
+                let message = format!("unsupported wait_stage: {stage}");
+                return Err(ServiceError::invalid_argument(message).into());
+            }
+        }
+        let max = self.limits.max_id_length.get();
+        kind.validate(&request.operation_id, &request.run_id, None, max, 0)?;
+        let namespace_id = self.namespace_id(&request.namespace).await?;
+        let client = self
+            .nexus_client
+            .as_ref()
+            .ok_or_else(|| Status::unimplemented("standalone nexus client unavailable"))?;
+        let response = client
+            .poll_nexus_operation(context.call(nexus::PollNexusOperationRequest {
+                namespace_id,
+                frontend_request: Some(request),
+            }))
+            .await?;
+        Ok(response.into_inner().frontend_response.unwrap_or_default())
     }
 
     pub(super) async fn delete_activity_execution(
