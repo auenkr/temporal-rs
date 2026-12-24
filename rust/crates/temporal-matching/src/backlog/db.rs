@@ -663,9 +663,9 @@ impl Db {
             condition_range_id: self.is_fair.then(|| lock(&self.state).range_id),
         };
         let deletion = self.store.complete_tasks_less_than(&self.id, &request);
-        timeout(IO_TIMEOUT, deletion).await.unwrap_or_else(|_| {
-            Err(Error::deadline_exceeded("context deadline exceeded").into())
-        })
+        timeout(IO_TIMEOUT, deletion)
+            .await
+            .unwrap_or_else(|_| Err(Error::deadline_exceeded("context deadline exceeded").into()))
     }
 
     /// Whether to record gauges that make sense only for a single partition and version.
@@ -724,7 +724,9 @@ impl Db {
             age_gauge.record_with(age, &tag);
         }
         let lag = if is_unloaded { 0.0 } else { lag as f64 };
-        defs::TASK_LAG_PER_TASK_QUEUE_GAUGE.with(&self.metrics).record(lag);
+        defs::TASK_LAG_PER_TASK_QUEUE_GAUGE
+            .with(&self.metrics)
+            .record(lag);
     }
 }
 

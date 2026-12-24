@@ -13,19 +13,16 @@ use temporal_proto::temporal::server::api::persistence::v1::{AllocatedTaskInfo, 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::core::Core;
+use crate::config::MAX_PRIORITY_LEVELS;
 use crate::error::{Error, ErrorKind};
 use crate::fair_level::FairLevel;
-use crate::task::{
-    DropReason, EFFECTIVE_PRIORITY_FACTOR, Slot, Task, TaskOutcome, TaskResponse,
-};
+use crate::task::{DropReason, EFFECTIVE_PRIORITY_FACTOR, Slot, Task, TaskOutcome, TaskResponse};
 use crate::validator::is_expired;
-use crate::config::MAX_PRIORITY_LEVELS;
 
 /// How many tasks a reader tries to add again at the same time.
 pub(super) const CONCURRENT_RETRIES: usize = 10;
 
-const ADD_RETRY: Exponential =
-    Exponential::new(Duration::from_secs(2)).expiration(Duration::ZERO);
+const ADD_RETRY: Exponential = Exponential::new(Duration::from_secs(2)).expiration(Duration::ZERO);
 
 /// A task in memory.
 #[derive(Clone)]

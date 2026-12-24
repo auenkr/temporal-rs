@@ -104,7 +104,10 @@ impl FakeClient {
 
     fn requests(&self) -> Vec<GetTaskQueueUserDataRequest> {
         let requests = lock(&self.requests);
-        requests.iter().map(|(_, request)| request.clone()).collect()
+        requests
+            .iter()
+            .map(|(_, request)| request.clone())
+            .collect()
     }
 }
 
@@ -351,7 +354,11 @@ async fn check_fetches(partition: Partition, source: &str, source_type: TaskQueu
         let expected = GetTaskQueueUserDataRequest {
             task_queue: source.to_owned(),
             task_queue_type: source_type.into(),
-            ..get(i64::from(!is_first), if is_root { -1 } else { 0 }, !is_first)
+            ..get(
+                i64::from(!is_first),
+                if is_root { -1 } else { 0 },
+                !is_first,
+            )
         };
         assert_eq!(*request, expected);
     }
@@ -364,7 +371,10 @@ async fn check_fetches(partition: Partition, source: &str, source_type: TaskQueu
         .windows(2)
         .map(|t| (t[1] - t[0]).as_secs())
         .collect();
-    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 128, 145, 145, 145, 145, 145]);
+    assert_eq!(
+        waits,
+        [1, 2, 4, 8, 16, 32, 64, 128, 145, 145, 145, 145, 145]
+    );
     end(&manager).await;
 }
 
@@ -415,7 +425,10 @@ async fn activity_root_ignores_ephemeral_data() {
     ] {
         let client = Arc::new(FakeClient::new([Ok(response.clone())]));
         let manager = Setup::new(partition, client.clone()).start().await;
-        assert_eq!(manager.watch_ephemeral_data().borrow().is_none(), is_ignored);
+        assert_eq!(
+            manager.watch_ephemeral_data().borrow().is_none(),
+            is_ignored
+        );
         sleep(Duration::from_millis(1).to_std()).await;
         let known = client.requests()[1].last_known_ephemeral_data_version;
         assert_eq!(known, if is_ignored { -1 } else { 123_456_789 });
@@ -515,7 +528,10 @@ async fn stop_wakes_everybody() {
     assert_eq!(waiting.await.unwrap(), Ok(empty.clone()));
     assert_eq!(start.elapsed().as_nanos(), 0);
     let context = context(Duration::HOUR);
-    assert_eq!(manager.handle_get(&get(0, 0, true), &context).await, Ok(empty));
+    assert_eq!(
+        manager.handle_get(&get(0, 0, true), &context).await,
+        Ok(empty)
+    );
     let update = manager.update(UpdateOptions::default(), None, |_| panic!("closed"));
     assert_eq!(update.await, Err(task_queue_closed()));
 
@@ -537,7 +553,10 @@ async fn get_ephemeral_data() {
     let context = context(Duration::HOUR);
     manager.set_backlog_priorities([(QueueVersion::Unversioned, 10)]);
 
-    let response = manager.handle_get(&get(0, 0, false), &context).await.unwrap();
+    let response = manager
+        .handle_get(&get(0, 0, false), &context)
+        .await
+        .unwrap();
     assert_eq!(response.user_data, None);
     let data = response.ephemeral_data.unwrap();
     let expected = ByPartition {
@@ -551,7 +570,10 @@ async fn get_ephemeral_data() {
 
     let empty = GetTaskQueueUserDataResponse::default();
     for request in [get(0, -1, false), get(0, data.version, false)] {
-        assert_eq!(manager.handle_get(&request, &context).await, Ok(empty.clone()));
+        assert_eq!(
+            manager.handle_get(&request, &context).await,
+            Ok(empty.clone())
+        );
     }
 
     // A change at the same time has another version.
@@ -565,7 +587,10 @@ async fn get_ephemeral_data() {
     let new = response.ephemeral_data.unwrap();
     assert!(new.version > data.version);
     let new = new.data.unwrap();
-    assert_eq!((new.partition, new.scale), (vec![expected], Some(scale.clone())));
+    assert_eq!(
+        (new.partition, new.scale),
+        (vec![expected], Some(scale.clone()))
+    );
     assert_eq!(manager.partition_scale(), Some(scale));
     end(&manager).await;
 }
@@ -614,8 +639,14 @@ async fn get_user_data() {
     let hour = context(Duration::HOUR);
     assert_eq!(owner.handle_get(&get(2, 0, true), &hour).await, reply(3));
     assert_eq!(owner.handle_get(&get(3, 0, false), &hour).await, empty);
-    let error = owner.handle_get(&get(-1, 0, false), &hour).await.unwrap_err();
-    assert_eq!(error.message(), "last_known_user_data_version must not be negative");
+    let error = owner
+        .handle_get(&get(-1, 0, false), &hour)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message(),
+        "last_known_user_data_version must not be negative"
+    );
     let error = owner.handle_get(&get(4, 0, true), &hour).await.unwrap_err();
     assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
     assert_eq!(error.message(), VERSION_TOO_LARGE);
@@ -627,7 +658,10 @@ async fn get_user_data() {
         (Duration::from_millis(500), 0),
     ] {
         let start = Instant::now();
-        assert_eq!(owner.handle_get(&get(3, 0, true), &context(limit)).await, empty);
+        assert_eq!(
+            owner.handle_get(&get(3, 0, true), &context(limit)).await,
+            empty
+        );
         let waited = start.elapsed().as_millis();
         assert!((expected..expected + 5).contains(&waited), "{waited}");
     }
@@ -656,7 +690,10 @@ async fn only_owner_updates() {
             "can only mutate user data on root workflow task queue"
         );
         let context = context(Duration::SECOND);
-        let error = manager.check_propagation(1, 1, 1, &context).await.unwrap_err();
+        let error = manager
+            .check_propagation(1, 1, 1, &context)
+            .await
+            .unwrap_err();
         assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
     }
 }
@@ -700,7 +737,10 @@ async fn update_checks_and_writes() {
     );
 
     // The limit only counts for new build IDs.
-    setup.store.task_queues_by_build_id.store(3, Ordering::SeqCst);
+    setup
+        .store
+        .task_queues_by_build_id
+        .store(3, Ordering::SeqCst);
     let limit = |task_queue_limit_per_build_id| UpdateOptions {
         task_queue_limit_per_build_id,
         ..Default::default()
@@ -759,7 +799,10 @@ async fn update_is_replicated() {
                  replication queue failed, please try again"
             );
         }
-        assert_eq!(lock(&client.updates)[0].replication_info, Some(info.clone()));
+        assert_eq!(
+            lock(&client.updates)[0].replication_info,
+            Some(info.clone())
+        );
         let expected = ReplicateTaskQueueUserDataRequest {
             namespace_id: "active".to_owned(),
             task_queue: "tq".to_owned(),

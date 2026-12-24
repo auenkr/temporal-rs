@@ -151,7 +151,10 @@ impl Writer {
         let lease = renew_lease(&core, INITIAL_LEASE_RETRY).await;
         let is_initialized = lease.is_ok();
         if let Ok(lease) = &lease {
-            self.set_block(TaskIdBlock::of_range(lease.range_id, core.config.range_size));
+            self.set_block(TaskIdBlock::of_range(
+                lease.range_id,
+                core.config.range_size,
+            ));
         }
         self.manager.initialize(lease);
         if !is_initialized {
