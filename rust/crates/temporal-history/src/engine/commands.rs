@@ -72,6 +72,16 @@ impl From<Error> for Stop {
     }
 }
 
+/// For requests that are not about a workflow task but share its checks.
+impl From<Stop> for Error {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Fail(failure) => Self::invalid_argument(failure.error.unwrap_or_default()),
+            Stop::Abort(error) => error,
+        }
+    }
+}
+
 pub(super) type Step<T = ()> = std::result::Result<T, Stop>;
 
 pub(super) fn fail(cause: Cause, error: impl Into<String>) -> Stop {

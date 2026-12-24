@@ -88,10 +88,48 @@ pub(super) fn activity(
         priority.fairness_key = key;
         priority.fairness_weight = weight;
     }
+    let run_timeout = from_proto_duration(info.workflow_run_timeout.as_ref());
+    let needs_session = state.has_exclusive_binding();
+    embedded_activity(command, limits, &info.task_queue, run_timeout, needs_session)?;
+    let same_queue = queue_name(command) == info.task_queue;
+    if command.use_workflow_build_id && info.assigned_build_id.is_empty() && !same_queue {
+        return Err(fail(
+            cause,
+            "Activity with UseCompatibleVersion cannot run on different task queue.",
+        ));
+    }
+    if in_session(command) && state.session_worker_queue().is_empty() {
+        return Err(fail(
+            cause,
+            "Workflow-session activities require the workflow to be bound to a worker servicing sessions, and it is not bound now",
+        ));
+    }
+    Ok(())
+}
+
+fn queue_name(command: &ScheduleActivityTaskCommandAttributes) -> &str {
+    command.task_queue.as_ref().map_or("", |queue| &queue.name)
+}
+
+fn in_session(command: &ScheduleActivityTaskCommandAttributes) -> bool {
+    let options = command.session_options.as_ref();
+    options.is_some_and(|options| options.placement.is_some())
+}
+
+/// `ValidateActivityScheduleAttributes`: also for the changed options of a pending activity.
+/// `needs_session` is whether only session activities may use the queue of the workflow.
+pub(super) fn embedded_activity(
+    command: &mut ScheduleActivityTaskCommandAttributes,
+    limits: &Limits,
+    workflow_queue: &str,
+    run_timeout: Duration,
+    needs_session: bool,
+) -> Step {
+    let cause = Cause::BadScheduleActivityAttributes;
     let queue = tqid::normalize_and_validate_user_defined(
         command.task_queue.as_mut(),
         "",
-        &info.task_queue,
+        workflow_queue,
         limits.max_id,
     );
     check(cause, queue)?;
@@ -122,39 +160,20 @@ pub(super) fn activity(
     }
     priorities::validate(command.priority.as_ref())
         .map_err(|error| fail(cause, format!("invalid priorities: {}", error.message())))?;
-    activity_timeouts(
-        command,
-        from_proto_duration(info.workflow_run_timeout.as_ref()),
-    )?;
+    activity_timeouts(command, run_timeout)?;
 
-    let queue = command.task_queue.as_ref().map_or("", |q| &q.name);
-    let same_queue = queue == info.task_queue;
-    let in_session = command
-        .session_options
-        .as_ref()
-        .is_some_and(|options| options.placement.is_some());
+    let same_queue = queue_name(command) == workflow_queue;
+    let in_session = in_session(command);
     if in_session && !same_queue {
         return Err(fail(
             cause,
             "Workflow-session activities must use the workflow task queue",
         ));
     }
-    if !in_session && same_queue && state.has_exclusive_binding() {
+    if !in_session && same_queue && needs_session {
         return Err(fail(
             cause,
             "Activities on the task queue of a workflow bound to a single-session worker require workflow-session placement",
-        ));
-    }
-    if command.use_workflow_build_id && info.assigned_build_id.is_empty() && !same_queue {
-        return Err(fail(
-            cause,
-            "Activity with UseCompatibleVersion cannot run on different task queue.",
-        ));
-    }
-    if in_session && state.session_worker_queue().is_empty() {
-        return Err(fail(
-            cause,
-            "Workflow-session activities require the workflow to be bound to a worker servicing sessions, and it is not bound now",
         ));
     }
     Ok(())

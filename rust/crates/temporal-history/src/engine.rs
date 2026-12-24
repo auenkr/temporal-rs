@@ -1,7 +1,9 @@
 //! Workflow operations of the shard's history engine. The queue engine owns
 //! this object, so keep only a weak reference back to the shard.
 mod activity;
+mod activity_control;
 mod activity_failure;
+mod activity_options;
 pub(crate) mod background;
 pub mod child;
 mod command_attributes;
@@ -11,6 +13,7 @@ mod delete;
 mod describe;
 pub mod external;
 mod history;
+mod pause;
 mod query;
 pub(crate) mod query_deadline;
 mod reset;

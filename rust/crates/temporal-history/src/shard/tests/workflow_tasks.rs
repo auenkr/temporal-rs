@@ -220,7 +220,7 @@ impl Run {
         .map(|_| ())
     }
 
-    async fn start_activity(&self) -> Token {
+    pub(super) async fn start_activity(&self) -> Token {
         let transfer = self.last_transfer();
         let dispatch = Box::pin(self.api.prepare_activity_transfer(&transfer))
             .await
@@ -253,7 +253,7 @@ impl Run {
         }
     }
 
-    async fn fail_activity(&self, token: &Token, non_retryable: bool) -> Result<(), Error> {
+    pub(super) async fn fail_activity(&self, token: &Token, non_retryable: bool) -> Result<(), Error> {
         let failure = temporal_common::failure::server("activity error", non_retryable);
         let request = api::RespondActivityTaskFailedRequest {
             namespace_id: LOCAL_NS.into(),

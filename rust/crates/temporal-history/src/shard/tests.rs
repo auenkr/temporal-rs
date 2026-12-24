@@ -1,5 +1,6 @@
 //! Shards on a store in memory that can fail, lose answers and apply writes late.
 
+mod activity_control;
 mod admin;
 mod context;
 mod controller;

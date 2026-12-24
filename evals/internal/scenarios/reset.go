@@ -195,10 +195,6 @@ func (w resetWorkflow) poll(ctx context.Context, run string) (*workflowservice.P
 }
 
 func (w resetWorkflow) completeTask(ctx context.Context, run string, workflow bool) error {
-	task, err := w.poll(ctx, run)
-	if err != nil {
-		return err
-	}
 	var commands []*commandpb.Command
 	if workflow {
 		commands = append(commands, &commandpb.Command{
@@ -207,6 +203,14 @@ func (w resetWorkflow) completeTask(ctx context.Context, run string, workflow bo
 				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
 			},
 		})
+	}
+	return w.sendCommands(ctx, run, commands...)
+}
+
+func (w resetWorkflow) sendCommands(ctx context.Context, run string, commands ...*commandpb.Command) error {
+	task, err := w.poll(ctx, run)
+	if err != nil {
+		return err
 	}
 	_, err = w.env.Client.WorkflowService().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: w.env.Namespace, Identity: "reset", TaskToken: task.GetTaskToken(), Commands: commands,

@@ -894,9 +894,30 @@ workflow between Go and the candidate and requires the same exact histories of b
 Its cases: base is current, base is older than a closed or running current run,
 buffered signals, repeated request.
 
+### Pauses and activity options (wip/m6-commands)
+
+`engine/activity_control.rs` (pause, unpause, reset, new options of pending activities),
+`engine/activity_options.rs` (merge by field mask, then the checks of a new activity) and
+`engine/pause.rs` (whole workflow).
+
+- An activity that waits is always sent again by an ActivityRetry timer, never by a
+  transfer task. An unpaused workflow sends its activities by transfer tasks.
+- A field mask may use snake or camel case. A heartbeat timeout is cut to the
+  start-to-close timeout, as for a new activity.
+- A workflow task that no worker has started fails when the workflow is paused
+  (event WorkflowTaskFailed after WorkflowExecutionPaused). The unpause schedules a new one.
+- The frontend refuses workflow pauses unless `frontend.WorkflowPauseEnabled` is set
+  (`evals/config/pause.yaml`).
+
+Differences from Go: the metrics of these requests are missing, and an unknown activity
+is reported before a missing field mask.
+
+Tests: `shard/tests/activity_control.rs`; eval scenario `pause_handoff`, which moves a
+workflow between Go and the candidate while an activity or the workflow is paused.
+
 ### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands after the merge of 521a0e6f)
 
-Compared service.proto with handler.rs: 29 of 79 RPCs exist. Everything else
+Compared service.proto with handler.rs: 35 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
 1. (Done: activity retry and timeout timers.)
@@ -908,7 +929,7 @@ returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 5. force_delete, get_workflow_execution_history_reverse, raw history.
 6. Versioned workflow and activity polls, versioned transfers,
    update_workflow_execution_options (74).
-7. pause/unpause/reset_activity, update_activity_options, pause/unpause_workflow_execution.
+7. (Done: pauses, resets and options of activities, pauses of workflows.)
 8. verify_first_workflow_task_scheduled, verify_child_execution_completion_recorded,
    refresh_workflow_tasks, rebuild_mutable_state, poll_mutable_state.
 9. Nexus operations and invoke_state_machine_method (HSM and CHASM runtime), time skipping.
