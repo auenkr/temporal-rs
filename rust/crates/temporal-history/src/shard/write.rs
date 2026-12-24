@@ -108,6 +108,16 @@ async fn with_timeout<T>(
     })
 }
 
+fn workflow_timeouts(tasks: &TaskMap) -> Vec<Task> {
+    tasks
+        .get(&Category::TIMER)
+        .into_iter()
+        .flatten()
+        .filter(|task| matches!(task.kind, TaskKind::WorkflowTaskTimeout(_)))
+        .cloned()
+        .collect()
+}
+
 /// Stores the IDs of the tasks that close a run in its execution info, and returns them
 /// (`updateCloseTaskIDs`).
 fn update_close_task_ids(
@@ -283,6 +293,7 @@ impl ShardImpl {
                 .finish(result, &[&request.new_workflow_snapshot.tasks])
                 .await?;
             Ok(Written {
+                workflow_timeouts: workflow_timeouts(&request.new_workflow_snapshot.tasks),
                 stats,
                 close_transfer_task_id: transfer,
                 close_visibility_task_id: visibility,
@@ -325,14 +336,17 @@ impl ShardImpl {
             let mut tasks = vec![&request.update_workflow_mutation.tasks];
             tasks.extend(request.new_workflow_snapshot.iter().map(|new| &new.tasks));
             let response = write.finish(result, &tasks).await?;
-            let written = |stats, (transfer, visibility)| Written {
+            let written = |stats, (transfer, visibility), tasks: &TaskMap| Written {
+                workflow_timeouts: workflow_timeouts(tasks),
                 stats,
                 close_transfer_task_id: transfer,
                 close_visibility_task_id: visibility,
             };
             Ok(WrittenUpdate {
-                updated: written(response.update_stats, updated_ids),
-                new: response.new_stats.map(|stats| written(stats, new_ids)),
+                updated: written(response.update_stats, updated_ids, tasks[0]),
+                new: response
+                    .new_stats
+                    .map(|stats| written(stats, new_ids, tasks[1])),
             })
         })
         .await

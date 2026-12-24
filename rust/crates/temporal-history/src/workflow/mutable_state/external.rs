@@ -70,6 +70,16 @@ impl MutableState {
         self.execution_info.signal_count += 1;
     }
 
+    /// `AddSignalRequested`: a repeated signal with this request ID is a duplicate from now on.
+    pub fn add_signal_requested(&mut self, request_id: &str) {
+        self.pending.add_signal_request(request_id);
+    }
+
+    /// `DeleteSignalRequested`: the caller will not send the signal again.
+    pub fn delete_signal_requested(&mut self, request_id: &str) {
+        self.pending.delete_signal_request(request_id);
+    }
+
     // Data of the workflow
 
     pub fn add_marker_recorded(

@@ -8,6 +8,8 @@ pub mod archival;
 pub mod cluster;
 mod namespace;
 mod registry;
+pub mod replication;
+pub mod validation;
 
 pub use cluster::{ClusterMetadataPersistence, Metadata};
 pub use namespace::{

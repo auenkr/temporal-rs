@@ -971,8 +971,6 @@ dependencies = [
 [[package]]
 name = "h2"
 version = "0.4.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3368,9 +3366,41 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "prost",
+ "prost-types",
  "temporal-common",
  "temporal-proto",
  "thiserror",
+]
+
+[[package]]
+name = "temporal-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "heck",
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "rand 0.9.5",
+ "temporal-common",
+ "temporal-config",
+ "temporal-dynamicconfig",
+ "temporal-membership",
+ "temporal-namespace",
+ "temporal-persistence",
+ "temporal-proto",
+ "temporal-rpc",
+ "temporal-tchannel",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3544,6 +3574,8 @@ name = "temporal-namespace"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "prost",
+ "prost-types",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
@@ -3610,12 +3642,14 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "prost",
  "serde_json",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
+ "temporal-history",
  "temporal-namespace",
  "temporal-namespace-store",
  "temporal-persistence",
@@ -3689,6 +3723,7 @@ dependencies = [
  "h2",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "md-5",
  "prost",
@@ -3736,15 +3771,21 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "temporal-client",
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
+ "temporal-frontend",
  "temporal-membership",
  "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
+ "temporal-persistence-visibility",
  "temporal-proto",
  "temporal-rpc",
+ "temporal-searchattribute",
  "temporal-tchannel",
+ "temporal-validation",
  "tokio",
  "tokio-stream",
  "tokio-util",

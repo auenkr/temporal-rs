@@ -212,6 +212,18 @@ impl Connection {
         matches!(*self.0.members[0].resolution.borrow(), Resolution::Closed)
     }
 
+    /// Tries again at once to connect to addresses that could not be reached, instead of after a delay.
+    /// Useful when there is reason to believe that they are back.
+    pub fn reset_connect_backoff(&self) {
+        for member in &self.0.members {
+            if let Resolution::Addresses(addresses) = &*member.resolution.borrow() {
+                for address in addresses.iter() {
+                    address.link.reset_backoff();
+                }
+            }
+        }
+    }
+
     async fn send(self, request: Request<Body>) -> Result<Response<Body>, Status> {
         let inner = &self.0;
         let mut request = with_current_headers(request);
@@ -313,6 +325,11 @@ fn to_status(error: BoxError) -> Status {
     while let Some(error) = source {
         if error.is::<TimeoutExpired>() {
             return Status::deadline_exceeded("context deadline exceeded");
+        }
+        // Hyper cancels queued requests when the transport closes before dispatch.
+        // A gRPC cancellation from the peer has no such source.
+        if let Some(transport) = error.downcast_ref::<hyper::Error>() {
+            lost |= transport.is_canceled() || transport.is_closed();
         }
         if let Some(h2) = error.downcast_ref::<h2::Error>() {
             lost |= h2.is_go_away() || h2.is_io();

@@ -557,3 +557,28 @@ fn unknown_fields_survive_a_transaction() {
     assert_eq!(activity.request_id, "activity-request");
     assert!(is_kept(activity));
 }
+
+#[tokio::test]
+async fn only_clean_successful_leases_reuse_the_record() {
+    use crate::workflow::cache::Cache;
+    use temporal_common::locks::Priority;
+
+    let cache = Cache::new(1, 1, crate::time::Duration::from_secs(60));
+    let (state, _) = written_run(local());
+    let key = state.workflow_key();
+    let expected = state.update_condition();
+    let acquire = || cache.acquire(key.clone(), 1, Priority::High);
+    let mut first = acquire().await.unwrap();
+    first.install(state).unwrap();
+    first.release().unwrap();
+
+    let mut second = acquire().await.unwrap();
+    assert_eq!(second.state().unwrap().update_condition(), expected);
+    drop(second);
+    let mut third = acquire().await.unwrap();
+    assert!(third.state().is_none());
+    let (dirty, _) = new_run(local(), Settings::default());
+    third.install(dirty).unwrap();
+    assert!(third.release().is_err());
+    assert!(acquire().await.unwrap().state().is_none());
+}

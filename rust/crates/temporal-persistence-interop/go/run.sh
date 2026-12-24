@@ -15,7 +15,7 @@ trap 'rm -f "$overlay"' EXIT
 {
   printf '{"Replace":{'
   separator=
-  for file in "$here"/*_test.go; do
+  for file in "$here"/*_test.go "$repo"/evals/history/testdata/persistence/*_test.go; do
     printf '%s"%s":"%s"' "$separator" "$target/$(basename "$file")" "$file"
     separator=,
   done
