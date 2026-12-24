@@ -584,6 +584,7 @@ async fn reapply_branch(
     }
     Ok(next)
 }
+
 impl WorkflowApi {
     /// The namespace's bad binaries can change between enqueue and execution.
     /// Keep the current lease across validation, replay and persistence.

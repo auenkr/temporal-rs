@@ -126,8 +126,8 @@ backoff, activity retry, user timers and retention; all visibility kinds; the
 retention step of archival; speculative workflow task timeouts.
 
 Not ported, so they go to the DLQ:
-- ResetWorkflow checks eligibility. A reset that still needs history replay goes
-  to the DLQ. Standby skips both reset and limiter release transfers.
+- ResetWorkflow uses the shared reset engine. Unsupported replay paths are
+  preserved for redrive. Standby skips both reset and limiter release transfers.
 - TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
 - StateMachineTimer, StateMachineOutbound, ChasmMemoryTimer and CHASM tasks other than Nexus
   callbacks of workflows. A standby cluster has no executor for those either. M1 adds the rest.
@@ -335,8 +335,8 @@ Do not assume that a successful outbound comparison covers a Rust limiter owner.
 ResetWorkflow reads the current pointer for closed runs, ignores superseded
 runs and pending children, checks the global namespace start version, and
 rechecks bad binaries against the current namespace. A removed bad binary or
-expired reset point needs no reset. Eligible resets still require history replay
-and a new branch. They explicitly fail as unported.
+expired reset point needs no reset. Eligible points now use the same history
+replay and persistence code as ResetWorkflowExecution.
 
 History compatibility overlays tests into the pinned Go history package.
 The release comparison checks ten lists including empty, repeated keys, multiple
@@ -356,3 +356,32 @@ had two slow iterations and a 15.1 s maximum. The other six combinations
 stayed within 5.13 s. The guard addresses the observed delay. Neither run
 reproduced the original failure in 51540685604. Keep wip/m2-restart-control
 out of production branches.
+
+### Automatic bad-binary reset
+
+The active transfer takes a low-priority run lease and rechecks the first
+resettable, unexpired point whose checksum is currently marked bad. The same
+selector is used when producing the transfer. The reset reason is the namespace
+entry's reason. The fork keeps the event immediately before the point's first
+completed workflow task. Its version comes from the base history. An inherited
+point can belong to a previous run. Acquiring that second lease is bounded
+because manual reset acquires the base before the current run.
+
+Use the internal reset operation with the leases already held. Calling the
+public RPC would acquire the run again and apply user-initiated rate limits.
+Automatic resets exclude no reapplicable events. The request ID is fresh with
+deduplication enabled and otherwise comes from the base start. Unsupported
+replay paths and malformed point boundaries detected before replay surface
+as unported tasks for redrive. No second reset should occur when a transfer
+for the replaced run is delivered again.
+
+The auto_reset Evals scenario stamps a workflow task, completes a second task,
+then uses Go Frontend for UpdateNamespace and restores the selected Frontend.
+The SDK connection may still be reconnecting when the new frontend is healthy,
+so the namespace update waits for channel readiness. Restarting the selected
+History loads the new namespace configuration. A signal triggers the transfer
+without any reset RPC. Check the reset failure, fork, termination, both signals
+and Go takeover. The reset_handoff scenario separately covers manual reset.
+The shard tests also exercise duplicate transfer delivery and a reset across
+continue-as-new. The integration base includes Matching 96d0d3cd and the M6
+reset and M1 callback handoff at 372af26a.
