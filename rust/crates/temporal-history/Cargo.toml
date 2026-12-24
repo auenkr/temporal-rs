@@ -16,16 +16,18 @@ prost-types = { workspace = true }
 serde = { workspace = true }
 temporal-chasm = { path = "../temporal-chasm" }
 temporal-common = { path = "../temporal-common" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
