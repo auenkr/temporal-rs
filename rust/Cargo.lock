@@ -2793,6 +2793,7 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "temporal-common",
  "temporal-proto",
  "thiserror",
 ]
@@ -2886,10 +2887,13 @@ dependencies = [
  "serde",
  "temporal-chasm",
  "temporal-common",
+ "temporal-namespace",
  "temporal-proto",
+ "temporal-worker-versioning",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

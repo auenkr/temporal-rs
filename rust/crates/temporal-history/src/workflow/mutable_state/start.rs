@@ -14,12 +14,12 @@ use temporal_proto::temporal::api::workflow::v1::{ResetPoints, VersioningOverrid
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::historyservice::v1::StartWorkflowExecutionRequest;
+use temporal_worker_versioning::version;
 
 use super::{EMPTY_UUID, MutableState, invalid_action};
 use crate::constants::{EMPTY_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, Result};
 use crate::history_builder::EventAttributes;
-use crate::shared::worker_versioning::{version_from_deployment, version_from_string};
 use crate::time::{
     self, Duration, Time, from_proto_duration, from_proto_timestamp, time_value, to_proto_duration,
     to_proto_timestamp,
@@ -289,11 +289,11 @@ fn convert_old_override(source: &mut VersioningOverride) {
         }))
     };
     if let Some(deployment) = source.deployment.take() {
-        source.r#override = pinned(Some(version_from_deployment(&deployment)));
+        source.r#override = pinned(Some(version::external_from_deployment(&deployment)));
         source.set_behavior(VersioningBehavior::Unspecified);
     }
     if !source.pinned_version.is_empty() {
-        source.r#override = pinned(version_from_string(&source.pinned_version));
+        source.r#override = pinned(version::external_from_string_v31(&source.pinned_version));
         source.pinned_version.clear();
         source.set_behavior(VersioningBehavior::Unspecified);
     }
