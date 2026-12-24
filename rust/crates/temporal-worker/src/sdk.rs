@@ -12,10 +12,9 @@ use temporal_proto::temporal::api::{
 use temporal_worker_versioning::{Version, version};
 use temporalio_client::Client;
 use temporalio_common::data_converters::RawValue;
-use temporalio_macros::{activities, workflow, workflow_methods};
+use temporalio_macros::activities;
 use temporalio_sdk::{
-    Runtime, TimerResult, Worker, WorkerOptions, WorkflowContext, WorkflowResult,
-    WorkflowTermination,
+    Runtime, Worker, WorkerOptions,
     activities::{ActivityContext, ActivityError},
 };
 
@@ -87,45 +86,13 @@ impl VersionActivities {
     }
 }
 
-/// Reserves the V1 schedule workflow ID while the CHASM schedule becomes visible.
-/// This must be a durable timer, with the same duration as service/worker/dummy/workflow.go.
-#[workflow]
-#[derive(Default)]
-struct ScheduleReservation;
-
-#[workflow_methods]
-impl ScheduleReservation {
-    #[run(name = "temporal-sys-dummy-workflow")]
-    async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
-        match ctx.timer(std::time::Duration::from_secs(15 * 60)).await {
-            TimerResult::Fired => Ok(()),
-            TimerResult::Cancelled => Err(WorkflowTermination::cancelled()),
-        }
-    }
-}
-
-/// Replay an unmodified binary History from either SDK against the Rust implementation.
-pub async fn replay_reservation(history: &[u8]) -> anyhow::Result<()> {
-    use temporalio_common::protos::temporal::api::history::v1::History;
-    use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
-
-    let options = WorkflowReplayerOptions::new()
-        .register_workflow::<ScheduleReservation>()?
-        .build();
-    WorkflowReplayer::new(options)?
-        .replay_workflow(History::decode(history)?.into())
-        .await?;
-    Ok(())
-}
-
-/// Use a namespace-bound SDK client. Register workflow and activity polling together.
+/// Use a namespace-bound SDK client for activity-only polling.
 pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow::Result<Worker> {
     ensure!(
         !queue.starts_with("temporal-sys-") && !queue.is_empty(),
         "use an isolated queue"
     );
     let options = WorkerOptions::new(queue)
-        .register_workflow::<ScheduleReservation>()?
         .register_activities(VersionActivities {
             client: client.clone(),
         })
