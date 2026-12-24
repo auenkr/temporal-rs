@@ -165,6 +165,10 @@ func (s *standaloneTargets) standaloneAnswers(ctx context.Context, svc workflows
 		response, err := svc.ValidateWorkerDeploymentVersionComputeConfig(ctx, validate)
 		add("validate compute "+validate.String(), response, err)
 	}
+	for _, size := range []int32{0, 2147483647} {
+		archives, err := svc.ListArchivedWorkflowExecutions(ctx, &workflowservice.ListArchivedWorkflowExecutionsRequest{Namespace: ns, PageSize: size})
+		add(fmt.Sprintf("list archived workflows %d", size), archives, err)
+	}
 	createdRule, err := svc.CreateWorkflowRule(ctx, &workflowservice.CreateWorkflowRuleRequest{Namespace: ns})
 	add("create rule without spec", createdRule, err)
 	describedRule, err := svc.DescribeWorkflowRule(ctx, &workflowservice.DescribeWorkflowRuleRequest{Namespace: ns, RuleId: "missing"})

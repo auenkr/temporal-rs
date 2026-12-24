@@ -19,6 +19,10 @@ import (
 func endpointAnswers(ctx context.Context, svc operatorservice.OperatorServiceClient, ns, suffix string) []standaloneAnswer {
 	const missing = "d2595cb3-3b21-4026-a3e8-17bc32fb2a2b"
 	var answers []standaloneAnswer
+	clusters, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{})
+	answers = append(answers, standaloneAnswer{"operator list clusters", clusters, err})
+	page, err := svc.ListClusters(ctx, &operatorservice.ListClustersRequest{PageSize: 1})
+	answers = append(answers, standaloneAnswer{"operator first cluster", page, err})
 	created := map[string]string{}
 	normalize := func(endpoint *nexuspb.Endpoint) {
 		name, ok := created[endpoint.GetId()]

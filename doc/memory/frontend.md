@@ -674,3 +674,9 @@ The other four methods default to disabled. Go records force_scan and the
 request ID only in its wide event, which the Rust namespace handler lacks.
 The swap comparison checks the default gate. Enabled CRUD still needs an
 integration fixture. ListArchivedWorkflowExecutions needs the archiver.
+
+Frontend swap 51581884291 passed on 8920aca6 (90 standalone answers).
+Operator.ListClusters shares the Admin database page reader and its default
+of 100 entries. Map cluster_address to address. Archived workflow listing
+now checks page size and both archival gates before namespace state. It
+returns Unimplemented for enabled archives until a visibility archiver exists.

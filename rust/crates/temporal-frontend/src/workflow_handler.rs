@@ -89,6 +89,7 @@ struct Limits {
     /// The kinds of callbacks that workflows may have.
     callback_kinds: Property<Vec<CallbackKind>, Namespace>,
     workflow_rules: Property<bool, Namespace>,
+    archival_page_size: Property<i64, Global>,
     max_rules: Property<i64, Namespace>,
     controller_enabled: Property<bool, Namespace>,
     max_deployments: Property<i64, Namespace>,
@@ -301,6 +302,7 @@ impl WorkflowHandler {
                 blob_size_warn: keys::BLOB_SIZE_LIMIT_WARN.get(config),
                 callback_kinds: keys::workflow::ENABLED_CALLBACK_KINDS.get(config),
                 workflow_rules: keys::WORKFLOW_RULES_AP_IS_ENABLED.get(config),
+                archival_page_size: keys::VISIBILITY_ARCHIVAL_QUERY_MAX_PAGE_SIZE.get(config),
                 max_rules: keys::MAX_WORKFLOW_RULES_PER_NAMESPACE.get(config),
                 controller_enabled: keys::worker_controller::WORKER_CONTROLLER_ENABLED.get(config),
                 max_deployments: keys::MATCHING_MAX_DEPLOYMENTS.get(config),
@@ -468,6 +470,7 @@ handlers! {
     create_workflow_rule: CreateWorkflowRuleRequest => CreateWorkflowRuleResponse,
     describe_workflow_rule: DescribeWorkflowRuleRequest => DescribeWorkflowRuleResponse,
     delete_workflow_rule: DeleteWorkflowRuleRequest => DeleteWorkflowRuleResponse,
+    list_archived_workflow_executions: ListArchivedWorkflowExecutionsRequest => ListArchivedWorkflowExecutionsResponse,
     list_workflow_rules: ListWorkflowRulesRequest => ListWorkflowRulesResponse,
     trigger_workflow_rule: TriggerWorkflowRuleRequest => TriggerWorkflowRuleResponse,
     register_namespace: RegisterNamespaceRequest => RegisterNamespaceResponse,

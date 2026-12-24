@@ -109,3 +109,18 @@ impl WorkflowHandler {
         Err(ServiceError::unimplemented("method TriggerWorkflowRule not supported").into())
     }
 }
+
+impl WorkflowHandler {
+    pub(super) async fn list_archived_workflow_executions(&self, _: Context, request: ListArchivedWorkflowExecutionsRequest) -> Result<ListArchivedWorkflowExecutionsResponse, Status> {
+        let max = self.limits.archival_page_size.get() as i32;
+        if request.page_size > 0 && request.page_size > max {
+            return Err(ServiceError::invalid_argument(format!("PageSize is larger than allowed {max}.")).into());
+        }
+        self.namespaces()?.check_visibility_archival()?;
+        let namespace = self.registry.by_name(&request.namespace).await?;
+        if namespace.visibility_archival().state != temporal_proto::temporal::api::enums::v1::ArchivalState::Enabled {
+            return Err(ServiceError::invalid_argument("Namespace is not configured for visibility archival.").into());
+        }
+        Err(ServiceError::unimplemented("visibility archiver unavailable").into())
+    }
+}

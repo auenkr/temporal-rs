@@ -53,10 +53,12 @@ pub async fn workflow_service(
     let endpoints = workflow.endpoint_registry().cloned();
     let polls = workflow.poll_tasks().clone();
     let admin = Arc::new(admin::handler(shared, stores.clone())?);
+    let database = admin.database();
     let admin = Intercepted::new(chain.clone(), admin);
     let operator = Intercepted::new(
         chain.clone(),
         Arc::new(Operator {
+            database,
             workflow: workflow.clone(),
             frontend: shared.clients.frontend(),
             current_cluster: shared.cluster.current_cluster_name().to_owned(),

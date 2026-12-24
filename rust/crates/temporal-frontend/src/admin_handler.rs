@@ -45,7 +45,7 @@ use crate::{
     workflow_handler::{Context, Stores, validate_execution},
 };
 
-const LIST_CLUSTERS_PAGE_SIZE: i32 = 100;
+pub(crate) const LIST_CLUSTERS_PAGE_SIZE: i32 = 100;
 
 /// What the handlers need to know about the hosts of this cluster.
 pub trait Hosts: Send + Sync {
@@ -132,6 +132,8 @@ fn parse_host_id(id: &str) -> Result<Vec<u8>, ServiceError> {
 }
 
 impl AdminHandler {
+    pub fn database(&self) -> Arc<dyn Database> { self.parts.database.clone() }
+
     pub fn new(config: &Arc<Collection>, parts: Parts) -> Self {
         Self {
             parts,
