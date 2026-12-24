@@ -74,7 +74,7 @@ func exerciseTimeout(ctx context.Context, e *Env, restart bool) error {
 	timeout := 3 * time.Second
 	var unlock func() error
 	if restart {
-		timeout = 15 * time.Second
+		timeout = 30 * time.Second
 		var err error
 		unlock, err = holdVisibility(ctx)
 		if err != nil {
@@ -176,6 +176,9 @@ func exerciseTimeout(ctx context.Context, e *Env, restart bool) error {
 		}
 		if after.shard != before.shard || after.epoch <= before.epoch {
 			return fmt.Errorf("invalid shard handoff %+v -> %+v", before, after)
+		}
+		if err := verifyDuplicateStart(ctx, e.Namespace, namespace, queue, first); err != nil {
+			return err
 		}
 	}
 	second, err := poll()
