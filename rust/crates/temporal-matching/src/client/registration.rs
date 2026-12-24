@@ -189,7 +189,8 @@ impl<V: DeploymentVisibility + ?Sized> DeploymentClient for Deployments<V> {
             Err(status) => return Err(status.into()),
         };
         if !exists {
-            let count = self.visibility
+            let count = self
+                .visibility
                 .count(namespace.id(), name, VISIBILITY_QUERY);
             let count = match deadline {
                 Some(end) => tokio::time::timeout_at(end, count)

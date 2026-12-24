@@ -184,11 +184,7 @@ impl Calculator<'_> {
 
     /// The build ID and those that redirect to it, also by rules that were deleted not longer than
     /// `grace_period` ago.
-    fn with_upstream<'b>(
-        &'b self,
-        build_id: &'b str,
-        grace_period: Duration,
-    ) -> BTreeSet<&'b str> {
+    fn with_upstream<'b>(&'b self, build_id: &'b str, grace_period: Duration) -> BTreeSet<&'b str> {
         let now = unix_nanos(self.time);
         let counts = |rule: &&RedirectRule| {
             rule.delete_timestamp.is_none_or(|deleted| {
@@ -292,8 +288,9 @@ mod tests {
         AssignmentRule {
             rule: Some(BuildIdAssignmentRule {
                 target_build_id: target.into(),
-                ramp: ramp
-                    .map(|ramp_percentage| Ramp::PercentageRamp(RampByPercentage { ramp_percentage })),
+                ramp: ramp.map(|ramp_percentage| {
+                    Ramp::PercentageRamp(RampByPercentage { ramp_percentage })
+                }),
             }),
             ..Default::default()
         }

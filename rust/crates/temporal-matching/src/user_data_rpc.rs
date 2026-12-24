@@ -438,7 +438,9 @@ impl Engine {
     ) -> Result<GetWorkerBuildIdCompatibilityResponse> {
         let r = request.request.unwrap_or_default();
         let manager = match self.load_owner(&request.namespace_id, &r.task_queue).await {
-            Err(error) if matches!(error.kind(), ErrorKind::NotFound(_)) => return Ok(Default::default()),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound(_)) => {
+                return Ok(Default::default());
+            }
             manager => manager?,
         };
         let data = manager.user_data.user_data()?;

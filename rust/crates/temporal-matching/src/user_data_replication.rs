@@ -327,7 +327,12 @@ mod tests {
         let data = data.per_type[&1].deployment_data.as_ref().unwrap();
         let deployments = data.deployments_data.iter();
         deployments
-            .map(|(name, d)| (name.as_str(), d.routing_config.as_ref().unwrap().revision_number))
+            .map(|(name, d)| {
+                (
+                    name.as_str(),
+                    d.routing_config.as_ref().unwrap().revision_number,
+                )
+            })
             .collect()
     }
 

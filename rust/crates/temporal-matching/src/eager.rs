@@ -60,14 +60,19 @@ impl Engine {
         let items = &request.items;
         let requested = items.iter().map(|item| i64::from(item.count.max(0))).sum();
         let metrics = &manager.metrics;
-        defs::EAGER_DISPATCH_REQUESTS.with(metrics).record(requested);
+        defs::EAGER_DISPATCH_REQUESTS
+            .with(metrics)
+            .record(requested);
         // All targets first, so that an invalid item does not use up tokens for others.
         let targets = manager
             .eager_targets(items, max_id_length)
             .await
             .inspect_err(|_| record(metrics, "error", requested))?;
-        let priority =
-            |item: &Item| manager.config.clip_priority(item.priority.as_ref().map_or(0, |p| p.priority_key));
+        let priority = |item: &Item| {
+            manager
+                .config
+                .clip_priority(item.priority.as_ref().map_or(0, |p| p.priority_key))
+        };
         let (granted, outcomes) = grant(
             items,
             priority,

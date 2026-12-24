@@ -118,11 +118,8 @@ impl Engine {
             services.queues.metrics.clone(),
             services.queues.time.clone(),
         );
-        let workflows_exist = WorkflowsExist::new(
-            &config,
-            services.visibility.clone(),
-            &services.queues.time,
-        );
+        let workflows_exist =
+            WorkflowsExist::new(&config, services.visibility.clone(), &services.queues.time);
         Arc::new(Self {
             workflows_exist,
             workers,
@@ -324,9 +321,9 @@ impl Manager {
     ) -> Result<T> {
         let data = self.user_data.user_data()?;
         let data = data.as_ref().and_then(|d| d.data.as_ref());
-        Ok(f(data.and_then(|d| {
-            d.per_type.get(&self.partition.task_type())
-        })))
+        Ok(f(
+            data.and_then(|d| d.per_type.get(&self.partition.task_type()))
+        ))
     }
     /// Whether the default queue, or the one of a build ID, has had a poller since `earliest`.
     pub(crate) fn has_poller_after(&self, build_id: &str, earliest: i64) -> bool {
