@@ -475,7 +475,10 @@ async fn invalid_answers() {
     let mut refused = |message: &Message, text: &str| {
         assert_error(update.on_protocol_message(message, &mut events), text);
     };
-    refused(&Message::default(), "Update u received message with nil body");
+    refused(
+        &Message::default(),
+        "Update u received message with nil body",
+    );
     let junk = Any {
         type_url: "nonsense".to_owned(),
         value: b"nonsense".to_vec(),
@@ -874,7 +877,12 @@ async fn suggestion_to_continue_as_new() {
     assert!(!registry.suggest_continue_as_new());
     create(&registry, "2").await;
     assert!(registry.suggest_continue_as_new());
-    for (total, fraction, expected) in [(10, 0.5, false), (1, 0.5, true), (1, 0.0, false), (0, 1.0, false)] {
+    for (total, fraction, expected) in [
+        (10, 0.5, false),
+        (1, 0.5, true),
+        (1, 0.0, false),
+        (0, 1.0, false),
+    ] {
         let mut limits = limits.lock().unwrap();
         limits.total = total;
         limits.suggest_continue_as_new = fraction;
@@ -1045,7 +1053,9 @@ async fn callbacks_of_other_requests() {
     assert_eq!(ids(&mut events), [stored("other")]);
     assert!(in_flight().is_empty(), "stored with the accepted event");
     let busy = attach(&mut events, "late").unwrap_err();
-    assert!(matches!(&busy, Error::Service(e) if matches!(e.kind(), ErrorKind::ResourceExhausted(_))));
+    assert!(
+        matches!(&busy, Error::Service(e) if matches!(e.kind(), ErrorKind::ResourceExhausted(_)))
+    );
     events.effects.apply();
 
     assert_eq!(attach(&mut events, "known"), Ok(false));

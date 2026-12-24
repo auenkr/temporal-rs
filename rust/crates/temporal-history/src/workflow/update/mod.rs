@@ -422,11 +422,7 @@ impl Update {
 
     /// Attaches the callbacks of a request to an update that another request admitted. Before the
     /// update is accepted, they are only kept in memory. Returns whether an event was written.
-    pub fn attach_callbacks(
-        &self,
-        request: &Request,
-        store: &mut dyn EventStore,
-    ) -> Result<bool> {
+    pub fn attach_callbacks(&self, request: &Request, store: &mut dyn EventStore) -> Result<bool> {
         if request.completion_callbacks.is_empty() {
             return Ok(false);
         }
@@ -445,8 +441,8 @@ impl Update {
             .into()),
             State::Admitted | State::Sent => {
                 let mut pending = fields.pending_callbacks.iter();
-                let is_known = is_original
-                    || pending.any(|pending| pending.request_id == request.request_id);
+                let is_known =
+                    is_original || pending.any(|pending| pending.request_id == request.request_id);
                 if !is_known {
                     fields.pending_callbacks.push(PendingCallbacks {
                         request_id: request.request_id.clone(),
@@ -574,7 +570,11 @@ impl Update {
             let mut fields = self.fields();
             // `Admitted` if the registry was cleared after the update was sent, and a retry admitted
             // it again.
-            self.check_state(&fields, validation::ACCEPTANCE, &[State::Sent, State::Admitted])?;
+            self.check_state(
+                &fields,
+                validation::ACCEPTANCE,
+                &[State::Sent, State::Admitted],
+            )?;
             validation::acceptance(message)?;
             self.instrumentation
                 .count(defs::MESSAGE_TYPE_ACCEPT_WORKFLOW_EXECUTION_UPDATE_COUNTER);
@@ -656,11 +656,7 @@ impl Update {
         self.restore_on_rollback(State::ProvisionallyCompleted, previous, effects);
     }
 
-    fn on_response(
-        self: &Arc<Self>,
-        message: Response,
-        store: &mut dyn EventStore,
-    ) -> Result<()> {
+    fn on_response(self: &Arc<Self>, message: Response, store: &mut dyn EventStore) -> Result<()> {
         let outcome = message.outcome.clone().unwrap_or_default();
         let (previous, accepted_event_id) = {
             let mut fields = self.fields();
@@ -808,9 +804,8 @@ impl Body {
 }
 
 fn decode<M: prost::Message + Default>(body: &Any) -> Result<M> {
-    M::decode(&*body.value).map_err(|error| {
-        Error::invalid_argument(format!("unable to unmarshal request: {error}"))
-    })
+    M::decode(&*body.value)
+        .map_err(|error| Error::invalid_argument(format!("unable to unmarshal request: {error}")))
 }
 
 fn pack(request: &Request) -> Result<Any> {
@@ -819,9 +814,8 @@ fn pack(request: &Request) -> Result<Any> {
 }
 
 fn unpack_request(request: &Any) -> Result<Request> {
-    Request::decode(&*request.value).map_err(|error| {
-        Error::internal(format!("unable to unmarshal original request: {error}"))
-    })
+    Request::decode(&*request.value)
+        .map_err(|error| Error::internal(format!("unable to unmarshal original request: {error}")))
 }
 
 fn failed(failure: Failure) -> Outcome {

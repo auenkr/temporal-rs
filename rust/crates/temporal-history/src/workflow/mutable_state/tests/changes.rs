@@ -220,7 +220,12 @@ fn callbacks_are_refused() {
 async fn update_registry() {
     fn registry(updates: &StoredUpdates<'_>) -> Registry {
         let namespace = "namespace".to_owned();
-        Registry::new(updates, namespace, Handler::noop(), Box::new(Limits::default))
+        Registry::new(
+            updates,
+            namespace,
+            Handler::noop(),
+            Box::new(Limits::default),
+        )
     }
     fn message(body: &impl prost::Name) -> Message {
         Message {

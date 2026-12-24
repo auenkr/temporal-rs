@@ -68,10 +68,9 @@ impl AbortReason {
                 | S::ProvisionallyCompletedAfterAccepted,
             ) => Some(Abort::Failure(Box::new(workflow_completed_failure()))),
 
-            (
-                Self::WorkflowTaskFailed,
-                S::Created | S::ProvisionallyAdmitted | S::Admitted,
-            ) => cleared(),
+            (Self::WorkflowTaskFailed, S::Created | S::ProvisionallyAdmitted | S::Admitted) => {
+                cleared()
+            }
             // The worker has seen the update, so a retry would probably fail the next task too.
             (Self::WorkflowTaskFailed, S::Sent) => error(workflow_task_failed()),
             (
