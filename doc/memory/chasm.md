@@ -138,3 +138,9 @@ Pure tasks compare scheduled time first. Equal keys reuse local data and
 status, while inserts clear incoming statuses. The overlay compares Go
 applyUpdates against Rust after an insertion, removal, and reschedule.
 Persisted-node mutation does not yet maintain visibility or runtime caches.
+
+NodesSnapshot now reads and writes the reserved root child via Stored so
+unknown request-ID payload fields survive. attach_request_id takes the
+transaction transition and returns a child-only delta. The Go fixture
+compares the complete node produced by CloseTransaction. A future mutable
+context should stage these updates until the enclosing transaction commits.

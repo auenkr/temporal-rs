@@ -1,6 +1,7 @@
 //! Persisted CHASM tree snapshots and their cluster-local physical task state.
 
 mod replication;
+mod requests;
 pub use replication::NodesMutation;
 use std::collections::BTreeMap;
 
