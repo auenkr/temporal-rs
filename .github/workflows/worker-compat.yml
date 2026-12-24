@@ -88,7 +88,8 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
             "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
             "$PWD/cmd/evals/standalone_test.go" "$PWD/worker/testdata/standalone_test.go" \
@@ -100,6 +101,8 @@ jobs:
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           grep -F -- '--- PASS: TestWorkerCLI' "$RUNNER_TEMP/worker-cli.log"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestWorkerServiceSchedule$' ./cmd/evals | tee "$RUNNER_TEMP/worker-schedule.log"
+          grep -F -- '--- PASS: TestWorkerServiceSchedule' "$RUNNER_TEMP/worker-schedule.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestRustFrontendBatchReplay$' ./cmd/evals | tee "$RUNNER_TEMP/frontend-batch.log"
           grep -F -- '--- PASS: TestRustFrontendBatchReplay' "$RUNNER_TEMP/frontend-batch.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestDeploymentDrainage$' ./cmd/evals | tee "$RUNNER_TEMP/drainage.log"
