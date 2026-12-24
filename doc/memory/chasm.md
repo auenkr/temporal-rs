@@ -384,3 +384,34 @@ The corrected response in 3184f1be passed direct History comparison
 51660537374 with 24 terminal histories. M5 integration 6e07277f passed
 51660546300 after replacing both Frontend and History, including exact
 HTTP duplicate responses, all three outcomes and persisted events.
+
+## Workflow Nexus completion using CHASM references
+
+Use nexus_chasm in evals.yml. Both nexusoperation.enableChasmWorkflowOperations
+and nexusoperation.chasmWorkflowOperationsRolloutPercent=100 are required
+on the scheduling Go History host. StartNexusCompletion reads the actual
+token from the Nexus worker. CompletionTarget resolves the execution
+from either the HSM fields or the serialized component ref.
+
+CompleteNexusOperationChasm already receives Temporal failures. Resolve
+the component at its initial transition, then invoke handle_completion
+with progress intent under the workflow lease. Only a pre-handler
+NotFound with a nonempty request ID permits trying the current run after
+reset. Never retry against another run after an operation ID mismatch.
+Commit the terminal event, workflow task, CHASM mutation and deletion
+tombstones together. A duplicate finds no child. Go enriches NotFound
+with the archetype display name and business ID.
+
+Control 51665836421 reached Unimplemented on Rust. Run 51666446388 passed
+the event comparisons but Rust said "component not found". M5 HTTP
+51666568174 caught the body mismatch. On 176e76c6, 51667335762 verified
+24 exact duplicate messages and terminal histories across eight service
+configurations, including early success with a workflow link, failure
+and cancellation. HTTP passed with Go History in 51666980473 and with
+both Rust services at a81e046e in 51667408069.
+
+This implementation handles operations under a workflow. The standalone
+root requires a separate execution lifecycle, visibility and retention.
+New sibling side effects fail before persistence. Real reset successors,
+multiple simultaneous operations and cross-cluster replication still
+need live comparisons.
