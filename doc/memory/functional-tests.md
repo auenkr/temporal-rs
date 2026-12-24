@@ -47,3 +47,14 @@ at versioning_test_env.go:671. Its Go hook permits a stale routing revision only
 test namespace. The functional workflow applies rust/functional-hooks.patch to the runner
 checkout so Matching observes a namespace marker for the lifetime of that hook. Normal
 server builds never read markers. The hook does not bypass the version data revision check.
+
+The comparison in 51577635507 replayed Rust 51571764011 against Go 51550613704.
+All seven groups (deployment, nexus, priority, session, task-queue, versioning and
+versioning-old) had zero PostgreSQL connection-limit log lines on both sides.
+There were 72 Rust-only failures, 3 Go-only failures, no shared failures and no
+differences in skips or missing tests. The previous comparison 51556564885 had
+105 Rust-only failures. Keep the failures visible even when tests depend on
+in-process observations. For example, TestTaskValidatorBacklog requires both
+the right loaded count and a Go capture of Matching's DroppedTasksCounter.
+The five cases with invalid tasks time out on this combined condition, so this
+assertion alone cannot tell us whether Matching removed those tasks.
