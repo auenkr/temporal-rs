@@ -28,6 +28,16 @@ pub fn last(history: &[VersionedTransition]) -> Option<&VersionedTransition> {
     history.last()
 }
 
+/// Go's `UpdatedTransitionHistory`: adds a transition that happened in this failover version.
+pub fn advance(history: &mut Vec<VersionedTransition>, version: i64) {
+    let transition_count = history.last().map_or(0, |last| last.transition_count) + 1;
+    history.pop_if(|last| last.namespace_failover_version == version);
+    history.push(VersionedTransition {
+        namespace_failover_version: version,
+        transition_count,
+    });
+}
+
 /// Orders by failover version, then by transition count. An absent transition equals an empty one.
 pub fn compare(a: Option<&VersionedTransition>, b: Option<&VersionedTransition>) -> Ordering {
     let key = |t: Option<&VersionedTransition>| {
@@ -93,6 +103,15 @@ mod tests {
             namespace_failover_version: version,
             transition_count: count,
         }
+    }
+
+    #[test]
+    fn advancing() {
+        let mut history = Vec::new();
+        for version in [1, 1, 3, 3, 3] {
+            advance(&mut history, version);
+        }
+        assert_eq!(history, [transition(1, 2), transition(3, 5)]);
     }
 
     #[test]
