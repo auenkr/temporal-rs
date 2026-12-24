@@ -13,6 +13,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
 - [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator
 - [frontend.md](frontend.md): RPC and HTTP route status, interceptor order, tokens
+- [validation.md](validation.md): request checks shared by services, URL parsing, comparison with Go
 - [matching.md](matching.md): design of the matching service, rules against lost tasks, concurrency, status
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
 
