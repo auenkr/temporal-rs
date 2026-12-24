@@ -23,6 +23,17 @@ pub struct Params {
     pub burst: i64,
 }
 
+/// Converts as Go on amd64, where a value that does not fit becomes the minimum. An interval that is
+/// too long therefore is negative, which means no tokens at all.
+fn to_nanos(value: f64) -> i64 {
+    // The bounds are exactly -2^63 and 2^63.
+    if (i64::MIN as f64..-(i64::MIN as f64)).contains(&value) {
+        value as i64
+    } else {
+        i64::MIN
+    }
+}
+
 impl Params {
     pub const NO_LIMIT: Self = Self {
         interval: 0,
@@ -38,7 +49,7 @@ impl Params {
             };
         }
         Self {
-            interval: (NANOS_PER_SECOND as f64 / rate) as i64,
+            interval: to_nanos(NANOS_PER_SECOND as f64 / rate),
             burst: duration_nanos(burst.min(MAX_BURST)),
         }
     }
@@ -54,7 +65,7 @@ impl Params {
     /// Limits to a fraction of the original rate.
     pub fn divide_interval(self, by: f32) -> Self {
         Self {
-            interval: (self.interval as f32 / by) as i64,
+            interval: to_nanos(f64::from(self.interval as f32 / by)),
             burst: self.burst,
         }
     }
@@ -63,7 +74,7 @@ impl Params {
 impl Ready {
     /// Nanoseconds until the limiter is ready; ready now if not positive.
     pub fn delay(self, now: i64) -> i64 {
-        self.0 - now
+        self.0.wrapping_sub(now)
     }
 
     /// The state after using `tokens`, which is negative to give tokens back.
@@ -75,7 +86,10 @@ impl Ready {
         if p.never() {
             return NEVER;
         }
-        Self(self.clipped(p, now) + tokens * p.interval)
+        Self(
+            self.clipped(p, now)
+                .wrapping_add(tokens.wrapping_mul(p.interval)),
+        )
     }
 
     /// Limits how far in the future the ready time is, after the parameters changed.
@@ -84,7 +98,8 @@ impl Ready {
         if p.never() {
             return NEVER;
         }
-        self.min(Self(now + max_tokens * p.interval + p.burst))
+        let max_delay = max_tokens.wrapping_mul(p.interval).wrapping_add(p.burst);
+        self.min(Self(now.wrapping_add(max_delay)))
     }
 
     /// The number of tokens that can be used now.
@@ -95,12 +110,13 @@ impl Ready {
         if !p.limited() {
             return i32::MAX;
         }
-        let tokens = (now - self.clipped(p, now)) / p.interval + 1;
-        i32::try_from(tokens).unwrap_or(i32::MAX)
+        let tokens = now.wrapping_sub(self.clipped(p, now)) / p.interval;
+        let tokens = tokens.wrapping_add(1);
+        tokens.min(i64::from(i32::MAX)) as i32
     }
 
     fn clipped(self, p: Params, now: i64) -> i64 {
-        now.max(self.0 + p.burst) - p.burst
+        now.max(self.0.wrapping_add(p.burst)).wrapping_sub(p.burst)
     }
 }
 
@@ -134,6 +150,28 @@ mod tests {
         assert!(now >= ready.0);
         ready = ready.consume(p, now, 1);
         assert!(now < ready.0);
+    }
+
+    #[test]
+    fn intervals_that_do_not_fit_admit_nothing() {
+        let p = Params::new(1e-3, SECOND).divide_interval(1e-9);
+        assert!(p.never());
+        assert_eq!(Ready::default().available(p, now()), 0);
+        assert!(Params::new(f64::NAN, SECOND).never());
+        assert!(!Params::new(f64::INFINITY, SECOND).limited());
+    }
+
+    #[test]
+    fn extreme_values_wrap() {
+        let p = Params {
+            interval: i64::MAX,
+            burst: 1,
+        };
+        let now = now();
+        let ready = Ready::default().consume(p, now, i64::MAX);
+        // (2^63 - 1)^2 is 1 modulo 2^64.
+        assert_eq!(ready, Ready(now - 1 + 1));
+        assert_eq!(ready.clip(p, now, i64::MAX), ready);
     }
 
     fn effective_rate(gap_ms: std::ops::Range<i64>, recycle: bool) -> f64 {
