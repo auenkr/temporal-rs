@@ -11,6 +11,14 @@ use temporal_common::tqid::Partition;
 use temporal_proto::temporal::api::workflowservice::v1 as workflow;
 use temporal_proto::temporal::server::api::persistence::v1::TaskInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::{LimiterHint, TaskForwardInfo};
+use tokio::time::Instant;
+
+/// How much of the interval of a poll is random.
+const JITTER_RATIO: f64 = 1.0 / 6.0;
+/// Below that, intervals are not random.
+const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// What a poll leaves of the time of its request.
+const RETURN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub enum Poll {
     Nexus,
@@ -106,7 +114,17 @@ impl Engine {
             q.update_poller(&meta.identity, meta.clone());
         }
         loop {
-            let mut matched = match q.poll(meta.clone(), call.clone()).await? {
+            let wait = CallContext {
+                deadline: Some(poll_deadline(
+                    m.config.long_poll_expiration_interval().to_std(),
+                    !meta.forwarded_from.is_empty(),
+                    call.deadline,
+                    Instant::now(),
+                    rand::random(),
+                )),
+                ..call.clone()
+            };
+            let mut matched = match q.poll(meta.clone(), wait).await? {
                 None => return Ok(None),
                 Some(PollMatch::Started(response)) => return Ok(Some(response)),
                 Some(PollMatch::Task(matched)) => matched,
@@ -198,5 +216,53 @@ impl Engine {
             }
             return Ok(Some(response));
         }
+    }
+}
+
+/// When a poll gives up. It ends before the request does, so that the worker gets an empty answer and
+/// no error. `random` is at least 0 and less than 1; it keeps the workers that came at the same time
+/// from coming back at the same time. Forwarded polls end with the original ones.
+fn poll_deadline(
+    mut interval: std::time::Duration,
+    is_forwarded: bool,
+    request_deadline: Option<Instant>,
+    now: Instant,
+    random: f64,
+) -> Instant {
+    if !is_forwarded {
+        let jitter = interval.mul_f64(JITTER_RATIO);
+        let jitter = jitter.min(interval.saturating_sub(MIN_INTERVAL));
+        interval = interval.saturating_sub(jitter.mul_f64(random));
+    }
+    let end = now + interval;
+    request_deadline.map_or(end, |deadline| {
+        let latest = deadline.checked_sub(RETURN_BUDGET).unwrap_or(now);
+        latest.clamp(now, end)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as StdDuration;
+
+    #[test]
+    fn polls_end_before_the_request_and_spread() {
+        let now = Instant::now();
+        let secs = StdDuration::from_secs;
+        let wait = |interval, is_forwarded, request: Option<u64>, random| {
+            let request = request.map(|s| now + secs(s));
+            poll_deadline(secs(interval), is_forwarded, request, now, random) - now
+        };
+        assert_eq!(wait(60, true, None, 0.5), secs(60));
+        assert_eq!(wait(60, false, None, 0.0), secs(60));
+        let half = wait(60, false, None, 0.5);
+        assert!(half > StdDuration::from_millis(54_990) && half < StdDuration::from_millis(55_010));
+        // Not below ten seconds because of the jitter.
+        assert!(wait(11, false, None, 0.999) >= secs(10));
+        assert_eq!(wait(9, false, None, 0.999), secs(9));
+        // A second is left for the answer.
+        assert_eq!(wait(60, true, Some(30), 0.0), secs(29));
+        assert_eq!(wait(60, true, Some(1), 0.0), secs(0));
     }
 }
