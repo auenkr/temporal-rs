@@ -296,9 +296,9 @@ impl WorkflowApi {
             .poll_request
             .ok_or_else(|| Error::invalid_argument("Missing activity poll"))?;
         if poll
-                .worker_version_capabilities
-                .as_ref()
-                .is_some_and(|v| v.use_versioning)
+            .worker_version_capabilities
+            .as_ref()
+            .is_some_and(|v| v.use_versioning)
         {
             return Err(Error::NotPorted("versioned activity poll"));
         }
