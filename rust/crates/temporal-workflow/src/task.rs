@@ -11,8 +11,9 @@ use temporal_common::{
 use temporal_proto::temporal::api::{
     command::v1::{
         CancelWorkflowExecutionCommandAttributes, Command,
-        CompleteWorkflowExecutionCommandAttributes, ContinueAsNewWorkflowExecutionCommandAttributes,
-        FailWorkflowExecutionCommandAttributes, command::Attributes,
+        CompleteWorkflowExecutionCommandAttributes,
+        ContinueAsNewWorkflowExecutionCommandAttributes, FailWorkflowExecutionCommandAttributes,
+        command::Attributes,
     },
     common::v1::{MeteringMetadata, Payloads, SearchAttributes, WorkerVersionStamp, WorkflowType},
     deployment::v1::{Deployment, WorkerDeploymentOptions},
@@ -109,7 +110,11 @@ pub struct WorkerOptions {
 
 impl WorkerOptions {
     fn checksum(&self) -> String {
-        if self.supports_build_id_versioning { String::new() } else { self.build_id.clone() }
+        if self.supports_build_id_versioning {
+            String::new()
+        } else {
+            self.build_id.clone()
+        }
     }
 
     #[allow(deprecated)]
@@ -181,7 +186,10 @@ impl WorkerOptions {
 }
 
 fn resource_id(task: &PollWorkflowTaskQueueResponse) -> String {
-    let workflow_id = task.workflow_execution.as_ref().map_or("", |e| &e.workflow_id);
+    let workflow_id = task
+        .workflow_execution
+        .as_ref()
+        .map_or("", |e| &e.workflow_id);
     format!("workflow:{workflow_id}")
 }
 
@@ -235,7 +243,10 @@ fn first_event_type(task: &PollWorkflowTaskQueueResponse) -> Option<(i64, EventT
 }
 
 fn has_full_history(task: &PollWorkflowTaskQueueResponse) -> bool {
-    matches!(first_event_type(task), Some((_, EventType::WorkflowExecutionStarted)))
+    matches!(
+        first_event_type(task),
+        Some((_, EventType::WorkflowExecutionStarted))
+    )
 }
 
 impl Run {
@@ -266,7 +277,9 @@ impl Run {
     }
 
     pub fn has_ended(&self) -> bool {
-        self.execution.as_ref().is_none_or(|execution| execution.ended.is_some())
+        self.execution
+            .as_ref()
+            .is_none_or(|execution| execution.ended.is_some())
     }
 
     /// The server dropped the last workflow task, which was only speculative.
@@ -294,15 +307,19 @@ impl Run {
                 lock(&execution.env).info.task_timeout
             });
             let heartbeat = start + timeout.to_std().mul_f64(HEARTBEAT_RATIO);
-            if let Some(completion) =
-                self.wait_for_local_activities(&task.response, heartbeat.into()).await?
+            if let Some(completion) = self
+                .wait_for_local_activities(&task.response, heartbeat.into())
+                .await?
             {
                 return Ok(Some(completion));
             }
             let Some(Completion::Task(request)) = self.complete(&task.response, false) else {
                 return Ok(None);
             };
-            let next = responder.heartbeat(*request).await.map_err(TaskError::Heartbeat)?;
+            let next = responder
+                .heartbeat(*request)
+                .await
+                .map_err(TaskError::Heartbeat)?;
             self.reset_history(next.reset_history_event_id);
             let Some(next) = next.task else {
                 // The results of the local activities have nowhere to go.
@@ -345,7 +362,10 @@ impl Run {
                 let Some(task) = env.local.iter().find(|task| task.id == id) else {
                     continue;
                 };
-                let backoff = result.as_ref().err().and_then(|e| task.backoff(e, Utc::now()));
+                let backoff = result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| task.backoff(e, Utc::now()));
                 if let Some(backoff) = backoff
                     && backoff <= env.info.task_timeout
                 {
@@ -385,7 +405,11 @@ impl Run {
             let events = task.pages.next().await.map_err(TaskError::History)?;
             task.response.history.get_or_insert_default().events = events;
         }
-        let started = task.response.history.as_ref().and_then(|history| history.events.first());
+        let started = task
+            .response
+            .history
+            .as_ref()
+            .and_then(|history| history.events.first());
         let info = execution::info(&task.response, started, &self.options.namespace)?;
         let flags_supported = self.options.supports_sdk_metadata;
         self.execution = Some(Execution::new(info, self.registry.clone(), flags_supported));
@@ -413,10 +437,10 @@ impl Run {
         let checks_replay = response.query.is_none() && has_full_history(response);
         let events = std::mem::take(&mut response.history.get_or_insert_default().events);
         let previous = response.previous_started_event_id;
-        let query = response
-            .query
-            .as_ref()
-            .map(|query| Query { query_type: &query.query_type, previous_started_event_id: previous });
+        let query = response.query.as_ref().map(|query| Query {
+            query_type: &query.query_type,
+            previous_started_event_id: previous,
+        });
         // A run in memory is where the query wants it. Otherwise the replay has to get there.
         let mut reached_query = query.is_none() || events.is_empty();
         let mut history = History::new(
@@ -432,7 +456,9 @@ impl Run {
         {
             let mut env = lock(&execution.env);
             env.local_attempts_completed = 0;
-            env.local.iter_mut().for_each(local::LocalTask::next_workflow_task);
+            env.local
+                .iter_mut()
+                .for_each(local::LocalTask::next_workflow_task);
             env.flags.mark_sent();
         }
 
@@ -460,8 +486,7 @@ impl Run {
                 // The commands of the last workflow task are not in the history yet.
                 break;
             }
-            let is_replayed =
-                |id, is_command| -> bool { id <= previous || is_command };
+            let is_replayed = |id, is_command| -> bool { id <= previous || is_command };
             let replays = is_replayed(last.event_id, is_command_event(last));
             if replays {
                 self.sdk_name.clone_from(&batch.sdk_name);
@@ -475,8 +500,10 @@ impl Run {
                 env.mutable_side_effects_recorded.clear();
             }
 
-            let (local, other): (Vec<_>, Vec<_>) =
-                batch.markers.iter().partition(|event| is_local_activity(event));
+            let (local, other): (Vec<_>, Vec<_>) = batch
+                .markers
+                .iter()
+                .partition(|event| is_local_activity(event));
             for marker in other {
                 execution.process(marker, true, false)?;
                 if stops(execution) {
@@ -521,12 +548,18 @@ impl Run {
         }
         self.last_handled_event_id = history.last_handled_event_id;
 
-        let failed = matches!(&execution.ended, Some(End::Broken(_) | End::Finished(Err(_))));
+        let failed = matches!(
+            &execution.ended,
+            Some(End::Broken(_) | End::Finished(Err(_)))
+        );
         if !reached_query && !failed {
             return Err(TaskError::History(format!(
                 "cannot replay query {:?}: history did not reach workflow task started at event \
                  {previous}",
-                response.query.as_ref().map_or("", |query| &query.query_type)
+                response
+                    .query
+                    .as_ref()
+                    .map_or("", |query| &query.query_type)
             )));
         }
         if checks_replay && !stops(execution) {
@@ -540,15 +573,10 @@ impl Run {
 
     /// Makes the answer to a workflow task. Nothing if it has to wait for local activities, which
     /// this starts.
-    fn complete(
-        &mut self,
-        task: &PollWorkflowTaskQueueResponse,
-        wait: bool,
-    ) -> Option<Completion> {
+    fn complete(&mut self, task: &PollWorkflowTaskQueueResponse, wait: bool) -> Option<Completion> {
         let execution = self.execution.as_mut()?;
         let mut env = lock(&execution.env);
-        let waits =
-            execution.ended.is_none() && task.query.is_none() && !env.local.is_empty();
+        let waits = execution.ended.is_none() && task.query.is_none() && !env.local.is_empty();
         if waits && !self.options.replay_only {
             local::start_new(&mut env, &execution.registry, &execution.local_events);
             if wait {
@@ -584,7 +612,11 @@ impl Run {
                 (id.clone(), result)
             })
             .collect();
-        let attempts = env.local.iter().map(local::LocalTask::metered_attempts).sum::<u32>();
+        let attempts = env
+            .local
+            .iter()
+            .map(local::LocalTask::metered_attempts)
+            .sum::<u32>();
         let mut sdk_metadata = WorkflowTaskCompletedMetadata {
             lang_used_flags: env.flags.new_flags(),
             ..Default::default()
@@ -625,8 +657,7 @@ impl Run {
             worker_version_stamp: options.version_stamp(),
             sdk_metadata: Some(sdk_metadata),
             metering_metadata: Some(MeteringMetadata {
-                nonfirst_local_activity_execution_attempts: attempts
-                    + env.local_attempts_completed,
+                nonfirst_local_activity_execution_attempts: attempts + env.local_attempts_completed,
             }),
             capabilities: Some(Capabilities {
                 discard_speculative_workflow_task_with_events: true,
@@ -678,12 +709,26 @@ fn run_query(env: &Env, query: &WorkflowQuery) -> Result<Payloads, String> {
     if let Some(handler) = env.queries.get(&query.query_type) {
         return handler(query.query_args.as_ref());
     }
-    let own = ["__stack_trace", "__open_sessions", "__temporal_workflow_metadata"];
+    let own = [
+        "__stack_trace",
+        "__open_sessions",
+        "__temporal_workflow_metadata",
+    ];
     if own.contains(&query.query_type.as_str()) {
-        return Err(format!("{} is not supported by this worker", query.query_type));
+        return Err(format!(
+            "{} is not supported by this worker",
+            query.query_type
+        ));
     }
-    let known: Vec<_> = own.into_iter().chain(env.queries.keys().map(String::as_str)).collect();
-    Err(format!("unknown queryType {}. KnownQueryTypes=[{}]", query.query_type, known.join(" ")))
+    let known: Vec<_> = own
+        .into_iter()
+        .chain(env.queries.keys().map(String::as_str))
+        .collect();
+    Err(format!(
+        "unknown queryType {}. KnownQueryTypes=[{}]",
+        query.query_type,
+        known.join(" ")
+    ))
 }
 
 /// Attributes that the workflow removed are not handed on. Nothing if none is left.
@@ -693,7 +738,10 @@ fn search_attributes(attributes: Option<&SearchAttributes>) -> Option<SearchAttr
         return Some(attributes);
     }
     attributes.indexed_fields.retain(|_, payload| {
-        payload.metadata.get(ENCODING).is_none_or(|e| e[..] != *encoding::NIL.as_bytes())
+        payload
+            .metadata
+            .get(ENCODING)
+            .is_none_or(|e| e[..] != *encoding::NIL.as_bytes())
     });
     (!attributes.indexed_fields.is_empty()).then_some(attributes)
 }
@@ -703,20 +751,26 @@ fn close_command(env: &Env, result: &WorkflowResult) -> Command {
         Ok(result) => (
             CommandType::CompleteWorkflowExecution,
             Attributes::CompleteWorkflowExecutionCommandAttributes(
-                CompleteWorkflowExecutionCommandAttributes { result: result.clone() },
+                CompleteWorkflowExecutionCommandAttributes {
+                    result: result.clone(),
+                },
             ),
         ),
         Err(Exit::Failed(error)) => match error.canceled_info() {
             Some(canceled) => (
                 CommandType::CancelWorkflowExecution,
                 Attributes::CancelWorkflowExecutionCommandAttributes(
-                    CancelWorkflowExecutionCommandAttributes { details: canceled.details.clone() },
+                    CancelWorkflowExecutionCommandAttributes {
+                        details: canceled.details.clone(),
+                    },
                 ),
             ),
             None => (
                 CommandType::FailWorkflowExecution,
                 Attributes::FailWorkflowExecutionCommandAttributes(
-                    FailWorkflowExecutionCommandAttributes { failure: Some(error.clone().into()) },
+                    FailWorkflowExecutionCommandAttributes {
+                        failure: Some(error.clone().into()),
+                    },
                 ),
             ),
         },
@@ -725,21 +779,31 @@ fn close_command(env: &Env, result: &WorkflowResult) -> Command {
             Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(next_run(env, next)),
         ),
     };
-    Command { command_type: kind as i32, attributes: Some(attributes), ..Default::default() }
+    Command {
+        command_type: kind as i32,
+        attributes: Some(attributes),
+        ..Default::default()
+    }
 }
 
 #[allow(deprecated)]
 fn next_run(env: &Env, next: &ContinueAsNew) -> ContinueAsNewWorkflowExecutionCommandAttributes {
     let info = &env.info;
     let or = |own: &String, default: &String| {
-        if own.is_empty() { default.clone() } else { own.clone() }
+        if own.is_empty() {
+            default.clone()
+        } else {
+            own.clone()
+        }
     };
     let time = |own: Duration, default: Duration| {
         Some(to_proto_duration(if own.is_zero() { default } else { own }))
     };
     let task_queue = or(&next.task_queue, &info.task_queue);
     ContinueAsNewWorkflowExecutionCommandAttributes {
-        workflow_type: Some(WorkflowType { name: or(&next.workflow_type, &info.workflow_type) }),
+        workflow_type: Some(WorkflowType {
+            name: or(&next.workflow_type, &info.workflow_type),
+        }),
         input: next.input.clone(),
         inherit_build_id: task_queue == info.task_queue,
         task_queue: Some(TaskQueue {
@@ -752,7 +816,10 @@ fn next_run(env: &Env, next: &ContinueAsNew) -> ContinueAsNewWorkflowExecutionCo
         backoff_start_interval: (!next.backoff.is_zero()).then(|| to_proto_duration(next.backoff)),
         memo: info.memo.clone(),
         search_attributes: search_attributes(info.search_attributes.as_ref()),
-        retry_policy: next.retry_policy.clone().or_else(|| info.retry_policy.clone()),
+        retry_policy: next
+            .retry_policy
+            .clone()
+            .or_else(|| info.retry_policy.clone()),
         ..Default::default()
     }
 }

@@ -53,8 +53,10 @@ impl Execution {
         last: bool,
     ) -> Result<(), TaskError> {
         lock(&self.env).replaying = replaying;
-        let is_start =
-            matches!(event.attributes, Some(Attributes::WorkflowTaskStartedEventAttributes(_)));
+        let is_start = matches!(
+            event.attributes,
+            Some(Attributes::WorkflowTaskStartedEventAttributes(_))
+        );
         let applied = match &event.attributes {
             Some(Attributes::WorkflowExecutionStartedEventAttributes(started)) => {
                 self.start(started.input.clone())?;
@@ -92,15 +94,28 @@ impl Execution {
             Marker::SideEffect { id, data } => {
                 env.side_effects.insert(id, data);
             }
-            Marker::Version { change_id, version, upserted } => {
+            Marker::Version {
+                change_id,
+                version,
+                upserted,
+            } => {
                 env.versions.insert(change_id.clone(), version);
-                env.commands.version_marker(event_id, &change_id, upserted)?;
+                env.commands
+                    .version_marker(event_id, &change_id, upserted)?;
             }
-            Marker::MutableSideEffect { position, id, data, call } => {
+            Marker::MutableSideEffect {
+                position,
+                id,
+                data,
+                call,
+            } => {
                 // Older workers did not write the number of the call.
                 let calls = env.mutable_side_effect_calls.get(&id).copied();
                 let call = call.unwrap_or(calls.unwrap_or_default());
-                env.mutable_side_effects.entry(id).or_default().insert(call, data);
+                env.mutable_side_effects
+                    .entry(id)
+                    .or_default()
+                    .insert(call, data);
                 env.mutable_side_effects_recorded.insert(position);
             }
             Marker::LocalActivity { data, result } => {
@@ -150,7 +165,10 @@ impl Execution {
 /// As Go's `time.RFC3339Nano`.
 fn format_time(time: DateTime<Utc>) -> String {
     let text = time.to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let text = text.trim_end_matches('Z').trim_end_matches('0').trim_end_matches('.');
+    let text = text
+        .trim_end_matches('Z')
+        .trim_end_matches('0')
+        .trim_end_matches('.');
     format!("{text}Z")
 }
 
@@ -161,7 +179,11 @@ fn apply_local_activity(
     data: &LocalActivityData,
     result: Option<Payloads>,
 ) -> Result<bool, Refused> {
-    let Some(position) = env.local.iter().position(|task| task.id == data.activity_id) else {
+    let Some(position) = env
+        .local
+        .iter()
+        .position(|task| task.id == data.activity_id)
+    else {
         return Ok(false);
     };
     let replay_time = DateTime::parse_from_rfc3339(&data.replay_time)
@@ -192,7 +214,8 @@ fn apply_local_activity(
         Some(failure) => {
             let error = Error::from(failure.clone());
             if data.backoff > 0 && !error.is_canceled() {
-                env.local_retries.insert(task.future, (Duration(data.backoff), data.attempt));
+                env.local_retries
+                    .insert(task.future, (Duration(data.backoff), data.attempt));
             }
             Err(error)
         }
@@ -209,11 +232,22 @@ fn close_activity(
     activity: FailedActivity,
     outcome: Result<Option<Payloads>, Option<Error>>,
 ) -> Result<(), IllegalState> {
-    let Some(Slot::Activity { future, activity_type, .. }) = reached.data else {
+    let Some(Slot::Activity {
+        future,
+        activity_type,
+        ..
+    }) = reached.data
+    else {
         return Ok(());
     };
-    let activity = FailedActivity { activity_type, ..activity };
-    env.resolve(future, outcome.map_err(|cause| Error::activity(activity, cause)))
+    let activity = FailedActivity {
+        activity_type,
+        ..activity
+    };
+    env.resolve(
+        future,
+        outcome.map_err(|cause| Error::activity(activity, cause)),
+    )
 }
 
 fn close_child(
@@ -252,7 +286,9 @@ fn unknown_cause(action: &str, cause: impl Debug) -> Error {
 }
 
 fn workflow_id(execution: &Option<WorkflowExecution>) -> &str {
-    execution.as_ref().map_or("", |execution| &execution.workflow_id)
+    execution
+        .as_ref()
+        .map_or("", |execution| &execution.workflow_id)
 }
 
 /// The fields that the last events of all child workflows have.
@@ -270,7 +306,9 @@ macro_rules! failed_child {
 }
 
 fn type_name(workflow_type: &Option<WorkflowType>) -> String {
-    workflow_type.as_ref().map_or_else(String::new, |t| t.name.clone())
+    workflow_type
+        .as_ref()
+        .map_or_else(String::new, |t| t.name.clone())
 }
 
 #[allow(deprecated)]
@@ -299,11 +337,17 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
             env.commands.activity_scheduled(&a.activity_id, id)?;
         }
         ActivityTaskCancelRequestedEventAttributes(a) => {
-            env.commands.activity_cancel_requested(a.scheduled_event_id)?;
+            env.commands
+                .activity_cancel_requested(a.scheduled_event_id)?;
         }
         ActivityTaskCompletedEventAttributes(a) => {
             let reached = env.commands.activity_closed(a.scheduled_event_id)?;
-            close_activity(env, reached, FailedActivity::default(), Ok(a.result.clone()))?;
+            close_activity(
+                env,
+                reached,
+                FailedActivity::default(),
+                Ok(a.result.clone()),
+            )?;
         }
         ActivityTaskFailedEventAttributes(a) => {
             let activity = FailedActivity {
@@ -315,7 +359,12 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
                 ..Default::default()
             };
             let reached = env.commands.activity_closed(a.scheduled_event_id)?;
-            close_activity(env, reached, activity, Err(a.failure.clone().map(Error::from)))?;
+            close_activity(
+                env,
+                reached,
+                activity,
+                Err(a.failure.clone().map(Error::from)),
+            )?;
         }
         ActivityTaskTimedOutEventAttributes(a) => {
             let activity = FailedActivity {
@@ -326,7 +375,12 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
                 ..Default::default()
             };
             let reached = env.commands.activity_closed(a.scheduled_event_id)?;
-            close_activity(env, reached, activity, Err(a.failure.clone().map(Error::from)))?;
+            close_activity(
+                env,
+                reached,
+                activity,
+                Err(a.failure.clone().map(Error::from)),
+            )?;
         }
         ActivityTaskCanceledEventAttributes(a) => {
             let activity = FailedActivity {
@@ -338,7 +392,13 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
                 ..Default::default()
             };
             let reached = env.commands.activity_canceled(a.scheduled_event_id)?;
-            let waits = matches!(reached.data, Some(Slot::Activity { wait_for_cancel: true, .. }));
+            let waits = matches!(
+                reached.data,
+                Some(Slot::Activity {
+                    wait_for_cancel: true,
+                    ..
+                })
+            );
             if reached.done || !waits {
                 let cause = Error::canceled(a.details.clone());
                 close_activity(env, reached, activity, Err(Some(cause)))?;
@@ -365,17 +425,22 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
 
         RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a) => {
             let target = workflow_id(&a.workflow_execution);
-            env.commands.external_cancel_initiated(id, target, &a.control)?;
+            env.commands
+                .external_cancel_initiated(id, target, &a.control)?;
         }
         ExternalWorkflowExecutionCancelRequestedEventAttributes(a) => {
             let target = workflow_id(&a.workflow_execution);
-            let reached = env.commands.external_cancel_requested(a.initiated_event_id, target)?;
+            let reached = env
+                .commands
+                .external_cancel_requested(a.initiated_event_id, target)?;
             close_external(env, reached, Ok(None))?;
         }
         RequestCancelExternalWorkflowExecutionFailedEventAttributes(a) => {
             use CancelExternalWorkflowExecutionFailedCause as Cause;
             let target = workflow_id(&a.workflow_execution);
-            let reached = env.commands.external_cancel_failed(a.initiated_event_id, target)?;
+            let reached = env
+                .commands
+                .external_cancel_failed(a.initiated_event_id, target)?;
             let error = match a.cause() {
                 Cause::ExternalWorkflowExecutionNotFound => unknown_workflow(),
                 Cause::NamespaceNotFound => namespace_not_found(),
@@ -427,7 +492,9 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
                 started_event_id: 0,
                 retry_state: RetryState::NonRetryableFailure,
             };
-            if let Some(Slot::Child { started, result, .. }) = reached.data
+            if let Some(Slot::Child {
+                started, result, ..
+            }) = reached.data
                 && !env.is_ready(result)
             {
                 let outcome = child_failure(child, Some(cause));
@@ -438,40 +505,65 @@ fn apply(env: &mut Env, event: &HistoryEvent) -> Result<(), Refused> {
         ChildWorkflowExecutionStartedEventAttributes(a) => {
             let child = a.workflow_execution.clone().unwrap_or_default();
             let reached = env.commands.child_started(&child.workflow_id)?;
-            if let Some(Slot::Child { started, result, scope }) = reached.data
+            if let Some(Slot::Child {
+                started,
+                result,
+                scope,
+            }) = reached.data
                 && !env.is_ready(result)
             {
                 let workflow_id = child.workflow_id.clone();
-                env.cancel_with(scope, CancelTarget::Child { workflow_id, result }, result)?;
+                env.cancel_with(
+                    scope,
+                    CancelTarget::Child {
+                        workflow_id,
+                        result,
+                    },
+                    result,
+                )?;
                 env.resolve(started, Ok(Some(value::single(value::message(&child)))))?;
             }
         }
         ChildWorkflowExecutionCompletedEventAttributes(a) => {
-            let reached = env.commands.child_closed(workflow_id(&a.workflow_execution))?;
+            let reached = env
+                .commands
+                .child_closed(workflow_id(&a.workflow_execution))?;
             close_child(env, reached, Ok(a.result.clone()))?;
         }
         ChildWorkflowExecutionFailedEventAttributes(a) => {
-            let reached = env.commands.child_closed(workflow_id(&a.workflow_execution))?;
+            let reached = env
+                .commands
+                .child_closed(workflow_id(&a.workflow_execution))?;
             let cause = a.failure.clone().map(Error::from);
             let child = failed_child!(a, a.retry_state());
             close_child(env, reached, child_failure(child, cause))?;
         }
         ChildWorkflowExecutionTimedOutEventAttributes(a) => {
-            let reached = env.commands.child_closed(workflow_id(&a.workflow_execution))?;
+            let reached = env
+                .commands
+                .child_closed(workflow_id(&a.workflow_execution))?;
             let cause = Error::timeout("Child workflow timeout", TimeoutType::StartToClose);
             let child = failed_child!(a, a.retry_state());
             close_child(env, reached, child_failure(child, Some(cause)))?;
         }
         ChildWorkflowExecutionCanceledEventAttributes(a) => {
-            let reached = env.commands.child_canceled(workflow_id(&a.workflow_execution))?;
+            let reached = env
+                .commands
+                .child_canceled(workflow_id(&a.workflow_execution))?;
             let cause = Error::canceled(a.details.clone());
             let child = failed_child!(a, RetryState::NonRetryableFailure);
             close_child(env, reached, child_failure(child, Some(cause)))?;
         }
         ChildWorkflowExecutionTerminatedEventAttributes(a) => {
-            let reached = env.commands.child_closed(workflow_id(&a.workflow_execution))?;
+            let reached = env
+                .commands
+                .child_closed(workflow_id(&a.workflow_execution))?;
             let child = failed_child!(a, RetryState::NonRetryableFailure);
-            close_child(env, reached, child_failure(child, Some(Error::terminated())))?;
+            close_child(
+                env,
+                reached,
+                child_failure(child, Some(Error::terminated())),
+            )?;
         }
 
         UpsertWorkflowSearchAttributesEventAttributes(a) => {

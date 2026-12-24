@@ -34,10 +34,7 @@ impl HistoryPages for NoServer {
 
 #[async_trait]
 impl Responder for NoServer {
-    async fn heartbeat(
-        &self,
-        _: RespondWorkflowTaskCompletedRequest,
-    ) -> Result<Heartbeat, String> {
+    async fn heartbeat(&self, _: RespondWorkflowTaskCompletedRequest) -> Result<Heartbeat, String> {
         Err("a replay has no server".to_owned())
     }
 }
@@ -58,7 +55,11 @@ pub async fn replay(
     else {
         return error("first event is not WorkflowExecutionStarted");
     };
-    let end = history.events.last().map(HistoryEvent::event_type).unwrap_or_default();
+    let end = history
+        .events
+        .last()
+        .map(HistoryEvent::event_type)
+        .unwrap_or_default();
     let response = PollWorkflowTaskQueueResponse {
         attempt: 1,
         task_token: b"ReplayTaskToken"[..].into(),
@@ -75,7 +76,10 @@ pub async fn replay(
         replay_only: true,
         ..Default::default()
     };
-    let mut task = WorkflowTask { response, pages: Box::new(NoServer) };
+    let mut task = WorkflowTask {
+        response,
+        pages: Box::new(NoServer),
+    };
     let mut run = Run::new(registry, Arc::new(options));
     let completion = run.process(&mut task, &NoServer).await?;
     let expected = match end {
@@ -85,7 +89,10 @@ pub async fn replay(
     };
     match completion {
         Some(Completion::Task(request))
-            if request.commands.iter().any(|c| c.command_type == expected as i32) =>
+            if request
+                .commands
+                .iter()
+                .any(|c| c.command_type == expected as i32) =>
         {
             Ok(())
         }

@@ -3910,6 +3910,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "temporal-workflow"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-persistence",
+ "temporal-proto",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+]
+
+[[package]]
 name = "temporalio-client"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

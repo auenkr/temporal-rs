@@ -16,7 +16,10 @@ fn error(e: impl std::fmt::Display) -> DecodeError {
 }
 
 fn encoding_of(payload: &Payload) -> &[u8] {
-    payload.metadata.get(ENCODING).map_or(&[], |encoding| &encoding[..])
+    payload
+        .metadata
+        .get(ENCODING)
+        .map_or(&[], |encoding| &encoding[..])
 }
 
 /// The first of several arguments or results.
@@ -31,8 +34,12 @@ pub fn single(payload: Payload) -> Payloads {
 /// Encodes a message.
 pub fn message<T: Message + Name>(message: &T) -> Payload {
     let mut payload = payload::from_bytes(message.encode_to_vec());
-    payload.metadata.insert(ENCODING.to_owned(), encoding::PROTO.into());
-    payload.metadata.insert(MESSAGE_TYPE.to_owned(), T::full_name().into());
+    payload
+        .metadata
+        .insert(ENCODING.to_owned(), encoding::PROTO.into());
+    payload
+        .metadata
+        .insert(MESSAGE_TYPE.to_owned(), T::full_name().into());
     payload
 }
 
@@ -52,7 +59,10 @@ pub fn to_message<T: Message + Name + Default>(
     } else if wire == encoding::PROTO_JSON.as_bytes() || wire == encoding::JSON.as_bytes() {
         json::decode(&payload.data, true).map_err(error)
     } else {
-        Err(DecodeError(format!("encoding {:?} is not a message", String::from_utf8_lossy(wire))))
+        Err(DecodeError(format!(
+            "encoding {:?} is not a message",
+            String::from_utf8_lossy(wire)
+        )))
     }
 }
 
@@ -65,7 +75,10 @@ pub fn json<T: Serialize + ?Sized>(value: &T) -> Payload {
 pub fn from_json<T: DeserializeOwned + Default>(
     payload: Option<&Payload>,
 ) -> Result<T, DecodeError> {
-    payload.map_or_else(|| Ok(T::default()), |payload| payload::decode(payload).map_err(error))
+    payload.map_or_else(
+        || Ok(T::default()),
+        |payload| payload::decode(payload).map_err(error),
+    )
 }
 
 #[cfg(test)]
@@ -76,16 +89,25 @@ mod tests {
 
     #[test]
     fn messages_are_read_in_both_encodings() {
-        let execution =
-            WorkflowExecution { workflow_id: "w".to_owned(), run_id: "r".to_owned() };
+        let execution = WorkflowExecution {
+            workflow_id: "w".to_owned(),
+            run_id: "r".to_owned(),
+        };
         let binary = message(&execution);
-        assert_eq!(&binary.metadata[MESSAGE_TYPE][..], b"temporal.api.common.v1.WorkflowExecution");
+        assert_eq!(
+            &binary.metadata[MESSAGE_TYPE][..],
+            b"temporal.api.common.v1.WorkflowExecution"
+        );
         assert_eq!(to_message(Some(&binary)), Ok(execution.clone()));
 
         let mut json = payload::from_bytes(*br#"{"workflowId":"w","runId":"r","newer":1}"#);
-        json.metadata.insert(ENCODING.to_owned(), encoding::PROTO_JSON.into());
+        json.metadata
+            .insert(ENCODING.to_owned(), encoding::PROTO_JSON.into());
         assert_eq!(to_message(Some(&json)), Ok(execution));
-        assert_eq!(to_message(Some(&payload::nil())), Ok(WorkflowExecution::default()));
+        assert_eq!(
+            to_message(Some(&payload::nil())),
+            Ok(WorkflowExecution::default())
+        );
         assert!(to_message::<WorkflowExecution>(Some(&payload::from_bytes(*b"x"))).is_err());
     }
 }

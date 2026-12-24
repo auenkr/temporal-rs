@@ -43,7 +43,10 @@ fn json<T: Serialize + ?Sized>(data: &T) -> Payloads {
     value::single(value::json(data))
 }
 
-fn marker<const N: usize>(name: &str, details: [(&str, Payloads); N]) -> RecordMarkerCommandAttributes {
+fn marker<const N: usize>(
+    name: &str,
+    details: [(&str, Payloads); N],
+) -> RecordMarkerCommandAttributes {
     RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
         details: details.map(|(key, data)| (key.to_owned(), data)).into(),
@@ -70,7 +73,8 @@ pub(crate) fn recorded_side_effect(env: &mut Env, id: i64) -> Result<Option<Payl
 
 pub(crate) fn record_side_effect(env: &mut Env, id: i64, data: Payloads) -> Result<()> {
     let attributes = marker(SIDE_EFFECT, [(SIDE_EFFECT_ID, json(&id)), (DATA, data)]);
-    env.commands.record_marker(format!("{SIDE_EFFECT}_{id}"), attributes, None)
+    env.commands
+        .record_marker(format!("{SIDE_EFFECT}_{id}"), attributes, None)
 }
 
 /// The number of this call, and what the last marker before it recorded.
@@ -78,7 +82,10 @@ pub(crate) fn recorded_mutable_side_effect(
     env: &mut Env,
     id: &str,
 ) -> Result<(i64, Option<Payloads>)> {
-    let calls = env.mutable_side_effect_calls.entry(id.to_owned()).or_default();
+    let calls = env
+        .mutable_side_effect_calls
+        .entry(id.to_owned())
+        .or_default();
     *calls += 1;
     let call = *calls;
     let recorded = env.mutable_side_effects.get_mut(id).and_then(|recorded| {
@@ -103,13 +110,26 @@ pub(crate) fn record_mutable_side_effect(
     data: Payloads,
 ) -> Result<()> {
     let position = format!("{id}_{}", env.commands.next_id()?);
-    let nested = Payloads { payloads: vec![value::json(id), value::message(&data)] };
+    let nested = Payloads {
+        payloads: vec![value::json(id), value::message(&data)],
+    };
     let attributes = marker(
         MUTABLE_SIDE_EFFECT,
-        [(SIDE_EFFECT_ID, json(&position)), (DATA, nested), (CALL_COUNTER, json(&call))],
+        [
+            (SIDE_EFFECT_ID, json(&position)),
+            (DATA, nested),
+            (CALL_COUNTER, json(&call)),
+        ],
     );
-    env.commands.record_marker(format!("{MUTABLE_SIDE_EFFECT}_{position}"), attributes, None)?;
-    env.mutable_side_effects.entry(id.to_owned()).or_default().insert(call, data);
+    env.commands.record_marker(
+        format!("{MUTABLE_SIDE_EFFECT}_{position}"),
+        attributes,
+        None,
+    )?;
+    env.mutable_side_effects
+        .entry(id.to_owned())
+        .or_default()
+        .insert(call, data);
     Ok(())
 }
 
@@ -144,21 +164,34 @@ pub(crate) fn get_version(env: &mut Env, change_id: &str, min: i32, max: i32) ->
 fn record_version(env: &mut Env, change_id: &str, version: i32) -> Result<()> {
     let newest = format!("{change_id}-{version}");
     let mut versions = vec![newest.clone()];
-    versions.extend(env.versions.iter().map(|(id, version)| format!("{id}-{version}")));
+    versions.extend(
+        env.versions
+            .iter()
+            .map(|(id, version)| format!("{id}-{version}")),
+    );
     let attribute = value::json(&versions);
     let too_long = env.try_use(flags::LIMIT_CHANGE_VERSION_SIZE)
         && attribute.data.len() >= CHANGE_VERSION_LIMIT;
 
-    let mut attributes =
-        marker(VERSION, [(CHANGE_ID, json(change_id)), (VERSION_DATA, json(&version))]);
+    let mut attributes = marker(
+        VERSION,
+        [(CHANGE_ID, json(change_id)), (VERSION_DATA, json(&version))],
+    );
     if too_long {
-        tracing::warn!(patch = newest, "No search attribute for the change, it would be too long");
-        attributes.details.insert(VERSION_UPSERTED.to_owned(), json(&false));
+        tracing::warn!(
+            patch = newest,
+            "No search attribute for the change, it would be too long"
+        );
+        attributes
+            .details
+            .insert(VERSION_UPSERTED.to_owned(), json(&false));
     }
-    env.commands.record_marker(format!("{VERSION}_{change_id}"), attributes, None)?;
+    env.commands
+        .record_marker(format!("{VERSION}_{change_id}"), attributes, None)?;
     if !too_long {
-        let upsert =
-            SearchAttributes { indexed_fields: [(CHANGE_VERSION.to_owned(), attribute)].into() };
+        let upsert = SearchAttributes {
+            indexed_fields: [(CHANGE_VERSION.to_owned(), attribute)].into(),
+        };
         env.merge_search_attributes(Some(&upsert));
         env.commands.upsert_search_attributes(newest, upsert)?;
     }
@@ -203,14 +236,31 @@ pub(crate) fn local_activity(
 /// What a marker event says.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Marker {
-    SideEffect { id: i64, data: Payloads },
-    Version { change_id: String, version: i32, upserted: bool },
-    LocalActivity { data: LocalActivityData, result: Option<Payloads> },
-    MutableSideEffect { position: String, id: String, data: Payloads, call: Option<i64> },
+    SideEffect {
+        id: i64,
+        data: Payloads,
+    },
+    Version {
+        change_id: String,
+        version: i32,
+        upserted: bool,
+    },
+    LocalActivity {
+        data: LocalActivityData,
+        result: Option<Payloads>,
+    },
+    MutableSideEffect {
+        position: String,
+        id: String,
+        data: Payloads,
+        call: Option<i64>,
+    },
 }
 
 fn part<'a>(details: &'a Details, key: &str) -> Result<&'a Payloads, String> {
-    details.get(key).ok_or_else(|| format!("key \"{key}\": marker key is missing in details"))
+    details
+        .get(key)
+        .ok_or_else(|| format!("key \"{key}\": marker key is missing in details"))
 }
 
 fn decoded<T>(data: &Payloads) -> Result<T, String>
@@ -237,7 +287,10 @@ fn read_details(name: &str, details: &Details) -> Result<Marker, String> {
         SIDE_EFFECT => {
             let id = part(details, SIDE_EFFECT_ID)?;
             let data = part(details, DATA)?.clone();
-            Ok(Marker::SideEffect { id: decoded(id).unwrap_or_default(), data })
+            Ok(Marker::SideEffect {
+                id: decoded(id).unwrap_or_default(),
+                data,
+            })
         }
         VERSION => {
             let change_id = part(details, CHANGE_ID)?;
@@ -245,7 +298,9 @@ fn read_details(name: &str, details: &Details) -> Result<Marker, String> {
             Ok(Marker::Version {
                 change_id: decoded(change_id).unwrap_or_default(),
                 version: decoded(version).unwrap_or_default(),
-                upserted: details.get(VERSION_UPSERTED).is_none_or(|p| decoded(p).unwrap_or(true)),
+                upserted: details
+                    .get(VERSION_UPSERTED)
+                    .is_none_or(|p| decoded(p).unwrap_or(true)),
             })
         }
         LOCAL_ACTIVITY => Ok(Marker::LocalActivity {
@@ -298,12 +353,18 @@ mod tests {
         record_side_effect(&mut env(), 1, data.clone()).unwrap();
         let mut env = env();
         record_side_effect(&mut env, 1, data.clone()).unwrap();
-        let expected = Marker::SideEffect { id: 1, data: data.clone() };
+        let expected = Marker::SideEffect {
+            id: 1,
+            data: data.clone(),
+        };
         assert_eq!(read(5, &event(&mut env)), Ok(expected));
 
         assert_eq!(recorded_mutable_side_effect(&mut env, "x"), Ok((1, None)));
         record_mutable_side_effect(&mut env, "x", 1, data.clone()).unwrap();
-        assert_eq!(recorded_mutable_side_effect(&mut env, "x"), Ok((2, Some(data.clone()))));
+        assert_eq!(
+            recorded_mutable_side_effect(&mut env, "x"),
+            Ok((2, Some(data.clone())))
+        );
         let expected = Marker::MutableSideEffect {
             position: "x_6".to_owned(),
             id: "x".to_owned(),
@@ -320,7 +381,11 @@ mod tests {
         assert_eq!(get_version(&mut env, "a", 1, 3), Ok(2));
         assert_eq!(env.commands.next_id(), Ok(7));
         assert!(get_version(&mut env, "a", 3, 3).is_err());
-        let expected = Marker::Version { change_id: "a".to_owned(), version: 2, upserted: true };
+        let expected = Marker::Version {
+            change_id: "a".to_owned(),
+            version: 2,
+            upserted: true,
+        };
         assert_eq!(read(5, &event(&mut env)), Ok(expected));
         env.replaying = true;
         assert_eq!(get_version(&mut env, "older", -1, 1), Ok(-1));
@@ -340,6 +405,10 @@ mod tests {
              in details"
         );
         event.details.clear();
-        assert!(read(5, &event).unwrap_err().ends_with("marker details are nil"));
+        assert!(
+            read(5, &event)
+                .unwrap_err()
+                .ends_with("marker details are nil")
+        );
     }
 }

@@ -17,11 +17,13 @@ const LAST: u32 = ORDERED_CHILD_CANCEL;
 /// The flags that new histories may get.
 static ALLOWED: LazyLock<BTreeSet<u32>> = LazyLock::new(|| {
     (1..=LAST)
-        .filter(|flag| match std::env::var(format!("TEMPORAL_SDK_FLAG_{flag}")).as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            _ => *flag != CANCEL_AWAIT_TIMER_ON_CONDITION,
-        })
+        .filter(
+            |flag| match std::env::var(format!("TEMPORAL_SDK_FLAG_{flag}")).as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => *flag != CANCEL_AWAIT_TIMER_ON_CONDITION,
+            },
+        )
         .collect()
 });
 

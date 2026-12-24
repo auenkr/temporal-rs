@@ -22,8 +22,8 @@ mod task;
 pub mod value;
 
 pub use context::{
-    ActivityOptions, CancelHandle, ChildFuture, ChildOptions, Context, Future, LocalActivityOptions,
-    ReceiveChannel, Selector, Settable,
+    ActivityOptions, CancelHandle, ChildFuture, ChildOptions, Context, Future,
+    LocalActivityOptions, ReceiveChannel, Selector, Settable,
 };
 pub use env::Info;
 pub use failure::{Error, FailedActivity, FailedChild};
@@ -31,7 +31,5 @@ pub use history::HistoryPages;
 pub use local::{ActivityContext, ActivityInfo};
 pub use registry::{ContinueAsNew, Exit, Registry, WorkflowResult};
 pub use replay::replay;
-pub use task::{
-    Completion, Heartbeat, Responder, Run, TaskError, WorkerOptions, WorkflowTask,
-};
+pub use task::{Completion, Heartbeat, Responder, Run, TaskError, WorkerOptions, WorkflowTask};
 pub use temporal_common::go::Duration;

@@ -78,15 +78,24 @@ impl Registry {
     }
 
     pub(crate) fn find_workflow(&self, name: &str) -> Result<Workflow, String> {
-        self.workflows.get(name).cloned().ok_or_else(|| missing("workflow", name, &self.workflows))
+        self.workflows
+            .get(name)
+            .cloned()
+            .ok_or_else(|| missing("workflow", name, &self.workflows))
     }
 
     pub(crate) fn find_activity(&self, name: &str) -> Result<Activity, String> {
-        self.activities.get(name).cloned().ok_or_else(|| missing("activity", name, &self.activities))
+        self.activities
+            .get(name)
+            .cloned()
+            .ok_or_else(|| missing("activity", name, &self.activities))
     }
 }
 
 fn missing<T>(kind: &str, name: &str, known: &BTreeMap<String, T>) -> String {
     let known: Vec<_> = known.keys().map(String::as_str).collect();
-    format!("unable to find {kind} type: {name}. Supported types: [{}]", known.join(", "))
+    format!(
+        "unable to find {kind} type: {name}. Supported types: [{}]",
+        known.join(", ")
+    )
 }

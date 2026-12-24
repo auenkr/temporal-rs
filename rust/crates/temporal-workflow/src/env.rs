@@ -14,9 +14,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use temporal_proto::temporal::api::{
-    common::v1::{
-        Memo, Payloads, Priority, RetryPolicy, SearchAttributes, WorkflowExecution,
-    },
+    common::v1::{Memo, Payloads, Priority, RetryPolicy, SearchAttributes, WorkflowExecution},
     failure::v1::Failure,
     sdk::v1::UserMetadata,
 };
@@ -101,17 +99,36 @@ pub(crate) enum Slot {
 /// What a cancelled scope cancels.
 #[derive(Clone, Debug)]
 pub(crate) enum CancelTarget {
-    Activity { id: String },
-    Timer { id: String, future: FutureId },
-    LocalActivity { id: String },
-    Child { workflow_id: String, result: FutureId },
+    Activity {
+        id: String,
+    },
+    Timer {
+        id: String,
+        future: FutureId,
+    },
+    LocalActivity {
+        id: String,
+    },
+    Child {
+        workflow_id: String,
+        result: FutureId,
+    },
 }
 
 #[derive(Clone, Debug)]
 enum Callback {
-    Receive { receiver: u64 },
-    SelectReceive { select: u64, case: usize, channel: ChannelId },
-    SelectFuture { select: u64, case: usize },
+    Receive {
+        receiver: u64,
+    },
+    SelectReceive {
+        select: u64,
+        case: usize,
+        channel: ChannelId,
+    },
+    SelectFuture {
+        select: u64,
+        case: usize,
+    },
     Cancel(CancelTarget),
 }
 
@@ -223,8 +240,10 @@ pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Metadata that shows in the UI. Nothing if both are empty.
 pub(crate) fn metadata(summary: &str, details: &str) -> Option<UserMetadata> {
     let text = |s: &str| (!s.is_empty()).then(|| value::json(s));
-    (!summary.is_empty() || !details.is_empty())
-        .then(|| UserMetadata { summary: text(summary), details: text(details) })
+    (!summary.is_empty() || !details.is_empty()).then(|| UserMetadata {
+        summary: text(summary),
+        details: text(details),
+    })
 }
 
 impl Env {
@@ -233,7 +252,10 @@ impl Env {
         let mut env = Self {
             info,
             commands: Commands::default(),
-            flags: Flags { supported: flags_supported, ..Default::default() },
+            flags: Flags {
+                supported: flags_supported,
+                ..Default::default()
+            },
             replaying: false,
             replay_time: DateTime::<Utc>::MIN_UTC,
             replay_time_set: Instant::now(),
@@ -259,7 +281,12 @@ impl Env {
             local_retries: HashMap::new(),
         };
         let done = env.new_channel(0);
-        env.scopes.push(Scope { parent: None, children: Vec::new(), done, canceled: false });
+        env.scopes.push(Scope {
+            parent: None,
+            children: Vec::new(),
+            done,
+            canceled: false,
+        });
         env
     }
 
@@ -282,7 +309,10 @@ impl Env {
 
     fn registration(&mut self, callback: Callback) -> Registration {
         self.next_registration += 1;
-        Registration { id: self.next_registration, callback }
+        Registration {
+            id: self.next_registration,
+            callback,
+        }
     }
 
     // Callbacks
@@ -294,7 +324,11 @@ impl Env {
                 self.receivers.insert(receiver, (value, open));
                 Ok(true)
             }
-            Callback::SelectReceive { select, case, channel } => {
+            Callback::SelectReceive {
+                select,
+                case,
+                channel,
+            } => {
                 let Some(state) = self.selects.get(&select) else {
                     return Ok(false);
                 };
@@ -311,7 +345,9 @@ impl Env {
                     Some(value)
                 };
                 let selected = Some(Selected { case, value });
-                self.selects.entry(select).and_modify(|state| state.selected = selected);
+                self.selects
+                    .entry(select)
+                    .and_modify(|state| state.selected = selected);
                 Ok(true)
             }
             Callback::SelectFuture { select, case } => {
@@ -334,7 +370,10 @@ impl Env {
     // Channels
 
     pub fn new_channel(&mut self, size: usize) -> ChannelId {
-        self.channels.push(Channel { size, ..Default::default() });
+        self.channels.push(Channel {
+            size,
+            ..Default::default()
+        });
         self.channels.len() - 1
     }
 
@@ -418,7 +457,10 @@ impl Env {
 
     /// Signals that the workflow never received, for a warning when it ends.
     pub fn unhandled_signals(&self) -> Vec<String> {
-        let unhandled = self.signals.iter().filter(|(_, channel)| self.channel_len(**channel) > 0);
+        let unhandled = self
+            .signals
+            .iter()
+            .filter(|(_, channel)| self.channel_len(**channel) > 0);
         unhandled.map(|(name, _)| name.clone()).collect()
     }
 
@@ -426,16 +468,21 @@ impl Env {
 
     pub fn begin_select(&mut self, has_default: bool) -> u64 {
         self.next_registration += 1;
-        let select = Select { has_default, ..Default::default() };
+        let select = Select {
+            has_default,
+            ..Default::default()
+        };
         self.selects.insert(self.next_registration, select);
         self.next_registration
     }
 
     pub fn add_select(&mut self, select: u64, case: usize, source: Source) {
         let registration = match source {
-            Source::Channel(channel) => {
-                self.registration(Callback::SelectReceive { select, case, channel })
-            }
+            Source::Channel(channel) => self.registration(Callback::SelectReceive {
+                select,
+                case,
+                channel,
+            }),
             Source::Future(_) => self.registration(Callback::SelectFuture { select, case }),
         };
         let id = registration.id;
@@ -449,7 +496,9 @@ impl Env {
     }
 
     pub fn is_selected(&self, select: u64) -> bool {
-        self.selects.get(&select).is_some_and(|state| state.selected.is_some())
+        self.selects
+            .get(&select)
+            .is_some_and(|state| state.selected.is_some())
     }
 
     /// Removes the selector's registrations and returns the case to run, if there is one.
@@ -495,7 +544,12 @@ impl Env {
 
     pub fn new_scope(&mut self, parent: Option<ScopeId>) -> Result<ScopeId, IllegalState> {
         let done = self.new_channel(0);
-        self.scopes.push(Scope { parent, children: Vec::new(), done, canceled: false });
+        self.scopes.push(Scope {
+            parent,
+            children: Vec::new(),
+            done,
+            canceled: false,
+        });
         let scope = self.scopes.len() - 1;
         if let Some(parent) = parent {
             if self.scopes[parent].canceled {
@@ -559,7 +613,11 @@ impl Env {
         match target {
             CancelTarget::Activity { id } => {
                 let reached = self.commands.cancel_activity(&id)?;
-                if let Some(Slot::Activity { future, wait_for_cancel, .. }) = reached.data
+                if let Some(Slot::Activity {
+                    future,
+                    wait_for_cancel,
+                    ..
+                }) = reached.data
                     && (reached.done || !wait_for_cancel)
                 {
                     self.resolve(future, Err(Error::canceled(None)))?;
@@ -576,7 +634,10 @@ impl Env {
                     task.cancel.cancel();
                 }
             }
-            CancelTarget::Child { workflow_id, result } => {
+            CancelTarget::Child {
+                workflow_id,
+                result,
+            } => {
                 if !self.is_ready(result) {
                     self.commands.cancel_child(&workflow_id)?;
                 }
@@ -671,8 +732,11 @@ mod tests {
             timer_id: id.clone(),
             ..Default::default()
         };
-        env.commands.start_timer(attributes, None, Slot::Timer { future }).unwrap();
-        env.cancel_with(Some(child), CancelTarget::Timer { id, future }, future).unwrap();
+        env.commands
+            .start_timer(attributes, None, Slot::Timer { future })
+            .unwrap();
+        env.cancel_with(Some(child), CancelTarget::Timer { id, future }, future)
+            .unwrap();
         env.cancel(0, false).unwrap();
         env.cancel(0, false).unwrap();
         assert!(env.is_canceled(Some(child)));

@@ -40,11 +40,15 @@ fn skip_events(events: &[HistoryEvent], uses_protocol_commands: bool) -> usize {
     let skip = match event.event_type() {
         MarkerRecorded => {
             if marker_name(event) == Some(markers::VERSION)
-                && let Some(history_event::Attributes::UpsertWorkflowSearchAttributesEventAttributes(
-                    upsert,
-                )) = events.get(1).and_then(|event| event.attributes.as_ref())
+                && let Some(
+                    history_event::Attributes::UpsertWorkflowSearchAttributesEventAttributes(
+                        upsert,
+                    ),
+                ) = events.get(1).and_then(|event| event.attributes.as_ref())
                 && let Some(attributes) = &upsert.search_attributes
-                && attributes.indexed_fields.contains_key(markers::CHANGE_VERSION)
+                && attributes
+                    .indexed_fields
+                    .contains_key(markers::CHANGE_VERSION)
             {
                 return 2;
             }
@@ -215,14 +219,20 @@ mod tests {
         let command = Command {
             command_type: CommandType::StartTimer as i32,
             attributes: Some(command::Attributes::StartTimerCommandAttributes(
-                StartTimerCommandAttributes { timer_id: id.to_owned(), ..Default::default() },
+                StartTimerCommandAttributes {
+                    timer_id: id.to_owned(),
+                    ..Default::default()
+                },
             )),
             ..Default::default()
         };
         let event = HistoryEvent {
             event_type: EventType::TimerStarted as i32,
             attributes: Some(history_event::Attributes::TimerStartedEventAttributes(
-                TimerStartedEventAttributes { timer_id: id.to_owned(), ..Default::default() },
+                TimerStartedEventAttributes {
+                    timer_id: id.to_owned(),
+                    ..Default::default()
+                },
             )),
             ..Default::default()
         };
@@ -240,7 +250,10 @@ mod tests {
         let mut check = |commands: &[Command], events: &[HistoryEvent]| {
             match_replay(commands, events, &mut flags).is_ok()
         };
-        assert!(check(&[c1.clone(), c2.clone()], &[e1.clone(), e2.clone(), closed]));
+        assert!(check(
+            &[c1.clone(), c2.clone()],
+            &[e1.clone(), e2.clone(), closed]
+        ));
         assert!(!check(&[c2.clone(), c1.clone()], &[e1.clone(), e2.clone()]));
         assert!(!check(&[c1.clone()], &[e1.clone(), e2]));
         assert!(!check(&[c1, c2], &[e1]));

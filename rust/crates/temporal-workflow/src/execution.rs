@@ -59,9 +59,14 @@ pub(crate) fn info(
     else {
         return Err(error("first history event is not WorkflowExecutionStarted"));
     };
-    let task_queue = attributes.task_queue.as_ref().map_or("", |queue| &queue.name);
+    let task_queue = attributes
+        .task_queue
+        .as_ref()
+        .map_or("", |queue| &queue.name);
     if task_queue.is_empty() {
-        return Err(error("nil or empty TaskQueue in WorkflowExecutionStarted event"));
+        return Err(error(
+            "nil or empty TaskQueue in WorkflowExecutionStarted event",
+        ));
     }
     let workflow_type = task.workflow_type.as_ref().map_or("", |t| &t.name);
     Ok(Info {
@@ -109,14 +114,20 @@ impl Execution {
     /// Prepares the workflow function. It runs with the first workflow task.
     pub fn start(&mut self, input: Option<Payloads>) -> Result<(), TaskError> {
         let name = lock(&self.env).info.workflow_type.clone();
-        let workflow = self.registry.find_workflow(&name).map_err(TaskError::History)?;
+        let workflow = self
+            .registry
+            .find_workflow(&name)
+            .map_err(TaskError::History)?;
         let context = Context::new(self.env.clone());
         let returned = self.returned.clone();
         let task = Box::pin(async move {
             let result = workflow(context, input).await;
             *lock(&returned) = Some(result);
         });
-        self.coroutines.push(Coroutine { task, polled: false });
+        self.coroutines.push(Coroutine {
+            task,
+            polled: false,
+        });
         Ok(())
     }
 
@@ -169,7 +180,10 @@ impl Execution {
                     }
                 }
                 let spawned = spawned.into_iter();
-                self.coroutines.extend(spawned.map(|task| Coroutine { task, polled: false }));
+                self.coroutines.extend(spawned.map(|task| Coroutine {
+                    task,
+                    polled: false,
+                }));
             }
             if all_blocked {
                 break;

@@ -86,7 +86,10 @@ pub struct CommandId {
 
 impl CommandId {
     pub fn new(kind: Kind, id: impl Into<String>) -> Self {
-        Self { kind, id: id.into() }
+        Self {
+            kind,
+            id: id.into(),
+        }
     }
 }
 
@@ -160,7 +163,11 @@ impl<D> Machine<D> {
     fn command(&self) -> Option<Command> {
         match (&self.request, self.state) {
             (
-                Request::Activity { attributes, metadata, .. },
+                Request::Activity {
+                    attributes,
+                    metadata,
+                    ..
+                },
                 State::Created | State::CanceledBeforeSent,
             ) => Some(command(
                 CommandType::ScheduleActivityTask,
@@ -168,14 +175,23 @@ impl<D> Machine<D> {
                 Attributes::ScheduleActivityTaskCommandAttributes(attributes.clone()),
             )),
             (
-                Request::Timer { attributes, metadata },
+                Request::Timer {
+                    attributes,
+                    metadata,
+                },
                 State::Created | State::CanceledBeforeSent,
             ) => Some(command(
                 CommandType::StartTimer,
                 metadata.clone(),
                 Attributes::StartTimerCommandAttributes(attributes.clone()),
             )),
-            (Request::Child { attributes, metadata }, State::Created) => Some(command(
+            (
+                Request::Child {
+                    attributes,
+                    metadata,
+                },
+                State::Created,
+            ) => Some(command(
                 CommandType::StartChildWorkflowExecution,
                 metadata.clone(),
                 Attributes::StartChildWorkflowExecutionCommandAttributes((**attributes).clone()),
@@ -202,10 +218,7 @@ impl<D> Machine<D> {
 
     fn sent(&mut self) {
         self.state = match (&self.request, self.state) {
-            (
-                Request::Activity { .. } | Request::Timer { .. },
-                State::CanceledAfterInitiated,
-            )
+            (Request::Activity { .. } | Request::Timer { .. }, State::CanceledAfterInitiated)
             | (Request::Child { .. }, State::CanceledAfterStarted) => {
                 State::CancellationCommandSent
             }
@@ -232,8 +245,7 @@ impl<D> Machine<D> {
     fn initiated(&mut self) -> Result<()> {
         self.state = match (&self.request, self.state) {
             (_, State::CommandSent) => State::Initiated,
-            (Request::External(_), _)
-            | (Request::Child { .. }, State::CancellationCommandSent) => {
+            (Request::External(_), _) | (Request::Child { .. }, State::CancellationCommandSent) => {
                 return self.fail("handleInitiatedEvent");
             }
             (_, State::CanceledBeforeSent | State::CancellationCommandSent) => {
@@ -362,7 +374,11 @@ impl<D> Default for Commands<D> {
 impl<D: Clone> Commands<D> {
     /// Commands get the event IDs after the completion of the current workflow task.
     pub fn workflow_task_started(&mut self, event_id: i64) {
-        let waiting = self.machines.iter().filter(|m| m.command().is_some()).count();
+        let waiting = self
+            .machines
+            .iter()
+            .filter(|m| m.command().is_some())
+            .count();
         self.next_event_id = event_id + 2 + waiting as i64;
     }
 
@@ -415,7 +431,12 @@ impl<D: Clone> Commands<D> {
         if self.position(&id).is_some() {
             return illegal(format!("[TMPRL1100] adding duplicate command {id}"));
         }
-        self.machines.push(Machine { id, state: State::Created, request, data });
+        self.machines.push(Machine {
+            id,
+            state: State::Created,
+            request,
+            data,
+        });
         self.skip_version_markers();
         self.next_event_id += 1;
         Ok(())
@@ -430,8 +451,11 @@ impl<D: Clone> Commands<D> {
         let position = self.find(id)?;
         let machine = &mut self.machines[position];
         transition(machine)?;
-        let reached =
-            Reached { state: machine.state, done: machine.is_done(), data: machine.data.clone() };
+        let reached = Reached {
+            state: machine.state,
+            done: machine.is_done(),
+            data: machine.data.clone(),
+        };
         if machine.state == State::Completed {
             self.machines.remove(position);
         }
@@ -441,7 +465,11 @@ impl<D: Clone> Commands<D> {
     /// What the owner keeps with a command that is not complete.
     pub fn data(&self, id: &CommandId) -> Result<Reached<D>> {
         let machine = &self.machines[self.find(id)?];
-        Ok(Reached { state: machine.state, done: machine.is_done(), data: machine.data.clone() })
+        Ok(Reached {
+            state: machine.state,
+            done: machine.is_done(),
+            data: machine.data.clone(),
+        })
     }
 
     pub fn contains(&self, id: &CommandId) -> bool {
@@ -474,7 +502,11 @@ impl<D: Clone> Commands<D> {
         self.activities.insert(schedule_id, id.clone());
         self.add(
             CommandId::new(Kind::Activity, id),
-            Request::Activity { schedule_id, attributes, metadata },
+            Request::Activity {
+                schedule_id,
+                attributes,
+                metadata,
+            },
             Some(data),
         )
     }
@@ -483,16 +515,25 @@ impl<D: Clone> Commands<D> {
         let id = CommandId::new(Kind::Activity, activity_id);
         let position = self.find(&id)?;
         let state = self.machines[position].state;
-        if let Request::Activity { schedule_id, attributes, .. } =
-            &mut self.machines[position].request
-            && matches!(state, State::Created | State::CommandSent | State::Initiated)
+        if let Request::Activity {
+            schedule_id,
+            attributes,
+            ..
+        } = &mut self.machines[position].request
+            && matches!(
+                state,
+                State::Created | State::CommandSent | State::Initiated
+            )
         {
             let scheduled_event_id = *schedule_id;
             if state != State::CommandSent {
                 attributes.request_eager_execution = false;
             }
             self.add(
-                CommandId::new(Kind::RequestCancelActivityTask, scheduled_event_id.to_string()),
+                CommandId::new(
+                    Kind::RequestCancelActivityTask,
+                    scheduled_event_id.to_string(),
+                ),
                 Request::Cancel(command(
                     CommandType::RequestCancelActivityTask,
                     None,
@@ -508,12 +549,15 @@ impl<D: Clone> Commands<D> {
 
     /// The activity that an event scheduled.
     pub fn activity_id(&self, scheduled_event_id: i64) -> Result<String> {
-        self.activities.get(&scheduled_event_id).cloned().ok_or_else(|| {
-            IllegalState(format!(
-                "[TMPRL1100] unable to find activityID for the scheduledEventID: \
+        self.activities
+            .get(&scheduled_event_id)
+            .cloned()
+            .ok_or_else(|| {
+                IllegalState(format!(
+                    "[TMPRL1100] unable to find activityID for the scheduledEventID: \
                  {scheduled_event_id}"
-            ))
-        })
+                ))
+            })
     }
 
     pub fn activity_scheduled(&mut self, activity_id: &str, event_id: i64) -> Result<()> {
@@ -523,14 +567,20 @@ impl<D: Clone> Commands<D> {
                  scheduleEventID: {event_id}, activityID: {activity_id}"
             ));
         }
-        self.advance(&CommandId::new(Kind::Activity, activity_id), Machine::initiated)?;
+        self.advance(
+            &CommandId::new(Kind::Activity, activity_id),
+            Machine::initiated,
+        )?;
         Ok(())
     }
 
     pub fn activity_closed(&mut self, scheduled_event_id: i64) -> Result<Reached<D>> {
         let id = CommandId::new(Kind::Activity, self.activity_id(scheduled_event_id)?);
         self.find(&id)?;
-        self.drop_cancel(Kind::RequestCancelActivityTask, &scheduled_event_id.to_string());
+        self.drop_cancel(
+            Kind::RequestCancelActivityTask,
+            &scheduled_event_id.to_string(),
+        );
         let reached = self.advance(&id, Machine::completed)?;
         self.activities.remove(&scheduled_event_id);
         Ok(reached)
@@ -551,7 +601,8 @@ impl<D: Clone> Commands<D> {
 
     /// A cancellation that was not sent yet is pointless once the command is finished.
     fn drop_cancel(&mut self, kind: Kind, id: &str) {
-        self.machines.retain(|machine| machine.id.kind != kind || machine.id.id != id);
+        self.machines
+            .retain(|machine| machine.id.kind != kind || machine.id.id != id);
     }
 
     // Timers
@@ -564,7 +615,10 @@ impl<D: Clone> Commands<D> {
     ) -> Result<()> {
         self.add(
             CommandId::new(Kind::Timer, attributes.timer_id.clone()),
-            Request::Timer { attributes, metadata },
+            Request::Timer {
+                attributes,
+                metadata,
+            },
             Some(data),
         )
     }
@@ -572,7 +626,10 @@ impl<D: Clone> Commands<D> {
     pub fn cancel_timer(&mut self, timer_id: &str) -> Result<Reached<D>> {
         let id = CommandId::new(Kind::Timer, timer_id);
         let state = self.machines[self.find(&id)?].state;
-        if matches!(state, State::Created | State::CommandSent | State::Initiated) {
+        if matches!(
+            state,
+            State::Created | State::CommandSent | State::Initiated
+        ) {
             self.add(
                 CommandId::new(Kind::CancelTimer, timer_id),
                 Request::Cancel(command(
@@ -617,7 +674,14 @@ impl<D: Clone> Commands<D> {
         if self.contains(&id) {
             return Ok(Err(ChildExists(id.id)));
         }
-        self.add(id, Request::Child { attributes: attributes.into(), metadata }, Some(data))?;
+        self.add(
+            id,
+            Request::Child {
+                attributes: attributes.into(),
+                metadata,
+            },
+            Some(data),
+        )?;
         Ok(Ok(()))
     }
 
@@ -630,34 +694,53 @@ impl<D: Clone> Commands<D> {
         // The request to cancel is sent by the same machine, after everything made before it.
         let mut machine = self.machines.remove(position);
         machine.state = State::CanceledAfterStarted;
-        let reached = Reached { state: machine.state, done: false, data: machine.data.clone() };
+        let reached = Reached {
+            state: machine.state,
+            done: false,
+            data: machine.data.clone(),
+        };
         self.machines.push(machine);
         self.next_event_id += 1;
         Ok(reached)
     }
 
     pub fn child_initiated(&mut self, workflow_id: &str) -> Result<()> {
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), Machine::initiated)?;
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            Machine::initiated,
+        )?;
         Ok(())
     }
 
     pub fn child_start_failed(&mut self, workflow_id: &str) -> Result<Reached<D>> {
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), Machine::initiation_failed)
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            Machine::initiation_failed,
+        )
     }
 
     pub fn child_started(&mut self, workflow_id: &str) -> Result<Reached<D>> {
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), |machine| {
-            machine.started();
-            Ok(())
-        })
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            |machine| {
+                machine.started();
+                Ok(())
+            },
+        )
     }
 
     pub fn child_closed(&mut self, workflow_id: &str) -> Result<Reached<D>> {
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), Machine::completed)
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            Machine::completed,
+        )
     }
 
     pub fn child_canceled(&mut self, workflow_id: &str) -> Result<Reached<D>> {
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), Machine::canceled)
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            Machine::canceled,
+        )
     }
 
     // Requests to other workflows
@@ -691,7 +774,8 @@ impl<D: Clone> Commands<D> {
                 Machine::cancel_initiated,
             )?;
         } else {
-            self.cancellations.insert(event_id, cancellation_id.to_owned());
+            self.cancellations
+                .insert(event_id, cancellation_id.to_owned());
             self.advance(
                 &CommandId::new(Kind::Cancellation, cancellation_id),
                 Machine::initiated,
@@ -710,13 +794,16 @@ impl<D: Clone> Commands<D> {
             let id = CommandId::new(Kind::Cancellation, id.clone());
             return self.advance(&id, Machine::completed).map(Some);
         }
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), |machine| {
-            if machine.state == State::CompletedAfterCancellationCommandSent {
-                return machine.completed();
-            }
-            machine.state = State::CancellationCommandAccepted;
-            Ok(())
-        })?;
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            |machine| {
+                if machine.state == State::CompletedAfterCancellationCommandSent {
+                    return machine.completed();
+                }
+                machine.state = State::CancellationCommandAccepted;
+                Ok(())
+            },
+        )?;
         Ok(None)
     }
 
@@ -730,7 +817,10 @@ impl<D: Clone> Commands<D> {
             let id = CommandId::new(Kind::Cancellation, id.clone());
             return self.advance(&id, Machine::completed).map(Some);
         }
-        self.advance(&CommandId::new(Kind::ChildWorkflow, workflow_id), Machine::cancel_failed)?;
+        self.advance(
+            &CommandId::new(Kind::ChildWorkflow, workflow_id),
+            Machine::cancel_failed,
+        )?;
         Ok(None)
     }
 
@@ -763,7 +853,10 @@ impl<D: Clone> Commands<D> {
                 "unable to find signalID for initiatedEventID: {initiated_event_id}"
             ));
         };
-        self.advance(&CommandId::new(Kind::Signal, id.clone()), Machine::completed)
+        self.advance(
+            &CommandId::new(Kind::Signal, id.clone()),
+            Machine::completed,
+        )
     }
 
     // Commands that need no answer
@@ -809,7 +902,9 @@ impl<D: Clone> Commands<D> {
                 CommandType::ModifyWorkflowProperties,
                 None,
                 Attributes::ModifyWorkflowPropertiesCommandAttributes(
-                    ModifyWorkflowPropertiesCommandAttributes { upserted_memo: Some(memo) },
+                    ModifyWorkflowPropertiesCommandAttributes {
+                        upserted_memo: Some(memo),
+                    },
                 ),
             )),
             None,
@@ -843,8 +938,10 @@ mod tests {
 
     fn timer(commands: &mut Commands<u32>, data: u32) -> String {
         let id = commands.next_id().unwrap().to_string();
-        let attributes =
-            StartTimerCommandAttributes { timer_id: id.clone(), ..Default::default() };
+        let attributes = StartTimerCommandAttributes {
+            timer_id: id.clone(),
+            ..Default::default()
+        };
         commands.start_timer(attributes, None, data).unwrap();
         id
     }
@@ -888,7 +985,14 @@ mod tests {
         commands.take(true);
         commands.timer_started(&id).unwrap();
         let reached = commands.timer_fired(&id).unwrap();
-        assert_eq!(reached, Reached { state: State::Completed, done: true, data: Some(7) });
+        assert_eq!(
+            reached,
+            Reached {
+                state: State::Completed,
+                done: true,
+                data: Some(7)
+            }
+        );
         assert!(commands.timer_fired(&id).is_err());
     }
 
@@ -931,10 +1035,12 @@ mod tests {
         let sent = commands.take(true);
         assert_eq!(
             types(&sent),
-            [CommandType::ScheduleActivityTask, CommandType::RequestCancelActivityTask]
+            [
+                CommandType::ScheduleActivityTask,
+                CommandType::RequestCancelActivityTask
+            ]
         );
-        let Some(Attributes::ScheduleActivityTaskCommandAttributes(schedule)) =
-            &sent[0].attributes
+        let Some(Attributes::ScheduleActivityTaskCommandAttributes(schedule)) = &sent[0].attributes
         else {
             panic!("unexpected {:?}", sent[0]);
         };
@@ -951,7 +1057,10 @@ mod tests {
             workflow_id: "child".to_owned(),
             ..Default::default()
         };
-        commands.start_child(attributes.clone(), None, 1).unwrap().unwrap();
+        commands
+            .start_child(attributes.clone(), None, 1)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             commands.start_child(attributes, None, 2).unwrap(),
             Err(ChildExists("child".to_owned()))
@@ -965,10 +1074,16 @@ mod tests {
         assert_eq!(commands.next_id().unwrap(), 12);
         assert_eq!(
             types(&commands.take(true)),
-            [CommandType::StartTimer, CommandType::RequestCancelExternalWorkflowExecution]
+            [
+                CommandType::StartTimer,
+                CommandType::RequestCancelExternalWorkflowExecution
+            ]
         );
         commands.external_cancel_initiated(11, "child", "").unwrap();
-        assert_eq!(commands.external_cancel_requested(11, "child").unwrap(), None);
+        assert_eq!(
+            commands.external_cancel_requested(11, "child").unwrap(),
+            None
+        );
         assert!(commands.child_canceled("child").unwrap().done);
     }
 
@@ -976,8 +1091,14 @@ mod tests {
     fn markers_are_complete_once_sent() {
         let mut commands = commands();
         let marker = || RecordMarkerCommandAttributes::default();
-        commands.record_marker("SideEffect_1".to_owned(), marker(), None).unwrap();
-        assert!(commands.record_marker("SideEffect_1".to_owned(), marker(), None).is_err());
+        commands
+            .record_marker("SideEffect_1".to_owned(), marker(), None)
+            .unwrap();
+        assert!(
+            commands
+                .record_marker("SideEffect_1".to_owned(), marker(), None)
+                .is_err()
+        );
         assert_eq!(commands.take(false).len(), 1);
         assert_eq!(commands.take(true).len(), 1);
         assert!(commands.take(true).is_empty());

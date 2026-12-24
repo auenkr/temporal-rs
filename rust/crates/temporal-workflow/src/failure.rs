@@ -69,7 +69,10 @@ fn new(message: impl Into<String>, info: FailureInfo, cause: Option<Error>) -> E
 
 impl Error {
     pub fn canceled(details: Option<Payloads>) -> Self {
-        let info = CanceledFailureInfo { details, ..Default::default() };
+        let info = CanceledFailureInfo {
+            details,
+            ..Default::default()
+        };
         new("canceled", FailureInfo::CanceledFailureInfo(info), None)
     }
 
@@ -95,8 +98,10 @@ impl Error {
     }
 
     pub fn timeout(message: impl Into<String>, timeout_type: TimeoutType) -> Self {
-        let info =
-            TimeoutFailureInfo { timeout_type: timeout_type.into(), ..Default::default() };
+        let info = TimeoutFailureInfo {
+            timeout_type: timeout_type.into(),
+            ..Default::default()
+        };
         new(message, FailureInfo::TimeoutFailureInfo(info), None)
     }
 
@@ -110,18 +115,26 @@ impl Error {
             scheduled_event_id: activity.scheduled_event_id,
             started_event_id: activity.started_event_id,
             identity: activity.identity,
-            activity_type: Some(ActivityType { name: activity.activity_type }),
+            activity_type: Some(ActivityType {
+                name: activity.activity_type,
+            }),
             activity_id: activity.activity_id,
             retry_state: activity.retry_state,
         };
-        new("activity error", FailureInfo::ActivityFailureInfo(info), cause)
+        new(
+            "activity error",
+            FailureInfo::ActivityFailureInfo(info),
+            cause,
+        )
     }
 
     pub fn child_workflow(child: FailedChild, cause: Option<Error>) -> Self {
         let info = ChildWorkflowExecutionFailureInfo {
             namespace: child.namespace,
             workflow_execution: Some(child.execution),
-            workflow_type: Some(WorkflowType { name: child.workflow_type }),
+            workflow_type: Some(WorkflowType {
+                name: child.workflow_type,
+            }),
             initiated_event_id: child.initiated_event_id,
             started_event_id: child.started_event_id,
             retry_state: child.retry_state.into(),
@@ -144,18 +157,20 @@ impl Error {
     }
 
     pub fn canceled_info(&self) -> Option<&CanceledFailureInfo> {
-        self.chain().find_map(|failure| match &failure.failure_info {
-            Some(FailureInfo::CanceledFailureInfo(info)) => Some(info),
-            _ => None,
-        })
+        self.chain()
+            .find_map(|failure| match &failure.failure_info {
+                Some(FailureInfo::CanceledFailureInfo(info)) => Some(info),
+                _ => None,
+            })
     }
 
     /// The first application error among the error and its causes.
     pub fn application_info(&self) -> Option<&ApplicationFailureInfo> {
-        self.chain().find_map(|failure| match &failure.failure_info {
-            Some(FailureInfo::ApplicationFailureInfo(info)) => Some(info),
-            _ => None,
-        })
+        self.chain()
+            .find_map(|failure| match &failure.failure_info {
+                Some(FailureInfo::ApplicationFailureInfo(info)) => Some(info),
+                _ => None,
+            })
     }
 
     /// Whether the SDK retries a local activity that failed with this error (`IsRetryable`).
@@ -164,7 +179,9 @@ impl Error {
         let mut application = None;
         for failure in self.chain() {
             match &failure.failure_info {
-                Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => {
+                Some(
+                    FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_),
+                ) => {
                     return false;
                 }
                 Some(FailureInfo::TimeoutFailureInfo(info)) => {
@@ -179,9 +196,8 @@ impl Error {
         if let Some(timeout) = timeout {
             return matches!(timeout, TimeoutType::StartToClose | TimeoutType::Heartbeat);
         }
-        application.is_none_or(|info| {
-            !info.non_retryable && !non_retryable_types.contains(&info.r#type)
-        })
+        application
+            .is_none_or(|info| !info.non_retryable && !non_retryable_types.contains(&info.r#type))
     }
 
     /// The delay that an application error asks for. Go does not look at the causes for this.
@@ -199,7 +215,11 @@ fn write_error(f: &mut fmt::Formatter<'_>, failure: &Failure) -> fmt::Result {
     let mut with_cause = true;
     match &failure.failure_info {
         Some(FailureInfo::ApplicationFailureInfo(info)) if !info.r#type.is_empty() => {
-            write!(f, "{message} (type: {}, retryable: {})", info.r#type, !info.non_retryable)?;
+            write!(
+                f,
+                "{message} (type: {}, retryable: {})",
+                info.r#type, !info.non_retryable
+            )?;
         }
         Some(FailureInfo::TimeoutFailureInfo(info)) => {
             write!(f, "{message} (type: {:?})", info.timeout_type())?;
@@ -259,7 +279,10 @@ mod tests {
     #[test]
     fn texts_are_those_of_go() {
         let cause = Error::application("no such host", "net.DNSError", true);
-        assert_eq!(cause.to_string(), "no such host (type: net.DNSError, retryable: false)");
+        assert_eq!(
+            cause.to_string(),
+            "no such host (type: net.DNSError, retryable: false)"
+        );
         assert_eq!(Error::application("plain", "", false).to_string(), "plain");
         let activity = FailedActivity {
             scheduled_event_id: 5,
@@ -279,7 +302,9 @@ mod tests {
             Error::timeout("late", TimeoutType::StartToClose).to_string(),
             "late (type: StartToClose)"
         );
-        assert!(Error::activity(FailedActivity::default(), Some(Error::canceled(None))).is_canceled());
+        assert!(
+            Error::activity(FailedActivity::default(), Some(Error::canceled(None))).is_canceled()
+        );
     }
 
     #[test]

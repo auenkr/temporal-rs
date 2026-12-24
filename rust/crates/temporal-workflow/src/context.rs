@@ -82,7 +82,11 @@ pub struct ReceiveChannel<T> {
 
 impl<T> Clone for ReceiveChannel<T> {
     fn clone(&self) -> Self {
-        Self { env: self.env.clone(), id: self.id, decode: self.decode }
+        Self {
+            env: self.env.clone(),
+            id: self.id,
+            decode: self.decode,
+        }
     }
 }
 
@@ -149,7 +153,10 @@ impl ChildFuture {
 impl Future {
     fn new(env: &Arc<Mutex<Env>>) -> Self {
         let id = lock(env).new_future();
-        Self { env: env.clone(), id }
+        Self {
+            env: env.clone(),
+            id,
+        }
     }
 
     pub async fn get(&self) -> Outcome {
@@ -228,7 +235,12 @@ impl<T> ReceiveChannel<T> {
 
     async fn wait(&self) -> (Value, bool) {
         let receiver = lock(&self.env).block_receive(self.id);
-        poll_fn(|_| lock(&self.env).received(receiver).map_or(Poll::Pending, Poll::Ready)).await
+        poll_fn(|_| {
+            lock(&self.env)
+                .received(receiver)
+                .map_or(Poll::Pending, Poll::Ready)
+        })
+        .await
     }
 
     pub fn try_receive(&self) -> Option<T> {
@@ -356,7 +368,11 @@ fn or<'a>(value: &'a str, default: &'a str) -> String {
 }
 
 fn queue(name: String) -> Option<TaskQueue> {
-    Some(TaskQueue { name, kind: TaskQueueKind::Normal as i32, ..Default::default() })
+    Some(TaskQueue {
+        name,
+        kind: TaskQueueKind::Normal as i32,
+        ..Default::default()
+    })
 }
 
 fn already_started() -> Error {
@@ -366,7 +382,10 @@ fn already_started() -> Error {
 
 impl Context {
     pub(crate) fn new(env: Arc<Mutex<Env>>) -> Self {
-        Self { env, scope: Some(0) }
+        Self {
+            env,
+            scope: Some(0),
+        }
     }
 
     /// Runs `f` with the locked state, and ends the workflow task on an error after unlocking it.
@@ -404,13 +423,25 @@ impl Context {
     /// A scope that is cancelled with this one, or on its own.
     pub fn with_cancel(&self) -> (Self, CancelHandle) {
         let scope = self.with(|env| env.new_scope(self.scope));
-        let context = Self { env: self.env.clone(), scope: Some(scope) };
-        (context, CancelHandle { env: self.env.clone(), scope })
+        let context = Self {
+            env: self.env.clone(),
+            scope: Some(scope),
+        };
+        (
+            context,
+            CancelHandle {
+                env: self.env.clone(),
+                scope,
+            },
+        )
     }
 
     /// The same run without cancellation, for cleaning up.
     pub fn disconnected(&self) -> Self {
-        Self { env: self.env.clone(), scope: None }
+        Self {
+            env: self.env.clone(),
+            scope: None,
+        }
     }
 
     pub fn is_canceled(&self) -> bool {
@@ -420,7 +451,11 @@ impl Context {
     /// Closed when the scope is cancelled. Nothing for a context that cannot be.
     pub fn done(&self) -> Option<ReceiveChannel<()>> {
         let id = lock(&self.env).done_channel(self.scope?);
-        Some(ReceiveChannel { env: self.env.clone(), id, decode: |_| Ok(()) })
+        Some(ReceiveChannel {
+            env: self.env.clone(),
+            id,
+            decode: |_| Ok(()),
+        })
     }
 
     // Timers
@@ -438,8 +473,12 @@ impl Context {
                 start_to_fire_timeout: Some(to_proto_duration(duration)),
             };
             let slot = Slot::Timer { future: future.id };
-            env.commands.start_timer(attributes, metadata(summary, ""), slot)?;
-            let target = CancelTarget::Timer { id, future: future.id };
+            env.commands
+                .start_timer(attributes, metadata(summary, ""), slot)?;
+            let target = CancelTarget::Timer {
+                id,
+                future: future.id,
+            };
             env.cancel_with(self.scope, target, future.id)
         });
         future
@@ -465,7 +504,9 @@ impl Context {
             let activity_id = or(&options.activity_id, &schedule_id.to_string());
             let attributes = ScheduleActivityTaskCommandAttributes {
                 activity_id: activity_id.clone(),
-                activity_type: Some(ActivityType { name: activity_type.to_owned() }),
+                activity_type: Some(ActivityType {
+                    name: activity_type.to_owned(),
+                }),
                 // The deprecated intents for versioning are not supported, so this is what Go
                 // answers without one.
                 use_workflow_build_id: options.task_queue.is_empty()
@@ -487,7 +528,8 @@ impl Context {
                 wait_for_cancel: options.wait_for_cancel,
             };
             let metadata = metadata(&options.summary, "");
-            env.commands.schedule_activity(schedule_id, attributes, metadata, slot)?;
+            env.commands
+                .schedule_activity(schedule_id, attributes, metadata, slot)?;
             let target = CancelTarget::Activity { id: activity_id };
             env.cancel_with(self.scope, target, future.id)
         });
@@ -528,7 +570,11 @@ impl Context {
                     );
                     let id = task.id.clone();
                     env.local.push(task);
-                    env.cancel_with(context.scope, CancelTarget::LocalActivity { id }, try_once.id)
+                    env.cancel_with(
+                        context.scope,
+                        CancelTarget::LocalActivity { id },
+                        try_once.id,
+                    )
                 });
                 let outcome = try_once.get().await;
                 let Some((backoff, last_attempt)) =
@@ -537,7 +583,10 @@ impl Context {
                     break outcome;
                 };
                 // Fails if it is cancelled, but the activity is tried again all the same.
-                let _ = context.new_timer(backoff, "LocalActivity Backoff").get().await;
+                let _ = context
+                    .new_timer(backoff, "LocalActivity Backoff")
+                    .get()
+                    .await;
                 attempt = last_attempt + 1;
             };
             settable.set(outcome);
@@ -555,7 +604,10 @@ impl Context {
     ) -> ChildFuture {
         let started = Future::new(&self.env);
         let result = Future::new(&self.env);
-        let child = ChildFuture { started: started.clone(), result: result.clone() };
+        let child = ChildFuture {
+            started: started.clone(),
+            result: result.clone(),
+        };
         if self.is_canceled() {
             started.resolve(Err(Error::canceled(None)));
             result.resolve(Err(Error::canceled(None)));
@@ -577,7 +629,9 @@ impl Context {
             let attributes = StartChildWorkflowExecutionCommandAttributes {
                 namespace: or(&options.namespace, &info.namespace),
                 workflow_id,
-                workflow_type: Some(WorkflowType { name: workflow_type.to_owned() }),
+                workflow_type: Some(WorkflowType {
+                    name: workflow_type.to_owned(),
+                }),
                 inherit_build_id: options.task_queue.is_empty()
                     || options.task_queue == info.task_queue,
                 task_queue: queue(or(&options.task_queue, &info.task_queue)),
@@ -594,10 +648,17 @@ impl Context {
                 priority: options.priority,
                 ..Default::default()
             };
-            let slot =
-                Slot::Child { started: started.id, result: result.id, scope: self.scope };
+            let slot = Slot::Child {
+                started: started.id,
+                result: result.id,
+                scope: self.scope,
+            };
             let metadata = metadata(&options.summary, &options.details);
-            if env.commands.start_child(attributes, metadata, slot)?.is_err() {
+            if env
+                .commands
+                .start_child(attributes, metadata, slot)?
+                .is_err()
+            {
                 if env.try_use(flags::CHILD_WORKFLOW_ERROR_EXECUTION) {
                     env.resolve(started.id, Err(already_started()))?;
                 }
@@ -620,7 +681,8 @@ impl Context {
                 control: env.commands.next_id()?.to_string(),
                 ..Default::default()
             };
-            env.commands.cancel_external(attributes, Slot::External { future: future.id })
+            env.commands
+                .cancel_external(attributes, Slot::External { future: future.id })
         });
         future
     }
@@ -648,7 +710,8 @@ impl Context {
                 control: env.commands.next_id()?.to_string(),
                 ..Default::default()
             };
-            env.commands.signal_external(attributes, Slot::External { future: future.id })
+            env.commands
+                .signal_external(attributes, Slot::External { future: future.id })
         });
         future
     }
@@ -661,7 +724,11 @@ impl Context {
         decode: fn(Option<&Payloads>) -> Result<T, value::DecodeError>,
     ) -> ReceiveChannel<T> {
         let id = lock(&self.env).signal_channel(name);
-        ReceiveChannel { env: self.env.clone(), id, decode }
+        ReceiveChannel {
+            env: self.env.clone(),
+            id,
+            decode,
+        }
     }
 
     /// The handler must not wait or change anything. It runs between workflow tasks.
@@ -670,7 +737,9 @@ impl Context {
         query_type: &str,
         handler: impl Fn(Option<&Payloads>) -> Result<Payloads, String> + Send + Sync + 'static,
     ) {
-        lock(&self.env).queries.insert(query_type.to_owned(), Arc::new(handler));
+        lock(&self.env)
+            .queries
+            .insert(query_type.to_owned(), Arc::new(handler));
     }
 
     // Recorded values

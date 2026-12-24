@@ -95,7 +95,9 @@ impl<'a> History<'a> {
     }
 
     pub fn is_beyond_query(&self, event_id: i64) -> bool {
-        self.query.as_ref().is_some_and(|query| event_id > query.previous_started_event_id)
+        self.query
+            .as_ref()
+            .is_some_and(|query| event_id > query.previous_started_event_id)
     }
 
     /// Whether the batch after the last one that was returned is empty.
@@ -130,7 +132,8 @@ impl<'a> History<'a> {
             if !self.pages.has_next() {
                 return Ok(false);
             }
-            self.events.extend(self.pages.next().await.map_err(TaskError::History)?);
+            self.events
+                .extend(self.pages.next().await.map_err(TaskError::History)?);
         }
         Ok(true)
     }
@@ -216,7 +219,11 @@ impl<'a> History<'a> {
             )));
         }
         if let Some(sdk) = completed.and_then(|completed| completed.sdk_metadata.as_ref()) {
-            if let Some(unknown) = sdk.lang_used_flags.iter().find(|flag| !flags::is_known(**flag)) {
+            if let Some(unknown) = sdk
+                .lang_used_flags
+                .iter()
+                .find(|flag| !flags::is_known(**flag))
+            {
                 return Err(TaskError::UnknownFlag(*unknown));
             }
             batch.flags.extend(&sdk.lang_used_flags);
@@ -286,10 +293,16 @@ pub(crate) mod tests {
         let mut pages = NoPages;
         let mut history = History::new(events.clone(), &mut pages, 0, 0, None);
         let first = history.next_batch().await.unwrap();
-        assert_eq!((ids(&first.events), ids(&first.markers)), (vec![1, 6], vec![8]));
+        assert_eq!(
+            (ids(&first.events), ids(&first.markers)),
+            (vec![1, 6], vec![8])
+        );
         assert!(!history.at_end());
         let second = history.next_batch().await.unwrap();
-        assert_eq!((ids(&second.events), ids(&second.markers)), (vec![7, 8, 9], vec![]));
+        assert_eq!(
+            (ids(&second.events), ids(&second.markers)),
+            (vec![7, 8, 9], vec![])
+        );
         assert!(history.next_batch().await.unwrap().events.is_empty());
 
         let mut history = History::new(events.clone(), &mut pages, 12, 0, None);

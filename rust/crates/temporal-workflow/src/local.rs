@@ -70,8 +70,13 @@ impl Drop for LocalTask {
 
 /// What the workflow task loop hears from local activities.
 pub(crate) enum LocalEvent {
-    Finished { id: String, result: Result<Option<Payloads>, Error> },
-    TryAgain { id: String },
+    Finished {
+        id: String,
+        result: Result<Option<Payloads>, Error>,
+    },
+    TryAgain {
+        id: String,
+    },
 }
 
 /// Fills in the defaults.
@@ -85,9 +90,11 @@ pub(crate) fn validate(mut options: LocalActivityOptions) -> Result<LocalActivit
     }
     match (to_close.is_zero(), to_start.is_zero()) {
         (true, true) => {
-            return Err("at least one of ScheduleToCloseTimeout and StartToCloseTimeout is \
+            return Err(
+                "at least one of ScheduleToCloseTimeout and StartToCloseTimeout is \
                         required"
-                .to_owned());
+                    .to_owned(),
+            );
         }
         (true, false) => options.schedule_to_close = to_start,
         (false, true) => options.start_to_close = to_close,
@@ -142,7 +149,11 @@ impl LocalTask {
 
     /// The attempts that count for metering.
     pub fn metered_attempts(&self) -> u32 {
-        if self.past_first_task { self.attempts } else { 0 }
+        if self.past_first_task {
+            self.attempts
+        } else {
+            0
+        }
     }
 
     pub fn next_workflow_task(&mut self) {
@@ -163,7 +174,10 @@ impl LocalTask {
     fn attempt(&mut self, info: &Info, activity: Result<Activity, String>, events: &Events) {
         let (id, events) = (self.id.clone(), events.clone());
         if self.cancel.is_cancelled() {
-            let _ = events.send(LocalEvent::Finished { id, result: Err(Error::canceled(None)) });
+            let _ = events.send(LocalEvent::Finished {
+                id,
+                result: Err(Error::canceled(None)),
+            });
             return;
         }
         self.attempts += 1;
@@ -179,7 +193,9 @@ impl LocalTask {
         let to_close = self.options.schedule_to_close;
         let closes = plus(self.scheduled, to_close);
         let mut deadline = plus(started_time, self.options.start_to_close).min(closes);
-        if self.attempt > 1 && let Some(expires) = self.expires {
+        if self.attempt > 1
+            && let Some(expires) = self.expires
+        {
             deadline = deadline.min(expires);
         }
         let info = ActivityInfo {
@@ -198,7 +214,10 @@ impl LocalTask {
         let cancel = self.cancel.child_token();
         let left = (deadline - started_time).to_std().unwrap_or_default();
         let deadline = tokio::time::Instant::now() + left;
-        let context = ActivityContext { info, cancel: cancel.clone() };
+        let context = ActivityContext {
+            info,
+            cancel: cancel.clone(),
+        };
         // A task of its own, so that a panic does not reach the workflow, and so that an activity
         // that ignores its cancellation does not hold up the workflow.
         let run = tokio::spawn(activity(context, self.input.clone()));
@@ -243,7 +262,11 @@ pub(crate) fn start_new(env: &mut Env, registry: &Arc<Registry>, events: &Events
     for task in env.local.iter_mut().filter(|task| !task.started) {
         task.started = true;
         task.scheduled = Utc::now();
-        task.attempt(&env.info, registry.find_activity(&task.activity_type), events);
+        task.attempt(
+            &env.info,
+            registry.find_activity(&task.activity_type),
+            events,
+        );
     }
 }
 
@@ -251,7 +274,11 @@ pub(crate) fn start_new(env: &mut Env, registry: &Arc<Registry>, events: &Events
 pub(crate) fn start_again(env: &mut Env, id: &str, registry: &Arc<Registry>, events: &Events) {
     if let Some(task) = env.local.iter_mut().find(|task| task.id == id) {
         task.attempt += 1;
-        task.attempt(&env.info, registry.find_activity(&task.activity_type), events);
+        task.attempt(
+            &env.info,
+            registry.find_activity(&task.activity_type),
+            events,
+        );
     }
 }
 
@@ -301,7 +328,10 @@ mod tests {
         let options = validate(options).unwrap();
         assert_eq!(options.schedule_to_close, Duration::from_secs(5));
         let policy = options.retry_policy.unwrap();
-        assert_eq!(from_proto_duration(policy.maximum_interval.as_ref()), Duration::from_secs(100));
+        assert_eq!(
+            from_proto_duration(policy.maximum_interval.as_ref()),
+            Duration::from_secs(100)
+        );
     }
 
     #[test]
