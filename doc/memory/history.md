@@ -723,6 +723,51 @@ workflow, destination, decoded CHASM path, component initial transition,
 logical task transition and offset. The logical task holds the attempt.
 After success only a stale physical task may remain. This compares the live
 Go invocation after handoff. Forced regeneration is a separate fixture.
+### Callback mutation boundary
+
+close_callback_transaction is a dedicated active transaction for a single
+workflow-level callback. It returns the persistence mutation and tasks
+together. Persist them atomically using the run's normal DB record version.
+The general write guard still rejects callback-bearing workflows.
+Regeneration acts only on a missing physical creation mark and preserves
+the logical transition and offset. A terminal callback has no pending
+tasks. Queue delivery and history RPC wiring remain separate work.
+
+Service callback_handoff passed 51518057685 job 159215045444 at 5c3dd8a
+with one Go baseline and two mixed runs. Rust read the open run next=3,
+refused a signal and read next=3 again. Go delivered the expected HTTP
+result and reported success. Rust then reread the close event.
+
+callback_retry deliberately holds the first HTTP response until checking
+the outbound SQL task, returns 503 and requires a persisted backing-off
+node with a future deadline. The original host owns first delivery. Swap
+to Go before retry, verify the same namespace, workflow, run, path, task
+identity and result, then reload on the original implementation. Only this
+scenario sets callback retry intervals to 45 seconds. It exercises a single
+successful workflow payload and external Nexus callbacks. It does not
+cover internal endpoints, failed workflows, multiple callbacks or prove
+exactly-once delivery.
+
+Rust outbound proof 51522110239 job 159228136395 on 6361297 passed Go once
+and two mixed selections. Each Rust delivery used task 3145738 transition 3
+offset 1, got HTTP 503 and persisted attempt 1 with a future retry time.
+Go acquired before the deadline and retried via task 4194304 transition 5
+offset 1 for the original run. Go reported success and Rust reread the same
+five events and completion result. The terminal duplicate observation window
+was three seconds.
+
+callback_multi identifies two callbacks by full URL because destination alone
+is shared. Correlate each URL to its CHASM path, persisted attempt and physical
+task before responding. Require a succeeded sibling and backing-off primary
+before swapping. Verify independent terminal attempts 1 and 2 after reload.
+Multi-callback CHASM transactions check the root, collection and every callback
+before scheduling or external I/O. Go tree.closeTransactionUpdateComponentTasks
+uses offsets starting at one across the transaction, not per callback. Paths
+identify siblings even when Go's map traversal assigns offsets in a different
+order. Only the earliest pure task needs a physical timer. When it fires,
+resume all due callbacks and arm the next unmaterialized deadline atomically.
+The three-callback handoff fixture exercises immediate success, retry success
+and permanent failure after retry, stale tasks and an unknown sibling.
 
 Signal and cancellation passed 51515829653 job 159207815063 on dd2a634:
 three iterations per scenario per selection, Go baseline and both Rust
@@ -741,6 +786,7 @@ through write effects. Completion removes the live registry entry. Poll
 and duplicate calls must load the stored outcome from history. The focused
 update scenario checks duplicate IDs, validator rejection, accepted and
 completed event counts and polling the original update after closure.
+
 ### Workflow query path
 
 History QueryWorkflow on be6c276 buffers under the workflow lease when a
@@ -885,9 +931,22 @@ default), replacement of orphaned children, time skipping.
 - Activities record their started event only when they end. So a replay almost never sees
   a started activity, and the reset keeps activities as if they had not started.
 
-Not ported: post reset workflow options (needs the version check with Matching,
-UNIMPLEMENTED), runs whose kept events include Nexus operations or whose children only
-have a namespace name (very old events), callbacks of updates (CHASM).
+Post-reset workflow options use the same merge as the running workflow RPC.
+The reset validates operation kinds and override structure before locking the current
+run. After replay, each mask applies to the result of the previous operation. Only
+changes produce events, with empty identity, before scheduling the workflow task.
+The reset_options comparison checks rollback, partial masks, no-ops and Go takeover.
+
+Replay rebuilds retained Nexus operations as HSMs. Later outcomes use the HSM
+cherry picker with the original event time for transitions. History gets a fresh
+event with only the source type and attributes. Commands, exclusions, mismatched
+request IDs, missing machines and invalid transitions produce no event. Other
+errors abort reset. The reset_nexus comparison forks a Go history between the
+operation start and timeout and checks the timeout attributes after Go takeover.
+
+Remaining gaps include Matching checks for pinned or targeted overrides, time
+skipping, very old name-only child namespaces and CHASM update callbacks.
+The Nexus comparison exercises HSM replay, not native CHASM Nexus storage.
 
 Tests: `shard/tests/reset.rs`; eval scenario `reset_handoff` (evals.yml), which moves a
 workflow between Go and the candidate and requires the same exact histories of both.
@@ -1030,3 +1089,12 @@ then 48/2 (jobs 159499007460 and 159514633659). M3 owns the separate harness
 change 033d763f. Its ready barrier and common Go delay retain all assertions.
 Do not infer equal latency from the win counts, since the Rust interop bridge
 serializes requests and the staggered rounds deliberately offset start times.
+### M6 integration after Matching
+
+Commit 372af26a contains Matching 96d0d3cd, callbacks 94be975f and M6 751bb476.
+CI and the full production matrix passed in Actions 51595111053. All five focused
+runs passed on that exact merge: callback_handoff 51595137451, callback_retry
+51595131604, callback_multi 51595116004, pause_handoff 51595121122 and
+reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
+suite timing note in chasm.md. The additional RPCs and search upsert command
+stay on wip/m6-live-followup for separate integration.

@@ -143,6 +143,17 @@ impl EventLoader {
             .await
     }
 
+    /// An event of the current branch.
+    pub async fn event(
+        &self,
+        state: &MutableState,
+        event_id: i64,
+        batch_id: i64,
+    ) -> Result<Arc<HistoryEvent>> {
+        let key = self.key(state, event_id, state.event_version(event_id)?);
+        self.load(state, &key, batch_id).await
+    }
+
     /// The event with the outcome of an update. Fails with `NotFound` if there is no such update.
     pub async fn completed_update(
         &self,

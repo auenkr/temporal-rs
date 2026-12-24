@@ -20,6 +20,7 @@ use temporal_proto::temporal::{
         workflow::v1::WorkflowExecutionInfo,
     },
     server::api::{
+        chasm::v1::VisibilityExecutionInfo,
         persistence::v1::ClusterMetadata,
         visibilityservice::v1::{
             CountChasmExecutionsRequest, CountChasmExecutionsResponse, ListChasmExecutionsRequest,
@@ -33,10 +34,15 @@ use super::*;
 
 /// Keeps the requests it gets. There is one workflow, unless there is an error.
 #[derive(Default)]
-pub(super) struct Visibility {
-    pub(super) error: Option<PersistenceError>,
-    pub(super) lists: Mutex<Vec<ListRequest>>,
-    pub(super) counts: Mutex<Vec<CountRequest>>,
+pub(crate) struct Visibility {
+    pub(crate) error: Option<PersistenceError>,
+    pub(crate) lists: Mutex<Vec<ListRequest>>,
+    pub(crate) counts: Mutex<Vec<CountRequest>>,
+    /// Instead of the usual workflow.
+    pub(crate) workflows: Option<Vec<WorkflowExecutionInfo>>,
+    pub(crate) chasm_executions: Vec<VisibilityExecutionInfo>,
+    pub(crate) chasm_lists: Mutex<Vec<ListChasmExecutionsRequest>>,
+    pub(crate) chasm_counts: Mutex<Vec<CountChasmExecutionsRequest>>,
 }
 
 impl Visibility {
@@ -78,7 +84,7 @@ impl VisibilityManager for Visibility {
     async fn list_workflow_executions(&self, request: &ListRequest) -> StoreResult<ListResponse> {
         lock(&self.lists).push(request.clone());
         self.answer(ListResponse {
-            executions: workflows(),
+            executions: self.workflows.clone().unwrap_or_else(workflows),
             next_page_token: "next".into(),
         })
     }
@@ -131,16 +137,24 @@ impl VisibilityManager for Visibility {
 
     async fn list_chasm_executions(
         &self,
-        _: &ListChasmExecutionsRequest,
+        request: &ListChasmExecutionsRequest,
     ) -> StoreResult<ListChasmExecutionsResponse> {
-        unreachable!()
+        lock(&self.chasm_lists).push(request.clone());
+        self.answer(ListChasmExecutionsResponse {
+            executions: self.chasm_executions.clone(),
+            next_page_token: "next".into(),
+        })
     }
 
     async fn count_chasm_executions(
         &self,
-        _: &CountChasmExecutionsRequest,
+        request: &CountChasmExecutionsRequest,
     ) -> StoreResult<CountChasmExecutionsResponse> {
-        unreachable!()
+        lock(&self.chasm_counts).push(request.clone());
+        self.answer(CountChasmExecutionsResponse {
+            count: 7,
+            groups: vec![Default::default()],
+        })
     }
 
     async fn close(&self) {}
@@ -183,7 +197,7 @@ impl ClusterMetadataStore for Cluster {
     }
 }
 
-fn stores_with(visibility: Arc<Visibility>) -> Stores {
+pub(crate) fn stores_with(visibility: Arc<Visibility>) -> Stores {
     Stores {
         visibility,
         cluster_metadata: Arc::new(Cluster),
@@ -191,7 +205,7 @@ fn stores_with(visibility: Arc<Visibility>) -> Stores {
     }
 }
 
-pub(super) fn stores() -> Stores {
+pub(crate) fn stores() -> Stores {
     stores_with(Arc::default())
 }
 

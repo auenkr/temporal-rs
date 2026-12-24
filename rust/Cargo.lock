@@ -162,6 +162,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -170,6 +172,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -3378,9 +3381,19 @@ dependencies = [
 name = "temporal-chasm"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "prost",
+ "prost-types",
  "temporal-common",
+ "temporal-namespace",
+ "temporal-nexus",
+ "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "thiserror",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3480,17 +3493,26 @@ dependencies = [
  "prost-types",
  "serde",
  "serde_json",
+ "temporal-chasm",
+ "temporal-client",
  "temporal-common",
  "temporal-dynamicconfig",
  "temporal-namespace",
+ "temporal-nexus",
  "temporal-persistence",
+ "temporal-persistence-visibility",
  "temporal-persistence-visibility-manager",
  "temporal-proto",
+ "temporal-rpc",
+ "temporal-schedule",
  "temporal-searchattribute",
  "temporal-sqlparser",
  "temporal-validation",
+ "temporal-worker",
  "temporal-worker-versioning",
+ "temporal-workflow",
  "tokio",
+ "tokio-util",
  "tonic",
  "tonic-prost",
  "tracing",
@@ -3522,6 +3544,7 @@ dependencies = [
  "temporal-proto",
  "temporal-searchattribute",
  "temporal-sqlparser",
+ "temporal-streambatcher",
  "temporal-validation",
  "temporal-worker-versioning",
  "thiserror",
@@ -3622,12 +3645,20 @@ dependencies = [
 name = "temporal-nexus"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
+ "bytes",
+ "http",
  "prost",
  "serde",
  "serde_json",
  "temporal-common",
+ "temporal-dynamicconfig",
+ "temporal-persistence",
  "temporal-proto",
+ "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -3807,7 +3838,13 @@ name = "temporal-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "form_urlencoded",
+ "percent-encoding",
  "prost",
+ "prost-reflect",
+ "reqwest",
+ "serde_json",
  "temporal-client",
  "temporal-common",
  "temporal-config",
@@ -3828,6 +3865,7 @@ dependencies = [
  "temporal-tchannel",
  "temporal-validation",
  "temporal-worker",
+ "temporal-workflow",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -3901,8 +3939,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "flate2",
  "futures",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "temporal-common",
@@ -3911,8 +3953,11 @@ dependencies = [
  "temporal-namespace",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-rpc",
+ "temporal-schedule",
  "temporal-searchattribute",
  "temporal-worker-versioning",
+ "temporal-workflow",
  "temporalio-client",
  "temporalio-common",
  "temporalio-macros",
@@ -3937,6 +3982,28 @@ dependencies = [
  "temporal-common",
  "temporal-proto",
  "tokio",
+]
+
+[[package]]
+name = "temporal-workflow"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "temporal-common",
+ "temporal-persistence",
+ "temporal-proto",
+ "temporal-rpc",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

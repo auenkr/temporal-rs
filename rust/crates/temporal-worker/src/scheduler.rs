@@ -1,4 +1,5 @@
-//! Deterministic schedule decisions shared by the workflow and CHASM schedulers.
+//! The scheduler workflow (`service/worker/scheduler`), and the deterministic decisions that it shares
+//! with the CHASM scheduler.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +11,55 @@ use temporal_proto::temporal::{
     server::api::schedule::v1::{BufferedStart, InternalState},
 };
 
-const DONT_TRACK_OVERLAPPING: i64 = 3;
-const LATEST_VERSION: i64 = 14;
+mod activities;
+mod migration;
+mod next_times;
+mod time;
+mod tweakables;
+mod workflow;
+
+pub use activities::{Activities, MigrationTarget, register_activities};
+pub use workflow::{Settings, WORKFLOW_TYPE, list_info, register_workflow};
+
+/// The versions of the workflow's logic. A run records its version, so that a new worker keeps the
+/// logic with which the run was started.
+mod version {
+    /// Skips a whole range of times if the schedule is paused, and records times in batches.
+    pub const BATCH_AND_CACHE_TIME_QUERIES: i64 = 1;
+    /// Has the second cache of times, and the IDs of the schedule in the jitter.
+    pub const NEW_CACHE_AND_JITTER: i64 = 2;
+    /// Does not put runs that may overlap into the running workflows.
+    pub const DONT_TRACK_OVERLAPPING: i64 = 3;
+    /// Has the start of a backfill in the backfill.
+    pub const INCLUSIVE_BACKFILL_START_TIME: i64 = 4;
+    pub const INCREMENTAL_BACKFILL: i64 = 5;
+    /// Goes on from the previous action after an update, not from now.
+    pub const UPDATE_FROM_PREVIOUS: i64 = 6;
+    pub const CAN_AFTER_SIGNALS: i64 = 7;
+    /// Has processed the times until the last action, not until now.
+    pub const USE_LAST_ACTION: i64 = 8;
+    /// Regards the update and the remaining actions in the future action times.
+    pub const ACCURATE_FUTURE_ACTION_TIMES: i64 = 9;
+    pub const ACTION_RESULT_INCLUDES_STATUS: i64 = 10;
+    pub const LIMIT_MEMO_SPEC_SIZE: i64 = 11;
+    /// Takes the time of an immediate action from the request.
+    pub const TRIGGER_IMMEDIATELY_TIMESTAMP: i64 = 12;
+    /// Refreshes the running workflows before a migration to CHASM, and keeps IDs that starts have
+    /// from a migration back.
+    pub const MIGRATION_HANDOFF_FIXES: i64 = 13;
+    /// Updates the desired time of a start also when a refresh finds the workflow before closed.
+    pub const REFRESH_COMPLETION_DESIRED_TIME: i64 = 14;
+    pub const LATEST: i64 = REFRESH_COMPLETION_DESIRED_TIME;
+}
+
+/// `ResolveOverlapPolicy`: a policy of the action's own, that of the schedule, or the default.
+fn resolve_policy(policy: i32, schedule: i32) -> i32 {
+    let unspecified = Policy::Unspecified as i32;
+    [policy, schedule]
+        .into_iter()
+        .find(|policy| *policy != unspecified)
+        .unwrap_or(Policy::Skip as i32)
+}
 
 /// Capture the raw ceiling even if a previous iteration already exceeded it.
 pub fn determine_version_transition(
@@ -20,14 +68,14 @@ pub fn determine_version_transition(
     ceiling: i64,
     version_override: i64,
 ) -> (i64, i64) {
-    let mut version = default;
-    if (default..=LATEST_VERSION).contains(&version_override) {
-        version = version_override;
+    let mut result = default;
+    if (default..=version::LATEST).contains(&version_override) {
+        result = version_override;
     }
     if ceiling >= 0 {
-        version = version.min(ceiling);
+        result = result.min(ceiling);
     }
-    (version.max(recorded), ceiling)
+    (result.max(recorded), ceiling)
 }
 
 pub fn add_start(
@@ -52,7 +100,7 @@ pub fn record_action(
     recent_limit: usize,
 ) {
     info.action_count = info.action_count.wrapping_add(1);
-    if (non_overlapping || version < DONT_TRACK_OVERLAPPING)
+    if (non_overlapping || version < version::DONT_TRACK_OVERLAPPING)
         && let Some(execution) = &result.start_workflow_result
     {
         info.running_workflows.push(execution.clone());

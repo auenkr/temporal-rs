@@ -1,5 +1,6 @@
 //! History service and shared shard controller wiring.
 mod background;
+mod callback;
 mod dispatch;
 use std::sync::Arc;
 
@@ -140,10 +141,13 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     ));
     let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
+    let callbacks = keys::ENABLE_CHASM_CALLBACKS.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
     let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
     let execution_timer = keys::ENABLE_WORKFLOW_EXECUTION_TIMEOUT_TIMER.get(dynamic);
+    let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
+    let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let update_config = shared.dynamic_config.clone();
     let archival = ArchivalMetadata::new(
         dynamic,
@@ -164,16 +168,22 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             );
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
+            let callbacks = callbacks.clone();
             let on_start = on_start.clone();
             let archival = archival.clone();
             let archive_delay = archive_delay.clone();
             let retention_jitter = retention_jitter.clone();
             let execution_timer = execution_timer.clone();
+            let initial = initial.clone();
+            let maximum = maximum.clone();
             WorkflowApi::new(shard, cache, update_config.clone(), move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
                 temporal_history::workflow::mutable_state::Settings {
+                    callback_retry_initial: initial.get(),
+                    callback_retry_max: maximum.get(),
                     chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
+                    chasm_callbacks: callbacks.value(name),
                     history_archival_configured: archival.history.is_enabled(),
                     visibility_archival_configured: archival.visibility.is_enabled(),
                     archival_processor_archive_delay: archive_delay.get(),
@@ -200,8 +210,17 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         }),
     };
     let (health, reporter) = health_reporter();
+    let handler = Arc::new(handler);
+    let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());
+    use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
     let routes = Routes::new(reporter)
-        .add_service(Rpc::new(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip));
+        .add_service(
+            ConcurrencyServiceServer::new(concurrency)
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
+        .add_service(
+            Rpc::from_arc(handler).accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        );
     Ok(Box::new(History {
         readiness: Default::default(),
         schedulers,

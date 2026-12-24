@@ -1,4 +1,8 @@
-//! Read persisted callback components without granting permission to execute or rewrite them.
+//! Persisted callback components and guarded lifecycle transactions.
+
+mod mutation;
+pub use mutation::CallbackEvent;
+pub(super) use mutation::destination;
 
 use temporal_chasm::transition_history::compare;
 use temporal_chasm::type_id::generate_type_id;

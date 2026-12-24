@@ -195,12 +195,12 @@ impl Manager {
         }
     }
 
-    pub(crate) fn route(
+    pub(crate) async fn route(
         &self,
         info: &TaskInfo,
         forward: Option<&TaskForwardInfo>,
     ) -> Result<Route> {
-        let user = self.user_data.user_data()?;
+        let user = self.user_data.latest_user_data().await?;
         let data = user.as_ref().and_then(|u| u.data.as_ref());
         let kind = self.partition.task_type();
         let sticky = self.partition.sticky_name().is_some();
@@ -317,7 +317,7 @@ impl Manager {
         let Some(c) = caps.filter(|c| c.use_versioning) else {
             return Ok((QueueVersion::Unversioned, false));
         };
-        let user = self.user_data.user_data()?;
+        let user = self.user_data.latest_user_data().await?;
         let empty = VersioningData::default();
         let data = user
             .as_ref()

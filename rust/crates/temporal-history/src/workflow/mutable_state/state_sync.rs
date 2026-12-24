@@ -23,9 +23,6 @@ use crate::workflow::timer_sequence::changed_timers;
 impl MutableState {
     /// Applies what changed in the other cluster since the current transition of this state.
     pub fn apply_mutation(&mut self, mutation: StateMutation) -> Result<()> {
-        if !mutation.updated_sub_state_machines.is_empty() {
-            return Err(Error::NotPorted("a run with state machines (HSM)"));
-        }
         self.check_chasm_write()?;
         if !mutation.updated_chasm_nodes.is_empty() {
             return Err(Error::NotPorted("a run with CHASM nodes"));
@@ -47,6 +44,7 @@ impl MutableState {
             signals: mutation.updated_signal_infos,
         };
         self.sync_pending(items, false);
+        self.sync_machine_nodes(mutation.updated_sub_state_machines)?;
         self.base_size += self.execution_info.encoded_len() as i64 - size_before;
         Ok(())
     }
@@ -59,10 +57,6 @@ impl MutableState {
         }
         let mut info = snapshot.execution_info.ok_or_else(incomplete)?;
         let state = snapshot.execution_state.ok_or_else(incomplete)?;
-        let mut machines = info.sub_state_machines_by_type.values();
-        if machines.any(|machines| !machines.machines_by_id.is_empty()) {
-            return Err(Error::NotPorted("a run with state machines (HSM)"));
-        }
         let size_before = self.execution_info.encoded_len() as i64;
 
         self.sync_signal_requests(snapshot.signal_requested_ids, &info);
@@ -70,7 +64,7 @@ impl MutableState {
         let updates = std::mem::take(&mut info.update_infos);
         self.sync_execution_info(info, true)?;
         self.sync_updates(updates, true);
-        self.execution_info.sub_state_machines_by_type = machines;
+        self.sync_machines(machines)?;
         self.replace_execution_state(state);
         let items = SyncedItems {
             activities: snapshot.activity_infos,
@@ -148,8 +142,9 @@ impl MutableState {
                     pending.delete_signal(*id);
                 }
             }
-            // Runs with state machines or CHASM nodes are refused, so the item is unknown here.
-            Some(Key::StateMachinePath(_) | Key::ChasmNodePath(_)) => {}
+            Some(Key::StateMachinePath(path)) => self.delete_machine(path)?,
+            // Runs with CHASM nodes are refused, so the item is unknown here.
+            Some(Key::ChasmNodePath(_)) => {}
             // Go never writes a tombstone for an update and rejects one like an unknown type.
             Some(Key::UpdateId(_)) | None => {
                 return Err(Error::internal("unknown tombstone type"));

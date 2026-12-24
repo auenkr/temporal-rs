@@ -1,0 +1,343 @@
+# CHASM (`temporal-chasm`)
+
+Port of `go/chasm/*.go`; `service/history/hsm` follows in the same crate.
+`transition_history.rs` belongs to M6. Status: design; see "Steps" for what exists.
+
+Go gives every new workflow a CHASM root node by default, so history cannot load
+a run written by Go without this crate.
+
+## Persisted format
+
+- **Paths.** Names are joined with `$`; `#` stands before the last segment if the
+  parent is a collection. `\` escapes `\`, `$` and every character up to `#`. An
+  empty name, a trailing escape and U+FFFD are errors. The root path is `""`.
+- **Type IDs.** Farm fingerprint32 of `library.name`. 0 is reserved and a
+  collision is a registration error. Names match `^[A-Za-z_][A-Za-z0-9_]*$`.
+- **Reserved nodes.** `__chasm` is a reserved prefix. `__chasm_requestIDs` is a
+  data node below the root.
+- **No nodes at all** means a workflow root, which is synthesized on load.
+- **Blobs.** A nil message is a Proto3 blob without data; a missing or empty blob
+  decodes to the zero message. An empty collection has no node.
+- **Immediate tasks** carry Go's zero time as scheduled time, not a missing field.
+- **Task status** belongs to one cluster: it is reset in replicated snapshots and
+  kept by merging when a mutation carries the same task.
+- **References.** The root's reference has no initial versioned transition. A Nexus
+  callback token is raw URL base64 of `NexusOperationCompletion`, or of a bare
+  `ChasmComponentRef` in the old form. Both must be accepted.
+
+## Rust design
+
+Go finds fields, collections and parents by reflection and compares the struct
+with the tree when a transaction closes. Rust changes the tree directly.
+
+| Go | Rust | Reason |
+|----|------|--------|
+| Node pointers | Map of nodes with IDs that are never reused | No cycles; an old handle is an error, not another node |
+| Component struct with `Field`, `Map`, `ParentPtr` | Marker type with `type Data` (a protobuf message) and a constant list of fields | No reflection and no derive macro |
+| Methods on the component | Associated functions taking a context and `Handle<Self>` | Data stays in the tree, borrowed through the context |
+| `syncSubComponents`, deferred pointers | Not needed: children are created, replaced and removed through the context | The structure is always current |
+| `ParentPtr[Interface]` | The registry maps (component type, `dyn Trait`) to an implementation | Libraries stay independent |
+| Task handlers found by Go type | `PureTaskHandler`, `SideEffectTaskHandler` with `type Component` and `type Task`, found by `TypeId` | Checked at compile time |
+| `NodeBackend` kept in the tree | `&mut dyn NodeBackend` passed to each call | Mutable state owns the tree and is the backend |
+| Panics in `Get` | `Result` | A damaged tree must not stop the process |
+
+### Which nodes count as changed
+
+The same nodes as in Go, because the set of written nodes is visible to other
+clusters: each written node gets a new `LastUpdateVersionedTransition`, which
+replication and task references compare. A Go cluster may also keep a stale
+hydrated parent if a write is missing (see `history.enableCHASMSkipPersistence`).
+
+- Getting a component or data node through a `MutableContext` marks it, even if
+  the caller only reads it: by reference, as a field, as an item of a collection,
+  as the target of a pointer, or as the parent (`prepareComponentValue`,
+  `prepareDataValue` in `tree.go`).
+- `data_mut` marks as well. Checking whether a field or key exists does not.
+- Getting a node through a `Context` never marks it.
+- Creating or removing items changes the collection node as `syncSubComponents`
+  does.
+
+A marked node is written even if its data is the same. Two settings, both off by
+default, change that:
+
+- `history.enableCHASMSkipPersistence`: a marked node keeps its old transition and
+  is not written if its bytes are the same, it was persisted before, and it has no
+  new side effects in this transaction.
+- `history.enableCHASMSkipCleanUpdates`: the engine calls `close_if_clean`, which
+  ends a transaction without a write if no node changed.
+- `history.verifyCHASMSkipCleanUpdates`: a check for the previous one, over which it
+  takes precedence. The engine calls `close_if_clean(true)` and then writes anyway.
+  It must log an error ("CHASM transaction judged clean has changes to persist") if
+  a transaction that was judged clean has something to persist.
+
+The engine must not call `close_if_clean` for workflows, or if mutable state has
+other changes or tasks. When a workflow closes, mutable state marks the whole tree
+as changed if `enableCHASMSkipPersistence` is on, or if there are Nexus operations.
+
+Both compare encoded bytes. Go and prost can encode the same data differently, for
+example the order of map entries, so Rust may write a node that Go would skip.
+That is the safe side. Never replace this with a looser comparison.
+
+The comparison with Go checks, for each transaction and with each setting on and
+off, the exact updated and deleted paths and their versioned transitions. It also
+compares tasks, calls to the backend and a passive cluster that applies each
+mutation: `evals/chasm/live_tree_test.go.txt` and `live/tests.rs` run the same steps,
+so change both. Go numbers the new tasks of siblings in random order. The steps add
+tasks to one branch per transaction, so nothing has to be left out.
+
+Node types that are not registered are written back unchanged. Using one is an
+error, as in Go, so runs with callbacks or Nexus operations are refused until
+those libraries are ported.
+
+All methods are synchronous. After an error the caller drops mutable state.
+
+## Close of a transaction
+
+`prepare_close`, before mutable state builds its mutation:
+1. Refuse on a passive cluster if a speculative transition is pending.
+2. Run immediate pure tasks.
+3. Update execution state from the root's lifecycle (not for workflows).
+4. Generate a visibility task if search attributes, memo or lifecycle changed.
+5. Serialize changed nodes with the new versioned transition.
+6. Drop tasks that are no longer valid; add new ones, numbered across the tree.
+
+`finish_close`: serialize again, record principals, create physical tasks (all
+side effect tasks, but only the earliest pure task of the tree), and return the
+updated nodes and deleted paths.
+
+## Steps
+
+1. Path encoding, references, callback token, registry, tree with load, close,
+   snapshot and replication, request IDs, visibility, workflow root with signals.
+2. Pure and side effect task execution, speculative transitions, time skipping,
+   `close_if_clean`, engine.
+3. HSM.
+
+Proof: ports of Go's tree tests, and trees written by one side, changed by the
+other and compared, including the calls to the backend. All registered type IDs
+are compared as well.
+
+## Request ID data
+
+`request_ids.rs` implements the payload operations from Go's request_ids.go.
+Tree integration remains open. Restrict access to the root, preserve the
+reserved child during structure sync, and dirty it only after successful
+attach. The Go implementation only replaces an expired duplicate or trims
+on overflow despite the proto comment suggesting an expiry sweep.
+CHASM interop overlays a Go suite method from evals/chasm without editing
+the submodule and compares decoded maps because protobuf map order varies.
+
+`registry.rs` indexes persisted names and IDs, with separate task and
+component namespaces and ascending numeric iteration. Only component ID
+zero is reserved by Go's registry. The overlay exports the test library and
+CoreLibrary registrations from TestNodeSuite. Rust type binding, library
+registration, handlers and context value checks remain open.
+
+## Tree snapshots
+
+Recovered the original backend, component and task definitions in
+worker/chasm-tree at 87622ca. The backend is exported. Component and task
+definitions still need Context, MutableContext and SearchAttribute binding.
+NodesSnapshot operates on already persisted nodes. Partitioned snapshots
+filter each node independently by its last transition, then extract physical
+statuses without modifying the source. Restore by position only on a final
+local snapshot. Replication mutations require task identity matching instead.
+The Go overlay supplies live and clean WorkflowMutableState messages plus
+ChasmLocalState from the same Go tree to check the split and round trip.
+
+For replication, compare side effects by versioned transition and offset.
+Pure tasks compare scheduled time first. Equal keys reuse local data and
+status, while inserts clear incoming statuses. The overlay compares Go
+applyUpdates against Rust after an insertion, removal, and reschedule.
+Persisted-node mutation does not yet maintain visibility or runtime caches.
+
+NodesSnapshot now reads and writes the reserved root child via Stored so
+unknown request-ID payload fields survive. attach_request_id takes the
+transaction transition and returns a child-only delta. The Go fixture
+compares the complete node produced by CloseTransaction. A future mutable
+context should stage these updates until the enclosing transaction commits.
+
+## Live tree
+
+`live.rs` is the tree that components change: `live/close.rs` closes transactions,
+`live/tasks.rs` has logical and physical tasks, `live/replication.rs` applies changes
+of other clusters. `context.rs`, `component.rs`, `task.rs` and `registry.rs` are what
+libraries use. `tree.rs` is the older code for persisted nodes only.
+
+Differences from Go that are not visible in what is persisted:
+- Children are created and deleted at once. `sync` only drops empty collections and
+  fields that a component no longer declares.
+- A node that was updated and then deleted is only in `Mutation::deleted`.
+- A node whose parent is missing is an error on load.
+- Replication does not have to forget decoded ancestors: a component does not contain
+  its children.
+- A panic of a handler is not turned into an error.
+- A pure task that stays valid after it ran is an internal error if
+  `history.chasmDLQScheduledPureTaskOnValidation` is on. The queues must treat it as
+  terminal, like Go's `TaskNotInvalidated`.
+- The metric for the number of tasks does not depend on the type of the component.
+
+Not ported: ephemeral components, speculative transitions, memory timers, time
+skipping, request links and user metadata, running side effect tasks, values and
+execution info in contexts, context metadata, and the mapper for search attribute
+aliases and business ID aliases. Nothing implements `NodeBackend` yet, so no service
+uses the live tree.
+
+### Callback library
+
+`callback.rs` ports `go/chasm/lib/callback` on the live tree: the state machine, the
+`invoke` and `backoff` tasks, API conversions, attaching callbacks to a component, and
+scheduling them when it closes. A component that owns callbacks implements `Holder`.
+Executing `callback.invoke` (HTTP, internal and Nexus handler deliveries), request links,
+`ToAPICallbackInfo` and metrics are not ported. No service uses the live tree yet. The
+callback delivery of History on `worker/m6-callback-delivery` is older code that changes
+persisted nodes directly and refuses every tree shape it does not know.
+
+### Nexus operation library
+
+`nexus_operation.rs` ports `go/chasm/lib/nexusoperation` on the live tree: `operation` and
+`cancellation` with their transitions and all seven tasks, results of attempts,
+asynchronous completions, cancel requests, termination, search attributes, callbacks of
+standalone operations, and the poll response. A component that owns operations implements
+`OperationStore` and is registered with `ComponentType::implements`. `transition.rs` has what
+the state machines share.
+
+Go reads the workflow type through the mutable context when it records metrics of a started
+or closed operation. That marks the parent as changed, so `touch_store` does the same without
+the metrics. A failure of an attempt is stored as `last_attempt_failure`, any other as `Outcome`.
+
+`evals/chasm/nexus_operation_test.go.txt` records every transaction of 12 scenarios with
+the operation at the root (with visibility, with a callback, for the system endpoint) or
+below a store. `nexus_operation::tests::go_transactions` compares them. The store has no
+terminated scenario, as Go's test store ignores termination.
+
+Not ported: sending start and cancel requests (`Execute` of `invocation` and
+`cancellation`), loading their arguments, the RPC service, the describe response, links of
+start requests (refused with UNIMPLEMENTED), completions for callbacks, and metrics.
+
+### Workflow library
+
+`workflow.rs` ports the components of `go/chasm/lib/workflow` on the live tree: the root of
+workflows with callbacks, Nexus operations, updates with callbacks, and request IDs of
+signals. The mutable state owns the status of a workflow; the root only reports it.
+`workflow/nexus.rs` has the nine events of Nexus operations: applying them, reapplying them
+from another branch, and adding them for the results of operations.
+
+A component reaches the history through `MutableContext::workflow`, which needs a backend
+that implements `WorkflowBackend` (Go's `MSPointer`). `NodeBackend::workflow` returns it.
+
+`evals/chasm/workflow_test.go.txt` records every transaction and the events that it adds.
+`workflow::tests::go_transactions` compares them. The fixtures of the component libraries
+share the recorder `evals/chasm/record.go.txt`, which the overlay of `chasm.yml` puts into the
+package `chasm/lib/rusttest`.
+
+Not ported: the commands that schedule and cancel operations, loading the arguments of an
+operation from its scheduled event, completions for callbacks, the Nexus service of the
+system endpoint, and time skipping settings. History does not use the library yet.
+
+Run 51574290997 panicked in the pinned Go nexusrpc.newUnexpectedResponseError
+when a 201 JSON body was literal null. Decoding into **Failure succeeds with
+a nil pointer which Go dereferences. Compare a null token inside a running
+operation instead. Literal null has no Go outcome to compare.
+
+CompletionHTTPClient applies the shared Nexus payload serializer before
+callback headers. Keep Content-Length under transport control. For non-2xx
+responses, bestEffortHandlerErrorFromResponse gives structured handler
+failures priority over HTTP status. A legacy retry override applies only
+to a recognized status. Redirects remain terminal. Rust buffers only error
+responses, up to the Nexus body limit.
+
+Run 51575439311 recorded the Go tree successfully. Only the two 1500 ms
+minimum-timeout cases differed. The Go recorder rounded remaining time
+up to whole seconds, incorrectly producing 2000 ms. All timeouts that
+reach the transport are multiples of 500 ms, so restore that grid.
+
+Go GetNexusCompletion takes only the first successful payload, even if
+the workflow supplied several. The start header uses HTTP date and the
+close header uses protobuf JSON timestamp precision. Link to event 1
+unless the request ID belongs to WorkflowExecutionOptionsUpdated, in
+which case use a request reference so buffered events work.
+
+### Callback handoff verification
+
+- Actions 51576134276 passed 46 CHASM and 22 Nexus tests including the
+  recorded Go completion retry decisions. Client interop 51575777752 passed.
+- Actions 51576346431 passed callback_multi ten times per configuration
+  (90 iterations). Go created the workflow. The current History owner
+  delivered two callbacks, one receiver requested a retry, and Go resumed
+  the persisted timer without redelivering the successful sibling.
+  The receiver checks both times and the workflow link. A manual selection
+  runs after the standard matrix. Use iterations=1 for a shorter smoke run.
+- Full CI 51583711595 passed at 5d81bf25 with History 322ae5ed. The prior
+  all-Go queue_executors baseline exceeded the 45-second deletion deadline.
+  Focused callback runs select callback-retry.yaml independently of matrix.yaml.
+
+When merging M6 workflow task completion, keep prepare_callback_workflow_task
+before persistence at both start and completion. Preserve the CHASM callback
+and HSM cleanup in transaction.rs, including buffered-event handling.
+
+### Standalone Nexus suite timing versus callback delivery
+
+The standalone Nexus functional suite exercises a different path from
+the Go-created workflow handoff in callback_multi. In 51587864664 the
+parent's testcontext expired after 90 seconds. The parent was active for
+0.01 seconds, its longest child for 1.03 seconds. Adjacent UTC service
+logs show about 34 seconds waiting for parallel children and another
+74 seconds for the nested RejectNonNexusCallbacks cases. Cleanup at
+testcontext/context.go:310 reports the deadline after the children finish.
+
+M4 repeated the loaded control in 51595220548. The parent failed three
+times on Rust and zero times on Go. With the same binaries, deadlines and
+cases, a separate invocation in 51595519075 passed the parent three times
+on each side and all 14 callback leaves. The overall comparison still
+failed on 13 metric and trace assertions. The split isolates scheduling
+contention and does not establish metric or trace parity.
+
+## Callback retries with rounded shard timer keys
+
+A physical timer key can follow its logical CHASM deadline. The shard adds
+a millisecond and truncates to millisecond precision, and its queue cursor
+can move the key farther ahead. Compare full timestamps. Reject a key
+earlier than the first pending deadline, and separately require that the
+deadline has arrived. Replaying a consumed key must leave state unchanged.
+
+On 4717b8c8 the rounded-key handoff control failed in Actions 51608692091.
+On 20650370 the same-owner callback_timer control in 51608852139 passed
+on Go but Rust skipped the retry for the entire 15-second observation
+window. Its physical key was 506.711 microseconds after the deadline.
+Switching to Go before the retry falls due can hide this failure.
+
+With d1bf4a16, 51609020844 passed all four handoff tests including stale,
+early, rounded and repeated keys. In 51609015904 callback_timer passed
+16/16 across eight configurations with the original owner persisting
+success before Go takeover.
+
+## Workflow start registration
+
+The callback_start scenario starts the run on the selected History owner.
+In control 51630080143 the all-Go baseline and Rust Frontend with Go History
+passed, then Rust History rejected the start with "completion callbacks of
+a workflow". The older handoff scenarios start on Go and miss this case.
+
+For a fresh CHASM workflow, convert every HTTP Nexus callback before
+publishing the tree. Use the start event timestamp and the original request
+ID for every child. Go deliberately reuses this ID for workflow callbacks.
+The map key is the request ID, a hyphen and the zero-based index. Encode the
+path with the collection separator. The root records the count and combined
+encoded size of the API callbacks, including headers and links. Standby
+children have no tasks. Publish the collection and children in the same
+transaction as the workflow root. After restart, a successful close
+schedules independent deliveries. The comparison checks one retry and one
+successful sibling, transfers the retry to Go and reloads both outcomes.
+
+History owns HTTP invocation and backoff. These callbacks require no
+temporal-worker registration. The scheduler MigrateScheduleToChasm
+activity has a separate MigrationTarget dependency. The worker still
+registers it with no target. Keep shared polling guarded until the scheduler
+client and service are available. HSM fallback when CHASM callbacks are
+disabled, NexusHandler registration, subsequent attachment, update
+callbacks and non-successful workflow closes still need coverage.
+
+On 70df9760 the live registration comparison passed all eight configurations
+in 51631609995. History CHASM handoff 51630523733 and Worker components
+51630524506 also passed.

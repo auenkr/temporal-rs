@@ -1,11 +1,19 @@
-//! Preserve the Go workflow root without running component logic. Never rebuild opaque children.
+//! Persist new workflow trees and guard writes to existing opaque children.
 
+use temporal_chasm::type_id::generate_type_id;
 use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_persistence::blob::DataBlob;
 use temporal_persistence::manager::execution::ChasmNode;
+use temporal_persistence::serialization::encode;
+use temporal_proto::temporal::api::common::v1 as common;
 use temporal_proto::temporal::server::api::persistence::v1::{
     ChasmComponentAttributes, ChasmNodeMetadata, chasm_node_metadata::Attributes,
 };
+
+use temporal_proto::temporal::server::chasm::lib::callbacks::proto::v1::{
+    Callback, CallbackMetadata, CallbackState, CallbackStatus, callback,
+};
+use temporal_proto::temporal::server::chasm::lib::workflow::proto::v1::WorkflowState;
 
 use super::*;
 
@@ -56,10 +64,199 @@ impl MutableState {
             }),
             attributes: Some(Attributes::ComponentAttributes(attrs)),
         };
+        let mut data = DataBlob::proto3(Vec::new());
+        if let Some(callbacks) = self.start_callbacks.take() {
+            data = callbacks.persist(&metadata, &mut self.chasm_nodes);
+        }
         let root = ChasmNode {
             metadata: Stored::new(metadata),
-            data: Some(DataBlob::proto3(Vec::new())),
+            data: Some(data),
         };
         self.chasm_nodes.insert(String::new(), root);
+    }
+}
+
+/// Stage all conversions before publishing the collection with its new root.
+pub(super) struct StartCallbacks {
+    state: WorkflowState,
+    children: Vec<(String, CallbackState)>,
+}
+
+impl StartCallbacks {
+    pub(super) fn new(
+        request_id: &str,
+        registration_time: Option<prost_types::Timestamp>,
+        callbacks: &[common::Callback],
+    ) -> Result<Self> {
+        let mut children = Vec::with_capacity(callbacks.len());
+        let mut total_callbacks_size = 0;
+        for (index, cb) in callbacks.iter().enumerate() {
+            let Some(common::callback::Variant::Nexus(nexus)) = &cb.variant else {
+                return Err(Error::NotPorted("non-HTTP workflow start callback"));
+            };
+            let key = format!("{request_id}-{index}");
+            let path = temporal_chasm::path::encode(&["Callbacks", &key], true)?;
+            let state = CallbackState {
+                request_id: request_id.to_owned(),
+                registration_time,
+                status: CallbackStatus::Standby as i32,
+                callback: Some(Callback {
+                    links: cb.links.clone(),
+                    variant: Some(callback::Variant::Nexus(callback::Nexus {
+                        url: nexus.url.clone(),
+                        header: nexus.header.clone(),
+                    })),
+                }),
+                ..Default::default()
+            };
+            super::callbacks::destination(&state)?;
+            total_callbacks_size += prost::Message::encoded_len(cb) as i64;
+            children.push((path, state));
+        }
+        let state = WorkflowState {
+            callback_metadata: Some(CallbackMetadata {
+                total_callbacks_count: children.len() as i64,
+                total_callbacks_size,
+            }),
+        };
+        Ok(Self { state, children })
+    }
+
+    fn persist(
+        self,
+        root: &ChasmNodeMetadata,
+        nodes: &mut BTreeMap<String, ChasmNode>,
+    ) -> DataBlob {
+        let node = |attributes, data| ChasmNode {
+            metadata: Stored::new(ChasmNodeMetadata {
+                attributes: Some(attributes),
+                initial_versioned_transition: root.initial_versioned_transition,
+                last_update_versioned_transition: root.last_update_versioned_transition,
+            }),
+            data,
+        };
+        nodes.insert(
+            "Callbacks".to_owned(),
+            node(Attributes::CollectionAttributes(Default::default()), None),
+        );
+        for (path, state) in self.children {
+            let attrs = ChasmComponentAttributes {
+                type_id: generate_type_id("callback.callback"),
+                ..Default::default()
+            };
+            nodes.insert(
+                path,
+                node(Attributes::ComponentAttributes(attrs), Some(encode(&state))),
+            );
+        }
+        encode(&self.state)
+    }
+}
+
+use temporal_chasm::concurrency;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::ConcurrencyState;
+
+impl MutableState {
+    pub(super) fn root_archetype(&self) -> u32 {
+        self.chasm_nodes
+            .get("")
+            .and_then(|root| match &root.metadata.attributes {
+                Some(Attributes::ComponentAttributes(attrs)) => Some(attrs.type_id),
+                _ => None,
+            })
+            .unwrap_or_else(workflow_archetype_id)
+    }
+
+    pub(crate) fn limiter(&self) -> Result<Stored<ConcurrencyState>> {
+        let root = self
+            .chasm_nodes
+            .get("")
+            .ok_or_else(|| Error::internal("missing limiter root"))?;
+        let Some(Attributes::ComponentAttributes(attrs)) = &root.metadata.attributes else {
+            return Err(Error::internal("limiter root must be a component"));
+        };
+        if attrs.type_id != concurrency::archetype() {
+            return Err(Error::internal("unexpected limiter archetype"));
+        }
+        let blob = root
+            .data
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing limiter data"))?;
+        Ok(Stored::from_blob(blob)?)
+    }
+
+    pub(crate) fn store_limiter(
+        &mut self,
+        state: &Stored<ConcurrencyState>,
+        next: Option<Time>,
+    ) -> Result<()> {
+        let version = VersionedTransition {
+            namespace_failover_version: self.current_version(),
+            transition_count: self.next_transition_count(),
+        };
+        let root = self
+            .chasm_nodes
+            .entry(String::new())
+            .or_insert_with(|| ChasmNode {
+                metadata: Stored::new(ChasmNodeMetadata {
+                    initial_versioned_transition: Some(version),
+                    attributes: Some(Attributes::ComponentAttributes(ChasmComponentAttributes {
+                        type_id: concurrency::archetype(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+                data: None,
+            });
+        root.metadata.last_update_versioned_transition = Some(version);
+        root.data = Some(state.to_blob()?);
+        let Some(Attributes::ComponentAttributes(attrs)) = &mut root.metadata.attributes else {
+            return Err(Error::internal("limiter root must be a component"));
+        };
+        if attrs
+            .pure_tasks
+            .iter()
+            .any(|task| task.type_id != concurrency::wake_task_id())
+        {
+            return Err(Error::NotPorted("unknown limiter timer"));
+        }
+        if state.wake_all || concurrency::available(state) == 0 || next.is_some() {
+            attrs.pure_tasks.clear();
+        }
+        if let Some(due) = next {
+            attrs.pure_tasks.push(temporal_proto::temporal::server::api::persistence::v1::chasm_component_attributes::Task {
+                type_id: concurrency::wake_task_id(),
+                versioned_transition: Some(version),
+                versioned_transition_offset: 1,
+                scheduled_time: Some(to_proto_timestamp(due)),
+                physical_task_status: 1,
+                data: Some(DataBlob::proto3(Vec::new()).into()),
+                ..Default::default()
+            });
+            self.add_task(self.new_task(
+                due,
+                crate::tasks::TaskKind::ChasmPure {
+                    archetype_id: concurrency::archetype(),
+                },
+            ));
+        }
+        self.chasm_updates.insert(String::new());
+        self.update_state_status(State::Running, Status::Running)?;
+        Ok(())
+    }
+}
+
+impl MutableState {
+    pub(crate) fn limiter_timer(&self) -> Option<Time> {
+        let root = self.chasm_nodes.get("")?;
+        let Attributes::ComponentAttributes(attrs) = root.metadata.attributes.as_ref()? else {
+            return None;
+        };
+        attrs
+            .pure_tasks
+            .iter()
+            .find(|t| t.type_id == concurrency::wake_task_id())
+            .and_then(|t| t.scheduled_time.as_ref())
+            .map(|at| from_proto_timestamp(Some(at)))
     }
 }

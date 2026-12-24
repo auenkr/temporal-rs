@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use temporal_common::headers::{caller_type, current_caller};
 use temporal_common::tqid::TaskQueueFamily;
 use temporal_dynamicconfig::{Collection, MemoryClient, keys};
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use super::*;
@@ -90,6 +91,8 @@ struct FakeClient {
     store: Arc<FakeStore>,
     updates: Mutex<Vec<UpdateTaskQueueUserDataRequest>>,
     update_error: Mutex<Option<Error>>,
+    /// Each update takes a permit once it has been sent.
+    update_permits: Option<Semaphore>,
     replications: Mutex<Vec<ReplicateTaskQueueUserDataRequest>>,
     replication_error: Option<Error>,
 }
@@ -135,6 +138,9 @@ impl UserDataClient for FakeClient {
         _: Option<Instant>,
     ) -> Result<()> {
         lock(&self.updates).push(request.clone());
+        if let Some(permits) = &self.update_permits {
+            permits.acquire().await.unwrap().forget();
+        }
         if let Some(error) = &*lock(&self.update_error) {
             return Err(error.clone());
         }
@@ -770,6 +776,45 @@ async fn update_checks_and_writes() {
     let data = current(&manager).unwrap();
     assert_eq!((data.version, data.data), (3, Some(user_data(2))));
     assert!(lock(&client.replications).is_empty());
+    end(&manager).await;
+}
+
+/// Otherwise a task that is added while a version becomes current goes to the previous one.
+#[tokio::test(start_paused = true)]
+async fn requests_wait_for_an_update() {
+    let client = FakeClient {
+        update_permits: Some(Semaphore::new(0)),
+        ..Default::default()
+    };
+    let (setup, client) = Setup::owner("local", client);
+    let manager = setup.start().await;
+    let updating = manager.clone();
+    let update = tokio::spawn(async move {
+        let update = |_: &TaskQueueUserData| change(user_data(1), false);
+        updating
+            .update(UpdateOptions::default(), None, update)
+            .await
+    });
+    let second = std::time::Duration::from_secs(1);
+    let mut latest = Box::pin(manager.latest_user_data());
+    let hour = context(Duration::HOUR);
+    let request = get(0, 0, false);
+    let mut fetched = Box::pin(manager.handle_get(&request, &hour));
+    tokio::task::yield_now().await;
+    assert_eq!(lock(&client.updates).len(), 1);
+    assert!(timeout(second, &mut latest).await.is_err());
+    assert!(timeout(second, &mut fetched).await.is_err());
+    assert_eq!(current(&manager), None);
+    // Nobody waits longer than the caller.
+    let short = context(Duration::from_secs(2));
+    let empty = Ok(GetTaskQueueUserDataResponse::default());
+    let limited = timeout(5 * second, manager.handle_get(&request, &short));
+    assert_eq!(limited.await.unwrap(), empty);
+
+    client.update_permits.as_ref().unwrap().add_permits(1);
+    assert_eq!(update.await.unwrap(), Ok(1));
+    assert_eq!(latest.await.unwrap().map(|data| data.version), Some(1));
+    assert_eq!(fetched.await.unwrap().user_data, Some(versioned(1)));
     end(&manager).await;
 }
 

@@ -30,6 +30,8 @@ func main() {
 	}
 	var err error
 	switch command, args := os.Args[1], os.Args[2:]; command {
+	case "global-restore":
+		err = globalRestore()
 	case "namespace-smoke":
 		err = namespaceSmoke()
 	case "run":
@@ -152,6 +154,21 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
+		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "concurrency_slots" {
+		selected = []scenarios.Scenario{scenarios.ConcurrencySlots(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
+		selected = []scenarios.Scenario{scenarios.CallbackTimer(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_retry" {
+		selected = []scenarios.Scenario{scenarios.CallbackRetry(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "signal_timers" {
 		selected = []scenarios.Scenario{}
 		for _, scenario := range scenarios.All {
@@ -174,8 +191,20 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "dlq_handoff" {
 		selected = []scenarios.Scenario{scenarios.DLQHandoff(impl["history"])}
 	}
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "limiter_dispatch" || focus == "limiter_redrive" {
+		selected = []scenarios.Scenario{scenarios.LimiterDispatch(impl["frontend"], impl["history"], focus == "limiter_redrive")}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "history_handoff" {
 		selected = []scenarios.Scenario{scenarios.All[0], scenarios.HistoryHandoff(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_nexus" {
+		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "reset_options" {
+		selected = []scenarios.Scenario{scenarios.ResetOptions(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "auto_reset" {
+		selected = []scenarios.Scenario{scenarios.AutoReset(impl["frontend"], impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "reset_handoff" {
 		selected = []scenarios.Scenario{scenarios.ResetHandoff(impl["history"])}
@@ -219,6 +248,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 			return report.NewScenario(scenario.Name, latencies, err)
 		}
 		latencies = append(latencies, time.Since(started))
+		time.Sleep(scenario.Pause)
 	}
 	return report.NewScenario(scenario.Name, latencies, nil)
 }
@@ -227,6 +257,12 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
+	if os.Getenv("EVALS_SCENARIO") == "callback_timer" {
+		dynamicConfig, err = filepath.Abs("config/callback-timer.yaml")
+	}
+	if os.Getenv("EVALS_SCENARIO") == "callback_start" || os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+		dynamicConfig, err = filepath.Abs("config/callback-retry.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {
 		dynamicConfig, err = filepath.Abs("config/callback-handoff.yaml")
 	}

@@ -78,7 +78,7 @@ impl Engine {
             ..Default::default()
         };
         let result = loop {
-            let route = m.route(&info, None)?;
+            let route = m.route(&info, None).await?;
             let q = m.physical(route.queues.dispatch).await?;
             let (mut task, reply) =
                 Task::nexus(wait.id(), request.clone(), end, operation, created);

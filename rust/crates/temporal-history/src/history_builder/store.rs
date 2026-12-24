@@ -237,6 +237,18 @@ impl HistoryBuilder {
         create_event(attributes, time, self.version)
     }
 
+    /// A cherry-picked event keeps only its type and attributes from the old branch.
+    pub(crate) fn reappend(&mut self, source: &HistoryEvent) {
+        self.add(HistoryEvent {
+            event_type: source.event_type,
+            attributes: source.attributes.clone(),
+            event_time: Some(to_proto_timestamp(self.now())),
+            version: self.version,
+            task_id: EMPTY_EVENT_TASK_ID,
+            ..Default::default()
+        });
+    }
+
     /// Creates an event at the current time and adds it.
     pub fn record(&mut self, attributes: impl EventAttributes) -> (HistoryEvent, i64) {
         let event = self.create(attributes, self.now());

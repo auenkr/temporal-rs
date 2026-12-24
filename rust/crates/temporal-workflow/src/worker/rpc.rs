@@ -1,0 +1,246 @@
+//! Calls to the frontend with the headers, deadlines and retries of the Go SDK.
+
+use std::{future::Future, time::Duration};
+
+use async_trait::async_trait;
+use prost::{Message, bytes::Bytes};
+use temporal_common::{backoff, error::ServiceError, go, headers};
+use temporal_proto::temporal::api::{
+    common::v1::WorkflowExecution,
+    enums::v1::EncodingType,
+    history::v1::{History, HistoryEvent},
+    workflowservice::v1::{
+        GetWorkflowExecutionHistoryRequest, PollWorkflowTaskQueueResponse,
+        workflow_service_client::WorkflowServiceClient,
+    },
+};
+use temporal_rpc::client::Connection;
+use tokio::time::Instant;
+use tonic::{
+    Code, Request, Response, Status,
+    metadata::{Ascii, MetadataValue},
+};
+
+use super::WorkerConfig;
+use crate::HistoryPages;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// The frontend refuses polls without a deadline. It answers after a minute.
+const POLL_TIMEOUT: Duration = Duration::from_secs(70);
+const MAX_MESSAGE_SIZE: usize = 128 * 1024 * 1024;
+
+/// The connection of a worker.
+pub type Frontend = WorkflowServiceClient<Connection>;
+
+#[derive(Clone)]
+pub(super) struct Client {
+    frontend: Frontend,
+    name: MetadataValue<Ascii>,
+    version: MetadataValue<Ascii>,
+}
+
+/// The errors that the Go SDK repeats a call after.
+pub(super) fn is_retryable(error: &ServiceError) -> bool {
+    let codes = [
+        Code::Aborted,
+        Code::ResourceExhausted,
+        Code::Unavailable,
+        Code::Unknown,
+    ];
+    codes.contains(&Code::from(error.status().code)) && !is_too_large(error)
+}
+
+pub(super) fn is_too_large(error: &ServiceError) -> bool {
+    // From grpc-go, and from tonic.
+    let texts = [
+        "message larger than max",
+        "larger than max (",
+        "message length too large",
+    ];
+    texts.iter().any(|text| error.message().contains(text))
+}
+
+impl Client {
+    pub fn new(frontend: Frontend, config: &WorkerConfig) -> Self {
+        Self {
+            frontend: frontend.max_decoding_message_size(MAX_MESSAGE_SIZE),
+            name: MetadataValue::from_static(config.client_name),
+            version: MetadataValue::from_static(config.client_version),
+        }
+    }
+
+    async fn send<Q, T, F>(
+        &self,
+        message: Q,
+        timeout: Duration,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        let mut request = Request::new(message);
+        request.set_timeout(timeout);
+        let metadata = request.metadata_mut();
+        metadata.insert(headers::CLIENT_NAME, self.name.clone());
+        metadata.insert(headers::CLIENT_VERSION, self.version.clone());
+        let versions = MetadataValue::from_static(">=1.0.0 <2.0.0");
+        metadata.insert(headers::SUPPORTED_SERVER_VERSIONS, versions);
+        // The deadline of the request only counts for the server.
+        match tokio::time::timeout(timeout, send(self.frontend.clone(), request)).await {
+            Ok(result) => Ok(result?.into_inner()),
+            Err(_) => Err(Status::deadline_exceeded("context deadline exceeded").into()),
+        }
+    }
+
+    pub async fn poll<Q, T, F>(
+        &self,
+        request: Q,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.send(request, POLL_TIMEOUT, send).await
+    }
+
+    /// Without retries.
+    pub async fn once<Q, T, F>(
+        &self,
+        request: Q,
+        send: impl FnOnce(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.send(request, CALL_TIMEOUT, send).await
+    }
+
+    pub async fn call<Q: Clone, T, F>(
+        &self,
+        request: Q,
+        send: impl Fn(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        self.call_within(CALL_TIMEOUT, request, send).await
+    }
+
+    /// Repeats the call until it succeeds or `timeout` is over.
+    pub async fn call_within<Q: Clone, T, F>(
+        &self,
+        timeout: Duration,
+        request: Q,
+        send: impl Fn(Frontend, Request<Q>) -> F,
+    ) -> Result<T, ServiceError>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut attempt = 0;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let error = match self.send(request.clone(), left, &send).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            attempt += 1;
+            let delay = backoff::exponential(go::Duration::from_millis(200), 2.0, attempt);
+            let delay = backoff::jitter(delay.min(go::Duration::from_secs(6)), 0.2).to_std();
+            if !is_retryable(&error) || Instant::now() + delay >= deadline {
+                return Err(error);
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+/// The history of a workflow task beyond what came with it.
+pub(super) struct Pages {
+    client: Client,
+    namespace: String,
+    execution: Option<WorkflowExecution>,
+    token: Bytes,
+    last_event_id: i64,
+}
+
+impl Pages {
+    pub fn new(client: Client, namespace: &str, task: &PollWorkflowTaskQueueResponse) -> Self {
+        Self {
+            client,
+            namespace: namespace.to_owned(),
+            execution: task.workflow_execution.clone(),
+            token: task.next_page_token.clone(),
+            last_event_id: task.started_event_id,
+        }
+    }
+}
+
+#[async_trait]
+impl HistoryPages for Pages {
+    fn has_next(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    async fn next(&mut self) -> Result<Vec<HistoryEvent>, String> {
+        let request = GetWorkflowExecutionHistoryRequest {
+            namespace: self.namespace.clone(),
+            execution: self.execution.clone(),
+            next_page_token: self.token.clone(),
+            ..Default::default()
+        };
+        let response = self
+            .client
+            .call(request, |mut c, r| async move {
+                c.get_workflow_execution_history(r).await
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut events = response.history.unwrap_or_default().events;
+        if !response.raw_history.is_empty() {
+            events.clear();
+            for blob in response.raw_history {
+                if blob.encoding_type() != EncodingType::Proto3 {
+                    return Err(format!(
+                        "unknown encoding of history: {:?}",
+                        blob.encoding_type()
+                    ));
+                }
+                let history = History::decode(blob.data).map_err(|error| error.to_string())?;
+                events.extend(history.events);
+            }
+        }
+        let last = self.last_event_id;
+        if last > 0 && events.last().is_some_and(|event| event.event_id > last) {
+            return Err(format!(
+                "history contains events past expected last event ID ({last}) likely this means \
+                 the current workflow task is no longer valid"
+            ));
+        }
+        self.token = response.next_page_token;
+        Ok(events)
+    }
+
+    async fn restart(&mut self) -> Result<(), String> {
+        self.token = Bytes::new();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_are_repeated_after_some_errors() {
+        assert!(is_retryable(&Status::unavailable("x").into()));
+        assert!(is_retryable(
+            &Status::resource_exhausted("slow down").into()
+        ));
+        assert!(!is_retryable(&Status::not_found("x").into()));
+        assert!(!is_retryable(&Status::deadline_exceeded("x").into()));
+        let large = "grpc: received message larger than max (5 vs. 4)";
+        let large = ServiceError::from(Status::resource_exhausted(large));
+        assert!(is_too_large(&large) && !is_retryable(&large));
+    }
+}

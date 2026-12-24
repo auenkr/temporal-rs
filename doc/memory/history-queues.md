@@ -121,17 +121,16 @@ Never return DependencyNotCompleted or Retry for a kind without code: those are
 retried for ever and fill the pending limit.
 
 Ported: workflow, activity, start child, close (with deletion), cancel, signal
-and delete transfers; workflow task, activity, run and execution timeouts, workflow
+delete and release limiter transfers; workflow task, activity, run and execution timeouts, workflow
 backoff, activity retry, user timers and retention; all visibility kinds; the
 retention step of archival; speculative workflow task timeouts.
 
 Not ported, so they go to the DLQ:
-- ResetWorkflow transfers wait for the port of the reset. ReleaseLimiter transfers call the
-  CHASM ConcurrencyService (`Batch` with `ReleaseSlots`). Both are no-ops in a standby
-  cluster.
+- ResetWorkflow uses the shared reset engine. Unsupported replay paths are
+  preserved for redrive. Standby skips both reset and limiter release transfers.
 - TimeSkippingFastForward: Rust refuses to load a run with time skipping at all.
-- StateMachineTimer, StateMachineOutbound, ChasmPure, ChasmMemoryTimer and CHASM
-  tasks. M1 adds callbacks.
+- StateMachineTimer, StateMachineOutbound, ChasmMemoryTimer and CHASM tasks other than Nexus
+  callbacks of workflows. A standby cluster has no executor for those either. M1 adds the rest.
 - ArchiveExecution, if the namespace really archives: Rust has no archivers. The
   run then stays, instead of being deleted without an archive.
 
@@ -316,3 +315,79 @@ possible timeout, not an observed sequence for that run.
 Dispatch Evals with scenario=queue_executors for a focused comparison using the
 original 30 s interval. The full matrix checkpoints the transfer queue about three
 times as often, which also increases checkpoint writes and can advance cleanup.
+
+### Active transfer follow-up
+
+ReleaseLimiter runs before acquiring workflow state. A workflow can be deleted
+by the time its slots must be released. The active executor uses HistoryClient
+to route ConcurrencyService.Batch by namespace ID and limiter key. Each
+concurrency limiter gets one call with a single release slot, even when two
+keys match. Attempts share a three-second deadline. Wait for all calls, then
+report errors in input order. An unknown limiter type is terminal. With multiple
+ordinary RPC failures Rust retains the first service error code and joins the
+messages. Go errors.Join can expose every underlying error type.
+
+Rust hosts with M1 concurrency support serve Batch and Wait. The release
+transfer still handles older owners without that service. An Unimplemented
+response preserves the task for redrive even if ordinary terminal errors
+would otherwise be dropped. See [limiter dispatch](history-limiter-dispatch.md).
+
+ResetWorkflow reads the current pointer for closed runs, ignores superseded
+runs and pending children, checks the global namespace start version, and
+rechecks bad binaries against the current namespace. A removed bad binary or
+expired reset point needs no reset. Eligible points now use the same history
+replay and persistence code as ResetWorkflowExecution.
+
+History compatibility overlays tests into the pinned Go history package.
+The release comparison checks ten lists including empty, repeated keys, multiple
+failed calls, unsupported types and mixed errors. It compares serialized Batch
+requests without relying on call order, terminal classification and messages.
+The Rust integration test is ignored in normal cargo test because it requires
+the Go-generated trace. The reset tests cover an obsolete reset on an execution
+without a bad binary. Rust also checks the closed current run.
+
+### Restart timing control
+
+With Matching's dropped-request guard enabled, 51569441020 passed 160/160
+restart_frontend iterations with a maximum of 5.14 s. Control 51572951115 at
+6674631b disabled the guard and passed 160/160, but rust_together had p50
+15.1 s, max 27.0 s and ten iterations above 15 s. rust_frontend_matching
+had two slow iterations and a 15.1 s maximum. The other six combinations
+stayed within 5.13 s. The guard addresses the observed delay. Neither run
+reproduced the original failure in 51540685604. Keep wip/m2-restart-control
+out of production branches.
+
+### Automatic bad-binary reset
+
+The active transfer takes a low-priority run lease and rechecks the first
+resettable, unexpired point whose checksum is currently marked bad. The same
+selector is used when producing the transfer. The reset reason is the namespace
+entry's reason. The fork keeps the event immediately before the point's first
+completed workflow task. Its version comes from the base history. An inherited
+point can belong to a previous run. Acquiring that second lease is bounded
+because manual reset acquires the base before the current run.
+
+Use the internal reset operation with the leases already held. Calling the
+public RPC would acquire the run again and apply user-initiated rate limits.
+Automatic resets exclude no reapplicable events. The request ID is fresh with
+deduplication enabled and otherwise comes from the base start. Unsupported
+replay paths and malformed point boundaries detected before replay surface
+as unported tasks for redrive. No second reset should occur when a transfer
+for the replaced run is delivered again.
+
+The auto_reset Evals scenario stamps a workflow task, completes a second task,
+then uses Go Frontend for UpdateNamespace and restores the selected Frontend.
+The SDK connection may still be reconnecting when the new frontend is healthy,
+so the namespace update waits for channel readiness. Restarting the selected
+History loads the new namespace configuration. A signal triggers the transfer
+without any reset RPC. Check the reset failure, fork, termination, both signals
+and Go takeover. The reset_handoff scenario separately covers manual reset.
+The shard tests also exercise duplicate transfer delivery and a reset across
+continue-as-new. The integration base includes Matching 96d0d3cd and the M6
+reset and M1 callback handoff at 372af26a.
+
+The reset follow-up combines f8a2ac78 with callback integration c1b0bf9e,
+including the persistence harness. It keeps M1's full-precision limiter timer
+guard. Auto-reset supplies no post-reset operations. Both reset paths reapply
+Nexus outcomes through the same HSM code. A failed replay must propagate to
+the queue executor so that unsupported work remains available for redrive.

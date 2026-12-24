@@ -5,15 +5,18 @@ mod activity_control;
 mod activity_failure;
 mod activity_options;
 pub(crate) mod background;
+pub mod callback;
 pub mod child;
 mod command_attributes;
 mod commands;
+pub(crate) mod concurrency;
 mod continuation;
 mod delete;
 mod describe;
 pub mod external;
 mod history;
 mod history_reverse;
+pub mod machines;
 mod pause;
 mod query;
 pub(crate) mod query_deadline;
@@ -50,6 +53,7 @@ use crate::workflow::mutable_state::{
 
 pub struct WorkflowApi {
     search: Option<Arc<HistorySearchAttributes>>,
+    pub(crate) limiter_waiters: crate::handler::concurrency::Registry,
     shard: Weak<dyn ShardContext>,
     cache: Cache,
     dynamic: Arc<temporal_dynamicconfig::Collection>,
@@ -123,6 +127,7 @@ impl WorkflowApi {
         Self {
             shard: Arc::downgrade(shard),
             search: None,
+            limiter_waiters: Default::default(),
             cache,
             dynamic,
             settings: Box::new(settings),

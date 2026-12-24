@@ -1,0 +1,9 @@
+# Only the callback handoff uses this loopback test receiver.
+callback.allowedAddresses:
+  - value:
+      - Pattern: "127.0.0.1:18988"
+        AllowInsecure: true
+callback.retryPolicy.initialInterval:
+  - value: 45s
+callback.retryPolicy.maxInterval:
+  - value: 45s
