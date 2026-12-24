@@ -166,7 +166,7 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded limiter");
         let Some(due) = state.limiter_timer().filter(|due| {
             key.run_id == state.execution_state().run_id
-                && due.timestamp_millis() == task.visibility_time.timestamp_millis()
+                && due.timestamp_millis() <= task.visibility_time.timestamp_millis()
         }) else {
             lease.release()?;
             return pointer.release();

@@ -431,7 +431,8 @@ impl MutableState {
         let Some(first) = earliest else {
             return Ok(false);
         };
-        if first.timestamp_millis() != visibility.timestamp_millis() {
+        // The shard rounds scheduled keys up and can move them past the queue cursor.
+        if first.timestamp_millis() > visibility.timestamp_millis() {
             return Ok(false);
         }
         if first > now {
