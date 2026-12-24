@@ -8,7 +8,7 @@ impl WorkflowHandler {
         self
     }
 
-    fn namespaces(&self) -> Result<&NamespaceHandler, Status> {
+    pub(crate) fn namespaces(&self) -> Result<&NamespaceHandler, Status> {
         self.namespaces
             .as_deref()
             .ok_or_else(|| Status::unimplemented("namespace handler unavailable"))

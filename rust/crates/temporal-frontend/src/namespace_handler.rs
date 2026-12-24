@@ -4,6 +4,7 @@
 //! Go reports the changes as wide events too, which are not ported.
 
 pub(crate) mod rules;
+mod lifecycle;
 mod transport;
 mod update;
 pub(crate) use update::ALLOCATED;
@@ -74,6 +75,8 @@ pub struct NamespaceHandler {
 }
 
 struct Settings {
+    soft_delete: Property<bool, Global>,
+    convergence: Property<Duration, Global>,
     max_bad_binaries: Property<i64, Namespace>,
     min_retention_global: Property<Duration, Global>,
     min_retention_local: Property<Duration, Global>,
@@ -111,6 +114,8 @@ impl Settings {
         use keys::{activity, nexus_operation};
 
         Self {
+            soft_delete: keys::ENABLE_NAMESPACE_SOFT_DELETE.get(config),
+            convergence: keys::NAMESPACE_RESTORE_CONVERGENCE_WAIT.get(config),
             max_bad_binaries: keys::FRONTEND_MAX_BAD_BINARIES.get(config),
             min_retention_global: keys::NAMESPACE_MIN_RETENTION_GLOBAL.get(config),
             min_retention_local: keys::NAMESPACE_MIN_RETENTION_LOCAL.get(config),

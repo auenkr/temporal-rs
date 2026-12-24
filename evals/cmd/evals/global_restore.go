@@ -80,6 +80,12 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	config := strings.Replace(string(template), "enableGlobalNamespace: false", "enableGlobalNamespace: true", 1)
 	if offset != 0 {
 		config = strings.NewReplacer(`currentClusterName: "active"`, `currentClusterName: "standby"`, "        active:", "        standby:", "initialFailoverVersion: 1", "initialFailoverVersion: 2").Replace(config)
+		// Go validates master membership before the first remote-cluster upsert.
+		config = strings.Replace(config, "    clusterInformation:", `    clusterInformation:
+        active:
+            enabled: true
+            initialFailoverVersion: 1
+            rpcAddress: "127.0.0.1:7233"`, 1)
 	}
 	c.config = filepath.Join(os.Getenv("RESULTS"), c.name+".yaml")
 	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil { return err }

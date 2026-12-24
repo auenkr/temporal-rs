@@ -100,6 +100,7 @@ pub struct Parts {
 }
 
 pub struct AdminHandler {
+    namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
     parts: Parts,
     list_history_tasks: Property<bool, Global>,
@@ -144,6 +145,7 @@ impl AdminHandler {
         Self {
             parts,
             namespace_queue: None,
+            namespaces: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
             max_batches: keys::FRONTEND_MAX_CONCURRENT_ADMIN_BATCH_OPERATION.get(config),
             max_page_size: keys::FRONTEND_VISIBILITY_MAX_PAGE_SIZE.get(config),
@@ -267,6 +269,20 @@ impl AdminHandler {
             active_members,
             next_page_token: response.next_page_token.into(),
         })
+    }
+
+    pub fn with_namespaces(mut self, namespaces: Arc<crate::namespace_handler::NamespaceHandler>) -> Self {
+        self.namespaces = Some(namespaces);
+        self
+    }
+
+    async fn close_namespace_restore(&self, _: Context, request: CloseNamespaceRestoreRequest) -> Result<CloseNamespaceRestoreResponse, Status> {
+        if request.namespace_id.is_empty() || request.restore_id.is_empty() {
+            return Err(ServiceError::invalid_argument("namespace_id and restore_id are required.").into());
+        }
+        let handler = self.namespaces.as_ref().ok_or_else(|| Status::unimplemented("namespace handler unavailable"))?;
+        handler.close_restore(&request.namespace_id, &request.restore_id, request.state()).await?;
+        Ok(CloseNamespaceRestoreResponse {})
     }
 
     async fn get_namespace(
@@ -942,6 +958,7 @@ handlers! {
     sync_workflow_state: SyncWorkflowStateRequest => SyncWorkflowStateResponse,
     get_dlq_replication_messages: GetDlqReplicationMessagesRequest => GetDlqReplicationMessagesResponse,
     get_dlq_tasks: GetDlqTasksRequest => GetDlqTasksResponse,
+    close_namespace_restore: CloseNamespaceRestoreRequest => CloseNamespaceRestoreResponse,
     get_namespace: GetNamespaceRequest => GetNamespaceResponse,
     get_search_attributes: GetSearchAttributesRequest => GetSearchAttributesResponse,
     get_shard: GetShardRequest => GetShardResponse,
