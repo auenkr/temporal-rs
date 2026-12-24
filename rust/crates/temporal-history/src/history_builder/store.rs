@@ -246,7 +246,8 @@ impl HistoryBuilder {
             version: self.version,
             task_id: EMPTY_EVENT_TASK_ID,
             ..Default::default()
-        }).0
+        })
+        .0
     }
 
     /// Creates an event at the current time and adds it.

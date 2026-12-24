@@ -210,13 +210,19 @@ impl MutableState {
             }
             EventType::WorkflowExecutionOptionsUpdated => self.reapply_options(event)?,
             kind if hsm::nexus::triggers_workflow_task(kind).is_some() => {
-                match self.change_machines(|tree| hsm::nexus::cherry_pick(tree, event, excludes(Exclude::Nexus))) {
+                match self.change_machines(|tree| {
+                    hsm::nexus::cherry_pick(tree, event, excludes(Exclude::Nexus))
+                }) {
                     Ok(()) => {
                         // Reset schedules one workflow task after all reapplied events.
                         let appended = self.history.reappend(event);
                         self.cache_event(&appended);
                     }
-                    Err(hsm::Error::NotFound(_) | hsm::Error::InvalidTransition(_) | hsm::Error::NotCherryPickable(_)) => {}
+                    Err(
+                        hsm::Error::NotFound(_)
+                        | hsm::Error::InvalidTransition(_)
+                        | hsm::Error::NotCherryPickable(_),
+                    ) => {}
                     Err(error) => return Err(error.into()),
                 }
             }

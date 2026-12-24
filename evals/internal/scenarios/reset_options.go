@@ -20,10 +20,10 @@ import (
 
 func resetPriority(path string, key int32) *workflowpb.PostResetOperation {
 	fairness := "original"
- if path != "priority" {
-  fairness = "ignored"
- }
- return &workflowpb.PostResetOperation{
+	if path != "priority" {
+		fairness = "ignored"
+	}
+	return &workflowpb.PostResetOperation{
 		Variant: &workflowpb.PostResetOperation_UpdateWorkflowOptions_{
 			UpdateWorkflowOptions: &workflowpb.PostResetOperation_UpdateWorkflowOptions{
 				WorkflowExecutionOptions: &workflowpb.WorkflowExecutionOptions{
