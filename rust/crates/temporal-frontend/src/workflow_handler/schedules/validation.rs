@@ -46,7 +46,10 @@ fn overlap_policy(policy: i32, field: &str) -> Check {
 fn overlap_policies(schedule: Option<&Schedule>, patch: Option<&SchedulePatch>) -> Check {
     if let Some(schedule) = schedule {
         let policies = schedule.policies.as_ref();
-        overlap_policy(policies.map_or(0, |p| p.overlap_policy), "schedule policies")?;
+        overlap_policy(
+            policies.map_or(0, |p| p.overlap_policy),
+            "schedule policies",
+        )?;
     }
     let Some(patch) = patch else {
         return Ok(());
@@ -96,8 +99,7 @@ fn intervals(spec: &ScheduleSpec) -> Check {
 
 fn exclude_calendars(spec: &ScheduleSpec) -> Check {
     for (i, calendar) in spec.exclude_structured_calendar.iter().enumerate() {
-        validate_structured_calendar(calendar)
-            .map_err(|e| format!("exclude calendar {i}: {e}"))?;
+        validate_structured_calendar(calendar).map_err(|e| format!("exclude calendar {i}: {e}"))?;
     }
     Ok(())
 }
@@ -141,7 +143,12 @@ impl Settings {
         namespace: &str,
     ) -> Result<(), ServiceError> {
         let result = overlap_policies(schedule, patch);
-        self.handle("Invalid schedule", result, checks::OVERLAP_POLICY, namespace)
+        self.handle(
+            "Invalid schedule",
+            result,
+            checks::OVERLAP_POLICY,
+            namespace,
+        )
     }
 
     pub(super) fn check_patch_timestamps(
