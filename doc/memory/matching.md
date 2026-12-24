@@ -239,10 +239,8 @@ and ack levels, backlog age, version sets and rules, user data merging, poller h
 rate limits, partition scaling decisions, flow control, the matcher with its forwarder, the task
 validator.
 
-Backlog managers, persistence and physical queues are ported on worker/m4-resume.
-Missing: partition manager lifecycle and routing, engine, RPC handlers. The deployment registration adapter in
-`client/registration.rs` uses the worker request builders. See the M4 row in
-[plan.md](plan.md).
+The engine, routing, queries, Nexus dispatch and all RPC handlers are ported too. What is still missing
+is under [Missing compared with Go](#missing-compared-with-go).
 
 ## Physical queue and partition statistics
 
@@ -356,21 +354,58 @@ M5 transport accepted ordinary and empty membership authorities and rejected
 malformed, duplicate, ambiguous host and non-gRPC requests. Keep it isolated
 from Matching while real RPCs pass on the stock production transport.
 
-## RPCs without a Rust port
+## Missing compared with Go
 
-Compared with `go/service/matching/handler.go` on `wip/m4-ownership`. Every RPC has a Rust
-handler. These are ported in part and return UNIMPLEMENTED for the rest:
+Compared with `handler.go`, `config.go`, `fx.go` and the goroutines of `go/service/matching`, on
+`wip/m4-ownership`. Keep this list current.
 
-- UpdateTaskQueueConfig: rate limits only, no concurrency limits. Queues whose user data has a
-  concurrency limit refuse tasks and polls, and reservations with other nodes are missing.
-- Polls with session options and tasks with a session directive.
+RPCs. Every RPC has a Rust handler; these return UNIMPLEMENTED for a part of the requests:
+
+- Polls with session options, and tasks and queries with a session directive.
 - DrainSessionWorkerQueue: only the checks of the request.
 
-GrantEagerDispatch does not check the partition counts of the caller yet; that comes with
-autoscaling.
+GrantEagerDispatch, AddTask and the polls do not check the partition counts of the caller, and do not
+send them in the trailer.
 
-Not visible in the API: poller autoscaling with dynamic partition counts, and the wide events
-(`worker_config`, `worker_metrics`, user data replication), which need an OTEL logger.
+Dynamic config that has no effect:
+
+- `matching.rps`, `matching.namespaceRPS`, `system.pollWaitForNamespaceRateLimitToken`: nothing limits
+  the inbound requests of the host or of a namespace.
+- `system.maxServiceErrorMessageLength`, `system.logAllReqErrors`: `temporal_rpc::errors` has the code,
+  but Matching does not use it. The same goes for the panic handler and the request metrics.
+- `matching.partitionScaler`, `matching.partitionScaleAllowedDrift`: no autoscaling of partitions.
+- `matching.fairnessKeyRateLimitCacheSize`, `matching.queryWorkflowTaskTimeoutLogRate`,
+  `matching.throttledLogRPS`, `matching.workerControllerNoPollerHookWindow`, `system.enableDeployments`.
+- `system.visibilityDisableOrderByClause`, `system.visibilityEnableManualPagination`.
+- Wide events, which need an OTEL logger: `matching.enableWorkerConfigEvents`,
+  `matching.enableWorkerMetricsEvents`, `matching.workerMetricsEventInterval`,
+  `system.taskQueueUserDataReplicationEvents`.
+
+`matching.maxTaskQueuesInDeployment` is loaded in Go too, but not used there.
+
+Background jobs not compared in detail yet: the drain of the session queue of an expired worker,
+`emitLogicalBacklogMetrics`, `updateEphemeralData`, the monitor of deployment versions, and the scale
+manager.
+
+## Child partitions load with their root
+
+A task in the backlog of a child partition is only delivered while that partition is loaded, and a poll
+loads only the partition it goes to. So a root partition sends ForceLoadTaskQueuePartition to all its
+children once it is loaded (`force_load.rs`, `ForceLoadAllChildPartitions` in Go). The first production
+version of Rust Matching (99bba969) did not. After a restart of Matching with 45 tasks on 30 queues, not
+all workflows were complete after five minutes (run 51539907736); with Go Matching all were.
+
+## Rows of completed tasks that stay
+
+Go and Rust leave rows of completed tasks in `tasks`, so a test must not expect an empty table. A reader
+deletes rows only when a task completes, and only if the ack level has moved by
+`matching.maxTaskDeleteBatchSize` (100) or the last deletion was more than `matching.taskDeleteInterval`
+(15 s) ago (`shouldGCLocked` in `pri_task_reader.go`, `maybe_delete` in `fifo_reader.rs`). Nothing deletes
+rows later on. The row of a task that completes soon after a deletion stays until another task completes
+or the queue is loaded again. The ack level itself is written about once a minute, so after that time
+the row is below it and the task is not dispatched again.
+
+In run 51539907736 Go Matching left rows on 10 of 90 queues 75 s after the workers had started.
 
 ## Describe, reachability and replicated user data
 

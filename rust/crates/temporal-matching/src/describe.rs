@@ -472,7 +472,7 @@ impl Engine {
 
 fn partition(queue: Option<&TaskQueue>, namespace_id: &str, task_type: i32) -> Result<Partition> {
     let queue = queue.ok_or_else(|| Error::invalid_argument("missing task queue"))?;
-    Ok(Partition::from_proto(queue, namespace_id, task_type)?)
+    Partition::from_proto(queue, namespace_id, task_type)
 }
 
 fn normal_partition(task_queue: &str, task_queue_type: i32, id: i64) -> TaskQueuePartition {

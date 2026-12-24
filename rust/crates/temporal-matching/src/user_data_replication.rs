@@ -23,7 +23,7 @@ use temporal_worker_versioning::search_attributes::workflows_exist_for_build_id;
 use crate::call::CallContext;
 use crate::clock::TimeSource;
 use crate::engine::Engine;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::hlc::{self, Clock};
 use crate::user_data::{Change, UpdateOptions};
 use crate::user_data_merge::{Conflict, SelectionReason, merge_deployments, select_base};

@@ -148,7 +148,7 @@ fn update_deployment(
         if existing.is_some_and(|old| old.revision_number > new.revision_number) {
             continue;
         }
-        deployment.versions.insert(build_id.clone(), new.clone());
+        deployment.versions.insert(build_id.clone(), *new);
         synced.changed = true;
         if new.deleted {
             remove_old_version(data, name, build_id);

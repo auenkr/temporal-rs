@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use temporal_common::headers::{CallerInfo, caller_type};
+use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::{Handler, Tag, defs, tags};
 use temporal_common::tqid::Partition;
 use temporal_dynamicconfig::{Collection, Subscription, keys};
@@ -23,6 +23,7 @@ use crate::describe::{self, DescribeCache};
 use crate::error::{Error, Result};
 use crate::fc::{self, Readiness};
 use crate::fc_manager::{ConcurrencyLimitSource, FcManager};
+use crate::force_load::load_children;
 use crate::lock;
 use crate::nexus_endpoints::{self, NexusEndpoints};
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
@@ -439,6 +440,41 @@ impl Manager {
         }
     }
 
+    /// Tasks of child partitions may wait for the poller that caused this root to be loaded.
+    fn load_children_when_ready(&self) {
+        if !self.partition.is_root() {
+            return;
+        }
+        let Some(this) = self.this.upgrade() else {
+            return;
+        };
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        let services = engine.services.queues.clone();
+        let namespace = self.config.namespace();
+        let caller = CallerInfo::background(namespace, caller_type::BACKGROUND_HIGH);
+        let closed = self.closed.clone();
+        let load = async move {
+            if this.initialized().await.is_err() {
+                return;
+            }
+            let scaled = this.user_data.partition_scale().map_or(0, |scale| scale.read);
+            let partitions = match scaled {
+                0 => this.config.num_read_partitions() as i32,
+                read => read,
+            };
+            let client = &*services.matching;
+            load_children(&this.partition, partitions, client, &this.metrics).await;
+        };
+        tokio::spawn(scope::background(caller, async move {
+            tokio::select! {
+                () = closed.cancelled() => {}
+                () = load => {}
+            }
+        }));
+    }
+
     /// Applies the rate limits in the user data.
     pub fn refresh_config(&self) -> Result<()> {
         let data = self.user_data.user_data()?;
@@ -490,6 +526,7 @@ impl ManagedPartition for Manager {
                 }
             }
         });
+        self.load_children_when_ready();
     }
     async fn initialized(&self) -> Result<()> {
         self.user_data.wait_until_initialized().await?;
