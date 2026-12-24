@@ -114,8 +114,8 @@ impl WorkflowHandler {
         context: Context,
         mut request: RespondWorkflowTaskFailedRequest,
     ) -> Result<RespondWorkflowTaskFailedResponse, Status> {
-        let task = Task::decode(request.task_token.clone())
-            .map_err(|_| errors::deserializing_token())?;
+        let task =
+            Task::decode(request.task_token.clone()).map_err(|_| errors::deserializing_token())?;
         let namespace = self.registry.by_id(&task.namespace_id).await?;
         self.validate_identity(&request.identity)?;
         let execution = WorkflowExecution {
@@ -234,7 +234,10 @@ impl WorkflowHandler {
                 let message = "missing opration token in response";
                 return Err(ServiceError::invalid_argument(message).into());
             }
-            let limit = self.limits.max_operation_token_length.value(&request.namespace);
+            let limit = self
+                .limits
+                .max_operation_token_length
+                .value(&request.namespace);
             if i64::try_from(token.len()).unwrap_or(i64::MAX) > limit {
                 return Err(ServiceError::invalid_argument(format!(
                     "operation token length exceeds allowed limit ({}/{limit})",

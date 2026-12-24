@@ -489,7 +489,8 @@ impl WorkflowHandler {
         tokio::spawn(async move {
             if let Err(error) = matching.record_worker_heartbeat(heartbeats).await {
                 tracing::error!(
-                    { log_tags::NEXUS_STAGE } = log_tags::nexus_stage::NEXUS_STAGE_HANDLER_TASK_DELIVERY,
+                    { log_tags::NEXUS_STAGE } =
+                        log_tags::nexus_stage::NEXUS_STAGE_HANDLER_TASK_DELIVERY,
                     { log_tags::TASK_QUEUE_NAME } = name,
                     { log_tags::ERROR } = error.message(),
                     "Failed to record worker heartbeat from nexus poll request."
