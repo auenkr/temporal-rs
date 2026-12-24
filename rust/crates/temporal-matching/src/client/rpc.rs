@@ -5,9 +5,13 @@ use std::sync::Arc;
 use temporal_common::headers::scope;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
 use tonic::{Request, Response, Status};
 
 use super::*;
+use crate::fc::client::{
+    BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse,
+};
 use crate::fc_manager::hints_from_trailer;
 
 /// Shared by forwarding, partition scaling and user data propagation.
@@ -15,6 +19,22 @@ pub struct MatchingRpc(pub Arc<dyn MatchingService>);
 
 /// Used by backlog validation and session unbinding.
 pub struct HistoryRpc(pub Arc<dyn HistoryService>);
+
+/// The concurrency service of the history hosts.
+pub struct ConcurrencyRpc(pub Arc<dyn ConcurrencyService>);
+
+#[async_trait]
+impl ConcurrencyClient for ConcurrencyRpc {
+    async fn batch(&self, request: BatchRequest, deadline: Deadline) -> Result<BatchResponse> {
+        Ok(call(request, deadline, |r| self.0.batch(r))
+            .await?
+            .into_inner())
+    }
+
+    async fn wait(&self, request: WaitRequest) -> Result<WaitResponse> {
+        Ok(call(request, None, |r| self.0.wait(r)).await?.into_inner())
+    }
+}
 
 pub(crate) async fn call<I, O, F>(
     input: I,

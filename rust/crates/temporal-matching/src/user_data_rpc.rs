@@ -663,8 +663,7 @@ impl Engine {
                 "Task queue concurrency limit must be between 0 and {max}"
             )));
         }
-        // A partition with such a limit does not dispatch anything yet.
-        Err(Error::unimplemented("matching concurrency limits"))
+        Ok(())
     }
 }
 

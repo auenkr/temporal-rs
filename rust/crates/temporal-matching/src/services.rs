@@ -6,12 +6,14 @@ use temporal_common::metrics::Handler;
 use temporal_common::tqid::Partition;
 use temporal_namespace::Registry;
 use temporal_persistence::manager::{NamespaceReplicationQueue, NexusEndpointManager};
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
 use temporal_worker_versioning::search_attributes::WorkflowCounter;
 
 use crate::backlog::store::TaskStore;
 use crate::client::{DeploymentClient, HistoryClient, MatchingClient};
 use crate::clock::TimeSource;
 use crate::error::Result;
+use crate::fc::client::ConcurrencyClient;
 
 pub struct Services {
     pub namespaces: Arc<Registry>,
@@ -34,6 +36,8 @@ pub struct ServiceParts {
     pub fair_tasks: Arc<temporal_persistence::manager::task::TaskManager>,
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub history: Arc<dyn temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService>,
+    /// Hands out the slots of concurrency limiters. History hosts serve it.
+    pub concurrency: Arc<dyn ConcurrencyService>,
     pub deployments: Arc<dyn DeploymentClient>,
     pub visibility: Arc<dyn WorkflowCounter>,
     /// Only if the cluster has global namespaces.
@@ -54,6 +58,7 @@ pub type Route = Box<dyn Fn(&Partition) -> Result<String> + Send + Sync>;
 pub struct NodeServices {
     pub cluster_id: i64,
     pub history: Arc<crate::client::HistoryRpc>,
+    pub(crate) concurrency: Arc<dyn ConcurrencyClient>,
     pub queues: Arc<Services>,
     pub user_data_store: Arc<temporal_persistence::manager::task::TaskManager>,
     pub user_data_client: Arc<dyn crate::client::UserDataClient>,
@@ -73,6 +78,7 @@ impl NodeServices {
         Self {
             cluster_id: parts.cluster_id,
             history: history.clone(),
+            concurrency: Arc::new(crate::client::ConcurrencyRpc(parts.concurrency)),
             user_data_store: parts.tasks.clone(),
             user_data_client: matching.clone(),
             workers: matching.clone(),

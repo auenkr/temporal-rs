@@ -40,11 +40,12 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
 ) -> Result<(MatchingServiceServer<Handler>, Arc<Engine>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let extended = keys::RETRY_UNBOUNDED_ON_SYSTEM_RESOURCE_EXHAUSTED.get(&shared.dynamic_config);
-    let history: Arc<dyn HistoryService> = Arc::new(Retryable::new(
+    let retrying = Arc::new(Retryable::new(
         shared.clients.history(),
         policies::history_client(move || extended.get()),
         ServiceError::is_client_transient,
     ));
+    let history: Arc<dyn HistoryService> = retrying.clone();
     let deployments = Arc::new(Deployments {
         history: history.clone(),
         visibility,
@@ -79,6 +80,7 @@ fn parts<V: DeploymentVisibility + ?Sized + 'static>(
         local_host: shared.host.address().to_owned(),
         matching,
         history,
+        concurrency: retrying,
         visibility: deployments.clone(),
         deployments,
         replication,

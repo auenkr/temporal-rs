@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use temporal_common::headers::{CallerInfo, caller_type};
-use temporal_common::metrics::{Handler, defs, tags};
+use temporal_common::metrics::{Handler, Tag, defs, tags};
 use temporal_common::tqid::Partition;
-use temporal_dynamicconfig::{Collection, keys};
+use temporal_dynamicconfig::{Collection, Subscription, keys};
 use temporal_membership::ServiceResolver;
 use temporal_namespace::Lookup;
 use temporal_proto::temporal::api::enums::v1::TaskQueueType;
@@ -15,18 +15,14 @@ use temporal_proto::temporal::api::taskqueue::v1::TaskQueueStats;
 use temporal_proto::temporal::server::api::persistence::v1::{
     PartitionScaleState, TaskQueueTypeUserData,
 };
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::config::QueueConfig;
 use crate::describe::{self, DescribeCache};
 use crate::error::{Error, Result};
-use crate::fc::client::{
-    BatchRequest, BatchResponse, ConcurrencyClient, WaitRequest, WaitResponse,
-};
 use crate::fc::{self, Readiness};
-use crate::fc_manager::FcManager;
+use crate::fc_manager::{ConcurrencyLimitSource, FcManager};
 use crate::lock;
 use crate::nexus_endpoints::{self, NexusEndpoints};
 use crate::partition_engine::{ManagedPartition, PartitionEngine};
@@ -40,19 +36,6 @@ use crate::unload::UnloadCause;
 use crate::user_data::{UserDataManager, UserDataParts};
 use crate::worker_polls::WorkerPolls;
 use crate::workers::{Workers, task_queue_tag};
-
-struct RemoteSlots;
-
-#[async_trait]
-impl ConcurrencyClient for RemoteSlots {
-    async fn batch(&self, _: BatchRequest, _: Option<Instant>) -> Result<BatchResponse> {
-        Err(Error::unimplemented("matching concurrency reservations"))
-    }
-
-    async fn wait(&self, _: WaitRequest) -> Result<WaitResponse> {
-        Err(Error::unimplemented("matching concurrency wait"))
-    }
-}
 
 pub struct Engine {
     pub services: NodeServices,
@@ -108,7 +91,7 @@ impl Engine {
         );
         let readiness = Readiness::new(
             services.queues.time.clone(),
-            Arc::new(RemoteSlots),
+            services.concurrency.clone(),
             fc::Config::new(&config),
         );
         let user_data_writer =
@@ -178,19 +161,12 @@ impl Engine {
                 "passive"
             }
         });
-        let name = partition.task_queue().name();
-        let by_task_queue = config.breakdown_metrics_by_task_queue();
-        let mut tags = vec![
+        let mut all = vec![
             tags::operation(defs::names::MATCHING_TASK_QUEUE_PARTITION_MANAGER_SCOPE),
-            tags::namespace(config.namespace()),
             tags::namespace_state(state),
-            tags::unsafe_task_queue(task_queue_tag(name, by_task_queue)),
-            tags::partition(&partition.metric_tag(config.breakdown_metrics_by_partition())),
         ];
-        if let Ok(kind) = TaskQueueType::try_from(partition.task_type()) {
-            tags.push(tags::task_queue_type(kind));
-        }
-        queues.metrics.with_tags(&tags)
+        all.extend(partition_tags(partition, config));
+        queues.metrics.with_tags(&all)
     }
 
     fn build(self: &Arc<Self>, partition: &Partition, namespace: &str) -> Result<Arc<Manager>> {
@@ -254,6 +230,7 @@ impl Engine {
                 user_data: Arc::new(user_data),
                 rates: rates.clone(),
                 scale: Mutex::default(),
+                concurrency_limits: OnceLock::new(),
                 described: described.take(),
             }
         });
@@ -262,7 +239,7 @@ impl Engine {
             partition,
             rates.clone(),
             self.readiness.clone(),
-            Box::new(|| Ok(None)),
+            manager.concurrency_limit_source(self),
         );
         let queue = PhysicalQueue::new(PhysicalQueueParts {
             metrics: metrics.clone(),
@@ -278,15 +255,27 @@ impl Engine {
         let weak = Arc::downgrade(&manager);
         rates.on_change(move || {
             if let Some(m) = weak.upgrade() {
-                m.queue().refresh_limiters();
-                for q in lock(&m.versions).values() {
-                    q.refresh_limiters();
-                }
+                m.refresh_limiters();
             }
         });
         manager.queue.get_or_init(|| queue);
         Ok(manager)
     }
+}
+
+/// The tags of metrics about a partition.
+pub(crate) fn partition_tags(partition: &Partition, config: &QueueConfig) -> Vec<Tag> {
+    let name = partition.task_queue().name();
+    let by_task_queue = config.breakdown_metrics_by_task_queue();
+    let mut all = vec![
+        tags::namespace(config.namespace()),
+        tags::unsafe_task_queue(task_queue_tag(name, by_task_queue)),
+        tags::partition(&partition.metric_tag(config.breakdown_metrics_by_partition())),
+    ];
+    if let Ok(kind) = TaskQueueType::try_from(partition.task_type()) {
+        all.push(tags::task_queue_type(kind));
+    }
+    all
 }
 
 pub struct Manager {
@@ -303,11 +292,41 @@ pub struct Manager {
     pub user_data: Arc<UserDataManager>,
     pub rates: Arc<RateLimits>,
     scale: Mutex<Option<PartitionScaleState>>,
+    concurrency_limits: OnceLock<Subscription>,
     /// Answers that needed other partitions. Only the root partition has it.
     pub(crate) described: Option<DescribeCache>,
 }
 
 impl Manager {
+    /// Only activities are limited, if the namespace may use that.
+    fn concurrency_limit_source(&self, engine: &Engine) -> ConcurrencyLimitSource {
+        if self.partition.task_type() != TaskQueueType::Activity as i32 {
+            return Box::new(|| Ok(None));
+        }
+        let is_enabled = keys::MATCHING_ENABLE_TASK_QUEUE_CONCURRENCY_LIMITS.get(&engine.config);
+        let config = self.config.clone();
+        let user_data = self.user_data.clone();
+        Box::new(move || {
+            if !is_enabled.value(config.namespace()) {
+                return Ok(None);
+            }
+            let data = user_data.user_data()?;
+            Ok(data.as_ref().and_then(|versioned| {
+                let per_type = &versioned.data.as_ref()?.per_type;
+                let config = per_type.get(&(TaskQueueType::Activity as i32))?.config.as_ref()?;
+                let limit = config.queue_concurrency_limit.as_ref()?.concurrency_limit?;
+                Some((limit, versioned.version))
+            }))
+        })
+    }
+
+    fn refresh_limiters(&self) {
+        self.queue().refresh_limiters();
+        for queue in self.versioned_queues() {
+            queue.refresh_limiters();
+        }
+    }
+
     pub(crate) fn active_versions(&self) -> Vec<QueueVersion> {
         lock(&self.versions).keys().cloned().collect()
     }
@@ -379,7 +398,7 @@ impl Manager {
                     &self.partition,
                     self.rates.clone(),
                     engine.readiness.clone(),
-                    Box::new(|| Ok(None)),
+                    self.concurrency_limit_source(&engine),
                 );
                 let q = PhysicalQueue::new(PhysicalQueueParts {
                     metrics: self.metrics.clone(),
@@ -420,17 +439,13 @@ impl Manager {
         }
     }
 
-    pub fn check_config(&self) -> Result<()> {
+    /// Applies the rate limits in the user data.
+    pub fn refresh_config(&self) -> Result<()> {
         let data = self.user_data.user_data()?;
-        let data = data.as_ref().and_then(|d| d.data.as_ref());
         let config = data
-            .and_then(|d| d.per_type.get(&self.partition.task_type()))
+            .as_ref()
+            .and_then(|d| d.data.as_ref()?.per_type.get(&self.partition.task_type()))
             .and_then(|d| d.config.as_ref());
-        let limit = config.and_then(|c| c.queue_concurrency_limit.as_ref());
-        // A removed limit leaves only its metadata.
-        if limit.is_some_and(|l| l.concurrency_limit.is_some()) {
-            return Err(Error::unimplemented("matching concurrency limits"));
-        }
         self.rates.set_task_queue_config(config);
         Ok(())
     }
@@ -442,6 +457,18 @@ impl ManagedPartition for Manager {
         &self.partition
     }
     fn start(&self) {
+        if let Some(engine) = self.engine.upgrade()
+            && self.partition.task_type() == TaskQueueType::Activity as i32
+        {
+            let weak = self.this.clone();
+            let setting = keys::MATCHING_ENABLE_TASK_QUEUE_CONCURRENCY_LIMITS.get(&engine.config);
+            let (_, subscription) = setting.subscribe(self.config.namespace(), move |_| {
+                if let Some(manager) = weak.upgrade() {
+                    manager.refresh_limiters();
+                }
+            });
+            self.concurrency_limits.get_or_init(|| subscription);
+        }
         self.user_data.start();
         self.queue().start();
         let mut data = self.user_data.watch_user_data();
@@ -454,6 +481,8 @@ impl ManagedPartition for Manager {
                     changed = data.changed() => if changed.is_err() { return },
                 }
                 let Some(m) = weak.upgrade() else { return };
+                // Fails only if the partition is closed.
+                let _ = m.refresh_config();
                 m.queue().user_data_changed();
                 let queues: Vec<_> = lock(&m.versions).values().cloned().collect();
                 for q in queues {

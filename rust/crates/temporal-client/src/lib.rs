@@ -16,6 +16,7 @@
 
 mod bean;
 mod call;
+mod concurrency;
 mod direct;
 mod factory;
 pub mod history;
@@ -45,6 +46,7 @@ use temporal_proto::temporal::server::api::adminservice::v1::admin_service_serve
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService;
 use temporal_proto::temporal::server::api::{adminservice, historyservice};
+use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyService;
 
 /// The time limits of a client for requests that have no earlier one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,14 +94,20 @@ type HistoryStreamResponse = historyservice::v1::StreamWorkflowReplicationMessag
 type AdminStreamRequest = adminservice::v1::StreamWorkflowReplicationMessagesRequest;
 type AdminStreamResponse = adminservice::v1::StreamWorkflowReplicationMessagesResponse;
 
-/// Everything that a client of the history service can do.
+/// Everything that a client of the history hosts can do.
 pub trait HistoryClient:
-    HistoryService + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse> + Close
+    HistoryService
+    + ConcurrencyService
+    + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
+    + Close
 {
 }
 
 impl<T> HistoryClient for T where
-    T: HistoryService + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse> + Close
+    T: HistoryService
+    + ConcurrencyService
+    + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
+    + Close
 {
 }
 

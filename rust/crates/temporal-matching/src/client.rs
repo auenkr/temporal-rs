@@ -29,7 +29,7 @@ mod registration;
 pub mod workflow;
 pub use registration::{DeploymentVisibility, Deployments};
 pub(crate) mod rpc;
-pub use rpc::{HistoryRpc, MatchingRpc};
+pub use rpc::{ConcurrencyRpc, HistoryRpc, MatchingRpc};
 
 type Deadline = Option<Instant>;
 

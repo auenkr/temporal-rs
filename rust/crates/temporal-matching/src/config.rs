@@ -90,6 +90,8 @@ task_queue_settings! {
     /// How many tasks may wait to be written.
     outstanding_task_appends_threshold: i64 = MATCHING_OUTSTANDING_TASK_APPENDS_THRESHOLD;
     fairness_pass_dither: bool = MATCHING_FAIRNESS_PASS_DITHER;
+    /// How long polls wait for a task.
+    long_poll_expiration_interval: Duration = MATCHING_LONG_POLL_EXPIRATION_INTERVAL;
     /// If not zero, backlog metrics are attributed to versions by the partition.
     backlog_metrics_emit_interval: Duration = MATCHING_BACKLOG_METRICS_EMIT_INTERVAL;
     /// How long a queue stays in memory without use.
