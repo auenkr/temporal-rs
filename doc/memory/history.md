@@ -284,21 +284,34 @@ queues do not run stops all its workflows.
 - The notifier delivers directly instead of through a goroutine, because delivery never blocks. A
   subscription ends when it is dropped.
 - The event cache keys include the shard UUID, like in Go.
-- Plan: mutable state is synchronous. Loading events, the only I/O it needs, is done by separate
-  async functions.
+- Mutable state is synchronous. Loading events, the only I/O it needs, is done by separate async
+  functions.
+- `start_transaction` takes the current namespace and settings, because Go reads both live. The
+  namespace also answers the lookups by ID (retention, reset) until the transaction closes.
+- After an error, mutable state must be dropped and loaded again.
+- The caller of a write must pass the size of the written events to `add_history_size`. In Go the
+  persistence manager changes the shared record instead.
+- External payloads are counted by scanning the encoded event with its descriptors, because there is
+  no payload visitor.
+- `SyncVersionedTransition` tasks take their time from the shard clock; Go uses the wall clock.
+- The engine and the queue executors hold `Arc<dyn HistoryService>` and `Arc<dyn MatchingService>`; see
+  `plan.md`.
 
 ## Stand-ins for shared packages
 
 Marked `TODO(shared)` in the source. Remove each when its replacement is on main.
 
+`common/links`, `common/callbacks`, `common/priorities`, `common/enums` and the validation of requests
+and time skipping from `chasm/lib/workflow` go to `temporal-validation`, `common/nexus` goes to
+`temporal-nexus` (both M5). Do not port them here. In return, M5 needs `NexusCompletionHandlerURL` and
+`UnpackNexusCallbackToken` from the CHASM framework, so port those first in M6.1c.
+
 | File in `temporal-history/src` | Replacement | Owner |
 |---|---|---|
-| `shared/worker_versioning.rs` | `temporal-worker-versioning` | M4 |
 | `shared/version_history.rs` | `temporal_persistence::version_history` | M3 |
 | `tasks/key.rs`, `tasks/category.rs` | `temporal_persistence::tasks` | M3 |
 | `tasks/serialization.rs` | `temporal_persistence`; compare both, keep one copy there, carry over the tests it lacks | M3 |
 | `shared/persistence.rs`: `Stored` and the mutable state record | `temporal_persistence::{Stored, manager}` | M3 |
-| `shared/namespace.rs` | `temporal-namespace` | M5 |
 | `shared/search_attributes.rs` | `temporal-searchattribute` | M1 |
 | `events/cache.rs`: `HistoryReader` | implement it for the execution manager of `temporal_persistence` | M3 |
 
@@ -319,11 +332,15 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
 |---|---|
 | `tasks`, `historybuilder`, `events` | ported with the Go unit tests; no comparison with Go yet |
 | `go/common/checksum`, `go/common/persistence/transitionhistory` | ported with the Go unit tests |
-| `workflow` | partial: state transitions, storage usage, checksum, pending items, timer order, retry backoff |
+| `workflow` | partial: all events of a run except the ones below, transactions, continue-as-new, retry and cron, rebuild from events, task refresh, event loading, applying replicated mutations, snapshots and activities. Missing: see "Before the engine can start" |
 | everything else | missing |
 
 - Task blobs with JSON encoding are refused. Only Go test servers write them.
+- Workflow rules are not ported: an activity retry in a namespace that has any fails with
+  `Error::NotPorted`.
 - Metrics are missing: activity payload size, notifier, everything in mutable state.
+- Transactions leave out what needs CHASM, HSM or time skipping. Since Go's defaults give every new
+  workflow a CHASM root node, Rust refuses to load records written by Go until M6.1c is done.
 - `encoded_len` in prost differs from Go's `proto.Size` for map entries whose key or value is empty.
   Such an entry makes sizes, and so storage usage, differ slightly. The comparison with Go may allow
   for exactly this cause, not for a general tolerance.
@@ -333,12 +350,28 @@ Go uses `farm.Fingerprint32` in these places, all in later stages:
   `go/service/worker/scheduler/testdata/` and
   `go/service/worker/workerdeployment/replaytester/testdata/`.
 
+### Before the engine can start
+
+Missing parts of `workflow`, and what they block:
+
+| Part | Go source | Blocks |
+|---|---|---|
+| Workflow context: load, create, update, conflict resolution, size limits | `context.go`, `transaction_impl.go` | the engine and every API handler |
+| Workflow cache and lock | `cache/cache.go` | the engine and every API handler |
+| Update registry | `update/` | completing workflow tasks, the update APIs |
+| Query registry | `query.go`, `query_registry.go` | `QueryWorkflow` and completing workflow tasks |
+| CHASM tree and HSM nodes in mutable state | `go/chasm`, `hsm` | every run written by Go, callbacks, Nexus operations |
+| Time skipping, migration to CHASM, workflow rules | `mutable_state_impl.go` | only runs that use them |
+
+The shard context and controller need only the task types and M3's stores. The engine can be written
+against the context and cache interfaces, but runs nothing before they exist.
+
+- The async caller has to ask matching for the version to check for continue-as-new before it starts
+  a workflow task (`version_to_check_for_continue_as_new`).
+- `HistoryReader` in `events/cache.rs` stands in for M3's execution manager.
+
 ### Open tests
 
-- Namespace lookup at workflow close, with the close tasks: a cache miss must give the retryable error
-  and no delete task, never the default retention.
-- Namespace lookup at workflow close that fails (for example, database unavailable): the real error is
-  returned. Only a real `NamespaceNotFound` selects the default retention.
 - When M3's crate is on main: a record with unknown fields survives a full read, change and write of
   mutable state. If `Stored::to_blob` fails, the transaction is aborted and nothing is written.
 - With the CHASM registry: compare the type IDs of all registered components and tasks between Go and

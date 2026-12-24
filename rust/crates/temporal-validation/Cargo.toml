@@ -1,0 +1,28 @@
+[package]
+name = "temporal-validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+prost = { workspace = true }
+prost-types = { workspace = true }
+temporal-common = { path = "../temporal-common" }
+temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-namespace = { path = "../temporal-namespace" }
+temporal-nexus = { path = "../temporal-nexus" }
+temporal-proto = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = "1"
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

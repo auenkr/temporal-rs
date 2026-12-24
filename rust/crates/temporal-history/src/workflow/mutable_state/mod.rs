@@ -4,18 +4,34 @@
 //! event that exists already. All methods are synchronous. After an error the state may be changed
 //! halfway, so the caller must drop it and load the run again.
 
+mod activities;
+mod chain;
+mod children;
+mod close;
+mod external;
+mod options;
+mod pause;
+mod rebuild;
+mod refresh;
+mod replication;
 mod start;
+mod state_sync;
 mod sticky;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod timers;
+mod transaction;
+mod updates;
 mod versioning;
 mod workflow_task;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use temporal_chasm::transition_history;
+use temporal_common::error::{ErrorKind, ServiceError};
 use temporal_proto::temporal::api::common::v1::Payload;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
@@ -27,7 +43,15 @@ use temporal_proto::temporal::server::api::persistence::v1::{
     WorkflowExecutionState,
 };
 
+pub use temporal_namespace::Namespace;
+
+pub use self::activities::ActivityStart;
+pub use self::chain::{ContinueAsNew, RetryOrCron};
+pub use self::external::ExternalWorkflow;
+pub use self::rebuild::NewRun;
+pub use self::refresh::PartialRefresh;
 pub use self::sticky::StickyClearReason;
+pub use self::transaction::TransactionPolicy;
 pub use self::workflow_task::{
     ScheduledWorkflowTask, StartedWorkflowTask, WorkflowTask, WorkflowTaskCompletionLimits,
     WorkflowTaskFailure, WorkflowTaskStart,
@@ -36,13 +60,16 @@ use super::checksum;
 use super::pending::Pending;
 use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
-use crate::error::{Error, Result};
+use crate::error::{Error, NamespaceKey, Result};
 use crate::history_builder::{BufferedEventIds, HistoryBuilder};
-pub use crate::shared::namespace::Namespace;
-use crate::shared::persistence::{Stored, WorkflowMutableState};
+pub use crate::shared::persistence::{
+    Stored, WorkflowEvents, WorkflowMutableState, WorkflowMutation, WorkflowSnapshot,
+};
 use crate::shared::version_history;
 use crate::tasks::{Category, Key, Task, WorkflowKey};
-use crate::time::{Duration, Time, from_proto_timestamp, to_proto_duration, to_proto_timestamp};
+use crate::time::{
+    Duration, Time, from_proto_timestamp, time_value, to_proto_duration, to_proto_timestamp,
+};
 
 /// Request ID of a workflow task that has not started.
 const EMPTY_UUID: &str = "emptyUuid";
@@ -57,6 +84,19 @@ pub trait Shard: Send + Sync {
     /// Puts the timeout of a speculative workflow task into the memory queue.
     fn add_speculative_workflow_task_timeout_task(&self, task: Task) -> Result<()>;
     fn cache_event(&self, workflow: &WorkflowKey, event: &HistoryEvent);
+    fn current_cluster_name(&self) -> String;
+    /// The cluster that writes events with this version. Local namespaces are always active in the
+    /// current cluster.
+    fn cluster_name_for_failover_version(&self, is_global: bool, version: i64) -> String;
+    fn is_version_from_same_cluster(&self, a: i64, b: i64) -> bool;
+    /// The token of a new history branch without ancestors, in a tree of its own.
+    fn new_history_branch(
+        &self,
+        workflow: &WorkflowKey,
+        run_timeout: Duration,
+        execution_timeout: Duration,
+        retention: Duration,
+    ) -> Result<Bytes>;
     /// A random number in `0.0..1.0`.
     fn random(&self) -> f64;
 }
@@ -65,11 +105,15 @@ pub trait Shard: Send + Sync {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub maximum_event_batch_size_in_bytes: usize,
+    pub maximum_buffered_events_batch: usize,
+    pub maximum_buffered_events_size_in_bytes: usize,
     pub history_size_suggest_continue_as_new: i64,
     pub history_count_suggest_continue_as_new: i64,
     pub workflow_task_retry_max_interval: Duration,
     pub enable_workflow_task_stamp_increment_on_failure: bool,
     pub discard_speculative_workflow_task_maximum_events_count: i64,
+    /// Percentage of the written records that get a checksum.
+    pub checksum_generate_probability: i64,
     /// Percentage of the loaded records whose checksum is verified.
     pub checksum_verify_probability: i64,
     /// Checksums of records written before this time, in seconds since 1970, are ignored.
@@ -80,17 +124,37 @@ pub struct Settings {
     pub enable_send_target_version_changed: bool,
     pub enable_workflow_execution_timeout_timer: bool,
     pub enable_transition_history: bool,
+    pub enable_activity_retry_stamp_increment: bool,
+    pub enable_cancel_activity_worker_command: bool,
+    pub activity_failure_size_limit_warn: usize,
+    pub activity_failure_size_limit_error: usize,
+    /// Limit for all pending activities of a run together. 0 turns it off.
+    pub activity_failure_total_size_limit_error: usize,
+    pub history_archival_configured: bool,
+    pub visibility_archival_configured: bool,
+    pub archival_processor_archive_delay: Duration,
+    pub retention_timer_jitter_duration: Duration,
+    /// Number of deleted items to remember for state-based replication.
+    pub tombstone_count_limit: usize,
+    /// Whether one replication task may cover several event batches.
+    pub replication_multiple_batches: bool,
+    pub enable_principal_propagation: bool,
+    pub external_payloads_enabled: bool,
+    pub workflow_id_reuse_minimal_interval: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             maximum_event_batch_size_in_bytes: 0,
+            maximum_buffered_events_batch: 100,
+            maximum_buffered_events_size_in_bytes: 2 << 20,
             history_size_suggest_continue_as_new: 4 << 20,
             history_count_suggest_continue_as_new: 4096,
             workflow_task_retry_max_interval: Duration::from_mins(10),
             enable_workflow_task_stamp_increment_on_failure: false,
             discard_speculative_workflow_task_maximum_events_count: 10,
+            checksum_generate_probability: 0,
             checksum_verify_probability: 0,
             checksum_invalidate_before: 0,
             search_attributes_size_of_value_limit: 2048,
@@ -98,6 +162,20 @@ impl Default for Settings {
             enable_send_target_version_changed: true,
             enable_workflow_execution_timeout_timer: true,
             enable_transition_history: true,
+            enable_activity_retry_stamp_increment: false,
+            enable_cancel_activity_worker_command: true,
+            activity_failure_size_limit_warn: 2 << 10,
+            activity_failure_size_limit_error: 4 << 10,
+            activity_failure_total_size_limit_error: 4 << 20,
+            history_archival_configured: false,
+            visibility_archival_configured: false,
+            archival_processor_archive_delay: Duration::from_mins(5),
+            retention_timer_jitter_duration: Duration::from_mins(30),
+            tombstone_count_limit: 16,
+            replication_multiple_batches: false,
+            enable_principal_propagation: false,
+            external_payloads_enabled: true,
+            workflow_id_reuse_minimal_interval: Duration::from_secs(1),
         }
     }
 }
@@ -106,6 +184,9 @@ pub struct MutableState {
     shard: Arc<dyn Shard>,
     settings: Settings,
     namespace: Arc<Namespace>,
+    /// Results of namespace lookups for the current transaction, `None` if there is no such
+    /// namespace. See [`Self::provide_namespace`].
+    namespaces: BTreeMap<NamespaceKey, Option<Arc<Namespace>>>,
 
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
@@ -123,12 +204,21 @@ pub struct MutableState {
     state_in_db: State,
     next_event_id_in_db: i64,
     db_record_version: i64,
+    versioned_transition_in_db: Option<VersionedTransition>,
     checksum: Option<Checksum>,
+    /// For the storage usage, together with the next field.
+    size_at_last_transaction: i64,
+    /// [`crate::time::ZERO`] before the first transaction.
+    last_transaction_time: Time,
 
     // Changes in the current transaction.
     visibility_updated: bool,
     execution_state_updated: bool,
     workflow_task_updated: bool,
+    /// Whether information about a reset changed.
+    reset_state_updated: bool,
+    /// IDs of the changed `update_infos`.
+    updated_updates: BTreeSet<String>,
     insert_tasks: BTreeMap<Category, Vec<Task>>,
     /// Timers that are no longer needed. They would do nothing if they fired.
     best_effort_delete_tasks: BTreeMap<Category, Vec<Key>>,
@@ -193,10 +283,15 @@ impl MutableState {
             state_in_db: State::Void,
             next_event_id_in_db: FIRST_EVENT_ID,
             db_record_version: 1,
+            versioned_transition_in_db: None,
             checksum: None,
+            size_at_last_transaction: 0,
+            last_transaction_time: crate::time::ZERO,
             visibility_updated: false,
             execution_state_updated: false,
             workflow_task_updated: false,
+            reset_state_updated: false,
+            updated_updates: BTreeSet::new(),
             insert_tasks: BTreeMap::new(),
             best_effort_delete_tasks: BTreeMap::new(),
             workflow_close_attempted: false,
@@ -206,6 +301,7 @@ impl MutableState {
             shard,
             settings,
             namespace,
+            namespaces: BTreeMap::new(),
         }
     }
 
@@ -266,8 +362,10 @@ impl MutableState {
         );
         // The remaining fields are the same as for a new run.
         let new = Self::new(shard, settings, namespace, "", "", crate::time::ZERO);
-        Ok(Self {
+        let mut state = Self {
             base_size,
+            versioned_transition_in_db: execution_info.transition_history.last().copied(),
+            last_transaction_time: time_value(execution_info.last_update_time.as_ref()),
             execution_info,
             execution_state,
             pending,
@@ -279,7 +377,9 @@ impl MutableState {
             db_record_version,
             checksum,
             ..new
-        })
+        };
+        state.size_at_last_transaction = state.approximate_persisted_size();
+        Ok(state)
     }
 
     /// `CloneToProto`: the state as a database record. Events of the current transaction that are
@@ -321,6 +421,45 @@ impl MutableState {
         )
     }
 
+    /// Records the result of a lookup in the namespace registry, after an operation failed with
+    /// [`Error::NamespaceNotLoaded`]. Only a real "not found" may be recorded as such; all other
+    /// errors are returned.
+    pub fn provide_namespace(
+        &mut self,
+        key: NamespaceKey,
+        found: std::result::Result<Arc<Namespace>, ServiceError>,
+    ) -> Result<()> {
+        let found = match found {
+            Ok(namespace) => Some(namespace),
+            Err(error) if matches!(error.kind(), ErrorKind::NamespaceNotFound { .. }) => None,
+            Err(error) => return Err(error.into()),
+        };
+        self.namespaces.insert(key, found);
+        Ok(())
+    }
+
+    /// `None` if there is certainly no such namespace.
+    fn look_up_namespace(&self, key: NamespaceKey) -> Result<Option<&Arc<Namespace>>> {
+        match self.namespaces.get(&key) {
+            Some(found) => Ok(found.as_ref()),
+            None => Err(Error::NamespaceNotLoaded(key)),
+        }
+    }
+
+    /// The ID of the namespace that a command refers to. Old events only have the name.
+    fn target_namespace_id(&self, name: &str, id: &str) -> Result<String> {
+        if !id.is_empty() {
+            return Ok(id.to_owned());
+        }
+        if name.is_empty() {
+            return Ok(self.execution_info.namespace_id.clone());
+        }
+        let found = self.look_up_namespace(NamespaceKey::Name(name.to_owned()))?;
+        found
+            .map(|namespace| namespace.id().to_owned())
+            .ok_or_else(|| ServiceError::namespace_not_found(name).into())
+    }
+
     /// Current time of the run.
     pub fn now(&self) -> Time {
         self.shard.now()
@@ -329,6 +468,22 @@ impl MutableState {
     /// Without buffered events, which `GetApproximatePersistedSize` adds in some cases.
     pub fn approximate_size(&self) -> i64 {
         self.base_size + self.pending.size()
+    }
+
+    /// `GetApproximatePersistedSize`.
+    pub fn approximate_persisted_size(&self) -> i64 {
+        let mut size = self.approximate_size();
+        if self.is_buffer_size_acceptable() && self.has_started_workflow_task() {
+            size += self.history.size_in_bytes_of_buffered_events() as i64;
+        }
+        size
+    }
+
+    /// Counts events that were written. Go's persistence layer does this in the execution info that
+    /// it shares with mutable state.
+    pub fn add_history_size(&mut self, size: i64) {
+        let stats = self.execution_info.execution_stats.get_or_insert_default();
+        stats.history_size += size;
     }
 
     // Events
@@ -395,6 +550,15 @@ impl MutableState {
         histories
             .ok_or_else(|| Error::internal("version histories index is out of range."))
             .and_then(version_history::current)
+    }
+
+    pub fn current_branch_token(&self) -> Result<&[u8]> {
+        Ok(&self.current_version_history()?.branch_token)
+    }
+
+    /// The version of the cluster that wrote an event of this run.
+    pub(super) fn event_version(&self, event_id: i64) -> Result<i64> {
+        version_history::event_version(self.current_version_history()?, event_id)
     }
 
     /// The latest state transition, if transition history is enabled.
@@ -524,6 +688,8 @@ impl MutableState {
             || self.visibility_updated
             || self.execution_state_updated
             || self.workflow_task_updated
+            || self.reset_state_updated
+            || !self.updated_updates.is_empty()
     }
 
     fn check_mutability(&self, action: &str) -> Result<()> {
@@ -552,6 +718,11 @@ impl MutableState {
         self.base_size += self.execution_state.encoded_len() as i64 - before;
     }
 
+    fn update_memo(&mut self, values: impl IntoIterator<Item = (String, Payload)>) {
+        temporal_common::payload::merge(&mut self.execution_info.memo, values);
+        self.visibility_updated = true;
+    }
+
     /// Merges the values into the search attributes. An empty payload deletes one.
     fn update_search_attributes(&mut self, values: impl IntoIterator<Item = (String, Payload)>) {
         temporal_common::payload::merge(&mut self.execution_info.search_attributes, values);
@@ -562,6 +733,14 @@ impl MutableState {
 fn invalid_action(action: &str) -> Error {
     tracing::warn!(action, "invalid history builder state for action");
     Error::internal(format!("{action} operation failed"))
+}
+
+/// For errors that a client caused.
+fn caller_error(action: &str, details: &str) -> Error {
+    tracing::warn!(action, details, "invalid history builder state for action");
+    Error::invalid_argument(format!(
+        "invalid history builder state for action: {action}, {details}"
+    ))
 }
 
 fn size_of(info: &Stored<WorkflowExecutionInfo>, state: &Stored<WorkflowExecutionState>) -> i64 {
