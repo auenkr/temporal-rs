@@ -780,6 +780,47 @@ still need dedicated parity checks.
 
 DescribeNamespaceRestore forwards by namespace ID using the remote frontend
 connection. Presence of temporal-namespace-restore-forwarded suppresses
-another hop. Failure falls back to the persisted record. Production startup
-still rejects global namespace replication, so remote progress needs a live
-multi-cluster comparison once that gate can safely open.
+another hop. Failure falls back to the persisted record.
+
+### Global namespace and restore interoperability
+
+The follow-up branch wip/m5-global-restore combines the unchanged M5
+candidate 1f79374f with 20650370. Production frontend startup now permits
+global namespace replication with the legacy queue and noop DC redirection.
+CHASM/shadow namespace transmission and cross-cluster request redirection
+still lack production adapters. Keep those modes disabled. The tests use Go
+History, Matching and Worker, including the namespace replication consumer,
+and Go Operator for the initial cluster connections. Rust does not implement
+AddOrUpdateRemoteCluster or bidirectional workflow replication streams here.
+
+Run namespace-smoke.yml with global_restore=true. The extra step uses two
+separate PostgreSQL database pairs and two sets of membership and RPC ports.
+The Go standby needs the master in its initial static cluster map even
+before connecting the clusters through AddOrUpdateRemoteCluster. Without it
+Go panics at startup (51613286382). Use a short cluster metadata refresh
+interval and allow the namespace state and version to converge before
+starting a restore. No SQL fixture writes are needed.
+
+* 51614363501 confirmed restore progress from both Go and Rust on the host
+  and the standby, then delivery of a Rust namespace update to the standby.
+* 51615191841 added the second restore initiated by Rust. A Go system worker
+  closes it via Rust Admin.CloseNamespaceRestore. Require a new job run ID
+  and the same completed response on both Go frontends after swapping back.
+* 51616010385 repeated the swaps with one completed workflow. Both restore
+  jobs reported one execution processed out of one. Both frontend languages
+  promoted a local namespace and replicated failover versions 1, 2 and 11
+  with matching history lengths on both sides.
+
+In the write path read the notification version before the namespace.
+Only a configuration change increments ConfigVersion. A promotion or
+active-cluster update advances FailoverVersion and records the notification
+version. Retain the ten most recent failover transitions. A retry can
+republish an unchanged restore record without a second mutation. Restore
+workflows run on default-worker-tq in temporal-system and take NamespaceID,
+RestoreID and RestoreVersion in one JSON payload. A remote status check
+must return the run ID because the persisted record alone cannot supply it.
+
+Coverage still needed includes interrupted restores, in-flight heartbeat
+and ETA comparisons, peer outages during convergence, and dynamic transport
+changes. Startup support for the legacy queue does not establish parity
+for all multi-cluster operations.
