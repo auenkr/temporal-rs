@@ -73,6 +73,7 @@ pub(super) async fn visibility(shared: &Shared) -> Result<Arc<dyn VisibilityMana
 struct Background {
     shard: Weak<dyn ShardContext>,
     visibility: Arc<dyn VisibilityManager>,
+    callbacks: Arc<super::callback::Delivery>,
 }
 
 impl Background {
@@ -82,6 +83,14 @@ impl Background {
         let engine = shard.engine().await?;
         let api = engine.workflows().ok_or(TaskError::Retry)?;
         match &task.kind {
+            TaskKind::Chasm(t) if t.category == Category::OUTBOUND => {
+                if let Some(invocation) = api.prepare_callback_invocation(task).await? {
+                    let ns = shard.services().namespaces.by_id(&task.workflow_key.namespace_id).await?;
+                    let outcome = self.callbacks.invoke(ns.name(), task, invocation).await?;
+                    api.apply_callback_outcome(task, outcome).await?;
+                }
+            }
+            TaskKind::ChasmPure { .. } => api.process_callback_backoff(task).await?,
             TaskKind::WorkflowTaskTimeout(timer) if !timer.in_memory => {
                 api.process_timer(task).await?
             }
@@ -113,13 +122,15 @@ pub(super) fn queues(
     shard: &Arc<dyn ShardContext>,
     transfer: QueueOptions,
     visibility: Arc<dyn VisibilityManager>,
+    callbacks: Arc<super::callback::Delivery>,
 ) -> BTreeMap<Category, QueueOptions> {
     let executor = Arc::new(Background {
         shard: Arc::downgrade(shard),
         visibility,
+        callbacks,
     });
     let mut queues = BTreeMap::new();
-    for category in [Category::TIMER, Category::VISIBILITY] {
+    for category in [Category::TIMER, Category::VISIBILITY, Category::OUTBOUND] {
         let base = &transfer.context;
         let (monitor, _) = Monitor::new(
             category.category_type,

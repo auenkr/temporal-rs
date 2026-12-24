@@ -1,5 +1,6 @@
 //! History service and shared shard controller wiring.
 mod background;
+mod callback;
 use std::sync::Arc;
 
 use temporal_common::clock::RealTimeSource;
@@ -131,6 +132,8 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let (workers, queues) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
+    let initial = keys::callback::RETRY_POLICY_INITIAL_INTERVAL.get(dynamic);
+    let maximum = keys::callback::RETRY_POLICY_MAXIMUM_INTERVAL.get(dynamic);
     let factory = WorkflowEngineFactory {
         queues,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -146,10 +149,14 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
             let on_start = on_start.clone();
+            let initial = initial.clone();
+            let maximum = maximum.clone();
             WorkflowApi::new(shard, cache, move |id| {
                 let entry = namespaces.cached(temporal_namespace::Lookup::Id(id));
                 let name = entry.as_ref().map_or("", |ns| ns.name());
                 temporal_history::workflow::mutable_state::Settings {
+                    callback_retry_initial: initial.get(),
+                    callback_retry_max: maximum.get(),
                     chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
                     ..Default::default()
                 }

@@ -73,6 +73,7 @@ pub fn build(
     visibility: Arc<dyn temporal_persistence_visibility_manager::VisibilityManager>,
 ) -> Result<(Arc<Workers>, Arc<dyn EngineFactory>), String> {
     let matching = shared.matching().map_err(|e| e.to_string())?;
+    let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
     let workers = Arc::new(Workers::new(
         1024,
         keys::TRANSFER_PROCESSOR_SCHEDULER_WORKER_COUNT.get(&shared.dynamic_config),
@@ -143,7 +144,7 @@ pub fn build(
             poll_interval: Duration::from_secs(1),
             compact: true,
         };
-        super::background::queues(shard, transfer, visibility.clone())
+        super::background::queues(shard, transfer, visibility.clone(), callbacks.clone())
     });
     Ok((workers, Arc::new(factory)))
 }
