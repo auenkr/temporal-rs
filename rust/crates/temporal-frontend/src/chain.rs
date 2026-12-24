@@ -6,6 +6,8 @@
 
 mod limits;
 mod namespaces;
+mod nexus;
+pub use nexus::NexusAdmission;
 mod redirect;
 mod sdk_versions;
 mod telemetry;

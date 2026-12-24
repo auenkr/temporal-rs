@@ -35,7 +35,7 @@ pub(super) struct Server {
 }
 
 struct Gateway {
-    gate: temporal_common::authorization::Gate,
+    chain: Arc<temporal_frontend::chain::Chain>,
     pool: DescriptorPool,
     bindings: Vec<Binding>,
     routes: Routes,
@@ -119,7 +119,7 @@ fn bindings() -> Result<(DescriptorPool, Vec<Binding>), String> {
 }
 
 impl Server {
-    pub(super) async fn start(&self, shared: &Shared, routes: Routes) -> Result<(), String> {
+    pub(super) async fn start(&self, shared: &Shared, routes: Routes, chain: Arc<temporal_frontend::chain::Chain>) -> Result<(), String> {
         let rpc = shared.rpc_settings();
         if shared.name != ServiceName::Frontend || rpc.http_port == 0 {
             return Ok(());
@@ -135,7 +135,7 @@ impl Server {
             .map_err(|e| format!("HTTP frontend bind: {e}"))?;
         let (pool, bindings) = bindings()?;
         let gateway = Arc::new(Gateway {
-            gate: super::authorization_gate(shared),
+            chain,
             shared: shared.clone(),
             pool,
             bindings,

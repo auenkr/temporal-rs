@@ -1,7 +1,9 @@
 //! Incoming Nexus HTTP calls have their own protocol and failure envelope.
 //! Decode each path component only after splitting, so escaped slashes stay in IDs.
+mod response;
+use response::dispatch_response;
 use super::*;
-use temporal_common::authorization::CallTarget;
+use temporal_frontend::configs::quotas::{COMPLETE_NEXUS_OPERATION,DISPATCH_NEXUS_BY_ENDPOINT,DISPATCH_NEXUS_BY_TASK_QUEUE};
 use temporal_nexus::{
     callback_token, content, endpoint_registry::Endpoints, failure::NexusFailure, link::NexusLink,
 };
@@ -115,33 +117,8 @@ impl Call<'_> {
             .unwrap_or_default()
     }
 
-    async fn authorize(&self, method: &str, ns: &str, endpoint: &str) -> Result<MetadataMap> {
-        let mut md = MetadataMap::from_headers(self.headers.clone());
-        let api = format!("{}{method}", temporal_common::api::NEXUS_SERVICE);
-        let target = CallTarget {
-            api: &api,
-            namespace: ns,
-            nexus_endpoint: endpoint,
-            request: None,
-        };
-        self.gateway
-            .gate
-            .check(&mut md, None, &target)
-            .await
-            .map_err(|e| {
-                let status = Status::from(e);
-                if status.code() == tonic::Code::Unauthenticated {
-                    Error(StatusCode::UNAUTHORIZED, "unauthorized".into(), None)
-                } else {
-                    Error(StatusCode::FORBIDDEN, "permission denied".into(), None)
-                }
-            })?;
-        let mut output = MetadataMap::new();
-        headers::set_principal(&mut output, headers::get_principal(&md).as_ref());
-        headers::set(&mut output, headers::CALLER_NAME, ns);
-        headers::set(&mut output, headers::CALLER_TYPE, headers::caller_type::API);
-        headers::set(&mut output, headers::CALL_ORIGIN, method);
-        Ok(output)
+    async fn authorize(&self, method: &'static str, ns: &str, endpoint: &str) -> Result<temporal_frontend::chain::NexusAdmission> {
+        self.gateway.chain.admit_nexus(method,ns,endpoint,MetadataMap::from_headers(self.headers.clone())).await.map_err(rpc_error)
     }
 
     fn payload(
@@ -223,8 +200,8 @@ impl Call<'_> {
         {
             return Err(invalid());
         }
-        let md = self
-            .authorize("CompleteNexusOperation", ns.name(), "")
+        let admission = self
+            .authorize(COMPLETE_NEXUS_OPERATION, ns.name(), "")
             .await?;
         if !completion.component_ref.is_empty()
             || !ns.is_active_in(shared.cluster.current_cluster_name())
@@ -267,7 +244,7 @@ impl Call<'_> {
                 .collect(),
         };
         headers::scope::scope(
-            md,
+            admission.metadata,
             shared
                 .clients
                 .history()
@@ -290,7 +267,7 @@ impl Call<'_> {
                 decode(namespace)?,
                 decode(queue)?,
                 String::new(),
-                "DispatchByNamespaceAndTaskQueue",
+                DISPATCH_NEXUS_BY_TASK_QUEUE,
             )
         } else {
             let id = decode(endpoint.ok_or_else(internal)?)?;
@@ -325,7 +302,7 @@ impl Call<'_> {
                 ns.name().to_owned(),
                 worker.task_queue,
                 spec.name,
-                "DispatchByEndpoint",
+                DISPATCH_NEXUS_BY_ENDPOINT,
             )
         };
         let (service, operation, cancel) = match path {
@@ -345,7 +322,7 @@ impl Call<'_> {
             .by_name(&name)
             .await
             .map_err(|err| lookup(err, format!("namespace not found: {name:?}")))?;
-        let md = self.authorize(api, &name, &endpoint_name).await?;
+        let admission = self.authorize(api, &name, &endpoint_name).await?;
         if !ns.is_active_in(shared.cluster.current_cluster_name()) {
             return Err(Error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -426,7 +403,7 @@ impl Call<'_> {
         };
         let client = shared.matching().map_err(|_| internal())?;
         let response =
-            headers::scope::scope(md, client.dispatch_nexus_task(tonic::Request::new(req)))
+            headers::scope::scope(admission.metadata, client.dispatch_nexus_task(tonic::Request::new(req)))
                 .await
                 .map_err(rpc_error)?
                 .into_inner();
@@ -446,6 +423,9 @@ fn rpc_error(status: Status) -> Error {
     use tonic::Code;
     match status.code() {
         Code::NotFound => missing(status.message()),
+        Code::PermissionDenied=>Error(StatusCode::FORBIDDEN,"permission denied".into(),None),
+        Code::Unauthenticated=>Error(StatusCode::UNAUTHORIZED,"unauthorized".into(),None),
+        Code::InvalidArgument=>bad(status.message()),
         Code::Unavailable => Error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable".into(),
@@ -487,51 +467,3 @@ fn proto_failure(f: NexusFailure, depth: u8) -> Result<nx::Failure> {
     })
 }
 
-fn dispatch_response(
-    response: matching::DispatchNexusTaskResponse,
-    cancel: bool,
-) -> Result<Response> {
-    use matching::dispatch_nexus_task_response::Outcome;
-    use nx::start_operation_response::Variant as Start;
-    let response = match response.outcome {
-        Some(Outcome::Response(r)) => r,
-        Some(Outcome::RequestTimeout(_)) => {
-            return Err(Error(
-                StatusCode::GATEWAY_TIMEOUT,
-                "request timeout".into(),
-                None,
-            ));
-        }
-        _ => return Err(internal()),
-    };
-    match response.variant {
-        Some(nx::response::Variant::CancelOperation(_)) if cancel => {
-            Ok(StatusCode::ACCEPTED.into_response())
-        }
-        Some(nx::response::Variant::StartOperation(start)) if !cancel => match start.variant {
-            Some(Start::SyncSuccess(success)) => {
-                let (header, data) = content::serialize(success.payload.as_ref());
-                let mut resp = Response::new(axum::body::Body::from(data));
-                for (name, value) in header {
-                    let name =
-                        axum::http::HeaderName::from_bytes(format!("content-{name}").as_bytes())
-                            .map_err(|_| internal())?;
-                    if matches!(name.as_str(), "content-length" | "content-encoding") {
-                        continue;
-                    }
-                    resp.headers_mut()
-                        .insert(name, value.parse().map_err(|_| internal())?);
-                }
-                Ok(resp)
-            }
-            Some(Start::AsyncSuccess(success)) => Ok((
-                StatusCode::CREATED,
-                [("content-type", "application/json")],
-                json!({"state":"running","token":success.operation_token}).to_string(),
-            )
-                .into_response()),
-            _ => Err(internal()),
-        },
-        _ => Err(internal()),
-    }
-}
