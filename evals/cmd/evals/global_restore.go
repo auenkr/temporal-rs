@@ -195,6 +195,19 @@ func globalRestore() (err error) {
 			return fmt.Errorf("connect %s: %w", pair[0].name, err)
 		}
 	}
+	// First prove the failover expectations with both Go frontends.
+	if err := awaitRestore(ctx, "active knows standby", func(ctx context.Context) error {
+		resp, err := active.operator.ListClusters(ctx, &op.ListClustersRequest{})
+		if err != nil {
+			return err
+		}
+		if len(resp.GetClusters()) != 2 {
+			return fmt.Errorf("unexpected clusters: %v", resp)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	name := "restore-" + uuid.NewString()
 	if err := awaitRestore(ctx, "Go registered replicated namespace", func(ctx context.Context) error {
 		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
@@ -209,6 +222,22 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
+	// Require actual execution refresh and nonzero final stats, not only the record.
+	if _, _, err := workflowSmoke(ctx, active.workflow, name); err != nil {
+		return fmt.Errorf("populate restore namespace: %w", err)
+	}
+	if err := awaitRestore(ctx, "workflow visible before restore", func(ctx context.Context) error {
+		count, err := active.workflow.CountWorkflowExecutions(ctx, &wf.CountWorkflowExecutionsRequest{Namespace: name})
+		if err != nil {
+			return err
+		}
+		if count.Count != 1 {
+			return fmt.Errorf("expected one execution, got %d", count.Count)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
 	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("soft delete: %w", err)
 	}
@@ -217,6 +246,9 @@ func globalRestore() (err error) {
 	}
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
+	}
+	if err := compareFailover(ctx, active, standby); err != nil {
+		return fmt.Errorf("Go failover: %w", err)
 	}
 	var want *op.DescribeNamespaceRestoreResponse
 	var previousRun string
@@ -228,6 +260,9 @@ func globalRestore() (err error) {
 			}
 			if progress.State != enumspb.NAMESPACE_RESTORE_STATE_COMPLETED || progress.RunId == "" || progress.RunId == previousRun || progress.HostCluster != active.name {
 				return fmt.Errorf("missing host progress: %v", progress)
+			}
+			if progress.TotalExecutionCount != 1 || progress.ProcessedExecutionCount != 1 {
+				return fmt.Errorf("expected one refreshed execution: %v", progress)
 			}
 			if want == nil {
 				want = progress
@@ -285,12 +320,60 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
+	if err := compareFailover(ctx, active, standby); err != nil {
+		return err
+	}
 	for _, c := range []*restoreCluster{active, standby} {
 		if err := c.swap(ctx, os.Getenv("GO_SERVER"), "go-return"); err != nil {
 			return err
 		}
 		if err := check(c); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// Promotion starts in the active cell at version 1. Failover to the peer
+// advances to 2 and switching back uses the next increment (11).
+func compareFailover(ctx context.Context, active, standby *restoreCluster) error {
+	name := "promote-" + uuid.NewString()
+	if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+		Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+	}); err != nil {
+		return err
+	}
+	_, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
+		Namespace: name, PromoteNamespace: true, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{
+			Clusters: []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
+	for i, version := range []int64{1, 2, 11} {
+		target := []*restoreCluster{active, standby, active}[i]
+		if i > 0 {
+			if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{
+				Namespace: name, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: target.name},
+			}); err != nil {
+				return fmt.Errorf("failover to %s: %w", target.name, err)
+			}
+		}
+		for _, c := range []*restoreCluster{active, standby} {
+			if err := awaitRestore(ctx, fmt.Sprintf("%s saw failover version %d", c.name, version), func(ctx context.Context) error {
+				ns, err := c.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil {
+					return err
+				}
+				if !ns.IsGlobalNamespace || ns.FailoverVersion != version || ns.GetReplicationConfig().GetActiveClusterName() != target.name ||
+					len(ns.FailoverHistory) != i+1 || ns.FailoverHistory[i].FailoverVersion != version {
+					return fmt.Errorf("unexpected failover state %v", ns)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
