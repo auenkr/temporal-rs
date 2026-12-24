@@ -35,7 +35,11 @@ where
     async fn create_engine(&self, shard: Arc<dyn ShardContext>) -> Arc<dyn Engine> {
         let api = (self.workflows)(&shard);
         let queues = self.queues.create_engine(shard).await;
-        Arc::new(WorkflowEngine { queues, api, replication_max: Default::default() })
+        Arc::new(WorkflowEngine {
+            queues,
+            api,
+            replication_max: Default::default(),
+        })
     }
 }
 
@@ -47,7 +51,10 @@ impl Engine for WorkflowEngine {
 
     fn notify_new_tasks(&self, tasks: &TaskMap) {
         if let Some(batch) = tasks.get(&crate::tasks::Category::REPLICATION) {
-            let mut max = self.replication_max.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut max = self
+                .replication_max
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for task in batch.iter().filter(|task| task.task_id > 0) {
                 let (id, time) = max.get_or_insert((task.task_id, task.visibility_time));
                 *id = (*id).max(task.task_id);
@@ -58,7 +65,10 @@ impl Engine for WorkflowEngine {
     }
 
     fn max_replication_task(&self) -> Option<(i64, crate::time::Time)> {
-        *self.replication_max.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .replication_max
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     async fn stop(&self) {

@@ -43,7 +43,9 @@ impl HistoryHandler {
                 shard.replication_status(&input.remote_clusters);
             let engine = shard.engine().await?;
             let now = shard.services().time_source.now();
-            let (max_id, max_time) = engine.max_replication_task().unwrap_or_else(|| (end(shard.as_ref()) - 1, now));
+            let (max_id, max_time) = engine
+                .max_replication_task()
+                .unwrap_or_else(|| (end(shard.as_ref()) - 1, now));
             shards.push(ShardReplicationStatus {
                 shard_id: id,
                 max_replication_task_id: max_id,
@@ -202,9 +204,9 @@ impl Sender {
         let prior = reader_position(self.shard.as_ref(), self.reader)?;
         validate_ack(self.acked.max(prior.unwrap_or(self.acked)), self.cursor, id)?;
         // Repeated acknowledgements allow the shard to flush throttled updates.
-            self.shard
-                .update_replication_queue_reader_state(self.reader, checkpoint(id))
-                .await?;
+        self.shard
+            .update_replication_queue_reader_state(self.reader, checkpoint(id))
+            .await?;
         self.shard.update_remote_reader_info(
             self.reader,
             id - 1,
