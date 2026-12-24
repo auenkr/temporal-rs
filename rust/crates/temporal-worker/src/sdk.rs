@@ -13,7 +13,10 @@ use temporal_worker_versioning::{Version, version};
 use temporalio_client::Client;
 use temporalio_common::data_converters::RawValue;
 use temporalio_macros::activities;
-use temporalio_sdk::{Runtime, Worker, WorkerOptions, activities::{ActivityContext, ActivityError}};
+use temporalio_sdk::{
+    Runtime, Worker, WorkerOptions,
+    activities::{ActivityContext, ActivityError},
+};
 
 struct VersionActivities {
     client: Client,
@@ -24,9 +27,15 @@ fn decode_version(input: RawValue) -> anyhow::Result<Version> {
         anyhow::bail!("expected one deployment version");
     };
     let encoding = payload.metadata.get(ENCODING).context("missing encoding")?;
-    ensure!(encoding.as_slice() == encoding::PROTO.as_bytes(), "expected binary protobuf");
+    ensure!(
+        encoding.as_slice() == encoding::PROTO.as_bytes(),
+        "expected binary protobuf"
+    );
     if let Some(name) = payload.metadata.get(MESSAGE_TYPE) {
-        ensure!(name.as_slice() == Version::full_name().as_bytes(), "unexpected message type");
+        ensure!(
+            name.as_slice() == Version::full_name().as_bytes(),
+            "unexpected message type"
+        );
     }
     Ok(Version::decode(payload.data.as_slice())?)
 }
@@ -43,8 +52,13 @@ fn drainage_result(count: i64) -> RawValue {
     };
     let mut result = RawValue::empty();
     let payload = &mut result.payloads[0];
-    payload.metadata.insert(ENCODING.into(), encoding::PROTO.as_bytes().to_vec());
-    payload.metadata.insert(MESSAGE_TYPE.into(), VersionDrainageInfo::full_name().into_bytes());
+    payload
+        .metadata
+        .insert(ENCODING.into(), encoding::PROTO.as_bytes().to_vec());
+    payload.metadata.insert(
+        MESSAGE_TYPE.into(),
+        VersionDrainageInfo::full_name().into_bytes(),
+    );
     payload.data = info.encode_to_vec();
     result
 }
@@ -63,7 +77,10 @@ impl VersionActivities {
             "TemporalWorkerDeploymentVersion = '{}' AND TemporalWorkflowVersioningBehavior = 'Pinned' AND ExecutionStatus = 'Running'",
             id.replace('\'', "''")
         );
-        let response = self.client.count_workflows(query, Default::default()).await
+        let response = self
+            .client
+            .count_workflows(query, Default::default())
+            .await
             .context("count pinned workflow executions")?;
         Ok(drainage_result(response.count))
     }
@@ -71,9 +88,14 @@ impl VersionActivities {
 
 /// Use a namespace-bound SDK client. The SDK derives activity-only polling from registration.
 pub fn drainage_worker(runtime: &Runtime, client: Client, queue: &str) -> anyhow::Result<Worker> {
-    ensure!(!queue.starts_with("temporal-sys-") && !queue.is_empty(), "use an isolated queue");
+    ensure!(
+        !queue.starts_with("temporal-sys-") && !queue.is_empty(),
+        "use an isolated queue"
+    );
     let options = WorkerOptions::new(queue)
-        .register_activities(VersionActivities { client: client.clone() })
+        .register_activities(VersionActivities {
+            client: client.clone(),
+        })
         .build();
     Ok(Worker::new(runtime, client, options)?)
 }
@@ -84,10 +106,16 @@ mod tests {
 
     #[test]
     fn drainage_payload_reports_only_the_check_time() {
-        for (count, expected) in [(0, VersionDrainageStatus::Drained), (2, VersionDrainageStatus::Draining)] {
+        for (count, expected) in [
+            (0, VersionDrainageStatus::Drained),
+            (2, VersionDrainageStatus::Draining),
+        ] {
             let result = drainage_result(count);
             let payload = &result.payloads[0];
-            assert_eq!(payload.metadata[MESSAGE_TYPE], VersionDrainageInfo::full_name().as_bytes());
+            assert_eq!(
+                payload.metadata[MESSAGE_TYPE],
+                VersionDrainageInfo::full_name().as_bytes()
+            );
             let info = VersionDrainageInfo::decode(payload.data.as_slice()).unwrap();
             assert_eq!(info.status, expected as i32);
             assert!(info.last_checked_time.is_some());
