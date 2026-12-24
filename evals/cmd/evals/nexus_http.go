@@ -68,9 +68,10 @@ func nexusHTTP(ctx context.Context, ns string) ([]nexusHTTPResult, error) {
 	return results, nil
 }
 
-// Prepare both runs before the swap. Only the incoming HTTP completion
+// Prepare each pair of runs before the swap. Only the incoming HTTP completion
 // changes implementation, and both writes are verified through History.
 type httpCompletion struct {
+	state string
 	run   client.WorkflowRun
 	token string
 }
@@ -82,12 +83,12 @@ func prepareHTTPCompletions(ctx context.Context, ns string) ([]httpCompletion, e
 	}
 	defer c.Close()
 	var pending []httpCompletion
-	for range 2 {
+	for _, state := range []string{"succeeded", "succeeded", "failed", "failed", "canceled", "canceled"} {
 		run, token, _, err := scenarios.StartNexusCompletion(ctx, c, ns, false)
 		if err != nil {
 			return nil, err
 		}
-		pending = append(pending, httpCompletion{run, token})
+		pending = append(pending, httpCompletion{state, run, token})
 		// The endpoint table is also used by the exact Operator list comparison.
 		op := c.OperatorService()
 		list, err := op.ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{Name: "completion-" + run.GetID()})
@@ -102,17 +103,35 @@ func prepareHTTPCompletions(ctx context.Context, ns string) ([]httpCompletion, e
 	return pending, nil
 }
 
+func completeHTTPBatch(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, pending []httpCompletion, offset int) ([]nexusHTTPResult, error) {
+	var all []nexusHTTPResult
+	for i := offset; i < len(pending); i += 2 {
+		results, err := pending[i].complete(ctx, wf, ns, (pending[i].state == "failed") == (offset == 1))
+		if err != nil {
+			return nil, fmt.Errorf("%s callback: %w", pending[i].state, err)
+		}
+		all = append(all, results...)
+	}
+	return all, nil
+}
+
 func (c httpCompletion) complete(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, scoped bool) ([]nexusHTTPResult, error) {
 	path := "/nexus/callback"
 	if scoped {
 		path = "/namespaces/" + ns + path
 	}
 	var results []nexusHTTPResult
-	for _, trial := range []struct{ path, content, body string }{
+	result := `"delivered"`
+	if c.state == "failed" {
+		result = `{"message":"operation failed"}`
+	} else if c.state == "canceled" {
+		result = `{"message":"wrapper","metadata":{"type":"nexus.OperationError","unwrap-error":"true"},"details":{"state":"canceled"},"cause":{"message":"operation canceled"}}`
+	}
+	for index, trial := range []struct{ path, content, body string }{
 		{"/namespaces/wrong/nexus/callback", "application/json", "null"},
 		{path, "application/x-temporal-payload", "bad"},
-		{path, "application/json", `"delivered"`},
-		{path, "application/json", `"delivered"`},
+		{path, "application/json", result},
+		{path, "application/json", result},
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243"+trial.path, strings.NewReader(trial.body))
 		if err != nil {
@@ -120,6 +139,9 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 		}
 		req.Header.Set("Content-Type", trial.content)
 		req.Header.Set("Nexus-Operation-State", "succeeded")
+		if index >= 2 {
+			req.Header.Set("Nexus-Operation-State", c.state)
+		}
 		req.Header.Set("Nexus-Operation-Token", "async-token")
 		req.Header.Set("Temporal-Callback-Token", c.token)
 		resp, err := http.DefaultClient.Do(req)
@@ -134,7 +156,7 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 		fmt.Printf("Nexus callback %s %d %q\n", trial.path, resp.StatusCode, body)
 		results = append(results, nexusHTTPResult{Status: resp.StatusCode, Type: resp.Header.Get("Content-Type"), Retry: resp.Header.Get("Nexus-Request-Retryable"), Body: string(body)})
 	}
-	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status/100 != 2 {
+	if results[0].Status != 400 || results[1].Status != 400 || results[2].Status != 200 || results[3].Status != 404 {
 		return nil, fmt.Errorf("Nexus callback statuses %+v", results)
 	}
 	history, err := wf.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
@@ -145,10 +167,23 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 	}
 	count := 0
 	for _, event := range history.GetHistory().GetEvents() {
+		if attrs := event.GetNexusOperationFailedEventAttributes(); attrs != nil {
+			count++
+			if c.state != "failed" || attrs.Failure.GetCause().GetMessage() != "operation failed" {
+				return nil, fmt.Errorf("unexpected failure: %v", attrs)
+			}
+		}
+		if attrs := event.GetNexusOperationCanceledEventAttributes(); attrs != nil {
+			count++
+			cause := attrs.Failure.GetCause()
+			if c.state != "canceled" || cause.GetMessage() != "operation canceled" || cause.GetCanceledFailureInfo() == nil {
+				return nil, fmt.Errorf("unexpected cancellation: %v", attrs)
+			}
+		}
 		if attrs := event.GetNexusOperationCompletedEventAttributes(); attrs != nil {
 			count++
 			want := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(`"delivered"`)}
-			if !proto.Equal(attrs.Result, want) {
+			if c.state != "succeeded" || !proto.Equal(attrs.Result, want) {
 				return nil, fmt.Errorf("unexpected HTTP completion payload %v", attrs.Result)
 			}
 		}

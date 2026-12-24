@@ -130,7 +130,7 @@ func namespaceSmoke() (err error) {
 				if err != nil {
 					return fmt.Errorf("prepare HTTP callback: %w", err)
 				}
-				goCompletion, err = pending[0].complete(ctx, client, deploymentName, true)
+				goCompletion, err = completeHTTPBatch(ctx, client, deploymentName, pending, 0)
 				if err != nil {
 					return err
 				}
@@ -153,7 +153,7 @@ func namespaceSmoke() (err error) {
 						return fmt.Errorf("Nexus HTTP case %d Go %+v Rust %+v", index, goNexus[index], result)
 					}
 				}
-				completion, err := pending[1].complete(ctx, client, deploymentName, false)
+				completion, err := completeHTTPBatch(ctx, client, deploymentName, pending, 1)
 				if err != nil {
 					return err
 				}

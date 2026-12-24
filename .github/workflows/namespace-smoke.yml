@@ -11,6 +11,9 @@ on:
     paths:
       - .github/workflows/namespace-smoke.yml
       - evals/cmd/evals/namespace.go
+      - evals/cmd/evals/nexus_http.go
+      - evals/cmd/evals/nexus_dispatch.go
+      - evals/internal/scenarios/nexus_completion_fixture.go
       - evals/internal/cluster/authority.go
       - rust/vendor/h2/**
       - evals/scripts/verify-h2.sh
