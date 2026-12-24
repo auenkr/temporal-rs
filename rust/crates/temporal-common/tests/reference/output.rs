@@ -193,22 +193,26 @@ pub fn prometheus(input: &Json) -> Json {
 }
 
 /// Prometheus sorts the series of a metric by the values of their labels only. The order of
-/// `m{a="x"}` and `m{b="x"}` is random in Go, so this sorts such neighbors by their names, too.
+/// `m{a="x"}` and `m{b="x"}` is random in Go, so this sorts such neighbors by their names, too, and
+/// series with the same names by their numbers. (Tags such as `a-b` and `a_b` give the same name.)
 pub fn order_ties(out: &mut Json) {
     let label = Regex::new(r#"\w+="((?:[^"\\]|\\.)*)""#).unwrap();
     let bound = Regex::new(r#",?le="[^"]*"\}"#).unwrap();
     // The labels, their values and the lines of each series. Comments are series of their own.
     let mut series: Vec<(String, Vec<String>, String)> = Vec::new();
     for line in out[2].as_str().unwrap().split_inclusive('\n') {
-        let labels = match line.find('{') {
+        let (name, labels) = match line.find('{') {
             Some(start) if !line.starts_with('#') => {
                 let end = line.rfind('}').unwrap();
-                bound.replace(&line[start..=end], "}").into_owned()
+                let labels = bound.replace(&line[start..=end], "}").into_owned();
+                (&line[..=end], labels)
             }
-            _ => String::new(),
+            _ => (line, String::new()),
         };
+        // A name that comes again starts another series.
+        let is_new = |lines: &str| !lines.split_inclusive('\n').any(|l| l.starts_with(name));
         match series.last_mut() {
-            Some((last, _, lines)) if *last == labels => lines.push_str(line),
+            Some((last, _, lines)) if *last == labels && is_new(lines) => lines.push_str(line),
             _ => {
                 let values = label.captures_iter(&labels).map(|c| c[1].to_owned());
                 series.push((labels.clone(), values.collect(), line.to_owned()));
