@@ -228,7 +228,11 @@ impl LocalTask {
         let cancel = self.cancel.child_token();
         let left = (deadline - started_time).to_std().unwrap_or_default();
         let deadline = tokio::time::Instant::now() + left;
-        let context = ActivityContext { info, cancel: cancel.clone(), heartbeat: None };
+        let context = ActivityContext {
+            info,
+            cancel: cancel.clone(),
+            heartbeat: None,
+        };
         // A task of its own, so that a panic does not reach the workflow, and so that an activity
         // that ignores its cancellation does not hold up the workflow.
         let run = tokio::spawn(activity(context, self.input.clone()));
