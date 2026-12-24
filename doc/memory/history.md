@@ -502,3 +502,8 @@ TestRustUnknownFields. It runs in the persistence matrix on SQLite, PostgreSQL
 and MySQL. The test shard only supplies a local clock and cluster identity.
 The signal request advances LastRunningClock even without a history batch.
 The fixture reserves one clock ID in the shard range and rejects emitted tasks or events.
+
+In the shard fake, a failed conditional update goes through the execution
+manager's trim_history_node path. Its read_history_branch needs an empty
+page when no history nodes were stored. An unimplemented read panics in
+the detached write and hides the original condition failure.
