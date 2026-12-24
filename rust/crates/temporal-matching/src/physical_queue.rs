@@ -118,8 +118,8 @@ pub struct PartitionStats {
 impl PartitionStats {
     pub fn capture(default_queue: &PhysicalQueue) -> Result<Self> {
         let unversioned = default_queue.stats_by_priority(true);
-        let versions =
-            default_queue.deployment_data(|data| deployment_data::VersioningInfo::new(Some(data)))?;
+        let versions = default_queue
+            .deployment_data(|data| deployment_data::VersioningInfo::new(Some(data)))?;
         Ok(Self {
             unversioned,
             versions,
