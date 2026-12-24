@@ -40,6 +40,7 @@ type Scenario struct {
 }
 
 var All = []Scenario{
+	{Name: "workflow_complete", Run: workflowComplete},
 	{Name: "namespace_registration", Run: namespaceRegistration},
 	{Name: "workflow_activity", Run: workflowActivity},
 	{Name: "signal", Run: signal},
@@ -188,7 +189,20 @@ func workflowActivity(ctx context.Context, e *Env) error {
 	if err := wantResult(ctx, run, "hello"); err != nil {
 		return err
 	}
-	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1)
+	for _, check := range []struct {
+		kind  enumspb.EventType
+		count int
+	}{
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, 1},
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, 1},
+		{enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1},
+		{enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, 2},
+	} {
+		if err := e.wantEvents(ctx, run, check.kind, check.count); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func signal(ctx context.Context, e *Env) error {
@@ -565,4 +579,42 @@ func eventually(ctx context.Context, timeout time.Duration, f func() error) erro
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+func workflowComplete(ctx context.Context, env *Env) error {
+	input := uuid.NewString()
+	run, err := env.start(ctx, completeWorkflow, input)
+	if err != nil {
+		return err
+	}
+	var result string
+	if err := run.Get(ctx, &result); err != nil {
+		return err
+	}
+	if err := equal("workflow result", result, "completed:"+input); err != nil {
+		return err
+	}
+	events := env.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for i, want := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+	} {
+		if !events.HasNext() {
+			return fmt.Errorf("missing event %d (%v)", i+1, want)
+		}
+		event, err := events.Next()
+		if err != nil {
+			return err
+		}
+		if event.GetEventId() != int64(i+1) || event.GetEventType() != want {
+			return fmt.Errorf("expected event %d (%v), got %d (%v)", i+1, want, event.GetEventId(), event.GetEventType())
+		}
+	}
+	if events.HasNext() {
+		return fmt.Errorf("unexpected events after completion")
+	}
+	return nil
 }

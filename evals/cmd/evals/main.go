@@ -152,6 +152,13 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	for _, scenario := range scenarios.All {
+		focus := os.Getenv("EVALS_SCENARIO")
+		if focus == "matching_tasks" && scenario.Name != "workflow_complete" && scenario.Name != "workflow_activity" {
+			continue
+		}
+		if (focus == "workflow_complete" || focus == "workflow_activity") && scenario.Name != focus {
+			continue
+		}
 		n := iterations
 		if scenario.Once {
 			n = 1
