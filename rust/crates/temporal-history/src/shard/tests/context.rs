@@ -1467,10 +1467,15 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
         services.engine_factory = Arc::new(WorkflowEngineFactory {
             queues: services.engine_factory.clone(),
             workflows: |shard: &Arc<dyn ShardContext>| {
-                WorkflowApi::new(shard, Cache::new(shard.shard_id(), 8, Duration::HOUR), |_| Default::default())
+                WorkflowApi::new(
+                    shard,
+                    Cache::new(shard.shard_id(), 8, Duration::HOUR),
+                    |_| Default::default(),
+                )
             },
         });
-    }).await;
+    })
+    .await;
     let shard = host.shard().await;
     let engine = shard.engine().await.unwrap();
     let api = engine.workflows().unwrap();
@@ -1479,7 +1484,10 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
     clock.clock += 1;
     let mut request = IsWorkflowTaskValidRequest {
         namespace_id: run.namespace_id,
-        execution: Some(WorkflowExecution { workflow_id: run.workflow_id, run_id: run.run_id }),
+        execution: Some(WorkflowExecution {
+            workflow_id: run.workflow_id,
+            run_id: run.run_id,
+        }),
         clock: Some(clock),
         scheduled_event_id: 5,
         stamp: 0,
@@ -1491,8 +1499,14 @@ async fn workflow_engine_checks_future_tokens_before_loading_a_run() {
     clock.cluster_id += 1;
     request.clock = Some(clock);
     let result = api.is_workflow_task_valid(request).await;
-    assert!(matches!(result, Err(Error::Persistence(PersistenceError::NotFound(_)))));
+    assert!(matches!(
+        result,
+        Err(Error::Persistence(PersistenceError::NotFound(_)))
+    ));
     assert_eq!(host.store.count("assert_shard_ownership"), 1);
-    shard.add_tasks(add_request([transfer_task()])).await.unwrap();
+    shard
+        .add_tasks(add_request([transfer_task()]))
+        .await
+        .unwrap();
     assert_eq!(host.engines.last().take().len(), 1);
 }

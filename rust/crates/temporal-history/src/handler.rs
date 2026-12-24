@@ -59,7 +59,10 @@ pub struct HistoryHandler {
 
 impl HistoryHandler {
     async fn engine(&self, namespace: &str, workflow: &str) -> Result<Arc<dyn Engine>> {
-        self.controller.shard_of_workflow(namespace, workflow)?.engine().await
+        self.controller
+            .shard_of_workflow(namespace, workflow)?
+            .engine()
+            .await
     }
 
     fn status(&self, error: Error) -> Status {
@@ -67,10 +70,17 @@ impl HistoryHandler {
         match error {
             Error::Service(e) => e.into(),
             Error::Persistence(P::ShardOwnershipLost { shard_id, .. }) => {
-                let owner = if shard_id > 0 { (self.owner)(shard_id) } else { None };
-                ServiceError::shard_ownership_lost(&owner.unwrap_or_default(), &self.current_host).into()
+                let owner = if shard_id > 0 {
+                    (self.owner)(shard_id)
+                } else {
+                    None
+                };
+                ServiceError::shard_ownership_lost(&owner.unwrap_or_default(), &self.current_host)
+                    .into()
             }
-            Error::Persistence(P::AppendHistoryTimeout(msg) | P::WorkflowConditionFailed { msg, .. }) => Status::unavailable(msg),
+            Error::Persistence(
+                P::AppendHistoryTimeout(msg) | P::WorkflowConditionFailed { msg, .. },
+            ) => Status::unavailable(msg),
             Error::Persistence(P::CurrentWorkflowConditionFailed(e)) => Status::unavailable(e.msg),
             Error::Persistence(P::TransactionSizeLimit(msg)) => Status::invalid_argument(msg),
             Error::Persistence(P::Timeout(msg)) => Status::deadline_exceeded(msg),
