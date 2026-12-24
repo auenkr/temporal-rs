@@ -248,8 +248,14 @@ impl WorkflowApi {
         if let Some(mut lease) = current.take() {
             let state = lease.state().expect("loaded");
             let record = current_record(state);
-            match self.resolve_duplicate(shard.now(), name, workflow_id, &record, reuse, conflict)?
-            {
+            match self.resolve_duplicate(
+                shard.now(),
+                name,
+                workflow_id,
+                &record,
+                reuse,
+                conflict,
+            )? {
                 Duplicate::Terminate => {
                     self.replace_run(shard, lease, next).await?;
                     return Ok(Outcome::new_run(run_id));

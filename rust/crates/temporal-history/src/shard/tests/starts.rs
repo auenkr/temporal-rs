@@ -4,8 +4,8 @@ use temporal_proto::temporal::api::command::v1::CompleteWorkflowExecutionCommand
 use temporal_proto::temporal::api::command::v1::command::Attributes;
 use temporal_proto::temporal::api::common::v1::WorkflowType;
 use temporal_proto::temporal::api::enums::v1::{
-    CommandType, EventType, WorkflowExecutionStatus as Status, WorkflowIdConflictPolicy as Conflict,
-    WorkflowIdReusePolicy as Reuse,
+    CommandType, EventType, WorkflowExecutionStatus as Status,
+    WorkflowIdConflictPolicy as Conflict, WorkflowIdReusePolicy as Reuse,
 };
 use temporal_proto::temporal::api::history::v1::history_event::Attributes as EventAttributes;
 use temporal_proto::temporal::api::workflow::v1::OnConflictOptions;

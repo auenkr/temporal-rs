@@ -190,7 +190,11 @@ impl Run {
         .await
     }
 
-    pub(super) async fn commands(&self, token: &Token, commands: Vec<Command>) -> Result<(), Error> {
+    pub(super) async fn commands(
+        &self,
+        token: &Token,
+        commands: Vec<Command>,
+    ) -> Result<(), Error> {
         let request = frontend::RespondWorkflowTaskCompletedRequest {
             commands,
             ..Default::default()

@@ -199,7 +199,8 @@ impl Rows {
 
     fn set_current(&mut self, new: &types::WorkflowSnapshot) {
         self.buffered_events.clear();
-        self.previous_runs.extend(self.snapshot.replace(new.clone()));
+        self.previous_runs
+            .extend(self.snapshot.replace(new.clone()));
     }
 
     fn check_range(&self, shard_id: i32, range_id: i64) -> StoreResult<()> {

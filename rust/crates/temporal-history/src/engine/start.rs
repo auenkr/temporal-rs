@@ -37,10 +37,11 @@ pub(super) enum Duplicate {
 }
 
 fn event_link(namespace: &str, workflow_id: &str, run_id: &str) -> Link {
-    let reference = link::workflow_event::Reference::EventRef(link::workflow_event::EventReference {
-        event_id: 1,
-        event_type: EventType::WorkflowExecutionStarted as i32,
-    });
+    let reference =
+        link::workflow_event::Reference::EventRef(link::workflow_event::EventReference {
+            event_id: 1,
+            event_type: EventType::WorkflowExecutionStarted as i32,
+        });
     workflow_link(namespace, workflow_id, run_id, reference)
 }
 
@@ -320,7 +321,11 @@ impl WorkflowApi {
             false,
             Vec::new(),
         )?;
-        check_version(shard.as_ref(), next.namespace(), state.last_write_version()?)?;
+        check_version(
+            shard.as_ref(),
+            next.namespace(),
+            state.last_write_version()?,
+        )?;
         let mut lease = lease
             .persist(
                 shard.as_ref(),
