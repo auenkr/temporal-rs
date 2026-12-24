@@ -95,7 +95,6 @@ impl Registration<'_> {
                     run_id: String::new(),
                 }),
             }),
-            ..Default::default()
         }
     }
 
@@ -175,6 +174,7 @@ impl Registration<'_> {
                     args: Some(input(&args)),
                     ..Default::default()
                 }),
+                ..Default::default()
             }),
             wait_policy: Some(WaitPolicy {
                 lifecycle_stage: UpdateWorkflowExecutionLifecycleStage::Completed as i32,

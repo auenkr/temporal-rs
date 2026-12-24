@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	history "go.temporal.io/server/api/historyservice/v1"
@@ -44,7 +46,10 @@ func (h *registrationHistory) ExecuteMultiOperation(_ context.Context, req *hist
 	}
 	update := &history.ExecuteMultiOperationResponse_Response_UpdateWorkflow{
 		UpdateWorkflow: &history.UpdateWorkflowExecutionResponse{
-			Response: &workflowservice.UpdateWorkflowExecutionResponse{Stage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+			Response: &workflowservice.UpdateWorkflowExecutionResponse{
+				Stage:   enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+				Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: &commonpb.Payloads{}}},
+			},
 		},
 	}
 	return &history.ExecuteMultiOperationResponse{
