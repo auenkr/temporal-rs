@@ -93,10 +93,12 @@ func namespaceSmoke() (err error) {
 				*id = info.GetId()
 			}
 			if i == 0 {
-				return targets.start(ctx,conn,client,goName)
+				return targets.start(ctx, conn, client, goName)
 			}
 			if i == 1 {
-				if err := targets.check(ctx,client,goName); err != nil {return err}
+				if err := targets.check(ctx, client, goName); err != nil {
+					return err
+				}
 				execution, rustHistory, err = workflowSmoke(ctx, client, rustName)
 				if err != nil {
 					return err

@@ -99,12 +99,20 @@ use temporal_proto::temporal::server::chasm::lib::{
 
 /// History and its shard-routed standalone execution services.
 pub trait HistoryClient:
-    HistoryService + ActivityService + NexusOperationService + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse> + Close
+    HistoryService
+    + ActivityService
+    + NexusOperationService
+    + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
+    + Close
 {
 }
 
 impl<T> HistoryClient for T where
-    T: HistoryService + ActivityService + NexusOperationService + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse> + Close
+    T: HistoryService
+        + ActivityService
+        + NexusOperationService
+        + ReplicationStreams<HistoryStreamRequest, HistoryStreamResponse>
+        + Close
 {
 }
 

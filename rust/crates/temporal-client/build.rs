@@ -15,8 +15,14 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// The prefix of operation names in metrics, and the service.
 const SERVICES: [(&str, &str); 7] = [
-    ("ActivityClient","temporal.server.chasm.lib.activity.proto.v1.ActivityService"),
-    ("NexusOperationClient","temporal.server.chasm.lib.nexusoperation.proto.v1.NexusOperationService"),
+    (
+        "ActivityClient",
+        "temporal.server.chasm.lib.activity.proto.v1.ActivityService",
+    ),
+    (
+        "NexusOperationClient",
+        "temporal.server.chasm.lib.nexusoperation.proto.v1.NexusOperationService",
+    ),
     (
         "HistoryClient",
         "temporal.server.api.historyservice.v1.HistoryService",
@@ -110,8 +116,18 @@ fn main() -> Result<()> {
         let methods: Vec<_> = service
             .methods()
             .filter(|method| match prefix {
-                "ActivityClient" => matches!(method.name(),"RequestCancelActivityExecution" | "TerminateActivityExecution" | "DeleteActivityExecution"),
-                "NexusOperationClient" => matches!(method.name(),"RequestCancelNexusOperation" | "TerminateNexusOperation" | "DeleteNexusOperation"),
+                "ActivityClient" => matches!(
+                    method.name(),
+                    "RequestCancelActivityExecution"
+                        | "TerminateActivityExecution"
+                        | "DeleteActivityExecution"
+                ),
+                "NexusOperationClient" => matches!(
+                    method.name(),
+                    "RequestCancelNexusOperation"
+                        | "TerminateNexusOperation"
+                        | "DeleteNexusOperation"
+                ),
                 _ => true,
             })
             .map(|method| Method::new(method, prefix, &path))
@@ -127,11 +143,18 @@ fn main() -> Result<()> {
             }
             Ok(match prefix {
                 "ActivityClient" | "NexusOperationClient" => {
-                    let field = if prefix == "ActivityClient" { "activity_id" } else { "operation_id" };
-                    format!(r#"let m = request.get_ref();
+                    let field = if prefix == "ActivityClient" {
+                        "activity_id"
+                    } else {
+                        "operation_id"
+                    };
+                    format!(
+                        r#"let m = request.get_ref();
                     let id = m.frontend_request.as_ref().map(|r| r.{field}.as_str()).unwrap_or_default();
                     let shard = self.workflow_shard(&m.namespace_id,id);
-                    self.unary("{}",shard,request,Limit::Default).await"#,method.path)
+                    self.unary("{}",shard,request,Limit::Default).await"#,
+                        method.path
+                    )
                 }
                 "HistoryClient" => history(method, &routing)
                     .map_err(|error| format!("{}: {error}", method.name))?,
