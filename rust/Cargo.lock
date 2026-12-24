@@ -2969,6 +2969,7 @@ dependencies = [
  "temporal-namespace",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
 ]
 
@@ -3025,6 +3026,7 @@ dependencies = [
  "temporal-namespace-store",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-searchattribute",
  "tokio",
 ]
 

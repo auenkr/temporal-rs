@@ -288,7 +288,10 @@ mod tests {
         let store = SearchAttributes(factory.cluster_metadata_manager().unwrap());
         let operator = CallerInfo::system(caller_type::OPERATOR);
         let missing = in_request(store.current_cluster_metadata(&operator)).await;
-        assert!(matches!(missing.unwrap_err().kind(), ErrorKind::NotFound(_)));
+        assert!(matches!(
+            missing.unwrap_err().kind(),
+            ErrorKind::NotFound(_)
+        ));
 
         let first = VersionedClusterMetadata {
             metadata: ClusterMetadata {
@@ -307,10 +310,20 @@ mod tests {
         assert_eq!(*stale.unwrap_err().kind(), ErrorKind::Unavailable);
         // A change that is not allowed.
         current.metadata.history_shard_count = 4;
-        assert!(store.save_cluster_metadata(&operator, current.clone()).await.unwrap());
+        assert!(
+            store
+                .save_cluster_metadata(&operator, current.clone())
+                .await
+                .unwrap()
+        );
         current.metadata.history_shard_count = 8;
         current.version = 2;
-        assert!(!store.save_cluster_metadata(&operator, current).await.unwrap());
+        assert!(
+            !store
+                .save_cluster_metadata(&operator, current)
+                .await
+                .unwrap()
+        );
         assert!(callers.take().iter().all(|(_, caller)| *caller == operator));
     }
 }
