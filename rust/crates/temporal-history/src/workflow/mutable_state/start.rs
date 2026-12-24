@@ -108,7 +108,17 @@ impl MutableState {
         }
         let event = WorkflowExecutionStartedEventAttributes::of(start_event)?;
         if !event.completion_callbacks.is_empty() {
-            return Err(Error::NotPorted("completion callbacks of a workflow"));
+            if !self.settings.chasm_callbacks
+                || !self.settings.chasm_workflow_root_on_start
+                || !self.chasm_nodes.is_empty()
+            {
+                return Err(Error::NotPorted("legacy callback registration"));
+            }
+            self.start_callbacks = Some(super::chasm::StartCallbacks::new(
+                request_id,
+                start_event.event_time,
+                &event.completion_callbacks,
+            )?);
         }
         let propagation = event.time_skipping_state_propagation.as_ref();
         let skipped = propagation.and_then(|p| p.initial_skipped_duration.as_ref());
