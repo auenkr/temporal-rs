@@ -61,8 +61,8 @@ impl HistoryHandler {
         .await
         .map_err(|error| match error {
             // The engine already retried against the current run after a reset.
-            Error::Stale(StalenessError::StaleReference(_)) => {
-                Status::not_found("operation not found")
+            Error::Stale(stale @ StalenessError::StaleReference(_)) => {
+                Status::not_found(stale.to_string())
             }
             other => self.status(other),
         })?;
