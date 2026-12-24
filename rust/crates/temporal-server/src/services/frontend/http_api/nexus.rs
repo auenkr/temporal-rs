@@ -277,7 +277,13 @@ impl Call<'_> {
                 .complete_nexus_operation(tonic::Request::new(request)),
         )
         .await
-        .map_err(|status| if status.code()==tonic::Code::NotFound {missing(status.message())} else {downstream_error(status)})?;
+        .map_err(|status| {
+            if status.code() == tonic::Code::NotFound {
+                missing(status.message())
+            } else {
+                downstream_error(status)
+            }
+        })?;
         Ok(StatusCode::OK.into_response())
     }
 
@@ -450,7 +456,11 @@ fn downstream_error(status: Status) -> Error {
     match status.code() {
         tonic::Code::InvalidArgument => bad("bad request"),
         tonic::Code::NotFound => missing("not found"),
-        tonic::Code::Unauthenticated => Error(StatusCode::UNAUTHORIZED,"authentication failed".into(),None),
+        tonic::Code::Unauthenticated => Error(
+            StatusCode::UNAUTHORIZED,
+            "authentication failed".into(),
+            None,
+        ),
         _ => rpc_error(status),
     }
 }
@@ -463,16 +473,18 @@ fn rpc_error(status: Status) -> Error {
         Code::Unauthenticated => Error(StatusCode::UNAUTHORIZED, "unauthorized".into(), None),
         Code::InvalidArgument => bad(status.message()),
         Code::AlreadyExists | Code::FailedPrecondition | Code::OutOfRange => bad("bad request"),
-        Code::Unimplemented => Error(StatusCode::NOT_IMPLEMENTED,"not implemented".into(),None),
-        Code::Cancelled => Error(StatusCode::INTERNAL_SERVER_ERROR,"canceled".into(),None),
+        Code::Unimplemented => Error(StatusCode::NOT_IMPLEMENTED, "not implemented".into(), None),
+        Code::Cancelled => Error(StatusCode::INTERNAL_SERVER_ERROR, "canceled".into(), None),
         Code::Aborted | Code::Unavailable => Error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable".into(),
             None,
         ),
-        Code::DeadlineExceeded => {
-            Error(StatusCode::from_u16(520).unwrap(), "request timeout".into(), None)
-        }
+        Code::DeadlineExceeded => Error(
+            StatusCode::from_u16(520).unwrap(),
+            "request timeout".into(),
+            None,
+        ),
         Code::ResourceExhausted => Error(
             StatusCode::TOO_MANY_REQUESTS,
             "resource exhausted".into(),

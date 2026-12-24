@@ -22,7 +22,12 @@ fn with_links(mut response: Response, links: Vec<nx::Link>) -> Response {
     response
 }
 
-fn worker_error(status: StatusCode, body: NexusFailure, retry: i32, state: Option<&str>) -> Response {
+fn worker_error(
+    status: StatusCode,
+    body: NexusFailure,
+    retry: i32,
+    state: Option<&str>,
+) -> Response {
     let mut response = (
         status,
         [
@@ -74,10 +79,21 @@ fn temporal_failure(mut failure: Failure, depth: u8) -> Result<NexusFailure> {
     let message = std::mem::take(&mut failure.message);
     let stack_trace = std::mem::take(&mut failure.stack_trace);
     let details = protojson::encode(&failure).map_err(|_| internal())?;
-    let cause = failure.cause.map(|c| temporal_failure(*c, depth+1).map(Box::new)).transpose()?;
+    let cause = failure
+        .cause
+        .map(|c| temporal_failure(*c, depth + 1).map(Box::new))
+        .transpose()?;
     Ok(NexusFailure {
-        message, stack_trace, cause,
-        metadata: Some([("type".into(), Some("temporal.api.failure.v1.Failure".into()))].into()),
+        message,
+        stack_trace,
+        cause,
+        metadata: Some(
+            [(
+                "type".into(),
+                Some("temporal.api.failure.v1.Failure".into()),
+            )]
+            .into(),
+        ),
         details: Some(serde_json::from_slice(&details).map_err(|_| internal())?),
     })
 }
@@ -115,7 +131,10 @@ pub(super) fn dispatch_response(
             };
             let body = match failure.cause {
                 Some(cause) => temporal_failure(*cause, 0)?,
-                None => NexusFailure {message:failure.message,..Default::default()},
+                None => NexusFailure {
+                    message: failure.message,
+                    ..Default::default()
+                },
             };
             return Ok(worker_error(
                 handler_status(&info.r#type),
@@ -127,7 +146,7 @@ pub(super) fn dispatch_response(
         Some(Outcome::RequestTimeout(_)) => {
             return Ok(worker_error(
                 handler_status("UPSTREAM_TIMEOUT"),
-                NexusFailure::handler_error("UPSTREAM_TIMEOUT",None,"upstream timeout",None),
+                NexusFailure::handler_error("UPSTREAM_TIMEOUT", None, "upstream timeout", None),
                 0,
                 None,
             ));
