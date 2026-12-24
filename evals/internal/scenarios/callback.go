@@ -283,7 +283,7 @@ func callbackScenario(name, original string, retry bool) Scenario {
 		}); err != nil {
 			return err
 		}
-		fmt.Printf("Go delivered Nexus callback for %s with expected result and persisted success\n", start.RunId)
+		fmt.Printf("Verified Nexus callback for %s with expected result and persisted success\n", start.RunId)
 		if err := env.Cluster.SwapHistory(ctx, original); err != nil {
 			return err
 		}
