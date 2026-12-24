@@ -327,7 +327,7 @@ version workflows with workflow version 2 and the Rust runtime on one isolated
 queue. The example redirects only the start activity's task queue. Production
 requests retain the internal per-namespace queue. The version is created by a
 History start, not a registered application poller. The test changes binary
-metadata, ramps and promotes an unregistered version in synchronous mode,
+metadata, registers a workflow queue and ramps and promotes the version in synchronous mode,
 updates the parent summary, rejects deletion and replays closed runs on both
 sides. A summary signal must preserve the original creation request ID and
 task queue family summary. Routing uses v31 names in the memo and v32 IDs
@@ -348,3 +348,11 @@ Keep the production guard in place. In particular:
   rolling upgrades with default and dedicated activity queues.
 - General polling remains disabled. Full matrix runs use the Go worker.
   The isolated evals cover opt-in Rust service swaps and task queue handoffs.
+
+Both SDK and native workflow activities use the same Matching request conversion.
+Version writes use the version deployment name and include routing and revision
+upserts. Deployment writes use the outer name. Wait for the maximum returned
+user data version of each queue. Synchronous activation sends batches in sorted
+family and task-type order before applying the new routing state. The live eval
+reads the workflow queue user data back from Go Matching after Rust ramps to
+25% and Go promotes to current. It does not exercise production poller discovery.

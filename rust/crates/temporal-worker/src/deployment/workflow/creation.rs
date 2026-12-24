@@ -65,7 +65,7 @@ fn project(summary: &Summary) -> PublicSummary {
         deployment_version: version::external_from_string_v31(&summary.version),
         status: summary.status,
         create_time: summary.create_time,
-        drainage_info: summary.drainage_info.clone(),
+        drainage_info: summary.drainage_info,
         current_since_time: summary.current_since_time,
         ramping_since_time: summary.ramping_since_time,
         routing_update_time: summary.routing_update_time,
@@ -149,15 +149,7 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
         request_id: args.request_id.clone(),
         ..Default::default()
     };
-    let options = ActivityOptions {
-        start_to_close: Duration::from_secs(60),
-        retry_policy: Some(RetryPolicy {
-            initial_interval: Some(to_proto_duration(Duration::from_millis(100))),
-            maximum_attempts: 5,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let options = activity_options(5);
     ctx.execute_activity(options, START, [value::message(&request)])
         .get()
         .await?;
@@ -195,4 +187,16 @@ pub(super) async fn install(ctx: &Context, state: &Shared, name: &str) {
         },
     )
     .await;
+}
+
+pub(super) fn activity_options(maximum_attempts: i32) -> ActivityOptions {
+    ActivityOptions {
+        start_to_close: Duration::from_secs(60),
+        retry_policy: Some(RetryPolicy {
+            initial_interval: Some(to_proto_duration(Duration::from_millis(100))),
+            maximum_attempts,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }

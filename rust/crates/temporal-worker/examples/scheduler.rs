@@ -10,6 +10,10 @@ use std::{
     },
 };
 
+#[path = "support/matching.rs"]
+mod eval_matching;
+use eval_matching::EvalMatching;
+use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_client::MatchingServiceClient;
 use prost::Message;
 use temporal_common::{metrics::Handler, quotas::SimpleRateLimiter};
 use temporal_proto::temporal::{
@@ -126,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         }),
         migration: None,
     };
+    temporal_worker::deployment::workflow::register_matching(&mut registry, Arc::new(EvalMatching(MatchingServiceClient::connect("http://127.0.0.1:7235").await?)), activities.namespace_id.clone());
     temporal_worker::deployment::workflow::register_start(
         &mut registry,
         activities.history.clone(),

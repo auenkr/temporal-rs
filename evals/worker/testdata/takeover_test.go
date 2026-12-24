@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
@@ -98,12 +99,21 @@ func TestScheduleTakeover(t *testing.T) {
 	}
 	defer target.Stop()
 
+	matchingConn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer matchingConn.Close()
+	matching := matchingservice.NewMatchingServiceClient(matchingConn)
+	versions, _ := workerdeployment.DrainageForEval(env.Namespace, namespaceID, cli, matching)
 	activities := scheduler.ActivitiesForEval(env.Namespace, namespaceID, cli.WorkflowService(), historyservice.NewHistoryServiceClient(conn))
 	startGo := func() func() {
 		w := worker.New(cli, queue, worker.Options{Identity: goScheduler})
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
+		w.RegisterActivity(versions.SyncDeploymentVersionUserData)
+		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			if activity.GetInfo(ctx).Attempt == 1 {
 				return nil, errors.New("every first start fails")
@@ -623,6 +633,32 @@ func TestScheduleTakeover(t *testing.T) {
 		if err := update(parent, workerdeployment.DeleteDeployment, nil, nil); err == nil || !strings.Contains(err.Error(), "deployment has versions") {
 			t.Fatalf("nonempty deletion: %v", err)
 		}
+		const applicationQueue = "deployment-routing-target"
+		register := &deploymentspb.RegisterWorkerInVersionArgs{
+			TaskQueueName: applicationQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: key,
+		}
+		if err := update(version, workerdeployment.RegisterWorkerInDeploymentVersion, register, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := describe(); got.GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE || len(got.TaskQueueFamilies) != 1 {
+			t.Fatalf("registration: %v", got)
+		}
+		checkRouting := func(status enumspb.WorkerDeploymentVersionStatus, percentage float32) {
+			t.Helper()
+			userData, err := matching.GetTaskQueueUserData(ctx, &matchingservice.GetTaskQueueUserDataRequest{
+				NamespaceId: namespaceID, TaskQueue: applicationQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := userData.GetUserData().GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].GetDeploymentData()
+			for _, item := range data.GetVersions() {
+				if item.GetVersion().GetBuildId() == build && item.GetVersion().GetDeploymentName() == name && item.Status == status && item.RampPercentage == percentage {
+					return
+				}
+			}
+			t.Fatalf("matching has no version with status %v at %v: %v", status, percentage, data)
+		}
 		ramp := timestamppb.Now()
 		var routed deploymentspb.SyncVersionStateResponse
 		if err := update(version, workerdeployment.SyncVersionState, &deploymentspb.SyncVersionStateUpdateArgs{
@@ -633,6 +669,7 @@ func TestScheduleTakeover(t *testing.T) {
 		if routed.GetSummary().GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING {
 			t.Fatalf("missing ramp: %v", &routed)
 		}
+		checkRouting(enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, 25)
 		next(startGo)
 		if got := describe(); got.RampPercentage != 25 || !proto.Equal(got.FirstActivationTime, ramp) || got.LastModifierIdentity != "rust" ||
 			!proto.Equal(got.Metadata, meta.Metadata) {
@@ -645,6 +682,7 @@ func TestScheduleTakeover(t *testing.T) {
 			t.Fatal(err)
 		}
 		next(rust)
+		checkRouting(enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT, 0)
 		got := describe()
 		if got.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || got.RampingSinceTime != nil ||
 			!proto.Equal(got.LastCurrentTime, promoted) || !proto.Equal(got.FirstActivationTime, ramp) {
@@ -709,7 +747,7 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
-			if (id == parent && count != 3) || (id == version && count != 4) {
+			if (id == parent && count != 3) || (id == version && count != 5) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}

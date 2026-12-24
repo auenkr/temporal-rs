@@ -2,6 +2,8 @@
 //! queue until version registration, routing and propagation are implemented.
 
 mod creation;
+pub(crate) mod propagation;
+pub use propagation::register_matching;
 mod version;
 pub use creation::register_start;
 
@@ -136,7 +138,7 @@ async fn updates(ctx: &Context, state: &Shared, name: &str) {
             let apply = apply.clone();
             async move {
                 let _guard = acquire(&ctx, &apply).await?;
-                let mut state = read(&apply);
+                let state = read(&apply);
                 state.create(&args)?;
                 Ok(Some(encode(&CreateWorkerDeploymentResponse {
                     conflict_token: state.data.conflict_token.clone(),

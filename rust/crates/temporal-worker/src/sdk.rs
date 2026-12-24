@@ -7,7 +7,7 @@ use temporal_common::quotas::SimpleRateLimiter;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 
 use anyhow::{Context, ensure};
-use futures::{StreamExt, stream::FuturesUnordered};
+use crate::deployment::workflow::propagation;
 use prost::Name;
 use temporal_common::payload::{ENCODING, MESSAGE_TYPE, encoding};
 use temporal_proto::temporal::api::{
@@ -23,7 +23,6 @@ use temporal_proto::temporal::{
         deployment::v1::{
             CheckTaskQueuesHavePollersActivityArgs,
             CheckWorkerDeploymentUserDataPropagationRequest, SyncDeploymentVersionUserDataRequest,
-            SyncDeploymentVersionUserDataResponse,
         },
         matchingservice::v1::{self as matching, matching_service_server::MatchingService},
     },
@@ -76,90 +75,14 @@ impl NamespaceMatching {
         input: RawValue,
         from_version: bool,
     ) -> anyhow::Result<RawValue> {
-        use matching::sync_deployment_user_data_request::Operation;
         let args = decode::<SyncDeploymentVersionUserDataRequest>(input)?;
-        let version = args.version.unwrap_or_default();
-        let mut writes = FuturesUnordered::new();
-        for entry in args.sync {
-            let mut req = matching::SyncDeploymentUserDataRequest {
-                namespace_id: self.id.clone(),
-                task_queue: entry.name.clone(),
-                task_queue_types: entry.types,
-                deployment_name: if from_version {
-                    version.deployment_name.clone()
-                } else {
-                    args.deployment_name.clone()
-                },
-                operation: if args.forget_version {
-                    Some(Operation::ForgetVersion(version.clone()))
-                } else if from_version {
-                    entry.data.map(Operation::UpdateVersionData)
-                } else {
-                    Some(Operation::UpdateVersionData(entry.data.unwrap_or_default()))
-                },
-                ..Default::default()
-            };
-            if from_version {
-                req.update_routing_config = args.update_routing_config.clone();
-                if args.forget_version {
-                    req.forget_versions.push(version.build_id.clone());
-                }
-                if let Some(data) = args.upsert_version_data.as_ref() {
-                    req.upsert_versions_data
-                        .insert(version.build_id.clone(), data.clone());
-                }
-            }
-            writes.push(async move {
-                let result = self
-                    .service
-                    .sync_deployment_user_data(tonic::Request::new(req))
-                    .await;
-                (entry.name, result)
-            });
-        }
-        let mut first = None;
-        let mut response = SyncDeploymentVersionUserDataResponse::default();
-        while let Some((name, result)) = writes.next().await {
-            match result {
-                Ok(data) => {
-                    let current = response.task_queue_max_versions.entry(name).or_default();
-                    *current = (*current).max(data.into_inner().version);
-                }
-                Err(err) => {
-                    first.get_or_insert(err);
-                }
-            }
-        }
-        if let Some(err) = first {
-            return Err(err.into());
-        }
+        let response = propagation::sync_user_data(self.service.as_ref(), &self.id, args, from_version).await?;
         Ok(encode(&response))
     }
 
     async fn propagate(&self, input: RawValue) -> anyhow::Result<()> {
         let args = decode::<CheckWorkerDeploymentUserDataPropagationRequest>(input)?;
-        let mut checks = FuturesUnordered::new();
-        for (task_queue, version) in args.task_queue_max_versions {
-            checks.push(
-                self.service
-                    .check_task_queue_user_data_propagation(tonic::Request::new(
-                        matching::CheckTaskQueueUserDataPropagationRequest {
-                            namespace_id: self.id.clone(),
-                            task_queue,
-                            version,
-                        },
-                    )),
-            );
-        }
-        let mut first = None;
-        while let Some(result) = checks.next().await {
-            if let Err(err) = result {
-                first.get_or_insert(err);
-            }
-        }
-        if let Some(err) = first {
-            return Err(err.into());
-        }
+        propagation::propagate(self.service.as_ref(), &self.id, args).await?;
         Ok(())
     }
 
