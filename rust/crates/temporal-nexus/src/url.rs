@@ -498,7 +498,10 @@ mod tests {
         let segment = escape_segment("a/b c;d,e?f$&+=:@!é");
         assert_eq!(segment, "a%2Fb%20c%3Bd%2Ce%3Ff$&+=:@%21%C3%A9");
         assert_eq!(unescape_segment(&segment).unwrap(), "a/b c;d,e?f$&+=:@!é");
-        assert_eq!(join("http://h/x/?q=1", &["a%2Fb", "c"]), "http://h/x/a%2Fb/c?q=1");
+        assert_eq!(
+            join("http://h/x/?q=1", &["a%2Fb", "c"]),
+            "http://h/x/a%2Fb/c?q=1"
+        );
         assert_eq!(join("http://h", &["..", "a", "b/"]), "http://h/a/b/");
         let url = Url::parse("http://u:p%40@h/a@b").unwrap();
         assert_eq!(url.without_password(), "http://u:***@h/a@b");

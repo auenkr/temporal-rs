@@ -127,8 +127,7 @@ impl NexusLink {
             Variant::Callback(callback) => {
                 let execution = callback.execution.clone().unwrap_or_default();
                 let mut types = EXECUTION_TYPES.iter();
-                let (_, execution_type) =
-                    types.find(|(value, _)| *value == execution.r#type())?;
+                let (_, execution_type) = types.find(|(value, _)| *value == execution.r#type())?;
                 let components = callback.component_path.iter();
                 let query = components
                     .map(|segment| parameter("componentPath", segment.as_str()))

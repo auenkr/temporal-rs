@@ -341,7 +341,10 @@ mod tests {
         let converted = failure.to_temporal().unwrap();
         let details = |failure: &Failure| match &failure.failure_info {
             Some(FailureInfo::ApplicationFailureInfo(info)) => {
-                assert_eq!((info.r#type.as_str(), info.non_retryable), ("NexusFailure", false));
+                assert_eq!(
+                    (info.r#type.as_str(), info.non_retryable),
+                    ("NexusFailure", false)
+                );
                 let payload = &info.details.as_ref().unwrap().payloads[0];
                 String::from_utf8(payload.data.to_vec()).unwrap()
             }
@@ -352,7 +355,10 @@ mod tests {
             details(&converted),
             r#"{"metadata":{"k":"v"},"details":{"a b":[1,"\u003c\" x"]},"cause":{"message":"c","details":null}}"#
         );
-        assert_eq!(details(converted.cause.as_ref().unwrap()), r#"{"details":null}"#);
+        assert_eq!(
+            details(converted.cause.as_ref().unwrap()),
+            r#"{"details":null}"#
+        );
     }
 
     #[test]
@@ -369,7 +375,10 @@ mod tests {
         let json = r#"{"message":"m","metadata":{"type":"temporal.api.failure.v1.Failure"},
             "details":{"source":"S","message":"other","terminatedFailureInfo":{},"new":1}}"#;
         let failure = read(json).to_temporal().unwrap();
-        assert_eq!((failure.message.as_str(), failure.source.as_str()), ("m", "S"));
+        assert_eq!(
+            (failure.message.as_str(), failure.source.as_str()),
+            ("m", "S")
+        );
         assert!(matches!(
             failure.failure_info,
             Some(FailureInfo::TerminatedFailureInfo(_))

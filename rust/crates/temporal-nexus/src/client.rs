@@ -280,7 +280,9 @@ impl CallError {
                     let is_canceled = state == CANCELED;
                     return Ok(StartFailure::Unsuccessful { is_canceled, cause });
                 }
-                error.handler_error().is_none_or(|(.., retryable)| retryable)
+                error
+                    .handler_error()
+                    .is_none_or(|(.., retryable)| retryable)
             }
             Self::Redirected(_) | Self::ResponseTooLarge | Self::InvalidToken { .. } => false,
             Self::TooLate(timeout) => return Ok(StartFailure::TimedOut(*timeout)),
@@ -302,7 +304,9 @@ impl CallError {
     /// The failure of a request to cancel, and whether to try again.
     pub fn cancel_failure(&self) -> Result<(Failure, bool), String> {
         let is_retryable = match self {
-            Self::Handler(error) => error.handler_error().is_none_or(|(.., retryable)| retryable),
+            Self::Handler(error) => error
+                .handler_error()
+                .is_none_or(|(.., retryable)| retryable),
             Self::Redirected(_) | Self::TooLate(_) => false,
             _ => true,
         };
@@ -313,7 +317,9 @@ impl CallError {
     pub fn is_destination_down(&self) -> bool {
         match self {
             Self::Handler(error) if error.operation_error().is_some() => false,
-            Self::Handler(error) => error.handler_error().is_none_or(|(.., retryable)| retryable),
+            Self::Handler(error) => error
+                .handler_error()
+                .is_none_or(|(.., retryable)| retryable),
             Self::TimedOut(_) | Self::Other(_) => true,
             _ => false,
         }
@@ -527,7 +533,10 @@ impl Service {
         for (key, value) in &content_header {
             headers.set(&format!("content-{key}"), value)?;
         }
-        headers.set("nexus-callback-temporal-callback-token", request.callback_token)?;
+        headers.set(
+            "nexus-callback-temporal-callback-token",
+            request.callback_token,
+        )?;
         if let Some(link) = NexusLink::from_workflow_event(request.link) {
             let link = link.encode().map_err(|error| {
                 CallError::Other(format!("failed to serialize links into header: {error}"))

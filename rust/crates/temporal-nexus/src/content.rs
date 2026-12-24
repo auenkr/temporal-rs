@@ -163,10 +163,12 @@ pub fn serialize(payload: Option<&Payload>) -> (ContentHeader, Bytes) {
     let message_type = metadata("messageType");
     let content_type = match (metadata("encoding").as_ref(), payload.metadata.len()) {
         (UNKNOWN, _) => {
-            let entries = payload.metadata.iter().filter(|(key, _)| *key != "encoding");
-            let header = entries.map(|(key, value)| {
-                (key.clone(), String::from_utf8_lossy(value).into_owned())
-            });
+            let entries = payload
+                .metadata
+                .iter()
+                .filter(|(key, _)| *key != "encoding");
+            let header = entries
+                .map(|(key, value)| (key.clone(), String::from_utf8_lossy(value).into_owned()));
             return (header.collect(), payload.data.clone());
         }
         ("json/protobuf", 2) if !message_type.is_empty() => {
@@ -177,7 +179,9 @@ pub fn serialize(payload: Option<&Payload>) -> (ContentHeader, Bytes) {
         }
         ("binary/protobuf", 2) if !message_type.is_empty() => {
             let message_type = strconv::quote(&message_type);
-            Some(format!("application/x-protobuf; message-type={message_type}"))
+            Some(format!(
+                "application/x-protobuf; message-type={message_type}"
+            ))
         }
         ("json/plain", 1) => Some("application/json".to_owned()),
         ("binary/plain", 1) => Some("application/octet-stream".to_owned()),
@@ -208,7 +212,15 @@ mod tests {
             parse(r#"a/b; X="q\"\a;" ; y = z"#).unwrap(),
             r#"a/b [("x", "q\"\\a;"), ("y", "z")]"#
         );
-        for invalid in ["", "a/", "a b", "a/b; x", "a/b; x=\"y", "a/b; x=1; x=2", "a/b c"] {
+        for invalid in [
+            "",
+            "a/",
+            "a b",
+            "a/b; x",
+            "a/b; x=\"y",
+            "a/b; x=1; x=2",
+            "a/b c",
+        ] {
             assert_eq!(parse(invalid), None, "{invalid}");
         }
     }
@@ -220,8 +232,14 @@ mod tests {
             vec![],
             vec![entry("encoding", "json/plain")],
             vec![entry("encoding", "binary/plain")],
-            vec![entry("encoding", "json/protobuf"), entry("messageType", "a.B")],
-            vec![entry("encoding", "binary/protobuf"), entry("messageType", "a.B")],
+            vec![
+                entry("encoding", "json/protobuf"),
+                entry("messageType", "a.B"),
+            ],
+            vec![
+                entry("encoding", "binary/protobuf"),
+                entry("messageType", "a.B"),
+            ],
             vec![entry("encoding", "binary/protobuf")],
             vec![entry("encoding", "json/plain"), entry("other", "x")],
             vec![entry("encoding", UNKNOWN), entry("type", "text/plain")],

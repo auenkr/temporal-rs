@@ -102,9 +102,7 @@ fn check_reference(state: &MutableState, target: &Target, maybe_stale: bool) -> 
     }
     let reference = &target.reference;
     let initial = reference.machine_initial_versioned_transition.as_ref();
-    let updated = reference
-        .machine_last_update_versioned_transition
-        .as_ref();
+    let updated = reference.machine_last_update_versioned_transition.as_ref();
     let seen = reference
         .mutable_state_versioned_transition
         .as_ref()
@@ -457,11 +455,7 @@ impl WorkflowApi {
             .expiration(Duration::ZERO)
     }
 
-    async fn load_target(
-        &self,
-        shard: &Arc<dyn ShardContext>,
-        key: &WorkflowKey,
-    ) -> Result<Lease> {
+    async fn load_target(&self, shard: &Arc<dyn ShardContext>, key: &WorkflowKey) -> Result<Lease> {
         let archetype = workflow_archetype_id();
         let mut lease = self
             .cache
@@ -596,8 +590,7 @@ impl WorkflowApi {
         let now = state.now();
         let left = |timeout: Option<&prost_types::Duration>, since: Option<_>| {
             let timeout = from_proto_duration(timeout);
-            (timeout > Duration::ZERO)
-                .then(|| timeout - sub(now, from_proto_timestamp(since)))
+            (timeout > Duration::ZERO).then(|| timeout - sub(now, from_proto_timestamp(since)))
         };
         let schedule_time = operation.scheduled_time.as_ref();
         let start_to_close = if is_start {
@@ -710,9 +703,8 @@ impl WorkflowApi {
                     };
                     state.add_nexus_event(attributes, ignorable);
                 }
-                state.change_machines(|tree| {
-                    nexus::cancellation_failed(tree, path, now, failure)
-                })?;
+                state
+                    .change_machines(|tree| nexus::cancellation_failed(tree, path, now, failure))?;
             }
             NexusCancelOutcome::Retry(failure) => {
                 let policy = self.nexus_retry_policy();
@@ -742,7 +734,10 @@ impl WorkflowApi {
             task: None,
         };
         let shard = self.shard()?;
-        let lease = match self.completion_lease(&shard, &target, &token.request_id).await {
+        let lease = match self
+            .completion_lease(&shard, &target, &token.request_id)
+            .await
+        {
             // A reset can have moved the operation to another run, with other transitions.
             Err(error) if is_gone(&error) && !target.key.run_id.is_empty() => {
                 target.key.run_id.clear();

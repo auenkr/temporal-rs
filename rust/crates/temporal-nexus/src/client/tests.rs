@@ -131,7 +131,10 @@ impl Recorded {
             entries.sort();
             entries
         };
-        assert_eq!(sorted(&request.headers), sorted(&headers(&expected_headers)));
+        assert_eq!(
+            sorted(&request.headers),
+            sorted(&headers(&expected_headers))
+        );
         assert_eq!(request.body, unhex(&expected.body));
     }
 
@@ -278,12 +281,19 @@ fn rejects_what_http_cannot_send() {
             .map_err(|error| error.to_string())
     };
     let prefix = r#"Post "http://user:***@h/s/o/cancel": net/http: invalid header field"#;
-    assert_eq!(send("a b", "c").unwrap_err(), format!(r#"{prefix} name "a b""#));
+    assert_eq!(
+        send("a b", "c").unwrap_err(),
+        format!(r#"{prefix} name "a b""#)
+    );
     assert_eq!(
         send("x-other", "a\nb").unwrap_err(),
         format!(r#"{prefix} value for "X-Other""#)
     );
-    assert!(!send("Content-Length", "7").unwrap().contains_key("content-length"));
+    assert!(
+        !send("Content-Length", "7")
+            .unwrap()
+            .contains_key("content-length")
+    );
 }
 
 #[test]

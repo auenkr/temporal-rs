@@ -3633,11 +3633,15 @@ name = "temporal-nexus"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
+ "http",
  "prost",
  "serde",
  "serde_json",
  "temporal-common",
+ "temporal-persistence",
  "temporal-proto",
+ "tracing",
 ]
 
 [[package]]
