@@ -613,7 +613,7 @@ async fn go_cluster() {
     // A host leaves in an orderly way and comes back. With retries, no request may fail.
     let retrying: Arc<dyn HistoryClient> = Arc::new(Retryable::new(
         history.clone(),
-        Exponential::new(Duration::from_millis(50)),
+        Exponential::new(Duration::from_millis(50).into()),
         ServiceError::is_client_transient,
     ));
     let traffic = Traffic::start(&retrying);
