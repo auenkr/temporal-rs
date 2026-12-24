@@ -14,7 +14,18 @@ use temporal_proto::temporal::api::history::v1::{
     ActivityTaskScheduledEventAttributes, WorkflowExecutionCompletedEventAttributes,
     WorkflowExecutionSignaledEventAttributes,
 };
-use temporal_proto::temporal::server::api::persistence::v1::activity_info::PauseInfo;
+use temporal_proto::temporal::api::rules::v1::workflow_rule_action::{
+    ActionActivityPause, Variant,
+};
+use temporal_proto::temporal::api::rules::v1::workflow_rule_spec::{
+    ActivityStartingTrigger, Trigger,
+};
+use temporal_proto::temporal::api::rules::v1::{
+    WorkflowRule, WorkflowRuleAction, WorkflowRuleSpec,
+};
+use temporal_proto::temporal::server::api::persistence::v1::activity_info::{
+    PauseInfo, pause_info::PausedBy,
+};
 
 use super::*;
 use crate::constants::{EMPTY_EVENT_ID, TRANSIENT_EVENT_ID};
@@ -132,6 +143,91 @@ fn activity_without_retries() {
     let id_size = |id| prost::encoding::int64::encoded_len(1, &id) as i64;
     let drift = id_size(BUFFERED_EVENT_ID) - id_size(6);
     assert_eq!(state.pending.size(), drift);
+}
+
+fn pausing_rule(id: &str, predicate: &str, expiration_time: Option<Time>) -> WorkflowRule {
+    WorkflowRule {
+        spec: Some(WorkflowRuleSpec {
+            id: id.to_owned(),
+            trigger: Some(Trigger::ActivityStart(ActivityStartingTrigger {
+                predicate: predicate.to_owned(),
+            })),
+            actions: vec![WorkflowRuleAction {
+                variant: Some(Variant::ActivityPause(ActionActivityPause {})),
+            }],
+            expiration_time: expiration_time.map(to_proto_timestamp),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn set_rules(state: &mut MutableState, rules: Vec<WorkflowRule>) {
+    let mut detail = namespace_detail();
+    detail.config.as_mut().unwrap().workflow_rules = rules
+        .into_iter()
+        .map(|rule| (rule.spec.as_ref().unwrap().id.clone(), rule))
+        .collect();
+    state.namespace = Arc::new(Namespace::new(detail, false, 0));
+}
+
+#[test]
+fn rules_pause_activities() {
+    let mut state = run_with_activity(Some(policy()));
+    let selects = "ActivityType = 'activity'";
+    let second = chrono::Duration::seconds(1);
+    set_rules(
+        &mut state,
+        vec![
+            pausing_rule("expired", selects, Some(NOW - second)),
+            pausing_rule("malformed", "ActivityType =", None),
+            pausing_rule("other", "ActivityType = 'other'", None),
+        ],
+    );
+    assert_eq!(state.pause_activity_by_rules(SCHEDULED), Ok(false));
+
+    set_rules(
+        &mut state,
+        vec![pausing_rule("pause", selects, Some(NOW + second))],
+    );
+    let stamp = state.pending.activity(SCHEDULED).unwrap().stamp;
+    assert_eq!(state.pause_activity_by_rules(SCHEDULED), Ok(true));
+    let ai = state.pending.activity(SCHEDULED).unwrap();
+    assert!(ai.paused);
+    assert_eq!(ai.stamp, stamp + 1);
+    let expected = PauseInfo {
+        pause_time: Some(to_proto_timestamp(NOW)),
+        paused_by: Some(PausedBy::RuleId("pause".to_owned())),
+        ..Default::default()
+    };
+    assert_eq!(ai.pause_info, Some(expected));
+    assert_pending_size(&state);
+    assert_eq!(state.pause_activity_by_rules(SCHEDULED), Ok(false));
+}
+
+#[test]
+fn rules_pause_the_next_attempt() {
+    let mut state = run_with_activity(Some(policy()));
+    assert!(start_activity(&mut state).is_none());
+    set_rules(&mut state, vec![pausing_rule("pause", "Attempts = 1", None)]);
+    let retries = |state: &MutableState| {
+        let tasks = state.insert_tasks().get(&Category::TIMER);
+        let tasks = tasks.into_iter().flatten();
+        tasks
+            .filter(|task| matches!(task.kind, TaskKind::ActivityRetry { .. }))
+            .count()
+    };
+    let before = retries(&state);
+    let error = failure::server("failed", false);
+    let retry = state.retry_activity(SCHEDULED, Some(&error));
+    assert_eq!(retry, Ok(RetryState::InProgress));
+    let ai = state.pending.activity(SCHEDULED).unwrap();
+    assert!(ai.paused);
+    assert_eq!(ai.attempt, 2);
+    assert_eq!(ai.started_event_id, EMPTY_EVENT_ID);
+    assert_eq!(ai.retry_last_failure, Some(error));
+    assert_eq!(retries(&state), before);
+    assert_pending_size(&state);
 }
 
 #[test]

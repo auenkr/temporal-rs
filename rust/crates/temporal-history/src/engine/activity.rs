@@ -3,6 +3,7 @@ use super::*;
 use crate::history_builder::factory;
 use crate::tasks::{Task, TaskKind};
 use crate::time::{Duration, from_proto_duration, to_proto_duration};
+use crate::workflow::activity::clear_started_state;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ActivityStart;
 use temporal_common::error::ErrorKind;
@@ -119,6 +120,18 @@ pub(super) fn schedule(
     state
         .add_activity_task_scheduled(factory::activity_task_scheduled(completed, command), false)?;
     Ok(())
+}
+
+async fn persist_active(lease: Lease, shard: &dyn ShardContext) -> Result<Lease> {
+    lease
+        .persist(
+            shard,
+            Write::Update(UpdateWorkflowMode::UpdateCurrent),
+            TransactionPolicy::Active,
+            None,
+            WriteEffects::default(),
+        )
+        .await
 }
 
 /// The task for Matching. Its clock tells which shard owner sent it.
@@ -251,10 +264,14 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(None);
         };
-        if state.namespace().workflow_rules().next().is_some() {
-            return Err(Error::NotPorted("workflow rules that pause activities"));
+        let task_queue = ai.task_queue.clone();
+        if state.pause_activity_by_rules(event_id)? {
+            state.update_activity(event_id, clear_started_state)?;
+            persist_active(lease, shard.as_ref()).await?.release()?;
+            return Ok(None);
         }
-        let request = dispatch(shard.as_ref(), state, ai, &ai.task_queue, task)?;
+        let ai = state.pending().activity(event_id).expect("still pending");
+        let request = dispatch(shard.as_ref(), state, ai, &task_queue, task)?;
         lease.release()?;
         Ok(Some(request))
     }
@@ -305,6 +322,15 @@ impl WorkflowApi {
         {
             return Err(Error::unavailable("standby activity poll"));
         }
+        // The rules are applied to later attempts when these are scheduled.
+        if !duplicate && ai.attempt <= 1 && state.pause_activity_by_rules(id)? {
+            state.update_activity(id, clear_started_state)?;
+            persist_active(lease, shard.as_ref()).await?.release()?;
+            return Err(Error::not_found(format!(
+                "Activity task with this stamp not found: {}",
+                req.stamp
+            )));
+        }
         let loader = EventLoader {
             cache: shard.event_cache().clone(),
             shard_id: shard.shard_id(),
@@ -353,15 +379,7 @@ impl WorkflowApi {
             ..Default::default()
         };
         if !duplicate {
-            lease = lease
-                .persist(
-                    shard.as_ref(),
-                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                    TransactionPolicy::Active,
-                    None,
-                    WriteEffects::default(),
-                )
-                .await?;
+            lease = persist_active(lease, shard.as_ref()).await?;
         }
         lease.release()?;
         Ok(response)

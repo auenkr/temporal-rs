@@ -13,9 +13,11 @@ use temporal_proto::temporal::api::history::v1::{
     ActivityTaskScheduledEventAttributes, ActivityTaskStartedEventAttributes,
     ActivityTaskTimedOutEventAttributes, HistoryEvent,
 };
+use temporal_proto::temporal::api::rules::v1::WorkflowRuleAction;
+use temporal_proto::temporal::api::rules::v1::workflow_rule_action::Variant;
 use temporal_proto::temporal::server::api::clock::v1::VectorClock;
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::{
-    BuildIdInfo, PauseInfo, UseWorkflowBuildIdInfo,
+    BuildIdInfo, PauseInfo, UseWorkflowBuildIdInfo, pause_info::PausedBy,
 };
 use temporal_proto::temporal::server::api::persistence::v1::{
     ActivityInfo, ActivitySessionState, activity_session_state::Placement,
@@ -34,6 +36,7 @@ use crate::time::{
 };
 use crate::workflow::activity::{clear_started_state, state, timer_task_status, update_for_retry};
 use crate::workflow::pending::missing;
+use crate::workflow::rules;
 use crate::workflow::retry::{is_retryable, next_backoff, requested_delay};
 
 const SCHEDULED: &str = "add-activitytask-scheduled-event";
@@ -447,7 +450,7 @@ impl MutableState {
         failure: Option<&Failure>,
     ) -> Result<RetryState> {
         self.check_mutability(RETRY)?;
-        let ai = self.pending_activity(scheduled_event_id)?;
+        let mut ai = self.pending_activity(scheduled_event_id)?;
         if !ai.has_retry_policy {
             return Ok(RetryState::RetryPolicyNotSet);
         }
@@ -462,6 +465,10 @@ impl MutableState {
         if !is_retryable(failure, &ai.retry_non_retryable_error_types) {
             return Ok(RetryState::NonRetryableFailure);
         }
+        if !ai.paused {
+            self.pause_activity_by_rules(scheduled_event_id)?;
+            ai = self.pending_activity(scheduled_event_id)?;
+        }
         let increment_stamp = self.settings.enable_activity_retry_stamp_increment;
         if ai.paused {
             // The next attempt starts after the pause.
@@ -475,10 +482,6 @@ impl MutableState {
                 })?;
             return Ok(RetryState::InProgress);
         }
-        if self.namespace.workflow_rules().next().is_some() {
-            return Err(Error::NotPorted("workflow rules that pause activities"));
-        }
-
         let now = self.now();
         let policy = retry_policy(ai, requested_delay(failure));
         let expiration = ai.retry_expiration_time.as_ref();
@@ -624,6 +627,45 @@ impl MutableState {
             ai.paused = true;
             ai.pause_info = Some(pause_info);
         })
+    }
+
+    /// Pauses the activity if a workflow rule of the namespace says so. Returns whether it did.
+    /// A rule that cannot be evaluated has no effect.
+    pub fn pause_activity_by_rules(&mut self, scheduled_event_id: i64) -> Result<bool> {
+        let now = self.now();
+        let ai = self.pending_activity(scheduled_event_id)?;
+        if ai.paused {
+            return Ok(false);
+        }
+        let candidates = self.namespace.workflow_rules();
+        let mut specs = candidates.filter_map(|rule| rule.spec.as_ref());
+        let rule = specs.find(|rule| {
+            let expiration = rule.expiration_time.as_ref();
+            if expiration.is_some_and(|time| from_proto_timestamp(Some(time)) < now) {
+                return false;
+            }
+            let pauses = |action: &WorkflowRuleAction| {
+                matches!(action.variant, Some(Variant::ActivityPause(_)))
+            };
+            match rules::matches(&self.execution_info, &self.execution_state, ai, rule) {
+                Ok(selected) => selected && rule.actions.iter().any(pauses),
+                Err(error) => {
+                    tracing::error!(rule = rule.id, %error, "error matching workflow rule");
+                    false
+                }
+            }
+        });
+        let Some(rule) = rule else {
+            return Ok(false);
+        };
+        let pause_info = PauseInfo {
+            pause_time: Some(to_proto_timestamp(now)),
+            paused_by: Some(PausedBy::RuleId(rule.id.clone())),
+            ..Default::default()
+        };
+        let activity_id = ai.activity_id.clone();
+        self.pause_activity(&activity_id, pause_info)?;
+        Ok(true)
     }
 
     /// Starts again with the first attempt. `original_options` are the attributes of the scheduled

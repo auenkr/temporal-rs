@@ -90,6 +90,7 @@ go_enums! {
     api::IndexedValueType => "INDEXED_VALUE_TYPE_",
     api::NamespaceState => "NAMESPACE_STATE_",
     api::ParentClosePolicy => "PARENT_CLOSE_POLICY_",
+    api::PendingActivityState => "PENDING_ACTIVITY_STATE_",
     api::ResourceExhaustedCause => "RESOURCE_EXHAUSTED_CAUSE_",
     api::ResourceExhaustedScope => "RESOURCE_EXHAUSTED_SCOPE_",
     api::RetryState => "RETRY_STATE_",
