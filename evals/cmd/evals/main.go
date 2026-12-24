@@ -152,6 +152,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "callback_multi" {
+		selected = []scenarios.Scenario{scenarios.CallbackMulti(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_retry" {
 		selected = []scenarios.Scenario{scenarios.CallbackRetry(impl["history"])}
 	}
@@ -211,7 +214,7 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
-	if os.Getenv("EVALS_SCENARIO") == "callback_retry" {
+	if os.Getenv("EVALS_SCENARIO") == "callback_retry" || os.Getenv("EVALS_SCENARIO") == "callback_multi" {
 		dynamicConfig, err = filepath.Abs("config/callback-retry.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_handoff" {

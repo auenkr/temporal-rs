@@ -748,3 +748,16 @@ scenario sets callback retry intervals to 45 seconds. It exercises a single
 successful workflow payload and external Nexus callbacks. It does not
 cover internal endpoints, failed workflows, multiple callbacks or prove
 exactly-once delivery.
+
+Rust outbound proof 51522110239 job 159228136395 on 6361297 passed Go once
+and two mixed selections. Each Rust delivery used task 3145738 transition 3
+offset 1, got HTTP 503 and persisted attempt 1 with a future retry time.
+Go acquired before the deadline and retried via task 4194304 transition 5
+offset 1 for the original run. Go reported success and Rust reread the same
+five events and completion result. The terminal duplicate observation window
+was three seconds.
+
+callback_multi identifies two callbacks by full URL because destination alone
+is shared. Correlate each URL to its CHASM path, persisted attempt and physical
+task before responding. Require a succeeded sibling and backing-off primary
+before swapping. Verify independent terminal attempts 1 and 2 after reload.

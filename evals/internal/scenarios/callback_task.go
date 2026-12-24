@@ -19,12 +19,12 @@ import (
 
 // Inspect the physical task while the HTTP receiver has not acknowledged
 // delivery yet. Success removes the logical task from the callback node.
-func inspectInvocation(ctx context.Context, ns string, run client.WorkflowRun, destination string, attempt int32) error {
+func inspectInvocation(ctx context.Context, ns string, run client.WorkflowRun, destination, route string, attempt int32) error {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", " ", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader(`SELECT encode(c.chasm_path,'hex'),encode(c.metadata,'hex'),encode(t.data,'hex')
+	cmd.Stdin = strings.NewReader(`SELECT encode(c.chasm_path,'hex'),encode(c.metadata,'hex'),encode(t.data,'hex'),encode(c.data,'hex')
 FROM chasm_node_maps c JOIN history_immediate_tasks t USING (shard_id)
 WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.run_id=uuid_send(:'rid'::uuid)
 AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_id=7;`)
@@ -34,7 +34,14 @@ AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_i
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) != 3 {
+		if len(fields) != 4 {
+			continue
+		}
+		state, err := decodeCallback(fields[3])
+		if err != nil {
+			return err
+		}
+		if state.GetCallback().GetNexus().GetUrl() != destination+route || state.Attempt != attempt || state.Status != callbackpb.CALLBACK_STATUS_SCHEDULED {
 			continue
 		}
 		raw, err := hex.DecodeString(fields[2])
@@ -93,7 +100,7 @@ AND starts_with(convert_from(c.chasm_path,'UTF8'),'Callbacks#') AND t.category_i
 	return fmt.Errorf("no matching logical and physical callback invocation for %s", run.GetRunID())
 }
 
-func inspectBackoff(ctx context.Context, ns string, run client.WorkflowRun) (time.Time, error) {
+func inspectStatuses(ctx context.Context, ns string, run client.WorkflowRun, primary, sibling string, terminal bool) (time.Time, error) {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
 		"-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"),
 		"-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+run.GetID(), "-v", "rid="+run.GetRunID())
@@ -105,17 +112,50 @@ AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');`)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("inspect callback: %w (%s)", err, out)
 	}
-	raw, err := hex.DecodeString(strings.TrimSpace(string(out)))
+	states := map[string]*callbackpb.CallbackState{}
+	for _, encoded := range strings.Fields(string(out)) {
+		state, err := decodeCallback(encoded)
+		if err != nil {
+			return time.Time{}, err
+		}
+		url := state.GetCallback().GetNexus().GetUrl()
+		if states[url] != nil || (url != primary && (sibling == "" || url != sibling)) {
+			return time.Time{}, fmt.Errorf("unexpected or duplicate callback URL for %s", run.GetRunID())
+		}
+		states[url] = state
+	}
+	if sibling != "" {
+		if err := verifySuccess(states[sibling], 1); err != nil {
+			return time.Time{}, fmt.Errorf("successful sibling: %w", err)
+		}
+	}
+	state := states[primary]
+	if terminal {
+		return time.Time{}, verifySuccess(state, 2)
+	}
+	if state.GetStatus() != callbackpb.CALLBACK_STATUS_BACKING_OFF || state.Attempt != 1 ||
+		state.LastAttemptFailure == nil || state.NextAttemptScheduleTime == nil {
+		return time.Time{}, fmt.Errorf("callback status %v attempt %d, expected durable first backoff", state.GetStatus(), state.GetAttempt())
+	}
+	return state.NextAttemptScheduleTime.AsTime(), nil
+}
+
+func decodeCallback(encoded string) (*callbackpb.CallbackState, error) {
+	raw, err := hex.DecodeString(encoded)
 	if err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
 	var state callbackpb.CallbackState
 	if err := proto.Unmarshal(raw, &state); err != nil {
-		return time.Time{}, err
+		return nil, err
 	}
-	if state.Status != callbackpb.CALLBACK_STATUS_BACKING_OFF || state.Attempt != 1 ||
-		state.LastAttemptFailure == nil || state.NextAttemptScheduleTime == nil {
-		return time.Time{}, fmt.Errorf("callback status %v attempt %d, expected durable first backoff", state.Status, state.Attempt)
+	return &state, nil
+}
+
+func verifySuccess(state *callbackpb.CallbackState, attempts int32) error {
+	if state.GetStatus() != callbackpb.CALLBACK_STATUS_SUCCEEDED || state.Attempt != attempts ||
+		state.LastAttemptFailure != nil || state.NextAttemptScheduleTime != nil || state.LastAttemptCompleteTime == nil {
+		return fmt.Errorf("callback status %v attempt %d, expected success after %d", state.GetStatus(), state.GetAttempt(), attempts)
 	}
-	return state.NextAttemptScheduleTime.AsTime(), nil
+	return nil
 }
