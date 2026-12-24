@@ -131,11 +131,13 @@ impl Service for History {
         self.workers.start();
         self.controller.start().map_err(|e| e.to_string())?;
         self.health.set_serving::<Rpc>().await;
+        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::Serving).await;
         Ok(())
     }
 
     async fn drain(&self) {
         self.health.set_not_serving::<Rpc>().await;
+        self.health.set_service_status("temporal.api.workflowservice.v1.HistoryService", tonic_health::ServingStatus::NotServing).await;
         if let Err(error) = self.monitor.evict_self().await {
             tracing::warn!(%error, "history membership eviction failed");
         }

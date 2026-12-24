@@ -558,3 +558,22 @@ Unsupported work includes versioned/limited dispatch, eager execution,
 termination on conflict, multi-command workflows, long polling and paging
 for large task histories. A Go frontend needs the current-state/history
 read path to wait for a result.
+
+### First mixed-service workflow
+
+The server uses a shared client bean and FIFO worker pool. Each shard owns a
+transfer reader, monitor and rescheduler. Release the workflow lease before
+AddWorkflowTask because Matching can call RecordWorkflowTaskStarted on the
+same run synchronously. The dispatch clock uses the transfer task ID. Other
+transfer kinds still wait for their executors, including close tasks. No
+timer or visibility processor is registered yet. The health probe also uses
+Go's temporal.api.workflowservice.v1.HistoryService alias.
+
+Run evals.yml with history=rust, scenario=workflow_complete and iterations=1.
+Both sides start an SDK workflow, return an input-dependent payload and read
+back five ordered event IDs and types. A default CI eval uses Go on both
+sides and is insufficient evidence of Rust dispatch. History reads use the
+current branch and check the continuation against it. Long polls temporarily
+recheck the cache every 200ms for up to 10s without holding the lease.
+Versioned transfers, sessions, active/standby failover, archival reads and
+full workflow commands are outside this first eval.

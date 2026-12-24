@@ -97,6 +97,14 @@ macro_rules! workflow_methods {
     ($($method:ident $request:ident $response:ident $execution:ident $([$component:ident])?),+ $(,)?) => {
         #[async_trait]
         impl history_service_server::HistoryService for HistoryHandler {
+            async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
+                let input = request.into_inner();
+                let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
+                let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.get_workflow_execution_history(input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             async fn respond_workflow_task_completed(&self, request: Request<RespondWorkflowTaskCompletedRequest>) -> std::result::Result<Response<RespondWorkflowTaskCompletedResponse>, Status> {
                 use prost::Message;
                 use temporal_proto::temporal::server::api::token::v1::Task;
