@@ -142,8 +142,8 @@ func reread(ctx context.Context, namespace, ns string, run client.WorkflowRun, i
 		}
 	}
 	request := &workflowservice.GetWorkflowExecutionHistoryRequest{
-		Namespace: namespace,
-		Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		Namespace:       namespace,
+		Execution:       &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
 		MaximumPageSize: 1, HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT,
 	}
 	var events []*historypb.HistoryEvent
