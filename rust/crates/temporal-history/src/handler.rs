@@ -1,5 +1,6 @@
 //! History RPC dispatch. The shard owns one workflow cache and one queue
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
+pub mod concurrency;
 use std::sync::Arc;
 
 use async_trait::async_trait;

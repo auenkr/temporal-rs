@@ -1,6 +1,5 @@
 //! The tasks that the end of a transaction adds, most of them for other clusters.
 
-use temporal_chasm::type_id::workflow_archetype_id;
 use temporal_proto::temporal::server::api::enums::v1::{
     TaskPriority, TaskType, WorkflowExecutionState as State,
 };
@@ -73,7 +72,7 @@ impl MutableState {
             .look_up_namespace(NamespaceKey::Id(id.clone()))?
             .cloned()
             .ok_or_else(|| temporal_common::error::ServiceError::namespace_not_found(&id))?;
-        if self.has_auto_reset_point(&namespace) {
+        if self.auto_reset_point(&namespace).is_some() {
             let version = self.current_version();
             self.add_task(self.new_task(time::ZERO, TaskKind::ResetWorkflow { version }));
             tracing::info!(workflow = %self.workflow_key(), "Auto-Reset task is scheduled");
@@ -207,7 +206,7 @@ impl MutableState {
         let first = all.next();
         let last = all.next_back().or(first);
         let task = SyncVersionedTransition {
-            archetype_id: workflow_archetype_id(),
+            archetype_id: self.root_archetype(),
             priority: TaskPriority::High,
             target_clusters: Vec::new(),
             versioned_transition: Some(transition),

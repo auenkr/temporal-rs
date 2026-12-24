@@ -9,6 +9,7 @@ pub mod callback;
 pub mod child;
 mod command_attributes;
 mod commands;
+pub(crate) mod concurrency;
 mod continuation;
 mod delete;
 mod describe;
@@ -51,6 +52,7 @@ use crate::workflow::mutable_state::{
 };
 
 pub struct WorkflowApi {
+    pub(crate) limiter_waiters: crate::handler::concurrency::Registry,
     shard: Weak<dyn ShardContext>,
     cache: Cache,
     dynamic: Arc<temporal_dynamicconfig::Collection>,
@@ -90,6 +92,7 @@ impl WorkflowApi {
     ) -> Self {
         Self {
             shard: Arc::downgrade(shard),
+            limiter_waiters: Default::default(),
             cache,
             dynamic,
             settings: Box::new(settings),

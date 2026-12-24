@@ -25,6 +25,7 @@ temporal-persistence-visibility-manager = { path = "../temporal-persistence-visi
 temporal-proto = { workspace = true }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-sqlparser = { path = "../temporal-sqlparser" }
+temporal-streambatcher = { path = "../temporal-streambatcher" }
 temporal-validation = { path = "../temporal-validation" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 thiserror = { workspace = true }
