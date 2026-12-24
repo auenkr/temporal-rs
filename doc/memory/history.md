@@ -1030,3 +1030,13 @@ Both M6 branches tested the same commit, 764687e0. GitHub Actions passed:
   descriptions across changes of History host.
 
 The matrix does not imply coverage of the unimplemented RPCs and commands above.
+
+### M6 integration after Matching
+
+Commit 372af26a contains Matching 96d0d3cd, callbacks 94be975f and M6 751bb476.
+CI and the full production matrix passed in Actions 51595111053. All five focused
+runs passed on that exact merge: callback_handoff 51595137451, callback_retry
+51595131604, callback_multi 51595116004, pause_handoff 51595121122 and
+reset_handoff 51595126496. M1's subsequent 4717b8c8 only adds the parallel
+suite timing note in chasm.md. The additional RPCs and search upsert command
+stay on wip/m6-live-followup for separate integration.
