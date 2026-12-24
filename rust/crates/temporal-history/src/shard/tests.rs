@@ -229,12 +229,12 @@ impl ShardStore for FakeStore {
     ) -> StoreResult<DataBlob> {
         let id = request.shard_id;
         self.call("get_or_create_shard", move |rows| {
-            if !rows.shards.contains_key(&id) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = rows.shards.entry(id) {
                 let (_, mut blob) = request.create_shard_info.unwrap()()?;
                 let mut info: Stored<pb::ShardInfo> = Stored::from_blob(&blob)?;
                 info.range_id = RANGE;
                 blob = info.to_blob()?;
-                rows.shards.insert(id, (RANGE, blob));
+                entry.insert((RANGE, blob));
             }
             Ok(())
         })

@@ -10,7 +10,7 @@ const CATEGORIES: [Category; 2] = [Category::TRANSFER, Category::TIMER];
 #[derive(Default)]
 struct Seen {
     /// Each watermark, with the tasks below it at that time.
-    reads: Vec<(Category, Key, BTreeSet<Key>)>,
+    reads: Vec<(Category, Key, i64, BTreeSet<Key>)>,
     /// Tasks of writes that succeeded.
     written: usize,
     failed: usize,
@@ -21,8 +21,9 @@ fn read(shard: &ShardImpl, store: &FakeStore, seen: &mut Seen) {
     for category in CATEGORIES {
         let watermark = shard.queue_exclusive_high_read_watermark(category);
         let keys = store.keys(category).into_iter();
-        let keys = keys.filter(|key| *key < watermark).collect();
-        seen.reads.push((category, watermark, keys));
+        let range = shard.range_id();
+        let keys = keys.filter(|key| *key < watermark && (key.task_id >> 5) <= range).collect();
+        seen.reads.push((category, watermark, range, keys));
     }
 }
 
@@ -63,8 +64,8 @@ async fn write_and_read(host: Arc<Host>, seen: Arc<Mutex<Seen>>, seed: u64) {
     shard.finish_stop().await;
 }
 
-/// No task ever appears below a watermark that a queue has seen, not even that of a host that lost
-/// the shard. A queue that reads up to its watermark misses nothing then.
+/// No later write from this or an older range can appear below an observed watermark.
+/// A new owner resumes from the persisted cursor, not another host's in-memory timer cursor.
 #[tokio::test(start_paused = true)]
 async fn queues_miss_no_tasks() {
     let (mut reads, mut failed) = (0, 0);
@@ -94,9 +95,9 @@ async fn queues_miss_no_tasks() {
             .iter()
             .sum();
         assert!(total >= seen.written, "seed {seed}: a written task is gone");
-        for (category, watermark, keys) in &seen.reads {
+        for (category, watermark, range, keys) in &seen.reads {
             let stored = store.keys(*category).into_iter();
-            let below: BTreeSet<_> = stored.filter(|key| key < watermark).collect();
+            let below: BTreeSet<_> = stored.filter(|key| key < watermark && (key.task_id >> 5) <= *range).collect();
             assert_eq!(
                 &below, keys,
                 "seed {seed}: {category} tasks below {watermark:?}"

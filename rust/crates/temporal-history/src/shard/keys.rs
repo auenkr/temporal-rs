@@ -252,11 +252,9 @@ impl TaskKeys {
         max_time_shift: Duration,
     ) -> Key {
         let scheduled = category.category_type == CategoryType::Scheduled;
-        if scheduled {
-            // Later tasks get later keys than what queues read from here on.
-            self.generator
-                .advance_min_scheduled_time(add(now, max_time_shift));
-        }
+        // Go advances this shared cursor on every read, even for immediate queues.
+        self.generator
+            .advance_min_scheduled_time(add(now, max_time_shift));
         let mut key = self.generator.peek(category);
         if let Some(pending) = self.min_pending(category) {
             key = key.min(pending);
@@ -447,6 +445,47 @@ mod tests {
         assert_eq!(*keys.inflight.borrow(), 1);
         keys.complete(new, true);
         keys.drained().await;
+    }
+
+    #[test]
+    fn transfer_read_advances_timer_cursor() {
+        let mut keys = keys();
+        keys.exclusive_reader_high_watermark(Category::TRANSFER, now(), SHIFT);
+        let mut tasks = map([task(Category::TIMER, now())]);
+        let write = keys.assign_and_track(now(), &mut [&mut tasks]).unwrap();
+        assert_eq!(
+            tasks[&Category::TIMER][0].visibility_time,
+            add(truncate(add(now(), SHIFT)), Duration::MILLISECOND)
+        );
+        keys.complete(write, true);
+    }
+
+    #[test]
+    #[ignore = "shard-compat.yml generates vectors with Go's taskKeyManager"]
+    fn compare_go_task_keys() {
+        let path = std::env::var("SHARD_VECTORS").unwrap();
+        let vectors = std::fs::read_to_string(path).unwrap();
+        let mut keys = TaskKeys::new(20);
+        keys.set_range_id(7);
+        assert_eq!(vectors.lines().count(), 10_000);
+        for (index, line) in vectors.lines().enumerate() {
+            let [at, requested, timer, id, assigned, pending, committed]: [i64; 7] =
+                serde_json::from_str(line).unwrap();
+            let now = Time::from_timestamp_nanos(at);
+            let category = if timer == 1 { Category::TIMER } else { Category::TRANSFER };
+            let mut tasks = map([task(category, Time::from_timestamp_nanos(requested))]);
+            let write = keys.assign_and_track(now, &mut [&mut tasks]).unwrap();
+            let task = &tasks[&category][0];
+            assert_eq!(task.task_id, id, "case {index}");
+            assert_eq!(task.visibility_time.timestamp_nanos_opt(), Some(assigned), "case {index}");
+            let watermark = |keys: &mut TaskKeys| {
+                let key = keys.exclusive_reader_high_watermark(category, now, SHIFT);
+                if timer == 1 { key.fire_time.timestamp_nanos_opt().unwrap() } else { key.task_id }
+            };
+            assert_eq!(watermark(&mut keys), pending, "pending case {index}");
+            keys.complete(write, true);
+            assert_eq!(watermark(&mut keys), committed, "committed case {index}");
+        }
     }
 
     #[test]

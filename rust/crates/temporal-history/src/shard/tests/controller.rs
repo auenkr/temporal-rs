@@ -90,6 +90,9 @@ async fn membership_events_acquire_then_release_shards() {
     .unwrap()
     .unwrap();
     assert_eq!(*count.borrow(), Some(4));
+    let mut ids: Vec<_> = host.engines.all().iter().map(|engine| engine.shard_id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3, 4]);
     let shard = controller.shard(SHARD).unwrap();
     assert!(Arc::ptr_eq(&shard, &controller.shard(SHARD).unwrap()));
     assert!(controller.shard(0).is_err());

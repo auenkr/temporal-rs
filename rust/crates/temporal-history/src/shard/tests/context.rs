@@ -125,8 +125,12 @@ async fn unknown_result_renews_the_range() {
         assert!(shard.is_valid());
         let watermark = shard.queue_exclusive_high_read_watermark(Category::TRANSFER);
         assert_eq!(watermark, Key::immediate((RANGE + 1) << BITS), "{plan:?}");
-        let refused = shard.add_tasks(add_request([transfer_task()])).await;
-        assert!(is_status_unknown(&refused.unwrap_err()));
+        // An update already renewing the range holds the gate. A second write must
+        // either fail or wait for the new range, never use the uncertain range.
+        let second = shard.add_tasks(add_request([transfer_task()])).await;
+        if let Err(error) = &second {
+            assert!(is_status_unknown(error));
+        }
 
         acquired(&shard).await;
         assert_eq!(shard.range_id(), RANGE + 2);
@@ -140,7 +144,9 @@ async fn unknown_result_renews_the_range() {
             .await
             .unwrap();
         let keys = host.store.keys(Category::TRANSFER);
-        assert_eq!(keys.len(), 1 + usize::from(applied));
+        assert_eq!(keys.len(), 1 + usize::from(applied) + usize::from(second.is_ok()));
+        assert_eq!(keys.iter().filter(|key| range_of(**key) == RANGE + 1).count(), usize::from(applied));
+        assert!(keys.iter().all(|key| matches!(range_of(*key) - RANGE, 1 | 2)));
         assert_eq!(range_of(*keys.last().unwrap()), RANGE + 2);
     }
 }
@@ -563,7 +569,9 @@ fn append_raw(previous: i64, transaction_id: i64) -> AppendRawHistoryNodesReques
         is_new_branch: false,
         info: String::new(),
         branch_token: new_history_branch(key(LOCAL_NS).run_id, None, Vec::new()),
-        history: DataBlob::default(),
+        history: temporal_persistence::serialization::encode(&temporal_proto::temporal::api::history::v1::History {
+            events: events().into_iter().map(Stored::into_message).collect(),
+        }),
         prev_transaction_id: previous,
         transaction_id,
         node_id: 5,
@@ -814,7 +822,10 @@ async fn close_task_ids() {
 
     let tasks = add_request([transfer_task()]).tasks;
     let new_tasks = add_request([visibility()]).tasks;
-    let request = update(Vec::new(), Vec::new(), tasks, new_tasks);
+    let mut request = update(Vec::new(), Vec::new(), tasks, new_tasks);
+    request.mode = UpdateWorkflowMode::UpdateCurrent;
+    request.update_workflow_mutation.execution_state.state = 3;
+    request.update_workflow_mutation.execution_state.status = 2;
     let written = shard.update_workflow_execution(request).await.unwrap();
     assert_eq!(written.updated.close_transfer_task_id, Some(first + 2));
     assert_eq!(written.updated.close_visibility_task_id, None);
@@ -891,7 +902,7 @@ async fn remote_acks() {
             let (status, _) = shard.replication_status(&[STANDBY.to_owned()]);
             assert_eq!(status.len(), 1);
             let status = &status[STANDBY];
-            let time = status.acked_task_visibility_time.clone();
+            let time = status.acked_task_visibility_time;
             (status.acked_task_id, time.unwrap())
         };
         let time = |seconds| add(start_time(), Duration::from_secs(seconds));
@@ -1083,7 +1094,7 @@ async fn fields_of_newer_servers_survive() {
     let unknown = [0xc0, 0x3e, 0x07];
     data.extend(unknown);
     let blob = DataBlob {
-        data: data.into(),
+        data,
         encoding_type: temporal_persistence::EncodingType::Proto3,
     };
     host.store.rows().shards.insert(SHARD, (RANGE, blob));
@@ -1105,7 +1116,7 @@ async fn sizes_of_the_info() {
     let mut test = InfoTest::new(1000).await;
     let named = |test: &InfoTest, name| test.host.metrics.named(name);
     assert!(!test.update(1).await);
-    assert!(named(&test, "shardinfo_size").is_empty(), "not written");
+    assert!(named(&test, "shard_info_size").is_empty(), "not written");
 
     set_acks(
         &test.shard,
@@ -1115,7 +1126,7 @@ async fn sizes_of_the_info() {
         ],
     );
     assert!(test.update(1000).await);
-    assert_eq!(named(&test, "shardinfo_size").len(), 1);
+    assert_eq!(named(&test, "shard_info_size").len(), 1);
     for name in ["queue_state_size", "queue_state_size_total"] {
         let recordings = named(&test, name);
         let categories: Vec<_> = recordings
