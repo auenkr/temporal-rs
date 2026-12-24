@@ -1,8 +1,8 @@
 //! Go selects the visibility API from the operation, including for legacy
 //! targets where the workflow_id field carries a non-workflow business ID.
 
-use super::{Channel, Operation, WorkflowExecution, WorkflowServiceClient, api};
-use tonic::Status;
+use super::{Operation, WorkflowExecution, api};
+use tonic::{Status, IntoRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -28,7 +28,7 @@ impl From<&Operation> for Kind {
 impl Kind {
     pub(super) async fn count(
         self,
-        mut client: WorkflowServiceClient<Channel>,
+        client: temporalio_client::Connection,
         namespace: &str,
         query: &str,
     ) -> Result<i64, Status> {
@@ -36,31 +36,28 @@ impl Kind {
         let query = query.to_owned();
         Ok(match self {
             Self::Workflow => {
-                client
-                    .count_workflow_executions(api::CountWorkflowExecutionsRequest {
+                client.workflow_service().count_workflow_executions(api::CountWorkflowExecutionsRequest {
                         namespace,
                         query,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner()
                     .count
             }
             Self::Activity => {
-                client
-                    .count_activity_executions(api::CountActivityExecutionsRequest {
+                client.workflow_service().count_activity_executions(api::CountActivityExecutionsRequest {
                         namespace,
                         query,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner()
                     .count
             }
             Self::Nexus => {
-                client
-                    .count_nexus_operation_executions(api::CountNexusOperationExecutionsRequest {
+                client.workflow_service().count_nexus_operation_executions(api::CountNexusOperationExecutionsRequest {
                         namespace,
                         query,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner()
                     .count
@@ -70,7 +67,7 @@ impl Kind {
 
     pub(super) async fn list(
         self,
-        mut client: WorkflowServiceClient<Channel>,
+        client: temporalio_client::Connection,
         namespace: &str,
         query: &str,
         page_size: i32,
@@ -81,13 +78,12 @@ impl Kind {
         let next_page_token = token.into();
         Ok(match self {
             Self::Workflow => {
-                let page = client
-                    .list_workflow_executions(api::ListWorkflowExecutionsRequest {
+                let page = client.workflow_service().list_workflow_executions(api::ListWorkflowExecutionsRequest {
                         namespace,
                         query,
                         page_size,
                         next_page_token,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner();
                 (
@@ -99,13 +95,12 @@ impl Kind {
                 )
             }
             Self::Activity => {
-                let page = client
-                    .list_activity_executions(api::ListActivityExecutionsRequest {
+                let page = client.workflow_service().list_activity_executions(api::ListActivityExecutionsRequest {
                         namespace,
                         query,
                         page_size,
                         next_page_token,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner();
                 (
@@ -120,13 +115,12 @@ impl Kind {
                 )
             }
             Self::Nexus => {
-                let page = client
-                    .list_nexus_operation_executions(api::ListNexusOperationExecutionsRequest {
+                let page = client.workflow_service().list_nexus_operation_executions(api::ListNexusOperationExecutionsRequest {
                         namespace,
                         query,
                         page_size,
                         next_page_token,
-                    })
+                    }.into_request())
                     .await?
                     .into_inner();
                 (

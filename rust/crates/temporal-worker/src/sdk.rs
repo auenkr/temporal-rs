@@ -47,7 +47,7 @@ pub struct NamespaceMatching {
     pub max_blob_size: usize,
     pub start_limit: SimpleRateLimiter,
     pub local_sleep: std::time::Duration,
-    pub frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient<tonic::transport::Channel>,
+    pub frontend: temporalio_client::Connection,
     pub batch_rps: f64,
     pub batch_concurrency: usize,
     pub page_size: i32,

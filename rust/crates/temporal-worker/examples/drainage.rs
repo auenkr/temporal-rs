@@ -43,8 +43,8 @@ impl HistoryService for EvalHistory {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--schedule-handoff") {
-        use temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient;
-        let frontend = WorkflowServiceClient::connect(std::env::var("TEMPORAL_ADDRESS")?).await?;
+        let url = Url::parse(&std::env::var("TEMPORAL_ADDRESS")?)?;
+        let frontend = Connection::connect(ConnectionOptions::new(url).build()).await?;
         return temporal_worker::reservation::handoff::manual_trigger(
             frontend,
             std::env::var("TEMPORAL_NAMESPACE")?,
@@ -81,13 +81,23 @@ async fn main() -> anyhow::Result<()> {
     let options = ClientOptions::new(namespace.clone()).build();
     let client = Client::new(connection.clone(), options)?;
     let queue = std::env::var("DRAINAGE_QUEUE")?;
+    // Standalone target capture only serves batch RPCs, not GetSystemInfo.
+    let frontend = match std::env::var("BATCH_FRONTEND_URL") {
+        Ok(address) => {
+            let mut options = ConnectionOptions::new(Url::parse(&address)?).build();
+            options.set_skip_get_system_info(true);
+            Connection::connect(options).await?
+        }
+        Err(std::env::VarError::NotPresent) => connection.clone(),
+        Err(e) => return Err(e.into()),
+    };
     let matching = temporal_worker::sdk::NamespaceMatching {
         max_id_length: 1000,
         history:std::sync::Arc::new(EvalHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)),
         max_blob_size:2*1024*1024,
         start_limit:temporal_common::quotas::SimpleRateLimiter::new(30.0,30),
         local_sleep:std::time::Duration::from_secs(5),
-        frontend: temporal_proto::temporal::api::workflowservice::v1::workflow_service_client::WorkflowServiceClient::connect(std::env::var("BATCH_FRONTEND_URL").or_else(|_|std::env::var("TEMPORAL_ADDRESS"))?).await?,
+        frontend,
         batch_rps: 50.0,
         batch_concurrency: 5,
         page_size: 1000,

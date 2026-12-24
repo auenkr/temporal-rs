@@ -146,16 +146,16 @@ pub fn resolve(activity: ResolveActivity) -> anyhow::Result<Vec<Command>> {
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{StreamExt, stream};
 use temporal_common::quotas::{DynamicRateLimiter, RateLimiter};
-use temporal_proto::temporal::api::{
+use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution,
     workflowservice::v1::{
         self as api, start_batch_operation_request::Operation,
-        workflow_service_client::WorkflowServiceClient,
+
     },
 };
 use temporalio_common::error::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use tonic::{Code, transport::Channel};
+use tonic::{Code, IntoRequest};
 
 fn reject(message: &'static str) -> ActivityError {
     ActivityError::application(ApplicationFailure::non_retryable(message))
@@ -170,7 +170,7 @@ fn visibility_error(error: tonic::Status) -> ActivityError {
 }
 
 async fn apply(
-    client: &mut WorkflowServiceClient<Channel>,
+    client: &temporalio_client::Connection,
     request: &api::StartBatchOperationRequest,
     execution: &WorkflowExecution,
 ) -> Result<(), tonic::Status> {
@@ -189,97 +189,87 @@ async fn apply(
     };
     match request.operation.as_ref() {
         Some(Operation::TerminateActivitiesOperation(op)) => {
-            client
-                .terminate_activity_execution(api::TerminateActivityExecutionRequest {
+            client.workflow_service().terminate_activity_execution(api::TerminateActivityExecutionRequest {
                     namespace,
                     activity_id: execution.workflow_id.clone(),
                     run_id: execution.run_id.clone(),
                     request_id: request_id("terminate-activity", None),
                     identity: op.identity.clone(),
                     reason: op.reason.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::CancelActivitiesOperation(op)) => {
-            client
-                .request_cancel_activity_execution(api::RequestCancelActivityExecutionRequest {
+            client.workflow_service().request_cancel_activity_execution(api::RequestCancelActivityExecutionRequest {
                     namespace,
                     activity_id: execution.workflow_id.clone(),
                     run_id: execution.run_id.clone(),
                     request_id: request_id("cancel-activity", None),
                     identity: op.identity.clone(),
                     reason: op.reason.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::DeleteActivitiesOperation(_)) => {
-            client
-                .delete_activity_execution(api::DeleteActivityExecutionRequest {
+            client.workflow_service().delete_activity_execution(api::DeleteActivityExecutionRequest {
                     namespace,
                     activity_id: execution.workflow_id.clone(),
                     run_id: execution.run_id.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::TerminateNexusOperationsOperation(op)) => {
-            client
-                .terminate_nexus_operation_execution(api::TerminateNexusOperationExecutionRequest {
+            client.workflow_service().terminate_nexus_operation_execution(api::TerminateNexusOperationExecutionRequest {
                     namespace,
                     operation_id: execution.workflow_id.clone(),
                     run_id: execution.run_id.clone(),
                     request_id: request_id("terminate-nexus-operation", None),
                     identity: op.identity.clone(),
                     reason: op.reason.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::CancelNexusOperationsOperation(op)) => {
-            client
-                .request_cancel_nexus_operation_execution(
-                    api::RequestCancelNexusOperationExecutionRequest {
+            client.workflow_service().request_cancel_nexus_operation_execution(api::RequestCancelNexusOperationExecutionRequest {
                         namespace,
                         operation_id: execution.workflow_id.clone(),
                         run_id: execution.run_id.clone(),
                         request_id: request_id("cancel-nexus-operation", None),
                         identity: op.identity.clone(),
                         reason: op.reason.clone(),
-                    },
-                )
+                    }.into_request())
                 .await?;
         }
         Some(Operation::DeleteNexusOperationsOperation(_)) => {
-            client
-                .delete_nexus_operation_execution(api::DeleteNexusOperationExecutionRequest {
+            client.workflow_service().delete_nexus_operation_execution(api::DeleteNexusOperationExecutionRequest {
                     namespace,
                     operation_id: execution.workflow_id.clone(),
                     run_id: execution.run_id.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::ResetOperation(op)) => {
             reset::run(client, request, execution, op).await?;
         }
         Some(Operation::UpdateWorkflowOptionsOperation(op)) => {
-            client
-                .update_workflow_execution_options(api::UpdateWorkflowExecutionOptionsRequest {
+            client.workflow_service().update_workflow_execution_options(api::UpdateWorkflowExecutionOptionsRequest {
                     namespace,
                     workflow_execution,
                     identity: op.identity.clone(),
                     workflow_execution_options: op.workflow_execution_options.clone(),
                     update_mask: op.update_mask.clone(),
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::UnpauseActivitiesOperation(op)) => {
             use api::unpause_activity_request::Activity;
-            use temporal_proto::temporal::api::batch::v1::batch_operation_unpause_activities::Activity as Source;
+            use temporalio_common::protos::temporal::api::batch::v1::batch_operation_unpause_activities::Activity as Source;
             let activity = Some(match op.activity.as_ref() {
                 Some(Source::Type(name)) => Activity::Type(name.clone()),
                 Some(Source::MatchAll(_)) => Activity::UnpauseAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client
-                .unpause_activity(api::UnpauseActivityRequest {
+            client.workflow_service().unpause_activity(api::UnpauseActivityRequest {
                     namespace,
                     execution: workflow_execution,
                     activity,
@@ -288,19 +278,18 @@ async fn apply(
                     reset_heartbeat: op.reset_heartbeat,
                     jitter: op.jitter,
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::ResetActivitiesOperation(op)) => {
             use api::reset_activity_request::Activity;
-            use temporal_proto::temporal::api::batch::v1::batch_operation_reset_activities::Activity as Source;
+            use temporalio_common::protos::temporal::api::batch::v1::batch_operation_reset_activities::Activity as Source;
             let activity = Some(match op.activity.as_ref() {
                 Some(Source::Type(name)) => Activity::Type(name.clone()),
                 Some(Source::MatchAll(_)) => Activity::MatchAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client
-                .reset_activity(api::ResetActivityRequest {
+            client.workflow_service().reset_activity(api::ResetActivityRequest {
                     namespace,
                     execution: workflow_execution,
                     activity,
@@ -310,19 +299,18 @@ async fn apply(
                     keep_paused: op.keep_paused,
                     restore_original_options: op.restore_original_options,
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::UpdateActivityOptionsOperation(op)) => {
             use api::update_activity_options_request::Activity;
-            use temporal_proto::temporal::api::batch::v1::batch_operation_update_activity_options::Activity as Source;
+            use temporalio_common::protos::temporal::api::batch::v1::batch_operation_update_activity_options::Activity as Source;
             let activity = Some(match op.activity.as_ref() {
                 Some(Source::Type(name)) => Activity::Type(name.clone()),
                 Some(Source::MatchAll(_)) => Activity::MatchAll(true),
                 None => return Err(tonic::Status::invalid_argument("missing activity selector")),
             });
-            client
-                .update_activity_options(api::UpdateActivityOptionsRequest {
+            client.workflow_service().update_activity_options(api::UpdateActivityOptionsRequest {
                     namespace,
                     execution: workflow_execution,
                     activity,
@@ -331,36 +319,33 @@ async fn apply(
                     activity_options: op.activity_options.clone(),
                     restore_original: op.restore_original,
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::TerminationOperation(op)) => {
-            client
-                .terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
+            client.workflow_service().terminate_workflow_execution(api::TerminateWorkflowExecutionRequest {
                     namespace,
                     workflow_execution,
                     reason: request.reason.clone(),
                     identity: op.identity.clone(),
                     details: op.details.clone(),
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::CancellationOperation(op)) => {
-            client
-                .request_cancel_workflow_execution(api::RequestCancelWorkflowExecutionRequest {
+            client.workflow_service().request_cancel_workflow_execution(api::RequestCancelWorkflowExecutionRequest {
                     namespace,
                     workflow_execution,
                     reason: request.reason.clone(),
                     identity: op.identity.clone(),
                     request_id: request_id("cancel", None),
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::SignalOperation(op)) => {
-            client
-                .signal_workflow_execution(api::SignalWorkflowExecutionRequest {
+            client.workflow_service().signal_workflow_execution(api::SignalWorkflowExecutionRequest {
                     namespace,
                     workflow_execution,
                     signal_name: op.signal.clone(),
@@ -369,15 +354,14 @@ async fn apply(
                     identity: op.identity.clone(),
                     request_id: request_id("signal", Some(&op.signal)),
                     ..Default::default()
-                })
+                }.into_request())
                 .await?;
         }
         Some(Operation::DeletionOperation(_)) => {
-            client
-                .delete_workflow_execution(api::DeleteWorkflowExecutionRequest {
+            client.workflow_service().delete_workflow_execution(api::DeleteWorkflowExecutionRequest {
                     namespace,
                     workflow_execution,
-                })
+                }.into_request())
                 .await?;
         }
         _ => {
@@ -395,7 +379,7 @@ pub async fn execute(
     input: BatchOperationInput,
     namespace: &str,
     namespace_id: &str,
-    frontend: &WorkflowServiceClient<Channel>,
+    frontend: &temporalio_client::Connection,
     max_rps: f64,
     default_concurrency: usize,
     page_size: i32,
@@ -403,9 +387,13 @@ pub async fn execute(
     if input.admin_request.is_some() {
         return Err(reject("admin batches require the system namespace worker"));
     }
-    let mut request = input
+    let request = input
         .request
         .ok_or_else(|| reject("missing batch request"))?;
+    // The server activity envelope uses server bindings. Cross into the
+    // official SDK once, before selecting the public batch operation.
+    let mut request = api::StartBatchOperationRequest::decode(request.encode_to_vec().as_slice())
+        .map_err(|_| reject("invalid batch request"))?;
     if input.namespace_id != namespace_id || request.namespace != namespace {
         return Err(reject("namespace mismatch"));
     }
@@ -524,7 +512,7 @@ pub async fn execute(
         };
         let mut pending = stream::iter(targets)
             .map(|execution| {
-                let mut client = frontend.clone();
+                let client = frontend.clone();
                 let limiter = &limiter;
                 let terminal = &input.non_retryable_errors;
                 let attempts = input.attempts_on_retryable_error;
@@ -535,7 +523,7 @@ pub async fn execute(
                             limiter.wait_n(1, None).await.map_err(|_| {
                                 tonic::Status::resource_exhausted("batch rate limit")
                             })?;
-                            apply(&mut client, request, &execution).await
+                            apply(&client, request, &execution).await
                         };
                         match tokio::time::timeout(Duration::from_secs(30), send).await {
                             Ok(Ok(_)) => return true,
