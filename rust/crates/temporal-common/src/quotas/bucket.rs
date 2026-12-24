@@ -50,8 +50,11 @@ fn duration_from_tokens(limit: f64, tokens: f64) -> Duration {
     if limit <= 0.0 {
         return Duration::MAX;
     }
-    // The conversion saturates.
-    Duration(((tokens / limit) * 1e9) as i64)
+    let nanos = tokens / limit * 1e9;
+    if nanos > i64::MAX as f64 {
+        return Duration::MAX;
+    }
+    Duration::from_nanos_f64(nanos)
 }
 
 fn tokens_from_duration(limit: f64, d: Duration) -> f64 {

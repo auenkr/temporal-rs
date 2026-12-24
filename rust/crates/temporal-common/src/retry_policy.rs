@@ -9,7 +9,7 @@ use temporal_proto::temporal::api::{
 use crate::{
     enums::GoEnum,
     error::ServiceError,
-    go::Duration,
+    go::{Duration, f64_to_i64},
     timestamp::{from_proto_duration, to_proto_duration, validate_and_cap},
 };
 
@@ -67,7 +67,7 @@ pub fn ensure_defaults(policy: &mut RetryPolicy, defaults: &DefaultRetrySettings
     if from_proto_duration(policy.maximum_interval.as_ref()).is_zero() {
         let initial = from_proto_duration(policy.initial_interval.as_ref());
         // Go drops the fraction of the coefficient and lets the product wrap around.
-        let maximum = (defaults.maximum_interval_coefficient as i64).wrapping_mul(initial.0);
+        let maximum = f64_to_i64(defaults.maximum_interval_coefficient).wrapping_mul(initial.0);
         policy.maximum_interval = Some(to_proto_duration(Duration(maximum)));
     }
     if policy.backoff_coefficient == 0.0 {
