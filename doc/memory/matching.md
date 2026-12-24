@@ -368,3 +368,16 @@ The paired probe therefore verifies every row's execution, scheduled event,
 namespace and stamp and requires the original allocation to survive exactly.
 It also counts SDK poll deliveries and checks a single start and completion.
 The Matching-only probe still requires exactly one row.
+
+Replay evidence uses the Go transfer_queue_task_executor_base.go
+pushWorkflowTask contract. Clock.Clock is the transfer task ID and Clock.ShardId
+selects its shard. Before restarting History, read that exact transfer_tasks
+row and decode TransferTaskInfo. The normal transfer ack interval is 30s,
+so a persisted transfer can outlive the first successful AddWorkflowTask and
+be picked up again by the new shard owner. Extra matching rows without that
+proof fail. Compare the complete TaskInfo including clock and priority, with
+Matching's own creation timestamp removed and expiry expressed as TTL. The
+original allocation must remain byte-equivalent after decoding. Keep the SDK
+worker polling and require zero rows for this run in tasks and tasks_v2
+within 110s, then check one delivery and one history start and completion.
+The default Matching ack interval is 60s and deletion interval is 15s.
