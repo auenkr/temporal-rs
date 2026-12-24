@@ -167,7 +167,7 @@ impl Progress {
             || batch
                 .replication_tasks
                 .iter()
-                .any(|t| t.source_task_id >= end || t.priority != batch.priority)
+                .any(|t| t.source_task_id >= end || (tiered && t.priority != batch.priority))
         {
             return Err(Error::invalid_argument(
                 "invalid replication watermark or priority",

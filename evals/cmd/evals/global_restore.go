@@ -148,6 +148,12 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return err
 	}
 	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "receiver" {
+		mode = "go"
+		if offset != 0 {
+			mode = "history"
+		}
+	}
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
@@ -487,7 +493,7 @@ func restoreRejections(ctx context.Context, active, standby *restoreCluster, nam
 // no replication stream consumer yet, independently of frontend forwarding.
 func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name string, streamEpoch time.Time) error {
 	mode := os.Getenv("RESTORE_RUST_PEERS")
-	if mode == "go" || mode == "matching" {
+	if mode == "go" || mode == "matching" || mode == "receiver" {
 		if err := waitForReplicationAcks(ctx, standby.name, streamEpoch); err != nil {
 			return err
 		}
@@ -515,6 +521,15 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 	if mode == "history" || mode == "both" {
 		return nil
 	}
+	conn, err := grpc.NewClient("127.0.0.1:8234", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	ns, err := standby.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
 	return awaitRestore(ctx, "standby stored the same five events with redirection disabled", func(ctx context.Context) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		response, err := standby.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{
@@ -525,6 +540,17 @@ func restoreWorkflow(ctx context.Context, active, standby *restoreCluster, name 
 		}
 		if !proto.Equal(response.History, history) {
 			return fmt.Errorf("standby history differs: %v", response.History)
+		}
+		state, err := historyservice.NewHistoryServiceClient(conn).GetMutableState(local, &historyservice.GetMutableStateRequest{NamespaceId: ns.NamespaceInfo.Id, Execution: execution})
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(state.Execution, execution) || state.NextEventId != 6 || state.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || len(state.GetVersionHistories().GetHistories()) != 1 {
+			return fmt.Errorf("unexpected standby state %v", state)
+		}
+		items := state.VersionHistories.Histories[0].Items
+		if len(items) != 1 || items[0].EventId != 5 || items[0].Version != history.Events[4].Version {
+			return fmt.Errorf("unexpected standby version history %v", items)
 		}
 		return nil
 	})
