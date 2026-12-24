@@ -58,6 +58,7 @@ pub use self::workflow_task::{
 };
 use super::checksum;
 use super::pending::Pending;
+use super::query::QueryRegistry;
 use super::state_status::set_state_status;
 use crate::constants::{BUFFERED_EVENT_ID, EMPTY_VERSION, FIRST_EVENT_ID};
 use crate::error::{Error, NamespaceKey, Result};
@@ -228,6 +229,7 @@ pub struct MutableState {
     speculative_timeout_task: Option<Task>,
     schedule_to_start_timeout_task: Option<Task>,
     start_to_close_timeout_task: Option<Task>,
+    query_registry: QueryRegistry,
 }
 
 impl MutableState {
@@ -298,6 +300,7 @@ impl MutableState {
             speculative_timeout_task: None,
             schedule_to_start_timeout_task: None,
             start_to_close_timeout_task: None,
+            query_registry: QueryRegistry::default(),
             shard,
             settings,
             namespace,
@@ -407,6 +410,10 @@ impl MutableState {
 
     pub fn execution_state(&self) -> &WorkflowExecutionState {
         &self.execution_state
+    }
+
+    pub fn query_registry(&self) -> &QueryRegistry {
+        &self.query_registry
     }
 
     pub fn pending(&self) -> &Pending {

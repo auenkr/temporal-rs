@@ -6,6 +6,7 @@ pub mod event_loader;
 mod external_payloads;
 pub mod mutable_state;
 pub mod pending;
+pub mod query;
 pub mod retry;
 pub mod state_status;
 pub mod storage_usage;
