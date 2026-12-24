@@ -131,8 +131,9 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			callbacks = append(callbacks, callback(successPath))
 			siblingURL = server.URL + successPath
 		}
+		requestID := uuid.NewString()
 		start, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: uuid.NewString(),
+			Namespace: env.Namespace, WorkflowId: workflowID, RequestId: requestID,
 			WorkflowType: &commonpb.WorkflowType{Name: "completeWorkflow"},
 			TaskQueue:    &taskqueuepb.TaskQueue{Name: queue}, Input: payload,
 			CompletionCallbacks: callbacks,
@@ -141,6 +142,11 @@ func callbackScenario(name, original string, retry bool) Scenario {
 			return err
 		}
 		run := env.Client.GetWorkflow(ctx, workflowID, start.RunId)
+		if name == "callback_start" {
+			if err := inspectRegistration(ctx, id, run, requestID, callbacks); err != nil {
+				return err
+			}
+		}
 		verifyInvocation = func(route string, attempt int32) error {
 			return inspectInvocation(ctx, id, run, server.URL, route, attempt)
 		}
