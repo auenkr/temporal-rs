@@ -410,8 +410,10 @@ mod tests {
             .add(TestExecutable::new(timer), after(200), None);
         f.rescheduler.reschedule_namespace("c");
         assert_eq!(f.wake_at(), Some(after(60)));
+        // Immediate tasks have the epoch as their time.
+        f.time.advance(Duration::SECOND);
         f.rescheduler.reschedule_namespace("a");
-        assert_eq!(f.wake_at(), Some(EPOCH));
+        assert_eq!(f.wake_at(), Some(after(1)));
         f.rescheduler.submit_due();
         assert_eq!(f.submitted(), ["a", "a"]);
         let precise = add(after(30), Duration::MILLISECOND);
