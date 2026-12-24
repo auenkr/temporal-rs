@@ -480,6 +480,15 @@ The eval `lose_frontend_while_polling` covers polls whose client is gone: it kil
 live poller has to get each task within 5 s, for both task types. A lost poller would keep a task until
 its timeout of 20 s.
 
+## Requests wait for a user data write
+
+Go holds the lock of the user data during a write, which takes about 100 ms. So a task, a query or a fetch
+by another partition that comes meanwhile waits and sees the new data. Rust answered with the old data at
+first, so a task that was added right after `SetWorkerDeploymentCurrentVersion` had returned did not know
+the new current version. Go's functional tests `TestPinnedCaN_*` failed by that ("expected
+targetWorkerDeploymentVersionChanged=true"). Requests now read with `UserDataManager::latest_user_data`,
+which waits for the write; use `user_data` only in background jobs and callbacks.
+
 ## Rows of completed tasks that stay
 
 Go and Rust leave rows of completed tasks in `tasks`, so a test must not expect an empty table. A reader
