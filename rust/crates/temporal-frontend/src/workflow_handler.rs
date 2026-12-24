@@ -168,6 +168,10 @@ impl Context {
 }
 
 impl WorkflowHandler {
+    pub fn stores(&self) -> &Stores {
+        &self.stores
+    }
+
     pub fn new(
         config: &Arc<Collection>,
         registry: Arc<Registry>,

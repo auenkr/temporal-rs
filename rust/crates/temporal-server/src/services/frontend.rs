@@ -29,6 +29,7 @@ struct Frontend {
     chain: Arc<Chain>,
     routes: Routes,
     health: HealthReporter,
+    stores: temporal_frontend::workflow_handler::Stores,
 }
 
 /// Wrap all RPCs, including namespace calls, in the same interceptor chain.
@@ -39,25 +40,19 @@ pub async fn workflow_service(
     namespaces: Arc<NamespaceHandler>,
 ) -> Box<dyn Service> {
     let workflow = Arc::new(workflow.with_namespaces(namespaces));
-    serve_workflow(shared, chain, workflow).await
-}
-
-/// Attach a WorkflowService implementation to the shared frontend lifecycle.
-pub async fn serve_workflow<
-    T: temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService,
->(
-    shared: &Shared,
-    chain: Arc<Chain>,
-    workflow: Arc<T>,
-) -> Box<dyn Service> {
+    let stores = workflow.stores().clone();
+    let admin = Arc::new(admin::Admin { shared: shared.clone(), stores: stores.clone() });
+    let admin = Intercepted::new(chain.clone(), admin);
     let intercepted = Intercepted::new(chain.clone(), workflow);
     let (health, reporter) = health_reporter();
-    let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted));
+    let routes = Routes::new(reporter).add_service(WorkflowServiceServer::new(intercepted))
+        .add_service(admin::AdminServiceServer::new(admin));
     let service = Frontend {
         shared: shared.clone(),
         chain,
         routes,
         health,
+        stores,
     };
     service.set_status(ServingStatus::NotServing).await;
     Box::new(service)
@@ -65,7 +60,7 @@ pub async fn serve_workflow<
 
 impl Frontend {
     async fn set_status(&self, status: ServingStatus) {
-        for name in ["", WORKFLOW] {
+        for name in ["", WORKFLOW, "temporal.api.adminservice.v1.AdminService"] {
             self.health.set_service_status(name, status).await;
         }
     }
@@ -102,6 +97,7 @@ impl Service for Frontend {
     }
 
     async fn stop(&self) {
+        self.stores.visibility.close().await;
         self.chain.set_healthy(false);
     }
 
@@ -189,5 +185,8 @@ pub async fn namespace_handler(
     )))
 }
 
+mod admin;
+mod production;
+pub use production::build;
 mod workflows;
 pub use workflows::workflow_handler;

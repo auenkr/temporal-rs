@@ -325,7 +325,7 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | AddSearchAttributes | no |
 | RemoveSearchAttributes | no |
 | GetSearchAttributes | no |
-| DescribeCluster | no |
+| DescribeCluster | partial |
 | ListClusters | no |
 | ListClusterMembers | no |
 | AddOrUpdateRemoteCluster | no |
@@ -400,3 +400,21 @@ events. After the Go frontend replaces Rust, the harness compares both complete
 histories using proto.Equal. The same Go history, matching and worker processes
 stay up throughout. CHASM worker state, remote clusters and archival are outside
 the fixture.
+
+### Production CLI coverage
+
+The public frontend is registered for single-cluster SQL gRPC use. Registration
+selects the Rust server in production evals and does not assert interchangeability.
+The workflow table describes handler implementations. A handler marked yes can
+still require a backend that is unavailable in this binary.
+
+- AdminService exposes DescribeCluster through the same authorization chain,
+  using the live membership monitor and persisted cluster metadata. Other
+  admin methods use generated UNIMPLEMENTED defaults. OperatorService,
+  reflection, HTTP and internal-frontend are not registered.
+- Global namespace replication is rejected at startup. Archive destinations
+  have no provider, and archived history cannot be read. CHASM worker state
+  calls, including the heartbeat path, have no backend.
+- UpdateNamespace, schedules, worker deployment administration and other
+  workflow rows marked no remain unimplemented. The fixture is retained for
+  its Go → Rust → Go checks independently of production evals.
