@@ -1,0 +1,17 @@
+[package]
+name = "temporal-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost.workspace = true
+temporal-common = { path = "../temporal-common" }
+temporal-proto.workspace = true
+temporal-searchattribute = { path = "../temporal-searchattribute" }
+temporal-worker-versioning = { path = "../temporal-worker-versioning" }
+
+[lints]
+workspace = true
