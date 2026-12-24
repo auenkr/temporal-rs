@@ -421,7 +421,7 @@ impl Lease {
         Ok(self)
     }
 
-    async fn load(&mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Start> {
+    pub(crate) async fn load(&mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Start> {
         if self.request.run_id.is_empty() || self.request.shard_id != shard.shard_id() {
             return Err(Error::invalid_argument(
                 "expected a concrete run in the locked namespace",
