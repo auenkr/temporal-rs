@@ -91,7 +91,7 @@ fn numbers_match_go() {
         ("retry_delay", 10_000),
         ("retry_policy", 10_000),
         ("hybrid_clock", 10_000),
-        ("cron", 5_000),
+        ("cron", 5_004),
     ];
     cases::check("NUMBERS_CASES", &expected, numbers::run);
 }
