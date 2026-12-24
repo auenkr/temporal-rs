@@ -395,10 +395,23 @@ impl ExecutionStore for FakeStore {
 
     async fn get_current_execution(
         &self,
-        _: &types::WorkflowKeyRequest,
+        request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetCurrentExecutionResponse> {
         self.call("get_current", |_| Ok(())).await?;
-        Err(PersistenceError::NotFound("no current run".into()))
+        // The only run that the store keeps is the current one.
+        let rows = self.rows();
+        let snapshot = rows
+            .snapshot
+            .as_ref()
+            .filter(|s| {
+                s.namespace_id == request.namespace_id && s.workflow_id == request.workflow_id
+            })
+            .ok_or_else(|| PersistenceError::NotFound("no current run".into()))?;
+        Ok(types::GetCurrentExecutionResponse {
+            run_id: snapshot.run_id.clone(),
+            execution_state: Stored::<pb::WorkflowExecutionState>::from_blob(&snapshot.execution_state)?
+                .into_message(),
+        })
     }
 
     async fn get_workflow_execution(
