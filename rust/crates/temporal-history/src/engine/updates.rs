@@ -4,7 +4,6 @@ use super::*;
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::update::{Limits, Registry, StoredUpdates, WithEffects};
 use temporal_proto::temporal::api::enums::v1::UpdateWorkflowExecutionLifecycleStage as Stage;
-use temporal_proto::temporal::api::protocol::v1::Message;
 use temporal_proto::temporal::api::update::v1::UpdateRef;
 use temporal_proto::temporal::api::workflowservice::v1 as public;
 use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
@@ -17,34 +16,6 @@ pub(super) fn loader(shard: &dyn ShardContext) -> EventLoader {
         shard_id: shard.shard_id(),
         shard_uuid: shard.owner().to_owned(),
     }
-}
-
-pub(super) async fn process(
-    state: &mut MutableState,
-    registry: &Registry,
-    events: &EventLoader,
-    effects: &mut WriteEffects,
-    message: &Message,
-) -> Result<()> {
-    let update = match registry
-        .find(
-            &StoredUpdates { state, events },
-            &message.protocol_instance_id,
-        )
-        .await
-    {
-        Some(update) => update,
-        None => registry
-            .try_resurrect(message)?
-            .ok_or_else(|| Error::invalid_argument("unknown update instance"))?,
-    };
-    update.on_protocol_message(
-        message,
-        &mut WithEffects {
-            state,
-            effects: &mut effects.0,
-        },
-    )
 }
 
 impl WorkflowApi {

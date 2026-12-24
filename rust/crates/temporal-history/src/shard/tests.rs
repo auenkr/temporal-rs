@@ -1,5 +1,6 @@
 //! Shards on a store in memory that can fail, lose answers and apply writes late.
 
+mod admin;
 mod context;
 mod controller;
 mod queues;
@@ -31,6 +32,7 @@ use temporal_persistence::manager::shard::ShardManager;
 use temporal_persistence::store::{ExecutionStore, ShardStore};
 use temporal_persistence::tasks::{Category, Key};
 use temporal_persistence::types::{self, HistoryTask};
+use temporal_persistence::wire::WorkflowExecutionState as WireState;
 use temporal_persistence::{DataBlob, PersistenceError, Stored};
 use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
@@ -161,9 +163,9 @@ impl Rows {
     }
 
     /// The state in the current record. Only runs with a start event have a first run.
-    fn current(&self, namespace_id: &str, workflow_id: &str) -> Option<pb::WorkflowExecutionState> {
+    fn current(&self, namespace_id: &str, workflow_id: &str) -> Option<WireState> {
         let row = self.snapshot.as_ref()?;
-        let state = pb::WorkflowExecutionState::decode(row.execution_state.data.as_slice());
+        let state = WireState::decode(row.execution_state.data.as_slice());
         let state = state.expect("a valid state");
         let same = row.namespace_id == namespace_id && row.workflow_id == workflow_id;
         (same && !state.first_execution_run_id.is_empty()).then_some(state)
@@ -176,7 +178,7 @@ impl Rows {
         };
         let last_write_version = self.snapshot.as_ref().unwrap().last_write_version;
         if request.mode == types::CreateWorkflowMode::UpdateCurrent
-            && state.state() == WorkflowExecutionState::Completed
+            && state.state == WorkflowExecutionState::Completed as i32
             && state.run_id == request.previous_run_id
             && last_write_version == request.previous_last_write_version
         {
@@ -467,7 +469,8 @@ impl ExecutionStore for FakeStore {
         &self,
         request: &types::WorkflowKeyRequest,
     ) -> StoreResult<types::GetWorkflowExecutionResponse> {
-        let rows = self.rows();
+        let mut rows = self.rows();
+        rows.calls.push("get_workflow");
         let snapshot = rows
             .snapshot
             .iter()

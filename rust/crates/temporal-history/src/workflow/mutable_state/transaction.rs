@@ -6,7 +6,7 @@ use temporal_proto::temporal::api::common::v1::Principal;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
 use temporal_proto::temporal::server::api::persistence::v1::state_machine_tombstone::StateMachineKey;
 use temporal_proto::temporal::server::api::persistence::v1::{
-    StateMachineTombstone, StateMachineTombstoneBatch,
+    StateMachineTombstone, StateMachineTombstoneBatch, StorageUsage,
 };
 
 use super::*;
@@ -524,22 +524,34 @@ impl MutableState {
     // Statistics
 
     fn accrue_storage_usage(&mut self, now: Time) {
-        if self.state_in_db != State::Completed {
-            let stats = self.execution_info.execution_stats.unwrap_or_default();
-            let delta = storage_usage::delta(
-                self.size_at_last_transaction,
-                stats.history_size,
-                self.last_transaction_time,
-                now,
-            );
-            if delta != Default::default() {
-                let usage = storage_usage::add(stats.storage_usage.as_ref(), &delta);
-                let stats = self.execution_info.execution_stats.get_or_insert_default();
-                stats.storage_usage = Some(usage);
-            }
+        if let Some(usage) = self.storage_usage_since_transaction(now) {
+            let stats = self.execution_info.execution_stats.get_or_insert_default();
+            stats.storage_usage = Some(usage);
         }
         self.size_at_last_transaction = self.approximate_persisted_size();
         self.last_transaction_time = now;
+    }
+
+    /// The stored usage plus that since the last transaction, or `None` if nothing was added.
+    fn storage_usage_since_transaction(&self, now: Time) -> Option<StorageUsage> {
+        if self.state_in_db == State::Completed {
+            return None;
+        }
+        let stats = self.execution_info.execution_stats.unwrap_or_default();
+        let delta = storage_usage::delta(
+            self.size_at_last_transaction,
+            stats.history_size,
+            self.last_transaction_time,
+            now,
+        );
+        (delta != StorageUsage::default())
+            .then(|| storage_usage::add(stats.storage_usage.as_ref(), &delta))
+    }
+
+    /// The storage used until now, if any. A closed run uses no more.
+    pub fn current_storage_usage(&self) -> Option<StorageUsage> {
+        self.storage_usage_since_transaction(self.now())
+            .or_else(|| self.execution_info.execution_stats?.storage_usage)
     }
 
     fn generate_checksum(&self) -> Option<Checksum> {

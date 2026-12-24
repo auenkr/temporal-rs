@@ -7,6 +7,7 @@ pub mod child;
 mod command_attributes;
 mod commands;
 mod continuation;
+mod describe;
 mod history;
 mod query;
 pub(crate) mod query_deadline;
@@ -89,8 +90,9 @@ impl WorkflowApi {
     }
 
     /// GetWorkflowLease. A newer comparable clock might mean this host lost
-    /// the shard. Ask storage before reporting an invalid task token.
-    async fn running(
+    /// the shard. Ask storage before reporting an invalid task token. The run
+    /// may be closed.
+    async fn located(
         &self,
         shard: &Arc<dyn ShardContext>,
         key: WorkflowKey,
@@ -109,10 +111,7 @@ impl WorkflowApi {
             .load_ready(shard.clone(), (self.settings)(&key.namespace_id))
             .await?;
         let state = lease.state().expect("loaded");
-        if state.is_running() {
-            return Ok(lease);
-        }
-        if key.run_id.is_empty() {
+        if !state.is_running() && key.run_id.is_empty() {
             let run = state.workflow_key().run_id;
             let current = self
                 .cache
@@ -124,6 +123,19 @@ impl WorkflowApi {
                     "unable to locate current workflow execution",
                 ));
             }
+        }
+        Ok(lease)
+    }
+
+    async fn running(
+        &self,
+        shard: &Arc<dyn ShardContext>,
+        key: WorkflowKey,
+        clock: Option<VectorClock>,
+    ) -> Result<Lease> {
+        let mut lease = self.located(shard, key, clock).await?;
+        if lease.state().expect("loaded").is_running() {
+            return Ok(lease);
         }
         Err(Error::not_found("workflow execution already completed"))
     }

@@ -73,7 +73,7 @@ impl Run {
         Box::pin(self.api.signal_with_start_workflow_execution(request)).await
     }
 
-    async fn close(&mut self) {
+    pub(super) async fn close(&mut self) {
         let (_, token) = self.poll().await;
         let attributes = Attributes::CompleteWorkflowExecutionCommandAttributes(
             CompleteWorkflowExecutionCommandAttributes::default(),

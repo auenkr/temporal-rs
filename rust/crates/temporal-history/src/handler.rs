@@ -223,6 +223,7 @@ workflow_methods! {
     terminate_workflow_execution TerminateWorkflowExecutionRequest TerminateWorkflowExecutionResponse terminate_request.workflow_execution,
     update_workflow_execution UpdateWorkflowExecutionRequest UpdateWorkflowExecutionResponse request.workflow_execution,
     poll_workflow_execution_update PollWorkflowExecutionUpdateRequest PollWorkflowExecutionUpdateResponse request.update_ref.workflow_execution,
+    describe_mutable_state DescribeMutableStateRequest DescribeMutableStateResponse execution,
     describe_workflow_execution DescribeWorkflowExecutionRequest DescribeWorkflowExecutionResponse request.execution,
     schedule_workflow_task ScheduleWorkflowTaskRequest ScheduleWorkflowTaskResponse workflow_execution,
     record_child_execution_completed RecordChildExecutionCompletedRequest RecordChildExecutionCompletedResponse parent_execution,
