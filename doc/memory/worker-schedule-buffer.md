@@ -38,3 +38,20 @@ these different command sequences cannot be exchanged mid-run. Keep the
 scheduler off system queues until marker replay, compiled specs, recurring
 timers, backfill, watcher refresh, and CHASM handoff are implemented. The
 legacy protobuf continuation is separate from CHASM persistence.
+
+## Local activity marker boundary
+
+Go SDK v1.51.0 internal/internal_event_handlers.go serializes ActivityID,
+ActivityType, ReplayTime, Attempt and Backoff as JSON in the LocalActivity
+marker data. Backoff is an integer number of nanoseconds. Failure is on
+the event itself, while a successful return uses the result detail. Go
+looks up a pending execution by ActivityID and checks ActivityType.
+
+SDK Core v1.4.0 crates/protos/src/protos/constants.rs hardcodes
+`core_local_activity`. Its external_data.LocalActivityMarkerData requires
+a sequence and uses a different JSON shape. ScheduleLocalActivity cannot
+select Go's marker name or metadata. A reader for Go history is useful for
+reconstructing the result but does not change Core's replay state machine.
+The isolated eval forces a retry of the Go scheduler's StartWorkflow, reads
+the original marker in both languages and checks the continuation input
+against the marker's target ID and start time. No history is rewritten.

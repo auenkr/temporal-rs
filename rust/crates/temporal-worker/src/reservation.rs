@@ -30,6 +30,7 @@ use temporalio_sdk_core::{
 use tokio_util::sync::CancellationToken;
 
 mod schedule;
+pub mod go_marker;
 
 const WORKFLOW: &str = "temporal-sys-dummy-workflow";
 

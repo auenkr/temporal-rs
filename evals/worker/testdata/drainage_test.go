@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -296,7 +298,13 @@ func TestDeploymentDrainage(t *testing.T) {
 		w.RegisterWorkflow(compareMatching)
 		w.RegisterWorkflow(exerciseSchedule)
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
-		w.RegisterActivity(schedule.StartWorkflow)
+		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
+			info := activity.GetInfo(ctx)
+			if strings.HasPrefix(info.WorkflowExecution.ID, "schedule-state-") && info.Attempt == 1 {
+				return nil, errors.New("retry the local start once")
+			}
+			return schedule.StartWorkflow(ctx, input)
+		}, activity.RegisterOptions{Name: "StartWorkflow"})
 		w.RegisterActivity(schedule.WatchWorkflow)
 		w.RegisterActivity(schedule.CancelWorkflow)
 		w.RegisterActivity(schedule.TerminateWorkflow)
@@ -704,6 +712,74 @@ func verifyScheduleState(t *testing.T, ctx context.Context, cli client.Client, n
 	next := event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
 	if next == "" || check(next) != targetRun {
 		t.Fatal("continue-as-new lost the schedule state")
+	}
+	var continued schedulespb.StartScheduleArgs
+	if err := sdk.PreferProtoDataConverter.FromPayloads(event.GetWorkflowExecutionContinuedAsNewEventAttributes().GetInput(), &continued); err != nil {
+		t.Fatal(err)
+	}
+	if continued.InitialPatch != nil || continued.GetState().GetConflictToken() != 2 ||
+		len(continued.GetInfo().GetRecentActions()) != 1 ||
+		continued.Info.RecentActions[0].GetStartWorkflowResult().GetRunId() != targetRun {
+		t.Fatalf("unexpected continuation payload: %v", &continued)
+	}
+	if queue == goQueue {
+		verifyLocalStartMarker(t, ctx, cli, id, run.GetRunID(), continued.Info.RecentActions[0])
+	}
+}
+
+func verifyLocalStartMarker(t *testing.T, ctx context.Context, cli client.Client, id, runID string, action *schedulepb.ScheduleActionResult) {
+	t.Helper()
+	events := cli.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	count := 0
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := event.GetMarkerRecordedEventAttributes()
+		if marker.GetMarkerName() != "LocalActivity" {
+			continue
+		}
+		var data struct {
+			ActivityID, ActivityType string
+			Attempt                  int32
+			Backoff                  time.Duration
+			ReplayTime               time.Time
+		}
+		if err := sdk.PreferProtoDataConverter.FromPayloads(marker.Details["data"], &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.ActivityType != "StartWorkflow" {
+			continue
+		}
+		count++
+		if data.ActivityID == "" || data.ReplayTime.IsZero() || data.Attempt != 2 || data.Backoff != 0 || marker.Failure != nil {
+			t.Fatalf("unexpected marker: %+v, %v", data, marker.Failure)
+		}
+		var result schedulespb.StartWorkflowResponse
+		if err := sdk.PreferProtoDataConverter.FromPayloads(marker.Details["result"], &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.RunId != action.StartWorkflowResult.RunId || !proto.Equal(result.RealStartTime, action.ActualTime) {
+			t.Fatalf("start result disagrees with continuation: %v", &result)
+		}
+		raw, err := proto.Marshal(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"), "--read-go-start")
+		cmd.Stdin, cmd.Stderr = bytes.NewReader(raw), os.Stderr
+		output, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rust schedulespb.StartWorkflowResponse
+		if err := proto.Unmarshal(output, &rust); err != nil || !proto.Equal(&rust, &result) {
+			t.Fatalf("Rust marker result: %v %v", &rust, err)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("found %d Go local start markers", count)
 	}
 }
 

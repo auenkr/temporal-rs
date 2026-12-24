@@ -50,6 +50,19 @@ impl MatchingService for EvalMatching {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--read-go-start") {
+        use prost::Message;
+        use std::io::{Read, Write};
+        use temporal_proto::temporal::api::history::v1::MarkerRecordedEventAttributes;
+        use temporal_worker::reservation::go_marker::LocalActivity;
+        let mut bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut bytes)?;
+        let event = MarkerRecordedEventAttributes::decode(bytes.as_slice())?;
+        let marker = LocalActivity::read(&event)?;
+        anyhow::ensure!(marker.metadata.attempt == 2 && marker.metadata.backoff == 0);
+        std::io::stdout().write_all(&marker.start_result()?.encode_to_vec())?;
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--replay-reservation") {
         use std::io::Read;
         let mut history = Vec::new();
