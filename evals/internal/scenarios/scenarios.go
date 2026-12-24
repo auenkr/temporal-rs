@@ -292,6 +292,9 @@ func timer(ctx context.Context, e *Env) error {
 	if elapsed := time.Since(started); elapsed < duration {
 		return fmt.Errorf("timer fired after %s, want at least %s", elapsed, duration)
 	}
+	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_STARTED, 1); err != nil {
+		return err
+	}
 	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_FIRED, 1)
 }
 
@@ -347,6 +350,12 @@ func cancellation(ctx context.Context, e *Env) error {
 	var canceled *temporal.CanceledError
 	if err := run.Get(ctx, nil); !errors.As(err, &canceled) {
 		return fmt.Errorf("workflow returned %v, want CanceledError", err)
+	}
+	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_CANCELED, 1); err != nil {
+		return err
+	}
+	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_FIRED, 0); err != nil {
+		return err
 	}
 	return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, 1)
 }

@@ -152,6 +152,16 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	defer env.Close()
 	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "signal_timers" {
+		selected = []scenarios.Scenario{}
+		for _, scenario := range scenarios.All {
+			switch scenario.Name {
+			case "signal", "timer", "cancellation":
+				selected = append(selected, scenario)
+			}
+		}
+		selected = append(selected, scenarios.TimeoutVisibility)
+	}
 	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
 		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
 	}

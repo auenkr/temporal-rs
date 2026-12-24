@@ -3,6 +3,7 @@ package scenarios
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -70,12 +72,28 @@ func timeoutVisibility(ctx context.Context, e *Env) error {
 	if len(first.TaskToken) == 0 || first.Attempt != 1 {
 		return fmt.Errorf("expected first delivery, got attempt %d", first.Attempt)
 	}
+	ns, err := service.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: e.Namespace})
+	if err != nil {
+		return err
+	}
+	if err := verifyDuplicateStart(ctx, e.Namespace, ns.GetNamespaceInfo().GetId(), queue, first); err != nil {
+		return err
+	}
 	second, err := poll()
 	if err != nil {
 		return err
 	}
 	if second.WorkflowExecution.GetRunId() != run.GetRunID() || second.Attempt != 2 || bytes.Equal(first.TaskToken, second.TaskToken) {
 		return fmt.Errorf("expected redelivery for %s, got %v attempt %d", run.GetRunID(), second.WorkflowExecution, second.Attempt)
+	}
+	_, err = service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: e.Namespace,
+		Identity:  "queue-eval",
+		TaskToken: first.TaskToken,
+	})
+	var stale *serviceerror.NotFound
+	if !errors.As(err, &stale) {
+		return fmt.Errorf("expected expired token rejection, got %v", err)
 	}
 	_, err = service.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Namespace: e.Namespace,
@@ -92,6 +110,9 @@ func timeoutVisibility(ctx context.Context, e *Env) error {
 		return fmt.Errorf("complete redelivery: %w", err)
 	}
 	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, 1); err != nil {
+		return err
+	}
+	if err := e.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, 2); err != nil {
 		return err
 	}
 	return visible(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED)
