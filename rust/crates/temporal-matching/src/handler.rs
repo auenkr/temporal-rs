@@ -39,7 +39,10 @@ fn partitions(
         .map(|id| {
             let key = queue.normal_partition(id).rpc_name();
             let owner_host_name = lookup(&key)?;
-            Ok(TaskQueuePartitionMetadata { key, owner_host_name })
+            Ok(TaskQueuePartitionMetadata {
+                key,
+                owner_host_name,
+            })
         })
         .collect()
 }
@@ -52,7 +55,12 @@ impl MatchingService for Handler {
     ) -> Result<Response<ListTaskQueuePartitionsResponse>, Status> {
         let (metadata, _, request) = request.into_parts();
         scope::scope(metadata, async {
-            let namespace = self.services.queues.namespaces.by_name(&request.namespace).await?;
+            let namespace = self
+                .services
+                .queues
+                .namespaces
+                .by_name(&request.namespace)
+                .await?;
             let queue = request.task_queue.unwrap_or_default();
             let family = TaskQueueFamily::new(namespace.id(), &queue.name)?;
             let list = |kind| {
@@ -76,9 +84,14 @@ impl MatchingService for Handler {
         request: Request<GetBuildIdTaskQueueMappingRequest>,
     ) -> Result<Response<GetBuildIdTaskQueueMappingResponse>, Status> {
         let (metadata, _, request) = request.into_parts();
-        let lookup = self.services.user_data_store.get_task_queues_by_build_id(&request.namespace_id, &request.build_id);
+        let lookup = self
+            .services
+            .user_data_store
+            .get_task_queues_by_build_id(&request.namespace_id, &request.build_id);
         let task_queues = scope::scope(metadata, lookup).await.map_err(Error::from)?;
-        Ok(Response::new(GetBuildIdTaskQueueMappingResponse { task_queues }))
+        Ok(Response::new(GetBuildIdTaskQueueMappingResponse {
+            task_queues,
+        }))
     }
 }
 

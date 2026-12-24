@@ -3168,6 +3168,7 @@ dependencies = [
  "temporal-common",
  "temporal-config",
  "temporal-dynamicconfig",
+ "temporal-matching",
  "temporal-membership",
  "temporal-namespace",
  "temporal-persistence",

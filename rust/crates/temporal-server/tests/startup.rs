@@ -14,8 +14,8 @@ use temporal_membership::ServiceName;
 use temporal_persistence::manager::{Calls, ExecutionOptions, ManagerFactory, RetryPolicy};
 use temporal_persistence::sql::SqlFactory;
 use temporal_persistence::types::GetNamespaceRequest;
-use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
+use temporal_proto::temporal::server::api::matchingservice::v1 as matching;
 use temporal_server::startup::{Listener, Service, Services, Shared, run_until};
 use tokio::sync::oneshot;
 use tonic::service::Routes;
@@ -82,8 +82,12 @@ impl Service for Stub {
         if self.shared.name == ServiceName::Matching {
             let peer = Arc::new(UnusedPeer);
             let service = temporal_server::services::matching::server(
-                &self.shared, peer.clone(), peer.clone(), peer,
-            ).unwrap();
+                &self.shared,
+                peer.clone(),
+                peer.clone(),
+                peer,
+            )
+            .unwrap();
             routes.add_service(service)
         } else {
             routes
@@ -245,8 +249,13 @@ async fn serves_until_it_is_told_to_stop() {
                 .await;
             }
             if shared.name == ServiceName::Matching {
-                let channel = tonic::transport::Endpoint::from_shared(url.clone()).unwrap().connect().await.unwrap();
-                let mut rpc = matching::matching_service_client::MatchingServiceClient::new(channel);
+                let channel = tonic::transport::Endpoint::from_shared(url.clone())
+                    .unwrap()
+                    .connect()
+                    .await
+                    .unwrap();
+                let mut rpc =
+                    matching::matching_service_client::MatchingServiceClient::new(channel);
                 let request = matching::ListTaskQueuePartitionsRequest {
                     namespace: "temporal-system".into(),
                     task_queue: Some(temporal_proto::temporal::api::taskqueue::v1::TaskQueue {
@@ -255,8 +264,15 @@ async fn serves_until_it_is_told_to_stop() {
                     }),
                     ..Default::default()
                 };
-                let info = rpc.list_task_queue_partitions(request).await.unwrap().into_inner();
-                for partitions in [info.activity_task_queue_partitions, info.workflow_task_queue_partitions] {
+                let info = rpc
+                    .list_task_queue_partitions(request)
+                    .await
+                    .unwrap()
+                    .into_inner();
+                for partitions in [
+                    info.activity_task_queue_partitions,
+                    info.workflow_task_queue_partitions,
+                ] {
                     assert_eq!(partitions[0].key, "orders");
                     assert_eq!(partitions[0].owner_host_name, shared.host.address());
                 }
