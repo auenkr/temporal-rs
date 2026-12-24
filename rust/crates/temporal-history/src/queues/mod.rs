@@ -39,9 +39,7 @@ pub use iterator::{Iterator, Page, TaskSource};
 pub use monitor::{Alert, AlertType, Monitor, MonitorOptions, WATERMARK_PRECISION};
 pub use queued_task::{DlqOptions, QueueContext, QueuedTask};
 pub use rescheduler::Rescheduler;
-pub use routing::{
-    ActiveCluster, ClusterLookup, NamespaceStateGate, StateLookup, task_priority,
-};
+pub use routing::{ActiveCluster, ClusterLookup, NamespaceStateGate, StateLookup, task_priority};
 pub use scheduler::{ChannelKey, QueueScheduler};
 pub use scope::{Range, Scope};
 pub use slice::{Slice, SliceContext, SliceId};

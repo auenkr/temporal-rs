@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use super::ActiveCluster;
 use async_trait::async_trait;
 use temporal_common::headers::{CallerInfo, caller_type, scope};
 use temporal_common::metrics::Tag;
-use super::ActiveCluster;
 
 use super::{Executable, TaskError};
 
@@ -16,7 +16,6 @@ pub struct ExecuteResponse {
     pub result: Result<(), TaskError>,
 }
 
- 
 #[async_trait]
 pub trait Executor: Send + Sync {
     async fn execute(&self, executable: &dyn Executable) -> ExecuteResponse;
@@ -25,8 +24,14 @@ pub trait Executor: Send + Sync {
 impl ActiveStandbyExecutor {
     pub fn priority(&self, task: &crate::tasks::Task) -> crate::scheduler::Priority {
         let standby = match &self.active_cluster {
-            ActiveCluster::Workflow(lookup) => lookup(&task.workflow_key).is_some_and(|name| name != self.current_cluster),
-            ActiveCluster::Registry(registry) => registry.cached(temporal_namespace::Lookup::Id(&task.workflow_key.namespace_id)).is_some_and(|ns| !ns.is_active_in(&self.current_cluster)),
+            ActiveCluster::Workflow(lookup) => {
+                lookup(&task.workflow_key).is_some_and(|name| name != self.current_cluster)
+            }
+            ActiveCluster::Registry(registry) => registry
+                .cached(temporal_namespace::Lookup::Id(
+                    &task.workflow_key.namespace_id,
+                ))
+                .is_some_and(|ns| !ns.is_active_in(&self.current_cluster)),
         };
         super::task_priority(task.task_type() as i32, standby)
     }
@@ -38,24 +43,25 @@ pub struct ActiveStandbyExecutor {
     pub standby: Arc<dyn Executor>,
 }
 
- 
 #[async_trait]
 impl Executor for ActiveStandbyExecutor {
     async fn execute(&self, executable: &dyn Executable) -> ExecuteResponse {
         let namespace_id = &executable.task().workflow_key.namespace_id;
         let active = match &self.active_cluster {
- ActiveCluster::Workflow(lookup) => lookup(&executable.task().workflow_key).is_none_or(|name| name == self.current_cluster),
- ActiveCluster::Registry(namespaces) => match namespaces.by_id(namespace_id).await {
-            Ok(namespace) => namespace.is_active_in(&self.current_cluster),
-            Err(err) => {
-                tracing::warn!(
-                    "wf-namespace-id" = %namespace_id,
-                    error = %err,
-                    "Unable to find namespace, process task as active."
-                );
-                true
-            }
-        }};
+            ActiveCluster::Workflow(lookup) => lookup(&executable.task().workflow_key)
+                .is_none_or(|name| name == self.current_cluster),
+            ActiveCluster::Registry(namespaces) => match namespaces.by_id(namespace_id).await {
+                Ok(namespace) => namespace.is_active_in(&self.current_cluster),
+                Err(err) => {
+                    tracing::warn!(
+                        "wf-namespace-id" = %namespace_id,
+                        error = %err,
+                        "Unable to find namespace, process task as active."
+                    );
+                    true
+                }
+            },
+        };
         if active {
             return self.active.execute(executable).await;
         }
@@ -125,4 +131,3 @@ mod tests {
         );
     }
 }
-

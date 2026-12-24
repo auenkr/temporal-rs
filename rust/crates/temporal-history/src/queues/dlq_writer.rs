@@ -134,9 +134,9 @@ pub(super) mod tests {
 
     use async_trait::async_trait;
     use temporal_common::metrics::Capture;
+    use temporal_persistence::Result;
     use temporal_persistence::store::QueueV2;
     use temporal_persistence::types::{ListQueuesResponse, PageRequest, ReadMessagesResponse};
-    use temporal_persistence::Result;
 
     use super::*;
     use crate::queues::testing::{namespace_task, namespaces, outbound_task};
@@ -216,10 +216,9 @@ pub(super) mod tests {
         let capture = Arc::new(Capture::default());
         let queues = Arc::new(Queues::default());
         let writer = writer(queues.clone(), capture.handler()).await;
-        for (namespace, tag, active) in [
-            ("active", "active", true),
-            ("missing", "_unknown_", false),
-        ] {
+        for (namespace, tag, active) in
+            [("active", "active", true), ("missing", "_unknown_", false)]
+        {
             let task = namespace_task(namespace, 1);
             writer.write("a", "b", 13, &task, active).await.unwrap();
             let recordings = capture.named(defs::DLQ_WRITES.name());

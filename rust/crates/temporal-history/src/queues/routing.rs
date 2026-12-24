@@ -38,7 +38,10 @@ pub fn task_priority(task_type: i32, standby: bool) -> Priority {
 
 pub type ClusterLookup = Arc<dyn Fn(&WorkflowKey) -> Option<String> + Send + Sync>;
 #[derive(Clone)]
-pub enum ActiveCluster { Registry(Arc<temporal_namespace::Registry>), Workflow(ClusterLookup) }
+pub enum ActiveCluster {
+    Registry(Arc<temporal_namespace::Registry>),
+    Workflow(ClusterLookup),
+}
 pub type StateLookup = Arc<dyn Fn(&str) -> Option<NamespaceState> + Send + Sync>;
 
 /// Keep retention and hard deletion running while draining deleted namespaces.
@@ -99,10 +102,10 @@ impl QueueScheduler for NamespaceStateGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use temporal_common::headers::{CallerInfo, caller_type, scope};
-    use crate::queues::{ActiveStandbyExecutor, ExecuteResponse, Executor, TaskError};
     use crate::queues::testing::{TestExecutable, TestQueueScheduler, namespace_task};
+    use crate::queues::{ActiveStandbyExecutor, ExecuteResponse, Executor, TaskError};
     use crate::tasks::TaskState;
+    use temporal_common::headers::{CallerInfo, caller_type, scope};
 
     #[test]
     fn priorities_match_go() {
@@ -158,7 +161,15 @@ mod tests {
             assert_eq!(caller.kind, self.0);
             assert_eq!(caller.name, "tenant");
             let active = self.0 != caller_type::PREEMPTABLE;
-            ExecuteResponse { metric_tags: vec![], executed_as_active: active, result: if active { Ok(()) } else { Err(TaskError::Retry) } }
+            ExecuteResponse {
+                metric_tags: vec![],
+                executed_as_active: active,
+                result: if active {
+                    Ok(())
+                } else {
+                    Err(TaskError::Retry)
+                },
+            }
         }
     }
 
@@ -182,7 +193,10 @@ mod tests {
         scope::with_caller(caller, async {
             assert_eq!(router.priority(task.task()), Priority::High);
             remote.store(true, Ordering::SeqCst);
-            assert_eq!(router.execute(task.as_ref()).await.result, Err(TaskError::Retry));
+            assert_eq!(
+                router.execute(task.as_ref()).await.result,
+                Err(TaskError::Retry)
+            );
             assert_eq!(router.priority(task.task()), Priority::Preemptable);
             remote.store(false, Ordering::SeqCst);
             router.execute(task.as_ref()).await.result.unwrap();

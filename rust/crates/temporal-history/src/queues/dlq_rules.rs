@@ -49,12 +49,13 @@ impl DlqErrorRules {
         // The callback can run before the initial rules are stored, so it waits for them.
         let mut current = rules.write().unwrap_or_else(PoisonError::into_inner);
         let target = rules.clone();
-        let (initial, subscription) = keys::HISTORY_TASK_DLQ_ERROR_RULES
-            .get(config)
-            .subscribe((), move |rules| {
-                let rules = valid(rules);
-                *target.write().unwrap_or_else(PoisonError::into_inner) = rules;
-            });
+        let (initial, subscription) =
+            keys::HISTORY_TASK_DLQ_ERROR_RULES
+                .get(config)
+                .subscribe((), move |rules| {
+                    let rules = valid(rules);
+                    *target.write().unwrap_or_else(PoisonError::into_inner) = rules;
+                });
         *current = valid(initial);
         drop(current);
         Self {

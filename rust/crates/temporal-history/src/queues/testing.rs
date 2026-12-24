@@ -8,9 +8,7 @@ use async_trait::async_trait;
 use temporal_common::clock::EventTimeSource;
 use temporal_common::error::ServiceError;
 use temporal_common::metrics::Handler;
-use temporal_namespace::{
-    Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry,
-};
+use temporal_namespace::{Lookup, NamespacePage, NamespacePersistence, NamespaceRecord, Registry};
 use temporal_proto::temporal::server::api::persistence::v1::{
     NamespaceConfig, NamespaceDetail, NamespaceInfo, NamespaceReplicationConfig,
     StateMachineTaskInfo,
@@ -89,11 +87,7 @@ impl NamespacePersistence for Namespaces {
         })
     }
 
-    async fn list_namespaces(
-        &self,
-        _: i32,
-        _: Vec<u8>,
-    ) -> Result<NamespacePage, ServiceError> {
+    async fn list_namespaces(&self, _: i32, _: Vec<u8>) -> Result<NamespacePage, ServiceError> {
         unimplemented!()
     }
 }

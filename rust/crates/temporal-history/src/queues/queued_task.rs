@@ -595,10 +595,7 @@ impl QueuedTask {
             return delay(&policies::TASK_NOT_READY_RESCHEDULE, attempt);
         }
         if matches!(err, TaskError::DependencyNotCompleted) {
-            return delay(
-                &policies::DEPENDENCY_TASK_NOT_COMPLETED_RESCHEDULE,
-                attempt,
-            );
+            return delay(&policies::DEPENDENCY_TASK_NOT_COMPLETED_RESCHEDULE, attempt);
         }
         if err.resource_exhausted().is_some() && !err.is_busy_workflow() {
             let limited = &policies::TASK_RESOURCE_EXHAUSTED_RESCHEDULE;
