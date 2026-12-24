@@ -84,16 +84,18 @@ pub(super) fn check_queue(
     Ok(())
 }
 
-/// Binds the run to the worker that just started a workflow task.
-pub(super) fn bind(state: &mut MutableState, poll: &PollWorkflowTaskQueueRequest) -> Result<()> {
-    if let Some((queue, true)) = worker_queue(poll) {
-        if !state.has_exclusive_binding() {
-            state.bind_exclusive_worker(queue);
-        }
-    } else {
-        state.update_worker_binding(poll.session_options.as_ref(), &poll.worker_instance_key)?;
+/// Binds the run to the worker that just started a workflow task. Returns whether the binding
+/// changed.
+pub(super) fn bind(state: &mut MutableState, poll: &PollWorkflowTaskQueueRequest) -> Result<bool> {
+    let Some((queue, true)) = worker_queue(poll) else {
+        return state
+            .update_worker_binding(poll.session_options.as_ref(), &poll.worker_instance_key);
+    };
+    let is_new = !state.has_exclusive_binding();
+    if is_new {
+        state.bind_exclusive_worker(queue);
     }
-    Ok(())
+    Ok(is_new)
 }
 
 /// Whether the worker has no history of the run although the run has a sticky queue: it polled

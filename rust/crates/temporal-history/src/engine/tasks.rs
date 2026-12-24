@@ -11,6 +11,7 @@ use temporal_proto::temporal::api::history::v1::{
 };
 use temporal_proto::temporal::api::session::v1::SessionInfo;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
+use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::token::v1::Task;
 
 impl WorkflowApi {
@@ -80,16 +81,19 @@ impl WorkflowApi {
                 worker_control_queue: poll.worker_control_task_queue.clone(),
                 ..Default::default()
             })?;
-            super::session::bind(state, &poll)?;
-            lease = lease
-                .persist(
-                    shard.as_ref(),
-                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                    TransactionPolicy::Active,
-                    None,
-                    WriteEffects::default(),
-                )
-                .await?;
+            let is_bound_anew = super::session::bind(state, &poll)?;
+            // A speculative task stays in memory if its start changed nothing else.
+            if task.kind != WorkflowTaskType::Speculative || is_bound_anew || state.is_dirty() {
+                lease = lease
+                    .persist(
+                        shard.as_ref(),
+                        Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                        TransactionPolicy::Active,
+                        None,
+                        WriteEffects::default(),
+                    )
+                    .await?;
+            }
             task
         };
         let state = lease.state().expect("loaded");
@@ -126,13 +130,18 @@ impl WorkflowApi {
                 response.queries.insert(id, query);
             }
         }
-        if state.is_transient_workflow_task() {
+        // The write above may have turned a speculative task into a normal one with events.
+        let is_speculative = state
+            .pending_workflow_task()
+            .is_some_and(|task| task.kind == WorkflowTaskType::Speculative);
+        if state.is_transient_workflow_task() || is_speculative {
             response.transient_workflow_task =
                 Some(state.transient_workflow_task_info(&task, &poll.identity));
         }
         let events = super::updates::loader(shard.as_ref());
         let (_, updates) = self.update_registry(&mut lease, shard.as_ref(), &events);
-        response.messages = updates.send(replay || task.attempt > 1, task.started_event_id);
+        // Updates that were sent and not answered belong to a workflow task that is lost.
+        response.messages = updates.send(true, task.started_event_id);
         lease.release()?;
         let mut read = ReadHistoryBranchRequest {
             shard_id: shard.shard_id(),
@@ -205,9 +214,16 @@ impl WorkflowApi {
                 "workflow is bound to another session worker",
             ));
         }
-        let event = state
-            .add_workflow_task_completed(&mut task, &request, WorkflowTaskCompletionLimits::NONE)?
-            .ok_or_else(|| Error::internal("missing workflow task completion event"))?;
+        // There is no event if the worker only rejected the updates of a speculative task. Then
+        // there are no commands either.
+        let completed = state.add_workflow_task_completed(
+            &mut task,
+            &request,
+            WorkflowTaskCompletionLimits::NONE,
+        )?;
+        let completed_id = completed
+            .as_ref()
+            .map_or(EMPTY_EVENT_ID, |event| event.event_id);
         if let Some(queue) = sticky_queue {
             let timeout = sticky.and_then(|sticky| sticky.schedule_to_start_timeout);
             state.set_sticky_task_queue(&queue.name, timeout)?;
@@ -242,14 +258,14 @@ impl WorkflowApi {
                     write = super::continuation::prepare(
                         shard.as_ref(),
                         state,
-                        event.event_id,
+                        completed_id,
                         command.clone(),
                     )
                     .await?;
                 }
                 Some(Attributes::StartChildWorkflowExecutionCommandAttributes(command)) => {
                     children.insert(command.workflow_id.as_str());
-                    super::child::initiate(state, event.event_id, command.clone())?;
+                    super::child::initiate(state, completed_id, command.clone())?;
                 }
                 Some(Attributes::RequestCancelExternalWorkflowExecutionCommandAttributes(
                     command,
@@ -262,7 +278,7 @@ impl WorkflowApi {
                     .await?;
                     let request_id = uuid::Uuid::new_v4().to_string();
                     state.add_request_cancel_external_initiated(
-                        event.event_id,
+                        completed_id,
                         request_id,
                         command.clone(),
                         target,
@@ -276,40 +292,40 @@ impl WorkflowApi {
                             .await?;
                     let request_id = uuid::Uuid::new_v4().to_string();
                     state.add_signal_external_initiated(
-                        event.event_id,
+                        completed_id,
                         request_id,
                         command.clone(),
                         target,
                     )?;
                 }
                 Some(Attributes::StartTimerCommandAttributes(timer)) => {
-                    state.add_timer_started(event.event_id, timer.clone())?;
+                    state.add_timer_started(completed_id, timer.clone())?;
                 }
                 Some(Attributes::ModifyWorkflowPropertiesCommandAttributes(properties)) => {
-                    state.add_workflow_properties_modified(event.event_id, properties.clone())?;
+                    state.add_workflow_properties_modified(completed_id, properties.clone())?;
                 }
                 Some(Attributes::CancelTimerCommandAttributes(timer)) => {
                     state.add_timer_canceled(
-                        event.event_id,
+                        completed_id,
                         timer.timer_id.clone(),
                         request.identity.clone(),
                     )?;
                 }
                 Some(Attributes::CancelWorkflowExecutionCommandAttributes(cancel)) if !buffered => {
                     state.add_workflow_execution_canceled(temporal_proto::temporal::api::history::v1::WorkflowExecutionCanceledEventAttributes {
-                workflow_task_completed_event_id: event.event_id,
+                workflow_task_completed_event_id: completed_id,
                 details: cancel.details.clone(),
             })?;
                 }
                 Some(Attributes::ScheduleActivityTaskCommandAttributes(activity)) => {
-                    super::activity::schedule(state, event.event_id, activity.clone())?;
+                    super::activity::schedule(state, completed_id, activity.clone())?;
                 }
                 Some(Attributes::FailWorkflowExecutionCommandAttributes(fail)) if !buffered => {
                     if state.execution_info().has_retry_policy {
                         return Err(Error::NotPorted("workflow failure with retry policy"));
                     }
                     state.add_workflow_execution_failed(temporal_proto::temporal::api::history::v1::WorkflowExecutionFailedEventAttributes {
-                workflow_task_completed_event_id: event.event_id,
+                workflow_task_completed_event_id: completed_id,
                 failure: fail.failure.clone(),
                 retry_state: temporal_proto::temporal::api::enums::v1::RetryState::RetryPolicyNotSet as i32,
                 ..Default::default()
@@ -320,7 +336,7 @@ impl WorkflowApi {
                 {
                     state.add_workflow_execution_completed(
                         WorkflowExecutionCompletedEventAttributes {
-                            workflow_task_completed_event_id: event.event_id,
+                            workflow_task_completed_event_id: completed_id,
                             result: complete.result.clone(),
                             ..Default::default()
                         },
@@ -348,25 +364,27 @@ impl WorkflowApi {
         // Only a new workflow task can bind the run to a worker.
         let waits_for_binding =
             state.session_worker_queue().is_empty() && state.has_pending_session_activities();
-        if state.is_running()
+        let needs_task = state.is_running()
             && !state.is_paused()
             && (buffered || waits_for_binding || updates.has_outgoing_messages(false))
-            && !state.has_pending_workflow_task()
-        {
-            state.add_workflow_task_scheduled(
-                false,
-                temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType::Normal,
-            )?;
+            && !state.has_pending_workflow_task();
+        if needs_task {
+            state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
         }
-        let mut committed = lease
-            .persist(
-                shard.as_ref(),
-                write,
-                TransactionPolicy::Active,
-                None,
-                effects,
-            )
-            .await?;
+        let mut committed = if completed.is_some() || needs_task {
+            lease
+                .persist(
+                    shard.as_ref(),
+                    write,
+                    TransactionPolicy::Active,
+                    None,
+                    effects,
+                )
+                .await?
+        } else {
+            effects.0.apply();
+            lease
+        };
         if let Some(reason) = closing {
             let (_, updates) = self.update_registry(&mut committed, shard.as_ref(), &events);
             updates.abort(reason);
@@ -377,8 +395,15 @@ impl WorkflowApi {
             request.query_results,
             state.has_pending_workflow_task(),
         );
+        let mut response = api::RespondWorkflowTaskCompletedResponse::default();
+        if completed.is_none() {
+            // The worker has to forget the events of the task.
+            response.reset_history_event_id = state
+                .execution_info()
+                .last_completed_workflow_task_started_event_id;
+        }
         committed.release()?;
-        Ok(api::RespondWorkflowTaskCompletedResponse::default())
+        Ok(response)
     }
 }
 

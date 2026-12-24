@@ -14,6 +14,9 @@ use temporal_proto::temporal::api::session::v1::{
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
 use temporal_proto::temporal::api::workflowservice::v1 as frontend;
 use temporal_proto::temporal::server::api::historyservice::v1 as api;
+use temporal_proto::temporal::server::api::matchingservice::v1::{
+    AddWorkflowTaskRequest, AddWorkflowTaskResponse, matching_service_server::MatchingService,
+};
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
 use super::*;
@@ -94,22 +97,30 @@ impl Run {
         transfers.retain(|task| matches!(task.kind, TaskKind::Workflow { .. }));
         let api = &self.api;
         let dispatch = api.prepare_workflow_transfer(transfers.last().unwrap()).await?;
-        let dispatch = dispatch.unwrap();
-        api.record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
-            namespace_id: LOCAL_NS.into(),
-            workflow_execution: Some(self.execution.clone()),
-            scheduled_event_id: dispatch.scheduled_event_id,
-            stamp: dispatch.stamp,
-            request_id: "poll".into(),
-            clock: dispatch.clock,
-            poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
-                identity: "worker".into(),
-                task_queue: dispatch.task_queue,
-                ..worker
-            }),
-            ..Default::default()
-        })
-        .await
+        self.poll(dispatch.unwrap(), worker).await
+    }
+
+    async fn poll(
+        &self,
+        dispatch: AddWorkflowTaskRequest,
+        worker: frontend::PollWorkflowTaskQueueRequest,
+    ) -> crate::error::Result<api::RecordWorkflowTaskStartedResponse> {
+        self.api
+            .record_workflow_task_started(api::RecordWorkflowTaskStartedRequest {
+                namespace_id: LOCAL_NS.into(),
+                workflow_execution: Some(self.execution.clone()),
+                scheduled_event_id: dispatch.scheduled_event_id,
+                stamp: dispatch.stamp,
+                request_id: "poll".into(),
+                clock: dispatch.clock,
+                poll_request: Some(frontend::PollWorkflowTaskQueueRequest {
+                    identity: "worker".into(),
+                    task_queue: dispatch.task_queue,
+                    ..worker
+                }),
+                ..Default::default()
+            })
+            .await
     }
 
     async fn complete_started(
@@ -125,11 +136,22 @@ impl Run {
         task: api::RecordWorkflowTaskStartedResponse,
         commands: Vec<Attributes>,
     ) -> crate::error::Result<()> {
-        let api = &self.api;
         let commands = commands.into_iter().map(|attributes| Command {
             attributes: Some(attributes),
             ..Default::default()
         });
+        let request = frontend::RespondWorkflowTaskCompletedRequest {
+            commands: commands.collect(),
+            ..Default::default()
+        };
+        self.respond(&task, request).await.map(drop)
+    }
+
+    async fn respond(
+        &self,
+        task: &api::RecordWorkflowTaskStartedResponse,
+        request: frontend::RespondWorkflowTaskCompletedRequest,
+    ) -> crate::error::Result<api::RespondWorkflowTaskCompletedResponse> {
         let token = Token {
             namespace_id: LOCAL_NS.into(),
             workflow_id: "wf".into(),
@@ -143,13 +165,9 @@ impl Run {
         };
         let request = api::RespondWorkflowTaskCompletedRequest {
             namespace_id: LOCAL_NS.into(),
-            complete_request: Some(frontend::RespondWorkflowTaskCompletedRequest {
-                commands: commands.collect(),
-                ..Default::default()
-            }),
+            complete_request: Some(request),
         };
-        let completed = Box::pin(api.respond_workflow_task_completed(token, request));
-        completed.await.map(drop)
+        Box::pin(self.api.respond_workflow_task_completed(token, request)).await
     }
 
     fn task(&self, category: Category, matches: impl Fn(&TaskKind) -> bool) -> Task {
@@ -527,4 +545,139 @@ async fn a_single_session_worker_is_named_by_its_identity() {
     assert_eq!(request.task_queue.unwrap().name, "box");
     let directive = request.session_directive.unwrap();
     assert!(directive.is_exclusive_worker_assigned);
+}
+
+/// Hands the workflow tasks to the test. No worker polls the sticky queue any more.
+struct Matching(tokio::sync::mpsc::UnboundedSender<AddWorkflowTaskRequest>);
+
+#[async_trait]
+impl MatchingService for Matching {
+    async fn add_workflow_task(
+        &self,
+        request: tonic::Request<AddWorkflowTaskRequest>,
+    ) -> Result<tonic::Response<AddWorkflowTaskResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let queue = request.task_queue.as_ref().unwrap();
+        let is_sticky = queue.kind() == TaskQueueKind::Sticky;
+        self.0.send(request).unwrap();
+        if is_sticky {
+            return Err(ServiceError::sticky_worker_unavailable().into());
+        }
+        Ok(tonic::Response::new(AddWorkflowTaskResponse::default()))
+    }
+}
+
+fn update_request(run: &Run) -> api::UpdateWorkflowExecutionRequest {
+    use temporal_proto::temporal::api::update::v1::{Meta, Request};
+    api::UpdateWorkflowExecutionRequest {
+        namespace_id: LOCAL_NS.into(),
+        request: Some(frontend::UpdateWorkflowExecutionRequest {
+            workflow_execution: Some(run.execution.clone()),
+            request: Some(Request {
+                meta: Some(Meta {
+                    update_id: "u".into(),
+                    identity: "caller".into(),
+                }),
+                input: Some(Default::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_update_leaves_no_trace() {
+    use temporal_proto::temporal::api::protocol::v1::Message;
+    use temporal_proto::temporal::api::taskqueue::v1::StickyExecutionAttributes;
+    use temporal_proto::temporal::api::update::v1::{Rejection, outcome::Value};
+
+    let run = Run::start(|_| {}).await;
+    let first = run.start_task(Default::default()).await.unwrap();
+    let sticky = frontend::RespondWorkflowTaskCompletedRequest {
+        sticky_attributes: Some(StickyExecutionAttributes {
+            worker_task_queue: Some(TaskQueue {
+                name: "sticky".into(),
+                ..Default::default()
+            }),
+            schedule_to_start_timeout: seconds(5),
+        }),
+        ..Default::default()
+    };
+    run.respond(&first, sticky).await.unwrap();
+    let events = run.events().await;
+    let writes = run.host.store.count("update");
+
+    let (sender, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let matching = Matching(sender);
+    let update = update_request(&run);
+    let worker = async {
+        let refused = tasks.recv().await.unwrap();
+        let dispatch = tasks.recv().await.unwrap();
+        assert_eq!(refused.task_queue.as_ref().unwrap().name, "sticky");
+        assert_eq!(dispatch.task_queue.as_ref().unwrap().name, "task-queue");
+        assert_eq!(dispatch.scheduled_event_id, refused.scheduled_event_id);
+        let task = run.poll(dispatch, Default::default()).await.unwrap();
+        assert_eq!(task.next_event_id, 5);
+        assert_eq!(task.started_event_id, 6);
+        // The worker sees the events of the task, although nobody wrote them.
+        assert_eq!(task.history.as_ref().unwrap().events.len(), 6);
+        assert_eq!(task.messages.len(), 1);
+        let rejection = Rejection {
+            failure: Some(Default::default()),
+            ..Default::default()
+        };
+        let message = Message {
+            id: "answer".into(),
+            protocol_instance_id: "u".into(),
+            body: Some(prost_types::Any {
+                type_url: "type.googleapis.com/temporal.api.update.v1.Rejection".into(),
+                value: prost::Message::encode_to_vec(&rejection),
+            }),
+            ..Default::default()
+        };
+        let request = frontend::RespondWorkflowTaskCompletedRequest {
+            messages: vec![message],
+            ..Default::default()
+        };
+        run.respond(&task, request).await.unwrap()
+    };
+    let (updated, answer) = tokio::join!(
+        Box::pin(run.api.update_workflow_execution(update, &matching)),
+        Box::pin(worker)
+    );
+    let outcome = updated.unwrap().response.unwrap().outcome.unwrap();
+    assert!(matches!(outcome.value, Some(Value::Failure(_))));
+    assert_eq!(answer.reset_history_event_id, first.started_event_id);
+    assert_eq!(run.events().await, events);
+    assert_eq!(run.host.store.count("update"), writes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_leaves_a_dead_session_worker() {
+    let run = Run::start(|_| {}).await;
+    let first = run.start_task(session_worker("w1")).await.unwrap();
+    run.complete_started(first, vec![]).await;
+    let events = run.events().await;
+
+    let (sender, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let matching = Matching(sender);
+    let update = Box::pin(run.api.update_workflow_execution(update_request(&run), &matching));
+    let worker = async {
+        let refused = tasks.recv().await.unwrap();
+        assert_eq!(refused.task_queue.as_ref().unwrap().name, "w1");
+        assert!(refused.session_directive.is_some());
+        let dispatch = tasks.recv().await.unwrap();
+        assert_eq!(dispatch.task_queue.as_ref().unwrap().name, "task-queue");
+        assert!(dispatch.session_directive.is_none());
+        // The end of the binding is written, and the workflow task with it.
+        let written = run.events().await;
+        assert_eq!(written[..events.len()], events);
+        assert_eq!(written[events.len()..], [EventType::WorkflowTaskScheduled]);
+        run.poll(dispatch, session_worker("w2")).await.unwrap()
+    };
+    tokio::select! {
+        answer = update => panic!("nobody answered the update: {answer:?}"),
+        task = Box::pin(worker) => assert_eq!(task.messages.len(), 1),
+    }
 }

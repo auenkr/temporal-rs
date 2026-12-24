@@ -178,6 +178,15 @@ Other differences from Go:
 - Metric tags of executors are empty, and the failure metrics of external
   signals are missing.
 - Deletion uses the start time as create time, which is wrong with time skipping.
+- An update gets a speculative workflow task, which UpdateWorkflowExecution sends to
+  Matching itself. An update that arrives while a workflow task is running gets a
+  normal one after it. Go uses a speculative one there too if the worker asks for the
+  next task in the answer (ReturnNewWorkflowTask).
+- If the answer to a speculative task fails, Go also clears the sticky queue in the
+  database. Rust only drops the run from the cache.
+- Updates return no link.
+- GetWorkflowExecutionHistory does not append the events of a transient or
+  speculative workflow task, as Go does.
 
 DeleteWorkflowExecution is ported with the executors. A running workflow is
 terminated and its close task deletes it. A closed one gets a DeleteExecution
