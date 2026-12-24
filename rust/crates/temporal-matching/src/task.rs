@@ -270,6 +270,11 @@ impl Task {
         self.slot.evict();
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_evicted(&self) -> bool {
+        matches!(*lock(&self.slot.0), Placement::Evicted)
+    }
+
     pub fn query(
         id: String,
         request: QueryWorkflowRequest,

@@ -4,10 +4,8 @@ use std::collections::BTreeSet;
 use std::future::ready;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
-use chrono::{DateTime, Utc};
 use futures_util::future::BoxFuture;
 use prost_types::Timestamp;
-use temporal_common::clock::{Callback, RealTimeSource, Sleep, Timer};
 use temporal_common::headers::caller_type;
 use temporal_common::metrics::Capture;
 use temporal_common::tqid::TaskQueueFamily;
@@ -39,6 +37,7 @@ use crate::fc::local_only;
 use crate::limiter::Params;
 use crate::queue_key::QueueKey;
 use crate::rate_limits::RateLimits;
+use crate::testing::TokioTime;
 
 type StdDuration = std::time::Duration;
 type Deadline = Option<Instant>;
@@ -50,36 +49,6 @@ const UNLIMITED: Params = Params {
     interval: 0,
     burst: 0,
 };
-
-/// Wall-clock time that passes as fast as the paused time of tokio.
-#[derive(Debug)]
-struct TokioTime {
-    base: DateTime<Utc>,
-    start: Instant,
-}
-
-impl TokioTime {
-    fn started_now() -> Arc<dyn TimeSource> {
-        Arc::new(Self {
-            base: RealTimeSource.now(),
-            start: Instant::now(),
-        })
-    }
-}
-
-impl TimeSource for TokioTime {
-    fn now(&self) -> DateTime<Utc> {
-        self.base + self.start.elapsed()
-    }
-
-    fn after_func(&self, d: Duration, f: Callback) -> Box<dyn Timer> {
-        RealTimeSource.after_func(d, f)
-    }
-
-    fn sleep(&self, d: Duration) -> Sleep {
-        RealTimeSource.sleep(d)
-    }
-}
 
 /// Calls without a handler fail the test.
 #[derive(Default)]

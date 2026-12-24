@@ -366,3 +366,17 @@ impl Feeder for FifoReader {
         db.update_ack_level(self.subqueue, level, passed, oldest);
     }
 }
+
+#[cfg(test)]
+impl FifoReader {
+    /// Makes the reading job look for tasks.
+    pub fn wake(&self) {
+        self.signal.notify_one();
+    }
+
+    /// Whether it was told to look for tasks. Resets that.
+    pub fn take_signal(&self) -> bool {
+        use futures_util::FutureExt;
+        self.signal.notified().now_or_never().is_some()
+    }
+}

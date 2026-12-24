@@ -350,14 +350,25 @@ impl BacklogManager {
 
     /// Writes a task. It is written even if the caller stops waiting.
     pub async fn spool_task(self: &Arc<Self>, task: TaskInfo) -> Result<()> {
-        self.wait_until_initialized().await?;
-        let priority = task.priority.as_ref().map_or(0, |p| p.priority_key);
-        let subqueue = self.subqueue_for(priority).await;
-        let result = self.appends.append(&self.core, subqueue, task).await;
+        let result = self.append(task).await;
         if let Err(error) = &result {
             self.core.signal_if_fatal(error);
         }
         result
+    }
+
+    async fn append(self: &Arc<Self>, task: TaskInfo) -> Result<()> {
+        if let Err(error) = self.wait_until_initialized().await {
+            let has_stopped = self.core.stop.is_cancelled();
+            return Err(if has_stopped {
+                StoreError::shutting_down()
+            } else {
+                error
+            });
+        }
+        let priority = task.priority.as_ref().map_or(0, |p| p.priority_key);
+        let subqueue = self.subqueue_for(priority).await;
+        self.appends.append(&self.core, subqueue, task).await
     }
 
     /// The workflow whose session the only worker of this queue has, or empty.
