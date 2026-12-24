@@ -2,7 +2,7 @@
 use super::*;
 use crate::history_builder::EventAttributes;
 use crate::time::{
-    Duration, from_proto_duration, sub, time_value, to_proto_duration, to_proto_timestamp,
+    Duration, sub, time_value, to_proto_duration, to_proto_timestamp,
 };
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ContinueAsNew;
@@ -27,36 +27,13 @@ fn loader(shard: &dyn ShardContext) -> EventLoader {
     }
 }
 
+/// Returns the ID of the closing event and the next run. The command has its defaults already.
 pub(super) async fn prepare(
     shard: &dyn ShardContext,
     state: &mut MutableState,
     completed: i64,
-    mut command: ContinueAsNewWorkflowExecutionCommandAttributes,
-) -> Result<Write> {
-    let info = state.execution_info();
-    if command
-        .task_queue
-        .as_ref()
-        .is_none_or(|q| q.name.is_empty())
-    {
-        command.task_queue = Some(TaskQueue {
-            name: info.task_queue.clone(),
-            kind: TaskQueueKind::Normal as i32,
-            ..Default::default()
-        });
-    }
-    if command
-        .workflow_type
-        .as_ref()
-        .is_none_or(|t| t.name.is_empty())
-    {
-        command.workflow_type = Some(WorkflowType {
-            name: info.workflow_type_name.clone(),
-        });
-    }
-    if from_proto_duration(command.workflow_run_timeout.as_ref()) == Duration::ZERO {
-        command.workflow_run_timeout = info.workflow_run_timeout;
-    }
+    command: ContinueAsNewWorkflowExecutionCommandAttributes,
+) -> Result<(i64, Box<MutableState>)> {
     if state
         .version_to_check_for_continue_as_new(&command)
         .is_some()
@@ -66,18 +43,15 @@ pub(super) async fn prepare(
         ));
     }
     let parent_namespace = if state.has_parent() {
-        shard
-            .services()
-            .namespaces
-            .by_id(&info.parent_namespace_id)
-            .await?
-            .name()
-            .to_owned()
+        let id = &state.execution_info().parent_namespace_id;
+        let parent = shard.services().namespaces.by_id(id).await;
+        // Like Go, continue without the name if the parent's namespace is gone.
+        parent.map_or_else(|_| String::new(), |namespace| namespace.name().to_owned())
     } else {
         String::new()
     };
     let start_event = loader(shard).start_event(state).await?;
-    let (_, next) = state.add_continued_as_new(ContinueAsNew {
+    let (event, next) = state.add_continued_as_new(ContinueAsNew {
         workflow_task_completed_event_id: completed,
         command,
         new_run_id: Uuid::new_v4().to_string(),
@@ -86,7 +60,7 @@ pub(super) async fn prepare(
         start_event: (*start_event).clone(),
         is_task_queue_in_version: None,
     })?;
-    Ok(Write::ContinueAsNew(Box::new(next)))
+    Ok((event.event_id, Box::new(next)))
 }
 
 async fn pending_activities(

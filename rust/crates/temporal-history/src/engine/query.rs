@@ -25,8 +25,15 @@ pub(super) fn complete(
     registry: &QueryRegistry,
     results: impl IntoIterator<Item = (String, WorkflowQueryResult)>,
     pending: bool,
+    max_answer_size: i64,
 ) {
     for (id, result) in results {
+        let answer = result.answer.as_ref();
+        if temporal_validation::size::optional_payloads(answer) as i64 > max_answer_size {
+            let error = Error::invalid_argument("Blob data size exceeds limit.");
+            let _ = registry.complete(&id, QueryCompletion::Failed(error));
+            continue;
+        }
         if let Err(error) = registry.complete(&id, QueryCompletion::Succeeded(Box::new(result))) {
             // A cancelled caller has already unregistered. Invalid answers
             // must wake a still-present caller, without failing the write.
@@ -291,15 +298,36 @@ mod tests {
             &registry,
             [(answered.id().to_owned(), answer.clone())],
             true,
+            i64::MAX,
         );
         assert_eq!(
             answered.wait().await,
             QueryCompletion::Succeeded(Box::new(answer))
         );
         assert_eq!(registry.buffered_ids(), [late.id()]);
-        complete(&registry, [], false);
+        complete(&registry, [], false, i64::MAX);
         assert_eq!(late.wait().await, QueryCompletion::Unblocked);
         assert!(!registry.has_buffered());
+    }
+
+    #[tokio::test]
+    async fn fail_queries_with_large_answers() {
+        use temporal_proto::temporal::api::common::v1::{Payload, Payloads};
+        let registry = QueryRegistry::default();
+        let mut query = registry.buffer(Default::default());
+        let payload = Payload {
+            data: vec![0; 10].into(),
+            ..Default::default()
+        };
+        let answer = WorkflowQueryResult {
+            result_type: QueryResultType::Answered.into(),
+            answer: Some(Payloads {
+                payloads: vec![payload],
+            }),
+            ..Default::default()
+        };
+        complete(&registry, [(query.id().to_owned(), answer)], true, 10);
+        assert!(matches!(query.wait().await, QueryCompletion::Failed(_)));
     }
 
     #[test]

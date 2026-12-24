@@ -4,6 +4,7 @@ mod context;
 mod controller;
 mod queues;
 mod race;
+mod workflow_tasks;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};

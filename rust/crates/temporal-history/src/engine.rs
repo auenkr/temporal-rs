@@ -1,8 +1,11 @@
 //! Workflow operations of the shard's history engine. The queue engine owns
 //! this object, so keep only a weak reference back to the shard.
 mod activity;
+mod activity_failure;
 pub(crate) mod background;
 pub mod child;
+mod command_attributes;
+mod commands;
 mod continuation;
 mod history;
 mod query;
@@ -11,6 +14,7 @@ mod signal;
 mod start;
 mod tasks;
 mod updates;
+mod workflow_task_completion;
 
 use std::sync::{Arc, Weak};
 

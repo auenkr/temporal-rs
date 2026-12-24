@@ -160,6 +160,48 @@ macro_rules! workflow_methods {
                 api.respond_workflow_task_completed(token, input).await.map(Response::new).map_err(|e| self.status(e))
             }
 
+            async fn respond_activity_task_failed(&self, request: Request<RespondActivityTaskFailedRequest>) -> std::result::Result<Response<RespondActivityTaskFailedResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
+                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.respond_activity_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn respond_activity_task_canceled(&self, request: Request<RespondActivityTaskCanceledRequest>) -> std::result::Result<Response<RespondActivityTaskCanceledResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let inner = input.cancel_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing cancel request."))?;
+                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.respond_activity_task_canceled(token, input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn respond_workflow_task_failed(&self, request: Request<RespondWorkflowTaskFailedRequest>) -> std::result::Result<Response<RespondWorkflowTaskFailedResponse>, Status> {
+                use prost::Message;
+                use temporal_proto::temporal::server::api::token::v1::Task;
+                let input = request.into_inner();
+                let inner = input.failed_request.as_ref().ok_or_else(|| Status::invalid_argument("Missing failure request."))?;
+                let token = Task::decode(&inner.task_token[..]).map_err(|_| Status::invalid_argument("invalid task token"))?;
+                if token.namespace_id != input.namespace_id || token.workflow_id.is_empty() {
+                    return Err(Status::invalid_argument("invalid task token"));
+                }
+                let engine = self.engine(&input.namespace_id, &token.workflow_id).await.map_err(|e| self.status(e))?;
+                let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
+                api.respond_workflow_task_failed(token, input).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             $(async fn $method(&self, request: Request<$request>) -> std::result::Result<Response<$response>, Status> {
                 let input = request.into_inner();
                 if input.namespace_id.is_empty() {

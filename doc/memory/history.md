@@ -619,9 +619,8 @@ records the request ID for redelivery and reads the scheduling event through
 EventLoader. Go Matching sets activity_attempt_stamp only for standalone
 component tokens. Embedded completions validate the activity ID, attempt
 and version. The mutable state builder postpones retryable started events
-until completion. The current command path handles a single unversioned
-activity without eager return. Failure, retry dispatch, heartbeat, sessions,
-multi-command batches and cancellation still need their own handlers.
+until completion. Retry dispatch, heartbeat and sessions still need their own
+handlers.
 
 The activity branch replaces the initial 200ms polling loop with the shard's
 workflow notifier. Register under the lease, drop the lease while waiting,
@@ -827,19 +826,35 @@ them, inherited auto-reset points made close_transaction_as_snapshot fail with
 NamespaceNotLoaded, which the Go frontend shows as "something went wrong,
 please retry" (run 51524767544).
 
-### Unimplemented History surface (worker/m6-matrix 5cf6ca3f)
+### Workflow task completion, commands and failures
 
-Compared service.proto with handler.rs: 21 of 79 RPCs exist. Everything else
+`engine/workflow_task_completion.rs` follows respondworkflowtaskcompleted/api.go,
+`engine/commands.rs` workflow_task_completed_handler.go, `engine/command_attributes.rs`
+the attribute validator, `engine/activity_failure.rs` failure, retry and cancellation.
+A mistake in a command drops all changes (WriteEffects are cancelled), reloads the state
+and records WorkflowTaskFailed. From the second attempt on nothing is written, so that
+the task times out, as in Go. Differences from Go, all intended to be closed later:
+
+- Updates without other work schedule a normal instead of a speculative workflow task.
+- Requests for eager activities are ignored: the activity goes through Matching.
+- Pagination of completions is UNIMPLEMENTED if the namespace enables it.
+- Search attributes of children and continue-as-new are neither unaliased nor validated.
+- The history of a task returned with the completion is not paged.
+- `retry_activity` writes the ActivityRetry timer, but `process_timer` still returns
+  NotPorted for it and for activity timeouts. **A failed activity is not dispatched
+  again until M2's timer queue handles them.**
+- Canceling an activity whose worker has a control queue is UNIMPLEMENTED.
+
+### Unimplemented History surface (worker/m6-matrix 5cf6ca3f, updated on wip/m6-commands)
+
+Compared service.proto with handler.rs: 24 of 79 RPCs exist. Everything else
 returns UNIMPLEMENTED. Uses are text matches in go/tests, only a rough ranking.
 
-1. Task failure: respond_workflow_task_failed (39), respond_activity_task_failed (147),
-   respond_activity_task_canceled (38). Retry policies on activities depend on them.
-2. Commands: RecordMarker, RequestCancelActivityTask, UpsertWorkflowSearchAttributes,
-   SignalExternalWorkflowExecution, RequestCancelExternalWorkflowExecution. The last
-   two also need their transfer tasks (M2 side).
-3. Close paths in respond_workflow_task_completed: workflow retry policy, cron,
-   force_create_new_workflow_task (heartbeat, 32), eager activities and returned
-   new workflow task.
+1. Activity retry and timeout timers (see above).
+2. Commands: UpsertWorkflowSearchAttributes, SignalExternalWorkflowExecution,
+   RequestCancelExternalWorkflowExecution (the last two also need their transfer
+   tasks, M2 side), Nexus operations.
+3. In respond_workflow_task_completed: eager activities, speculative tasks, pagination.
 4. Start: signal_with_start_workflow_execution (99), terminate existing on conflict
    (21), execute_multi_operation (40), eager start, completion callbacks.
 5. reset_workflow_execution (158), delete_workflow_execution (53), force_delete,

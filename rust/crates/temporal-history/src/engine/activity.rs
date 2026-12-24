@@ -1,35 +1,19 @@
 //! Embedded, unversioned activity tasks.
 use super::*;
-use crate::history_builder::factory;
 use crate::tasks::{Task, TaskKind};
-use crate::time::{Duration, from_proto_duration, to_proto_duration};
 use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::ActivityStart;
 use temporal_common::error::ErrorKind;
-use temporal_proto::temporal::api::command::v1::ScheduleActivityTaskCommandAttributes;
 use temporal_proto::temporal::api::common::v1::{RetryPolicy, WorkflowType};
 use temporal_proto::temporal::api::enums::v1::TaskQueueKind;
 use temporal_proto::temporal::api::history::v1::ActivityTaskCompletedEventAttributes;
 use temporal_proto::temporal::api::taskqueue::v1::TaskQueue;
-use temporal_proto::temporal::server::api::enums::v1::WorkflowTaskType;
 use temporal_proto::temporal::server::api::matchingservice::v1::AddActivityTaskRequest;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 
 use temporal_proto::temporal::server::api::persistence::v1::activity_info::BuildIdInfo;
 use temporal_proto::temporal::server::api::taskqueue::v1::TaskVersionDirective;
 use temporal_worker_versioning::{capabilities, version};
-
-fn compatible_queue(
-    use_workflow: bool,
-    assigned: &str,
-    workflow_queue: &str,
-    activity_queue: &str,
-) -> bool {
-    !use_workflow
-        || !assigned.is_empty()
-        || activity_queue.is_empty()
-        || workflow_queue == activity_queue
-}
 
 fn build_directive(compatible: bool, assigned: &str, legacy: &str) -> Option<TaskVersionDirective> {
     if !compatible {
@@ -41,82 +25,6 @@ fn build_directive(compatible: bool, assigned: &str, legacy: &str) -> Option<Tas
         assigned
     };
     (!id.is_empty()).then(|| capabilities::build_id_directive(id))
-}
-
-pub(super) fn schedule(
-    state: &mut MutableState,
-    completed: i64,
-    mut command: ScheduleActivityTaskCommandAttributes,
-) -> Result<()> {
-    if command.activity_id.is_empty()
-        || command
-            .activity_type
-            .as_ref()
-            .is_none_or(|t| t.name.is_empty())
-    {
-        return Err(Error::invalid_argument("Activity ID and type are required"));
-    }
-    if command
-        .session_options
-        .as_ref()
-        .is_some_and(|options| options.placement.is_some())
-    {
-        return Err(Error::NotPorted("session activity"));
-    }
-    let queue = command.task_queue.get_or_insert_default();
-    if queue.name.is_empty() {
-        queue.name.clone_from(&state.execution_info().task_queue);
-    }
-    if !compatible_queue(
-        command.use_workflow_build_id,
-        &state.execution_info().assigned_build_id,
-        &state.execution_info().task_queue,
-        &queue.name,
-    ) {
-        return Err(Error::invalid_argument(
-            "Activity with UseCompatibleVersion cannot run on different task queue.",
-        ));
-    }
-    queue.kind = TaskQueueKind::Normal as i32;
-    let run = from_proto_duration(state.execution_info().workflow_run_timeout.as_ref());
-    let total = from_proto_duration(command.schedule_to_close_timeout.as_ref());
-    let start = from_proto_duration(command.schedule_to_start_timeout.as_ref());
-    let execution = from_proto_duration(command.start_to_close_timeout.as_ref());
-    let heartbeat = from_proto_duration(command.heartbeat_timeout.as_ref());
-    if [total, start, execution, heartbeat]
-        .into_iter()
-        .any(|d| d < Duration::ZERO)
-        || (total.is_zero() && execution.is_zero())
-    {
-        return Err(Error::invalid_argument("Invalid activity timeout"));
-    }
-    let bounded = |value: Duration, max: Duration| {
-        if value.is_zero() || (!max.is_zero() && value > max) {
-            max
-        } else {
-            value
-        }
-    };
-    let total = bounded(total, run);
-    let execution = bounded(execution, total);
-    command.schedule_to_close_timeout = Some(to_proto_duration(total));
-    command.schedule_to_start_timeout = Some(to_proto_duration(bounded(start, total)));
-    command.start_to_close_timeout = Some(to_proto_duration(execution));
-    command.heartbeat_timeout = Some(to_proto_duration(heartbeat.min(execution)));
-    let retry = command.retry_policy.get_or_insert_default();
-    if from_proto_duration(retry.initial_interval.as_ref()).is_zero() {
-        retry.initial_interval = Some(to_proto_duration(Duration::from_secs(1)));
-    }
-    if retry.backoff_coefficient == 0.0 {
-        retry.backoff_coefficient = 2.0;
-    }
-    if from_proto_duration(retry.maximum_interval.as_ref()).is_zero() {
-        let initial = from_proto_duration(retry.initial_interval.as_ref());
-        retry.maximum_interval = Some(to_proto_duration(initial * 100));
-    }
-    state
-        .add_activity_task_scheduled(factory::activity_task_scheduled(completed, command), false)?;
-    Ok(())
 }
 
 impl WorkflowApi {
@@ -375,47 +283,26 @@ impl WorkflowApi {
         let request = req
             .complete_request
             .ok_or_else(|| Error::invalid_argument("Missing activity completion"))?;
-        if !token.component_ref.is_empty()
-            || token.run_id.is_empty()
-            || req.namespace_id != token.namespace_id
-        {
-            return Err(Error::invalid_argument("Invalid activity token"));
-        }
         let shard = self.shard()?;
-        let key = WorkflowKey::new(&token.namespace_id, &token.workflow_id, &token.run_id);
-        let mut lease = self.running(&shard, key, token.clock.take()).await?;
+        let mut lease = self
+            .activity_lease(&shard, &mut token, &req.namespace_id)
+            .await?;
         let state = lease.state().expect("loaded");
-        let ai = state
-            .pending()
-            .activity(token.scheduled_event_id)
-            .filter(|ai| ai.activity_id == token.activity_id && valid_attempt(&token, ai))
-            .ok_or_else(|| Error::not_found("Activity task not found"))?;
+        let ai = super::activity_failure::find(state, &token)?;
         let attributes = ActivityTaskCompletedEventAttributes {
-            scheduled_event_id: token.scheduled_event_id,
+            scheduled_event_id: ai.scheduled_event_id,
             started_event_id: ai.started_event_id,
             result: request.result,
             identity: request.identity,
             worker_version: request.worker_version.clone(),
         };
         state.add_activity_task_completed(attributes, request.worker_version)?;
-        if !state.has_pending_workflow_task() {
-            state.add_workflow_task_scheduled(false, WorkflowTaskType::Normal)?;
-        }
-        lease
-            .persist(
-                shard.as_ref(),
-                Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                TransactionPolicy::Active,
-                None,
-                WriteEffects::default(),
-            )
-            .await?
-            .release()?;
+        self.persist_activity(&shard, lease, true).await?;
         Ok(api::RespondActivityTaskCompletedResponse::default())
     }
 }
 
-fn valid_attempt(
+pub(super) fn valid_attempt(
     token: &Token,
     ai: &temporal_proto::temporal::server::api::persistence::v1::ActivityInfo,
 ) -> bool {
@@ -433,23 +320,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activity_queue_and_directive_match_go() {
+    fn activity_directive_matches_go() {
         for (assigned, legacy) in [("", ""), ("", "old"), ("assigned", "old")] {
-            for queue in ["", "workflow", "other"] {
-                for compatible in [true, false] {
-                    let valid = compatible_queue(compatible, assigned, "workflow", queue);
-                    assert_eq!(
-                        valid,
-                        !(compatible && assigned.is_empty() && queue == "other")
-                    );
-                    let expected = match (compatible, assigned, legacy) {
-                        (false, _, _) => Some(capabilities::use_assignment_rules_directive()),
-                        (true, "", "") => None,
-                        (true, "", "old") => Some(capabilities::build_id_directive("old")),
-                        _ => Some(capabilities::build_id_directive("assigned")),
-                    };
-                    assert_eq!(build_directive(compatible, assigned, legacy), expected);
-                }
+            for compatible in [true, false] {
+                let expected = match (compatible, assigned, legacy) {
+                    (false, _, _) => Some(capabilities::use_assignment_rules_directive()),
+                    (true, "", "") => None,
+                    (true, "", "old") => Some(capabilities::build_id_directive("old")),
+                    _ => Some(capabilities::build_id_directive("assigned")),
+                };
+                assert_eq!(build_directive(compatible, assigned, legacy), expected);
             }
         }
     }

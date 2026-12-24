@@ -3,7 +3,6 @@
 use super::*;
 use crate::tasks::{Task, TaskKind};
 use crate::workflow::event_loader::EventLoader;
-use temporal_proto::temporal::api::command::v1::StartChildWorkflowExecutionCommandAttributes;
 use temporal_proto::temporal::api::enums::v1::{ParentClosePolicy, WorkflowIdConflictPolicy};
 use temporal_proto::temporal::api::history::v1::history_event::Attributes;
 use temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
@@ -121,72 +120,6 @@ fn close_children(state: &MutableState) -> Result<Vec<CloseTransfer>> {
         });
     }
     Ok(actions)
-}
-
-pub(super) fn initiate(
-    state: &mut MutableState,
-    event_id: i64,
-    mut command: StartChildWorkflowExecutionCommandAttributes,
-) -> Result<()> {
-    if command.namespace.is_empty() {
-        command.namespace = state.namespace().name().to_owned();
-    }
-    if command.namespace != state.namespace().name()
-        || command.versioning_override.is_some()
-        || !command.cron_schedule.is_empty()
-    {
-        return Err(Error::NotPorted(
-            "cross-namespace, versioned or cron child start",
-        ));
-    }
-    if command.workflow_id.is_empty()
-        || command
-            .workflow_type
-            .as_ref()
-            .is_none_or(|ty| ty.name.is_empty())
-    {
-        return Err(Error::invalid_argument("missing child workflow ID or type"));
-    }
-    let queue = command.task_queue.get_or_insert_with(Default::default);
-    if queue.name.is_empty() {
-        queue.name.clone_from(&state.execution_info().task_queue);
-    }
-    queue.kind = temporal_proto::temporal::api::enums::v1::TaskQueueKind::Normal as i32;
-    normalize_timeouts(&mut command)?;
-    if command.parent_close_policy == 0 {
-        command.parent_close_policy = ParentClosePolicy::Terminate as i32;
-    }
-    state.add_start_child_workflow_initiated(
-        event_id,
-        command,
-        state.namespace().id().to_owned(),
-    )?;
-    Ok(())
-}
-
-fn normalize_timeouts(command: &mut StartChildWorkflowExecutionCommandAttributes) -> Result<()> {
-    use crate::time::{Duration, from_proto_duration, to_proto_duration};
-    let execution = from_proto_duration(command.workflow_execution_timeout.as_ref());
-    let mut run = from_proto_duration(command.workflow_run_timeout.as_ref());
-    let mut task = from_proto_duration(command.workflow_task_timeout.as_ref());
-    if [execution, run, task]
-        .into_iter()
-        .any(|d| d < Duration::ZERO)
-    {
-        return Err(Error::invalid_argument("negative child workflow timeout"));
-    }
-    if !execution.is_zero() && (run.is_zero() || execution < run) {
-        run = execution;
-    }
-    if task.is_zero() {
-        task = Duration::from_secs(10);
-    }
-    if !run.is_zero() {
-        task = task.min(run);
-    }
-    command.workflow_run_timeout = Some(to_proto_duration(run));
-    command.workflow_task_timeout = Some(to_proto_duration(task.min(Duration::from_secs(120))));
-    Ok(())
 }
 
 fn loader(shard: &dyn ShardContext) -> EventLoader {
@@ -653,24 +586,6 @@ impl WorkflowApi {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn child_timeouts_are_bounded_before_recording_initiation() {
-        use crate::time::{Duration, to_proto_duration};
-        let seconds = |n| Some(to_proto_duration(Duration::from_secs(n)));
-        let mut command = StartChildWorkflowExecutionCommandAttributes {
-            workflow_execution_timeout: seconds(4),
-            workflow_run_timeout: seconds(9),
-            ..Default::default()
-        };
-        normalize_timeouts(&mut command).unwrap();
-        assert_eq!(command.workflow_run_timeout, seconds(4));
-        assert_eq!(command.workflow_task_timeout, seconds(4));
-        let mut unlimited = StartChildWorkflowExecutionCommandAttributes::default();
-        normalize_timeouts(&mut unlimited).unwrap();
-        assert_eq!(unlimited.workflow_run_timeout, seconds(0));
-        assert_eq!(unlimited.workflow_task_timeout, seconds(10));
-    }
 
     #[test]
     fn completion_recovers_only_the_matching_child_start() {
