@@ -2,12 +2,10 @@
 //!
 //! Go and Rust nodes read each other's tasks after a shard moves, so every field is written the
 //! way Go writes it, including fields that only old servers read.
-// TODO(shared): replace with `temporal_persistence` (M3), which owns task
-// serialization. Compare both, keep one copy there and carry over the tests it lacks.
 
-use prost::Message;
-use temporal_proto::temporal::api::common::v1::DataBlob;
-use temporal_proto::temporal::api::enums::v1::EncodingType;
+use temporal_persistence::DataBlob;
+use temporal_persistence::serialization::{decode, encode};
+use temporal_persistence::tasks;
 use temporal_proto::temporal::server::api::enums::v1::TaskType;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 use temporal_proto::temporal::server::api::persistence::v1::transfer_task_info::{
@@ -26,55 +24,34 @@ use super::{
 use crate::error::{Error, Result};
 use crate::time::{from_proto_timestamp, time_value, to_proto_timestamp};
 
-/// `serialization.Encode` for proto3, the only encoding a production server writes.
-pub fn encode_blob(message: &impl Message) -> DataBlob {
-    DataBlob {
-        encoding_type: EncodingType::Proto3 as i32,
-        data: message.encode_to_vec().into(),
-    }
-}
-
-/// `serialization.Decode`. JSON blobs are written only by test servers and are not supported yet.
-pub fn decode_blob<M: Message + Default>(blob: &DataBlob) -> Result<M> {
-    match EncodingType::try_from(blob.encoding_type) {
-        Ok(EncodingType::Proto3) => M::decode(blob.data.clone())
-            .map_err(|err| Error::Deserialization(format!("error deserializing Proto3: {err}"))),
-        Ok(EncodingType::Json) => Err(Error::NotPorted("blobs with ENCODING_TYPE_JSON")),
-        _ => Err(Error::Deserialization(format!(
-            "unknown or unsupported encoding type {}, supported types: Json,Proto3",
-            blob.encoding_type
-        ))),
-    }
-}
-
 /// `Serializer.SerializeTask`.
 pub fn serialize(task: &Task) -> Result<DataBlob> {
     let category = task.category();
-    let blob = match category {
-        Category::TRANSFER => to_transfer(task).as_ref().map(encode_blob),
-        Category::TIMER => to_timer(task).as_ref().map(encode_blob),
-        Category::VISIBILITY => to_visibility(task).as_ref().map(encode_blob),
-        Category::REPLICATION => to_replication(task)?.as_ref().map(encode_blob),
-        Category::ARCHIVAL => to_archival(task).as_ref().map(encode_blob),
-        Category::OUTBOUND => to_outbound(task).as_ref().map(encode_blob),
+    let blob = match category.id {
+        tasks::CATEGORY_ID_TRANSFER => to_transfer(task).as_ref().map(encode),
+        tasks::CATEGORY_ID_TIMER => to_timer(task).as_ref().map(encode),
+        tasks::CATEGORY_ID_VISIBILITY => to_visibility(task).as_ref().map(encode),
+        tasks::CATEGORY_ID_REPLICATION => to_replication(task)?.as_ref().map(encode),
+        tasks::CATEGORY_ID_ARCHIVAL => to_archival(task).as_ref().map(encode),
+        tasks::CATEGORY_ID_OUTBOUND => to_outbound(task).as_ref().map(encode),
         _ => {
             return Err(Error::internal(format!(
                 "Unknown task category: {category}"
             )));
         }
     };
-    blob.ok_or_else(|| Error::internal(format!("Unknown {} task type: {task:?}", category.name())))
+    blob.ok_or_else(|| Error::internal(format!("Unknown {} task type: {task:?}", category.name)))
 }
 
 /// `Serializer.DeserializeTask`.
 pub fn deserialize(category: Category, blob: &DataBlob) -> Result<Task> {
-    match category {
-        Category::TRANSFER => from_transfer(decode_blob(blob)?),
-        Category::TIMER => from_timer(decode_blob(blob)?),
-        Category::VISIBILITY => from_visibility(decode_blob(blob)?),
-        Category::REPLICATION => from_replication(decode_blob(blob)?),
-        Category::ARCHIVAL => from_archival(decode_blob(blob)?),
-        Category::OUTBOUND => from_outbound(decode_blob(blob)?),
+    match category.id {
+        tasks::CATEGORY_ID_TRANSFER => from_transfer(decode(blob)?),
+        tasks::CATEGORY_ID_TIMER => from_timer(decode(blob)?),
+        tasks::CATEGORY_ID_VISIBILITY => from_visibility(decode(blob)?),
+        tasks::CATEGORY_ID_REPLICATION => from_replication(decode(blob)?),
+        tasks::CATEGORY_ID_ARCHIVAL => from_archival(decode(blob)?),
+        tasks::CATEGORY_ID_OUTBOUND => from_outbound(decode(blob)?),
         _ => Err(Error::internal(format!(
             "Unknown task category: {category}"
         ))),
@@ -128,6 +105,7 @@ fn to_transfer(task: &Task) -> Option<pb::TransferTaskInfo> {
             version,
             stamp,
         } => {
+            info.target_namespace_id = task.workflow_key.namespace_id.clone();
             info.task_queue = task_queue.clone();
             info.scheduled_event_id = *scheduled_event_id;
             info.version = *version;
@@ -752,6 +730,7 @@ mod tests {
     use super::*;
     use crate::time::{EPOCH, ZERO};
     use bytes::Bytes;
+    use temporal_persistence::EncodingType;
     use temporal_proto::temporal::api::enums::v1::TimeoutType;
     use temporal_proto::temporal::server::api::enums::v1::{TaskPriority, WorkflowBackoffType};
     use temporal_proto::temporal::server::api::history::v1::{VersionHistory, VersionHistoryItem};
@@ -990,12 +969,11 @@ mod tests {
         let blob = serialize(&task(TaskKind::UserTimer { event_id: 3 })).expect("serializable");
         assert!(deserialize(Category::TRANSFER, &blob).is_err());
         let json = DataBlob {
-            encoding_type: EncodingType::Json as i32,
-            data: Bytes::new(),
+            encoding_type: EncodingType::Json,
+            data: br#"{"runId": "run", "taskType": 3, "scheduledEventId": "7"}"#.to_vec(),
         };
-        assert!(matches!(
-            deserialize(Category::TRANSFER, &json),
-            Err(Error::NotPorted(_))
-        ));
+        let task = deserialize(Category::TRANSFER, &json).expect("JSON of a Go test server");
+        assert_eq!(task.workflow_key.run_id, "run");
+        assert!(matches!(task.kind, TaskKind::Workflow { .. }));
     }
 }

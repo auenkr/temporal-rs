@@ -1,0 +1,511 @@
+//! Workflow locks and cached execution contexts. A cache belongs to one shard
+//! acquisition. Discard it when ownership changes, even for the same shard ID.
+
+use crate::time::Duration;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use temporal_common::cache::{Lru, Options};
+use temporal_common::clock::{RealTimeSource, TimeSource};
+
+use crate::shard::ShardContext;
+use temporal_common::locks::{Permit, Priority, PrioritySemaphore};
+use temporal_common::metrics::Handler;
+use temporal_persistence::manager::execution::{
+    CreateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
+};
+use temporal_persistence::types::{ArchetypeId, WorkflowKeyRequest};
+use temporal_persistence::types::{CreateWorkflowMode, UpdateWorkflowMode};
+
+use super::event_loader::EventLoader;
+use super::mutable_state::{MutableState, Settings, TransactionPolicy};
+use super::update::{LimitsFn, Registry, StoredUpdates};
+use crate::error::{Error, Result};
+use crate::tasks::WorkflowKey;
+
+#[derive(Default)]
+struct Context {
+    state: Option<MutableState>,
+    updates: Option<Registry>,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.remove_speculative_timeout_task();
+        }
+        if let Some(registry) = &self.updates {
+            registry.clear();
+        }
+    }
+}
+
+struct Entry {
+    lock: PrioritySemaphore,
+    context: Mutex<Context>,
+    key_size: i64,
+    size: AtomicI64,
+}
+
+type Identity = (ArchetypeId, WorkflowKey);
+type Entries = Lru<Identity, Arc<Entry>>;
+
+// Created before waiting for a permit so cancellation unpins even a waiter.
+struct Pin {
+    entries: Arc<Entries>,
+    key: Identity,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.entries.release(&self.key);
+    }
+}
+
+pub struct Cache {
+    shard_id: i32,
+    entries: Arc<Entries>,
+}
+
+impl Cache {
+    pub fn new(shard_id: i32, capacity: i64, ttl: Duration) -> Self {
+        Self::with_options(
+            shard_id,
+            capacity,
+            ttl,
+            false,
+            Arc::new(RealTimeSource),
+            Handler::noop(),
+        )
+    }
+
+    pub fn with_options(
+        shard_id: i32,
+        capacity: i64,
+        ttl: Duration,
+        bytes: bool,
+        time_source: Arc<dyn TimeSource>,
+        metrics: Handler,
+    ) -> Self {
+        // A disabled LRU would give concurrent callers different locks.
+        assert!(capacity > 0);
+        let options = Options::<Arc<Entry>> {
+            ttl,
+            pin: true,
+            time_source,
+            metrics,
+            size: if bytes {
+                |entry| entry.size.load(Ordering::Relaxed)
+            } else {
+                |_| 1
+            },
+            ..Options::default()
+        };
+        Self {
+            shard_id,
+            entries: Arc::new(Lru::new(capacity, options)),
+        }
+    }
+
+    /// Resolve the current pointer under its own lock. Release it before
+    /// taking the run lock, as in GetCurrentRunID.
+    pub async fn acquire_run(
+        &self,
+        shard: &dyn ShardContext,
+        mut key: WorkflowKey,
+        archetype: ArchetypeId,
+        priority: Priority,
+    ) -> Result<Lease> {
+        if key.run_id.is_empty() {
+            let pointer = self.acquire(key.clone(), archetype, priority).await?;
+            key.run_id = shard
+                .get_current_execution(pointer.request.clone())
+                .await?
+                .run_id;
+            pointer.release()?;
+            if key.run_id.is_empty() {
+                return Err(Error::internal("current execution has no run ID"));
+            }
+        } else if uuid::Uuid::parse_str(&key.run_id).is_err() {
+            return Err(Error::invalid_argument("RunId is not valid UUID."));
+        }
+        self.acquire(key, archetype, priority).await
+    }
+
+    /// An empty run ID locks the current-execution pointer only.
+    pub async fn acquire(
+        &self,
+        key: WorkflowKey,
+        archetype: ArchetypeId,
+        priority: Priority,
+    ) -> Result<Lease> {
+        if key.workflow_id.is_empty() {
+            return Err(Error::invalid_argument("WorkflowId is not set on request."));
+        }
+        let archetype = match archetype {
+            temporal_persistence::types::UNSPECIFIED_ARCHETYPE_ID => {
+                temporal_persistence::types::workflow_archetype_id()
+            }
+            id => id,
+        };
+        let identity = (archetype, key);
+        let entry = if let Some(entry) = self.entries.get(&identity) {
+            entry
+        } else {
+            let key = &identity.1;
+            let key_size =
+                (key.namespace_id.len() + key.workflow_id.len() + key.run_id.len()) as i64;
+            self.entries.put_if_absent(
+                identity.clone(),
+                Arc::new(Entry {
+                    lock: PrioritySemaphore::new(1),
+                    context: Mutex::default(),
+                    key_size,
+                    size: AtomicI64::new(key_size),
+                }),
+            )?
+        };
+        let pin = Pin {
+            entries: self.entries.clone(),
+            key: identity.clone(),
+        };
+        let permit = entry.lock.acquire(priority, 1).await?;
+        let context =
+            std::mem::take(&mut *entry.context.lock().unwrap_or_else(PoisonError::into_inner));
+        let (archetype_id, key) = identity;
+        Ok(Lease {
+            request: WorkflowKeyRequest {
+                shard_id: self.shard_id,
+                namespace_id: key.namespace_id,
+                workflow_id: key.workflow_id,
+                run_id: key.run_id,
+                archetype_id,
+            },
+            context,
+            _permit: permit,
+            entry,
+            _pin: pin,
+        })
+    }
+}
+
+/// Cancellation, errors and unwinding discard the context. Only an explicit
+/// successful release may put it back, before handing the lock to a waiter.
+#[must_use]
+pub struct Lease {
+    request: WorkflowKeyRequest,
+    context: Context,
+    _permit: Permit,
+    entry: Arc<Entry>,
+    _pin: Pin,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // The context slot is empty on cancellation. On success release()
+        // restored it. Publish the size before the next owner gets the permit.
+        let context = self
+            .entry
+            .context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let size = self.entry.key_size
+            + context
+                .state
+                .as_ref()
+                .map_or(0, MutableState::approximate_persisted_size)
+            + context.updates.as_ref().map_or(0, Registry::size) as i64;
+        self.entry.size.store(size, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    Ready,
+    /// Persist the failed workflow task and begin another transaction before
+    /// applying the caller's operation.
+    FlushBeforeUse,
+}
+
+/// Effects are rolled back if closing, writing or waiting for a write fails.
+#[derive(Default)]
+pub struct WriteEffects(pub crate::effect::Buffer);
+
+impl Drop for WriteEffects {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+pub enum Write {
+    Create {
+        mode: CreateWorkflowMode,
+        previous_run_id: String,
+        previous_last_write_version: i64,
+        check_run_already_exists: bool,
+    },
+    Update(UpdateWorkflowMode),
+}
+
+impl Lease {
+    /// Consume the lease so even a cancelled write cannot cache the closed,
+    /// potentially uncommitted transaction. The shard fences and assigns keys.
+    pub async fn persist(
+        mut self,
+        shard: &dyn ShardContext,
+        write: Write,
+        policy: TransactionPolicy,
+        principal: Option<&temporal_proto::temporal::api::common::v1::Principal>,
+        mut effects: WriteEffects,
+    ) -> Result<Self> {
+        let shard_id = self.request.shard_id;
+        let archetype_id = self.request.archetype_id;
+        if shard_id != shard.shard_id() {
+            return Err(Error::internal("wrong shard for workflow write"));
+        }
+        let state = self
+            .context
+            .state
+            .as_mut()
+            .ok_or_else(|| Error::internal("no mutable state to persist"))?;
+        let written = match write {
+            Write::Create {
+                mode,
+                previous_run_id,
+                previous_last_write_version,
+                check_run_already_exists,
+            } => {
+                let (snapshot, events) = state.close_transaction_as_snapshot(policy, principal)?;
+                shard
+                    .create_workflow_execution(CreateWorkflowExecutionRequest {
+                        shard_id,
+                        range_id: 0,
+                        archetype_id,
+                        mode,
+                        previous_run_id,
+                        previous_last_write_version,
+                        check_run_already_exists,
+                        new_workflow_snapshot: snapshot,
+                        new_workflow_events: events,
+                    })
+                    .await?
+            }
+            Write::Update(mode) => {
+                let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
+                shard
+                    .update_workflow_execution(UpdateWorkflowExecutionRequest {
+                        shard_id,
+                        range_id: 0,
+                        archetype_id,
+                        mode,
+                        check_run_already_exists: false,
+                        update_workflow_mutation: mutation,
+                        update_workflow_events: events,
+                        new_workflow_snapshot: None,
+                        new_workflow_events: Vec::new(),
+                    })
+                    .await?
+                    .updated
+            }
+        };
+        state.record_write(&written);
+        effects.0.apply();
+        Ok(self)
+    }
+
+    /// Install a newly persisted run or a record loaded under this lock.
+    pub fn install(&mut self, state: MutableState) -> Result<()> {
+        let key = state.workflow_key();
+        if key.namespace_id != self.request.namespace_id
+            || key.workflow_id != self.request.workflow_id
+            || key.run_id != self.request.run_id
+            || key.run_id.is_empty()
+        {
+            return Err(Error::internal(
+                "mutable state does not match the locked run",
+            ));
+        }
+        self.clear();
+        self.context.state = Some(state);
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.context = Context::default();
+    }
+
+    /// Like Go LoadMutableState, persist a workflow task ended by failover
+    /// before returning control to the caller. The second begin must be clean.
+    pub async fn load_ready(
+        mut self,
+        shard: Arc<dyn ShardContext>,
+        settings: Settings,
+    ) -> Result<Self> {
+        if self.load(shard.clone(), settings.clone()).await? == Start::FlushBeforeUse {
+            self = self
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?;
+            if self.load(shard, settings).await? == Start::FlushBeforeUse {
+                return Err(Error::internal(
+                    "workflow still requires a flush after failover",
+                ));
+            }
+        }
+        Ok(self)
+    }
+
+    async fn load(&mut self, shard: Arc<dyn ShardContext>, settings: Settings) -> Result<Start> {
+        if self.request.run_id.is_empty() || self.request.shard_id != shard.shard_id() {
+            return Err(Error::invalid_argument(
+                "expected a concrete run in the locked namespace",
+            ));
+        }
+        let namespace = shard
+            .services()
+            .namespaces
+            .by_id(&self.request.namespace_id)
+            .await?;
+        if self.context.state.is_none() {
+            let response = shard.get_workflow_execution(self.request.clone()).await?;
+            self.install(MutableState::from_record(
+                shard,
+                settings.clone(),
+                namespace.clone(),
+                response.state,
+                response.db_record_version,
+            )?)?;
+        }
+        let state = self.context.state.as_mut().expect("loaded");
+        let flush = state.start_transaction(namespace, settings)?;
+        if self
+            .context
+            .updates
+            .as_ref()
+            .is_some_and(|r| r.failover_version() != state.current_version())
+            && let Some(registry) = self.context.updates.take()
+        {
+            registry.clear();
+        }
+        Ok(if flush {
+            Start::FlushBeforeUse
+        } else {
+            Start::Ready
+        })
+    }
+
+    pub fn state(&mut self) -> Option<&mut MutableState> {
+        self.context.state.as_mut()
+    }
+
+    pub fn with_updates(
+        &mut self,
+        events: &EventLoader,
+        metrics: Handler,
+        limits: LimitsFn,
+    ) -> Option<(&mut MutableState, &Registry)> {
+        let state = self.context.state.as_mut()?;
+        let registry = self.context.updates.get_or_insert_with(|| {
+            Registry::new(
+                &StoredUpdates { state, events },
+                state.namespace().name().to_owned(),
+                metrics,
+                limits,
+            )
+        });
+        Some((state, registry))
+    }
+
+    pub fn release(mut self) -> Result<()> {
+        if self
+            .context
+            .state
+            .as_ref()
+            .is_some_and(MutableState::is_dirty)
+        {
+            return Err(Error::internal(
+                "Cache encountered dirty mutable state transaction",
+            ));
+        }
+        *self
+            .entry
+            .context
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut self.context);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unspecified_archetype_locks_the_workflow() {
+        let cache = Cache::new(1, 2, Duration::HOUR);
+        let key = WorkflowKey::new("ns", "wf", "run");
+        let first = cache.acquire(key.clone(), 0, Priority::High).await.unwrap();
+        let second = cache.acquire(
+            key,
+            temporal_persistence::types::workflow_archetype_id(),
+            Priority::High,
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), second)
+                .await
+                .is_err()
+        );
+        first.release().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiration_never_splits_a_lock() {
+        let clock = Arc::new(temporal_common::clock::EventTimeSource::new());
+        let cache = Cache::with_options(
+            1,
+            1,
+            Duration::SECOND,
+            false,
+            clock.clone(),
+            Handler::noop(),
+        );
+        let key = WorkflowKey::new("ns", "wf", "run");
+        let first = cache.acquire(key.clone(), 1, Priority::Low).await.unwrap();
+        let old = Arc::downgrade(&first.entry);
+        clock.advance(Duration::from_secs(2));
+        assert!(cache.acquire(key.clone(), 2, Priority::High).await.is_err());
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                cache.acquire(key.clone(), 1, Priority::High)
+            )
+            .await
+            .is_err()
+        );
+        first.release().unwrap();
+        let second = cache.acquire(key, 1, Priority::High).await.unwrap();
+        assert!(old.upgrade().is_none());
+        second.release().unwrap();
+    }
+
+    #[tokio::test]
+    async fn current_pointer_and_concrete_run_lock_independently() {
+        let cache = Cache::new(1, 2, Duration::from_secs(60));
+        let key = WorkflowKey::new("ns", "wf", "run");
+        let current = cache
+            .acquire(WorkflowKey::new("ns", "wf", ""), 1, Priority::High)
+            .await
+            .unwrap();
+        let run = cache.acquire(key.clone(), 1, Priority::Low).await.unwrap();
+        let old = Arc::downgrade(&run.entry);
+        drop(run);
+        let other = cache.acquire(key, 2, Priority::High).await.unwrap();
+        assert!(old.upgrade().is_none());
+        other.release().unwrap();
+        current.release().unwrap();
+    }
+}

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use temporal_common::error::ErrorKind;
+use temporal_persistence::PersistenceError;
 use temporal_proto::temporal::api::enums::v1::{EventType, WorkflowExecutionStatus as Status};
 use temporal_proto::temporal::api::history::v1::{
     HistoryEvent, WorkflowExecutionUpdateCompletedEventAttributes,
@@ -201,11 +202,19 @@ impl EventLoader {
 }
 
 pub(super) fn is_not_found(error: &Error) -> bool {
-    matches!(error, Error::Service(error) if matches!(error.kind(), ErrorKind::NotFound(_)))
+    match error {
+        Error::Service(error) => matches!(error.kind(), ErrorKind::NotFound(_)),
+        Error::Persistence(error) => matches!(error, PersistenceError::NotFound(_)),
+        _ => false,
+    }
 }
 
 fn is_internal(error: &Error) -> bool {
-    matches!(error, Error::Service(error) if matches!(error.kind(), ErrorKind::Internal))
+    match error {
+        Error::Service(error) => matches!(error.kind(), ErrorKind::Internal),
+        Error::Persistence(error) => matches!(error, PersistenceError::Internal(_)),
+        _ => false,
+    }
 }
 
 fn if_not_found(error: Error, message: &str) -> Error {

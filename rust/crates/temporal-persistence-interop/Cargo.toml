@@ -11,12 +11,14 @@ description = "Serves the Rust persistence stores to Go's own persistence test s
 anyhow.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
+bytes.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 prost.workspace = true
 serde_json = "1"
 temporal-common = { path = "../temporal-common" }
 temporal-config = { path = "../temporal-config" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
+temporal-history = { path = "../temporal-history" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-namespace-store = { path = "../temporal-namespace-store" }
 temporal-persistence = { path = "../temporal-persistence" }

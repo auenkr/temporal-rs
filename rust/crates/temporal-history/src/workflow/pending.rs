@@ -7,8 +7,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use prost::Message;
+use prost::{Message, Name};
 use temporal_chasm::transition_history::compare;
+use temporal_persistence::Stored;
+use temporal_persistence::manager::execution::WorkflowMutableState;
 use temporal_proto::temporal::api::failure::v1::Failure;
 use temporal_proto::temporal::server::api::enums::v1::LimiterType;
 use temporal_proto::temporal::server::api::persistence::v1::{
@@ -18,7 +20,6 @@ use temporal_proto::temporal::server::api::taskqueue::v1::LimiterRef;
 
 use super::activity::timer_task_status;
 use crate::error::{Error, Result};
-use crate::shared::persistence::{Stored, WorkflowMutableState};
 use crate::time::Time;
 
 /// Stands for the unknown time of a heartbeat timer whose task was created before the state was
@@ -52,7 +53,7 @@ fn size_of(message: &impl Message) -> i64 {
     message.encoded_len() as i64
 }
 
-fn stored_size(message: &Stored<impl Message>) -> i64 {
+fn stored_size(message: &Stored<impl Default + Name>) -> i64 {
     message.encoded_len() as i64
 }
 
@@ -142,7 +143,7 @@ impl<K: Ord + Clone, V: Clone> Tracked<K, V> {
     }
 }
 
-impl<K: PendingKey, V: Message> Tracked<K, V> {
+impl<K: PendingKey, V: Message + Default + Name> Tracked<K, V> {
     fn size(&self) -> i64 {
         let item_size = |(key, value): (&K, &Stored<V>)| key.size() + stored_size(value);
         self.items.iter().map(item_size).sum()
