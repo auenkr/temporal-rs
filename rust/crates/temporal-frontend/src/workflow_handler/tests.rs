@@ -21,10 +21,12 @@ use temporal_proto::temporal::{
         chasm::lib::worker::proto::v1 as worker,
     },
 };
-use temporal_validation::workflow::NoSearchAttributes;
+use temporal_searchattribute::testing::TestMapper;
+use temporal_validation::search_attributes::testing::translator;
 use tokio::sync::Barrier;
 
 mod activities;
+mod histories;
 mod polls;
 mod queries;
 mod start;
@@ -74,6 +76,9 @@ struct Requests {
     poll_time_skipping: Vec<history::PollWorkflowExecutionTimeSkippingRequest>,
     pause_workflow: Vec<history::PauseWorkflowExecutionRequest>,
     unpause_workflow: Vec<history::UnpauseWorkflowExecutionRequest>,
+    get_history: Vec<history::GetWorkflowExecutionHistoryRequest>,
+    get_history_reverse: Vec<history::GetWorkflowExecutionHistoryReverseRequest>,
+    describe: Vec<history::DescribeWorkflowExecutionRequest>,
     metadata: Vec<MetadataMap>,
 }
 
@@ -288,6 +293,20 @@ mock! {
         => PauseWorkflowExecutionResponse {};
     unpause_workflow_execution, unpause_workflow: UnpauseWorkflowExecutionRequest
         => UnpauseWorkflowExecutionResponse {};
+    get_workflow_execution_history, get_history: GetWorkflowExecutionHistoryRequest
+        => GetWorkflowExecutionHistoryResponse { ..histories::internal_history() };
+    get_workflow_execution_history_reverse, get_history_reverse: GetWorkflowExecutionHistoryReverseRequest
+        => GetWorkflowExecutionHistoryReverseResponse {
+            response: Some(GetWorkflowExecutionHistoryReverseResponse {
+                next_page_token: "next".into(),
+                ..Default::default()
+            }),
+        };
+    describe_workflow_execution, describe: DescribeWorkflowExecutionRequest
+        => DescribeWorkflowExecutionResponse {
+            workflow_execution_info: Some(histories::description()),
+            ..Default::default()
+        };
 }
 
 mock! {
@@ -390,7 +409,7 @@ fn handler_with(
         CURRENT,
         services,
         true,
-        Arc::new(NoSearchAttributes),
+        translator(TestMapper::default()),
         Handler::noop(),
     ))
 }

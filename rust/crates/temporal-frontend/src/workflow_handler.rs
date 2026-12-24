@@ -5,6 +5,7 @@
 mod activities;
 mod build_ids;
 mod executions;
+mod histories;
 mod polls;
 mod queries;
 mod start;
@@ -44,8 +45,7 @@ use temporal_proto::temporal::{
     },
 };
 use temporal_validation::{
-    callbacks, links, time_skipping,
-    workflow::{RequestValidator, SearchAttributeRules},
+    callbacks, links, search_attributes::Translator, time_skipping, workflow::RequestValidator,
 };
 use tonic::{Extensions, Request, Response, Status, metadata::MetadataMap};
 
@@ -67,6 +67,8 @@ struct Limits {
     standalone_activities: Property<bool, Namespace>,
     workflow_pause: Property<bool, Namespace>,
     disallow_query: Property<bool, Namespace>,
+    /// Used if a request for a history does not say.
+    history_page_size: Property<i64, Namespace>,
 }
 
 /// Tells which host of the matching service has a partition (`matching.RoutingClient`).
@@ -103,6 +105,7 @@ pub struct WorkflowHandler {
     links: links::Validator,
     time_skipping: time_skipping::Limits,
     requests: RequestValidator,
+    search_attributes: Translator,
 }
 
 /// What a handler knows about a request beside the message.
@@ -162,14 +165,14 @@ impl WorkflowHandler {
         current_cluster: impl Into<String>,
         services: Services,
         http_enabled: bool,
-        search_attributes: Arc<dyn SearchAttributeRules>,
+        search_attributes: Translator,
         metrics: Handler,
     ) -> Self {
         let current_cluster = current_cluster.into();
         let callback_limits = callbacks::Limits::new(config);
         let links = links::Validator::new(config);
         Self {
-            callbacks: callbacks::Validator::new(callback_limits, registry.clone(), metrics),
+            callbacks: callbacks::Validator::new(callback_limits, registry.clone(), metrics.clone()),
             polls: polls::Polls::new(config, registry.clone(), current_cluster.clone()),
             registry,
             current_cluster,
@@ -197,10 +200,12 @@ impl WorkflowHandler {
                 standalone_activities: keys::activity::ENABLED.get(config),
                 workflow_pause: keys::WORKFLOW_PAUSE_ENABLED.get(config),
                 disallow_query: keys::DISALLOW_QUERY.get(config),
+                history_page_size: keys::FRONTEND_HISTORY_MAX_PAGE_SIZE.get(config),
             },
             links: links.clone(),
             time_skipping: time_skipping::Limits::new(config),
-            requests: RequestValidator::new(config, search_attributes, links),
+            requests: RequestValidator::new(config, search_attributes.clone(), links, metrics),
+            search_attributes,
         }
     }
 
@@ -296,12 +301,16 @@ handlers! {
     count_workers: CountWorkersRequest => CountWorkersResponse,
     delete_workflow_execution: DeleteWorkflowExecutionRequest => DeleteWorkflowExecutionResponse,
     describe_task_queue: DescribeTaskQueueRequest => DescribeTaskQueueResponse,
+    describe_workflow_execution: DescribeWorkflowExecutionRequest => DescribeWorkflowExecutionResponse,
     describe_worker: DescribeWorkerRequest => DescribeWorkerResponse,
     execute_multi_operation: ExecuteMultiOperationRequest => ExecuteMultiOperationResponse,
     fetch_worker_config: FetchWorkerConfigRequest => FetchWorkerConfigResponse,
+    get_search_attributes: GetSearchAttributesRequest => GetSearchAttributesResponse,
     get_system_info: GetSystemInfoRequest => GetSystemInfoResponse,
     get_worker_build_id_compatibility: GetWorkerBuildIdCompatibilityRequest => GetWorkerBuildIdCompatibilityResponse,
     get_worker_versioning_rules: GetWorkerVersioningRulesRequest => GetWorkerVersioningRulesResponse,
+    get_workflow_execution_history: GetWorkflowExecutionHistoryRequest => GetWorkflowExecutionHistoryResponse,
+    get_workflow_execution_history_reverse: GetWorkflowExecutionHistoryReverseRequest => GetWorkflowExecutionHistoryReverseResponse,
     list_task_queue_partitions: ListTaskQueuePartitionsRequest => ListTaskQueuePartitionsResponse,
     list_workers: ListWorkersRequest => ListWorkersResponse,
     pause_activity: PauseActivityRequest => PauseActivityResponse,

@@ -36,8 +36,7 @@ use uuid::Uuid;
 
 use super::{
     Context, WorkflowHandler,
-    start::{convert_start_response, remove_links_of_callbacks},
-    validate_execution,
+    start::remove_links_of_callbacks, validate_execution,
 };
 use crate::errors;
 
@@ -295,21 +294,22 @@ impl WorkflowHandler {
         let operations = operations.map(|operation| history_request::Operation {
             operation: Some(operation),
         });
-        let request = history::ExecuteMultiOperationRequest {
+        let message = history::ExecuteMultiOperationRequest {
             namespace_id: namespace_id.clone(),
             workflow_id,
             operations: operations.into(),
         };
         let response = self
             .history
-            .execute_multi_operation(context.call(request))
+            .execute_multi_operation(context.call(message))
             .await
             .map_err(rename_multi_operation)?;
         let mut responses = Vec::new();
         for response in response.into_inner().responses {
             let response = match response.response {
                 Some(history_response::response::Response::StartWorkflow(start)) => {
-                    OperationResponse::StartWorkflow(convert_start_response(start))
+                    let start = self.convert_start_response(&request.namespace, start).await?;
+                    OperationResponse::StartWorkflow(start)
                 }
                 Some(history_response::response::Response::UpdateWorkflow(update)) => {
                     OperationResponse::UpdateWorkflow(update.response.unwrap_or_default())

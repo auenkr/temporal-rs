@@ -96,7 +96,9 @@ impl WorkflowHandler {
         mut request: SignalWithStartWorkflowExecutionRequest,
     ) -> Result<SignalWithStartWorkflowExecutionResponse, Status> {
         cron::validate(&request.cron_schedule)?;
-        self.requests.validate_signal_with_start(&mut request)?;
+        self.requests
+            .validate_signal_with_start(&mut request)
+            .await?;
         let request = history::SignalWithStartWorkflowExecutionRequest {
             namespace_id: self.namespace_id(&request.namespace).await?,
             signal_with_start_request: Some(request),

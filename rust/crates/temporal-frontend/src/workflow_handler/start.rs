@@ -41,22 +41,28 @@ fn may_propagate_skipped_time(metadata: &MetadataMap) -> bool {
     })
 }
 
-// TODO(shared): replace the names of search attributes in the history of an eager task with their
-// aliases. Until then no workflow has search attributes.
-pub(super) fn convert_start_response(
-    response: history::StartWorkflowExecutionResponse,
-) -> StartWorkflowExecutionResponse {
-    StartWorkflowExecutionResponse {
-        run_id: response.run_id,
-        first_execution_run_id: response.first_execution_run_id,
-        started: response.started,
-        eager_workflow_task: response.eager_workflow_task,
-        link: response.link,
-        status: response.status,
-    }
-}
-
 impl WorkflowHandler {
+    pub(super) async fn convert_start_response(
+        &self,
+        namespace: &str,
+        mut response: history::StartWorkflowExecutionResponse,
+    ) -> Result<StartWorkflowExecutionResponse, ServiceError> {
+        let task = response.eager_workflow_task.as_mut();
+        if let Some(history) = task.and_then(|task| task.history.as_mut()) {
+            self.search_attributes
+                .outgoing_events(&mut history.events, namespace)
+                .await?;
+        }
+        Ok(StartWorkflowExecutionResponse {
+            run_id: response.run_id,
+            first_execution_run_id: response.first_execution_run_id,
+            started: response.started,
+            eager_workflow_task: response.eager_workflow_task,
+            link: response.link,
+            status: response.status,
+        })
+    }
+
     /// Fills in a missing ID, for direct use of the API. Clients that retry must set it.
     pub(super) fn validate_request_id(&self, id: &mut String) -> Result<(), ServiceError> {
         if id.is_empty() {
@@ -147,7 +153,8 @@ impl WorkflowHandler {
         }
         request.search_attributes = self
             .requests
-            .unaliased_search_attributes(request.search_attributes.take(), namespace)?;
+            .unaliased_search_attributes(request.search_attributes.take(), namespace)
+            .await?;
         priorities::validate(request.priority.as_ref())?;
         if !request.completion_callbacks.is_empty() {
             let kinds = self.limits.callback_kinds.value(namespace);
@@ -173,13 +180,14 @@ impl WorkflowHandler {
         mut request: StartWorkflowExecutionRequest,
     ) -> Result<StartWorkflowExecutionResponse, Status> {
         self.prepare_start(&context, &mut request).await?;
-        let namespace_id = self.namespace_id(&request.namespace).await?;
+        let namespace = request.namespace.clone();
+        let namespace_id = self.namespace_id(&namespace).await?;
         let request = start::history_request(namespace_id, request, None, None, Utc::now());
         let response = self
             .history
             .start_workflow_execution(context.call(request))
             .await?
             .into_inner();
-        Ok(convert_start_response(response))
+        Ok(self.convert_start_response(&namespace, response).await?)
     }
 }

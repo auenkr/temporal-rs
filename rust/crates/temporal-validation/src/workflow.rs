@@ -5,6 +5,7 @@ use std::sync::Arc;
 use prost_types::Duration;
 use temporal_common::{
     error::ServiceError,
+    metrics,
     retry_policy::{self, DefaultRetrySettings},
     timestamp::validate_and_cap,
     tqid,
@@ -15,58 +16,48 @@ use temporal_proto::temporal::api::{
     enums::v1::{WorkflowIdConflictPolicy, WorkflowIdReusePolicy},
     workflowservice::v1::SignalWithStartWorkflowExecutionRequest,
 };
+use temporal_searchattribute::{MapperProvider, ValidatorConfig, unalias_fields};
 use uuid::Uuid;
 
-use crate::{defaults, len, links, priorities, time_skipping};
-
-/// Replaces the aliases of search attributes with field names, and checks types and sizes.
-///
-/// TODO(shared): replace with `temporal-searchattribute`.
-pub trait SearchAttributeRules: Send + Sync {
-    fn unalias_and_validate(
-        &self,
-        attributes: Option<SearchAttributes>,
-        namespace: &str,
-    ) -> Result<Option<SearchAttributes>, ServiceError>;
-}
-
-/// Refuses all search attributes, rather than storing them unchecked.
-pub struct NoSearchAttributes;
-
-impl SearchAttributeRules for NoSearchAttributes {
-    fn unalias_and_validate(
-        &self,
-        attributes: Option<SearchAttributes>,
-        _: &str,
-    ) -> Result<Option<SearchAttributes>, ServiceError> {
-        match attributes {
-            Some(attributes) if !attributes.indexed_fields.is_empty() => Err(
-                ServiceError::unimplemented("search attributes are not supported yet"),
-            ),
-            attributes => Ok(attributes),
-        }
-    }
-}
+use crate::{
+    defaults, len, links, priorities, search_attributes::Translator, time_skipping,
+};
 
 pub struct RequestValidator {
     max_id_length: Property<i64, Global>,
     default_retry_policy: Property<keys::DefaultRetrySettings, Namespace>,
     time_skipping: time_skipping::Limits,
-    search_attributes: Arc<dyn SearchAttributeRules>,
+    mappers: Arc<dyn MapperProvider>,
+    search_attributes: temporal_searchattribute::Validator,
     links: links::Validator,
 }
 
 impl RequestValidator {
     pub fn new(
         config: &Arc<Collection>,
-        search_attributes: Arc<dyn SearchAttributeRules>,
+        search_attributes: Translator,
         links: links::Validator,
+        metrics: metrics::Handler,
     ) -> Self {
+        let limits = ValidatorConfig {
+            number_of_keys_limit: keys::SEARCH_ATTRIBUTES_NUMBER_OF_KEYS_LIMIT.get(config),
+            size_of_value_limit: keys::SEARCH_ATTRIBUTES_SIZE_OF_VALUE_LIMIT.get(config),
+            total_size_limit: keys::SEARCH_ATTRIBUTES_TOTAL_SIZE_LIMIT.get(config),
+            allow_list: keys::VISIBILITY_ALLOW_LIST.get(config),
+            suppress_error_set_system: keys::SUPPRESS_ERROR_SET_SYSTEM_SEARCH_ATTRIBUTE.get(config),
+        };
         Self {
             max_id_length: keys::MAX_ID_LENGTH_LIMIT.get(config),
             default_retry_policy: keys::DEFAULT_WORKFLOW_RETRY_POLICY.get(config),
             time_skipping: time_skipping::Limits::new(config),
-            search_attributes,
+            mappers: search_attributes.mappers.clone(),
+            search_attributes: temporal_searchattribute::Validator::new(
+                search_attributes.provider,
+                search_attributes.mappers,
+                search_attributes.visibility,
+                limits,
+                metrics,
+            ),
             links,
         }
     }
@@ -111,17 +102,23 @@ impl RequestValidator {
         retry_policy::validate(Some(policy))
     }
 
-    pub fn unaliased_search_attributes(
+    /// Replaces aliases with the names of fields, and checks the result. Must be done only once.
+    pub async fn unaliased_search_attributes(
         &self,
         attributes: Option<SearchAttributes>,
         namespace: &str,
     ) -> Result<Option<SearchAttributes>, ServiceError> {
-        self.search_attributes
-            .unalias_and_validate(attributes, namespace)
+        let attributes = unalias_fields(&*self.mappers, attributes, namespace).await?;
+        let validator = &self.search_attributes;
+        validator.validate(attributes.as_ref(), namespace).await?;
+        validator
+            .validate_size(attributes.as_ref(), namespace)
+            .await?;
+        Ok(attributes)
     }
 
     /// Checks the request and fills in defaults.
-    pub fn validate_signal_with_start(
+    pub async fn validate_signal_with_start(
         &self,
         request: &mut SignalWithStartWorkflowExecutionRequest,
     ) -> Result<(), ServiceError> {
@@ -174,8 +171,9 @@ impl RequestValidator {
             &mut request.workflow_id_conflict_policy,
             WorkflowIdConflictPolicy::UseExisting,
         );
-        request.search_attributes =
-            self.unaliased_search_attributes(request.search_attributes.take(), &request.namespace)?;
+        request.search_attributes = self
+            .unaliased_search_attributes(request.search_attributes.take(), &request.namespace)
+            .await?;
         priorities::validate(request.priority.as_ref())?;
         self.links.validate(&request.namespace, &request.links, &[])
     }
@@ -231,15 +229,17 @@ pub fn validate_id_policies(reuse: i32, conflict: i32) -> Result<(), ServiceErro
 
 #[cfg(test)]
 mod tests {
-    use temporal_common::error::ErrorKind;
+    use temporal_common::{error::ErrorKind, payload};
     use temporal_dynamicconfig::{Constraints, Value};
     use temporal_proto::temporal::api::{
-        common::v1::{Payload, TimeSkippingConfig, WorkflowType},
+        common::v1::{TimeSkippingConfig, WorkflowType},
         taskqueue::v1::TaskQueue,
     };
 
+    use temporal_searchattribute::testing::TestMapper;
+
     use super::*;
-    use crate::testing::config;
+    use crate::{search_attributes::testing::translator, testing::config};
 
     /// Workflows may skip time in the namespace `ns1`.
     fn validator() -> RequestValidator {
@@ -252,7 +252,8 @@ mod tests {
             vec![(namespace, Value::from(true))],
         )]);
         let links = links::Validator::new(&config);
-        RequestValidator::new(&config, Arc::new(NoSearchAttributes), links)
+        let translator = translator(TestMapper::default());
+        RequestValidator::new(&config, translator, links, metrics::Handler::noop())
     }
 
     fn request() -> SignalWithStartWorkflowExecutionRequest {
@@ -270,12 +271,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fills_in_defaults() {
+    #[tokio::test]
+    async fn fills_in_defaults() {
         let mut request = request();
         request.retry_policy = Some(RetryPolicy::default());
         validator()
             .validate_signal_with_start(&mut request)
+            .await
             .unwrap();
         assert!(Uuid::parse_str(&request.request_id).is_ok());
         assert_eq!(request.workflow_id_reuse_policy, 1);
@@ -283,8 +285,8 @@ mod tests {
         assert_eq!(request.retry_policy.unwrap().backoff_coefficient, 2.0);
     }
 
-    #[test]
-    fn rejects_invalid_requests() {
+    #[tokio::test]
+    async fn rejects_invalid_requests() {
         type Change = fn(&mut SignalWithStartWorkflowExecutionRequest);
         let cases: [(Change, &str); 16] = [
             (
@@ -371,15 +373,16 @@ mod tests {
         for (change, expected) in cases {
             let mut request = request();
             change(&mut request);
-            let error = validator().validate_signal_with_start(&mut request);
-            let error = error.unwrap_err();
+            let validator = validator();
+            let result = validator.validate_signal_with_start(&mut request).await;
+            let error = result.unwrap_err();
             assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
             assert_eq!(error.message(), expected);
         }
     }
 
-    #[test]
-    fn checks_time_skipping() {
+    #[tokio::test]
+    async fn checks_time_skipping() {
         for (namespace, enabled, valid) in [
             ("ns2", None, true),
             ("ns2", Some(false), false),
@@ -392,7 +395,8 @@ mod tests {
                 enabled,
                 ..Default::default()
             });
-            let result = validator().validate_signal_with_start(&mut request);
+            let validator = validator();
+            let result = validator.validate_signal_with_start(&mut request).await;
             assert_eq!(result.is_ok(), valid);
             if let (true, Some(config)) = (valid, request.time_skipping_config) {
                 assert_eq!(config.max_session_skip_count, 200);
@@ -400,19 +404,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn refuses_search_attributes_for_now() {
-        let mut request = request();
-        let mut attributes = SearchAttributes::default();
-        request.search_attributes = Some(attributes.clone());
-        validator()
-            .validate_signal_with_start(&mut request)
-            .unwrap();
-        assert_eq!(request.search_attributes, Some(attributes.clone()));
-        let field = ("CustomKeywordField".to_owned(), Payload::default());
-        attributes.indexed_fields.extend([field]);
-        request.search_attributes = Some(attributes);
-        let error = validator().validate_signal_with_start(&mut request);
-        assert_eq!(*error.unwrap_err().kind(), ErrorKind::Unimplemented);
+    #[tokio::test]
+    async fn unaliases_and_checks_search_attributes() {
+        let validator = validator();
+        let attributes = |name: &str, value: String| {
+            Some(SearchAttributes {
+                indexed_fields: [(name.to_owned(), payload::from_string(&value))].into(),
+            })
+        };
+        let mut valid = request();
+        valid.namespace = "test-namespace".into();
+        valid.search_attributes = attributes("AliasForKeyword01", "value".into());
+        let result = validator.validate_signal_with_start(&mut valid).await;
+        result.unwrap();
+        assert_eq!(
+            valid.search_attributes,
+            attributes("Keyword01", "value".into())
+        );
+
+        for (name, length, message) in [
+            ("Keyword01", 1, "mapper error"),
+            (
+                "AliasForUnknown",
+                1,
+                "search attribute AliasForUnknown is not defined",
+            ),
+            (
+                "AliasForKeyword01",
+                3000,
+                "search attribute AliasForKeyword01 value size 3002 exceeds size limit 2048",
+            ),
+        ] {
+            let mut request = valid.clone();
+            request.search_attributes = attributes(name, "v".repeat(length));
+            let result = validator.validate_signal_with_start(&mut request).await;
+            let error = result.unwrap_err();
+            assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
+            assert_eq!(error.message(), message);
+        }
     }
 }

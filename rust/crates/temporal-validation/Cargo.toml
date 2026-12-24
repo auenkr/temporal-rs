@@ -16,6 +16,7 @@ temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-nexus = { path = "../temporal-nexus" }
 temporal-proto = { workspace = true }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 

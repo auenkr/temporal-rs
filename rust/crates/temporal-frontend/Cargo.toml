@@ -19,6 +19,7 @@ temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-proto = { workspace = true }
+temporal-searchattribute = { path = "../temporal-searchattribute" }
 temporal-validation = { path = "../temporal-validation" }
 temporal-worker-versioning = { path = "../temporal-worker-versioning" }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

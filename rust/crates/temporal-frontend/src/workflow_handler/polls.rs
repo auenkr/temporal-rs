@@ -342,8 +342,14 @@ impl WorkflowHandler {
         let Some(task) = self.wait(&context, poll, answer).await? else {
             return Ok(PollWorkflowTaskQueueResponse::default());
         };
-        // TODO: Search attributes in a raw history have their internal names.
-        let history = task.raw_history.or(task.history);
+        let mut history = task.history;
+        // Comes from the history service without changes.
+        if let Some(mut raw) = task.raw_history {
+            self.search_attributes
+                .outgoing_events(&mut raw.events, namespace.name())
+                .await?;
+            history = Some(raw);
+        }
         Ok(PollWorkflowTaskQueueResponse {
             task_token: task.task_token,
             workflow_execution: task.workflow_execution,
