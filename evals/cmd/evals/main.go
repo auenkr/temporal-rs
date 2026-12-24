@@ -145,7 +145,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return fmt.Errorf("set up scenarios: %w", err)
 	}
 	defer env.Close()
-	for _, scenario := range scenarios.All {
+	selected := scenarios.All
+	if os.Getenv("EVALS_SCENARIO") == "workflow_timeout_visibility" {
+		selected = []scenarios.Scenario{scenarios.TimeoutVisibility}
+	}
+	for _, scenario := range selected {
 		if os.Getenv("EVALS_SCENARIO") == "workflow_complete" && scenario.Name != "workflow_complete" {
 			continue
 		}
