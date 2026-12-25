@@ -42,6 +42,7 @@ tracing.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+temporal-client = { path = "../temporal-client" }
 flate2 = "1"
 temporal-config = { path = "../temporal-config" }
 temporal-rpc = { path = "../temporal-rpc" }
@@ -63,6 +64,14 @@ required-features = ["sdk"]
 
 [[example]]
 name = "official_sdk"
+required-features = ["sdk"]
+
+[[example]]
+name = "parent_close"
+required-features = ["sdk"]
+
+[[example]]
+name = "dlq"
 required-features = ["sdk"]
 
 [[example]]

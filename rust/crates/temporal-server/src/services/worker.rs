@@ -54,6 +54,50 @@ fn admin_batch_limiter(
 /// are incomplete.
 #[cfg(feature = "worker-batch")]
 pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    if let Ok(namespace) = std::env::var("TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE") {
+        if std::env::var_os("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some() {
+            return Err("select either global eval or batch worker".into());
+        }
+        let clients = shared.clients.clone();
+        let dlq = temporal_worker::dlq::Dlq {
+            history: clients.history(),
+            admin: Arc::new(move |cluster| Ok(clients.admin(cluster)?)),
+        };
+        let clients = shared.clients.clone();
+        let forwarding = temporal_worker::parent_close::Forwarding::new(
+            shared.cluster.current_cluster_name().to_owned(),
+            shared.dynamic_config.clone(),
+            move |name| Ok(clients.remote_frontend(name)?.client),
+        );
+        let global = temporal_worker::global::Global::isolated(
+            namespace,
+            Frontend::new(shared.rpc.local_frontend()),
+            shared.dynamic_config.clone(),
+            shared.metrics.clone(),
+            Arc::new(dlq),
+            forwarding,
+        )?;
+        // The activity scans the entire SQL store, even from an eval namespace.
+        // Only opt in on a disposable database dedicated to this comparison.
+        let global = if std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1")
+            && shared.config.persistence.default_store_type() == "sql"
+            && temporal_worker::scanner::is_enabled(&shared.dynamic_config)
+        {
+            let tasks = shared
+                .persistence
+                .task_manager()
+                .map_err(|e| e.to_string())?;
+            global.with_scanner(tasks, shared.clients.frontend())
+        } else {
+            global
+        };
+        return namespace_service(
+            shared,
+            format!("rust-global-{}", std::process::id()),
+            Arc::new(global),
+        )
+        .await;
+    }
     let namespace = std::env::var("TEMPORAL_WORKER_BATCH_NAMESPACE").map_err(|e| e.to_string())?;
     if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
         return Err("expected a dedicated non-system batch namespace".into());

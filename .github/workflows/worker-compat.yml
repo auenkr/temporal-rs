@@ -54,6 +54,9 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
+      PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
+      DLQ_WORKER: ${{ github.workspace }}/rust/target/debug/examples/dlq
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -67,7 +70,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close --example dlq --example scanner
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -84,13 +87,43 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Hand off live parent-close batches between Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/parent_close_test.go" "$PWD/worker/testdata/parent_close_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/parentclosepolicy/eval_parent_close.go" "$PWD/worker/testdata/parent_close.go" > "$RUNNER_TEMP/parent-close.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/parent-close.json" -v -count=1 -run '^TestParentCloseHandoff$' ./cmd/evals | tee "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/go-to-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-rust' "$RUNNER_TEMP/parent-close.log"
+      - name: Purge and merge dead letter queues with Go and Rust workers that replace each other
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
+          for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go; do
+            grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
+          done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
             "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
@@ -99,6 +132,13 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-worker.log"
+          grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-worker.log"
+          scripts/setup-postgres.sh temporal_global_scanner_eval temporal_global_scanner_visibility
+          GLOBAL_SCANNER_TEST=1 DBNAME=temporal_global_scanner_eval VISIBILITY_DBNAME=temporal_global_scanner_visibility \
+            go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- 'scanner cron run 2 ' "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-scanner.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
