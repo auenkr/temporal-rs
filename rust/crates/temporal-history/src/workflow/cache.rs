@@ -309,7 +309,7 @@ impl Lease {
                     .await?
             }
             update => {
-                let (mode, next, next_events) = match update {
+                let (mode, mut next, next_events) = match update {
                     Write::Update(mode) => (mode, None, Vec::new()),
                     Write::ContinueAsNew(mut next) => {
                         let old = state.workflow_key();
@@ -331,7 +331,6 @@ impl Lease {
                 };
                 let (mut mutation, events) =
                     state.close_transaction_as_mutation(policy, principal)?;
-                let mut next = next;
                 // A HistoryV2 continuation is one queue item. Sending the start
                 // independently races the close and loses the current-run CAS.
                 use crate::tasks::{Category, TaskKind};
