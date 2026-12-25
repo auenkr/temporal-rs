@@ -1,6 +1,6 @@
 //! A paused generator advances time without buffering workflow starts.
-use super::*;
 use super::invoker::{INVOKER, settled};
+use super::*;
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     GeneratorState, GeneratorTask,
 };
@@ -113,11 +113,21 @@ impl PureTaskHandler for Generate {
             }
             after = fire;
         }
-        let retained=ctx.data(invoker)?.buffered_starts.iter().filter_map(|b|b.start_time).max_by_key(|t|(t.seconds,t.nanos));
-        let latest = [s.last_event_time, info.create_time, info.update_time, retained]
-            .into_iter()
-            .flatten()
+        let retained = ctx
+            .data(invoker)?
+            .buffered_starts
+            .iter()
+            .filter_map(|b| b.start_time)
             .max_by_key(|t| (t.seconds, t.nanos));
+        let latest = [
+            s.last_event_time,
+            info.create_time,
+            info.update_time,
+            retained,
+        ]
+        .into_iter()
+        .flatten()
+        .max_by_key(|t| (t.seconds, t.nanos));
         let s = ctx.data_mut(root)?;
         s.last_event_time = latest;
         s.idle_close_time = None;
@@ -152,7 +162,6 @@ impl PureTaskHandler for Generate {
 
 #[cfg(test)]
 mod tests {
-    use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState;
     use super::*;
     use crate::{
         component_ref::ComponentRef,
@@ -167,6 +176,7 @@ mod tests {
     use temporal_proto::temporal::api::schedule::v1::{
         IntervalSpec, Schedule, ScheduleSpec, ScheduleState,
     };
+    use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState;
 
     #[test]
     fn duplicate_generator_delivery_after_restart_does_not_advance_twice() {
@@ -203,11 +213,7 @@ mod tests {
             &ComponentRef::default(),
             Intent::Progress,
             |ctx, root| {
-                ctx.set_component(
-                    root,
-                    INVOKER,
-                    InvokerState::default(),
-                )?;
+                ctx.set_component(root, INVOKER, InvokerState::default())?;
                 let h = ctx.set_component(
                     root,
                     GEN,
