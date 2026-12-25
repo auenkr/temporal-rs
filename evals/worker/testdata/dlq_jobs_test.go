@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	commonspb "go.temporal.io/server/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
@@ -80,10 +81,13 @@ func TestDLQJobs(t *testing.T) {
 		}})
 		must(err)
 		for i := range count {
+			// History refuses tasks of a workflow that is on another shard.
+			workflow := fmt.Sprintf("%s-%d", target, i)
 			_, err := manager.EnqueueTask(ctx, &persistence.EnqueueTaskRequest{
-				QueueType: persistence.QueueTypeHistoryDLQ, SourceCluster: source, TargetCluster: target, SourceShardID: 1 + i%4,
+				QueueType: persistence.QueueTypeHistoryDLQ, SourceCluster: source, TargetCluster: target,
+				SourceShardID: int(common.WorkflowIDToHistoryShard(namespaceID, workflow, 4)),
 				Task: &tasks.UserTimerTask{
-					WorkflowKey:         definition.NewWorkflowKey(namespaceID, target, uuid.NewString()),
+					WorkflowKey:         definition.NewWorkflowKey(namespaceID, workflow, uuid.NewString()),
 					VisibilityTimestamp: due, TaskID: int64(100 + i), EventID: int64(i),
 				},
 			})
