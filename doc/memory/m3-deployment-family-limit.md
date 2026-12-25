@@ -33,3 +33,32 @@ replication 51840183440 on PostgreSQL and MySQL, CI 51840183572, scanner
 Rust returned a present empty summary at zero. For one and two families,
 Go and Rust respectively returned 10 and 20 bits, seven hashes and words
 75 and 288458. These live examples cover single-word filters only.
+
+## Multiword handoffs and failure encoding
+
+The initial decoded comparison missed an encoding difference. In Actions
+51849567274, job 160299022820, Rust matched the binary expectation but Go
+returned `json/protobuf` at one family. The pinned SDK uses its default
+failure converter even when the client prefers binary workflow inputs.
+The fix changes only this rejection's detail payload. Go's protobuf JSON
+writer may insert spaces after commas depending on the test executable.
+Compare the raw Go reply against the default Go converter, and the raw Rust
+reply against the same oracle with only the expected JSON compacted. Never
+rewrite actual bytes. Check the payload metadata and data, then compare
+binary protobuf bytes from decoded details against the pinned Go summary.
+
+Twelve additional successful registrations close version runs. After 6, 7,
+13 and 14 families, reject another family on Rust and Go and return to Rust.
+Require the version state to remain identical. The Go builder selects UTF-8
+names that set both neighboring bits at 63/64 and 127/128. Both engines
+replayed all 20 closed version runs. Combined SDK job 160315386121 reported
+58, 68, 125 and 135 bits respectively. At seven families the signed words
+were `[-5061227359795122722, 9]`. At fourteen they were
+`[-3020177252905789908, -8163986537396783224, 55]` in both runtimes.
+
+Standalone 57005d64 passed Worker 51851839401 and CI 51851839346.
+Integration a713ab0b includes reset repair 6df7d39d and passed Worker
+51851843700 and CI 51851843655. Its earlier checkpoint 279406a7 passed
+all eight divergent reset cases in 51850300093, both namespace stores in
+51850258413 and scanner 51850258377. Only the deployment detail encoder
+and takeover test changed after that checkpoint. Shared polling stays guarded.
