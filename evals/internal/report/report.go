@@ -32,19 +32,19 @@ type Result struct {
 }
 
 type VisibilityTiming struct {
-	SleepUS int64 `json:"sleep_us"`
-	RPCUS int64 `json:"rpc_us"`
-	Calls int `json:"calls"`
-	Throttles int `json:"throttles"`
+	SleepUS   int64 `json:"sleep_us"`
+	RPCUS     int64 `json:"rpc_us"`
+	Calls     int   `json:"calls"`
+	Throttles int   `json:"throttles"`
 }
 
 type ApplicationDriver struct {
 	Visibility VisibilityTiming `json:"visibility"`
-	PID        int    `json:"pid"`
-	Executable string `json:"executable"`
-	Identity   string `json:"identity"`
-	Runs       int    `json:"runs"`
-	Signals    int    `json:"signals"`
+	PID        int              `json:"pid"`
+	Executable string           `json:"executable"`
+	Identity   string           `json:"identity"`
+	Runs       int              `json:"runs"`
+	Signals    int              `json:"signals"`
 }
 
 type ApplicationWorker struct {

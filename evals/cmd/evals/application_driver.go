@@ -64,7 +64,7 @@ func runRustDriver(ctx context.Context, namespace string, result *report.Result,
 		return err
 	}
 	var evidence struct {
-		Visibility report.VisibilityTiming
+		Visibility                           report.VisibilityTiming
 		Identity, Worker                     string
 		Runs, Workflows, Activities, Signals int
 		Timings                              map[string][]int64
