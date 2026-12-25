@@ -293,10 +293,14 @@ impl SchedulerService for Service {
         &self,
         request: Request<scheduler::CreateFromMigrationStateRequest>,
     ) -> Result<Response<scheduler::CreateFromMigrationStateResponse>, Status> {
-        let id = request.get_ref().state.as_ref()
+        let id = request
+            .get_ref()
+            .state
+            .as_ref()
             .and_then(|state| state.scheduler_state.as_ref())
             .ok_or_else(|| Status::invalid_argument("missing scheduler state"))?
-            .schedule_id.clone();
+            .schedule_id
+            .clone();
         self.respond("CreateFromMigrationState", &request, id, Default::default())
     }
 }

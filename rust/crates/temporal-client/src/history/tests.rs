@@ -135,7 +135,11 @@ async fn migration_routes_to_the_shard_of_the_nested_schedule_id() {
                 ..Default::default()
             }),
         };
-        cluster.client.create_from_migration_state(Request::new(request)).await.unwrap();
+        cluster
+            .client
+            .create_from_migration_state(Request::new(request))
+            .await
+            .unwrap();
         assert_eq!(owner.take_subjects(), [id]);
     }
 }
