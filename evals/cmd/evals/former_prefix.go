@@ -93,9 +93,31 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
-	var committed, beforeDisconnect *historypb.History
+	divergent := os.Getenv("DIVERGENT_RESET") == "true"
+	var winner *commonpb.WorkflowExecution
+	var prefix, committed, beforeDisconnect *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		if winner != nil && run.RunId == winner.RunId {
+			current, err := a.workflow.DescribeWorkflowExecution(local, &wf.DescribeWorkflowExecutionRequest{Namespace: name, Execution: &commonpb.WorkflowExecution{WorkflowId: winner.WorkflowId}})
+			if err != nil || !proto.Equal(current.GetWorkflowExecutionInfo().GetExecution(), winner) {
+				return fmt.Errorf("wrong current reset %v: %v", current.GetWorkflowExecutionInfo().GetExecution(), err)
+			}
+			h, err := fullLocalHistory(local, a.workflow, name, winner)
+			if err != nil || len(h.GetEvents()) != 7 || !proto.Equal(prefix, &historypb.History{Events: h.Events[:5]}) {
+				return fmt.Errorf("winning history %v: %v", h, err)
+			}
+			for i, event := range h.Events[5:] {
+				if event.EventId != int64(i+6) || event.Version != 11 || !proto.Equal(event.GetWorkflowExecutionSignaledEventAttributes(), committed.Events[4+2*i].GetWorkflowExecutionSignaledEventAttributes()) {
+					return fmt.Errorf("wrong reapplied signal %v", event)
+				}
+			}
+			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, h) {
+				return fmt.Errorf("winning history changed after replay %v", h)
+			}
+			beforeDisconnect = h
+			return nil
+		}
 		source, err := fullLocalHistory(local, b.workflow, name, run)
 		if err != nil {
 			return err
@@ -139,6 +161,20 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if err := awaitRestore(ctx, "known prefix", func(ctx context.Context) error { return exact(ctx, first, 2) }); err != nil {
 			return err
 		}
+		if divergent {
+			poll, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 3 {
+				return fmt.Errorf("unexpected base task %v: %v", task, err)
+			}
+			if _, err := b.workflow.RespondWorkflowTaskCompleted(ctx, &wf.RespondWorkflowTaskCompletedRequest{Namespace: name, TaskToken: task.TaskToken, Identity: delayed.Identity}); err != nil {
+				return err
+			}
+			if err := awaitRestore(ctx, "completed reset base", func(ctx context.Context) error { return exact(ctx, first, 4) }); err != nil {
+				return err
+			}
+		}
 		r.gate.Store(true)
 	}
 	runs := []*commonpb.WorkflowExecution{first, marker}
@@ -150,19 +186,26 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return err
 			}
 		}
-		poll, cancel := context.WithTimeout(local, 45*time.Second)
-		defer cancel()
-		task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
-		if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
-			return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
-		}
-		committed, err = fullLocalHistory(local, b.workflow, name, first)
-		if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
-			return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
-		}
-		for i, event := range committed.Events {
-			if event.Version != 2 || event.EventId != int64(i+1) {
-				return fmt.Errorf("wrong source epoch or event ID %v", event)
+		if divergent {
+			committed, err = fullLocalHistory(local, b.workflow, name, first)
+			if err != nil || len(committed.GetEvents()) != 7 || committed.Events[4].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[5].GetWorkflowTaskScheduledEventAttributes() == nil || committed.Events[6].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" {
+				return fmt.Errorf("wrong divergent source %v: %v", committed, err)
+			}
+		} else {
+			poll, cancel := context.WithTimeout(local, 45*time.Second)
+			defer cancel()
+			task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+			if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
+				return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
+			}
+			committed, err = fullLocalHistory(local, b.workflow, name, first)
+			if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
+				return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
+			}
+			for i, event := range committed.Events {
+				if event.Version != 2 || event.EventId != int64(i+1) {
+					return fmt.Errorf("wrong source epoch or event ID %v", event)
+				}
 			}
 		}
 		runs, count = runs[1:], 7
@@ -182,6 +225,20 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	if err := switchOwner(b, a, 11); err != nil {
 		return err
+	}
+	if divergent {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		reset, err := a.workflow.ResetWorkflowExecution(local, &wf.ResetWorkflowExecutionRequest{Namespace: name, WorkflowExecution: first, WorkflowTaskFinishEventId: 4, RequestId: uuid.NewString(), Reason: "divergent reset"})
+		if err != nil {
+			return fmt.Errorf("winning reset: %w", err)
+		}
+		winner = &commonpb.WorkflowExecution{WorkflowId: first.WorkflowId, RunId: reset.RunId}
+		prefix, err = fullLocalHistory(local, a.workflow, name, winner)
+		if err != nil || len(prefix.GetEvents()) != 5 || !proto.Equal(&historypb.History{Events: prefix.Events[:3]}, &historypb.History{Events: committed.Events[:3]}) || prefix.Events[3].GetWorkflowTaskFailedEventAttributes().GetBaseRunId() != first.RunId || prefix.Events[3].Version != 11 || prefix.Events[4].GetWorkflowTaskScheduledEventAttributes() == nil || prefix.Events[4].Version != 11 {
+			return fmt.Errorf("wrong winning prefix %v: %v", prefix, err)
+		}
+		fmt.Printf("divergent base=%s winner=%s version=11 held=%d\n", first.RunId, winner.RunId, r.firstID.Load())
+		first = winner
 	}
 	n, err := cursor(ctx)
 	if err != nil {
