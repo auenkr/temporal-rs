@@ -592,3 +592,38 @@ a fixed interval, not jitter, calendar exclusions or clock rollback.
 
 The same revision passed all 176 comparisons in CI 51726862611 and all
 eight scheduler_sentinel regressions in 51728853375.
+
+## Scheduler invoker result replay
+
+The request ID selects an outstanding start. Its persisted RunId is the
+deduplication boundary. When a tracked start already has a run, replay
+must preserve the original run, timestamp, callback flag and ActionCount.
+ALLOW_ALL starts leave the invoker immediately. Their recent action is
+stored on the scheduler, sorted by actual start time and capped at ten.
+A repeated result with no matching entry cannot resurrect a start.
+Increment ActionCount only for newly recorded runs. Use the latest new
+start to advance LastEventTime without moving it backwards.
+
+The CHASM interop overlay uses Go's RecordExecuteResult and
+RecordStartOnlyActions on one tracked and twelve start-only successes.
+Rust records the same batch, closes the tree, reloads the persisted
+nodes, replays the batch and compares both scheduler and invoker
+messages with Go. Go then replays the responses against Rust's output.
+This verifies the state transition independently of the RPC dispatcher.
+
+The live scheduler_invoker comparison seeds one retained completion on
+Go. After each owner advances the paused generator, read the PostgreSQL
+Invoker node and compare its full protobuf with the original. After
+restart and Go takeover, DescribeSchedule must report the original
+completed run once, no running workflows and a zero buffer size.
+
+Paused generation accepts retained completions and runs with an attached
+callback. Pending starts, unattached running workflows, cancellation and
+termination still block generation. The result writer supports successful
+batches on paused schedules only. It is not wired to an outbound start
+RPC. Keep fresh migration and live starts guarded pending callback
+reconciliation, visibility updates, retry and deferred-start handling.
+
+Actions at 99440305 passed CHASM interop 51733896063, scheduler_invoker
+51734602460 (eight combinations, 24 persisted invoker comparisons),
+Worker components 51733896040 and CI 51733896079 (176 comparisons).
