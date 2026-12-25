@@ -389,13 +389,19 @@ impl WorkflowApi {
             }
         }
 
-        let mut run = self.replay(shard, namespace, ReplayPrefix {
-            workflow: &reset.workflow,
-            token: &reset.base.token,
-            last: reset.point.last,
-            request_id: &reset.request_id,
-            time: shard.now(),
-        }).await?;
+        let mut run = self
+            .replay(
+                shard,
+                namespace,
+                ReplayPrefix {
+                    workflow: &reset.workflow,
+                    token: &reset.base.token,
+                    last: reset.point.last,
+                    request_id: &reset.request_id,
+                    time: shard.now(),
+                },
+            )
+            .await?;
         run.prepare_reset(&reset.point, &loader(shard.as_ref()))
             .await?;
         let last_visited = self

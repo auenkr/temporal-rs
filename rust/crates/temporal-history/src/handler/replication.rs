@@ -296,7 +296,10 @@ impl Sender {
         if history.first_event_id >= history.next_event_id
             || version_history::event_version(branch, history.first_event_id)? != history.version
             || version_history::event_version(branch, history.next_event_id - 1)? != history.version
-            || info.base_execution_info.as_ref().is_some_and(|base| history.first_event_id <= base.lowest_common_ancestor_event_id)
+            || info
+                .base_execution_info
+                .as_ref()
+                .is_some_and(|base| history.first_event_id <= base.lowest_common_ancestor_event_id)
         {
             return Err(Error::NotPorted(
                 "outbound replication divergent branch or inherited prefix",

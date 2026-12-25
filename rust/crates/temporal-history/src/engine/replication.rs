@@ -263,8 +263,15 @@ impl WorkflowApi {
                     return Err(Error::NotPorted("reset with bundled successor"));
                 }
                 let base = task.base_execution_info.expect("checked above");
-                let time = batches.iter().flatten().map(|event| crate::time::time_value(event.event_time.as_ref())).max().expect("nonempty");
-                let (rebuilt, write) = self.replicated_reset(&key, &history, base, first.event_id, time).await?;
+                let time = batches
+                    .iter()
+                    .flatten()
+                    .map(|event| crate::time::time_value(event.event_time.as_ref()))
+                    .max()
+                    .expect("nonempty");
+                let (rebuilt, write) = self
+                    .replicated_reset(&key, &history, base, first.event_id, time)
+                    .await?;
                 lease.install(rebuilt)?;
                 write
             }
