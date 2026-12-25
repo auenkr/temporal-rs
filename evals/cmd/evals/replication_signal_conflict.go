@@ -139,21 +139,21 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 		events = append(events, second, task)
 		p.relay.expectedSignals.Store(&historypb.History{Events: events[:2]})
 	}
-	restart := func(label string) error {
-		if err := stopRestoreServer(peer.peers[0]); err != nil {
+	restart := func(cluster *restoreCluster, rust bool, label string, ready func() error) error {
+		if err := stopRestoreServer(cluster.peers[0]); err != nil {
 			return err
 		}
-		peer.peers[0] = nil
+		cluster.peers[0] = nil
 		binary, services := os.Getenv("GO_SERVER"), []string{"worker", "matching", "history"}
-		if mode == "receiver" || mode == "sender-rust" {
+		if rust {
 			binary, services = os.Getenv("RUST_SERVER"), []string{"history"}
 		}
-		restarted, err := peer.launch(ctx, binary, label, services...)
+		restarted, err := cluster.launch(ctx, binary, label, services...)
 		if err != nil {
 			return err
 		}
-		peer.peers[0] = restarted
-		return awaitRestore(ctx, label, func(context.Context) error { return check() })
+		cluster.peers[0] = restarted
+		return awaitRestore(ctx, label, func(context.Context) error { return ready() })
 	}
 	if err := send(events...); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 1 {
 		return fmt.Errorf("expected lost reply, got %v calls=%d", err, p.relay.reapplications.Load())
@@ -162,7 +162,7 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 		return fmt.Errorf("passive progress on failure: %w", err)
 	}
 	if mixed {
-		if err := restart("passive-after-lost-reply"); err != nil {
+		if err := restart(peer, rustPeer, "passive-after-lost-reply", check); err != nil {
 			return err
 		}
 	}
@@ -173,10 +173,24 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 	if mixed && (first.Events[3].Version != 11 || !proto.Equal(first.Events[3].GetWorkflowExecutionSignaledEventAttributes(), events[1].GetWorkflowExecutionSignaledEventAttributes())) {
 		return fmt.Errorf("second active signal differs %v", first)
 	}
+	restartActive := mixed && os.Getenv("ACTIVE_REAPPLY_RESTART") == "true"
+	if restartActive {
+		ready := func() error {
+			got, err := fullLocalHistory(local, active.workflow, name, run)
+			if err != nil || !proto.Equal(first, got) {
+				return fmt.Errorf("committed history after active restart %v: %v", got, err)
+			}
+			return nil
+		}
+		if err := restart(active, mode == "sender" || mode == "sender-rust", "active-after-lost-reply", ready); err != nil {
+			return err
+		}
+		fmt.Printf("active restart preserved %d events before retry\n", len(first.Events))
+	}
 	p.history.Events = append(p.history.Events, events...)
 	for i := 0; i < 2; i++ {
 		if mixed && i == 1 {
-			if err := restart("passive-after-commit"); err != nil {
+			if err := restart(peer, rustPeer, "passive-after-commit", check); err != nil {
 				return err
 			}
 		}
@@ -194,6 +208,18 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 			return err
 		}
 		got, err := fullLocalHistory(local, active.workflow, name, run)
+		if restartActive && i == 0 {
+			// Go tracks applied source IDs in memory. A cold owner appends both signals again.
+			if err != nil || len(got.GetEvents()) != 6 || !proto.Equal(first, &historypb.History{Events: got.Events[:4]}) {
+				return fmt.Errorf("unexpected active retry history %v: %v", got, err)
+			}
+			for j, signal := range got.Events[4:] {
+				if signal.EventId != int64(5+j) || signal.Version != 11 || signal.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED || !proto.Equal(signal.GetWorkflowExecutionSignaledEventAttributes(), events[j].GetWorkflowExecutionSignaledEventAttributes()) {
+					return fmt.Errorf("unexpected redelivered signal %v", signal)
+				}
+			}
+			first = got
+		}
 		if err != nil || !proto.Equal(first, got) || p.relay.reapplications.Load() != 2 {
 			return fmt.Errorf("redelivery %d changed active history %v calls=%d: %v", i, got, p.relay.reapplications.Load(), err)
 		}
