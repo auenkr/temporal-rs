@@ -1,0 +1,137 @@
+//! Recovery for passive, same-version HistoryV2 gaps.
+use super::*;
+use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::server::api::{adminservice::v1 as admin,errordetails::v1::RetryReplicationFailure};
+use temporal_client::AdminClient;
+
+pub(super) fn gap(key: &WorkflowKey, id:i64, version:i64, first:&HistoryEvent)->Error {
+    let message = if id == 0 {"Resend events due to missing mutable state"} else {"Resend events due to out of order delivery"};
+    ServiceError::new(ErrorKind::RetryReplication(RetryReplicationFailure {
+        namespace_id:key.namespace_id.clone(),workflow_id:key.workflow_id.clone(),run_id:key.run_id.clone(),
+        start_event_id:id,start_event_version:version,end_event_id:first.event_id,end_event_version:first.version,
+    }),message).into()
+}
+
+// A matching chain ID alone is insufficient: verify the current run's
+// immutable start names this exact predecessor before bypassing current.
+pub(super) async fn current_successor(shard:&dyn ShardContext,key:&WorkflowKey,chain:&str,version:i64)->Result<Option<String>> {
+    let mut req = WorkflowKeyRequest{shard_id:shard.shard_id(),namespace_id:key.namespace_id.clone(),workflow_id:key.workflow_id.clone(),run_id:String::new(),archetype_id:workflow_archetype_id()};
+    let current = match shard.get_current_execution(req.clone()).await {
+        Ok(current)=>current,
+        Err(err) if is_not_found(&err)=>return Ok(None),
+        Err(err)=>return Err(err),
+    };
+    if current.run_id==key.run_id || chain.is_empty() {return Ok(None)}
+    req.run_id.clone_from(&current.run_id);
+    let record = shard.get_workflow_execution(req).await?;
+    let info = &record.state.execution_info;
+    if info.first_execution_run_id != chain {return Ok(None)}
+    let histories = info.version_histories.as_ref().ok_or_else(||Error::internal("missing current version history"))?;
+    let branch=version_history::current(histories)?;
+    let page=shard.services().execution_manager.read_history_branch(&ReadHistoryBranchRequest{
+        shard_id:shard.shard_id(),branch_token:branch.branch_token.to_vec(),min_event_id:1,max_event_id:2,page_size:1,next_page_token:Vec::new(),
+    }).await?;
+    let first=page.history_events.first().ok_or_else(||Error::unavailable("missing current start"))?;
+    let start=WorkflowExecutionStartedEventAttributes::of(first)?;
+    Ok((first.event_id==1 && first.version==version && start.continued_execution_run_id==key.run_id && start.original_execution_run_id==current.run_id).then_some(current.run_id))
+}
+
+impl WorkflowApi {
+    // Direct ReplicateEventsV2 callers own resend. On the stream we are the
+    // caller, so refill the exclusive gap, then retry the blocked task once.
+    pub async fn apply_stream_history(&self, source:&str, remote:&dyn AdminClient, task:HistoryTaskAttributes)->Result<()> {
+        let err=match self.apply_replication_history(source,task.clone()).await {
+            Ok(())=>return Ok(()),
+            Err(Error::Service(err))=>err,
+            Err(err)=>return Err(err),
+        };
+        let ErrorKind::RetryReplication(gap)=err.kind() else {return Err(err.into())};
+        let mut request=admin::GetWorkflowExecutionRawHistoryV2Request{
+            namespace_id:gap.namespace_id.clone(), execution:Some(WorkflowExecution{workflow_id:gap.workflow_id.clone(),run_id:gap.run_id.clone()}),
+            start_event_id:gap.start_event_id,start_event_version:gap.start_event_version,end_event_id:gap.end_event_id,end_event_version:gap.end_event_version,
+            maximum_page_size:32,next_page_token:Default::default(),
+        };
+        let mut expected=gap.start_event_id+1;
+        loop {
+            let page=remote.get_workflow_execution_raw_history_v2(tonic::Request::new(request.clone())).await.map_err(|e|Error::unavailable(e.to_string()))?.into_inner();
+            let branch=page.version_history.ok_or_else(||Error::unavailable("missing resend version history"))?;
+            if version_history::event_version(&branch,gap.end_event_id)? !=gap.end_event_version {
+                return Err(Error::NotPorted("resend branch changed"));
+            }
+            for blob in page.history_batches {
+                let events=deserialize_stored_events(&blob.clone().try_into()?)?;
+                if events.is_empty() {return Err(Error::unavailable("empty resend batch"))}
+                for event in &events {
+                    if event.event_id!=expected || event.version!=gap.end_event_version || expected>=gap.end_event_id {
+                        return Err(Error::unavailable("resend outside requested history gap"));
+                    }
+                    expected+=1;
+                }
+                self.apply_replication_history(source, HistoryTaskAttributes{
+                    namespace_id:gap.namespace_id.clone(),workflow_id:gap.workflow_id.clone(),run_id:gap.run_id.clone(),
+                    version_history_items:branch.items.clone(),events:Some(blob),..Default::default()
+                }).await?;
+            }
+            if page.next_page_token.is_empty(){break}
+            if request.next_page_token==page.next_page_token{return Err(Error::unavailable("stalled resend pagination"))}
+            request.next_page_token=page.next_page_token;
+        }
+        if expected!=gap.end_event_id{return Err(Error::unavailable("incomplete history resend"))}
+        self.apply_replication_history(source, task).await
+    }
+}
+
+impl WorkflowApi {
+    /// Admin resend uses exclusive endpoints and whole stored history nodes.
+    pub async fn get_workflow_execution_raw_history_v2(&self,input:api::GetWorkflowExecutionRawHistoryV2Request)->Result<api::GetWorkflowExecutionRawHistoryV2Response>{
+        use prost::Message;
+        use temporal_proto::temporal::server::api::token::v1::RawHistoryContinuation;
+        let req=input.request.ok_or_else(|| Error::invalid_argument("missing raw history request"))?;
+        let run=req.execution.ok_or_else(||Error::invalid_argument("missing raw execution"))?;
+        validate_namespace(&input.namespace_id)?;
+        if req.namespace_id!=input.namespace_id || req.maximum_page_size<=0 || run.workflow_id.is_empty() || uuid::Uuid::parse_str(&run.run_id).is_err() {
+            return Err(Error::invalid_argument("invalid raw history request"));
+        }
+        let shard=self.shard()?;
+        let record=shard.get_workflow_execution(WorkflowKeyRequest{shard_id:shard.shard_id(),namespace_id:input.namespace_id.clone(),workflow_id:run.workflow_id.clone(),run_id:run.run_id.clone(),archetype_id:workflow_archetype_id()}).await?;
+        let histories=record.state.execution_info.version_histories.as_ref().ok_or_else(||Error::internal("missing raw version history"))?;
+        let branch=version_history::current(histories)?;
+        let first=version_history::first_item(branch)?;
+        let last=version_history::last_item(branch)?;
+        let start=if req.start_event_id==0 || req.start_event_version==0 {version_history::item(0,first.version)}else{version_history::item(req.start_event_id,req.start_event_version)};
+        let end=if req.end_event_id==0 || req.end_event_version==0 {version_history::item(last.event_id.saturating_add(1),last.version)}else{version_history::item(req.end_event_id,req.end_event_version)};
+        if start.event_id<0 || start.event_id>=end.event_id || (start.event_id!=0 && !version_history::contains_item(branch,&start)) ||
+            !(version_history::contains_item(branch,&end) || (end.event_id==last.event_id.saturating_add(1) && last.version==end.version)) {
+            return Err(Error::invalid_argument("invalid raw history range or branch"));
+        }
+        let mut token=RawHistoryContinuation{
+            namespace_id:input.namespace_id,workflow_id:run.workflow_id,run_id:run.run_id,
+            start_event_id:start.event_id,start_event_version:start.version,end_event_id:end.event_id,end_event_version:end.version,
+            version_histories:Some(histories.clone()),persistence_token:Default::default(),
+        };
+        if !req.next_page_token.is_empty() {
+            let old=RawHistoryContinuation::decode(req.next_page_token.as_ref()).map_err(|_|Error::invalid_argument("invalid raw history token"))?;
+            if old.namespace_id!=token.namespace_id || old.workflow_id!=token.workflow_id || old.run_id!=token.run_id ||
+                old.start_event_id!=token.start_event_id || old.start_event_version!=token.start_event_version ||
+                old.end_event_id!=token.end_event_id || old.end_event_version!=token.end_event_version ||
+                old.version_histories.as_ref().and_then(|v|version_history::current(v).ok()).is_none_or(|previous|previous.branch_token!=branch.branch_token) {
+                return Err(Error::invalid_argument("raw history token mismatch"));
+            }
+            token.persistence_token=old.persistence_token;
+        }
+        let mut response=admin::GetWorkflowExecutionRawHistoryV2Response{version_history:Some(branch.clone()),..Default::default()};
+        if start.event_id+1<end.event_id {
+            let page=shard.services().execution_manager.read_raw_history_branch(&ReadHistoryBranchRequest{
+                shard_id:shard.shard_id(),branch_token:branch.branch_token.to_vec(),min_event_id:start.event_id+1,max_event_id:end.event_id,
+                page_size:req.maximum_page_size,next_page_token:token.persistence_token.to_vec(),
+            }).await?;
+            response.history_batches=page.history_event_blobs.into_iter().map(Into::into).collect();
+            response.history_node_ids=page.node_ids;
+            if !page.next_page_token.is_empty(){
+                token.persistence_token=page.next_page_token.into();
+                response.next_page_token=token.encode_to_vec().into();
+            }
+        }
+        Ok(api::GetWorkflowExecutionRawHistoryV2Response{response:Some(response)})
+    }
+}

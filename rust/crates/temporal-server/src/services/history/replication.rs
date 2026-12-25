@@ -116,7 +116,7 @@ impl Receiver {
                         "replicated workflow belongs to another shard",
                     ));
                 }
-                api.apply_replication_history(remote, history).await?;
+                api.apply_stream_history(remote, admin.as_ref(), history).await?;
             }
             // Do not advertise a watermark until every write in its batch has committed.
             if let Some(state) = ack {
