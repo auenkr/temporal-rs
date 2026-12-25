@@ -21,8 +21,9 @@ Actions runs:
 - 51706876747 (live eval): the harness stopped a Go process before it handled signals; no worker was compared.
 - 51707645576 (live eval) on `a9cffc90`: passed. Four records per stage are the same for Go, Rust and Go Workers. The
   Go frontend merged the messages written by the first Go Worker and the Rust Worker.
-- 51707644739 (CI) on `a9cffc90`: the check job passed (format, clippy, build, tests, protobuf comparison). Its eval
-  matrix was still running when this was written.
+- 51707644739 (CI) on `a9cffc90`: passed, the check job and the whole eval matrix.
+- 51711590229: cancelled by a newer push.
+- 51712046972 (live eval with DLQ takeovers, clippy with `worker-batch`) on `111acdc9`: no result yet.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -88,7 +89,7 @@ Read from the Go source (`sql/queue.go`, `namespace_replication_queue.go`, `dlq_
 
 ## Next steps
 
-1. Record the result of the eval matrix in 51707644739.
+1. Record 51712046972 and a CI run of `111acdc9` or later.
 2. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 3. Wide events, operator repair and the CHASM transport.
