@@ -95,18 +95,24 @@ impl Branches for Inventory {
 }
 
 use temporal_proto::temporal::server::api::historyservice::v1::{
-    DescribeMutableStateRequest,DescribeMutableStateResponse,history_service_client::HistoryServiceClient,history_service_server::HistoryService,
+    DescribeMutableStateRequest, DescribeMutableStateResponse,
+    history_service_client::HistoryServiceClient, history_service_server::HistoryService,
 };
 
 struct LiveHistory(HistoryServiceClient<tonic::transport::Channel>);
 
 #[tonic::async_trait]
 impl HistoryService for LiveHistory {
-    async fn describe_mutable_state(&self,request:tonic::Request<DescribeMutableStateRequest>)->Result<tonic::Response<DescribeMutableStateResponse>,tonic::Status>{
+    async fn describe_mutable_state(
+        &self,
+        request: tonic::Request<DescribeMutableStateRequest>,
+    ) -> Result<tonic::Response<DescribeMutableStateResponse>, tonic::Status> {
         self.0.clone().describe_mutable_state(request).await
     }
 }
 
-pub async fn loopback_history()->anyhow::Result<std::sync::Arc<dyn HistoryService>> {
-    Ok(std::sync::Arc::new(LiveHistory(HistoryServiceClient::connect("http://127.0.0.1:7234").await?)))
+pub async fn loopback_history() -> anyhow::Result<std::sync::Arc<dyn HistoryService>> {
+    Ok(std::sync::Arc::new(LiveHistory(
+        HistoryServiceClient::connect("http://127.0.0.1:7234").await?,
+    )))
 }
