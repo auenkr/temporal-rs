@@ -40,7 +40,7 @@ impl SideEffectTaskHandler for Execute {
     }
 }
 
-fn supported(s: &SchedulerState, period:i64) -> bool {
+fn supported(s: &SchedulerState, period: i64) -> bool {
     let Some(schedule) = &s.schedule else {
         return false;
     };
@@ -84,7 +84,7 @@ pub fn can_start(input: &SchedulerMigrationState) -> bool {
     let Some(s) = paused.scheduler_state.as_mut() else {
         return false;
     };
-    if !supported(s,3600)
+    if !supported(s, 3600)
         || !s.info.as_ref().is_some_and(|i| i.action_count == 0)
         || !input
             .invoker_state
@@ -115,7 +115,7 @@ pub(super) fn generate(
 ) -> Result<(), ServiceError> {
     let invalid = || ServiceError::failed_precondition("unsupported one-shot scheduler");
     let s = ctx.data(root)?;
-    if !supported(s,3600)
+    if !supported(s, 3600)
         || !s
             .schedule
             .as_ref()
@@ -174,7 +174,7 @@ pub(super) fn generate(
 pub fn request(
     ctx: &Context<'_>,
     root: Handle<Scheduler>,
-    transfer:bool,
+    transfer: bool,
 ) -> Result<StartWorkflowExecutionRequest, ServiceError> {
     let invalid = || ServiceError::failed_precondition("invalid pending scheduler request");
     let s = ctx.data(root)?;
@@ -182,11 +182,18 @@ pub fn request(
     let [b] = ctx.data(inv)?.buffered_starts.as_slice() else {
         return Err(invalid());
     };
-    let eligible=if transfer {
-        let watermark=ctx.data(inv)?.last_processed_time;
-        s.schedule_id.starts_with("chain-reverse-") && b.attempt>0 && b.backoff_time.is_none_or(|at|watermark.is_some_and(|mark|(at.seconds,at.nanos)<=(mark.seconds,mark.nanos)))
-    } else {b.attempt==1 && b.backoff_time.is_none()};
-    if !supported(s,if transfer {5} else {3600}) || !eligible
+    let eligible = if transfer {
+        let watermark = ctx.data(inv)?.last_processed_time;
+        s.schedule_id.starts_with("chain-reverse-")
+            && b.attempt > 0
+            && b.backoff_time.is_none_or(|at| {
+                watermark.is_some_and(|mark| (at.seconds, at.nanos) <= (mark.seconds, mark.nanos))
+            })
+    } else {
+        b.attempt == 1 && b.backoff_time.is_none()
+    };
+    if !supported(s, if transfer { 5 } else { 3600 })
+        || !eligible
         || !b.request_id.starts_with("sched-auto-")
         || !b.run_id.is_empty()
         || b.completed.is_some()
