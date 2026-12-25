@@ -2,7 +2,10 @@
 //! a worker, with `--start` only the start of the workflow, or with `--replay` the replay of a history
 //! on the standard input.
 
+#[path = "scanner/branches.rs"]
+mod branches;
 use std::{env, io::Read, sync::Arc};
+use temporal_worker::scanner::history as branch_scan;
 
 use anyhow::ensure;
 use prost::Message;
@@ -51,7 +54,7 @@ impl WorkflowService for PublicClient {
     }
 }
 
-async fn tasks() -> anyhow::Result<TaskManager> {
+fn database() -> anyhow::Result<Sql> {
     ensure!(
         env::var("DBNAME")? == "temporal_scanner_eval" && env::var("SQL_HOST")? == "127.0.0.1",
         "scanner requires its isolated loopback database"
@@ -68,7 +71,11 @@ async fn tasks() -> anyhow::Result<TaskManager> {
         max_idle_conns: 10,
         ..Sql::default()
     };
-    let factory = SqlFactory::new(&config, "active").await?;
+    Ok(config)
+}
+
+async fn tasks() -> anyhow::Result<TaskManager> {
+    let factory = SqlFactory::new(&database()?, "active").await?;
     let calls = Calls::new(RetryPolicy::default(), None);
     Ok(TaskManager::new(factory.new_task_store()?, calls))
 }
@@ -102,8 +109,22 @@ async fn main() -> anyhow::Result<()> {
         "this deletes task queues, and is only for the databases of evals"
     );
     let mut registry = Registry::new();
-    register_workflow(&mut registry);
     let mode = env::args().nth(1);
+    let history_worker = matches!(
+        mode.as_deref(),
+        Some("--history-workflow" | "--history-activity" | "--history-store")
+    );
+    if !matches!(
+        mode.as_deref(),
+        Some("--history-activity" | "--history-store")
+    ) {
+        if history_worker || mode.as_deref() == Some("--replay") {
+            branch_scan::register_workflow(&mut registry);
+        }
+        if !history_worker {
+            register_workflow(&mut registry);
+        }
+    }
 
     if mode.as_deref() == Some("--replay") {
         let mut history = Vec::new();
@@ -130,9 +151,57 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let metrics = Arc::new(Capture::default());
-    register_activities(&mut registry, tasks().await?, metrics.handler());
+    let mut inventory = None;
+    if history_worker {
+        ensure!(
+            env::var("DBNAME")? == "temporal_scanner_eval"
+                && env::var("SQL_HOST")? == "127.0.0.1"
+                && address.starts_with("127.0.0.1:"),
+            "isolated fixture required"
+        );
+        if mode.as_deref() == Some("--history-store") {
+            ensure!(
+                matches!(
+                    env::var("SCENARIO")?.as_str(),
+                    "history-store" | "history-kill-go-rust" | "history-kill-rust-go"
+                ) && address == "127.0.0.1:7233",
+                "isolated History scanner only"
+            );
+            let mut db = database()?;
+            db.database_name = "temporal_history_inventory_eval".into();
+            let factory = SqlFactory::new(&db, "active").await?;
+            let executions = temporal_persistence::manager::ExecutionManager::new(
+                factory.new_execution_store()?,
+                Calls::new(RetryPolicy::default(), None),
+                Default::default(),
+            );
+            let history = branches::loopback_history().await?;
+            branch_scan::register_activities(
+                &mut registry,
+                Arc::new(branch_scan::PersistentBranches {
+                    executions,
+                    history,
+                }),
+                4.try_into()?,
+                std::time::Duration::from_secs(48 * 3600),
+            );
+        } else if mode.as_deref() == Some("--history-activity") {
+            let fixture = Arc::new(branches::Inventory::new(serde_json::from_str(&env::var(
+                "HISTORY_FIXTURE",
+            )?)?));
+            branch_scan::register_activities(
+                &mut registry,
+                fixture.clone(),
+                4.try_into()?,
+                std::time::Duration::from_secs(48 * 3600),
+            );
+            inventory = Some(fixture);
+        }
+    } else {
+        register_activities(&mut registry, tasks().await?, metrics.handler());
+        tokio::spawn(print_stats(metrics));
+    }
     registry.run_activities_as(activity_caller());
-    tokio::spawn(print_stats(metrics));
     let stopped = stop.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -141,7 +210,13 @@ async fn main() -> anyhow::Result<()> {
     });
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
-    let config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
+    let mut config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
+    if history_worker {
+        config.task_queue = branch_scan::TASK_QUEUE.into();
+    }
     worker::run(frontend, config, Arc::new(registry), stop).await?;
+    if let Some(fixture) = inventory {
+        fixture.report();
+    }
     Ok(())
 }

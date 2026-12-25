@@ -80,7 +80,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         if std::env::var_os(BATCH_NAMESPACE).is_some() {
             return Err("select either global eval or batch worker".into());
         }
-        Some(build_global(shared)?)
+        Some(build_global(shared).await?)
     } else if is_set(BATCH_NAMESPACE) {
         Some(build_batch(shared)?)
     } else {
@@ -129,7 +129,7 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
 
 /// Dedicated eval queues share the namespace manager's ownership and drain logic.
 #[cfg(feature = "worker-batch")]
-fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
+async fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
     let namespace = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
     let clients = shared.clients.clone();
     let dlq = temporal_worker::dlq::Dlq {
@@ -160,6 +160,15 @@ fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
             .task_manager()
             .map_err(|e| e.to_string())?;
         global.with_scanner(tasks, shared.clients.frontend())
+    } else {
+        global
+    };
+    let global = if std::env::var("TEMPORAL_WORKER_HISTORY_SCANNER_EVAL").as_deref() == Ok("1")
+        && keys::HISTORY_SCANNER_ENABLED
+            .get(&shared.dynamic_config)
+            .get()
+    {
+        with_history_inventory(shared, global).await?
     } else {
         global
     };
@@ -340,5 +349,117 @@ impl Service for Worker {
                 tracing::error!(%error, "a part of the worker failed");
             }
         }
+    }
+}
+
+/// Never let this scanner enumerate the server's own history tables. Both
+/// the cluster and the separate inventory must be disposable loopback SQL.
+#[cfg(feature = "worker-batch")]
+async fn with_history_inventory(
+    shared: &Shared,
+    global: temporal_worker::global::Global,
+) -> Result<temporal_worker::global::Global, String> {
+    use temporal_persistence::{
+        manager::{Calls, ExecutionManager, RetryPolicy},
+        sql::SqlFactory,
+        store::DataStoreFactory,
+    };
+    use temporal_worker::scanner::history::PersistentBranches;
+    let persistence = &shared.config.persistence;
+    let mut sql = persistence
+        .data_stores
+        .get(&persistence.default_store)
+        .and_then(|s| s.sql.clone())
+        .ok_or("history scanner eval requires SQL")?;
+    if !isolated_history_sql(&sql)
+        || keys::HISTORY_SCANNER_VERIFY_RETENTION
+            .get(&shared.dynamic_config)
+            .get()
+        || keys::SCANNER_PERSISTENCE_MAX_QPS
+            .get(&shared.dynamic_config)
+            .get()
+            <= 0
+    {
+        return Err("history scanner requires isolated loopback SQL, disabled retention verification and positive scanner QPS".into());
+    }
+    let shards = std::num::NonZeroU32::new(
+        u32::try_from(persistence.num_history_shards).map_err(|e| e.to_string())?,
+    )
+    .ok_or("invalid history shard count")?;
+    sql.database_name = "temporal_history_inventory_eval".into();
+    let factory = SqlFactory::new(&sql, shared.cluster.current_cluster_name())
+        .await
+        .map_err(|e| e.to_string())?;
+    let executions = ExecutionManager::new(
+        factory.new_execution_store().map_err(|e| e.to_string())?,
+        Calls::new(RetryPolicy::default(), None),
+        Default::default(),
+    );
+    Ok(global.with_history_scanner(
+        Arc::new(PersistentBranches {
+            executions,
+            history: shared.clients.history(),
+        }),
+        shards,
+        shared.clients.frontend(),
+    ))
+}
+
+// The PostgreSQL connector applies trimmed host and port attributes after
+// parsing connect_addr. This fixture needs no connection overrides.
+#[cfg(feature = "worker-batch")]
+fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    sql.database_name == "temporal_scanner_eval"
+        && sql.connect_protocol == "tcp"
+        && sql.connect_attributes.is_empty()
+        && matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
+        && sql
+            .connect_addr
+            .parse::<SocketAddrV4>()
+            .is_ok_and(|address| address.ip() == &Ipv4Addr::LOCALHOST && address.port() != 0)
+}
+
+#[cfg(all(test, feature = "worker-batch"))]
+mod history_inventory_tests {
+    use super::isolated_history_sql;
+    use temporal_config::Sql;
+
+    #[test]
+    fn rejects_target_overrides_before_opening_inventory() {
+        let mut sql = Sql {
+            database_name: "temporal_scanner_eval".into(),
+            plugin_name: "postgres12".into(),
+            connect_protocol: "tcp".into(),
+            connect_addr: "127.0.0.1:5432".into(),
+            ..Sql::default()
+        };
+        assert!(isolated_history_sql(&sql));
+        for key in ["host", " host ", "port", "dbname", "options"] {
+            sql.connect_attributes.insert(key.into(), "override".into());
+            assert!(!isolated_history_sql(&sql));
+            sql.connect_attributes.clear();
+        }
+        sql.plugin_name = "mysql8".into();
+        assert!(isolated_history_sql(&sql));
+        sql.connect_protocol = "unix".into();
+        assert!(!isolated_history_sql(&sql));
+        sql.connect_protocol = "tcp".into();
+        for addr in [
+            "192.0.2.1:3306",
+            "localhost:3306",
+            "127.0.0.1:0",
+            "127.0.0.2:3306",
+            "[::1]:3306",
+        ] {
+            sql.connect_addr = addr.into();
+            assert!(!isolated_history_sql(&sql));
+        }
+        sql.connect_addr = "127.0.0.1:3306".into();
+        sql.database_name = "temporal_global_scanner_eval".into();
+        assert!(!isolated_history_sql(&sql));
+        sql.database_name = "temporal".into();
+        assert!(!isolated_history_sql(&sql));
     }
 }

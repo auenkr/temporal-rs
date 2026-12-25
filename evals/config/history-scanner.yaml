@@ -1,0 +1,11 @@
+# The global worker must also have the explicit History scanner opt-in.
+worker.taskQueueScannerEnabled:
+  - value: false
+worker.historyScannerEnabled:
+  - value: true
+worker.historyScannerVerifyRetention:
+  - value: false
+worker.historyScannerDataMinAge:
+  - value: 48h
+worker.scannerPersistenceMaxQPS:
+  - value: 20
