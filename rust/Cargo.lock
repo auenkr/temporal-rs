@@ -3952,6 +3952,7 @@ dependencies = [
  "serde_json",
  "temporal-client",
  "temporal-common",
+ "temporal-config",
  "temporal-dynamicconfig",
  "temporal-membership",
  "temporal-namespace",

@@ -20,6 +20,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [schedule.md](schedule.md): schedule specs and time zones, for the scheduler workflow, CHASM and the frontend
 - [workflow-runtime.md](workflow-runtime.md): the runtime for system workflows that Go and Rust workers can take over from each other, and the scheduler workflow on it
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
+- [m9-scanner.md](m9-scanner.md): the scanner that deletes expired tasks and old task queues, how to register it
 
 Rules: record facts verified from Go source or a CI run (cite path or run URL). Mark guesses as guesses.
 Delete statements that turn out to be wrong.

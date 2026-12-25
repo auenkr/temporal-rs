@@ -1,0 +1,186 @@
+//! The scanner that removes expired tasks and abandoned task queues (`service/worker/scanner`). See
+//! `doc/memory/m9-scanner.md`.
+//!
+//! The workflow must have [`TASK_QUEUE`] for itself: a worker of that queue without the activity would
+//! take tasks away from one that has it.
+
+pub mod taskqueue;
+
+pub use taskqueue::register_activities;
+
+use std::sync::Arc;
+
+use temporal_common::{
+    backoff::{Exponential, retry},
+    error::{ErrorKind, ServiceError},
+    headers::{CallerInfo, caller_type},
+    timestamp::to_proto_duration,
+};
+use temporal_dynamicconfig::{Collection, keys};
+use temporal_proto::temporal::api::{
+    common::v1::{RetryPolicy, WorkflowType},
+    enums::v1::{TaskQueueKind, WorkflowIdReusePolicy},
+    taskqueue::v1::TaskQueue,
+    workflowservice::v1::{
+        StartWorkflowExecutionRequest, workflow_service_server::WorkflowService,
+    },
+};
+use temporal_workflow::{ActivityOptions, Duration, Registry, worker::WorkerConfig};
+use tokio_util::sync::CancellationToken;
+use tonic::Request;
+use uuid::Uuid;
+
+pub const WORKFLOW_ID: &str = "temporal-sys-tq-scanner";
+pub const WORKFLOW_TYPE: &str = "temporal-sys-tq-scanner-workflow";
+pub const TASK_QUEUE: &str = "temporal-sys-tq-scanner-taskqueue-0";
+pub const ACTIVITY: &str = "temporal-sys-tq-scanner-scvg-activity";
+pub const CRON_SCHEDULE: &str = "0 */12 * * *";
+
+const RUN_TIMEOUT: Duration = Duration::from_secs(5 * 24 * 3600);
+/// Go's `infiniteDuration`.
+const FOREVER: Duration = Duration::from_secs(20 * 365 * 24 * 3600);
+const START_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Whom the calls of the activity come from.
+pub fn activity_caller() -> CallerInfo {
+    CallerInfo::system(caller_type::BACKGROUND_HIGH)
+}
+
+/// Whether a server with an SQL default store runs the scanner. It is not for other stores.
+pub fn is_enabled(config: &Arc<Collection>) -> bool {
+    keys::TASK_QUEUE_SCANNER_ENABLED.get(config).get()
+}
+
+pub fn worker_config(namespace: &str, identity: &str, config: &Arc<Collection>) -> WorkerConfig {
+    let mut worker = WorkerConfig::new(namespace, TASK_QUEUE, identity);
+    let limits = [
+        (
+            &mut worker.concurrent_activities,
+            &keys::WORKER_SCANNER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE,
+        ),
+        (
+            &mut worker.concurrent_workflow_tasks,
+            &keys::WORKER_SCANNER_MAX_CONCURRENT_WORKFLOW_TASK_EXECUTION_SIZE,
+        ),
+        (
+            &mut worker.activity_pollers,
+            &keys::WORKER_SCANNER_MAX_CONCURRENT_ACTIVITY_TASK_POLLERS,
+        ),
+        (
+            &mut worker.workflow_pollers,
+            &keys::WORKER_SCANNER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS,
+        ),
+    ];
+    for (limit, key) in limits {
+        // Zero is the default of the SDK.
+        match usize::try_from(key.get(config).get()) {
+            Ok(0) | Err(_) => {}
+            Ok(value) => *limit = value,
+        }
+    }
+    worker
+}
+
+pub fn register_workflow(registry: &mut Registry) {
+    registry.workflow(WORKFLOW_TYPE, |context, _| async move {
+        let options = ActivityOptions {
+            schedule_to_start: Duration::from_secs(5 * 60),
+            start_to_close: FOREVER,
+            heartbeat: Duration::from_secs(5 * 60),
+            retry_policy: Some(RetryPolicy {
+                initial_interval: Some(to_proto_duration(Duration::from_secs(10))),
+                backoff_coefficient: 1.7,
+                maximum_interval: Some(to_proto_duration(Duration::from_secs(5 * 60))),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        context
+            .execute_activity(options, ACTIVITY, [])
+            .get()
+            .await?;
+        Ok(None)
+    });
+}
+
+/// What the client of Go's scanner sends.
+pub fn start_request(namespace: &str, identity: &str) -> StartWorkflowExecutionRequest {
+    StartWorkflowExecutionRequest {
+        namespace: namespace.to_owned(),
+        workflow_id: WORKFLOW_ID.to_owned(),
+        workflow_type: Some(WorkflowType {
+            name: WORKFLOW_TYPE.to_owned(),
+        }),
+        task_queue: Some(TaskQueue {
+            name: TASK_QUEUE.to_owned(),
+            kind: TaskQueueKind::Normal as i32,
+            ..Default::default()
+        }),
+        workflow_execution_timeout: Some(Default::default()),
+        workflow_run_timeout: Some(to_proto_duration(RUN_TIMEOUT)),
+        workflow_task_timeout: Some(Default::default()),
+        identity: identity.to_owned(),
+        request_id: Uuid::new_v4().to_string(),
+        workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
+        cron_schedule: CRON_SCHEDULE.to_owned(),
+        header: Some(Default::default()),
+        ..Default::default()
+    }
+}
+
+/// Starts the workflow unless it runs already, however long it takes. Returns early if `stop` is
+/// cancelled.
+pub async fn start_with_retry(
+    frontend: &dyn WorkflowService,
+    namespace: &str,
+    identity: &str,
+    stop: &CancellationToken,
+) {
+    let policy = Exponential::new(Duration::SECOND)
+        .maximum(Duration::MINUTE)
+        .expiration(Duration::ZERO);
+    let start = retry(
+        policy,
+        |_: &ServiceError| true,
+        None,
+        || start(frontend, namespace, identity),
+    );
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {}
+        _ = start => {}
+    }
+}
+
+async fn start(
+    frontend: &dyn WorkflowService,
+    namespace: &str,
+    identity: &str,
+) -> Result<(), ServiceError> {
+    let mut request = Request::new(start_request(namespace, identity));
+    request.set_timeout(START_TIMEOUT.to_std());
+    let response = tokio::time::timeout(
+        START_TIMEOUT.to_std(),
+        frontend.start_workflow_execution(request),
+    )
+    .await;
+    let error = match response {
+        Ok(Ok(_)) => {
+            tracing::info!(
+                workflow_type = WORKFLOW_TYPE,
+                "workflow successfully started"
+            );
+            return Ok(());
+        }
+        Ok(Err(status)) => ServiceError::from(status),
+        Err(_) => ServiceError::deadline_exceeded("context deadline exceeded"),
+    };
+    if matches!(error.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(_)) {
+        return Ok(());
+    }
+    tracing::error!(workflow_type = WORKFLOW_TYPE, %error, "error starting workflow");
+    Err(error)
+}
+
+#[cfg(test)]
+mod tests;
