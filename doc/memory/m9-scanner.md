@@ -1,6 +1,6 @@
 # Scanner of the system worker (M9)
 
-Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
+Port of `go/service/worker/scanner`. Initial branch `t3/claude-m9-system-scanner`. The M4 follow-up is on `wip/m4-scanner-recovery` from `04aa85f7`.
 
 ## Status
 
@@ -36,8 +36,7 @@ Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
 - The activity ends as soon as the scan does. Go looks every 10 seconds, and for the rest of the queues every minute.
 - When cancelled, Go's driver cancels the statement in the database. In Rust the call is dropped, and the database may
   still finish a statement that it has begun. That is safe: every delete is right by itself, whoever waits for it.
-- Rust hears of a cancellation with a heartbeat, up to a minute later. Go heard of it within a second, probably through
-  the worker control queue, which `temporal-workflow` does not support (see `workflow-runtime.md`).
+- Rust learns of cancellation through heartbeat responses. The dedicated scanner worker now caps throttling at one second. The shared runtime still lacks Go's worker control queue.
 
 ## Registration (for M3)
 
@@ -66,8 +65,7 @@ Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
 the same Rust code. On `8ac73cbd` it failed with a query deadline in `TestScheduleTakeover/deployment-parent`, before the
 retry of such queries on main was merged.
 
-Not tested: a worker that is killed (the next attempt waits for the heartbeat timeout of 5 minutes), a run that the
-cron schedule itself starts, MySQL, and the real server, because nothing registers the scanner yet.
+Global startup and cron-triggered execution are owned by M3 and tested separately from the isolated scanner.
 
 ## Learned
 
@@ -84,3 +82,41 @@ Registration by M3, then history scanner, build ID scavenger, schedule invariant
 
 M3 owns `global.rs` and `services/worker.rs`. When merging `worker/m3-global-registration`, keep its DLQ, parent-close
 and `TestGlobalWorkerCLI` steps in `worker-compat.yml`; the scanner has its own workflow file.
+
+## Cancellation and SQL recovery follow-up
+
+[Instrumented baseline](https://github.com/auenkr/temporal-rs/actions/runs/51736745300) on
+`0833bf9d` measured workflow close separately from the stopped metric while a delete was blocked.
+Go closed in 19 ms and stopped in 220 ms. Rust closed in 15 ms but took 59.85 s to stop.
+The scanner called heartbeat every ten seconds. The runtime throttled those calls to the
+smaller of 80% of the five-minute heartbeat timeout and 60 seconds.
+
+The dedicated scanner now records and sends a heartbeat once a second while work is pending.
+Other worker configurations keep the SDK default cap of 60 seconds. The scheduled heartbeat
+timeout remains five minutes for compatibility and crash detection. Shorter cancellation latency
+costs up to one RPC per second per running scanner activity. There is no polling while idle.
+
+[Scanner comparisons](https://github.com/auenkr/temporal-rs/actions/runs/51738000162) on
+`93b2f461` measured the following single trials. Metrics are sampled every 100 ms.
+The Go eval shortens its scanner driver sleep to 200 ms, so these are fixture timings.
+
+| Store | Go stop | Rust stop | Go tasks left | Rust tasks left |
+|---|---:|---:|---:|---:|
+| PostgreSQL 17.5 | 217 ms | 886 ms | 48 | 32 |
+| MySQL 8.4 | 217 ms | 1.02 s | 32 | 32 |
+
+The lock holds the first of three batches. Either 48 or 32 remaining tasks is safe because
+the database may finish the one delete already in flight. No further batch may start.
+Each Actions job uses a disposable loopback database named `temporal_scanner_eval`.
+Keep the `evals-` namespace guard. MySQL runs the cluster, task store and visibility store
+on MySQL. A read-committed locking read and Performance Schema lock waits replace the
+PostgreSQL row lock and pg_stat_activity probe.
+
+All 15 jobs passed, including 10 unit tests and seven comparisons per SQL store.
+Both stores matched on 648 task and 74 queue deletions, start, cancellation,
+graceful handoffs and hard crashes. The crash cases use a separate Go test process
+or Rust worker and require SIGKILL while the database reports a blocked delete.
+In all four cases the replacement worker finished after 5m11s. History identified
+the replacement on attempt two and recorded TIMEOUT_TYPE_HEARTBEAT for the first
+attempt. Both SDK replayers accepted each completed history. The timeout and retry
+delay use the production values. No global registration or cron code changed.
