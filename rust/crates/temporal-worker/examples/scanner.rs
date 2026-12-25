@@ -2,6 +2,9 @@
 //! a worker, with `--start` only the start of the workflow, or with `--replay` the replay of a history
 //! on the standard input.
 
+#[path = "scanner/branches.rs"]
+mod branches;
+use temporal_worker::scanner::history as branch_scan;
 use std::{env, io::Read, sync::Arc};
 
 use anyhow::ensure;
@@ -102,8 +105,12 @@ async fn main() -> anyhow::Result<()> {
         "this deletes task queues, and is only for the databases of evals"
     );
     let mut registry = Registry::new();
-    register_workflow(&mut registry);
     let mode = env::args().nth(1);
+    let history_worker=matches!(mode.as_deref(),Some("--history-workflow"|"--history-activity"));
+    if mode.as_deref()!=Some("--history-activity") {
+        if history_worker || mode.as_deref()==Some("--replay") {branch_scan::register_workflow(&mut registry);}
+        if !history_worker {register_workflow(&mut registry);}
+    }
 
     if mode.as_deref() == Some("--replay") {
         let mut history = Vec::new();
@@ -130,9 +137,17 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let metrics = Arc::new(Capture::default());
-    register_activities(&mut registry, tasks().await?, metrics.handler());
+    if history_worker {
+        ensure!(env::var("DBNAME")?=="temporal_scanner_eval" && env::var("SQL_HOST")?=="127.0.0.1" && address.starts_with("127.0.0.1:"),"isolated fixture required");
+        if mode.as_deref()==Some("--history-activity") {
+            let inventory=branches::Inventory(serde_json::from_str(&env::var("HISTORY_FIXTURE")?)?);
+            branch_scan::register_activities(&mut registry,Arc::new(inventory),4.try_into()?,std::time::Duration::from_secs(48*3600));
+        }
+    } else {
+        register_activities(&mut registry, tasks().await?, metrics.handler());
+        tokio::spawn(print_stats(metrics));
+    }
     registry.run_activities_as(activity_caller());
-    tokio::spawn(print_stats(metrics));
     let stopped = stop.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -141,7 +156,8 @@ async fn main() -> anyhow::Result<()> {
     });
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
-    let config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
+    let mut config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
+    if history_worker {config.task_queue=branch_scan::TASK_QUEUE.into();}
     worker::run(frontend, config, Arc::new(registry), stop).await?;
     Ok(())
 }

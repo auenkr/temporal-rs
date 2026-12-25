@@ -13,12 +13,17 @@ on:
       - rust/crates/temporal-persistence/**
       - rust/crates/temporal-worker/Cargo.toml
       - rust/crates/temporal-worker/examples/scanner.rs
+      - rust/crates/temporal-worker/examples/scanner/**
       - rust/crates/temporal-worker/src/lib.rs
       - rust/crates/temporal-worker/src/scanner.rs
       - rust/crates/temporal-worker/src/scanner/**
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      history_only:
+        description: Only compare History scanner workflow and activity handoffs
+        type: boolean
+        default: false
       cancellation_only:
         description: Only compare cancellation latency
         type: boolean
@@ -59,7 +64,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}

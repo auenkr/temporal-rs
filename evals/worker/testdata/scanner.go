@@ -3,6 +3,9 @@ package scanner
 
 import (
 	"context"
+    "go.temporal.io/server/common/config"
+    "go.temporal.io/server/common/persistence/serialization"
+    "go.temporal.io/server/api/historyservice/v1"
 	"time"
 
 	"go.temporal.io/sdk/activity"
@@ -40,4 +43,23 @@ func WorkerForEval(cli sdkclient.Client, tasks persistence.TaskManager, handler 
 func StartForEval(ctx context.Context, cli sdkclient.Client) error {
 	s := &Scanner{context: scannerContext{logger: log.NewNoopLogger()}}
 	return s.startWorkflow(ctx, cli, tlScannerWFStartOptions, tqScannerWFTypeName)
+}
+
+func RegisterHistoryForEval(r worker.WorkflowRegistry) {
+    r.RegisterWorkflowWithOptions(HistoryScannerWorkflow,workflow.RegisterOptions{Name:historyScannerWFTypeName})
+}
+
+func HistoryWorkerForEval(cli sdkclient.Client, db persistence.ExecutionManager, history historyservice.HistoryServiceClient, activityOnly bool) worker.Worker {
+    ctx:=context.WithValue(context.Background(),scannerContextKey,scannerContext{
+        cfg:&Config{Persistence:&config.Persistence{NumHistoryShards:4},PersistenceMaxQPS:func()int{return 100},
+        HistoryScannerDataMinAge:func()time.Duration{return 48*time.Hour}, HistoryScannerVerifyRetention:func()bool{return false}},
+        logger:log.NewNoopLogger(), metricsHandler:metrics.NoopMetricsHandler, serializer:serialization.NewSerializer(),executionManager:db,historyClient:history,
+    })
+    w:=worker.New(cli,historyScannerTaskQueueName,worker.Options{Identity:"go",DisableWorkflowWorker:activityOnly,BackgroundActivityContext:ctx})
+    if activityOnly {
+        w.RegisterActivityWithOptions(HistoryScavengerActivity,activity.RegisterOptions{Name:historyScavengerActivityName})
+    } else {
+        RegisterHistoryForEval(w)
+    }
+    return w
 }
