@@ -26,6 +26,10 @@ on:
         description: Limit global restore to delayed predecessor and stream gap comparisons
         type: boolean
         default: false
+      parent_close:
+        description: Run two-cluster parent-close comparisons with global_restore
+        type: boolean
+        default: false
       global_restore:
         description: Run live two-cluster restore and replication swaps
         type: boolean
@@ -62,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["gap-go","gap-receiver","gap-sender","gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
+        peers: ${{ fromJSON(inputs.parent_close && '["pcp-go","pcp-receiver","pcp-sender","pcp-sender-rust"]' || inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["gap-go","gap-receiver","gap-sender","gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -147,14 +151,36 @@ jobs:
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
-        if: inputs.global_restore
+        if: inputs.global_restore || inputs.parent_close
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
       - name: Install separate active and standby databases
-        if: inputs.global_restore
+        if: inputs.global_restore || inputs.parent_close
         run: |
           evals/scripts/setup-postgres.sh global_active visibility_active
           evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - name: Compare live parent-close forwarding across clusters
+        if: inputs.parent_close
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
+          DYNAMIC_CONFIG: config/global-restore.yaml
+          PEERS: ${{ matrix.peers }}
+        run: |
+          set -eo pipefail
+          (cd ../rust && cargo build --locked -p temporal-worker --features sdk --example parent_close)
+          export RESTORE_RUST_PEERS="${PEERS#pcp-}"
+          printf '\nhistory.enableTransitionHistory:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/parent_close_test.go" "$PWD/worker/testdata/parent_close_test.go" \
+            "$PWD/cmd/evals/parent_close_live_test.go" "$PWD/worker/testdata/parent_close_live_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/parentclosepolicy/eval_parent_close.go" "$PWD/worker/testdata/parent_close.go" > "$RUNNER_TEMP/parent-live.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/parent-live.json" -v -count=1 -timeout 12m -run '^TestParentCloseLive$' ./cmd/evals | tee "$RUNNER_TEMP/live.log"
+          for lang in go rust; do
+            grep -F -- "--- PASS: TestParentCloseLive/$lang (" "$RUNNER_TEMP/live.log"
+          done
       - name: Issue temporary certificates for the two Nexus gateways
         if: inputs.global_restore && inputs.nexus_tls
         run: |
@@ -172,7 +198,7 @@ jobs:
           done
           echo "NEXUS_TLS_DIR=$PWD" >> "$GITHUB_ENV"
       - name: Compare global namespace restore through Go and Rust frontends
-        if: inputs.global_restore
+        if: inputs.global_restore && !inputs.parent_close
         working-directory: evals
         env:
           RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
