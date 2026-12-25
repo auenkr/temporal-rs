@@ -485,3 +485,10 @@ func (c *Cluster) SchedulerReplyHeld(request, workflow, run string) bool {
 func (c *Cluster) ReleaseSchedulerReply() error {
 	return os.WriteFile(c.processes["history"].logPath+".release", nil, 0600)
 }
+
+func (c *Cluster) SchedulerRPCs(request string) ([]string,error) {
+    data,err:=os.ReadFile(c.processes["history"].logPath)
+    var rows []string
+    for _,line:=range strings.Split(string(data),"\n") {if strings.HasPrefix(line,"scheduler rpc "+request+" "){rows=append(rows,line)}}
+    return rows,err
+}

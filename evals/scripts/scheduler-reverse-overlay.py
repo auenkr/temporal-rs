@@ -35,6 +35,15 @@ text = text.replace(before, r'''
         return serviceerror.NewUnavailable("injected scheduler dispatch barrier")
     }
 ''' + before)
+rpc = '\tresult, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
+assert text.count(rpc) == 1
+text = text.replace(rpc, rpc + r'''
+    if err != nil {
+        fmt.Fprintf(os.Stderr, "scheduler rpc %s status=%s err=%v\n", start.RequestId, serviceerror.ToStatus(err).Code(), err)
+    } else {
+        fmt.Fprintf(os.Stderr, "scheduler rpc %s status=OK run=%s\n", start.RequestId, result.RunId)
+    }
+''')
 replacement = out / 'scheduler-invoker.go'
 replacement.write_text(text)
 (out / 'scheduler-overlay.json').write_text(json.dumps({'Replace': {str(source): str(replacement)}}))
