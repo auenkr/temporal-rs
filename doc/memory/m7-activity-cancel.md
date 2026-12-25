@@ -49,3 +49,9 @@ events that were written while the client read the pages before (`append_latest_
 ## Integration with main 919987de
 
 Preserve the DLQ and activity_cancel examples and the original Worker gates. TestActivityCancel now reads a partial page with a nonempty continuation before committing a cancellation request and activity cancellation, or before completing a workflow after cancellation. Each case drains the original token and requires exact protobuf equality with a fresh contiguous history, including the expected open or closed state. The normalized histories and control commands are compared across Go and Rust History. The workflow explicitly requires both pagination cases and both SDK worker cases on each History implementation.
+
+## Integration evidence
+
+On fb927954b7862550eaed1954a2919fb0a17ff963, [Worker SDK job 159963914613](https://github.com/auenkr/temporal-rs/actions/runs/51744657849/job/159963914613) measured the same counts on each History service. Running workflows grew from 8 to 13 events over three pages. Closing workflows grew from 14 to 16 events over five pages. Both histories matched fresh reads and the normalized Go results. All four History and SDK worker combinations passed replay and queries from a fresh worker. Go to Go, Go to Rust and Rust to Go History swaps passed. TestDLQHistory, both TestDLQTakeover runs and both TestDLQJobs runs passed.
+
+CI 51744657991 including the service comparison matrix passed. The other five workflows for formatting, client interop, History CHASM, shard compatibility and Frontend interop also passed. The scanner and global registration integration is separate.
