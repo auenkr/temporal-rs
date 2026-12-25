@@ -295,6 +295,14 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("HISTORY_RESET") == "true" {
+		for _, kind := range []string{"reset-closed", "reset-running"} {
+			if err := compareFailover(ctx, active, standby, kind); err != nil {
+				return fmt.Errorf("%s: %w", kind, err)
+			}
+		}
+		return nil
+	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
 		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
 			if err := compareFailover(ctx, active, standby, successor); err != nil {
@@ -508,13 +516,25 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 				}); err != nil {
 					return fmt.Errorf("terminate original run after takeover: %w", err)
 				}
-				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				closed, err := fullLocalHistory(local, target.workflow, name, takeover)
 				if err != nil {
 					return err
 				}
-				events := closed.GetHistory().GetEvents()
-				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+				events := closed.GetEvents()
+				length := 3
+				switch successor {
+				case "reset-closed":
+					length = 6
+				case "reset-running":
+					length = 7
+				}
+				if len(events) != length || events[length-1].Version != version || events[length-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
+				}
+				for _, event := range events[:length-1] {
+					if event.Version != versions[sourceIndex] {
+						return fmt.Errorf("wrong takeover prefix %v", event)
+					}
 				}
 				fmt.Printf("new owner terminated replicated run %s at version %d\n", takeover.RunId, version)
 			}
@@ -554,7 +574,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 			}); err != nil {
 				return err
 			}
-			if successor != "" {
+			if strings.HasPrefix(successor, "reset-") {
+				next, err := resetReplica(ctx, target, replica, request, takeover, version, successor == "reset-running")
+				if err != nil {
+					return fmt.Errorf("reset replicated run: %w", err)
+				}
+				takeover = next
+			} else if successor != "" {
 				next, err := continueReplica(ctx, target, replica, request, takeover, version, successor)
 				if err != nil {
 					return fmt.Errorf("continue replicated run: %w", err)

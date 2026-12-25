@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust"]' || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && '["reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -155,6 +155,10 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: |
+          if [[ "$RESTORE_RUST_PEERS" == reset-* ]]; then
+            export HISTORY_RESET=true
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#reset-}"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == merged-* ]]; then
             export HISTORY_MERGE=true
             export RESTORE_RUST_PEERS="continue-${RESTORE_RUST_PEERS#merged-}"
@@ -168,7 +172,7 @@ jobs:
             export HISTORY_FORK=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#fork-}"
           fi
-          if [[ "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
+          if [[ "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
