@@ -1531,3 +1531,21 @@ is eligible. A former epoch may only extend a suppressed loser below a newer
 incumbent from that same peer. Signal reapplication, local termination,
 buffered histories, transitions, branch divergence and bundled successors
 remain outside this path. No sender checkpoints or endpoint changes.
+
+On 2026-12-25 UTC the formatted branch f0397d55 passed History compatibility
+51793640789. In 51793644101, Go-only job 160120548453 verified all three
+same-version offsets at 14:04:45, the opposing version cases at 14:04:50
+and persisted histories after restart at 14:04:55. Rust/Rust 160120548331
+matched at 13:48:48, 13:48:54 and 13:48:58. The v11 event won with task ID
+one below the v1 incumbent. The delayed v1 event with task ID one above
+the original incumbent advanced only the parked branch. Both implementations
+retained the v11 winner after duplicate delivery and restart. The reverse
+receiver starts at v2 and checks the three equal-version offsets only.
+The fixture sends explicit HistoryService RPCs to synthetic reset branches.
+It does not simulate a sender crash, exercise remote signal delivery, or
+establish that a missing predecessor can safely be acknowledged.
+
+All 28 live jobs passed on attempt 1. Mixed receiver 160120548400 and
+sender 160120548483 both confirmed v11 selection and restart. Expanded CI
+51793561027 passed both jobs. Evals job 160123928634 printed 330 paired
+passes across 15 Rust configurations, plus the 22 Go baseline cases.
