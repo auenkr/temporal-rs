@@ -187,6 +187,8 @@ func TestTaskQueueScanner(t *testing.T) {
 	factory := sql.NewFactory(config.SQL{
 		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
 		ConnectAddr: address, ConnectProtocol: "tcp", MaxConns: 40, MaxIdleConns: 40,
+		// The default of the server. With 0, listing the task queues in Go never ends.
+		TaskScanPartitions: 1,
 	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
 	defer factory.Close()
 	store, err := factory.NewTaskStore()
@@ -309,6 +311,14 @@ func TestTaskQueueScanner(t *testing.T) {
 		return run
 	}
 
+	// A second attempt can have to wait for the heartbeat timeout of 5 minutes.
+	finish := func(t *testing.T, run client.WorkflowRun) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+		defer cancel()
+		must(t, run.Get(ctx, nil))
+	}
+
 	// The history without what is different in every run. Go and Rust must both be able to replay it.
 	history := func(t *testing.T, cli client.Client, namespace string) ([]string, map[string]bool) {
 		all := &historypb.History{}
@@ -380,7 +390,7 @@ func TestTaskQueueScanner(t *testing.T) {
 					seed(t, namespaceID, f)
 				}
 				w := startWorker(t, side, cli, namespace)
-				must(t, startWorkflow(t, cli).Get(ctx, nil))
+				finish(t, startWorkflow(t, cli))
 				eventually(t, "the results of the scan", time.Minute, func() bool { return len(w.scans()) > 0 })
 				w.stop()
 				check(t, namespaceID, fixtures)
@@ -506,7 +516,7 @@ func TestTaskQueueScanner(t *testing.T) {
 			w.stop()
 			next := startWorker(t, second, cli, namespace)
 			release()
-			must(t, run.Get(ctx, nil))
+			finish(t, run)
 			t.Logf("the scan ended %s after the first worker stopped", time.Since(stopped).Round(time.Second))
 			next.stop()
 			check(t, namespaceID, fixtures)

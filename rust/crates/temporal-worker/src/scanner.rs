@@ -123,6 +123,7 @@ pub fn start_request(namespace: &str, identity: &str) -> StartWorkflowExecutionR
         request_id: Uuid::new_v4().to_string(),
         workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
         cron_schedule: CRON_SCHEDULE.to_owned(),
+        header: Some(Default::default()),
         ..Default::default()
     }
 }
