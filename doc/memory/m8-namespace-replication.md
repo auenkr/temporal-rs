@@ -24,8 +24,9 @@ Actions runs:
 - 51707644739 (CI) on `a9cffc90`: passed, the check job and the whole eval matrix.
 - 51711590229: cancelled by a newer push.
 - 51712046972 (live eval with DLQ takeovers, clippy with `worker-batch`) on `111acdc9`: passed.
-- 51712742995 (CI) on `2f6aab93`, the same code: running. It has the first run of the tests for the page token and
-  for a persisted ack level.
+- 51712742995 (CI) on `2f6aab93`: passed, the check job and all evals.
+- On `t3/claude-m8-dlq-id-reuse`: 51714777322 (CI) on `2de54cde` and 51717437281 (Persistence) on `79fdc1ca` passed.
+  51713978462 (Persistence) failed because the test harness could not decode the answer of a Rust merge.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -72,7 +73,7 @@ each state; rows and ack level were read from the database:
 | Go or Rust purges without an end, then a refill | 0 | largest int64 | none |
 
 The crash is simulated: the Worker is stopped and the source's ack level is set back with SQL. The page token case has
-only a Rust test. MySQL, SQLite and Cassandra were not checked live.
+no live check. MySQL, SQLite and Cassandra were not checked live.
 
 - A new message gets the highest stored ID + 1, so IDs start at 0 again when the DLQ is empty. The ack level in
   `queue_metadata` stays. Go and Rust read, merge and purge only above it.
@@ -86,26 +87,60 @@ only a Rust test. MySQL, SQLite and Cassandra were not checked live.
 - Rows are deleted before the ack level is written, so every row that is left is unmerged. Resetting the ack level
   recovers hidden messages, see above. Set `version` to 0 too, or Go cannot update it again.
 - With a page token, Go deletes from the ack level to the end of the page, so also rows that the page skipped. Rust
-  deletes only the IDs from the first to the last message of the page.
+  deletes only rows that it applied and whose content is unchanged (on `t3/claude-m8-dlq-id-reuse`; before, the IDs
+  from the first to the last message of the page).
 - Workers deliver at least once: a stop between the DLQ write and the next poll makes the next Worker write the task
   again. Versions make a repeated task a no-op.
 - Queue v2 (History's DLQ) does not have this problem by its source: a delete keeps the row with the highest ID and
   moves `min_message_id` past it (`GetDeleteRange`, `queue_v2_util.go:138`). M7 will test a refill.
-- Two merges at the same time, or a merge during a refill of an emptied queue, can still meet reused IDs. Not tested.
+- Two merges at the same time, or a merge during a refill, can meet reused IDs: see the investigation below.
 
 ## ID reuse investigation
 
-Branch `t3/claude-m8-dlq-id-reuse` (from `cd601ad6`), first run: Persistence 51713978462 on `d7f7bddf`, not finished yet.
-The expectations are in `evals/history/testdata/persistence/namespace_dlq_test.go`: every mix of Go and Rust writers,
-merges and purges on PostgreSQL, MySQL and SQLite, as is and with two protections that exist only in that fixture.
+Branch `t3/claude-m8-dlq-id-reuse` (from `cd601ad6`). The expectations are in
+`evals/history/testdata/persistence/namespace_dlq_test.go`. Run 51717437281 had the same 132 outcomes on PostgreSQL,
+MySQL and SQLite: 22 scenarios, Go or Rust as the first writer, and three setups:
 
+- `current`: the database as it is.
 - `high-water`: a trigger on `queue` that gives each dead letter a new ID, also those that Go writes. It is a schema
   change that an operator would have to install.
 - `anchor`: a row kept at the ack level, and Rust merges that leave their last row there. No schema change.
 
-In the Rust code, a merge deletes a row only if its content is still what it applied, and
-`NamespaceReplicationQueue::get_hidden_messages_from_dlq` lists rows up to the ack level without changing anything.
-No service calls that listing.
+Both protections exist only in that test. The table has the state of an unapplied task that arrived later (in the first
+row, of the skipped ones). `lost` means deleted without being applied. The writer never made a difference.
+
+| Scenario | current | high-water | anchor |
+| --- | --- | --- | --- |
+| Go merges with the token of a page nobody applied | lost | lost | lost |
+| Go merges an empty queue while a task arrives | lost | visible | visible |
+| Go merges an empty queue, or everything; then a task arrives | hidden | visible | visible |
+| Go merges while Go merges the same tasks, then a refill | lost | visible | lost |
+| Go merges while Rust merges the same tasks, then a refill | lost | visible | visible |
+| Go merges with an old token after a Go merge and a refill | hidden | applied | lost |
+| Go merges with an old token after a Rust merge and a refill | lost | applied | applied |
+| Rust merges while or after Go does, then a refill (also with an old token) | hidden | visible or applied | visible |
+| Rust merges in all other cases | visible | visible or applied | visible or applied |
+| Go or Rust purges to an old ID after a Go merge and a refill | hidden | visible | lost |
+| Go or Rust purges to an old ID after a Rust merge and a refill | lost | visible | visible |
+| Go purges without an end, then a task arrives | hidden | hidden | visible |
+| Rust purges without an end, then a task arrives | hidden | hidden | hidden |
+
+- No Rust merge lost a task. A Rust purge can: the request has only an ID, which may name another task by now.
+- ID reuse with Go writers can only be prevented in the database. The trigger does it, but it does not help with an
+  ack level of the largest int64, or with Go merges that skip a page. IDs start at 1, as an empty Go merge stores 0.
+  An installer must start above the highest row and the ack level. MySQL with a binary log needs
+  `log_bin_trust_function_creators` or an administrator. The ID that writers report for metrics is then wrong.
+- The anchor is not enough while Go merges, and turns some hidden tasks into lost ones.
+- `NamespaceReplicationQueue::get_hidden_messages_from_dlq` lists the rows up to the ack level, with pages. The test
+  checks that rows, ack level and version stay the same. No service calls it, and it neither replays nor deletes.
+
+Limits of the evidence:
+
+- Interrupted Rust merges in the Go test repeat the steps of `merge_dlq`; the tests of `temporal-namespace-store`
+  interrupt the real one, on SQLite. Rust purges use Go's handler on the Rust queue, not the Rust admin service.
+- A test with real races lost nothing with Rust merges only (`current`), or with Go and Rust merges (`high-water`). It
+  is weak for Rust: most Rust mergers finished one merge while the writers ran. It skips SQLite.
+- Cassandra was not looked at. No live two-cluster run has the new delete.
 
 ## Deviations
 
@@ -113,14 +148,14 @@ No service calls that listing.
   default) are not emitted; a warning is logged if one is enabled.
 - Operator repair and the CHASM transport of the Go executor are not ported.
 - `Stored` keeps unknown fields of a replaced config, which Go drops.
-- A DLQ merge does not advance the DLQ ack level and deletes only the messages of its page (see below).
+- A DLQ merge does not advance the DLQ ack level and deletes only unchanged messages of its page (see above).
 - Tasks fetched over gRPC lose fields that this version does not know, also in the DLQ.
 - A missing client for a remote cluster is logged; Go panics.
 - A failed queue cleanup is repeated; Go skips to the next watermark.
 
 ## Next steps
 
-1. Record CI run 51712742995.
+1. Wait for the coordinator's choice between the options in "ID reuse investigation".
 2. Coordinator's decision: the stored ack level stays respected and hidden rows are not purged. Defaults change only
    after options and evidence are reported. Branch `t3/claude-m8-dlq-id-reuse` investigates ID reuse, see below.
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
