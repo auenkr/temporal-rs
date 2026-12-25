@@ -156,14 +156,18 @@ impl WorkflowApi {
                 return Err(Error::invalid_argument("invalid internal callback task"));
             }
             let token = crate::workflow::mutable_state::callbacks::scheduler_token(
-                &task.workflow_key.namespace_id, &cb.request_id, &nexus.header,
+                &task.workflow_key.namespace_id,
+                &cb.request_id,
+                &nexus.header,
             )?;
             Some(Box::new(api::CompleteNexusOperationChasmRequest {
                 completion: Some(token),
                 close_time: event.event_time,
-                outcome: Some(api::complete_nexus_operation_chasm_request::Outcome::Success(
-                    payloads.first().cloned().unwrap_or_default(),
-                )),
+                outcome: Some(
+                    api::complete_nexus_operation_chasm_request::Outcome::Success(
+                        payloads.first().cloned().unwrap_or_default(),
+                    ),
+                ),
                 ..Default::default()
             }))
         } else {

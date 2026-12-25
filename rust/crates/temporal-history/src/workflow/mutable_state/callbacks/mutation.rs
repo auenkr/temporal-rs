@@ -204,7 +204,11 @@ impl MutableState {
                 return Err(unsupported());
             }
             if destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
-                let Some(Variant::Nexus(nexus)) = state.callback.as_ref().and_then(|c| c.variant.as_ref()) else { return Err(unsupported()); };
+                let Some(Variant::Nexus(nexus)) =
+                    state.callback.as_ref().and_then(|c| c.variant.as_ref())
+                else {
+                    return Err(unsupported());
+                };
                 if self.chasm_nodes.len() != 3 || key != &format!("{}-0", state.request_id) {
                     return Err(unsupported());
                 }

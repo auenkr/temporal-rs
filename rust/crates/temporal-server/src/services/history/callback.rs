@@ -48,10 +48,25 @@ impl Delivery {
         if let Some(request) = invocation.internal {
             // Internal callbacks route by the scheduler component reference.
             // Never pass their tokens to the external HTTP transport.
-            let response = self.history.complete_nexus_operation_chasm(tonic::Request::new(*request)).await;
+            let response = self
+                .history
+                .complete_nexus_operation_chasm(tonic::Request::new(*request))
+                .await;
             return Ok(match response {
                 Ok(_) => CallbackOutcome::Succeeded,
-                Err(status) if matches!(status.code(), tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::ResourceExhausted | tonic::Code::Aborted | tonic::Code::Internal | tonic::Code::Unknown) => CallbackOutcome::Retryable(status.to_string()),
+                Err(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable
+                            | tonic::Code::DeadlineExceeded
+                            | tonic::Code::ResourceExhausted
+                            | tonic::Code::Aborted
+                            | tonic::Code::Internal
+                            | tonic::Code::Unknown
+                    ) =>
+                {
+                    CallbackOutcome::Retryable(status.to_string())
+                }
                 Err(status) => CallbackOutcome::Failed(status.to_string()),
             });
         }

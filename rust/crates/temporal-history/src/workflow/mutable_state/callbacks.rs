@@ -128,15 +128,22 @@ pub(crate) fn scheduler_token(
     let invalid = || Error::invalid_argument("invalid scheduler callback");
     let token = headers.get("temporal-callback-token").ok_or_else(invalid)?;
     let (bytes, id) = temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
-    let reference = temporal_chasm::component_ref::ComponentRef::deserialize(&bytes)
-        .map_err(|_| invalid())?;
-    if id.is_empty() || id != request_id || reference.key.namespace_id != namespace_id
-        || reference.key.run_id.is_empty() || !reference.path.is_empty()
+    let reference =
+        temporal_chasm::component_ref::ComponentRef::deserialize(&bytes).map_err(|_| invalid())?;
+    if id.is_empty()
+        || id != request_id
+        || reference.key.namespace_id != namespace_id
+        || reference.key.run_id.is_empty()
+        || !reference.path.is_empty()
         || reference.archetype_id != temporal_chasm::scheduler::archetype()
     {
         return Err(invalid());
     }
-    Ok(temporal_proto::temporal::server::api::token::v1::NexusOperationCompletion {
-        component_ref: bytes, request_id: id, ..Default::default()
-    })
+    Ok(
+        temporal_proto::temporal::server::api::token::v1::NexusOperationCompletion {
+            component_ref: bytes,
+            request_id: id,
+            ..Default::default()
+        },
+    )
 }
