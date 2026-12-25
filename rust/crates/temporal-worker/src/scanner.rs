@@ -6,6 +6,8 @@
 
 pub mod taskqueue;
 
+pub use taskqueue::register_activities;
+
 use std::sync::Arc;
 
 use temporal_common::{

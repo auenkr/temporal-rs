@@ -24,7 +24,7 @@ use temporal_proto::temporal::api::{
 };
 use temporal_rpc::client::{Connection, Options, Target};
 use temporal_worker::scanner::{
-    activity_caller, register_workflow, start_with_retry, taskqueue::register_activity,
+    activity_caller, register_activities, register_workflow, start_with_retry,
     worker_config,
 };
 use temporal_workflow::{Registry, replay, worker};
@@ -125,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let metrics = Arc::new(Capture::default());
-    register_activity(&mut registry, tasks().await?, metrics.handler());
+    register_activities(&mut registry, tasks().await?, metrics.handler());
     registry.run_activities_as(activity_caller());
     tokio::spawn(print_stats(metrics));
     let stopped = stop.clone();

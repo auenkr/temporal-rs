@@ -54,7 +54,7 @@ const RETRY: Exponential = Exponential::new(Duration::from_millis(250))
     .expiration(Duration::ZERO);
 
 /// `tasks` is for the classic tables. Go does not scan the ones for fairness either.
-pub fn register_activity(registry: &mut Registry, tasks: TaskManager, metrics: Handler) {
+pub fn register_activities(registry: &mut Registry, tasks: TaskManager, metrics: Handler) {
     registry.activity(ACTIVITY, move |context, _| {
         run(context, Scavenger::new(tasks.clone(), &metrics))
     });

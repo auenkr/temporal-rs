@@ -42,7 +42,7 @@ Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
 - Own queue `temporal-sys-tq-scanner-taskqueue-0` in `temporal-system`; never on a shared queue. Go registers the
   history and executions scanners on this queue too, but starts only the task queue scanner there.
 - Conditions: the default store is SQL, and `scanner::is_enabled` (`worker.taskQueueScannerEnabled`).
-- `register_workflow`, `taskqueue::register_activity` with the classic `TaskManager`,
+- `register_workflow`, `register_activities` with the classic `TaskManager`,
   `run_activities_as(scanner::activity_caller())`, `scanner::worker_config` with identity `temporal-system@<host>`.
 - Run `scanner::start_with_retry` in the background with the frontend; the token ends it when the server stops.
 - Until then nothing in the server uses this module.
@@ -50,3 +50,8 @@ Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
 ## Evidence
 
 None yet.
+
+## Integration
+
+M3 owns `global.rs` and `services/worker.rs`. When merging `worker/m3-global-registration`, keep its DLQ, parent-close
+and `TestGlobalWorkerCLI` steps in `worker-compat.yml`; the scanner has its own workflow file.
