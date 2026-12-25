@@ -1,7 +1,7 @@
 //! Disposable, process-local branch inventory. Never opens a persistence store.
-use std::{collections::BTreeSet,sync::Mutex};
 use chrono::Utc;
 use prost::Message;
+use std::{collections::BTreeSet, sync::Mutex};
 use temporal_common::{error::ServiceError, timestamp::to_proto_timestamp};
 use temporal_persistence::manager::history::{
     DeleteHistoryBranchRequest, GetAllHistoryTreeBranchesResponse, HistoryBranchDetail,
@@ -16,12 +16,12 @@ pub struct Inventory {
 
 impl Inventory {
     pub fn new(pages: Vec<Vec<String>>) -> Self {
-        let remaining=Mutex::new(pages.iter().flatten().cloned().collect());
-        Self{pages,remaining}
+        let remaining = Mutex::new(pages.iter().flatten().cloned().collect());
+        Self { pages, remaining }
     }
 
     pub fn report(&self) {
-        for id in self.remaining.lock().unwrap().iter(){
+        for id in self.remaining.lock().unwrap().iter() {
             println!("retained {id}");
         }
     }
@@ -75,7 +75,9 @@ impl Branches for Inventory {
             "live" | "closed" => Ok(()),
             "namespace" => Err(ServiceError::namespace_not_found("ns")),
             "transient" => Err(ServiceError::namespace_unavailable("ns")),
-            id if id.starts_with("orphan:") || id=="blocked" => Err(ServiceError::not_found("gone")),
+            id if id.starts_with("orphan:") || id == "blocked" => {
+                Err(ServiceError::not_found("gone"))
+            }
             _ => panic!("unexpected lookup {workflow}"),
         }
     }
