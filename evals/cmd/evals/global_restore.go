@@ -186,12 +186,14 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	goServices := []string{"worker"}
 	for _, service := range []string{"matching", "history"} {
 		if offset == 0 && os.Getenv("SENDER_CHECKPOINT") != "" && mode == "go" && service == "history" {
-            peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
-            if err != nil { return err }
-            c.peers = append(c.peers, peer)
-            continue
-        }
-        if mode != "both" && mode != service {
+			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
+			if err != nil {
+				return err
+			}
+			c.peers = append(c.peers, peer)
+			continue
+		}
+		if mode != "both" && mode != service {
 			goServices = append(goServices, service)
 			continue
 		}
@@ -263,9 +265,9 @@ func globalRestore() (err error) {
 	var relay *gapRelay
 	if os.Getenv("HISTORY_BACKFILL") == "true" {
 		relay = &gapRelay{source: active.conn}
-        if mode := os.Getenv("SENDER_CHECKPOINT"); mode != "" {
-            relay.sender = &senderProbe{cold: mode == "cold", stopped: make(chan struct{})}
-        }
+		if mode := os.Getenv("SENDER_CHECKPOINT"); mode != "" {
+			relay.sender = &senderProbe{cold: mode == "cold", stopped: make(chan struct{})}
+		}
 		address, stop, e := relay.listen()
 		if e != nil {
 			return e
@@ -333,9 +335,9 @@ func globalRestore() (err error) {
 		return err
 	}
 	if relay != nil && relay.sender != nil {
-        return relay.sender.compare(ctx, active, standby, name)
-    }
-    // Require actual execution refresh and nonzero final stats, not only the record.
+		return relay.sender.compare(ctx, active, standby, name)
+	}
+	// Require actual execution refresh and nonzero final stats, not only the record.
 	if err := restoreWorkflow(ctx, active, standby, name, streamEpoch); err != nil {
 		return fmt.Errorf("populate restore namespace: %w", err)
 	}
