@@ -51,16 +51,35 @@ frontend merge the DLQ. Pushes to the listed paths start `namespace-replication.
 - The owner of a source cluster is looked up in the Worker ring by the cluster's name.
 - A task of unknown type cannot enter the DLQ and blocks the batch.
 
+## Ack level of the namespace DLQ
+
+Read from the Go source (`sql/queue.go`, `namespace_replication_queue.go`, `dlq_message_handler.go`). The live check is
+`evals/cmd/evals/namespace_dlq.go`; run 51712046972 on PostgreSQL has no result yet.
+
+- A new message gets the highest stored ID + 1, so IDs start at 0 again when the DLQ is empty. The ack level in
+  `queue_metadata` stays. Go and Rust read, merge and purge only above it.
+- So after Go has emptied the DLQ with ack level N, messages with IDs up to N are hidden from both. Their rows stay.
+  Nothing reports them.
+- A Go merge of an empty DLQ stores 0, which hides the next message. A purge without an end stores the largest int64,
+  in Go and in Rust, which hides all later messages.
+- Go's SQL store updates this ack level only at version 0, so just the first merged page or purge can set it. Later
+  updates fail with a log line. Rust uses the real version, so a Rust purge can still raise it.
+- A Rust merge never raises the ack level, so it hides nothing new. It cannot show what a stored one hides.
+- Rows are deleted before the ack level is written, so every row that is left is unmerged. Resetting the ack level
+  should therefore recover hidden messages.
+- With a page token, Go deletes from the ack level to the end of the page, so also rows that the page skipped. Rust
+  deletes only the IDs from the first to the last message of the page.
+- Workers deliver at least once: a stop between the DLQ write and the next poll makes the next Worker write the task
+  again. Versions make a repeated task a no-op.
+- Two merges at the same time, or a merge during a refill of an emptied queue, can still meet reused IDs. Not tested.
+
 ## Deviations
 
 - Wide events (`system.emitNamespaceLifecycleEvents`, `system.taskQueueUserDataReplicationEvents`, both off by
   default) are not emitted; a warning is logged if one is enabled.
 - Operator repair and the CHASM transport of the Go executor are not ported.
 - `Stored` keeps unknown fields of a replaced config, which Go drops.
-- A DLQ merge deletes the merged messages but does not advance the DLQ ack level. SQL queues number messages from
-  `MAX(message_id) + 1`, so IDs start at 0 again once the DLQ is empty, and Go's ack level then hides new messages
-  from reads and merges. Read from the Go source and seen in a Rust test that copied Go. By the same source, a Go
-  purge without an end ID sets the ack level to the largest ID and hides all later messages.
+- A DLQ merge does not advance the DLQ ack level and deletes only the messages of its page (see below).
 - Tasks fetched over gRPC lose fields that this version does not know, also in the DLQ.
 - A missing client for a remote cluster is logged; Go panics.
 - A failed queue cleanup is repeated; Go skips to the next watermark.
