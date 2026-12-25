@@ -42,6 +42,50 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Appending more than this at once is logged.
 const HISTORY_SIZE_LOG_THRESHOLD: usize = 10 * 1024 * 1024;
 
+/// Link the start to the last HistoryV2 close before assigning queue IDs.
+/// A standalone start could race its predecessor's current-run update.
+fn link_continuation(request: &mut UpdateWorkflowExecutionRequest<Task>) -> Result<()> {
+    let Some(snapshot) = request.new_workflow_snapshot.as_mut() else {
+        return Ok(());
+    };
+    let Some(tasks) = snapshot.tasks.get_mut(&Category::REPLICATION) else {
+        return Ok(());
+    };
+    let Some(start) = tasks.first() else {
+        return Ok(());
+    };
+    let TaskKind::HistoryReplication(first) = &start.kind else {
+        // State-based replication uses a different task format.
+        return Ok(());
+    };
+    let mutation = &mut request.update_workflow_mutation;
+    let close = mutation
+        .tasks
+        .get_mut(&Category::REPLICATION)
+        .and_then(|tasks| {
+            tasks
+                .iter_mut()
+                .rev()
+                .find_map(|task| match &mut task.kind {
+                    TaskKind::HistoryReplication(h) => Some(h),
+                    _ => None,
+                })
+        })
+        .ok_or_else(|| Error::internal("missing continuation replication task"))?;
+    if tasks.len() != 1
+        || first.first_event_id != 1
+        || first.version != close.version
+        || request.new_workflow_events.len() != 1
+        || mutation.execution_info.new_execution_run_id != start.workflow_key.run_id
+    {
+        return Err(Error::internal("invalid continuation replication range"));
+    }
+    close.new_run_id.clone_from(&start.workflow_key.run_id);
+    close.new_run_branch_token = request.new_workflow_events[0].branch_token.clone().into();
+    tasks.clear();
+    Ok(())
+}
+
 type PersistenceResult<T> = Result<T, PersistenceError>;
 
 /// A write that has a range ID and keys. If it is dropped before [`Self::finish`], for example by a
@@ -308,6 +352,7 @@ impl ShardImpl {
     ) -> Result<WrittenUpdate> {
         let shard = self.arc()?;
         detached(async move {
+            link_continuation(&mut request)?;
             shard
                 .validate_events(&[
                     &request.update_workflow_events,
