@@ -495,6 +495,61 @@ async fn update_tx(tx: &mut Tx<'_>, request: &UpdateWorkflowExecutionRequest) ->
     Ok(())
 }
 
+// The winner stays current. Fence the shard and both execution rows before
+// publishing any history, tasks or mutable state to a replacement owner.
+async fn publish_reset_tx(
+    tx: &mut Tx<'_>,
+    request: &ConflictResolveWorkflowExecutionRequest,
+) -> Result<()> {
+    let invalid =
+        || PersistenceError::InvalidPersistenceRequest("invalid atomic reset pair".into());
+    let winner = request
+        .current_workflow_mutation
+        .as_ref()
+        .ok_or_else(invalid)?;
+    let base = &request.reset_workflow_snapshot;
+    let state = decode_state(&winner.execution_state)?;
+    let old = decode_state(&base.execution_state)?;
+    if request.mode != ConflictResolveWorkflowMode::BypassCurrent
+        || request.new_workflow_snapshot.is_some()
+        || !request.new_workflow_new_events.is_empty()
+        || request.current_workflow_new_events.len() != 1
+        || request.reset_workflow_new_events.len() != 1
+        || base.namespace_id != winner.namespace_id
+        || base.workflow_id != winner.workflow_id
+        || state.run_id != winner.run_id
+        || old.run_id != base.run_id
+        || old.run_id == state.run_id
+        || state.state != workflow_state::RUNNING
+        || old.state != workflow_state::COMPLETED
+        || base.db_record_version <= 1
+        || winner.db_record_version <= 1
+    {
+        return Err(invalid());
+    }
+    let key = CurrentKey {
+        shard_id: request.shard_id,
+        namespace_id: uuid_bytes::parse(&winner.namespace_id)?,
+        workflow_id: winner.workflow_id.clone(),
+        archetype_id: request.archetype_id,
+    };
+    let row = CurrentRow::new(&state, &winner.execution_state, winner.last_write_version)?;
+    key.assert_and_update(tx, &row, &uuid_bytes::parse(&state.run_id)?)
+        .await?;
+    apply_mutation(tx, request.shard_id, winner).await?;
+    for node in request
+        .current_workflow_new_events
+        .iter()
+        .chain(&request.reset_workflow_new_events)
+    {
+        if node.shard_id != request.shard_id {
+            return Err(invalid());
+        }
+        super::history::append_existing_tx(tx, node).await?;
+    }
+    apply_snapshot_as_reset(tx, request.shard_id, base).await
+}
+
 async fn conflict_resolve_tx(
     tx: &mut Tx<'_>,
     request: &ConflictResolveWorkflowExecutionRequest,
@@ -597,6 +652,15 @@ impl ExecutionStore for SqlExecutionStore {
         shard_locked!(self, "ConflictResolveWorkflowExecution", request, |tx| {
             conflict_resolve_tx(tx, request)
         })
+    }
+
+    async fn publish_reset_signal(
+        &self,
+        request: &ConflictResolveWorkflowExecutionRequest,
+    ) -> Result<()> {
+        shard_locked!(self, "PublishResetSignal", request, |tx| publish_reset_tx(
+            tx, request
+        ))
     }
 
     async fn set_workflow_execution(&self, request: &SetWorkflowExecutionRequest) -> Result<()> {

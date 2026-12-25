@@ -410,6 +410,7 @@ impl ShardImpl {
     pub(super) async fn conflict_resolve(
         &self,
         mut request: ConflictResolveWorkflowExecutionRequest<Task>,
+        reset_signal: bool,
     ) -> Result<WrittenConflictResolve> {
         let shard = self.arc()?;
         detached(async move {
@@ -435,8 +436,11 @@ impl ShardImpl {
             request.shard_id = shard.id;
             request.range_id = write.range_id;
             let manager = &shard.services.execution_manager;
-            let call = manager.conflict_resolve_workflow_execution(&mut request);
-            let result = with_timeout(call).await;
+            let result = if reset_signal {
+                with_timeout(manager.publish_reset_signal(&mut request)).await
+            } else {
+                with_timeout(manager.conflict_resolve_workflow_execution(&mut request)).await
+            };
             let mut tasks = Vec::with_capacity(3);
             tasks.extend(request.current_workflow_mutation.iter().map(|m| &m.tasks));
             tasks.push(&request.reset_workflow_snapshot.tasks);

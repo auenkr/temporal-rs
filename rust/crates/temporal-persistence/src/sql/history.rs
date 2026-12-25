@@ -171,23 +171,43 @@ async fn read_nodes(
         .collect()
 }
 
+fn node_values(request: &AppendHistoryNodesRequest) -> Result<(Vec<u8>, Vec<u8>, Vec<Value>)> {
+    let tree_id = uuid_bytes::parse(&request.branch_info.tree_id)?;
+    let branch_id = uuid_bytes::parse(&request.branch_info.branch_id)?;
+    let node = &request.node;
+    let node_args = args![
+        request.shard_id,
+        &tree_id,
+        &branch_id,
+        node.node_id,
+        node.prev_transaction_id,
+        node.transaction_id.wrapping_neg(),
+        &node.events.data,
+        node.events.encoding_type.as_str()
+    ];
+
+    Ok((tree_id, branch_id, node_args))
+}
+
+pub(super) async fn append_existing_tx(
+    tx: &mut Tx<'_>,
+    request: &AppendHistoryNodesRequest,
+) -> Result<()> {
+    if request.is_new_branch {
+        return Err(PersistenceError::InvalidPersistenceRequest(
+            "reset needs an existing history branch".into(),
+        ));
+    }
+    let (_, _, node_args) = node_values(request)?;
+    let sql = upsert_node_sql(tx.dialect());
+    tx.exec(&sql, node_args).await.map_err(append_error)?;
+    Ok(())
+}
+
 impl SqlExecutionStore {
     pub(super) async fn append_nodes(&self, request: &AppendHistoryNodesRequest) -> Result<()> {
         const OP: &str = "AppendHistoryNodes";
-        let tree_id = uuid_bytes::parse(&request.branch_info.tree_id)?;
-        let branch_id = uuid_bytes::parse(&request.branch_info.branch_id)?;
-        let node = &request.node;
-        let node_args = args![
-            request.shard_id,
-            &tree_id,
-            &branch_id,
-            node.node_id,
-            node.prev_transaction_id,
-            node.transaction_id.wrapping_neg(),
-            &node.events.data,
-            node.events.encoding_type.as_str()
-        ];
-
+        let (tree_id, branch_id, node_args) = node_values(request)?;
         if !request.is_new_branch {
             return match self
                 .db
