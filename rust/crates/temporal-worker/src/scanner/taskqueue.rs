@@ -155,10 +155,15 @@ impl Scavenger {
             page_token: Vec::new(),
         };
         loop {
-            let page = retry(RETRY, |_| true, None, || async {
-                let page = self.tasks.list_task_queue(&request).await;
-                page.map_err(ServiceError::from)
-            });
+            let page = retry(
+                RETRY,
+                |_| true,
+                None,
+                || async {
+                    let page = self.tasks.list_task_queue(&request).await;
+                    page.map_err(ServiceError::from)
+                },
+            );
             let page = match page.await {
                 Ok(page) => page,
                 Err(error) => {
@@ -227,14 +232,20 @@ impl Scavenger {
         let result = self
             .delete_expired(&queue, &mut processed, &mut deleted)
             .await;
-        self.stats.tasks_processed.fetch_add(processed as i64, Relaxed);
+        self.stats
+            .tasks_processed
+            .fetch_add(processed as i64, Relaxed);
         self.stats.tasks_deleted.fetch_add(deleted as i64, Relaxed);
         let (namespace_id, name, task_type) = (&queue.namespace_id, &queue.name, queue.task_type);
         let status = match result {
             Ok(status) => {
                 if processed > 0 {
                     tracing::info!(
-                        namespace_id, name, task_type, processed, deleted,
+                        namespace_id,
+                        name,
+                        task_type,
+                        processed,
+                        deleted,
                         "task queue scavenged"
                     );
                 }
@@ -295,10 +306,15 @@ impl Scavenger {
             use_limit: false,
             next_page_token: Vec::new(),
         };
-        let page = retry(RETRY, |_| true, None, || async {
-            let page = self.tasks.get_tasks(&request).await;
-            page.map_err(ServiceError::from)
-        });
+        let page = retry(
+            RETRY,
+            |_| true,
+            None,
+            || async {
+                let page = self.tasks.get_tasks(&request).await;
+                page.map_err(ServiceError::from)
+            },
+        );
         Ok(page.await?.tasks)
     }
 
@@ -318,10 +334,15 @@ impl Scavenger {
             limit: limit as i32,
             condition_range_id: 0,
         };
-        let complete = retry(RETRY, |_| true, None, || async {
-            let deleted = self.tasks.complete_tasks_less_than(&request).await;
-            deleted.map_err(ServiceError::from)
-        });
+        let complete = retry(
+            RETRY,
+            |_| true,
+            None,
+            || async {
+                let deleted = self.tasks.complete_tasks_less_than(&request).await;
+                deleted.map_err(ServiceError::from)
+            },
+        );
         complete.await.map(|_| ())
     }
 

@@ -118,7 +118,8 @@ async fn main() -> anyhow::Result<()> {
     let stop = CancellationToken::new();
     if mode.as_deref() == Some("--start") {
         let url = Url::parse(&format!("http://{address}"))?;
-        let connection = temporalio_client::Connection::connect(ConnectionOptions::new(url).build());
+        let connection =
+            temporalio_client::Connection::connect(ConnectionOptions::new(url).build());
         let frontend = PublicClient(connection.await?);
         start_with_retry(&frontend, &namespace, &identity, &stop).await;
         return Ok(());
@@ -136,11 +137,7 @@ async fn main() -> anyhow::Result<()> {
     });
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
-    let config = worker_config(
-        &namespace,
-        &identity,
-        &Collection::new(MemoryClient::new()),
-    );
+    let config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
     worker::run(frontend, config, Arc::new(registry), stop).await?;
     Ok(())
 }

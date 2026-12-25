@@ -95,7 +95,10 @@ pub fn register_workflow(registry: &mut Registry) {
             }),
             ..Default::default()
         };
-        context.execute_activity(options, ACTIVITY, []).get().await?;
+        context
+            .execute_activity(options, ACTIVITY, [])
+            .get()
+            .await?;
         Ok(None)
     });
 }
@@ -162,7 +165,10 @@ async fn start(
     .await;
     let error = match response {
         Ok(Ok(_)) => {
-            tracing::info!(workflow_type = WORKFLOW_TYPE, "workflow successfully started");
+            tracing::info!(
+                workflow_type = WORKFLOW_TYPE,
+                "workflow successfully started"
+            );
             return Ok(());
         }
         Ok(Err(status)) => ServiceError::from(status),

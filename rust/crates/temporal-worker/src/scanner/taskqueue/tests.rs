@@ -47,7 +47,12 @@ impl Faults {
 
 impl Interceptor for Faults {
     fn admit(&self, call: &Call<'_>) -> Result<(), PersistenceError> {
-        *self.calls.lock().unwrap().entry(call.operation).or_default() += 1;
+        *self
+            .calls
+            .lock()
+            .unwrap()
+            .entry(call.operation)
+            .or_default() += 1;
         if let Some(left) = self.refuse.lock().unwrap().get_mut(call.operation)
             && *left > 0
         {
@@ -218,7 +223,8 @@ async fn deletes_only_what_nobody_needs() {
     let mut second_batch = vec![old; 18];
     second_batch.push(live);
     f.queue("live-in-second-batch", 49, &second_batch).await;
-    f.queue("temporal-sys-tl-scanner-taskqueue-0", 49, &[old]).await;
+    f.queue("temporal-sys-tl-scanner-taskqueue-0", 49, &[old])
+        .await;
     f.queue_with("assigned", 49, &[old], |info| {
         info.exclusive_worker_assignment = Some(ExclusiveWorkerAssignment::default());
     })
@@ -239,7 +245,11 @@ async fn deletes_only_what_nobody_needs() {
         ("assigned", true, vec![]),
     ];
     for (name, exists, ids) in expected {
-        assert_eq!((f.exists(name).await, f.task_ids(name).await), (exists, ids), "{name}");
+        assert_eq!(
+            (f.exists(name).await, f.task_ids(name).await),
+            (exists, ids),
+            "{name}"
+        );
     }
     assert_eq!(f.gauge("taskqueue_processed"), 11.0);
     assert_eq!(f.gauge("taskqueue_deleted"), 2.0);
