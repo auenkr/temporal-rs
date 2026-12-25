@@ -577,10 +577,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			}
 			// Fork and continuation runs exercise History without a Frontend swap.
 			if goHTTP != nil {
-				answers, err := dispatchAt(ctx, target.workflow, previous.operator, name, previous.httpPort, true)
-				if err != nil {
-					return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
-				}
+				// Reject the wrong certificate before successful dispatches can
+				// populate the Go HTTP/2 connection pool for this destination.
+				var answers []nexusHTTPResult
 				if target.gateway != nil {
 					rejection, err := target.gateway.rejectWrongName(ctx, previous.httpPort, name)
 					if err != nil {
@@ -588,6 +587,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					}
 					answers = append(answers, rejection)
 				}
+				dispatches, err := dispatchAt(ctx, target.workflow, previous.operator, name, previous.httpPort, true)
+				if err != nil {
+					return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
+				}
+				answers = append(answers, dispatches...)
 				if baseline {
 					goHTTP[version] = answers
 				} else if !slices.Equal(goHTTP[version], answers) {

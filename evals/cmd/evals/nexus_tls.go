@@ -106,7 +106,7 @@ func (g *nexusTLSGateway) rejectWrongName(ctx context.Context, port int, ns stri
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != http.StatusInternalServerError || g.calls.Load() != before || g.rejections.Load() == handshakes {
-		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v", resp.StatusCode, body, err)
+		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v, invalid certificates presented %d, requests received %d", resp.StatusCode, body, err, g.rejections.Load()-handshakes, g.calls.Load()-before)
 	}
 	fmt.Printf("rejected wrong Nexus server name: HTTP %d %q\n", resp.StatusCode, body)
 	return recordNexusHTTP(resp, body), nil
