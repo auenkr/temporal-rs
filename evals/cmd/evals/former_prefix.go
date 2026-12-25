@@ -1,67 +1,158 @@
 package main
 
 import (
- "context"
- "fmt"
- "time"
+	"context"
+	"fmt"
+	"time"
 
- commonpb "go.temporal.io/api/common/v1"
- replicationpb "go.temporal.io/api/replication/v1"
- wf "go.temporal.io/api/workflowservice/v1"
- "go.temporal.io/server/api/adminservice/v1"
- "google.golang.org/grpc/metadata"
- "google.golang.org/protobuf/proto"
- "google.golang.org/protobuf/types/known/durationpb"
+	commonpb "go.temporal.io/api/common/v1"
+	replicationpb "go.temporal.io/api/replication/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func formerPrefix(ctx context.Context,a,b *restoreCluster,name,mode string) error {
- r:=b.reverse
- switchOwner:=func(from,to *restoreCluster,v int64)error{
- _,err:=a.workflow.UpdateNamespace(ctx,&wf.UpdateNamespaceRequest{Namespace:name,ReplicationConfig:&replicationpb.NamespaceReplicationConfig{ActiveClusterName:to.name}});if err!=nil{return err}
- for _,peer:=range []*restoreCluster{a,b}{
- if err:=awaitRestore(ctx,"observed ownership",func(ctx context.Context)error{
- d,err:=peer.workflow.DescribeNamespace(ctx,&wf.DescribeNamespaceRequest{Namespace:name});if err!=nil{return err};if d.FailoverVersion!=v{return fmt.Errorf("version %d",d.FailoverVersion)};return nil
- });err!=nil{return err}
- }
- return checkFailoverRouting(ctx,name,from,to,v,nil)
- }
- d,err:=a.workflow.DescribeNamespace(ctx,&wf.DescribeNamespaceRequest{Namespace:name});if err!=nil{return err}
- cursor:=func(ctx context.Context)(int64,error){
- shard,err:=adminservice.NewAdminServiceClient(b.conn).GetShard(ctx,&adminservice.GetShardRequest{ShardId:1});if err!=nil{return 0,err}
- reader:=shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1];if len(reader.GetScopes())==0{return -1,nil};return reader.Scopes[0].GetRange().GetInclusiveMin().GetTaskId(),nil
- }
- if err:=awaitRestore(ctx,"durable reverse reader",func(ctx context.Context)error{n,err:=cursor(ctx);if err!=nil{return err};if n<0{return fmt.Errorf("absent reader")};return nil});err!=nil{return err}
- if err:=switchOwner(a,b,2);err!=nil{return err}
- start:=func(prefix string)(*commonpb.WorkflowExecution,error){
- req:=smokeStartRequest(name);req.WorkflowId=shardOnePrefixed(d.NamespaceInfo.Id,prefix);req.WorkflowExecutionTimeout=durationpb.New(10*time.Minute)
- res,err:=b.workflow.StartWorkflowExecution(ctx,req);if err!=nil{return nil,err};return &commonpb.WorkflowExecution{WorkflowId:req.WorkflowId,RunId:res.RunId},nil
- }
- exact:=func(ctx context.Context,run *commonpb.WorkflowExecution,count int)error{
- local:=metadata.AppendToOutgoingContext(ctx,"xdc-redirection","false")
- source,err:=fullLocalHistory(local,b.workflow,name,run);if err!=nil{return err}
- replica,err:=fullLocalHistory(local,a.workflow,name,run)
- fmt.Printf("prefix=%s run=%s source=%d replica=%d err=%v\n",mode,run.RunId,len(source.Events),len(replica.GetEvents()),err)
- if err!=nil{return err};if len(source.Events)!=count || !proto.Equal(source,replica){return fmt.Errorf("history mismatch %s",run.RunId)};return nil
- }
- marker,err:=start("marker-");if err!=nil{return err}
- if err:=awaitRestore(ctx,"marker prefix",func(ctx context.Context)error{return exact(ctx,marker,2)});err!=nil{return err}
- markerStart:=r.resetID.Load()
- r.gate.Store(mode=="absent")
- first,err:=start("gap-");if err!=nil{return err}
- if mode=="known"{if err:=awaitRestore(ctx,"known prefix",func(ctx context.Context)error{return exact(ctx,first,2)});err!=nil{return err};r.gate.Store(true)}
- for _,run:=range []*commonpb.WorkflowExecution{first,marker}{
- if _,err:=b.workflow.TerminateWorkflowExecution(ctx,&wf.TerminateWorkflowExecutionRequest{Namespace:name,WorkflowExecution:run,Reason:"replication takeover"});err!=nil{return err}
- }
- if err:=awaitRestore(ctx,"held reverse task",func(context.Context)error{if r.firstID.Load()<=markerStart{return fmt.Errorf("missing task")};return nil});err!=nil{return err}
- if err:=switchOwner(b,a,11);err!=nil{return err}
- n,err:=cursor(ctx);if err!=nil{return err}
- fmt.Printf("v11 release held=%d markerStart=%d persisted=%d wire=%d\n",r.firstID.Load(),markerStart,n,r.cursor.Load())
- if n<0 || n>r.firstID.Load() || r.cursor.Load()>r.firstID.Load(){return fmt.Errorf("unsafe pre-release cursor")}
- close(r.release)
- return awaitRestore(ctx,"both histories and marker checkpoint",func(ctx context.Context)error{
- n,err:=cursor(ctx);if err!=nil{return err}
- fmt.Printf("held=%d marker=%d persisted=%d wire=%d\n",r.firstID.Load(),r.resetID.Load(),n,r.cursor.Load())
- x,y:=exact(ctx,first,3),exact(ctx,marker,3);if x!=nil{return x};if y!=nil{return y}
- if r.resetID.Load()<=r.firstID.Load() || n<=r.resetID.Load() || r.cursor.Load()<=r.resetID.Load(){return fmt.Errorf("missing marker acknowledgement")};return nil
- })
+func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) error {
+	r := b.reverse
+	switchOwner := func(from, to *restoreCluster, v int64) error {
+		_, err := a.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: to.name}})
+		if err != nil {
+			return err
+		}
+		for _, peer := range []*restoreCluster{a, b} {
+			if err := awaitRestore(ctx, "observed ownership", func(ctx context.Context) error {
+				d, err := peer.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil {
+					return err
+				}
+				if d.FailoverVersion != v {
+					return fmt.Errorf("version %d", d.FailoverVersion)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return checkFailoverRouting(ctx, name, from, to, v, nil)
+	}
+	d, err := a.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+	if err != nil {
+		return err
+	}
+	cursor := func(ctx context.Context) (int64, error) {
+		shard, err := adminservice.NewAdminServiceClient(b.conn).GetShard(ctx, &adminservice.GetShardRequest{ShardId: 1})
+		if err != nil {
+			return 0, err
+		}
+		reader := shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1]
+		if len(reader.GetScopes()) == 0 {
+			return -1, nil
+		}
+		return reader.Scopes[0].GetRange().GetInclusiveMin().GetTaskId(), nil
+	}
+	if err := awaitRestore(ctx, "durable reverse reader", func(ctx context.Context) error {
+		n, err := cursor(ctx)
+		if err != nil {
+			return err
+		}
+		if n < 0 {
+			return fmt.Errorf("absent reader")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := switchOwner(a, b, 2); err != nil {
+		return err
+	}
+	start := func(prefix string) (*commonpb.WorkflowExecution, error) {
+		req := smokeStartRequest(name)
+		req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, prefix)
+		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
+		res, err := b.workflow.StartWorkflowExecution(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
+	}
+	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		source, err := fullLocalHistory(local, b.workflow, name, run)
+		if err != nil {
+			return err
+		}
+		replica, err := fullLocalHistory(local, a.workflow, name, run)
+		fmt.Printf("prefix=%s run=%s source=%d replica=%d err=%v\n", mode, run.RunId, len(source.Events), len(replica.GetEvents()), err)
+		if err != nil {
+			return err
+		}
+		if len(source.Events) != count || !proto.Equal(source, replica) {
+			return fmt.Errorf("history mismatch %s", run.RunId)
+		}
+		return nil
+	}
+	marker, err := start("marker-")
+	if err != nil {
+		return err
+	}
+	if err := awaitRestore(ctx, "marker prefix", func(ctx context.Context) error { return exact(ctx, marker, 2) }); err != nil {
+		return err
+	}
+	markerStart := r.resetID.Load()
+	r.gate.Store(mode == "absent")
+	first, err := start("gap-")
+	if err != nil {
+		return err
+	}
+	if mode == "known" {
+		if err := awaitRestore(ctx, "known prefix", func(ctx context.Context) error { return exact(ctx, first, 2) }); err != nil {
+			return err
+		}
+		r.gate.Store(true)
+	}
+	for _, run := range []*commonpb.WorkflowExecution{first, marker} {
+		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {
+			return err
+		}
+	}
+	if err := awaitRestore(ctx, "held reverse task", func(context.Context) error {
+		if r.firstID.Load() <= markerStart {
+			return fmt.Errorf("missing task")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := switchOwner(b, a, 11); err != nil {
+		return err
+	}
+	n, err := cursor(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("v11 release held=%d markerStart=%d persisted=%d wire=%d\n", r.firstID.Load(), markerStart, n, r.cursor.Load())
+	if n < 0 || n > r.firstID.Load() || r.cursor.Load() > r.firstID.Load() {
+		return fmt.Errorf("unsafe pre-release cursor")
+	}
+	close(r.release)
+	return awaitRestore(ctx, "both histories and marker checkpoint", func(ctx context.Context) error {
+		n, err := cursor(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("held=%d marker=%d persisted=%d wire=%d\n", r.firstID.Load(), r.resetID.Load(), n, r.cursor.Load())
+		x, y := exact(ctx, first, 3), exact(ctx, marker, 3)
+		if x != nil {
+			return x
+		}
+		if y != nil {
+			return y
+		}
+		if r.resetID.Load() <= r.firstID.Load() || n <= r.resetID.Load() || r.cursor.Load() <= r.resetID.Load() {
+			return fmt.Errorf("missing marker acknowledgement")
+		}
+		return nil
+	})
 }
