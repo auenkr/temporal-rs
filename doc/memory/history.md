@@ -1302,3 +1302,35 @@ old-to-new NamespaceNotActive rejection for this namespace is retried, with
 the original request ID and deadline. Timeout links have ID validation only.
 State-based tasks, missing predecessors, resets and competing linked branches
 remain outside this path.
+
+### HistoryV2 reset replication
+
+The sender includes BaseExecutionInfo on the reset suffix and later batches.
+Do not merge these tasks into the base close as a continuation. The incoming
+events start after a shared ancestor, not at event one. A running base must
+first receive its replicated termination. The passive side then checks that
+the closed base is still current, matches the version history through the
+ancestor, and forks its local branch at the next event ID. The current-row
+write compares the base ID and last write version.
+
+Replay shares the active reset prefix reader, legacy namespace resolution and
+task refresh. It uses the replication event time and restarts expiration tasks.
+Apply the incoming suffix passively. Generating another reset failure or
+reapplying inputs locally would duplicate events. Once the branch exists,
+validate its base identity and use ordinary contiguous delivery and replay.
+
+The reset-* global_restore cases run with event-based replication, equal shard
+counts and Go namespace Workers. They compare both complete histories through
+local reads with redirection disabled, check the standby's branch ancestry and
+current run, and require stream acknowledgement before duplicate RPC delivery.
+Promotion terminates the reset run by workflow ID and checks the result by run
+ID. Run 51705359720 exercised completed and running bases in the Go control,
+both Go-to-Rust directions, Rust-to-Go and Rust-to-Rust. The expanded probe
+also forks before workflow task start and checks that a later signal survives
+two duplicate deliveries of the initial reset suffix.
+
+Limits include an absent or non-current base, a close that has not arrived,
+missing ancestor backfill, competing reset branches, split synthetic starts,
+a bundled successor on the first reset batch, and state-based replication.
+These paths must fail before acknowledgement. The fixture uses Go service
+RPCs in the existing interoperability harness and adds no Rust SDK clients.
