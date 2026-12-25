@@ -928,3 +928,10 @@ an unacknowledged start from the History database, concurrent dispatchers,
 closure before acknowledgement, failed workflows or backfills. The
 snapshot stores the pending request on disk. Normal builds retain the
 paused migration and callback guards and ignore the fixture metadata.
+
+Actions 51798212649 passed all eight scheduler_chain combinations at
+2418e9b2, with four native Go controls and four Rust SDK starts. All 24
+closure, restart and takeover checks retained the original result. Default
+CI 51797342479 passed both jobs with 352 scenario pass lines at 43fbafbf.
+The subsequent change at 2418e9b2 only shortens the root borrow in the
+feature-gated import so the opt-in build can look up the invoker mutably.
