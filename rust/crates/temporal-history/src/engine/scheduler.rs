@@ -208,13 +208,18 @@ impl WorkflowApi {
             .await
             .map_err(|err| Error::unavailable(err.to_string()))?;
         if let Some(path) = std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY") {
-            eprintln!("scheduler held reply {} {} {}",result.request_id,result.workflow_id,result.run_id);
+            eprintln!(
+                "scheduler held reply {} {} {}",
+                result.request_id, result.workflow_id, result.run_id
+            );
             let path = std::path::Path::new(&path);
             tokio::time::timeout(std::time::Duration::from_secs(45), async {
                 while !path.exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-            }).await.map_err(|_| Error::unavailable("scheduler acknowledgment barrier timed out"))?;
+            })
+            .await
+            .map_err(|_| Error::unavailable("scheduler acknowledgment barrier timed out"))?;
         }
         if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
             eprintln!(
