@@ -145,6 +145,20 @@ pub async fn start_with_retry(
     identity: &str,
     stop: &CancellationToken,
 ) {
+    start_queue(frontend,namespace,identity,stop,start_request).await;
+}
+
+pub(crate) fn history_request(namespace:&str,identity:&str)->StartWorkflowExecutionRequest {
+    let mut request=start_request(namespace,identity);
+    request.workflow_id=history::WORKFLOW_ID.into();
+    request.workflow_type=Some(WorkflowType{name:history::WORKFLOW_TYPE.into()});
+    request.task_queue.as_mut().unwrap().name=history::TASK_QUEUE.into();
+    request.workflow_run_timeout=Some(Default::default());
+    request
+}
+
+type StartRequest=fn(&str,&str)->StartWorkflowExecutionRequest;
+pub(crate) async fn start_queue(frontend:&dyn WorkflowService,namespace:&str,identity:&str,stop:&CancellationToken,make:StartRequest){
     let policy = Exponential::new(Duration::SECOND)
         .maximum(Duration::MINUTE)
         .expiration(Duration::ZERO);
@@ -152,7 +166,7 @@ pub async fn start_with_retry(
         policy,
         |_: &ServiceError| true,
         None,
-        || start(frontend, namespace, identity),
+        || start(frontend, make(namespace,identity)),
     );
     tokio::select! {
         biased;
@@ -163,10 +177,10 @@ pub async fn start_with_retry(
 
 async fn start(
     frontend: &dyn WorkflowService,
-    namespace: &str,
-    identity: &str,
+    start:StartWorkflowExecutionRequest,
 ) -> Result<(), ServiceError> {
-    let mut request = Request::new(start_request(namespace, identity));
+    let workflow_type=start.workflow_type.as_ref().map(|t|t.name.clone()).unwrap_or_default();
+    let mut request = Request::new(start);
     request.set_timeout(START_TIMEOUT.to_std());
     let response = tokio::time::timeout(
         START_TIMEOUT.to_std(),
@@ -176,7 +190,7 @@ async fn start(
     let error = match response {
         Ok(Ok(_)) => {
             tracing::info!(
-                workflow_type = WORKFLOW_TYPE,
+                %workflow_type,
                 "workflow successfully started"
             );
             return Ok(());
@@ -187,7 +201,7 @@ async fn start(
     if matches!(error.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(_)) {
         return Ok(());
     }
-    tracing::error!(workflow_type = WORKFLOW_TYPE, %error, "error starting workflow");
+    tracing::error!(%workflow_type, %error, "error starting workflow");
     Err(error)
 }
 

@@ -1,5 +1,5 @@
-//! History branch scavenging with retention verification disabled. No server startup
-//! path registers this queue. Only explicit missing-state responses permit deletion.
+//! History branch scavenging with retention verification disabled. Server startup is eval-only.
+//! Only explicit missing-state responses permit deletion.
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -8,6 +8,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use temporal_common::{
     error::{ErrorKind, ServiceError},
+    quotas::{DynamicRateLimiter, RateLimiter},
     shard::workflow_shard,
     timestamp::from_proto_timestamp,
 };
@@ -58,7 +59,7 @@ pub trait Branches: Send + Sync {
 }
 
 /// Persistence and History bindings for an explicitly supplied inventory.
-/// No global worker constructs this adapter.
+/// The global eval worker uses a separate inventory database.
 pub struct PersistentBranches {
     pub executions: ExecutionManager,
     pub history: Arc<dyn HistoryService>,
@@ -126,10 +127,20 @@ pub fn register_activities(
     shards: std::num::NonZeroU32,
     min_age: std::time::Duration,
 ) {
+    register_limited(registry,branches,shards,min_age,||100);
+}
+
+pub(crate) fn register_limited(
+    registry: &mut Registry,
+    branches: Arc<dyn Branches>,
+    shards: std::num::NonZeroU32,
+    min_age: std::time::Duration,
+    qps:impl Fn()->i64+Send+Sync+'static,
+) {
     let shards = i32::try_from(shards.get()).expect("history shard count fits i32");
     let min_age = chrono::Duration::from_std(min_age).expect("valid history minimum age");
     registry.activity(ACTIVITY, move |context, _| {
-        scan(context, branches.clone(), shards, min_age)
+        scan(context, branches.clone(), shards, min_age,qps())
     });
 }
 
@@ -138,7 +149,14 @@ async fn scan(
     branches: Arc<dyn Branches>,
     shards: i32,
     min_age: chrono::Duration,
+    qps:i64,
 ) -> Result<Option<Payloads>, Error> {
+    if qps<=0 {
+        return Err(Error::application("scanner persistence QPS must be positive","InvalidArgument",true));
+    }
+    // Go snapshots PersistenceMaxQPS once per activity and spends one token
+    // before filtering each row, including young and malformed branches.
+    let limiter=DynamicRateLimiter::outgoing(move ||qps as f64);
     let mut progress: Progress =
         value::from_json(value::first(context.info.heartbeat_details.as_ref())).unwrap_or_default();
     // Go publishes the cursor on fetch. If fewer records finished than
@@ -175,6 +193,10 @@ async fn scan(
         // the next one. Go retries consume these same counters and cursor.
         let checkpoint = value::single(value::json(&progress));
         for branch in page.branches {
+            tokio::select! {
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                result=limiter.wait_n(1,None)=>result.map_err(|e|Error::application(e.to_string(),"ScannerRateLimit",false))?,
+            }
             context.heartbeat(Some(checkpoint.clone()));
             if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref()))
                 < min_age
