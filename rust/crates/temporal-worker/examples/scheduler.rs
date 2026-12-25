@@ -137,7 +137,12 @@ async fn main() -> anyhow::Result<()> {
     );
     register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
 
-    if env::args().nth(1).as_deref() == Some("--replay") {
+    let replaying=env::args().nth(1).as_deref()==Some("--replay");
+    let controller=env::var("TASK_QUEUE").as_deref()==Ok("eval-controller");
+    if controller || replaying {
+        temporal_worker::deployment::workflow::controller::register_isolated(&mut registry);
+    }
+    if replaying {
         let mut history = Vec::new();
         std::io::stdin().read_to_end(&mut history)?;
         let history = History::decode(&history[..])?;

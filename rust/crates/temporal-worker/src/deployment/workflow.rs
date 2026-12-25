@@ -3,6 +3,7 @@
 
 mod activities;
 mod creation;
+pub mod controller;
 mod parent;
 pub(crate) mod propagation;
 pub use propagation::register_matching;
