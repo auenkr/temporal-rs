@@ -85,15 +85,16 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
-      - name: Compare the DLQ calls of History, and purge and merge with workers that replace each other
+      - name: Compare the DLQ calls of History and Frontend, and purge and merge with workers that replace each other
         working-directory: evals
         env:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
             "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
             "$PWD/cmd/evals/dlq_history_test.go" "$PWD/worker/testdata/dlq_history_test.go" \
+            "$PWD/cmd/evals/dlq_jobs_test.go" "$PWD/worker/testdata/dlq_jobs_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQHistory$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-history.log"
           grep -F -- '--- PASS: TestDLQHistory (' "$RUNNER_TEMP/dlq-history.log"
@@ -102,6 +103,8 @@ jobs:
             for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go; do
               grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
             done
+            DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQJobs$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-jobs.log"
+            grep -F -- '--- PASS: TestDLQJobs (' "$RUNNER_TEMP/dlq-jobs.log"
           done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
