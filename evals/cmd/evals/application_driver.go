@@ -79,13 +79,15 @@ func runRustDriver(ctx context.Context, namespace string, result *report.Result,
 		return err
 	}
 	v := evidence.Visibility
- if v.ListCalls+v.CountCalls != v.Calls || v.ListThrottles+v.CountThrottles != v.Throttles || v.Polls < iterations || len(v.Probes) != 3 {
- return fmt.Errorf("inconsistent visibility accounting: %+v",v)
- }
- for _, probe := range v.Probes {
- if len(probe.Outcomes) != 20 || probe.ElapsedUS <= 0 {return fmt.Errorf("incomplete visibility probe: %+v",probe)}
- }
- if evidence.Visibility.Calls < 3*iterations || evidence.Visibility.RPCUS <= 0 || evidence.Identity != fmt.Sprintf("rust-client-%d@%s", driver.Process.Pid, namespace) || evidence.Worker != fmt.Sprintf("rust-sdk-%d@%s", worker.Process.Pid, namespace) || iterations < 1 || evidence.Runs != 7*iterations || evidence.Signals != 2*iterations || evidence.Workflows < evidence.Runs || evidence.Activities != 4*iterations {
+	if v.ListCalls+v.CountCalls != v.Calls || v.ListThrottles+v.CountThrottles != v.Throttles || v.Polls < iterations || len(v.Probes) != 3 {
+		return fmt.Errorf("inconsistent visibility accounting: %+v", v)
+	}
+	for _, probe := range v.Probes {
+		if len(probe.Outcomes) != 20 || probe.ElapsedUS <= 0 {
+			return fmt.Errorf("incomplete visibility probe: %+v", probe)
+		}
+	}
+	if evidence.Visibility.Calls < 3*iterations || evidence.Visibility.RPCUS <= 0 || evidence.Identity != fmt.Sprintf("rust-client-%d@%s", driver.Process.Pid, namespace) || evidence.Worker != fmt.Sprintf("rust-sdk-%d@%s", worker.Process.Pid, namespace) || iterations < 1 || evidence.Runs != 7*iterations || evidence.Signals != 2*iterations || evidence.Workflows < evidence.Runs || evidence.Activities != 4*iterations {
 		return fmt.Errorf("invalid Rust SDK evidence: %+v", evidence)
 	}
 	result.Driver = &report.ApplicationDriver{Visibility: evidence.Visibility, PID: driver.Process.Pid, Executable: path, Identity: evidence.Identity, Runs: evidence.Runs, Signals: evidence.Signals}
