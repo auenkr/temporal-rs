@@ -1,6 +1,7 @@
 //! Incoming Nexus HTTP calls have their own protocol and failure envelope.
 //! Decode each path component only after splitting, so escaped slashes stay in IDs.
 mod forward;
+pub(super) use forward::TlsPool;
 mod response;
 use super::*;
 use response::dispatch_response;
@@ -75,6 +76,7 @@ fn decode(value: &str) -> Result<String> {
 }
 
 struct Call<'a> {
+    certificate: Option<&'a ClientCertificate>,
     gateway: &'a Gateway,
     method: &'a Method,
     uri: &'a Uri,
@@ -83,6 +85,7 @@ struct Call<'a> {
 }
 
 pub(super) async fn handle(
+    certificate: Option<&ClientCertificate>,
     gateway: &Gateway,
     method: &Method,
     uri: &Uri,
@@ -90,6 +93,7 @@ pub(super) async fn handle(
     body: &Bytes,
 ) -> Option<Response> {
     let call = Call {
+        certificate,
         gateway,
         method,
         uri,
@@ -144,6 +148,7 @@ impl Call<'_> {
                 ns,
                 endpoint,
                 MetadataMap::from_headers(self.headers.clone()),
+                self.certificate.map(|c| c.0.as_ref()),
             )
             .await
             .map_err(rpc_error)

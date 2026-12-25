@@ -320,6 +320,16 @@ pub struct ServerSide {
 }
 
 impl ServerSide {
+    /// Share certificate resolvers and SNI policies, leaving gRPC ALPN unchanged.
+    pub fn for_http(mut self) -> Self {
+        let configure = |config: &mut Arc<ServerConfig>| {
+            Arc::make_mut(config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        };
+        configure(&mut self.config);
+        for (_, config) in Arc::make_mut(&mut self.hosts).values_mut() { configure(config); }
+        self
+    }
+
     /// For servers that do not distinguish host names.
     pub fn config(&self) -> Arc<ServerConfig> {
         self.config.clone()
