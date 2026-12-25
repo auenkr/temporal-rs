@@ -253,29 +253,16 @@ fn register(
                     Ok(()) => PARENT_CLOSE_POLICY_PROCESSOR_SUCCESS
                         .with(&metrics)
                         .record(1),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
-                        ) => {}
-                    Err(e) if matches!(e.kind(), ErrorKind::NamespaceNotActive(_)) => {
-                        let ErrorKind::NamespaceNotActive(info) = e.kind() else {
-                            unreachable!()
-                        };
-                        if forwarding.is_none() {
+                    Err(e) => match e.kind() {
+                        ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_) => {}
+                        ErrorKind::NamespaceNotActive(info) if forwarding.is_some() => {
+                            remote.entry(info.active_cluster.clone()).or_default().push(detail);
+                        }
+                        _ => {
+                            PARENT_CLOSE_POLICY_PROCESSOR_FAILURES.with(&metrics).record(1);
                             return Err(crate::service_error(&e));
                         }
-                        remote
-                            .entry(info.active_cluster.clone())
-                            .or_default()
-                            .push(detail);
-                    }
-                    Err(e) => {
-                        PARENT_CLOSE_POLICY_PROCESSOR_FAILURES
-                            .with(&metrics)
-                            .record(1);
-                        return Err(crate::service_error(&e));
-                    }
+                    },
                 }
             }
             if let Some(forwarding) = forwarding {
