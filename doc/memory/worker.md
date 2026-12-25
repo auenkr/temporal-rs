@@ -557,3 +557,6 @@ across 2,456 list/count calls with 698 surfaced throttles. Poll sleeps
 accounted for about 87% of elapsed visibility time in this run. No quota
 or service endpoint changed. The five scenarios exclude restart and
 system queue ownership tests, which remain separate CI gates.
+
+Full CI 51794744229 also passed on fe38e3d0, including the production
+rejection gate and isolated Rust Worker against all eight Go Worker controls.
