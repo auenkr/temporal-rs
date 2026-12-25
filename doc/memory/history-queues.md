@@ -184,8 +184,8 @@ Other differences from Go:
 - If the answer to a speculative task fails, Go also clears the sticky queue in the
   database. Rust only drops the run from the cache.
 - Updates return no link.
-- GetWorkflowExecutionHistory does not append the events of a transient or
-  speculative workflow task, as Go does.
+- GetWorkflowExecutionHistory appends the events of a transient or speculative workflow
+  task to the last page, as Go does, but not for the CLI and the UI.
 
 DeleteWorkflowExecution is ported with the executors. A running workflow is
 terminated and its close task deletes it. A closed one gets a DeleteExecution

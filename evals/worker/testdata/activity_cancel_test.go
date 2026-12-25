@@ -795,6 +795,12 @@ func TestActivityCancel(t *testing.T) {
 				r := started[test.name]
 				r.t = t
 				test.after(r)
+				// The queue state is saved only now and then, so the next service, in Go too, may run the
+				// outbound task once more.
+				r.mu.Lock()
+				t.Logf("%d commands", len(r.commands))
+				r.commands = slices.Compact(r.commands)
+				r.mu.Unlock()
 				got := r.result()
 				if len(r.commands) != 1 || strings.Contains(got, "known: false") {
 					t.Errorf("commands: %q", r.commands)
@@ -816,6 +822,9 @@ func TestActivityCancel(t *testing.T) {
 		before(t)
 		after(t)
 	})
+	before(t)
+	must(t, c.SwapHistory(ctx, cluster.Go))
+	t.Run("swap-go-go", after)
 	before(t)
 	must(t, c.SwapHistory(ctx, cluster.Rust))
 	t.Run("swap-go-rust", after)
