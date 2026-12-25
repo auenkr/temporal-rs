@@ -539,7 +539,11 @@ func (c *Cluster) ReplaceHeldHistory(ctx context.Context, impl, request, workflo
 				continue
 			}
 			reason := strings.ToLower(line)
-			if !strings.Contains(reason, "shard is owned by:") && !strings.Contains(reason, "ownership") && !strings.Contains(reason, "range id") && !strings.Contains(reason, "rangeid") && !strings.Contains(reason, "shard is closed") {
+			// Go can unload the old shard while UpdateWorkflowExecution is
+			// acquiring its persistence lock. Accept that specific write failure
+			// only, never a generic cancellation of the dispatcher.
+			canceledLock := strings.Contains(reason, "failed to lock shard with id:") && strings.HasSuffix(reason, ". error: context canceled")
+			if !canceledLock && !strings.Contains(reason, "shard is owned by:") && !strings.Contains(reason, "ownership") && !strings.Contains(reason, "range id") && !strings.Contains(reason, "rangeid") && !strings.Contains(reason, "shard is closed") {
 				return fmt.Errorf("unexpected stale rejection %s", line)
 			}
 			if err := verify(); err != nil {
