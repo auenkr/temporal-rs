@@ -116,8 +116,9 @@ impl Receiver {
                         "replicated workflow belongs to another shard",
                     ));
                 }
-                api.apply_stream_history(remote, admin.as_ref(), history)
-                    .await?;
+                tracing::debug!(task_id = task.source_task_id, "applying stream history");
+                Box::pin(api.apply_stream_history(remote, admin.as_ref(), history)).await?;
+                tracing::debug!(task_id = task.source_task_id, "applied stream history");
             }
             // Do not advertise a watermark until every write in its batch has committed.
             if let Some(state) = ack {

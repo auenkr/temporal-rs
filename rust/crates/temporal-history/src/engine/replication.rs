@@ -103,7 +103,7 @@ impl WorkflowApi {
         source: &str,
         task: HistoryTaskAttributes,
     ) -> Result<()> {
-        self.apply_history_delivery(source, false, task).await
+        Box::pin(self.apply_history_delivery(source, false, task)).await
     }
 
     async fn apply_history_delivery(
@@ -721,16 +721,15 @@ impl WorkflowApi {
             Some(next) => Write::ContinueAsNew(Box::new(next)),
             None => write,
         };
-        lease
-            .persist(
-                shard.as_ref(),
-                write,
-                TransactionPolicy::Passive,
-                None,
-                WriteEffects::default(),
-            )
-            .await?
-            .release()
+        Box::pin(lease.persist(
+            shard.as_ref(),
+            write,
+            TransactionPolicy::Passive,
+            None,
+            WriteEffects::default(),
+        ))
+        .await?
+        .release()
     }
 }
 
