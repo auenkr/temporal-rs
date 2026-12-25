@@ -48,6 +48,11 @@ fn link_continuation(request: &mut UpdateWorkflowExecutionRequest<Task>) -> Resu
     let Some(snapshot) = request.new_workflow_snapshot.as_mut() else {
         return Ok(());
     };
+    // Reset is a fork, not a successor starting at event one. The passive
+    // cluster must see the old close and the independent reset suffix.
+    if snapshot.execution_info.base_execution_info.is_some() {
+        return Ok(());
+    }
     let Some(tasks) = snapshot.tasks.get_mut(&Category::REPLICATION) else {
         return Ok(());
     };

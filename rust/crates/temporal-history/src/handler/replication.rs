@@ -404,7 +404,6 @@ impl Sender {
                 None
             },
             events_batches: batches,
-            ..Default::default()
         };
         Ok(Some(ReplicationTask {
             task_type: ReplicationTaskType::HistoryV2Task as i32,
