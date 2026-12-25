@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -27,6 +28,8 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	release chan struct{}
+	checks []func()error
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -91,9 +94,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		defer cancel()
 		for {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil || up.Send(req) != nil {
+			if down.RecvMsg(req) != nil {
 				return
 			}
+			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"),"") == "1" {
+				state:=req.GetSyncReplicationState()
+				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n",state.GetInclusiveLowWatermark(),state.GetHighPriorityState().GetInclusiveLowWatermark(),state.GetLowPriorityState().GetInclusiveLowWatermark())
+			}
+			if up.Send(req) != nil {return}
 		}
 	}()
 	for {
@@ -101,7 +109,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err != nil {
 			return err
 		}
-		if batch := resp.GetMessages(); batch != nil {
+		if batch := resp.GetMessages(); batch != nil && r.release != nil {
+			for _, task := range batch.ReplicationTasks {
+				a:=task.GetHistoryTaskAttributes()
+				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n",md.Get("temporal-server-shard-id"),a.GetNamespaceId(),a.GetWorkflowId(),a.GetRunId(),task.SourceTaskId,batch.ExclusiveHighWatermark,batch.Priority)
+				if strings.HasPrefix(a.GetWorkflowId(),"gap-") && os.Getenv("GAP_ORDER")=="immediate" {
+					select {case <-r.release: case <-ctx.Done():return ctx.Err()}
+				}
+			}
+		} else if batch != nil {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()

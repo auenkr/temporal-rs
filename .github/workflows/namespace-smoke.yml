@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["gap-go","gap-receiver","gap-sender","gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["immediate-gap-go","immediate-gap-sender-rust","catchup-gap-go","catchup-gap-sender-rust","immediate-gap-receiver","immediate-gap-sender","catchup-gap-receiver","catchup-gap-sender"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -182,6 +182,10 @@ jobs:
           if [[ "$RESTORE_RUST_PEERS" == reset-* ]]; then
             export HISTORY_RESET=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#reset-}"
+          fi
+          if [[ "$RESTORE_RUST_PEERS" == immediate-* || "$RESTORE_RUST_PEERS" == catchup-* ]]; then
+            export GAP_ORDER="${RESTORE_RUST_PEERS%%-*}"
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#*-}"
           fi
           if [[ "$RESTORE_RUST_PEERS" == gap-* ]]; then
             export HISTORY_BACKFILL=true
