@@ -1,0 +1,146 @@
+//! The scanner of task queues for `evals/worker/testdata/scanner_test.go`, in a namespace of its own:
+//! a worker, with `--start` only the start of the workflow, or with `--replay` the replay of a history
+//! on the standard input.
+
+use std::{env, io::Read, sync::Arc};
+
+use anyhow::ensure;
+use prost::Message;
+use temporal_common::metrics::{Capture, RecordedValue};
+use temporal_config::Sql;
+use temporal_dynamicconfig::{Collection, MemoryClient};
+use temporal_persistence::{
+    manager::{Calls, RetryPolicy, TaskManager},
+    sql::factory::SqlFactory,
+    store::DataStoreFactory,
+};
+use temporal_proto::temporal::api::{
+    common::v1::WorkflowExecution,
+    history::v1::History,
+    workflowservice::v1::{
+        StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
+        workflow_service_server::WorkflowService,
+    },
+};
+use temporal_rpc::client::{Connection, Options, Target};
+use temporal_worker::scanner::{
+    activity_caller, register_workflow, start_with_retry, taskqueue::register_activity,
+    worker_config,
+};
+use temporal_workflow::{Registry, replay, worker};
+use temporalio_client::{ConnectionOptions, Url};
+use tokio_util::sync::CancellationToken;
+use tonic::{Request, Response, Status};
+
+/// The public client of the official SDK, which has its own types for the same messages.
+struct PublicClient(temporalio_client::Connection);
+
+fn convert<T: Message + Default>(message: &impl Message) -> Result<T, Status> {
+    T::decode(&message.encode_to_vec()[..]).map_err(|e| Status::internal(e.to_string()))
+}
+
+#[tonic::async_trait]
+impl WorkflowService for PublicClient {
+    async fn start_workflow_execution(
+        &self,
+        request: Request<StartWorkflowExecutionRequest>,
+    ) -> Result<Response<StartWorkflowExecutionResponse>, Status> {
+        let request = Request::new(convert(request.get_ref())?);
+        let mut service = self.0.workflow_service();
+        let response = service.start_workflow_execution(request).await?;
+        Ok(Response::new(convert(response.get_ref())?))
+    }
+}
+
+async fn tasks() -> anyhow::Result<TaskManager> {
+    let config = Sql {
+        plugin_name: "postgres12".into(),
+        user: env::var("SQL_USER")?,
+        password: env::var("SQL_PASSWORD")?,
+        database_name: env::var("DBNAME")?,
+        connect_addr: format!("{}:{}", env::var("SQL_HOST")?, env::var("SQL_PORT")?),
+        connect_protocol: "tcp".into(),
+        max_conns: 40,
+        max_idle_conns: 40,
+        ..Sql::default()
+    };
+    let factory = SqlFactory::new(&config, "active").await?;
+    let calls = Calls::new(RetryPolicy::default(), None);
+    Ok(TaskManager::new(factory.new_task_store()?, calls))
+}
+
+/// Prints the results of each scan, which the eval waits for.
+async fn print_stats(metrics: Arc<Capture>) {
+    let mut printed = 0;
+    loop {
+        let scans = metrics.named("stopped").len();
+        if scans > printed {
+            printed = scans;
+            let last = |name| match metrics.named(name).last().map(|r| r.value.clone()) {
+                Some(RecordedValue::Gauge(value)) => value,
+                _ => -1.0,
+            };
+            println!(
+                "scan stopped: {} tasks and {} task queues deleted",
+                last("task_deleted"),
+                last("taskqueue_deleted")
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let namespace = env::var("TEMPORAL_NAMESPACE")?;
+    ensure!(
+        namespace.starts_with("evals-"),
+        "this deletes task queues, and is only for the databases of evals"
+    );
+    let mut registry = Registry::new();
+    register_workflow(&mut registry);
+    let mode = env::args().nth(1);
+
+    if mode.as_deref() == Some("--replay") {
+        let mut history = Vec::new();
+        std::io::stdin().read_to_end(&mut history)?;
+        let history = History::decode(&history[..])?;
+        let execution = WorkflowExecution {
+            workflow_id: "replay".to_owned(),
+            run_id: "replay".to_owned(),
+        };
+        replay(Arc::new(registry), &namespace, execution, history).await?;
+        return Ok(());
+    }
+
+    let address = env::var("TEMPORAL_ADDRESS")?;
+    let identity = env::var("TEMPORAL_IDENTITY")?;
+    let stop = CancellationToken::new();
+    if mode.as_deref() == Some("--start") {
+        let url = Url::parse(&format!("http://{address}"))?;
+        let connection = temporalio_client::Connection::connect(ConnectionOptions::new(url).build());
+        let frontend = PublicClient(connection.await?);
+        start_with_retry(&frontend, &namespace, &identity, &stop).await;
+        return Ok(());
+    }
+
+    let metrics = Arc::new(Capture::default());
+    register_activity(&mut registry, tasks().await?, metrics.handler());
+    registry.run_activities_as(activity_caller());
+    tokio::spawn(print_stats(metrics));
+    let stopped = stop.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stopped.cancel();
+        }
+    });
+    let connection = Connection::new(Target::Host(address), Options::default());
+    let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
+    let config = worker_config(
+        &namespace,
+        &identity,
+        &Collection::new(MemoryClient::new()),
+    );
+    worker::run(frontend, config, Arc::new(registry), stop).await?;
+    Ok(())
+}

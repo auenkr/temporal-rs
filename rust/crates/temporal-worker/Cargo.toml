@@ -29,7 +29,7 @@ temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-membership = { path = "../temporal-membership" }
 temporal-namespace = { path = "../temporal-namespace" }
-temporal-persistence = { path = "../temporal-persistence", optional = true }
+temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto.workspace = true
 temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
@@ -43,7 +43,7 @@ tonic.workspace = true
 
 [dev-dependencies]
 flate2 = "1"
-temporal-persistence = { path = "../temporal-persistence" }
+temporal-config = { path = "../temporal-config" }
 temporal-rpc = { path = "../temporal-rpc" }
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -51,7 +51,7 @@ tokio = { workspace = true, features = ["test-util"] }
 workspace = true
 
 [features]
-sdk = ["dep:temporal-persistence", "dep:anyhow", "dep:temporalio-sdk", "dep:temporalio-workflow", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
+sdk = ["dep:anyhow", "dep:temporalio-sdk", "dep:temporalio-workflow", "dep:temporalio-sdk-core", "dep:temporalio-client", "dep:temporalio-common", "dep:temporalio-macros", "dep:temporalio-protos", "tokio/signal"]
 
 [[example]]
 name = "drainage"
@@ -63,4 +63,8 @@ required-features = ["sdk"]
 
 [[example]]
 name = "official_sdk"
+required-features = ["sdk"]
+
+[[example]]
+name = "scanner"
 required-features = ["sdk"]

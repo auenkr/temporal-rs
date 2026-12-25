@@ -1,0 +1,99 @@
+# The scanner deletes task queues, so it has a database that nothing else uses.
+name: Task queue scanner
+
+on:
+  push:
+    branches: [main, "worker/**", "t3/claude-m9-**"]
+    paths:
+      - .github/workflows/scanner.yml
+      - evals/config/scanner.yaml
+      - evals/worker/testdata/scanner*
+      - go
+      - rust/Cargo.lock
+      - rust/crates/temporal-persistence/**
+      - rust/crates/temporal-worker/Cargo.toml
+      - rust/crates/temporal-worker/examples/scanner.rs
+      - rust/crates/temporal-worker/src/scanner.rs
+      - rust/crates/temporal-worker/src/scanner/**
+      - rust/crates/temporal-workflow/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scanner-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  scanner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      DBNAME: temporal_scanner_eval
+      VISIBILITY_DBNAME: temporal_scanner_eval_visibility
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Test the Rust scanner and build its worker
+        working-directory: rust
+        run: |
+          set -o pipefail
+          rustup toolchain install --no-self-update
+          cargo test -p temporal-worker --locked --lib scanner:: | tee "$RUNNER_TEMP/unit.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/unit.log"
+          cargo build -p temporal-worker --locked --features sdk --example scanner
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go cluster and install its schema
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Scan, start, cancel and hand over with Go and Rust workers
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_test.go" "$PWD/worker/testdata/scanner_test.go" \
+            "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
+            "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/scanner.json" -v -count=1 -timeout 30m -run '^TestTaskQueueScanner$' ./cmd/evals | tee "$RUNNER_TEMP/scanner.log"
+          for name in scan start cancel handoff-go-rust handoff-rust-go; do
+            grep -F -- "--- PASS: TestTaskQueueScanner/$name (" "$RUNNER_TEMP/scanner.log"
+          done

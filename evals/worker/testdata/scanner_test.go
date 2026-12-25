@@ -1,0 +1,529 @@
+// Overlaid into the eval command to reuse its server configuration.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"os/exec"
+	"reflect"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/sql"
+	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
+	"go.temporal.io/server/common/resolver"
+	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/service/worker/scanner"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	scannerID       = "temporal-sys-tq-scanner"
+	scannerWorkflow = "temporal-sys-tq-scanner-workflow"
+	scannerQueue    = "temporal-sys-tq-scanner-taskqueue-0"
+	scanStopped     = "scan stopped: "
+	// The tasks that the test holds locks on.
+	lockedTasks = 900_000
+)
+
+// scannerQueueFixture is a task queue, and what a scan must leave of it.
+type scannerQueueFixture struct {
+	name string
+	// Hours since the last update.
+	idle int
+	// Hours until each task expires, 0 for never.
+	expiries []int
+	firstID  int64
+	subqueue int
+	assigned bool
+	want     scannerQueueState
+}
+
+type scannerQueueState struct {
+	Exists  bool
+	RangeID int64
+	Tasks   []int64
+}
+
+func hours(n, count int) []int {
+	out := make([]int, count)
+	for i := range out {
+		out[i] = n
+	}
+	return out
+}
+
+func scannerFixtures() []scannerQueueFixture {
+	kept := func(ids ...int64) scannerQueueState { return scannerQueueState{Exists: true, RangeID: 7, Tasks: ids} }
+	fixtures := []scannerQueueFixture{
+		{name: "expired", idle: 49, expiries: hours(-1, 20)},
+		{name: "expired-in-use", idle: 47, expiries: hours(-1, 20), want: kept()},
+		{name: "empty", idle: 49},
+		{name: "empty-in-use", idle: 47, want: kept()},
+		{name: "live", idle: 49, expiries: []int{24, 24}, want: kept(1, 2)},
+		{name: "no-expiry", idle: 49, expiries: []int{0}, want: kept(1)},
+		{name: "mixed", idle: 49, expiries: []int{-1, -1, 24, -1}, want: kept(1, 2, 3, 4)},
+		{name: "live-in-second-batch", idle: 49, expiries: append(hours(-1, 18), 24), want: kept(17, 18, 19)},
+		{name: "live-after-full-batch", idle: 49, expiries: append(hours(-1, 16), 24), want: kept(17)},
+		{name: "deferred", idle: 49, expiries: hours(-1, 300)},
+		{name: "deferred-live", idle: 49, expiries: append(hours(-1, 272), 24), want: kept(273)},
+		{name: "assigned", idle: 49, expiries: hours(-1, 2), assigned: true, want: kept()},
+		{name: "temporal-sys-tl-scanner-taskqueue-0", idle: 49, expiries: hours(-1, 2), want: kept()},
+		// Go only looks at the main subqueue, and leaves the tasks of others without their queue.
+		{name: "other-subqueue", idle: 49, expiries: hours(24, 2), subqueue: 1, want: scannerQueueState{Tasks: []int64{1, 2}}},
+	}
+	for i := range 70 {
+		fixtures = append(fixtures, scannerQueueFixture{name: fmt.Sprintf("page-%d", i), idle: 49})
+	}
+	return fixtures
+}
+
+func scannerText(m proto.Message) string {
+	data, err := protojson.Marshal(m)
+	if err != nil {
+		return err.Error()
+	}
+	// The output of protojson has random spaces.
+	var out bytes.Buffer
+	if err := json.Compact(&out, data); err != nil {
+		return err.Error()
+	}
+	return out.String()
+}
+
+// output collects what a process prints.
+type output struct {
+	mu   sync.Mutex
+	text bytes.Buffer
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, _ = os.Stdout.Write(p)
+	return o.text.Write(p)
+}
+
+func (o *output) scans() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var out []string
+	for line := range strings.Lines(o.text.String()) {
+		if _, stats, ok := strings.Cut(line, scanStopped); ok {
+			out = append(out, strings.TrimSpace(stats))
+		}
+	}
+	return out
+}
+
+// scannerWorker is a running worker in either language.
+type scannerWorker struct {
+	// What each scan that is over has deleted.
+	scans func() []string
+	stop  func()
+}
+
+// The scanner on workers in Go and in Rust, against task queues that only this test uses, in the
+// database of a cluster that only this test uses. The scanner of the cluster itself is off.
+func TestTaskQueueScanner(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 28*time.Minute)
+	defer cancel()
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually := func(t *testing.T, what string, limit time.Duration, done func() bool) {
+		t.Helper()
+		for start := time.Now(); !done(); time.Sleep(100 * time.Millisecond) {
+			if time.Since(start) > limit || ctx.Err() != nil {
+				t.Fatalf("timed out: %s", what)
+			}
+		}
+	}
+	serverEnv, err := serverEnvironment()
+	must(t, err)
+	impl := map[string]string{}
+	for _, service := range cluster.Services {
+		impl[service] = cluster.Go
+	}
+	c, err := cluster.Start(ctx, cluster.Config{
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
+	})
+	must(t, err)
+	defer c.Kill()
+
+	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
+	factory := sql.NewFactory(config.SQL{
+		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
+		ConnectAddr: address, ConnectProtocol: "tcp", MaxConns: 40, MaxIdleConns: 40,
+	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
+	defer factory.Close()
+	store, err := factory.NewTaskStore()
+	must(t, err)
+	tasks := persistence.NewTaskManager(store, serialization.NewSerializer())
+
+	const taskType = enumspb.TASK_QUEUE_TYPE_WORKFLOW
+	seed := func(t *testing.T, namespaceID string, f scannerQueueFixture) {
+		now := time.Now().UTC()
+		info := &persistencespb.TaskQueueInfo{
+			NamespaceId: namespaceID, Name: f.name, TaskType: taskType, Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+			LastUpdateTime: timestamppb.New(now.Add(-time.Duration(f.idle) * time.Hour)),
+		}
+		if f.assigned {
+			info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: "somebody"}
+		}
+		_, err := tasks.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{RangeID: 7, TaskQueueInfo: info})
+		must(t, err)
+		var all []*persistencespb.AllocatedTaskInfo
+		for i, expiry := range f.expiries {
+			data := &persistencespb.TaskInfo{NamespaceId: namespaceID, WorkflowId: "nobody", RunId: uuid.NewString(), CreateTime: timestamppb.New(now)}
+			if expiry != 0 {
+				data.ExpiryTime = timestamppb.New(now.Add(time.Duration(expiry) * time.Hour))
+			}
+			all = append(all, &persistencespb.AllocatedTaskInfo{TaskId: max(f.firstID, 1) + int64(i), Data: data})
+		}
+		for len(all) > 0 {
+			n := min(len(all), 100)
+			subqueues := make([]int, n)
+			for i := range subqueues {
+				subqueues[i] = f.subqueue
+			}
+			_, err := tasks.CreateTasks(ctx, &persistence.CreateTasksRequest{
+				TaskQueueInfo: &persistence.PersistedTaskQueueInfo{RangeID: 7, Data: info}, Tasks: all[:n], Subqueues: subqueues,
+			})
+			must(t, err)
+			all = all[n:]
+		}
+	}
+	state := func(t *testing.T, namespaceID string, f scannerQueueFixture) scannerQueueState {
+		var out scannerQueueState
+		queue, err := tasks.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType})
+		var missing *serviceerror.NotFound
+		if !errors.As(err, &missing) {
+			must(t, err)
+			out.Exists, out.RangeID = true, queue.RangeID
+		}
+		page, err := tasks.GetTasks(ctx, &persistence.GetTasksRequest{
+			NamespaceID: namespaceID, TaskQueue: f.name, TaskType: taskType, ExclusiveMaxTaskID: math.MaxInt64, PageSize: 1000, Subqueue: f.subqueue,
+		})
+		must(t, err)
+		for _, task := range page.Tasks {
+			out.Tasks = append(out.Tasks, task.TaskId)
+		}
+		return out
+	}
+	check := func(t *testing.T, namespaceID string, fixtures []scannerQueueFixture) {
+		t.Helper()
+		for _, f := range fixtures {
+			if got := state(t, namespaceID, f); !reflect.DeepEqual(got, f.want) {
+				t.Errorf("%s: %+v, want %+v", f.name, got, f.want)
+			}
+		}
+	}
+
+	// A namespace for each run, because the workflow ID and the task queue are always the same.
+	setup := func(t *testing.T) (client.Client, string) {
+		env, err := scenarios.Setup(ctx, c)
+		must(t, err)
+		t.Cleanup(env.Close)
+		cli, err := client.DialContext(ctx, client.Options{
+			HostPort: cluster.FrontendAddress, Namespace: env.Namespace, DataConverter: sdk.PreferProtoDataConverter,
+		})
+		must(t, err)
+		t.Cleanup(cli.Close)
+		return cli, env.Namespace
+	}
+	rustCommand := func(namespace string, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, os.Getenv("SCANNER_WORKER"), args...)
+		cmd.Env = append(os.Environ(), "TEMPORAL_ADDRESS="+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+namespace, "TEMPORAL_IDENTITY="+cluster.Rust)
+		cmd.Stderr = os.Stderr
+		return cmd
+	}
+	startWorker := func(t *testing.T, side string, cli client.Client, namespace string) scannerWorker {
+		var once sync.Once
+		if side == cluster.Go {
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			work := scanner.WorkerForEval(cli, tasks, handler, cluster.Go)
+			must(t, work.Start())
+			w := scannerWorker{stop: func() { once.Do(work.Stop) }, scans: func() []string {
+				snapshot := capture.Snapshot()
+				deletedTasks, deletedQueues := snapshot[metrics.TaskDeletedCount.Name()], snapshot[metrics.TaskQueueDeletedCount.Name()]
+				var out []string
+				for i := range min(len(deletedTasks), len(deletedQueues)) {
+					out = append(out, fmt.Sprintf("%v tasks and %v task queues deleted", deletedTasks[i].Value, deletedQueues[i].Value))
+				}
+				return out
+			}}
+			t.Cleanup(w.stop)
+			return w
+		}
+		out := &output{}
+		cmd := rustCommand(namespace)
+		cmd.Stdout = out
+		must(t, cmd.Start())
+		w := scannerWorker{scans: out.scans, stop: func() {
+			once.Do(func() {
+				_ = cmd.Process.Signal(syscall.SIGINT)
+				_ = cmd.Wait()
+			})
+		}}
+		t.Cleanup(w.stop)
+		return w
+	}
+	// Without the schedule, whose first run can be 12 hours away.
+	startWorkflow := func(t *testing.T, cli client.Client) client.WorkflowRun {
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: scannerID, TaskQueue: scannerQueue}, scannerWorkflow)
+		must(t, err)
+		return run
+	}
+
+	// The history without what is different in every run. Go and Rust must both be able to replay it.
+	history := func(t *testing.T, cli client.Client, namespace string) ([]string, map[string]bool) {
+		all := &historypb.History{}
+		var out []string
+		workers := map[string]bool{}
+		events := cli.GetWorkflowHistory(ctx, scannerID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for events.HasNext() {
+			event, err := events.Next()
+			must(t, err)
+			all.Events = append(all.Events, event)
+			text := event.EventType.String()
+			switch event.EventType {
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED:
+				t.Errorf("a workflow task failed: %v", event)
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
+				a := event.GetWorkflowTaskCompletedEventAttributes()
+				workers[a.Identity] = true
+				text += fmt.Sprintf(" %v", a.SdkMetadata.GetLangUsedFlags())
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
+				text += " " + scannerText(event.GetActivityTaskScheduledEventAttributes())
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+				a := event.GetActivityTaskStartedEventAttributes()
+				workers[a.Identity] = true
+				text += fmt.Sprintf(" attempt %d", a.Attempt)
+				if a.LastFailure != nil {
+					t.Logf("the attempt before ended with %s", scannerText(a.LastFailure))
+				}
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+				text += " " + scannerText(orEmpty(event.GetActivityTaskCompletedEventAttributes().Result))
+			case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
+				text += " " + scannerText(orEmpty(event.GetWorkflowExecutionCompletedEventAttributes().Result))
+			case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
+				text += " " + scannerText(orEmpty(event.GetWorkflowExecutionCanceledEventAttributes().Details))
+			}
+			out = append(out, text)
+		}
+		replayer := worker.NewWorkflowReplayer()
+		scanner.RegisterForEval(replayer)
+		if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), all); err != nil {
+			t.Errorf("Go cannot replay it: %v", err)
+		}
+		encoded, err := proto.Marshal(all)
+		must(t, err)
+		cmd := rustCommand(namespace, "--replay")
+		cmd.Stdin = bytes.NewReader(encoded)
+		if err := cmd.Run(); err != nil {
+			t.Errorf("Rust cannot replay it: %v", err)
+		}
+		return out, workers
+	}
+	same := func(t *testing.T, outcomes map[string][]string) {
+		t.Helper()
+		g, r := outcomes[cluster.Go], outcomes[cluster.Rust]
+		if len(g) == 0 || !reflect.DeepEqual(g, r) {
+			t.Errorf("Go:\n%s\nRust:\n%s", strings.Join(g, "\n"), strings.Join(r, "\n"))
+			return
+		}
+		t.Logf("the same on both sides:\n%s", strings.Join(g, "\n"))
+	}
+	sides := []string{cluster.Go, cluster.Rust}
+
+	t.Run("scan", func(t *testing.T) {
+		outcomes := map[string][]string{}
+		for _, side := range sides {
+			t.Run(side, func(t *testing.T) {
+				cli, namespace := setup(t)
+				namespaceID, fixtures := uuid.NewString(), scannerFixtures()
+				for _, f := range fixtures {
+					seed(t, namespaceID, f)
+				}
+				w := startWorker(t, side, cli, namespace)
+				must(t, startWorkflow(t, cli).Get(ctx, nil))
+				eventually(t, "the results of the scan", time.Minute, func() bool { return len(w.scans()) > 0 })
+				w.stop()
+				check(t, namespaceID, fixtures)
+				events, _ := history(t, cli, namespace)
+				outcomes[side] = append(events, w.scans()...)
+			})
+		}
+		same(t, outcomes)
+	})
+
+	start := map[string]func(*testing.T, client.Client, string){
+		cluster.Go: func(t *testing.T, cli client.Client, _ string) { must(t, scanner.StartForEval(ctx, cli)) },
+		cluster.Rust: func(t *testing.T, _ client.Client, namespace string) {
+			cmd := rustCommand(namespace, "--start")
+			cmd.Stdout = os.Stdout
+			must(t, cmd.Run())
+		},
+	}
+	// Both servers start the workflow whenever they start, so each must accept what the other did.
+	t.Run("start", func(t *testing.T) {
+		outcomes := map[string][]string{}
+		for i, side := range sides {
+			t.Run(side, func(t *testing.T) {
+				cli, namespace := setup(t)
+				start[side](t, cli, namespace)
+				first, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+				must(t, err)
+				start[sides[1-i]](t, cli, namespace)
+				start[side](t, cli, namespace)
+				second, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+				must(t, err)
+				runID := first.WorkflowExecutionInfo.Execution.RunId
+				if got := second.WorkflowExecutionInfo.Execution.RunId; got != runID {
+					t.Errorf("run %s was replaced by %s", runID, got)
+				}
+				event, err := cli.GetWorkflowHistory(ctx, scannerID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				must(t, err)
+				a := event.GetWorkflowExecutionStartedEventAttributes()
+				backoff := a.FirstWorkflowTaskBackoff.AsDuration()
+				if next := event.EventTime.AsTime().Add(backoff); next.Hour()%12 != 0 || next.Minute() != 0 {
+					t.Errorf("the first scan is at %s", next)
+				}
+				a.Identity, a.OriginalExecutionRunId, a.FirstExecutionRunId = "", "", ""
+				a.FirstWorkflowTaskBackoff, a.WorkflowExecutionExpirationTime = nil, nil
+				outcomes[side] = []string{scannerText(a)}
+			})
+		}
+		same(t, outcomes)
+	})
+
+	db, err := pgx.Connect(ctx, fmt.Sprintf("postgres://%s:%s@%s/%s", os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD"), address, os.Getenv("DBNAME")))
+	must(t, err)
+	defer db.Close(context.Background())
+	watch, err := pgx.Connect(ctx, db.Config().ConnString())
+	must(t, err)
+	defer watch.Close(context.Background())
+	// Three batches, the first of which waits for the test.
+	interrupted := scannerQueueFixture{name: "interrupted", idle: 49, expiries: hours(-1, 48), firstID: lockedTasks}
+	lock := func(t *testing.T) (release func()) {
+		tx, err := db.Begin(ctx)
+		must(t, err)
+		_, err = tx.Exec(ctx, "SELECT 1 FROM tasks WHERE task_id >= $1 FOR UPDATE", lockedTasks)
+		must(t, err)
+		var once sync.Once
+		release = func() { once.Do(func() { must(t, tx.Rollback(ctx)) }) }
+		t.Cleanup(release)
+		return release
+	}
+	waitForDelete := func(t *testing.T) {
+		eventually(t, "no delete waits for the lock", time.Minute, func() bool {
+			var count int
+			must(t, watch.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"+
+				" AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM tasks %'").Scan(&count))
+			return count > 0
+		})
+	}
+
+	// The activity hears of it with a heartbeat, up to a minute later.
+	t.Run("cancel", func(t *testing.T) {
+		outcomes := map[string][]string{}
+		for _, side := range sides {
+			t.Run(side, func(t *testing.T) {
+				cli, namespace := setup(t)
+				namespaceID := uuid.NewString()
+				seed(t, namespaceID, interrupted)
+				release := lock(t)
+				w := startWorker(t, side, cli, namespace)
+				run := startWorkflow(t, cli)
+				waitForDelete(t)
+				must(t, cli.CancelWorkflow(ctx, scannerID, ""))
+				if err := run.Get(ctx, nil); err == nil || !strings.Contains(err.Error(), "canceled") {
+					t.Errorf("the workflow ended with %v", err)
+				}
+				eventually(t, "the scan goes on", 2*time.Minute, func() bool { return len(w.scans()) > 0 })
+				release()
+				time.Sleep(3 * time.Second)
+				// The database may finish the delete that it had already begun, but there are no others.
+				left := state(t, namespaceID, interrupted)
+				if !left.Exists || len(left.Tasks) != 48 && len(left.Tasks) != 32 {
+					t.Errorf("left: %+v", left)
+				}
+				t.Logf("%d of 48 tasks left", len(left.Tasks))
+				w.stop()
+				outcomes[side], _ = history(t, cli, namespace)
+			})
+		}
+		same(t, outcomes)
+	})
+
+	for i, first := range sides {
+		second := sides[1-i]
+		t.Run("handoff-"+first+"-"+second, func(t *testing.T) {
+			cli, namespace := setup(t)
+			namespaceID, fixtures := uuid.NewString(), append(scannerFixtures(), interrupted)
+			for _, f := range fixtures {
+				seed(t, namespaceID, f)
+			}
+			release := lock(t)
+			w := startWorker(t, first, cli, namespace)
+			run := startWorkflow(t, cli)
+			waitForDelete(t)
+			stopped := time.Now()
+			w.stop()
+			next := startWorker(t, second, cli, namespace)
+			release()
+			must(t, run.Get(ctx, nil))
+			t.Logf("the scan ended %s after the first worker stopped", time.Since(stopped).Round(time.Second))
+			next.stop()
+			check(t, namespaceID, fixtures)
+			events, workers := history(t, cli, namespace)
+			if !workers[first] || !workers[second] {
+				t.Errorf("only %v took part", workers)
+			}
+			if text := strings.Join(events, "\n"); !strings.Contains(text, "ActivityTaskStarted attempt 2") {
+				t.Errorf("there was no second attempt:\n%s", text)
+			}
+		})
+	}
+}
+
+func orEmpty(p *commonpb.Payloads) *commonpb.Payloads {
+	if p == nil {
+		return &commonpb.Payloads{}
+	}
+	return p
+}
