@@ -172,10 +172,11 @@ pub fn import_start(
     {
         return Err(invalid());
     }
+    let empty = s.info.as_ref().is_some_and(|i| i.action_count == 0);
     let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
     match ctx.data(inv)?.buffered_starts.as_slice() {
         [existing] if existing == result => return Ok(false),
-        [] if s.info.as_ref().is_some_and(|i| i.action_count == 0) => (),
+        [] if empty => (),
         _ => return Err(invalid()),
     }
     let mut pending = result.clone();
