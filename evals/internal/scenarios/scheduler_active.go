@@ -208,6 +208,17 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if done.SchedulerState.Info.ActionCount != 1 || len(starts) != 1 || !starts[0].HasCallback || starts[0].RunId != rid {
 		return fmt.Errorf("unexpected acknowledged state %v", done)
 	}
+	if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+		return err
+	}
+	if acknowledged != nil {
+		*acknowledged = starts[0]
+	}
+	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
+	return nil
+}
+
+func singleSchedulerTarget(ctx context.Context, ns, id string) error {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "prefix="+id+"-target")
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
 	cmd.Stdin = strings.NewReader("SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND starts_with(workflow_id,:'prefix');")
@@ -215,9 +226,5 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if err != nil || strings.TrimSpace(string(out)) != "1" {
 		return fmt.Errorf("target executions %s %v", out, err)
 	}
-	if acknowledged != nil {
-		*acknowledged = starts[0]
-	}
-	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
 	return nil
 }

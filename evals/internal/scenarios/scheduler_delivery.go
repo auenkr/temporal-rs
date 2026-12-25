@@ -216,6 +216,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			if err := check(); err != nil {
 				return err
 			}
+			if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+				return err
+			}
 			if phase == 2 {
 				d, err := c.DescribeSchedule(ctx, describe)
 				if err != nil {

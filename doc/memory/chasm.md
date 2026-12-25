@@ -901,3 +901,30 @@ duplicate while preserving the completed start and payload. History
 CHASM handoff 51787113917 and Worker components 51787113767 passed.
 After formatting and a test-only borrow fix, default CI 51790416117 at
 84d1bce1 passed 176/176 comparisons and the negative envelope tests.
+
+### One action from Rust initiation through persisted closure
+
+`worker/m1-scheduler-chain` combines `98414b29` (including `e9ea8668`)
+with `5af354db`. Select `scheduler_chain` in Evals. Go History cells
+run the native one-action Go control. Rust History cells create a paused
+root in Rust, keep it paused and let only the isolated Rust SDK example
+advance a copy by one hourly SKIP interval. Two accepted replies are
+lost. After each History restart the example reads its synced protobuf,
+reuses the request and exact callback reference, then acknowledges the
+third response. The harness reads the workflow independently. No Go
+WorkflowService call initiates the Rust trial.
+
+Only the eval-scheduler-chain build recognizes x-evals-scheduler-run on
+CreateFromMigrationState. This is a fixture bridge for importing the
+acknowledged BufferedStart under the exact scheduler lease. It reuses
+record_successes and never replaces the live schedule with the snapshot.
+Go relays the result twice across a restart, then starts the isolated Go
+SDK workflow worker. The real completion must reach the stored invoker
+before any duplicate is injected. Check the source callback, result,
+execution count and immutable completed start after restart and Go takeover.
+
+This does not exercise production outbound polling, automatic recovery of
+an unacknowledged start from the History database, concurrent dispatchers,
+closure before acknowledgement, failed workflows or backfills. The
+snapshot stores the pending request on disk. Normal builds retain the
+paused migration and callback guards and ignore the fixture metadata.
