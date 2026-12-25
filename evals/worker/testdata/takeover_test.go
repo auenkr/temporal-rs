@@ -4,6 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -764,8 +765,30 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatal(err)
 			}
 			actual := response.GetOutcome().GetFailure().GetApplicationFailureInfo().GetDetails()
+			// Go protojson can add spaces after commas based on the test binary.
+			// Keep Go's exact output for Go. For Rust compact only the oracle,
+			// never the reply. This preserves field order and integer spelling.
+			if owner == "Rust" {
+				var compact bytes.Buffer
+				if err := json.Compact(&compact, expected.Payloads[0].Data); err != nil {
+					t.Fatal(err)
+				}
+				expected.Payloads[0].Data = compact.Bytes()
+			}
 			if !proto.Equal(actual, expected) {
 				t.Fatalf("%s raw details at %d: got %v, want %v", owner, count, actual, expected)
+			}
+			var wire deploymentspb.MaxTaskQueuesInVersionFailureDetails
+			if err := converter.GetDefaultDataConverter().FromPayloads(actual, &wire); err != nil {
+				t.Fatal(err)
+			}
+			gotBytes, err := proto.Marshal(&wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantBytes, err := proto.Marshal(&deploymentspb.MaxTaskQueuesInVersionFailureDetails{TaskQueueFamilySummary: workerdeployment.FamilySummaryForEval(before)})
+			if err != nil || !bytes.Equal(gotBytes, wantBytes) {
+				t.Fatalf("%s protobuf details at %d: got %x, want %x, %v", owner, count, gotBytes, wantBytes, err)
 			}
 			if !proto.Equal(before, describe()) {
 				t.Fatalf("%s rejection changed version state", owner)
