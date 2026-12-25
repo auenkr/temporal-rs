@@ -120,3 +120,38 @@ In all four cases the replacement worker finished after 5m11s. History identifie
 the replacement on attempt two and recorded TIMEOUT_TYPE_HEARTBEAT for the first
 attempt. Both SDK replayers accepted each completed history. The timeout and retry
 delay use the production values. No global registration or cron code changed.
+
+## Server integration and restart recovery
+
+Recovery head `93b2f461` also passed CI 51737512276 and Worker 51739856496.
+Branch `wip/m4-scanner-integration` combines its documented tip `976da0dc`
+with M3 registration `165f4008`. Scanner 51744357002 passed all 17 jobs on
+`524482a3db46cfed57e9890fde735ba256fc6e1b`. The two server jobs run the
+real Rust Worker with Go Frontend, Matching and History. Before starting it,
+the test checks the disposable database name and loopback address. The test
+uses one-shot workflows on the server scanner queue while the automatic
+12-hour cron retains its own ID. It blocks a delete, observes two distinct
+pending activity heartbeat timestamps from the expected PID, interrupts the
+worker and checks the replacement executable, identity and persisted result.
+
+| Store and job | Heartbeat gaps (TERM / KILL) | SIGTERM exit | Recovery after TERM / KILL |
+| --- | --- | --- | --- |
+| PostgreSQL 159962424531 | 1.006 / 1.005 s | 30 ms | 10.40 s / 310.32 s |
+| MySQL 159962424732 | 1.004 / 1.006 s | 16 ms | 10.11 s / 310.09 s |
+
+Both stores removed all 48 stale tasks and the queue on attempt two in
+each case. SIGTERM reported a retryable activity cancellation. SIGKILL
+left the production five-minute heartbeat timeout to expire before retry.
+The original cron run survived both restarts. The one-second setting
+controls heartbeat delivery and cancellation latency, not crash detection.
+
+Worker 51744360572 job 159963323712 verified zero scanner workflow/activity
+owners when disabled and one of each when enabled. PID 26036 started the
+12-hour schedule. A separate three-second cron ran twice with linked
+successors and Go and Rust replay. DLQ and parent-close checks passed.
+GlobalWorker::options selects scanner::worker_config only for the scanner
+queue. The scanner unit test checks the ordinary WorkerConfig default of
+60 seconds. The live timing probe measures only scanner activities.
+
+CI 51744179211 passed on the same revision, including the individual and
+combined Rust service comparisons against Go in job 159964283326.
