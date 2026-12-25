@@ -139,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         &mut registry,
         || 2,
         DrainageSettings {
+            signal_demotion: env::var_os("EVAL_SIGNAL_DEMOTION").is_some(),
             grace_ns: || 4_000_000_000,
             refresh_ns: || 3_000_000_000,
         },

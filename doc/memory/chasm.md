@@ -512,3 +512,13 @@ Rust History still lacks SchedulerService and scheduler task execution.
 The live handoff uses Go History, with dedicated worker queues. It does
 not establish general shared polling, reverse migration or takeover with
 running workflows.
+
+Worker compatibility 51711765827 on 24d3658a passed initial and duplicate
+migration on both workers and the SDK namespace, backfill and sentinel
+error comparisons. The first fixture in 51709008800 omitted generator and
+invoker state. Both workers got Internal because Go History constructs the
+candidate before checking the sentinel. Build the request with Go's
+LegacyToCreateFromMigrationStateRequest to reach the collision and check
+the retryable serviceerror.Unavailable result. The three-host routing
+test also passed in job 159853580348. It checks 30 nested schedule IDs,
+which the single-host handoff cannot distinguish.
