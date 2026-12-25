@@ -677,6 +677,14 @@ impl ExecutionManager {
         &self,
         request: &mut ConflictResolveWorkflowExecutionRequest<T>,
     ) -> Result<ConflictResolveWorkflowExecutionResponse> {
+        self.write_conflict(request, false).await
+    }
+
+    pub async fn publish_reset_signal<T: ToHistoryTask>(&self, request: &mut ConflictResolveWorkflowExecutionRequest<T>) -> Result<ConflictResolveWorkflowExecutionResponse> {
+        self.write_conflict(request, true).await
+    }
+
+    async fn write_conflict<T: ToHistoryTask>(&self, request: &mut ConflictResolveWorkflowExecutionRequest<T>, reset_signal: bool) -> Result<ConflictResolveWorkflowExecutionResponse> {
         const OPERATION: &str = "ConflictResolveWorkflowExecution";
         let shard_id = request.shard_id;
         let reset = &mut request.reset_workflow_snapshot;
@@ -699,6 +707,24 @@ impl ExecutionManager {
             )?,
             None => EventBatches::default(),
         };
+        if reset_signal {
+            let invalid = || PersistenceError::InvalidPersistenceRequest("invalid reset signal publication".into());
+            let winner = request.current_workflow_mutation.as_ref().ok_or_else(invalid)?;
+            let base = &reset.execution_info;
+            let target = &winner.execution_info;
+            if request.mode != ConflictResolveWorkflowMode::BypassCurrent || request.new_workflow_snapshot.is_some() || !request.new_workflow_events.is_empty()
+                || request.current_workflow_events.len() != 1 || request.reset_workflow_events.len() != 1
+                || base.namespace_id != target.namespace_id || base.workflow_id != target.workflow_id
+                || base.reset_run_id != winner.execution_state.run_id
+                || target.base_execution_info.as_ref().is_none_or(|b| b.run_id != reset.execution_state.run_id)
+                || reset.execution_state.run_id == winner.execution_state.run_id
+                || reset.execution_state.state != crate::wire::workflow_state::COMPLETED || winner.execution_state.state != crate::wire::workflow_state::RUNNING {
+                return Err(invalid());
+            }
+            for (batch, run) in [(&request.current_workflow_events[0], &winner.execution_state.run_id), (&request.reset_workflow_events[0], &reset.execution_state.run_id)] {
+                if batch.namespace_id != base.namespace_id || batch.workflow_id != base.workflow_id || &batch.run_id != run { return Err(invalid()); }
+            }
+        } else {
         validate::conflict_resolve_mode_state(
             request.mode,
             reset.execution_state.state,
@@ -708,6 +734,7 @@ impl ExecutionManager {
                 .as_ref()
                 .map(|current| current.execution_state.state),
         )?;
+        }
         let (reset_workflow_snapshot, reset_stats) = reset.serialize_with(&reset_batches)?;
         let (new_workflow_snapshot, new_stats) = request
             .new_workflow_snapshot
@@ -735,10 +762,11 @@ impl ExecutionManager {
         };
         self.calls
             .run(Call::new(OPERATION).shard(shard_id), || async {
-                let result = self
-                    .store
-                    .conflict_resolve_workflow_execution(&store_request)
-                    .await;
+                if reset_signal {
+                    // Nodes belong to the same SQL transaction. Never trim a concurrent writer's history.
+                    return self.store.publish_reset_signal(&store_request).await;
+                }
+                let result = self.store.conflict_resolve_workflow_execution(&store_request).await;
                 if result.as_ref().is_err_and(PersistenceError::is_conflict) {
                     let archetype_id = store_request.archetype_id;
                     let r = &store_request.reset_workflow_snapshot;

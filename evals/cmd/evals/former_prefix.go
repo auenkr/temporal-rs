@@ -262,7 +262,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		return fmt.Errorf("unsafe pre-release cursor")
 	}
 	if cut {
-		if err := installResetCut(ctx, a, baseID); err != nil {
+		if err := installResetCut(ctx, a, baseID, winner.RunId); err != nil {
 			return err
 		}
 	}

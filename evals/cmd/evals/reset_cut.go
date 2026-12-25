@@ -15,20 +15,24 @@ import (
 
 // Only in the isolated active database. An advisory lock identifies the exact
 // backend inside the trigger. The old execution must remain unchanged on disk.
-func installResetCut(ctx context.Context, a *restoreCluster, base string) error {
+func installResetCut(ctx context.Context, a *restoreCluster, base, winner string) error {
 	id, err := uuid.Parse(base)
 	if err != nil || a.name != "active" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("GITHUB_ACTIONS") != "true" {
 		return fmt.Errorf("reset cut requires disposable Actions database")
 	}
+	winnerID := uuid.MustParse(winner)
 	db := &workerCluster{restoreCluster: a}
 	_, err = db.sql(ctx, fmt.Sprintf(`CREATE FUNCTION pause_reset_base() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  IF NOT EXISTS (SELECT 1 FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex') AND next_event_id=7) THEN
+    RAISE EXCEPTION 'winner mutation missing inside base transaction';
+  END IF;
   PERFORM pg_advisory_xact_lock(92107, 4401);
   PERFORM pg_sleep(120);
   RAISE EXCEPTION 'reset cut was not interrupted';
 END $$;
 CREATE TRIGGER pause_reset_base BEFORE UPDATE OR INSERT ON executions
-FOR EACH ROW WHEN (NEW.shard_id = 1 AND NEW.run_id = decode('%x','hex')) EXECUTE FUNCTION pause_reset_base()`, id[:]))
+FOR EACH ROW WHEN (NEW.shard_id = 1 AND NEW.run_id = decode('%x','hex')) EXECUTE FUNCTION pause_reset_base()`, winnerID[:], id[:]))
 	return err
 }
 
@@ -40,10 +44,15 @@ func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, w
 	}
 	baseID := uuid.MustParse(base)
 	lock := `SELECT pid FROM pg_locks WHERE locktype='advisory' AND classid=92107 AND objid=4401 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`
+	atomic := resetProbes() != 0
+	next := 7
+	if atomic {
+		next = 6
+	}
 	if err := awaitRestore(ctx, "base transaction paused after winning write", func(ctx context.Context) error {
-		result, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex') AND next_event_id=7 AND EXISTS (%s)`, id[:], lock))
+		result, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*) FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex') AND next_event_id=%d AND EXISTS (%s)`, id[:], next, lock))
 		if err != nil || result != "1" {
-			return fmt.Errorf("missing winner commit or blocked base %q: %v", result, err)
+			return fmt.Errorf("unexpected visible winner or missing blocked base %q: %v", result, err)
 		}
 		return nil
 	}); err != nil {
@@ -97,6 +106,14 @@ func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, w
 	out, err := db.sql(ctx, fmt.Sprintf(`SELECT encode(data,'hex') FROM history_node WHERE shard_id=1 AND branch_id=decode('%x','hex') AND node_id=6 ORDER BY txn_id LIMIT 1`, branchID[:]))
 	if err != nil {
 		return nil, err
+	}
+	if atomic {
+		visible, err := db.sql(ctx, fmt.Sprintf(`SELECT next_event_id FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex')`, id[:]))
+		if err != nil || visible != "6" || out != "" || current.SignalCount != 0 || old.ResetRunId != winner {
+			return nil, fmt.Errorf("incomplete reset rollback next=%q node=%q signals=%d pointer=%q: %v", visible, out, current.SignalCount, old.ResetRunId, err)
+		}
+		fmt.Printf("atomic rollback base=%s winner=%s next=%s no node 6 or losing metadata\n", base, winner, visible)
+		return nil, nil
 	}
 	raw, err := hex.DecodeString(out)
 	if err != nil {

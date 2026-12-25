@@ -213,6 +213,9 @@ pub trait ShardContext: Shard {
         &self,
         request: ConflictResolveWorkflowExecutionRequest<Task>,
     ) -> Result<WrittenConflictResolve>;
+    async fn publish_reset_signal(&self, _request: ConflictResolveWorkflowExecutionRequest<Task>) -> Result<WrittenConflictResolve> {
+        Err(Error::NotPorted("atomic reset publication"))
+    }
     async fn set_workflow_execution(
         &self,
         request: SetWorkflowExecutionRequest<Task>,

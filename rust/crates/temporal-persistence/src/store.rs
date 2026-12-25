@@ -118,6 +118,10 @@ pub trait ExecutionStore: Send + Sync {
         &self,
         request: &ConflictResolveWorkflowExecutionRequest,
     ) -> Result<()>;
+    /// Publish an existing reset winner and its terminated base together.
+    async fn publish_reset_signal(&self, _request: &ConflictResolveWorkflowExecutionRequest) -> Result<()> {
+        Err(crate::error::PersistenceError::InvalidPersistenceRequest("atomic reset publication unsupported".into()))
+    }
     async fn set_workflow_execution(&self, request: &SetWorkflowExecutionRequest) -> Result<()>;
     async fn delete_workflow_execution(&self, request: &WorkflowKeyRequest) -> Result<()>;
     async fn delete_current_workflow_execution(&self, request: &WorkflowKeyRequest) -> Result<()>;
