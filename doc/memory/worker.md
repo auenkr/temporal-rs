@@ -664,3 +664,37 @@ concurrent retries and worker replacement during cleanup.
 
 Full CI 51837427074 passed on 71e4704d including production rejection
 and isolated Rust Worker comparisons against all eight Go Worker controls.
+
+### Canceling a workflow during a heartbeating activity
+
+`heartbeat_cancel` is the eighth scenario in `application_worker`. Both
+Go and Rust activities report the JSON string `ready` every 100 ms with
+a two-second heartbeat timeout. The SDK may coalesce heartbeats. The
+clients poll DescribeWorkflowExecution on the exact run for up to 30 s
+until one started `heartbeatWork` on attempt one has a heartbeat timestamp
+and that payload. The Rust driver additionally checks the live worker
+identity. A fixed sleep cannot establish this condition. Retryable
+activity start events can be recorded only when the activity resolves.
+
+Both SDK workflows wait for cancellation acknowledgment, require a typed
+activity cancellation, and execute `echo` in a disconnected scope. Only
+an exact `cleanup` result allows workflow cancellation. Both clients
+require typed workflow cancellation and 22 contiguous history events.
+The activity cancel request precedes the recorded start and cancellation.
+The next workflow task schedules cleanup, which completes before the
+final workflow task closes the run. Expect ten workflow starts, seven
+activity starts and two signals per iteration across all eight scenarios.
+This checks cancellation during observed heartbeating. The delivery path
+may include a worker control command. The separate `activity_cancel`
+example deliberately sends no heartbeats to isolate that path.
+
+Actions 51847183622 passed one iteration across 16 service combinations
+and three Go-driver controls on a37ea4d1. The combined revision e52a9ae5
+has parents 6df7d39d (divergent reset repair) and a37ea4d1.
+Standalone CI 51847115884 passed. On e52a9ae5, Actions 51850336231 passed
+1,280 samples across all 16 combinations. The 160 heartbeat cancellations
+took 98.40–205.54 ms including readiness and history verification. Each
+Go-driver control passed ten additional heartbeat cancellations. The SDK
+artifacts recorded 1,600 workflow starts and 1,120 activity starts. The
+same combined commit passed all eight divergent reset cases in 51850339516
+and full CI 51850332974 including isolated Worker comparisons.
