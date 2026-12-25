@@ -4,9 +4,9 @@ use temporal_chasm::component_ref::ComponentRef;
 use temporal_chasm::context::Intent;
 use temporal_chasm::live::Tree;
 use temporal_chasm::registry::Registry;
-use temporal_chasm::{callback, nexus_operation, visibility, workflow,scheduler as schedule};
-use temporal_proto::temporal::api::common::v1::{Memo,Payload,SearchAttributes};
+use temporal_chasm::{callback, nexus_operation, scheduler as schedule, visibility, workflow};
 use temporal_common::metrics::Handler;
+use temporal_proto::temporal::api::common::v1::{Memo, Payload, SearchAttributes};
 use temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion;
 
 use super::*;
@@ -71,7 +71,7 @@ impl MutableState {
         &mut self,
         task: &Chasm,
         metrics: &Handler,
-    ) -> Result<Option<(SearchAttributes,Option<Memo>)>> {
+    ) -> Result<Option<(SearchAttributes, Option<Memo>)>> {
         use temporal_chasm::component::Component;
         use temporal_chasm::live::SideEffectTaskState;
         use temporal_searchattribute::{encode_keyword, encode_value};
@@ -98,14 +98,28 @@ impl MutableState {
                 fields.insert(name.to_owned(), value);
             }
         }
-        let root=ComponentRef::default();
-        let mut memo=Memo::default();
-        let user=tree.read(&backend,&reference,visibility::memo)?;
-        if !user.is_empty(){memo.fields.insert("__user__".into(),visibility_payload(&Memo{fields:user})?);}
-        let attrs=if info.archetype_id==schedule::archetype(){
-             if let Some(list)=tree.read(&backend,&root,schedule::list_info)?{memo.fields.insert("__chasm__".into(),visibility_payload(&list)?);}
-             tree.read(&backend,&root,schedule::Scheduler::search_attributes)?
-        }else{tree.read(&backend,&root,nexus_operation::Operation::search_attributes)?};
+        let root = ComponentRef::default();
+        let mut memo = Memo::default();
+        let user = tree.read(&backend, &reference, visibility::memo)?;
+        if !user.is_empty() {
+            memo.fields.insert(
+                "__user__".into(),
+                visibility_payload(&Memo { fields: user })?,
+            );
+        }
+        let attrs = if info.archetype_id == schedule::archetype() {
+            if let Some(list) = tree.read(&backend, &root, schedule::list_info)? {
+                memo.fields
+                    .insert("__chasm__".into(), visibility_payload(&list)?);
+            }
+            tree.read(&backend, &root, schedule::Scheduler::search_attributes)?
+        } else {
+            tree.read(
+                &backend,
+                &root,
+                nexus_operation::Operation::search_attributes,
+            )?
+        };
         for attr in attrs.unwrap_or_default() {
             fields.insert(
                 attr.key.field.into(),
@@ -117,7 +131,12 @@ impl MutableState {
             "TemporalNamespaceDivision".into(),
             encode_keyword(&info.archetype_id.to_string()),
         );
-        Ok(Some((SearchAttributes{indexed_fields:fields},(!memo.fields.is_empty()).then_some(memo))))
+        Ok(Some((
+            SearchAttributes {
+                indexed_fields: fields,
+            },
+            (!memo.fields.is_empty()).then_some(memo),
+        )))
     }
 
     pub(crate) fn operation_callback(
@@ -259,10 +278,12 @@ impl MutableState {
     }
 }
 
-fn visibility_payload<T:prost::Message+prost::Name>(value:&T)->Result<Payload>{
-    use temporal_common::payload::{self,ENCODING,MESSAGE_TYPE,encoding};
-    let mut data=payload::from_bytes(temporal_persistence::serialization::json::encode(value)?);
-    data.metadata.insert(ENCODING.into(),encoding::PROTO_JSON.into());
-    data.metadata.insert(MESSAGE_TYPE.into(),T::full_name().into());
+fn visibility_payload<T: prost::Message + prost::Name>(value: &T) -> Result<Payload> {
+    use temporal_common::payload::{self, ENCODING, MESSAGE_TYPE, encoding};
+    let mut data = payload::from_bytes(temporal_persistence::serialization::json::encode(value)?);
+    data.metadata
+        .insert(ENCODING.into(), encoding::PROTO_JSON.into());
+    data.metadata
+        .insert(MESSAGE_TYPE.into(), T::full_name().into());
     Ok(data)
 }

@@ -109,9 +109,11 @@ impl WorkflowApi {
         let key = &task.workflow_key;
         let chasm = match &task.kind {
             TaskKind::Chasm(c)
-                if c.info.archetype_id
-                    ==temporal_chasm::scheduler::archetype() || c.info.archetype_id
-                    == temporal_chasm::type_id::generate_type_id("nexusoperation.operation") =>
+                if c.info.archetype_id == temporal_chasm::scheduler::archetype()
+                    || c.info.archetype_id
+                        == temporal_chasm::type_id::generate_type_id(
+                            "nexusoperation.operation",
+                        ) =>
             {
                 Some(c)
             }
@@ -147,7 +149,7 @@ impl WorkflowApi {
         }
         let mut base = visibility_base(state, task, shard.shard_id());
         if let Some(c) = chasm {
-            let Some((attrs,memo)) = state.chasm_visibility(c, &shard.services().metrics)? else {
+            let Some((attrs, memo)) = state.chasm_visibility(c, &shard.services().metrics)? else {
                 return lease.release();
             };
             base.search_attributes = Some(attrs);
