@@ -1,0 +1,255 @@
+//! History branch scavenging with retention verification disabled. Server startup is eval-only.
+//! Only explicit missing-state responses permit deletion.
+use std::sync::Arc;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use temporal_common::{
+    error::{ErrorKind, ServiceError},
+    quotas::{DynamicRateLimiter, RateLimiter},
+    shard::workflow_shard,
+    timestamp::from_proto_timestamp,
+};
+use temporal_persistence::manager::history::{
+    DeleteHistoryBranchRequest, GetAllHistoryTreeBranchesResponse, HistoryBranchDetail,
+};
+use temporal_persistence::{
+    manager::ExecutionManager,
+    types::{PageRequest, workflow_archetype_id},
+};
+use temporal_proto::temporal::{
+    api::common::v1::{Payloads, WorkflowExecution},
+    server::api::historyservice::v1::{
+        DescribeMutableStateRequest, history_service_server::HistoryService,
+    },
+};
+use temporal_workflow::{ActivityContext, Error, Registry, value};
+
+pub const WORKFLOW_ID: &str = "temporal-sys-history-scanner";
+pub const WORKFLOW_TYPE: &str = "temporal-sys-history-scanner-workflow";
+pub const TASK_QUEUE: &str = "temporal-sys-history-scanner-taskqueue-0";
+pub const ACTIVITY: &str = "temporal-sys-history-scanner-scvg-activity";
+
+pub fn register_workflow(registry: &mut Registry) {
+    super::register_scan(registry, WORKFLOW_TYPE, ACTIVITY);
+}
+
+/// Use the store's opaque page tokens and the History service's typed errors.
+#[async_trait::async_trait]
+pub trait Branches: Send + Sync {
+    /// SQL cursors advance only on full pages. Other inventories may return short pages.
+    fn full_pages(&self) -> bool {
+        false
+    }
+
+    async fn page(
+        &self,
+        size: i32,
+        token: Vec<u8>,
+    ) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError>;
+    async fn describe(
+        &self,
+        namespace: &str,
+        workflow: &str,
+        run: &str,
+    ) -> Result<(), ServiceError>;
+    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError>;
+}
+
+/// Persistence and History bindings for an explicitly supplied inventory.
+/// The global eval worker uses a separate inventory database.
+pub struct PersistentBranches {
+    pub executions: ExecutionManager,
+    pub history: Arc<dyn HistoryService>,
+}
+
+#[async_trait::async_trait]
+impl Branches for PersistentBranches {
+    fn full_pages(&self) -> bool {
+        true
+    }
+
+    async fn page(
+        &self,
+        page_size: i32,
+        next_page_token: Vec<u8>,
+    ) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError> {
+        Ok(self
+            .executions
+            .get_all_history_tree_branches(&PageRequest {
+                page_size,
+                next_page_token,
+            })
+            .await?)
+    }
+
+    async fn describe(
+        &self,
+        namespace: &str,
+        workflow: &str,
+        run: &str,
+    ) -> Result<(), ServiceError> {
+        let mut request = tonic::Request::new(DescribeMutableStateRequest {
+            namespace_id: namespace.to_owned(),
+            execution: Some(WorkflowExecution {
+                workflow_id: workflow.to_owned(),
+                run_id: run.to_owned(),
+            }),
+            archetype_id: workflow_archetype_id(),
+            ..Default::default()
+        });
+        temporal_common::headers::propagate_current(request.metadata_mut());
+        self.history.describe_mutable_state(request).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError> {
+        Ok(self.executions.delete_history_branch(&request).await?)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct Progress {
+    success_count: i64,
+    error_count: i64,
+    skip_count: i64,
+    current_page: i64,
+    // Go encodes []byte as base64 and nil as null.
+    next_page_token: Option<String>,
+}
+
+pub fn register_activities(
+    registry: &mut Registry,
+    branches: Arc<dyn Branches>,
+    shards: std::num::NonZeroU32,
+    min_age: std::time::Duration,
+) {
+    register_limited(registry, branches, shards, min_age, || 100);
+}
+
+pub(crate) fn register_limited(
+    registry: &mut Registry,
+    branches: Arc<dyn Branches>,
+    shards: std::num::NonZeroU32,
+    min_age: std::time::Duration,
+    qps: impl Fn() -> i64 + Send + Sync + 'static,
+) {
+    let shards = i32::try_from(shards.get()).expect("history shard count fits i32");
+    let min_age = chrono::Duration::from_std(min_age).expect("valid history minimum age");
+    registry.activity(ACTIVITY, move |context, _| {
+        scan(context, branches.clone(), shards, min_age, qps())
+    });
+}
+
+async fn scan(
+    context: ActivityContext,
+    branches: Arc<dyn Branches>,
+    shards: i32,
+    min_age: chrono::Duration,
+    qps: i64,
+) -> Result<Option<Payloads>, Error> {
+    if qps <= 0 {
+        return Err(Error::application(
+            "scanner persistence QPS must be positive",
+            "InvalidArgument",
+            true,
+        ));
+    }
+    // Go snapshots PersistenceMaxQPS once per activity and spends one token
+    // before filtering each row, including young and malformed branches.
+    let limiter = DynamicRateLimiter::outgoing(move || qps as f64);
+    let mut progress: Progress =
+        value::from_json(value::first(context.info.heartbeat_details.as_ref())).unwrap_or_default();
+    // Go publishes the cursor on fetch. If fewer records finished than
+    // that SQL cursor covers, restarting is safer than skipping an orphan.
+    // A committed delete disappears from the inventory on a repeat pass.
+    let finished = i128::from(progress.success_count)
+        + i128::from(progress.skip_count)
+        + i128::from(progress.error_count);
+    if branches.full_pages()
+        && (finished != i128::from(progress.current_page) * 100
+            || (progress.current_page > 0
+                && progress
+                    .next_page_token
+                    .as_ref()
+                    .is_none_or(|s| s.is_empty() || STANDARD.decode(s).is_err())))
+    {
+        progress = Progress::default();
+    }
+    let mut token = progress
+        .next_page_token
+        .as_ref()
+        .and_then(|s| STANDARD.decode(s).ok())
+        .unwrap_or_default();
+    loop {
+        let page = tokio::select! {
+            () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+            result = branches.page(100,token) => match result {
+                Ok(page) => page,
+                // Go's loader closes the task channel and returns accumulated counts.
+                Err(err) => {tracing::warn!(%err,"history scanner listing failed"); break;}
+            }
+        };
+        // Publish only completed pages, even while blocked halfway through
+        // the next one. Go retries consume these same counters and cursor.
+        let checkpoint = value::single(value::json(&progress));
+        for branch in page.branches {
+            tokio::select! {
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                result=limiter.wait_n(1,None)=>result.map_err(|e|Error::application(e.to_string(),"ScannerRateLimit",false))?,
+            }
+            context.heartbeat(Some(checkpoint.clone()));
+            if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref()))
+                < min_age
+            {
+                progress.skip_count += 1;
+                continue;
+            }
+            tokio::select! {
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                ok = inspect(branches.as_ref(),branch,shards) => if ok {progress.success_count+=1;} else {progress.error_count+=1;}
+            }
+        }
+        progress.current_page += 1;
+        token = page.next_page_token;
+        progress.next_page_token = (!token.is_empty()).then(|| STANDARD.encode(&token));
+        if token.is_empty() {
+            break;
+        }
+        context.heartbeat(Some(value::single(value::json(&progress))));
+    }
+    Ok(Some(value::single(value::json(&progress))))
+}
+
+async fn inspect(branches: &dyn Branches, branch: HistoryBranchDetail, shards: i32) -> bool {
+    let Some((namespace, rest)) = branch.info.split_once(':') else {
+        return false;
+    };
+    let Some((workflow, run)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    let Some(info) = branch.branch_info else {
+        return false;
+    };
+    match branches.describe(namespace, workflow, run).await {
+        Ok(()) => true,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
+            ) =>
+        {
+            branches
+                .delete(DeleteHistoryBranchRequest {
+                    shard_id: workflow_shard(namespace, workflow, shards),
+                    branch_token: info.encode_to_vec(),
+                })
+                .await
+                .is_ok()
+        }
+        Err(_) => false,
+    }
+}

@@ -8,11 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common"
+	"google.golang.org/grpc"
 	"math"
 	"net"
 	"os"
 	"os/exec"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,7 +31,9 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -43,6 +49,7 @@ import (
 	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/scanner"
+	scannerhistory "go.temporal.io/server/service/worker/scanner/history"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -187,6 +194,10 @@ func TestScannerCrashWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cli.Close()
+	if strings.HasPrefix(os.Getenv("SCENARIO"), "history-kill-go-") {
+		scanStore(t.Context(), t, cli, namespace, "go", false, nil, nil)
+		return
+	}
 	w := scanner.WorkerForEval(cli, scannerTasks(t), metrics.NoopMetricsHandler, cluster.Go)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
@@ -225,6 +236,15 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
 	ns := "evals-global-" + uuid.NewString()
+	scenario := os.Getenv("SCENARIO")
+	historyServer := scenario == "history-server" || scenario == "history-shutdown" || scenario == "history-disabled"
+	if historyServer {
+		impl["worker"] = cluster.Rust
+		serverEnv = append(serverEnv, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+		if scenario != "history-disabled" {
+			serverEnv = append(serverEnv, "TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1")
+		}
+	}
 	server := os.Getenv("SCENARIO") == "server"
 	if server {
 		impl["worker"] = cluster.Rust
@@ -368,7 +388,14 @@ func TestTaskQueueScanner(t *testing.T) {
 		all := &historypb.History{}
 		var out []string
 		workers := map[string]bool{}
-		events := cli.GetWorkflowHistory(ctx, scannerID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		id := scannerID
+		if strings.HasPrefix(os.Getenv("SCENARIO"), "history") {
+			id = "temporal-sys-history-scanner"
+		}
+		if historyServer {
+			id = "eval-history-server"
+		}
+		events := cli.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for events.HasNext() {
 			event, err := events.Next()
 			must(t, err)
@@ -401,6 +428,7 @@ func TestTaskQueueScanner(t *testing.T) {
 		}
 		replayer := worker.NewWorkflowReplayer()
 		scanner.RegisterForEval(replayer)
+		scanner.RegisterHistoryForEval(replayer)
 		if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), all); err != nil {
 			t.Errorf("Go cannot replay it: %v", err)
 		}
@@ -423,6 +451,298 @@ func TestTaskQueueScanner(t *testing.T) {
 		t.Logf("the same on both sides:\n%s", strings.Join(g, "\n"))
 	}
 	sides := []string{cluster.Go, cluster.Rust}
+
+	if historyServer {
+		t.Run(scenario, func(t *testing.T) {
+			cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+			must(t, err)
+			defer cli.Close()
+			svc := cli.WorkflowService()
+			_, err = svc.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+			must(t, err)
+			pid := c.PIDs()["worker"]
+			actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+			must(t, err)
+			binary, err := os.Stat(os.Getenv("RUST_SERVER"))
+			must(t, err)
+			if !os.SameFile(actual, binary) {
+				t.Fatal("expected real Rust server")
+			}
+			owner := fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, ns)
+			const queue = "temporal-sys-history-scanner-taskqueue-0"
+			const cron = "temporal-sys-history-scanner"
+			enabled := scenario != "history-disabled"
+			pollers := func(namespace, q string, kind enumspb.TaskQueueType) (int, error) {
+				r, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: namespace, TaskQueue: &taskqueuepb.TaskQueue{Name: q}, TaskQueueType: kind})
+				if err != nil {
+					return 0, err
+				}
+				for _, p := range r.Pollers {
+					if p.Identity != owner {
+						t.Fatalf("unexpected %s poller %s", q, p.Identity)
+					}
+				}
+				return len(r.Pollers), nil
+			}
+			eventually(t, "global worker active", 2*time.Minute, func() bool {
+				n, err := pollers(ns, "default-worker-tq", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+				return err == nil && n == 1
+			})
+			verify := func() {
+				for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+					want := 0
+					if enabled {
+						want = 1
+					}
+					n, err := pollers(ns, queue, kind)
+					must(t, err)
+					if n != want {
+						t.Fatalf("%v owners %d expected %d", kind, n, want)
+					}
+					t.Logf("%s %v owners %d", owner, kind, n)
+					n, err = pollers("temporal-system", queue, kind)
+					must(t, err)
+					if n != 0 {
+						t.Fatalf("unexpected production owners %d", n)
+					}
+				}
+			}
+			if !enabled {
+				verify()
+				_, err := cli.DescribeWorkflowExecution(ctx, cron, "")
+				var missing *serviceerror.NotFound
+				if !errors.As(err, &missing) {
+					t.Fatalf("expected no History cron, got %v", err)
+				}
+				must(t, c.StopService("worker"))
+				return
+			}
+			var cronRun string
+			eventually(t, "automatic History cron", time.Minute, func() bool {
+				state, err := cli.DescribeWorkflowExecution(ctx, cron, "")
+				if err != nil {
+					return false
+				}
+				cronRun = state.WorkflowExecutionInfo.Execution.RunId
+				return cronRun != ""
+			})
+			e, err := cli.GetWorkflowHistory(ctx, cron, cronRun, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+			must(t, err)
+			a := e.GetWorkflowExecutionStartedEventAttributes()
+			if a.GetCronSchedule() != "0 */12 * * *" || a.GetIdentity() != owner || a.GetTaskQueue().GetName() != queue || a.GetWorkflowType().GetName() != "temporal-sys-history-scanner-workflow" || a.GetWorkflowRunTimeout().AsDuration() != 0 {
+				t.Fatalf("unexpected History cron %v", a)
+			}
+			t.Logf("registered History cron %s by %s", cronRun, owner)
+			verify()
+			scanStore(ctx, t, cli, ns, owner, false, nil, c)
+			_, owners := history(t, cli, ns)
+			if !owners[owner] || (scenario == "history-shutdown" && !owners["go"]) {
+				t.Fatalf("missing workers %v", owners)
+			}
+			if scenario == "history-server" {
+				verify()
+				must(t, c.StopService("worker"))
+			}
+			state, err := cli.DescribeWorkflowExecution(ctx, cron, "")
+			must(t, err)
+			if state.WorkflowExecutionInfo.Execution.RunId != cronRun {
+				t.Fatal("cron changed during handoff")
+			}
+		})
+		return
+	}
+	if name := os.Getenv("SCENARIO"); strings.HasPrefix(name, "history-kill-") {
+		t.Run(name, func(t *testing.T) {
+			cli, ns := setup(t)
+			side := strings.Split(name, "-")[3]
+			scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"), nil)
+			events, owners := history(t, cli, ns)
+			if !owners[side] || !strings.Contains(strings.Join(events, "\n"), "ActivityTaskStarted attempt 2") {
+				t.Fatalf("missing recovery %v", events)
+			}
+		})
+		return
+	}
+	if os.Getenv("SCENARIO") == "history-store" {
+		t.Run("history-store", func(t *testing.T) {
+			for _, resume := range []bool{false, true} {
+				outcomes := map[string][]string{}
+				for _, side := range sides {
+					t.Run(fmt.Sprintf("%s-resume-%t", side, resume), func(t *testing.T) {
+						cli, ns := setup(t)
+						scanStore(ctx, t, cli, ns, side, resume, rustCommand(ns, "--history-store"), nil)
+						events, owners := history(t, cli, ns)
+						if !owners[side] {
+							t.Fatalf("missing owner %s", side)
+						}
+						outcomes[side] = events
+					})
+				}
+				same(t, outcomes)
+			}
+		})
+		return
+	}
+
+	if os.Getenv("SCENARIO") == "history" {
+		t.Run("history", func(t *testing.T) {
+			outcomes := map[string][]string{}
+			for _, side := range sides {
+				t.Run(side, func(t *testing.T) {
+					cli, ns := setup(t)
+					extra := "orphan:other"
+					for common.WorkflowIDToHistoryShard("ns", extra, 4) == common.WorkflowIDToHistoryShard("ns", "namespace", 4) {
+						extra += "x"
+					}
+					fixture := &branchInventory{remaining: map[string]bool{}, pages: [][]string{{"live", "orphan:with:colon", "young", "invalid"}, {"closed", "namespace", "transient", "blocked", extra}}}
+					for _, page := range fixture.pages {
+						for _, id := range page {
+							fixture.remaining[id] = true
+						}
+					}
+					activityGo := side == cluster.Go
+					w := scanner.HistoryWorkerForEval(cli, fixture, &branchLookup{}, activityGo)
+					must(t, w.Start())
+					defer w.Stop()
+					mode := "--history-activity"
+					if activityGo {
+						mode = "--history-workflow"
+					}
+					cmd := rustCommand(ns, mode)
+					data, err := json.Marshal(fixture.pages)
+					must(t, err)
+					cmd.Env = append(cmd.Env, "HISTORY_FIXTURE="+string(data))
+					var output bytes.Buffer
+					cmd.Stdout = &output
+					must(t, cmd.Start())
+					defer cmd.Process.Kill()
+					run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "temporal-sys-history-scanner", TaskQueue: "temporal-sys-history-scanner-taskqueue-0"}, "temporal-sys-history-scanner-workflow")
+					must(t, err)
+					bounded, stop := context.WithTimeout(ctx, 90*time.Second)
+					defer stop()
+					must(t, run.Get(bounded, nil))
+					must(t, cmd.Process.Signal(os.Interrupt))
+					must(t, cmd.Wait())
+					events, owners := history(t, cli, ns)
+					if !owners[cluster.Go] || !owners[cluster.Rust] {
+						t.Fatalf("missing handoff %v", owners)
+					}
+					fixture.mu.Lock()
+					deletes := fixture.deletes
+					var kept []string
+					if activityGo {
+						for id := range fixture.remaining {
+							kept = append(kept, id)
+						}
+					}
+					fixture.mu.Unlock()
+					if !activityGo {
+						for _, line := range strings.Split(output.String(), "\n") {
+							if id, ok := strings.CutPrefix(line, "retained "); ok {
+								kept = append(kept, id)
+							}
+							if strings.HasPrefix(line, "delete ") {
+								deletes = append(deletes, line)
+							}
+						}
+					}
+					sort.Strings(kept)
+					if !reflect.DeepEqual(kept, []string{"blocked", "closed", "invalid", "live", "transient", "young"}) {
+						t.Fatalf("unexpected survivors %v", kept)
+					}
+					t.Logf("retained %v", kept)
+					sort.Strings(deletes)
+					var want []string
+					for _, id := range []string{"orphan:with:colon", "namespace", "blocked", extra} {
+						want = append(want, fmt.Sprintf("delete %d %s", common.WorkflowIDToHistoryShard("ns", id, 4), id))
+					}
+					sort.Strings(want)
+					if !reflect.DeepEqual(deletes, want) {
+						t.Fatalf("delete attempts %v want %v", deletes, want)
+					}
+					it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					for it.HasNext() {
+						event, err := it.Next()
+						must(t, err)
+						if a := event.GetActivityTaskStartedEventAttributes(); a != nil && a.Identity != side {
+							t.Fatalf("activity owner %s", a.Identity)
+						}
+						if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+							var counts struct {
+								SuccessCount, ErrorCount, SkipCount, CurrentPage int
+								NextPageToken                                    []byte
+							}
+							must(t, json.Unmarshal(a.Result.Payloads[0].Data, &counts))
+							if counts.SuccessCount != 5 || counts.ErrorCount != 3 || counts.SkipCount != 1 || counts.CurrentPage != 2 || len(counts.NextPageToken) != 0 {
+								t.Fatalf("unexpected progress %+v", counts)
+							}
+							t.Logf("%s progress %+v delete attempts %v", side, counts, deletes)
+						}
+					}
+					outcomes[side] = events
+				})
+			}
+			same(t, outcomes)
+			t.Run("resume", func(t *testing.T) {
+				cli, ns := setup(t)
+				workflow := scanner.HistoryWorkerForEval(cli, nil, nil, false)
+				must(t, workflow.Start())
+				defer workflow.Stop()
+				const queue = "temporal-sys-history-scanner-taskqueue-0"
+				first := worker.New(cli, queue, worker.Options{Identity: "go-checkpoint", DisableWorkflowWorker: true})
+				first.RegisterActivityWithOptions(func(ctx context.Context) error {
+					// Six earlier orphans are already gone. Restarting at page one would count only three records.
+					activity.RecordHeartbeat(ctx, scannerhistory.ScavengerHeartbeatDetails{SuccessCount: 7, CurrentPage: 1, NextPageToken: []byte{255, 1}})
+					return errors.New("fixture handoff")
+				}, activity.RegisterOptions{Name: "temporal-sys-history-scanner-scvg-activity"})
+				must(t, first.Start())
+				var stopFirst sync.Once
+				defer stopFirst.Do(first.Stop)
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "temporal-sys-history-scanner", TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
+				must(t, err)
+				eventually(t, "persisted Go checkpoint", 30*time.Second, func() bool {
+					state, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+					must(t, err)
+					for _, a := range state.PendingActivities {
+						if a.Attempt == 2 && a.HeartbeatDetails != nil {
+							return true
+						}
+					}
+					return false
+				})
+				stopFirst.Do(first.Stop)
+				cmd := rustCommand(ns, "--history-activity")
+				cmd.Env = append(cmd.Env, `HISTORY_FIXTURE=[["live"],["orphan:with:colon","closed"]]`)
+				var output bytes.Buffer
+				cmd.Stdout = &output
+				must(t, cmd.Start())
+				defer cmd.Process.Kill()
+				bounded, stop := context.WithTimeout(ctx, 60*time.Second)
+				defer stop()
+				must(t, run.Get(bounded, nil))
+				must(t, cmd.Process.Signal(os.Interrupt))
+				must(t, cmd.Wait())
+				events, owners := history(t, cli, ns)
+				if !owners[cluster.Rust] || !strings.Contains(strings.Join(events, "\n"), "ActivityTaskStarted attempt 2") {
+					t.Fatalf("no Rust retry %v", events)
+				}
+				it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				var counts scannerhistory.ScavengerHeartbeatDetails
+				for it.HasNext() {
+					event, err := it.Next()
+					must(t, err)
+					if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
+						must(t, json.Unmarshal(a.Result.Payloads[0].Data, &counts))
+					}
+				}
+				if counts.CurrentPage != 2 || counts.SuccessCount != 9 || counts.ErrorCount != 0 || counts.SkipCount != 0 || len(counts.NextPageToken) != 0 || !strings.Contains(output.String(), "retained live") || !strings.Contains(output.String(), "retained closed") || strings.Contains(output.String(), "retained orphan:") {
+					t.Fatalf("bad resume %+v %s", counts, output.String())
+				}
+				t.Logf("Rust resumed Go checkpoint %+v %s", counts, output.String())
+			})
+		})
+		return
+	}
 
 	t.Run("scan", func(t *testing.T) {
 		outcomes := map[string][]string{}
@@ -727,4 +1047,79 @@ func orEmpty(p *commonpb.Payloads) *commonpb.Payloads {
 		return &commonpb.Payloads{}
 	}
 	return p
+}
+
+// Only these three methods are reachable. Neither worker can open a real history store.
+type branchInventory struct {
+	persistence.ExecutionManager
+	remaining map[string]bool
+	pages     [][]string
+	mu        sync.Mutex
+	deletes   []string
+}
+
+func (b *branchInventory) GetAllHistoryTreeBranches(_ context.Context, r *persistence.GetAllHistoryTreeBranchesRequest) (*persistence.GetAllHistoryTreeBranchesResponse, error) {
+	if r.PageSize != 100 {
+		panic("unexpected page size")
+	}
+	response := &persistence.GetAllHistoryTreeBranchesResponse{}
+	index := 0
+	if len(r.NextPageToken) == 0 {
+		response.NextPageToken = []byte{255, 1}
+	} else if bytes.Equal(r.NextPageToken, []byte{255, 1}) {
+		index = 1
+	} else {
+		panic("invalid page token")
+	}
+	for _, id := range b.pages[index] {
+		age := 72 * time.Hour
+		if id == "young" {
+			age = time.Hour
+		}
+		info := "ns:" + id + ":run"
+		if id == "invalid" {
+			info = "malformed"
+		}
+		response.Branches = append(response.Branches, persistence.HistoryBranchDetail{Info: info, ForkTime: timestamppb.New(time.Now().Add(-age)), BranchInfo: &persistencespb.HistoryBranch{TreeId: "tree", BranchId: id}})
+	}
+	return response, nil
+}
+
+type branchLookup struct {
+	historyservice.HistoryServiceClient
+}
+
+func (b *branchLookup) DescribeMutableState(_ context.Context, r *historyservice.DescribeMutableStateRequest, _ ...grpc.CallOption) (*historyservice.DescribeMutableStateResponse, error) {
+	if r.NamespaceId != "ns" || r.Execution.RunId != "run" {
+		panic("incorrect execution")
+	}
+	switch r.Execution.WorkflowId {
+	case "live", "closed":
+		return &historyservice.DescribeMutableStateResponse{}, nil
+	case "namespace":
+		return nil, serviceerror.NewNamespaceNotFound("ns")
+	case "transient":
+		return nil, serviceerror.NewUnavailable("transient")
+	case "blocked":
+		return nil, serviceerror.NewNotFound("gone")
+	default:
+		if strings.HasPrefix(r.Execution.WorkflowId, "orphan:") {
+			return nil, serviceerror.NewNotFound("gone")
+		}
+		panic("unexpected lookup")
+	}
+}
+func (b *branchInventory) DeleteHistoryBranch(_ context.Context, r *persistence.DeleteHistoryBranchRequest) error {
+	branch, err := serialization.NewSerializer().HistoryBranchFromBlob(r.BranchToken)
+	if err != nil || branch.TreeId != "tree" {
+		panic("bad branch token")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.deletes = append(b.deletes, fmt.Sprintf("delete %d %s", r.ShardID, branch.BranchId))
+	if branch.BranchId == "blocked" {
+		return errors.New("blocked")
+	}
+	delete(b.remaining, branch.BranchId)
+	return nil
 }

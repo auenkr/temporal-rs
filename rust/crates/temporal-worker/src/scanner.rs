@@ -4,6 +4,7 @@
 //! The workflow must have [`TASK_QUEUE`] for itself: a worker of that queue without the activity would
 //! take tasks away from one that has it.
 
+pub mod history;
 pub mod taskqueue;
 
 pub use taskqueue::register_activities;
@@ -86,7 +87,11 @@ pub fn worker_config(namespace: &str, identity: &str, config: &Arc<Collection>) 
 }
 
 pub fn register_workflow(registry: &mut Registry) {
-    registry.workflow(WORKFLOW_TYPE, |context, _| async move {
+    register_scan(registry, WORKFLOW_TYPE, ACTIVITY);
+}
+
+fn register_scan(registry: &mut Registry, workflow: &'static str, activity: &'static str) {
+    registry.workflow(workflow, move |context, _| async move {
         let options = ActivityOptions {
             schedule_to_start: Duration::from_secs(5 * 60),
             start_to_close: FOREVER,
@@ -100,7 +105,7 @@ pub fn register_workflow(registry: &mut Registry) {
             ..Default::default()
         };
         context
-            .execute_activity(options, ACTIVITY, [])
+            .execute_activity(options, activity, [])
             .get()
             .await?;
         Ok(None)
@@ -140,6 +145,28 @@ pub async fn start_with_retry(
     identity: &str,
     stop: &CancellationToken,
 ) {
+    start_queue(frontend, namespace, identity, stop, start_request).await;
+}
+
+pub(crate) fn history_request(namespace: &str, identity: &str) -> StartWorkflowExecutionRequest {
+    let mut request = start_request(namespace, identity);
+    request.workflow_id = history::WORKFLOW_ID.into();
+    request.workflow_type = Some(WorkflowType {
+        name: history::WORKFLOW_TYPE.into(),
+    });
+    request.task_queue.as_mut().unwrap().name = history::TASK_QUEUE.into();
+    request.workflow_run_timeout = Some(Default::default());
+    request
+}
+
+type StartRequest = fn(&str, &str) -> StartWorkflowExecutionRequest;
+pub(crate) async fn start_queue(
+    frontend: &dyn WorkflowService,
+    namespace: &str,
+    identity: &str,
+    stop: &CancellationToken,
+    make: StartRequest,
+) {
     let policy = Exponential::new(Duration::SECOND)
         .maximum(Duration::MINUTE)
         .expiration(Duration::ZERO);
@@ -147,7 +174,7 @@ pub async fn start_with_retry(
         policy,
         |_: &ServiceError| true,
         None,
-        || start(frontend, namespace, identity),
+        || start(frontend, make(namespace, identity)),
     );
     tokio::select! {
         biased;
@@ -158,10 +185,14 @@ pub async fn start_with_retry(
 
 async fn start(
     frontend: &dyn WorkflowService,
-    namespace: &str,
-    identity: &str,
+    start: StartWorkflowExecutionRequest,
 ) -> Result<(), ServiceError> {
-    let mut request = Request::new(start_request(namespace, identity));
+    let workflow_type = start
+        .workflow_type
+        .as_ref()
+        .map(|t| t.name.clone())
+        .unwrap_or_default();
+    let mut request = Request::new(start);
     request.set_timeout(START_TIMEOUT.to_std());
     let response = tokio::time::timeout(
         START_TIMEOUT.to_std(),
@@ -171,7 +202,7 @@ async fn start(
     let error = match response {
         Ok(Ok(_)) => {
             tracing::info!(
-                workflow_type = WORKFLOW_TYPE,
+                %workflow_type,
                 "workflow successfully started"
             );
             return Ok(());
@@ -182,7 +213,7 @@ async fn start(
     if matches!(error.kind(), ErrorKind::WorkflowExecutionAlreadyStarted(_)) {
         return Ok(());
     }
-    tracing::error!(workflow_type = WORKFLOW_TYPE, %error, "error starting workflow");
+    tracing::error!(%workflow_type, %error, "error starting workflow");
     Err(error)
 }
 

@@ -26,6 +26,12 @@ use temporal_workflow::{
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+struct HistoryScan {
+    branches: Arc<dyn scanner::history::Branches>,
+    shards: std::num::NonZeroU32,
+    frontend: Arc<dyn WorkflowService>,
+}
+
 pub struct Global {
     namespace: String,
     frontend: Frontend,
@@ -33,6 +39,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    history_scan: Option<HistoryScan>,
     scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
 
@@ -61,11 +68,26 @@ impl Global {
             dlq,
             forwarding,
             scanner: None,
+            history_scan: None,
         })
     }
 
     pub fn with_scanner(mut self, tasks: TaskManager, client: Arc<dyn WorkflowService>) -> Self {
         self.scanner = Some((tasks, client));
+        self
+    }
+
+    pub fn with_history_scanner(
+        mut self,
+        branches: Arc<dyn scanner::history::Branches>,
+        shards: std::num::NonZeroU32,
+        frontend: Arc<dyn WorkflowService>,
+    ) -> Self {
+        self.history_scan = Some(HistoryScan {
+            branches,
+            shards,
+            frontend,
+        });
         self
     }
 
@@ -88,6 +110,23 @@ impl Global {
             scan.run_activities_as(scanner::activity_caller());
             result.push((scanner::TASK_QUEUE, scan));
         }
+        if let Some(history) = &self.history_scan {
+            let mut scan = Registry::new();
+            scanner::history::register_workflow(&mut scan);
+            let qps = keys::SCANNER_PERSISTENCE_MAX_QPS.get(&self.config);
+            scanner::history::register_limited(
+                &mut scan,
+                history.branches.clone(),
+                history.shards,
+                keys::HISTORY_SCANNER_DATA_MIN_AGE
+                    .get(&self.config)
+                    .get()
+                    .to_std(),
+                move || qps.get(),
+            );
+            scan.run_activities_as(scanner::activity_caller());
+            result.push((scanner::history::TASK_QUEUE, scan));
+        }
         if parent_enabled {
             let mut parent = Registry::new();
             parent_close::register_workflow(&mut parent);
@@ -103,8 +142,10 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
-        let mut options = if queue == scanner::TASK_QUEUE {
-            scanner::worker_config(&self.namespace, identity, &self.config)
+        let mut options = if queue == scanner::TASK_QUEUE || queue == scanner::history::TASK_QUEUE {
+            let mut options = scanner::worker_config(&self.namespace, identity, &self.config);
+            options.task_queue = queue.to_owned();
+            options
         } else {
             WorkerConfig::new(&self.namespace, queue, identity)
         };
@@ -174,6 +215,22 @@ impl NamespaceRuntime for Global {
                     scanner::start_with_retry(client.as_ref(), &namespace, &identity, &token).await;
                 })
             });
+            let history_starter = self.history_scan.as_ref().map(|h| {
+                let client = h.frontend.clone();
+                let namespace = self.namespace.clone();
+                let identity = plan.options.identity.clone();
+                let token = startup.clone();
+                tokio::spawn(async move {
+                    scanner::start_queue(
+                        client.as_ref(),
+                        &namespace,
+                        &identity,
+                        &token,
+                        scanner::history_request,
+                    )
+                    .await;
+                })
+            });
             let mut tasks = JoinSet::new();
             for (queue, registry) in self.queues(enabled.get()) {
                 tasks.spawn(worker::run(
@@ -194,11 +251,16 @@ impl NamespaceRuntime for Global {
                 Some(task) => task.await,
                 None => Ok(()),
             };
+            let history_started = match history_starter {
+                Some(task) => task.await,
+                None => Ok(()),
+            };
             group.cancel();
             let mut results = completed.into_iter().collect::<Vec<_>>();
             while let Some(result) = tasks.join_next().await {
                 results.push(result);
             }
+            history_started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             for result in results {
                 result
