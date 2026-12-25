@@ -27,8 +27,10 @@ Actions runs:
 - 51712742995 (CI) on `2f6aab93`: passed, the check job and all evals.
 - On `t3/claude-m8-dlq-id-reuse`: 51714777322 (CI) on `2de54cde` and 51717437281 (Persistence) on `79fdc1ca` passed.
   51713978462 (Persistence) failed because the test harness could not decode the answer of a Rust merge.
-- This branch with that one merged: live eval 51720600082 on `7ca9e4c4`, CI 51720956884 and Persistence 51721021958 on
-  `0e1211cb` (the same code, formatted): running.
+- This branch with that one merged: live eval 51720600082 on `7ca9e4c4` passed, with the guarded delete. CI 51720956884
+  on `0e1211cb` (the same code, formatted): running.
+- 51721021958 (Persistence) on `0e1211cb` failed in the new test of identical content on all three databases. The test
+  was wrong: it expected Go and Rust to write the same bytes for a task. The other DLQ tests passed.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -149,10 +151,12 @@ Risks that remain by decision:
 - Go merges can delete unapplied tasks, and Go or Rust purges to an old ID can too. Merge or purge from one place at a
   time, and list again before a purge with an ID.
 - A purge without an end hides all later tasks. Give the ID of the last listed message instead.
-- The guarded delete compares content. Sources deliver at least once, so a repeated task can have the same bytes and
-  the ID of the one that was merged, and is then deleted as well. That is harmless while the namespace still has what
-  the task sets, as versions make the repetition a no-op. If the namespace was deleted between applying and deleting,
-  the repetition would have created it again, and now does not. Without a unique ID the rows cannot be told apart.
+- The guarded delete compares content. Sources deliver at least once, so a repeated task can have the ID of the one that
+  was merged. If the same implementation wrote both, the bytes are the same and the repetition is deleted as well. Go
+  and Rust order the fields of a task differently (Go puts the oneof last), so a repetition by the other one is kept.
+  The delete is harmless while the namespace still has what the task sets, as versions make the repetition a no-op. If
+  the namespace was deleted between applying and deleting, the repetition would have created it again, and now does
+  not. Without a unique ID the rows cannot be told apart.
 
 ## Deviations
 

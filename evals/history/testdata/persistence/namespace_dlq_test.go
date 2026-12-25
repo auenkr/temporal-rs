@@ -550,40 +550,64 @@ func TestRustNamespaceDLQInterruptedMerge(t *testing.T) {
 					require.Equal(t, want, f.state("new"))
 				})
 
-				// The source delivers at least once, so the same bytes can come again. Nothing tells the
-				// two rows apart, and the second is deleted too.
-				identical := func(t *testing.T, change func(f *dlqFixture, id string)) *dlqFixture {
-					f := fixture.reset(t)
-					id := uuid.NewString()
-					f.published["task"] = id
-					task := f.task("task", id)
-					require.NoError(t, f.queues[writer].PublishToDLQ(f.ctx, task))
-					require.NoError(t, f.rustMerge(nil, at, func() {
-						old := rows(f)
-						require.NoError(t, f.merge(other, nil, nil))
-						require.Empty(t, rows(f))
-						change(f, id)
-						require.NoError(t, f.queues[writer.other()].PublishToDLQ(f.ctx, task))
-						require.Equal(t, old, rows(f))
-					}))
-					require.Empty(t, rows(f))
-					return f
-				}
-				t.Run(name+"/the same task", func(t *testing.T) {
-					f := identical(t, func(*dlqFixture, string) {})
-					require.Equal(t, applied, f.state("task"))
-				})
-				// The known limitation: the repeated task would have created the namespace again.
-				t.Run(name+"/the same task after its namespace was deleted", func(t *testing.T) {
-					f := identical(t, func(f *dlqFixture, id string) {
-						require.NoError(f, f.namespaces.DeleteNamespace(f.ctx, &p.DeleteNamespaceRequest{ID: id}))
-					})
-					want := applied
-					if at == "delete" {
-						want = lost
+				// The source delivers at least once, so the same task can come again. If the same
+				// implementation writes it, nothing tells the two rows apart, and the second is deleted too.
+				// Go and Rust order the fields differently, so the row of the other one is kept.
+				for _, second := range both {
+					kept := second != writer
+					repeated := func(t *testing.T, change func(f *dlqFixture, id string)) *dlqFixture {
+						f := fixture.reset(t)
+						id := uuid.NewString()
+						f.published["task"] = id
+						task := f.task("task", id)
+						require.NoError(t, f.queues[writer].PublishToDLQ(f.ctx, task))
+						var repetition []*p.QueueMessage
+						require.NoError(t, f.rustMerge(nil, at, func() {
+							old := rows(f)
+							require.Len(t, old, 1)
+							require.NoError(t, f.merge(other, nil, nil))
+							require.Empty(t, rows(f))
+							change(f, id)
+							require.NoError(t, f.queues[second].PublishToDLQ(f.ctx, task))
+							repetition = rows(f)
+							require.Len(t, repetition, 1)
+							require.Equal(t, old[0].ID, repetition[0].ID)
+							if kept {
+								require.NotEqual(t, old[0].Data, repetition[0].Data)
+							} else {
+								require.Equal(t, old, repetition)
+							}
+						}))
+						if kept {
+							require.Equal(t, repetition, rows(f))
+						} else {
+							require.Empty(t, rows(f))
+						}
+						return f
 					}
-					require.Equal(t, want, f.state("task"))
-				})
+					name := fmt.Sprintf("%s/the same task from %s", name, second)
+					t.Run(name, func(t *testing.T) {
+						f := repeated(t, func(*dlqFixture, string) {})
+						require.Equal(t, applied, f.state("task"))
+					})
+					// The known limitation: the repeated task would have created the namespace again.
+					t.Run(name+" after its namespace was deleted", func(t *testing.T) {
+						f := repeated(t, func(f *dlqFixture, id string) {
+							require.NoError(f, f.namespaces.DeleteNamespace(f.ctx, &p.DeleteNamespaceRequest{ID: id}))
+						})
+						want := lost
+						switch {
+						case at == "read":
+							// The interrupted merge applies its copy afterwards.
+							want = applied
+						case kept && other == inGo:
+							want = hidden
+						case kept:
+							want = visible
+						}
+						require.Equal(t, want, f.state("task"))
+					})
+				}
 			}
 		}
 	}
