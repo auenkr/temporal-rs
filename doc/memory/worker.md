@@ -438,3 +438,41 @@ Combined 2a69673e, bbb8cd8d and M4 40d355f4, including M7 fba0ed64. Keep all six
 [Global registration job 159907615067](https://github.com/auenkr/temporal-rs/actions/runs/51723922531/job/159907615067) on b3c89988 used one Rust PID 18435 for both jobs. Workflow/activity owner counts were 1/1 on parent-close and default, 0/1 on DLQ activity. The system namespace had none. CI 51723922534, Worker components 51723922531, client interop 51723922597 and formatting 51723922580 all passed. This is dedicated namespace evidence only.
 
 [Drainage probe job 159902472710](https://github.com/auenkr/temporal-rs/actions/runs/51723679601/job/159902472710) on 7c9cc831 showed the signal-mode parent LastChangedTime and LastCheckedTime initially both 1798174247.255279335, then 1798174247.265749890 and 1798174251.287636775 before either rejected delete. The parent can change independently of the delete. The original failing snapshot did not include its changed fields. Retain exact equality after both workflows see the first refreshed summary.
+
+### Official Rust SDK application worker on four Rust services
+
+Dispatch evals.yml with scenario=application_worker and iterations=10.
+The comparison uses a fresh PostgreSQL database pair and eval namespace
+for each arm. The original Go SDK client drives the same assertions
+throughout. The Go SDK worker runs on Go services in baseline and on
+Rust services in app_go. In app_rust the harness skips construction of
+the Go worker and starts the official temporalio-sdk 1.4.0 application
+example instead. Each candidate is compared to baseline and the two
+application workers are also compared directly.
+
+[Actions 51768111799](https://github.com/auenkr/temporal-rs/actions/runs/51768111799/job/160038790917)
+on b63189fc passed all three arms. Each ran workflow_complete,
+workflow_activity, signal, query and visibility_list ten times. They
+check the five-event completion history, echo result and activity event
+counts, signal payload, query before and after close, and paginated
+visibility over three completed workflows. The wait workflow consumes
+the existing finish signal and exposes the existing state query.
+
+The four server PIDs and executable paths are checked against the chosen
+binary. The application binary is verified through /proc before and after
+the scenarios. The worker derives its identity from its PID and namespace.
+All 70 workflow histories in app_rust had workflow task starts. All 120
+workflow task starts and 40 activity starts matched
+rust-sdk-29164@evals-934fdfa1-854c-444a-864b-6a8114d52039.
+The app_rust.json artifact records these counts and the executable.
+The query result is checked by the driver. Query tasks have no separate
+durable task-start identity in history.
+
+The production negative check ran before the worker-batch build and
+rejected the unconfigured Rust Worker as expected. Both Rust service
+arms opt into a dedicated batch namespace. This comparison checks the
+application worker, not system queue coverage or batch ownership across
+restarts. The full isolated-worker matrix retains that separate check.
+The driver remains Go and this subset excludes restart, cancellation,
+updates, timers, child workflows, continue-as-new and retry parity.
+No service endpoint changed.
