@@ -229,7 +229,7 @@ func (f *dlqFixture) merge(by implementation, token []byte, during func()) error
 		return err
 	}
 	if during == nil && f.protection != anchor {
-		_, err := rust[struct{}](f.ctx, f.queues[inRust].(*rustReplicationQueue).m, "MergeDLQ", map[string]any{
+		_, err := rust[replicationTaskPage](f.ctx, f.queues[inRust].(*rustReplicationQueue).m, "MergeDLQ", map[string]any{
 			"ClusterName": rustTestCluster, "LastMessageID": int64(math.MaxInt64), "PageSize": 100, "PageToken": token,
 		})
 		return err
@@ -577,7 +577,7 @@ func TestRustNamespaceDLQConcurrent(t *testing.T) {
 				}
 			}
 			var writers, mergers sync.WaitGroup
-			errs := make(chan error, len(jobs))
+			errs := make(chan error, len(jobs)+len(test.mergers))
 			for _, jobs := range jobs {
 				writers.Go(func() {
 					for _, job := range jobs {
@@ -604,6 +604,9 @@ func TestRustNamespaceDLQConcurrent(t *testing.T) {
 						select {
 						case <-done:
 							t.Logf("%s: %d merges, %d failed", by, merges, failed)
+							if merges == failed {
+								errs <- fmt.Errorf("no merge by %s succeeded", by)
+							}
 							return
 						default:
 							merges++
