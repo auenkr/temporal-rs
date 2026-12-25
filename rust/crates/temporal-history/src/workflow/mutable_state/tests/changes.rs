@@ -320,7 +320,7 @@ fn scheduler_callback_requires_exact_root_and_envelope() {
         };
         nexus.header
     };
-    let validate = |ns, request, target, envelope| {
+    let validate = |ns, request, target: &ComponentRef, envelope| {
         super::super::callbacks::scheduler_token(ns, request, &headers(target, envelope))
     };
     let valid = validate("ns", "sched-auto-one", &root, true).unwrap();
