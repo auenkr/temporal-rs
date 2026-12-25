@@ -352,7 +352,10 @@ async fn invalid_commands_fail_the_workflow_task() {
     assert_eq!(run.unwritten(client_name::GO_SDK, 100).await, [scheduled]);
     assert!(run.unwritten(client_name::UI, 100).await.is_empty());
     let (task, retry) = run.poll().await;
-    assert_eq!(run.unwritten(client_name::GO_SDK, 1).await, [scheduled, started]);
+    assert_eq!(
+        run.unwritten(client_name::GO_SDK, 1).await,
+        [scheduled, started]
+    );
     assert!(run.unwritten(client_name::CLI, 1).await.is_empty());
     assert_eq!(task.attempt, 2);
     assert_eq!(task.history.unwrap().events.len(), 6);
