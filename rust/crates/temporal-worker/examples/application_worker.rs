@@ -1,5 +1,7 @@
 //! Official SDK counterpart to the general Go application worker.
 //! Workflow names, signals, queries and JSON payloads are shared with the Go driver.
+#[path = "application_worker/driver.rs"]
+mod driver;
 use anyhow::{Result, ensure};
 use std::{env, process, time::Duration};
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
@@ -81,6 +83,7 @@ async fn main() -> Result<()> {
         "expected an isolated eval namespace"
     );
     let endpoint = Url::parse(&env::var("TEMPORAL_ADDRESS")?)?;
+    if env::args().nth(1).as_deref()==Some("--driver"){return driver::run(endpoint,namespace).await;}
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let identity = format!("rust-sdk-{}@{namespace}", process::id());
     let connection =

@@ -172,6 +172,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		if impl["worker"] != cluster.Rust {
 			return errors.New("Rust application requires all Rust services")
 		}
+        if os.Getenv("APPLICATION_DRIVER")=="rust"{return runRustDriver(ctx,namespace,result,iterations)}
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}
 	env, err := scenarios.SetupNamespace(ctx, c, namespace)
