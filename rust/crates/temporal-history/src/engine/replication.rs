@@ -498,7 +498,10 @@ impl WorkflowApi {
                         .await;
                 }
                 if stale_reset {
-                    if !redrive && batches.last().unwrap().last().unwrap().event_type() == EventType::WorkflowTaskStarted {
+                    if !redrive
+                        && batches.last().unwrap().last().unwrap().event_type()
+                            == EventType::WorkflowTaskStarted
+                    {
                         return Err(Error::NotPorted("mixed signals outside passive redrive"));
                     }
                     return self
