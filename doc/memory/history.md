@@ -1543,3 +1543,9 @@ The combined ca4049ee case also hit this precondition in job 160039214142 after 
 On 56d4ecbc, Actions 51774690504 job 160060029268 (artifact 17846345079) persisted reader 1048576, rejected versions 11 and 12, then applied and replayed task 1048612. Both histories matched before and after restart. The subsequent forward reset timed out with missing history. The run was retained without retry.
 
 The bd19278b integration routes earlier events from the current owner through verify_replay, including direct RPCs. It checks persisted bytes and cannot write. Only direct former-local signals on the passive side can enter the suppressed-reset path. The focused restart case injects a previous-epoch delivery before the reset and checks rejection of changed payloads. The full live matrix separately verifies the lost signal reply.
+
+Verification of afa803084aa3eac3cbd018c2fd3f12337a0447fb (56d4ecbc + bd19278b), preserved on wip/m6-reapply-epoch and its focused ref:
+
+- CI 51779875529 job 160079947418 passed 16 service combinations with 22 scenarios each, including both all-Rust combinations.
+- Focused 51779882924 passed 10/10 on the first attempt. Job 160076635512 rejected versions 11 and 12, held cursor 1048589 behind task 1048625, replayed the same ID after restart, rejected the changed prior payload, then delivered epoch-1 task 1048604 before reset 2097180. The histories matched at three and seven events. This requires an existing durable reader.
+- Live 51779878824 passed 28/28 after a single failed-only rerun. Job 160076620182 passed reset and duplicate checks before its routing poll was canceled at version 2 (artifact 17848676381). Job 160095724186 passed unchanged. The cancellation has no diagnosed fix. All four signal cases passed on the first attempt with exactly two Admin calls and one active signal.
