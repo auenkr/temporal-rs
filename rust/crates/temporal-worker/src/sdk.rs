@@ -244,12 +244,28 @@ impl VersionActivities {
     }
 
     #[activity(name = "MigrateScheduleToChasm")]
-    async fn schedule_migrate(self: Arc<Self>, _ctx: ActivityContext, input: RawValue) -> Result<(),ActivityError> {
-        crate::scheduler::migrate(&self.matching.id,&self.matching.scheduler_settings,self.matching.migration.as_ref(),decode(input)?).await.map_err(|error|{
-            let info=error.application_info();
-            ActivityError::application(temporalio_common::error::ApplicationFailure::builder(error.failure().message.clone())
-                .type_name(info.map(|i|i.r#type.clone()).unwrap_or_default())
-                .non_retryable(info.is_some_and(|i|i.non_retryable)).build())
+    async fn schedule_migrate(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: RawValue,
+    ) -> Result<(), ActivityError> {
+        crate::scheduler::migrate(
+            &self.matching.id,
+            &self.matching.scheduler_settings,
+            self.matching.migration.as_ref(),
+            decode(input)?,
+        )
+        .await
+        .map_err(|error| {
+            let info = error.application_info();
+            ActivityError::application(
+                temporalio_common::error::ApplicationFailure::builder(
+                    error.failure().message.clone(),
+                )
+                .type_name(info.map(|i| i.r#type.clone()).unwrap_or_default())
+                .non_retryable(info.is_some_and(|i| i.non_retryable))
+                .build(),
+            )
         })
     }
 

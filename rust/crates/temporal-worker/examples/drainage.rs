@@ -2,10 +2,10 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     self as history, history_service_client::HistoryServiceClient,
     history_service_server::HistoryService,
 };
-#[path = "support/scheduler.rs"]
-mod eval_scheduler;
 #[path = "support/matching.rs"]
 mod eval_matching;
+#[path = "support/scheduler.rs"]
+mod eval_scheduler;
 use eval_matching::EvalMatching;
 use temporal_proto::temporal::server::api::matchingservice::v1::matching_service_client::MatchingServiceClient;
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
@@ -93,11 +93,19 @@ async fn main() -> anyhow::Result<()> {
         Err(std::env::VarError::NotPresent) => connection.clone(),
         Err(e) => return Err(e.into()),
     };
-    let config=temporal_dynamicconfig::MemoryClient::new();
-    let _migration=std::env::var_os("EVAL_SCHEDULE_MIGRATION").map(|_|config.override_setting(&temporal_dynamicconfig::keys::ENABLE_CHASM_SCHEDULER_MIGRATION,true));
+    let config = temporal_dynamicconfig::MemoryClient::new();
+    let _migration = std::env::var_os("EVAL_SCHEDULE_MIGRATION").map(|_| {
+        config.override_setting(
+            &temporal_dynamicconfig::keys::ENABLE_CHASM_SCHEDULER_MIGRATION,
+            true,
+        )
+    });
     let matching = temporal_worker::sdk::NamespaceMatching {
         migration: eval_scheduler::target("http://127.0.0.1:7234".into()).await?,
-        scheduler_settings: temporal_worker::scheduler::Settings::new(temporal_dynamicconfig::Collection::new(config),namespace.clone()),
+        scheduler_settings: temporal_worker::scheduler::Settings::new(
+            temporal_dynamicconfig::Collection::new(config),
+            namespace.clone(),
+        ),
         max_id_length: 1000,
         history: std::sync::Arc::new(EvalHistory(
             HistoryServiceClient::connect("http://127.0.0.1:7234").await?,

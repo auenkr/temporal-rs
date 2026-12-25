@@ -32,7 +32,8 @@ use temporal_proto::temporal::{
             },
         },
         chasm::lib::scheduler::proto::v1::{
-            CreateFromMigrationStateRequest, SchedulerMigrationState, scheduler_service_server::SchedulerService,
+            CreateFromMigrationStateRequest, SchedulerMigrationState,
+            scheduler_service_server::SchedulerService,
         },
     },
 };
@@ -82,8 +83,11 @@ pub struct HistoryMigrationTarget(pub Arc<dyn SchedulerService>);
 
 #[async_trait]
 impl MigrationTarget for HistoryMigrationTarget {
-    async fn create_from_migration_state(&self, request:CreateFromMigrationStateRequest)->Result<(),ServiceError>{
-        let mut request=Request::new(request);
+    async fn create_from_migration_state(
+        &self,
+        request: CreateFromMigrationStateRequest,
+    ) -> Result<(), ServiceError> {
+        let mut request = Request::new(request);
         request.set_timeout(START_TO_CLOSE.to_std());
         self.0.create_from_migration_state(request).await?;
         Ok(())
@@ -478,22 +482,27 @@ impl Activities {
     }
 }
 
-pub(crate) async fn migrate(namespace_id:&str,settings:&Settings,target:&dyn MigrationTarget,request:CreateFromMigrationStateRequest)->Result<(),Error>{
-        if let Some(error) = migration_blocked(namespace_id,settings,&request) {
-            return Err(error);
-        }
-        match target.create_from_migration_state(request).await {
-            Ok(()) => Ok(()),
-            Err(error) => match error.kind() {
-                // An attempt before this one got through.
-                ErrorKind::AlreadyExists => Ok(()),
-                ErrorKind::Unavailable => {
-                    let prefix = "MigrateScheduleToChasm: blocked by sentinel, will retry";
-                    Err(translate(error, prefix))
-                }
-                _ => Err(translate(error, MIGRATE_SCHEDULE)),
-            },
-        }
+pub(crate) async fn migrate(
+    namespace_id: &str,
+    settings: &Settings,
+    target: &dyn MigrationTarget,
+    request: CreateFromMigrationStateRequest,
+) -> Result<(), Error> {
+    if let Some(error) = migration_blocked(namespace_id, settings, &request) {
+        return Err(error);
+    }
+    match target.create_from_migration_state(request).await {
+        Ok(()) => Ok(()),
+        Err(error) => match error.kind() {
+            // An attempt before this one got through.
+            ErrorKind::AlreadyExists => Ok(()),
+            ErrorKind::Unavailable => {
+                let prefix = "MigrateScheduleToChasm: blocked by sentinel, will retry";
+                Err(translate(error, prefix))
+            }
+            _ => Err(translate(error, MIGRATE_SCHEDULE)),
+        },
+    }
 }
 
 /// Why a schedule cannot be migrated now. The settings are read again here, because the workflow
