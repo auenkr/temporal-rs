@@ -735,3 +735,35 @@ signal, active scheduling, retained-action imports or outbound execution.
 Actions at babbdaa7 passed scheduler_migration 51752993236 (8/8,
 including four Rust creations and 24 checks for unintended starts),
 scheduler_sentinel 51753001321 (8/8) and CI 51752906857 (176/176).
+
+### Paused migration through the scheduler Worker
+
+At 4102e341, Worker compatibility 51759127023 passed all four Go/Rust
+scheduler Worker and History pairings. Run worker-compat.yml with
+migration_only=true for this comparison. TestPausedMigrationWorker in
+evals/worker/testdata/paused_migration_test.go seeds a paused V1 schedule
+with Go, then gives its isolated queue to the selected SDK Worker.
+
+The eval proxy forwards CreateFromMigrationState to real History and
+returns Unavailable after the first successful commit. Wait for the
+failed MigrateScheduleToChasm local activity marker before signaling
+the same V1 run again. This is an explicit second signal. The local
+activity allows one attempt. Both Workers accepted AlreadyExists on
+the second call and closed V1 successfully. The test checks the Worker
+identity on both markers and the exact sequence of History responses.
+
+VerifyWorkerMigration checks the same CHASM run, paused listing, memo,
+timer advancement and absence of target executions before restart,
+after restarting the selected History implementation and after Go
+takeover. Go DescribeSchedule also checks the original notes and zero
+actions. The fault injection address applies only to the example Worker.
+Shared polling remains guarded. Active schedules and pending work
+remain outside the supported migration path.
+
+Full Worker run 51760508088 exposed a connection refusal on the first
+signal after swapping to Rust History. Membership had converged before
+Frontend could reach History. At 03f303b7 the SDK reads the exact V1
+run through Frontend with a 20-second deadline before signaling. This
+keeps the readiness check free of writes and preserves the two expected
+migration calls. Full Worker 51761372740 passed all four pairings,
+Worker components 51761373652 passed and CI 51761373630 passed 176/176.
