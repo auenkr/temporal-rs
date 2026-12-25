@@ -1,7 +1,7 @@
 # DLQ workflow of the system Worker (M7 rolling handoff)
 
-Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. The same commits are pushed to
-`worker/m7-dlq`, because CI only starts by itself for `worker/**`.
+Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start by itself there: use
+`gh workflow run lock.yml --ref <branch>` (formats, commits, starts CI) and `worker-compat.yml`.
 
 ## Status
 

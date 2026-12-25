@@ -5,6 +5,7 @@ use std::{env, io::Read, sync::Arc};
 
 use prost::Message;
 use temporal_common::{
+    error::ServiceError,
     headers::{CallerInfo, caller_type},
     primitives::DLQ_ACTIVITY_TASK_QUEUE,
 };
@@ -90,7 +91,12 @@ async fn main() -> anyhow::Result<()> {
     let recorder = Arc::new(Recorder(connect("RECORDER_ADDRESS")?));
     let dlq = Arc::new(Dlq {
         history: recorder.clone(),
-        admin: Arc::new(move |_| Ok(recorder.clone())),
+        admin: Arc::new(move |cluster| {
+            if cluster.ends_with("-undialable") {
+                return Err(ServiceError::unavailable("no connection"));
+            }
+            Ok(recorder.clone())
+        }),
     });
     // As in Go, both workers have the activities.
     register_activities(&mut workflows, dlq.clone());
