@@ -182,7 +182,11 @@ fn progress_is_written_as_by_go() {
 
 #[test]
 fn tasks_are_written_as_by_go() {
-    let tasks = [task(3, b"\xff\xfe\x00"), task(0, b""), HistoryTask::default()];
+    let tasks = [
+        task(3, b"\xff\xfe\x00"),
+        task(0, b""),
+        HistoryTask::default(),
+    ];
     let json: Vec<_> = tasks.iter().cloned().map(HistoryTaskJson::from).collect();
     let data = STANDARD.encode(b"\xff\xfe\x00");
     let text = format!(
@@ -222,10 +226,7 @@ fn batch_sizes_are_checked() {
 #[tokio::test]
 async fn a_page_keeps_its_token() {
     let services = failing([]);
-    let input = payload::payloads([
-        value::json(&merge_params()),
-        payload::from_bytes(*b"token"),
-    ]);
+    let input = payload::payloads([value::json(&merge_params()), payload::from_bytes(*b"token")]);
     let result = dlq(&services).read(&context(), Some(&input)).await.unwrap();
     let page: GetDlqTasksResponse = value::to_message(value::first(result.as_ref())).unwrap();
     assert_eq!(page.next_page_token, b"next"[..]);
@@ -233,10 +234,17 @@ async fn a_page_keeps_its_token() {
     let reads = services.reads.lock().unwrap();
     let key = reads[0].dlq_key.as_ref().unwrap();
     assert_eq!(
-        (key.task_category, &*key.source_cluster, &*key.target_cluster),
+        (
+            key.task_category,
+            &*key.source_cluster,
+            &*key.target_cluster
+        ),
         (2, "from", "to")
     );
-    assert_eq!((reads[0].page_size, &reads[0].next_page_token[..]), (5, &b"token"[..]));
+    assert_eq!(
+        (reads[0].page_size, &reads[0].next_page_token[..]),
+        (5, &b"token"[..])
+    );
 }
 
 #[tokio::test]
@@ -259,7 +267,10 @@ async fn each_shard_gets_its_tasks_in_order() {
         .collect();
     assert_eq!(
         adds,
-        [(1, vec![b"b".to_vec()]), (3, vec![b"a".to_vec(), b"c".to_vec()])]
+        [
+            (1, vec![b"b".to_vec()]),
+            (3, vec![b"a".to_vec(), b"c".to_vec()])
+        ]
     );
 }
 
