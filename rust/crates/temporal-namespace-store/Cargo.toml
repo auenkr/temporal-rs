@@ -9,14 +9,16 @@ description = "Feeds the caches of namespaces, clusters and search attributes fr
 
 [dependencies]
 async-trait.workspace = true
+prost-types.workspace = true
 temporal-common = { path = "../temporal-common" }
 temporal-namespace = { path = "../temporal-namespace" }
 temporal-persistence = { path = "../temporal-persistence" }
+temporal-proto.workspace = true
 temporal-searchattribute = { path = "../temporal-searchattribute" }
+tracing.workspace = true
 
 [dev-dependencies]
 temporal-config = { path = "../temporal-config" }
-temporal-proto.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

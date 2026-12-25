@@ -335,6 +335,31 @@ impl Queue for SqlQueue {
             })
     }
 
+    async fn delete_unchanged_messages_from_dlq(&self, messages: &[QueueMessage]) -> Result<i64> {
+        const OP: &str = "DeleteUnchangedMessagesFromDLQ";
+        let mut tx = self.db.begin(OP).await.map_err(unavailable)?;
+        let result = async {
+            let mut deleted = 0;
+            for message in messages {
+                deleted += tx
+                    .exec(
+                        "DELETE FROM queue WHERE queue_type = ? AND message_id = ? \
+                         AND message_payload = ? AND message_encoding = ?",
+                        args![
+                            self.dlq_type(),
+                            message.id,
+                            &message.data,
+                            &message.encoding
+                        ],
+                    )
+                    .await?;
+            }
+            Ok(deleted)
+        }
+        .await;
+        tx.finish(OP, result).await.map_err(unavailable)
+    }
+
     /// Go ignores the caller's version and expects 0, so with Go only the first update succeeds.
     /// Honouring the version accepts everything Go accepts.
     async fn update_dlq_ack_level(&self, metadata: &QueueMetadata) -> Result<()> {
