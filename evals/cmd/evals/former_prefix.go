@@ -25,6 +25,14 @@ func formerNegative() bool {
 	return os.Getenv("FORMER_PREFIX") == "absent" && (mode == "sender" || mode == "sender-rust")
 }
 
+func resetProbes() int32 {
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if os.Getenv("DIVERGENT_RESET") == "true" && (mode == "sender" || mode == "sender-rust") {
+		return 2
+	}
+	return 0
+}
+
 func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) error {
 	r := b.reverse
 	switchOwner := func(from, to *restoreCluster, v int64) error {
@@ -256,7 +264,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			}
 			n, err := cursor(ctx)
 			fmt.Printf("commit proof stream=%d first=%d last=%d withheld=%d persisted=%d wire=%d\n", r.originalStream.Load(), r.firstID.Load(), r.mixedLast.Load(), r.heldAck.Load(), n, r.cursor.Load())
-			if err != nil || n < 0 || n > r.firstID.Load() || r.cursor.Load() > r.firstID.Load() || r.heldAck.Load() <= r.firstID.Load() || r.attempt.Load() != 1 || r.resetID.Load() != markerStart {
+			if err != nil || n < 0 || n > r.firstID.Load() || r.cursor.Load() > r.firstID.Load() || r.heldAck.Load() <= r.firstID.Load() || r.attempt.Load() != 1+resetProbes() || r.resetID.Load() != markerStart {
 				return fmt.Errorf("missing commit window: %v", err)
 			}
 			return nil
@@ -301,7 +309,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if r.disconnect != nil && (r.retryStream.Load() <= r.originalStream.Load() || r.markerStream.Load() < r.retryStream.Load()) {
 			return fmt.Errorf("missing replacement stream retry or marker")
 		}
-		if mode == "stream" && (r.attempt.Load() < 2 || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
+		if mode == "stream" && (r.attempt.Load() < 2+resetProbes() || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
 			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
 		}
 		if formerNegative() && (r.unsafeAck.Load() || r.attempt.Load() < 4) {
