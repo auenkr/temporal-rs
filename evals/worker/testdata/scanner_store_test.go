@@ -134,7 +134,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	defer tx.Rollback()
 	want := map[uuid.UUID]string{}
-	var committed, blocked uuid.UUID
+	var committed, blocked, blockedTree uuid.UUID
 	seed := func(index int, label, info string, shard int32, age time.Duration, keep bool) {
 		tree := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index))
 		branch := uuid.New()
@@ -143,6 +143,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		}
 		if label == "blocked" {
 			blocked = branch
+			blockedTree = tree
 		}
 		data, err := proto.Marshal(&pb.HistoryTreeInfo{BranchInfo: &pb.HistoryBranch{TreeId: tree.String(), BranchId: branch.String()}, ForkTime: timestamppb.New(time.Now().Add(-age)), Info: info})
 		must(err)
@@ -165,7 +166,9 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 			first = 101
 		}
 		for i := 1; i <= 200; i++ {
-			if i == first || i == first+1 {
+			// Leave unrelated keys between the two deletes. InnoDB's
+			// range delete can also lock the next key after its range.
+			if i == first || i == first+49 {
 				label := "committed"
 				if i > first {
 					label = "blocked"
@@ -219,7 +222,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		must(err)
 		defer lock.Rollback()
 		var row int
-		must(lock.QueryRowContext(ctx, bind("SELECT 1 FROM history_node WHERE branch_id=? FOR UPDATE"), blocked[:]).Scan(&row))
+		must(lock.QueryRowContext(ctx, bind("SELECT 1 FROM history_node WHERE shard_id=1 AND tree_id=? AND branch_id=? AND node_id=1 AND txn_id=-1 FOR UPDATE"), blockedTree[:], blocked[:]).Scan(&row))
 		killed = cmd
 		if !rustFirst {
 			killed = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestScannerCrashWorker$", "-test.v")
@@ -291,7 +294,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		must(err)
 		defer verify.Rollback()
 		var row int
-		must(verify.QueryRowContext(ctx, bind("SELECT 1 FROM history_tree WHERE branch_id=? FOR UPDATE"), blocked[:]).Scan(&row))
+		must(verify.QueryRowContext(ctx, bind("SELECT 1 FROM history_tree WHERE shard_id=1 AND tree_id=? AND branch_id=? FOR UPDATE"), blockedTree[:], blocked[:]).Scan(&row))
 		must(verify.Rollback())
 		if baseline {
 			// The pinned Go loader has already advertised the end of page one.
