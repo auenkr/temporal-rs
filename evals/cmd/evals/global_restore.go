@@ -34,7 +34,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
-	conflict *signalConflict
+	conflict              *signalConflict
 	gateway               *nexusTLSGateway
 	relayAddress          string
 	name, address, config string

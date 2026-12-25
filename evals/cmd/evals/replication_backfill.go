@@ -27,8 +27,8 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
-	conflictID atomic.Pointer[string]
-	reapplications atomic.Int32
+	conflictID        atomic.Pointer[string]
+	reapplications    atomic.Int32
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool

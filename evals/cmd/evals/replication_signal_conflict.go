@@ -24,7 +24,7 @@ import (
 // Fork a lower-clock sibling from a real v1 reset. After takeover and
 // failback, deliver a delayed v2 signal while the active owner runs at v11.
 type signalConflict struct {
-	relay *gapRelay
+	relay   *gapRelay
 	request *historyservice.ReplicateEventsV2Request
 	history *historypb.History
 }
