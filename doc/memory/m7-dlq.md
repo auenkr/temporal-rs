@@ -9,8 +9,9 @@ Two branches. CI does not start by itself on either: use `gh workflow run lock.y
 ## Status
 
 - Workflow, activities: ported and compared live with Go.
-- History `GetDLQTasks`, `DeleteDLQTasks`, `ListQueues`, `AddTasks`: written, see "Checks".
-- Frontend `PurgeDLQTasks`, `MergeDLQTasks`, `DescribeDLQJob`, `CancelDLQJob`: written, see "Checks".
+- History `GetDLQTasks`, `DeleteDLQTasks`, `ListQueues`, `AddTasks`: written and compared live with Go.
+- Frontend `PurgeDLQTasks`, `MergeDLQTasks`, `DescribeDLQJob`, `CancelDLQJob`: written and compared live with Go,
+  on History in Go and in Rust.
 - Not here: the global registration of the workflow and its activities in the Rust server, which is M3's.
   Until then these jobs need a Go system Worker.
 
@@ -78,6 +79,14 @@ Two branches. CI does not start by itself on either: use `gh workflow run lock.y
   the last command and message, like Go. `TestDLQTakeover/cancel-command` checks that they arrive.
 
 ## Checks
+
+- Worker compatibility run 51720972166 (d26533de): passed. `TestDLQHistory`; `TestDLQTakeover` and
+  `TestDLQJobs`, each with History in Go and in Rust; and the older schedule, drainage, batch and CLI
+  comparisons.
+- CI run 51721144281 (d26533de): clippy, build and all unit tests passed. The general evals were still
+  running when this was written.
+
+Before History and Frontend, on `t3/claude-m7-worker-dlq-workflows`:
 
 - Worker compatibility run 51707557790 (9ce2b186): passed, with all 14 comparisons and both takeovers
   of `TestDLQTakeover`, and the older schedule, deployment, batch and CLI comparisons.
