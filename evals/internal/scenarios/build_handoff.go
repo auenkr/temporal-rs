@@ -20,10 +20,10 @@ import (
 )
 
 // BuildHandoff checks v1 compatible sets through a same-binary restart and two handoffs.
-func BuildHandoff(original string) Scenario {
-	return Scenario{Name: "build_handoff", Once: true, Run: func(ctx context.Context, e *Env) error {
+func BuildHandoff(original, focus string) Scenario {
+	return Scenario{Name: focus, Once: true, Run: func(ctx context.Context, e *Env) error {
 		for _, next := range []string{original, cluster.Go, original} {
-			if err := buildTakeover(ctx, e, next); err != nil {
+			if err := buildTakeover(ctx, e, next, focus == "build_crash"); err != nil {
 				return fmt.Errorf("takeover by %s: %w", next, err)
 			}
 		}
@@ -31,7 +31,7 @@ func BuildHandoff(original string) Scenario {
 	}}
 }
 
-func buildTakeover(ctx context.Context, e *Env, next string) error {
+func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
 	queue := "compat-" + uuid.NewString()
 	service := e.Client.WorkflowService()
 	update := func(id, previous string) error {
@@ -110,7 +110,11 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	if err := wantStoredTask(ctx, race.queue); err != nil {
 		return fmt.Errorf("persist winner backlog: %w", err)
 	}
-	if err := e.Cluster.SwapMatching(ctx, next); err != nil {
+	var version int64
+	if crash {
+		version,err=race.crashUpdate(ctx,e,next)
+		if err!=nil{return err}
+	} else if err := e.Cluster.SwapMatching(ctx, next); err != nil {
 		return err
 	}
 	sets, err := service.GetWorkerBuildIdCompatibility(ctx, &wf.GetWorkerBuildIdCompatibilityRequest{Namespace: e.Namespace, TaskQueue: queue})
@@ -134,6 +138,9 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	}
 	if err := race.afterRestart(ctx, e); err != nil {
 		return err
+	}
+	if crash {
+		if err:=race.checkRetry(ctx,e,version); err!=nil{return err}
 	}
 	updated, err := start(race.queue)
 	if err != nil {

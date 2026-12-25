@@ -18,6 +18,7 @@ import (
 type assignmentRace struct {
 	queue, winner, loser string
 	stale                []byte
+	retryToken []byte
 	committed            *wf.UpdateWorkerVersioningRulesResponse
 }
 
@@ -117,6 +118,7 @@ func (r *assignmentRace) afterRestart(ctx context.Context, e *Env) error {
 	}
 	// The surviving token must be accepted by the new owner, including across languages.
 	previous := r.committed.ConflictToken
+	r.retryToken = previous
 	updated, err := r.write(ctx, e, previous, r.loser, false)
 	if err != nil {
 		return fmt.Errorf("replace with surviving token: %w", err)
