@@ -18,6 +18,8 @@ mod completion;
 pub use completion::handle_completion;
 mod generator;
 mod listing;
+mod migration;
+pub use migration::{can_migrate,initialize_migration};
 pub use listing::list_info;
 pub mod invoker;
 

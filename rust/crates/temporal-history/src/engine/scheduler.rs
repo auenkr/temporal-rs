@@ -6,11 +6,11 @@ use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
-use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::CreateSentinelRequest;
+use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{CreateSentinelRequest,SchedulerMigrationState};
 
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
-    Migrate,
+    Migrate(&'a SchedulerMigrationState),
     Describe,
 }
 
@@ -78,7 +78,7 @@ impl WorkflowApi {
                             Err(Error::NotPorted("describe real CHASM schedule"))
                         }
                         Operation::Reserve(_) if sentinel || repeated => Ok(()),
-                        Operation::Migrate if sentinel => Err(Error::unavailable(
+                        Operation::Migrate(_) if sentinel => Err(Error::unavailable(
                             "schedule is a sentinel; please retry after sentinel expires",
                         )),
                         _ => Err(ServiceError::already_exists(format!(
@@ -94,15 +94,6 @@ impl WorkflowApi {
             Err(Error::Persistence(PersistenceError::NotFound(_))) => None,
             Err(e) => return Err(e),
         };
-        let req = match op {
-            Operation::Reserve(req) => req,
-            Operation::Describe => {
-                return Err(Error::not_found(format!(
-                    "scheduler not found for ID: {id}"
-                )));
-            }
-            Operation::Migrate => return Err(Error::NotPorted("new CHASM schedule migration")),
-        };
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut state = MutableState::new(
             shard.clone(),
@@ -112,7 +103,11 @@ impl WorkflowApi {
             &run_id,
             shard.now(),
         );
-        state.reserve_schedule(req, &request_id, &shard.services().metrics)?;
+        match op {
+            Operation::Reserve(req)=>state.reserve_schedule(req,&request_id,&shard.services().metrics)?,
+            Operation::Migrate(input)=>state.migrate_paused_schedule(input,&shard.services().metrics)?,
+            Operation::Describe=>return Err(Error::not_found(format!("scheduler not found for ID: {id}"))),
+        }
         let mut lease = self
             .cache
             .acquire(state.workflow_key(), archetype(), Priority::High)
