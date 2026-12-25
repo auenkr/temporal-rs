@@ -237,7 +237,13 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "messages of Go, Rust and Go Workers", "0,1,2", noAck, clashes...); err != nil {
+	initial := "0,1,2"
+	if p.standby.mysqlFixture {
+		// Two reverse user-data writes and the preceding DLQ fill leave
+		// the standby source high watermark at 2 before Go returns.
+		initial = "0,1,3"
+	}
+	if err := p.expect(ctx, "messages of Go, Rust and Go Workers", initial, noAck, clashes...); err != nil {
 		return err
 	}
 	// Keep the inclusive bound from the original listing across several refills.
@@ -260,10 +266,18 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 		return err
 	}
 
+	end := original[1].SourceTaskId
+	if p.standby.mysqlFixture {
+		end, err = p.mysqlBound(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	pair, triple := fmt.Sprintf("0,%d", end), fmt.Sprintf("0,%d,%d", end, end+1)
 	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" {
 		for _, operation := range []string{"purge", "merge"} {
 			for _, version := range []string{"RUST", "GO"} {
-				if err := p.boundedRefill(ctx, operation, version, original[1].SourceTaskId, unacked); err != nil {
+				if err := p.boundedRefill(ctx, operation, version, end, unacked); err != nil {
 					return fmt.Errorf("%s bounded %s: %w", version, operation, err)
 				}
 			}
@@ -278,10 +292,10 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "refill after a Rust merge, delivered twice", "0,1", noAck, a, a); err != nil {
+	if err := p.expect(ctx, "refill after a Rust merge, delivered twice", pair, noAck, a, a); err != nil {
 		return err
 	}
-	if err := errors.Join(p.free(ctx, a), p.merge(ctx, "GO"), p.applied(ctx, a), p.expect(ctx, "Go emptied the DLQ", "", 1)); err != nil {
+	if err := errors.Join(p.free(ctx, a), p.merge(ctx, "GO"), p.applied(ctx, a), p.expect(ctx, "Go emptied the DLQ", "", end)); err != nil {
 		return err
 	}
 
@@ -290,21 +304,21 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "refill after a Go merge is hidden", "0", 1); err != nil {
+	if err := p.expect(ctx, "refill after a Go merge is hidden", "0", end); err != nil {
 		return err
 	}
-	c, err := p.redeliver(ctx, "RUST", "go-to-rust", "0,1", 1)
+	c, err := p.redeliver(ctx, "RUST", "go-to-rust", pair, end)
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "delivered twice, first one hidden", "0,1,2", 1, c); err != nil {
+	if err := p.expect(ctx, "delivered twice, first one hidden", triple, end, c); err != nil {
 		return err
 	}
 	if err := errors.Join(p.free(ctx, b, c), p.merge(ctx, "RUST"), p.applied(ctx, c)); err != nil {
 		return err
 	}
 	for _, version := range []string{"GO", "RUST"} {
-		if err := errors.Join(p.merge(ctx, version), p.missing(ctx, b), p.expect(ctx, "hidden messages stay after a merge", "0,1", 1)); err != nil {
+		if err := errors.Join(p.merge(ctx, version), p.missing(ctx, b), p.expect(ctx, "hidden messages stay after a merge", pair, end)); err != nil {
 			return err
 		}
 	}
@@ -312,17 +326,17 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "the first ID above the ack level", "0,1,2", 1, d); err != nil {
+	if err := p.expect(ctx, "the first ID above the ack level", triple, end, d); err != nil {
 		return err
 	}
-	if err := errors.Join(p.free(ctx, d), p.merge(ctx, "GO"), p.applied(ctx, d), p.expect(ctx, "Go cannot store a second ack level", "0,1", 1)); err != nil {
+	if err := errors.Join(p.free(ctx, d), p.merge(ctx, "GO"), p.applied(ctx, d), p.expect(ctx, "Go cannot store a second ack level", pair, end)); err != nil {
 		return err
 	}
 	e, _, err := p.collide(ctx)
 	if err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "messages above the first ack level stay visible", "0,1,2", 1, e); err != nil {
+	if err := p.expect(ctx, "messages above the first ack level stay visible", triple, end, e); err != nil {
 		return err
 	}
 
@@ -330,7 +344,7 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err := errors.Join(p.standby.restoreAcks(ctx, deadQueue, unacked), p.free(ctx, e)); err != nil {
 		return err
 	}
-	if err := p.expect(ctx, "ack level reset", "0,1,2", noAck, b, c, e); err != nil {
+	if err := p.expect(ctx, "ack level reset", triple, noAck, b, c, e); err != nil {
 		return err
 	}
 	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, a, b, c, d, e), p.expect(ctx, "Rust merged the recovered messages", "", noAck)); err != nil {
@@ -384,7 +398,7 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 		return err
 	}
 	var names []string
-	for _, ids := range []string{"0", "0,1", "0,1,2"} {
+	for _, ids := range []string{"0", fmt.Sprintf("0,%d", end), fmt.Sprintf("0,%d,%d", end, end+1)} {
 		name, _, err := p.collide(ctx)
 		if err != nil {
 			return err
@@ -398,7 +412,7 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 	if p.standby.mysqlFixture {
 		payload = "HEX(message_payload)"
 	}
-	retained := "SELECT concat(message_encoding, ':', " + payload + ") FROM queue WHERE queue_type = -1 AND message_id = 2"
+	retained := "SELECT concat(message_encoding, ':', " + payload + ") FROM queue WHERE queue_type = -1 AND message_id = " + strconv.FormatInt(end+1, 10)
 	before, err := p.standby.sql(ctx, retained)
 	if err != nil || before == "" {
 		return fmt.Errorf("missing replacement before request: %v", err)
@@ -434,7 +448,7 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 			ack = noAck
 		}
 	}
-	if err := p.expect(ctx, label+" retained", "2", ack, names[2]); err != nil {
+	if err := p.expect(ctx, label+" retained", strconv.FormatInt(end+1, 10), ack, names[2]); err != nil {
 		return err
 	}
 	after, err := p.standby.sql(ctx, retained)
@@ -447,7 +461,7 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, names[2]), p.expect(ctx, label+" drained", "", ack)); err != nil {
 		return err
 	}
-	return p.restartRefill(ctx, label, version, ack, unacked)
+	return p.restartRefill(ctx, label, version, end, ack, unacked)
 }
 
 // A DLQ write precedes the source acknowledgement by one poll. Wait for
@@ -483,7 +497,7 @@ func (p deadLetterProbe) sourceCommitted(ctx context.Context, label string) erro
 
 // Keep the persisted ack across both process boundaries. A second collision
 // proves the restarted Worker actually consumed a new source task.
-func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous string, ack int64, unacked string) error {
+func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous string, end, ack int64, unacked string) error {
 	next := map[string]string{"GO": "RUST", "RUST": "GO"}[previous]
 	var names []string
 	for i, phase := range []string{"replacement", "restart"} {
@@ -503,7 +517,7 @@ func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous stri
 		if ack >= 1 {
 			visible = nil
 		}
-		if err := p.expect(ctx, step, []string{"0", "0,1"}[i], ack, visible...); err != nil {
+		if err := p.expect(ctx, step, []string{"0", fmt.Sprintf("0,%d", end)}[i], ack, visible...); err != nil {
 			return err
 		}
 	}
@@ -514,15 +528,51 @@ func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous stri
 		return err
 	}
 	if ack >= 1 {
-		if err := errors.Join(p.merge(ctx, next), p.missing(ctx, names[0]), p.missing(ctx, names[1]), p.expect(ctx, label+" still hidden", "0,1", ack)); err != nil {
+		if err := errors.Join(p.merge(ctx, next), p.missing(ctx, names[0]), p.missing(ctx, names[1]), p.expect(ctx, label+" still hidden", fmt.Sprintf("0,%d", end), ack)); err != nil {
 			return err
 		}
 	}
 	if err := p.standby.restoreAcks(ctx, deadQueue, unacked); err != nil {
 		return err
 	}
-	if err := p.expect(ctx, label+" recoverable", "0,1", noAck, names...); err != nil {
+	if err := p.expect(ctx, label+" recoverable", fmt.Sprintf("0,%d", end), noAck, names...); err != nil {
 		return err
 	}
 	return errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, names...), p.expect(ctx, label+" recovered", "", noAck))
+}
+
+// Go and Rust MySQL both take MAX across queue types once the DLQ is
+// nonempty. List a fresh pair after reverse traffic has finished so the
+// saved bound really is reused, without altering the source queue.
+func (p deadLetterProbe) mysqlBound(ctx context.Context) (int64, error) {
+	high, err := p.standby.sql(ctx, "SELECT MAX(message_id) FROM queue WHERE queue_type = "+sourceQueue)
+	if err != nil {
+		return 0, err
+	}
+	id, err := strconv.ParseInt(high, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	var names []string
+	for _, ids := range []string{"0", fmt.Sprintf("0,%d", id+1)} {
+		name, _, err := p.collide(ctx)
+		if err != nil {
+			return 0, err
+		}
+		names = append(names, name)
+		if err := p.expect(ctx, "MySQL bound listing", ids, noAck, names...); err != nil {
+			return 0, err
+		}
+	}
+	listed, err := deadLetters(ctx, p.frontends["GO"])
+	if err != nil {
+		return 0, err
+	}
+	if len(listed) != 2 || listed[1].SourceTaskId != id+1 {
+		return 0, fmt.Errorf("expected MySQL bound %d, got %v", id+1, listed)
+	}
+	if err := errors.Join(p.free(ctx, names...), p.merge(ctx, "RUST"), p.applied(ctx, names...), p.expect(ctx, "MySQL bound drained", "", noAck)); err != nil {
+		return 0, err
+	}
+	return listed[1].SourceTaskId, nil
 }
