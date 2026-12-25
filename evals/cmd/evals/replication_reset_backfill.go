@@ -212,7 +212,7 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		}
 		signal := &historypb.HistoryEvent{
 			EventId: 6, Version: v, EventTime: hc.Events[4].EventTime, TaskId: hc.Events[4].TaskId + trial.offset,
-			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+			EventType:  enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
 			Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: "advance-sibling"}},
 		}
 		winner, loser := c, trial.target
