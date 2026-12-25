@@ -20,7 +20,7 @@ temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 
 [lints]
 workspace = true
