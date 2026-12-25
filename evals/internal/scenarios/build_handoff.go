@@ -100,10 +100,16 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 		return fmt.Errorf("before restart: %w", err)
 	}
 	race, err := raceAssignment(ctx, e)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	queued, err := start(race.queue)
-	if err != nil { return err }
-	if err := wantStoredTask(ctx, race.queue); err != nil { return fmt.Errorf("persist winner backlog: %w", err) }
+	if err != nil {
+		return err
+	}
+	if err := wantStoredTask(ctx, race.queue); err != nil {
+		return fmt.Errorf("persist winner backlog: %w", err)
+	}
 	if err := e.Cluster.SwapMatching(ctx, next); err != nil {
 		return err
 	}
@@ -126,12 +132,20 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
 	}
-	if err := race.afterRestart(ctx,e); err != nil {return err}
-	updated,err:=start(race.queue)
-	if err!=nil{return err}
-	if err:=deliver(race.queue,race.loser,updated,true);err!=nil{return fmt.Errorf("fresh assignment: %w",err)}
-	if err:=deliver(race.queue,race.winner,queued,true);err!=nil{return fmt.Errorf("durable assignment: %w",err)}
-	fmt.Printf("%s durable winner=%s, stale writes rejected, fresh target=%s\n",next,race.winner,race.loser)
+	if err := race.afterRestart(ctx, e); err != nil {
+		return err
+	}
+	updated, err := start(race.queue)
+	if err != nil {
+		return err
+	}
+	if err := deliver(race.queue, race.loser, updated, true); err != nil {
+		return fmt.Errorf("fresh assignment: %w", err)
+	}
+	if err := deliver(race.queue, race.winner, queued, true); err != nil {
+		return fmt.Errorf("durable assignment: %w", err)
+	}
+	fmt.Printf("%s durable winner=%s, stale writes rejected, fresh target=%s\n", next, race.winner, race.loser)
 	fmt.Printf("%s verified stale a1, compatible a2 and default b1 after restart\n", next)
 	return nil
 }
