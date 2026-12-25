@@ -36,15 +36,17 @@ impl Activities {
             "finish" => input.millis,
             _ => 20_000,
         };
-        tokio::select! {
-            () = ctx.cancelled() if input.mode == "ignore" => Ok("done".to_owned()),
-            () = ctx.cancelled() => Err(ActivityError::cancelled()),
-            () = tokio::time::sleep(Duration::from_millis(millis)) if input.mode == "finish" => {
-                Ok("done".to_owned())
-            }
-            () = tokio::time::sleep(Duration::from_millis(millis)) => {
+        let told = tokio::select! {
+            () = ctx.cancelled() => true,
+            () = tokio::time::sleep(Duration::from_millis(millis)) => false,
+        };
+        match (input.mode.as_str(), told) {
+            ("ignore", true) | ("finish", false) => Ok("done".to_owned()),
+            (_, true) => Err(ActivityError::cancelled()),
+            (_, false) => {
                 let error = anyhow::anyhow!("the worker was not told");
-                Err(ActivityError::application(ApplicationFailure::non_retryable(error)))
+                let failure = ApplicationFailure::non_retryable(error);
+                Err(ActivityError::application(failure))
             }
         }
     }
