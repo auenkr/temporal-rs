@@ -1,14 +1,18 @@
-# DLQ workflow of the system Worker (M7 rolling handoff)
+# History DLQ: system Worker, History and Frontend (M7 rolling handoff)
 
-Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start by itself there: use
-`gh workflow run lock.yml --ref <branch>` (formats, commits, starts CI) and `worker-compat.yml`.
+Two branches. CI does not start by itself on either: use `gh workflow run lock.yml --ref <branch>`
+(formats; starts CI only if it had something to commit, else run `ci.yml` too) and `worker-compat.yml`.
+
+- `t3/claude-m7-worker-dlq-workflows`, frozen at fba0ed64: workflow and activities. Done.
+- `t3/claude-m7-dlq-services`, on top of it and of main: the calls of History and Frontend.
 
 ## Status
 
-- The workflow and its activities are ported and compared live with Go. Nothing is left to do in them.
-- Next, in the areas of other workers: the server parts listed under "Missing in the Rust server".
-  After that, let the comparison also run with Rust History and Frontend, and start the workflow
-  through `MergeDLQTasks` instead of directly.
+- Workflow, activities: ported and compared live with Go.
+- History `GetDLQTasks`, `DeleteDLQTasks`, `ListQueues`, `AddTasks`: written, see "Checks".
+- Frontend `PurgeDLQTasks`, `MergeDLQTasks`, `DescribeDLQJob`, `CancelDLQJob`: written, see "Checks".
+- Not here: the global registration of the workflow and its activities in the Rust server, which is M3's.
+  Until then these jobs need a Go system Worker.
 
 ## Files
 
@@ -23,6 +27,15 @@ Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start
   and calls, events, failures, progress and what is left in the queue have to be the same.
 - `evals/worker/testdata/dlq.go`: overlaid into the Go package to reach its component.
 
+- `temporal-history/src/handler/dlq.rs`, `src/shard/tests/dlq.rs`: the calls of History.
+- `temporal-frontend/src/admin_handler/dlq.rs`, `tests/dlq.rs`: the jobs. They call this cluster's own
+  WorkflowService, as Go does through its system SDK client.
+- `evals/worker/testdata/dlq_history_test.go`: `TestDLQHistory`, one script against History in Go and Rust,
+  and a queue that passes Go, Rust, Go with its page token.
+- `evals/worker/testdata/dlq_jobs_test.go`: `TestDLQJobs`, one script against Frontend in Go and Rust. Each
+  side then describes the jobs of the other. `DLQ_HISTORY` picks the History behind it and behind
+  `TestDLQTakeover`.
+
 ## Registration (for M3)
 
 - `dlq::register_workflow` and `dlq::register_activities` on the default system worker queue, caller
@@ -32,14 +45,13 @@ Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start
 - `Dlq::history` is the routed history client, `Dlq::admin` is `clients.admin(cluster)`.
 - Nothing in the server registers this yet. The default queue needs all other system components first.
 
-## Missing in the Rust server
+## Known differences from Go
 
-Found by reading the code. Without these the workflow only works next to Go services:
-
-- History has no `GetDLQTasks`, `DeleteDLQTasks` and `AddTasks`.
-- Frontend has no `PurgeDLQTasks`, `MergeDLQTasks`, `DescribeDLQJob` and `CancelDLQJob` (which
-  terminates the workflow in Go).
-- There is no global system worker, only per-namespace components.
+- Go panics without a `DlqKey`, without `InclusiveMaxTaskMetadata` in a purge or merge, and when it
+  deletes from a queue that never had a message. Rust answers InvalidArgument, and 0 deleted.
+- `AddTasks` of History: errors of the write have the details of a service error in Rust.
+- `GetDLQTasks` fails in Rust on a blob with an unknown encoding, which Go returns as it is.
+- The identity of the jobs is `temporal-system`, not `pid@host@`.
 
 ## Learnings
 
@@ -47,6 +59,11 @@ Found by reading the code. Without these the workflow only works next to Go serv
   enqueue activity are `json/plain` in the form of `encoding/json`, not of protojson.
 - Activities do not heartbeat, so a canceled workflow closes at once while a call goes on.
 - A batch that failed halfway is enqueued again as a whole, so tasks can reach history twice, as in Go.
+- A merge sends the tasks to the *source* cluster of the queue. Tests that need their own queue and a
+  working merge vary the target cluster instead.
+- The ID of a job names its queue. Starting another job on it returns the token of the one that runs,
+  without an error, whatever that one does.
+- `queue_messages` keeps the last message for its ID, so IDs are not used twice after a queue was emptied.
 - Go enqueues the shards of a batch in the random order of a map, Rust in the order of their numbers.
   Compare calls sorted, and inject errors into `AddTasks` only when a batch has one shard.
 
