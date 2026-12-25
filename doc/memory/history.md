@@ -1279,3 +1279,22 @@ separate. This covers ordinary same-version continuations with a stored
 predecessor. Retry and cron successors, a continuation on a competing branch,
 missing predecessor backfill, state-based replication and reset are still open.
 The two-cluster tests keep Go namespace Workers and equal shard counts.
+
+### HistoryV2 retry and cron successors
+
+A failed or completed run stays Failed or Completed when followed by another
+run. Unlike the legacy ContinuedAsNew envelope, a retry or cron successor must
+have an explicit task run ID matching the closing event. Reject a missing or
+conflicting link before writing either history. The shared passive transaction
+installs the successor and advances current. A delayed first workflow task
+arrives in its own batch, so duplicate replay supplies only the initial node.
+
+The continue-* live comparisons use separate promoted namespaces for ordinary
+continuation, retry, successful cron and failed cron. They verify the attempt,
+initiator, input and carried failure or result, both histories, current run,
+two duplicate deliveries and termination by workflow ID on the promoted owner.
+A stale forwarded start can follow a successful signal probe. Only the typed
+old-to-new NamespaceNotActive rejection for this namespace is retried, with
+the original request ID and deadline. Timeout links have ID validation only.
+State-based tasks, missing predecessors, resets and competing linked branches
+remain outside this path.

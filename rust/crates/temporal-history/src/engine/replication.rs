@@ -14,10 +14,38 @@ use temporal_persistence::version_history;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
 use temporal_proto::temporal::api::history::v1::{
-    WorkflowExecutionContinuedAsNewEventAttributes, WorkflowExecutionStartedEventAttributes,
+    WorkflowExecutionCompletedEventAttributes, WorkflowExecutionContinuedAsNewEventAttributes,
+    WorkflowExecutionFailedEventAttributes, WorkflowExecutionStartedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes,
 };
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
 use temporal_proto::temporal::server::api::replication::v1::HistoryTaskAttributes;
+
+// Only legacy ContinueAsNew tasks may omit the explicit successor ID.
+// A retry/cron close can also be terminal, so inspect the event even when
+// the envelope has no successor, before acknowledging the predecessor.
+fn successor_id(last: &HistoryEvent, announced: String) -> Result<String> {
+    let linked = match last.event_type() {
+        EventType::WorkflowExecutionContinuedAsNew => {
+            let id = &WorkflowExecutionContinuedAsNewEventAttributes::of(last)?.new_execution_run_id;
+            if id.is_empty() {
+                return Err(Error::invalid_argument("missing continued run ID"));
+            }
+            if announced.is_empty() {
+                return Ok(id.clone());
+            }
+            id.as_str()
+        }
+        EventType::WorkflowExecutionCompleted => WorkflowExecutionCompletedEventAttributes::of(last)?.new_execution_run_id.as_str(),
+        EventType::WorkflowExecutionFailed => WorkflowExecutionFailedEventAttributes::of(last)?.new_execution_run_id.as_str(),
+        EventType::WorkflowExecutionTimedOut => WorkflowExecutionTimedOutEventAttributes::of(last)?.new_execution_run_id.as_str(),
+        _ => "",
+    };
+    if linked != announced {
+        return Err(Error::invalid_argument("replication successor ID mismatch"));
+    }
+    Ok(announced)
+}
 
 impl WorkflowApi {
     pub async fn replicate_events_v2(
@@ -119,12 +147,10 @@ impl WorkflowApi {
             batches.push(batch);
         }
         let last = batches.last().unwrap().last().unwrap();
-        let successor = if last.event_type() == EventType::WorkflowExecutionContinuedAsNew {
-            let close = WorkflowExecutionContinuedAsNewEventAttributes::of(last)?;
-            let run_id = close.new_execution_run_id.clone();
+        let run_id = successor_id(last, task.new_run_id)?;
+        let successor = if !run_id.is_empty() {
             if uuid::Uuid::parse_str(&run_id).is_err()
                 || run_id == key.run_id
-                || (!task.new_run_id.is_empty() && task.new_run_id != run_id)
             {
                 return Err(Error::invalid_argument("invalid continuation run ID"));
             }
@@ -148,8 +174,8 @@ impl WorkflowApi {
             }
             NewRun { run_id, history }
         } else {
-            if task.new_run_events.is_some() || !task.new_run_id.is_empty() {
-                return Err(Error::NotPorted("replicated retry or cron successor"));
+            if task.new_run_events.is_some() {
+                return Err(Error::invalid_argument("unexpected successor events"));
             }
             NewRun::default()
         };
@@ -425,5 +451,34 @@ impl WorkflowApi {
         lease.install(rebuilt)?;
         lease.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close<A: EventAttributes>(attrs: A) -> HistoryEvent {
+        HistoryEvent {event_type:A::TYPE as i32, attributes:Some(attrs.into_attributes()), ..Default::default()}
+    }
+
+    #[test]
+    fn only_continue_as_new_can_infer_a_missing_task_run_id() {
+        let legacy = close(WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id:"next".into(), ..Default::default()
+        });
+        assert_eq!(successor_id(&legacy, String::new()).unwrap(), "next");
+        for event in [
+            close(WorkflowExecutionCompletedEventAttributes { new_execution_run_id:"next".into(), ..Default::default()}),
+            close(WorkflowExecutionFailedEventAttributes { new_execution_run_id:"next".into(), ..Default::default()}),
+            close(WorkflowExecutionTimedOutEventAttributes { new_execution_run_id:"next".into(), ..Default::default()}),
+        ] {
+            assert!(successor_id(&event, String::new()).is_err());
+            assert!(successor_id(&event, "other".into()).is_err());
+            assert_eq!(successor_id(&event, "next".into()).unwrap(),"next");
+        }
+        let terminal = close(WorkflowExecutionCompletedEventAttributes::default());
+        assert!(successor_id(&terminal, "unexpected".into()).is_err());
+        assert!(successor_id(&terminal, String::new()).unwrap().is_empty());
     }
 }

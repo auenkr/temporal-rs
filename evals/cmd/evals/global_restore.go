@@ -296,17 +296,22 @@ func globalRestore() (err error) {
 		return fmt.Errorf("restore: %w", err)
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
-		return compareFailover(ctx, active, standby)
+		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
+			if err := compareFailover(ctx, active, standby, successor); err != nil {
+				return fmt.Errorf("%s successor: %w", successor, err)
+			}
+		}
+		return nil
 	}
 	if os.Getenv("HISTORY_FORK") == "true" {
 		for i := 0; i < 3; i++ {
-			if err := compareFailover(ctx, active, standby); err != nil {
+			if err := compareFailover(ctx, active, standby, ""); err != nil {
 				return fmt.Errorf("fork trial %d: %w", i+1, err)
 			}
 		}
 		return nil
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	if err := compareFailover(ctx, active, standby, ""); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
 	}
 	var want *op.DescribeNamespaceRestoreResponse
@@ -409,7 +414,7 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	if err := compareFailover(ctx, active, standby, ""); err != nil {
 		return err
 	}
 	for _, c := range []*restoreCluster{active, standby} {
@@ -425,7 +430,7 @@ func globalRestore() (err error) {
 
 // Promotion starts in the active cell at version 1. Failover to the peer
 // advances to 2 and switching back uses the next increment (11).
-func compareFailover(ctx context.Context, active, standby *restoreCluster) error {
+func compareFailover(ctx context.Context, active, standby *restoreCluster, successor string) error {
 	name := "promote-" + uuid.NewString()
 	if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 		Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
@@ -495,7 +500,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 				terminate := takeover
-				if os.Getenv("HISTORY_CONTINUE") == "true" {
+				if successor != "" {
 					terminate = &commonpb.WorkflowExecution{WorkflowId: takeover.WorkflowId}
 				}
 				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
@@ -517,6 +522,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
+			configureSuccessor(request, successor)
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
@@ -548,8 +554,8 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}); err != nil {
 				return err
 			}
-			if os.Getenv("HISTORY_CONTINUE") == "true" {
-				next, err := continueReplica(ctx, target, replica, request, takeover, version)
+			if successor != "" {
+				next, err := continueReplica(ctx, target, replica, request, takeover, version, successor)
 				if err != nil {
 					return fmt.Errorf("continue replicated run: %w", err)
 				}
@@ -750,7 +756,8 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		}
 		return nil
 	}
-	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
+	starter := failoverStarter{previous.workflow, previous.name, target.name}
+	_, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
 	}
@@ -761,4 +768,37 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}
 	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
 	return nil
+}
+
+// A forwarded signal can converge before Start. Retry only the exact old
+// owner rejection, through the same Frontend, with the same request ID and
+// within workflowSmokeFrom's original start deadline.
+type failoverStarter struct {
+	wf.WorkflowServiceClient
+	previous, target string
+}
+
+func (s failoverStarter) StartWorkflowExecution(ctx context.Context, req *wf.StartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.StartWorkflowExecutionResponse, error) {
+	for {
+		resp, err := s.WorkflowServiceClient.StartWorkflowExecution(ctx, req, opts...)
+		if status.Code(err) != codes.FailedPrecondition {
+			return resp, err
+		}
+		stale := false
+		for _, detail := range status.Convert(err).Details() {
+			if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == req.Namespace && d.CurrentCluster == s.previous && d.ActiveCluster == s.target {
+				stale = true
+				break
+			}
+		}
+		if !stale {
+			return nil, err
+		}
+		fmt.Printf("waiting for %s to forward the same start to %s\n", s.previous, s.target)
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }

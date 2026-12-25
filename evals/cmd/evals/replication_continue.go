@@ -8,6 +8,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
@@ -16,11 +17,27 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func successorInput() *commonpb.Payloads {
+	return &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte("42")}}}
+}
+
+func configureSuccessor(req *wf.StartWorkflowExecutionRequest, kind string) {
+	switch kind {
+	case "retry":
+		req.Input = successorInput()
+		req.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(2*time.Second), BackoffCoefficient: 2, MaximumAttempts: 2}
+	case "cron", "cron-failure":
+		req.Input = successorInput()
+		req.CronSchedule = "@every 3s"
+	}
+}
 
 // Wait for real stream delivery before redelivering the close through History.
 // The replay RPC must never be what installs a missing successor.
-func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.StartWorkflowExecutionRequest, old *commonpb.WorkflowExecution, version int64) (*commonpb.WorkflowExecution, error) {
+func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.StartWorkflowExecutionRequest, old *commonpb.WorkflowExecution, version int64, kind string) (*commonpb.WorkflowExecution, error) {
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	poll, cancel := context.WithTimeout(local, 45*time.Second)
 	defer cancel()
@@ -31,10 +48,25 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 	if !proto.Equal(task.WorkflowExecution, old) || len(task.TaskToken) == 0 {
 		return nil, fmt.Errorf("unexpected continuation task %v", task.WorkflowExecution)
 	}
-	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte("42")}}}
+	input := successorInput()
+	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata:map[string][]byte{"encoding":[]byte("json/plain")},Data:[]byte("73")}}}
+	failure := &failurepb.Failure{Message:"retryable replication failure",FailureInfo:&failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo:&failurepb.ApplicationFailureInfo{Type:"ReplicationProbe"}}}
+	closedStatus := enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 	cmd := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 		ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: input, WorkflowTaskTimeout: req.WorkflowTaskTimeout},
 	}}
+	switch kind {
+	case "retry", "cron-failure":
+		closedStatus = enumspb.WORKFLOW_EXECUTION_STATUS_FAILED
+		cmd = &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{
+			FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{Failure: failure},
+		}}
+	case "cron":
+		closedStatus = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+		cmd = &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+			CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{Result: result},
+		}}
+	}
 	epoch := time.Now()
 	if _, err := owner.workflow.RespondWorkflowTaskCompleted(local, &wf.RespondWorkflowTaskCompletedRequest{Namespace: req.Namespace, TaskToken: task.TaskToken, Identity: req.Identity, Commands: []*commandpb.Command{cmd}}); err != nil {
 		return nil, err
@@ -47,6 +79,18 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		return nil, fmt.Errorf("unexpected continuation history %v", closed)
 	}
 	id := closed.Events[4].GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	switch kind {
+	case "retry", "cron-failure":
+		ended := closed.Events[4].GetWorkflowExecutionFailedEventAttributes()
+		if !proto.Equal(ended.GetFailure(), failure) || (kind=="retry" && ended.GetRetryState()!=enumspb.RETRY_STATE_IN_PROGRESS) {
+			return nil,fmt.Errorf("unexpected failure close %v",ended)
+		}
+		id = ended.GetNewExecutionRunId()
+	case "cron":
+		ended := closed.Events[4].GetWorkflowExecutionCompletedEventAttributes()
+		if !proto.Equal(ended.GetResult(),result) { return nil,fmt.Errorf("unexpected cron close %v",ended) }
+		id = ended.GetNewExecutionRunId()
+	}
 	if id == "" || id == old.RunId {
 		return nil, fmt.Errorf("missing successor %v", closed.Events[4])
 	}
@@ -68,6 +112,17 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		return nil, err
 	}
 	start := opened.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	switch kind {
+	case "retry":
+		if start.GetInitiator()!=enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || start.GetAttempt()!=2 || !proto.Equal(start.GetContinuedFailure(),failure) || start.GetFirstWorkflowTaskBackoff().AsDuration()!=2*time.Second {
+			return nil,fmt.Errorf("invalid retry start %v",start)
+		}
+	case "cron","cron-failure":
+		if start.GetInitiator()!=enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.GetAttempt()!=1 || start.GetCronSchedule()!=req.CronSchedule || start.GetFirstWorkflowTaskBackoff().AsDuration()<=0 ||
+			(kind=="cron" && !proto.Equal(start.GetLastCompletionResult(),result)) || (kind=="cron-failure" && !proto.Equal(start.GetContinuedFailure(),failure)) {
+			return nil,fmt.Errorf("invalid cron start %v",start)
+		}
+	}
 	if start.GetContinuedExecutionRunId() != old.RunId || start.GetOriginalExecutionRunId() != id || start.GetFirstExecutionRunId() != old.RunId || !proto.Equal(start.GetInput(), input) {
 		return nil, fmt.Errorf("invalid successor links %v", start)
 	}
@@ -99,7 +154,7 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 			if err != nil {
 				return err
 			}
-			status := []enumspb.WorkflowExecutionStatus{enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}[i]
+			status := []enumspb.WorkflowExecutionStatus{closedStatus, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}[i]
 			if !proto.Equal(state.Execution, run) || state.NextEventId != int64(len(want.Events)+1) || state.WorkflowStatus != status || state.FirstExecutionRunId != old.RunId {
 				return fmt.Errorf("unexpected replicated chain state %v", state)
 			}
@@ -138,6 +193,6 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 			return nil, fmt.Errorf("changed after replay %d: %w", i, err)
 		}
 	}
-	fmt.Printf("verified linked runs %s -> %s at version %d after two duplicate deliveries\n", old.RunId, id, version)
+	fmt.Printf("verified %s linked runs %s -> %s at version %d after two duplicate deliveries\n", kind, old.RunId, id, version)
 	return next, nil
 }
