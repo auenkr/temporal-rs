@@ -26,7 +26,7 @@ func SchedulerActive(original string) Scenario {
 
 // The persisted schedule stays paused. Only its isolated snapshot advances,
 // so a production poller can never race this test's deliberately lost reply.
-func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) error {
+func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, transport string) error {
 	id, ns := seed.State.SchedulerState.ScheduleId, seed.NamespaceId
 	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
@@ -57,6 +57,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	invoke := func(args ...string) ([]byte, error) {
 		cmd := exec.CommandContext(ctx, os.Getenv("ACTIVE_SCHEDULE"), append([]string{fmt.Sprint(at.Unix())}, args...)...)
 		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress)
 		data, err := cmd.CombinedOutput()
 		if err != nil {
 			return nil, fmt.Errorf("active scheduler: %w %s", err, data)
@@ -67,32 +68,13 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	var rid string
 	for phase, owner := range []string{original, original, cluster.Go} {
 		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
-			data, err := invoke()
-			if err != nil {
-				return err
-			}
-			req := &workflowservice.StartWorkflowExecutionRequest{}
-			if err := proto.Unmarshal(data, req); err != nil {
-				return err
-			}
-			if len(req.CompletionCallbacks) != 1 || req.WorkflowId != id+"-target-"+at.Format(time.RFC3339) || req.RequestId == "" {
-				return fmt.Errorf("invalid generated start %v", req)
-			}
-			ref2, key, err := chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
-			if err != nil || string(ref2) != string(ref) || key != req.RequestId {
-				return fmt.Errorf("callback identity changed: %v %q", err, key)
-			}
-			if phase == 0 {
-				first = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
-			} else if !proto.Equal(first, req) {
-				return fmt.Errorf("changed start across restart: %v", req)
-			}
+			target := id + "-target-" + at.Format(time.RFC3339)
 			// Frontend can still have a disconnected History channel after
 			// membership converges. Only retry the read, never the start.
 			ready, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 			for {
-				desc, probeErr := env.Client.DescribeWorkflowExecution(ready, req.WorkflowId, rid)
+				desc, probeErr := env.Client.DescribeWorkflowExecution(ready, target, rid)
 				var missing *serviceerror.NotFound
 				if phase == 0 && errors.As(probeErr, &missing) {
 					break
@@ -113,30 +95,93 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 				case <-time.After(100 * time.Millisecond):
 				}
 			}
-			resp, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, req)
+			// Rust sends directly to Frontend. Its stdout is the request
+			// observed after the RPC. Only the control uses the Go client.
+			var args []string
+			if transport == cluster.Rust {
+				args = []string{"--lose-reply"}
+				if phase == 2 {
+					args = []string{"--dispatch"}
+				}
+			}
+			data, err := invoke(args...)
 			if err != nil {
-				return fmt.Errorf("start via %s History phase %d: %w", owner, phase, err)
+				return err
+			}
+			req := &workflowservice.StartWorkflowExecutionRequest{}
+			if err := proto.Unmarshal(data, req); err != nil {
+				return err
+			}
+			if len(req.CompletionCallbacks) != 1 || req.WorkflowId != target || req.RequestId == "" {
+				return fmt.Errorf("invalid generated start %v", req)
+			}
+			ref2, key, err := chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
+			if err != nil || string(ref2) != string(ref) || key != req.RequestId {
+				return fmt.Errorf("callback identity changed: %v %q", err, key)
 			}
 			if phase == 0 {
-				rid = resp.RunId
+				first = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
+			} else if !proto.Equal(first, req) {
+				return fmt.Errorf("changed start across restart: %v", req)
 			}
-			if rid == "" || rid != resp.RunId {
-				return fmt.Errorf("duplicate run %q vs %q", rid, resp.RunId)
+			var controlRun string
+			if transport == cluster.Go {
+				resp, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, req)
+				if err != nil {
+					return fmt.Errorf("start via %s History phase %d: %w", owner, phase, err)
+				}
+				controlRun = resp.RunId
+			}
+			// Discover the run independently, including when the Rust process
+			// deliberately exited without recording or returning the run ID.
+			desc, err := env.Client.DescribeWorkflowExecution(ctx, target, "")
+			if err != nil {
+				return fmt.Errorf("read target after delivery %d: %w", phase, err)
+			}
+			current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+			if phase == 0 {
+				rid = current
+			}
+			if rid == "" || current != rid || (transport == cluster.Go && controlRun != rid) {
+				return fmt.Errorf("run mismatch: original %q current %q control %q", rid, current, controlRun)
 			}
 			if err := inspectRegistration(ctx, ns, env.Client.GetWorkflow(ctx, req.WorkflowId, rid), req.RequestId, first.CompletionCallbacks); err != nil {
 				return err
 			}
-			// Drop both earlier responses. Only Go takeover acknowledges the run.
-			if phase == 2 {
-				result := &schedulespb.BufferedStart{RequestId: req.RequestId, WorkflowId: req.WorkflowId, RunId: rid, StartTime: timestamppb.Now()}
-				if err := write("result", result); err != nil {
-					return err
+			raw, err := os.ReadFile(filepath.Join(dir, "state"))
+			if err != nil {
+				return err
+			}
+			snapshot := &schedulerpb.SchedulerMigrationState{}
+			if err := proto.Unmarshal(raw, snapshot); err != nil {
+				return err
+			}
+			buffer := snapshot.GetInvokerState().GetBufferedStarts()
+			if len(buffer) != 1 || buffer[0].RequestId != req.RequestId || buffer[0].WorkflowId != target {
+				return fmt.Errorf("unexpected durable start %v", buffer)
+			}
+			count := snapshot.GetSchedulerState().GetInfo().GetActionCount()
+			if phase < 2 || transport == cluster.Go {
+				if count != 0 || buffer[0].RunId != "" || buffer[0].HasCallback || buffer[0].StartTime != nil {
+					return fmt.Errorf("recorded a lost reply: %v", snapshot)
 				}
-				for range 2 {
-					if _, err := invoke("result"); err != nil {
+			} else if count != 1 || buffer[0].RunId != rid || !buffer[0].HasCallback || buffer[0].StartTime == nil {
+				return fmt.Errorf("Rust did not acknowledge the recovered run: %v", snapshot)
+			}
+			if phase == 2 {
+				if transport == cluster.Go {
+					result := &schedulespb.BufferedStart{RequestId: req.RequestId, WorkflowId: target, RunId: rid, StartTime: timestamppb.Now()}
+					if err := write("result", result); err != nil {
 						return err
 					}
-					if data, err := invoke(); err != nil || len(data) != 0 {
+				}
+				for range 2 {
+					if transport == cluster.Go {
+						if _, err := invoke("result"); err != nil {
+							return err
+						}
+					}
+					if data, err := invoke(args...); err != nil || len(data) != 0 {
 						return fmt.Errorf("re-emitted acknowledged start: %v %x", err, data)
 					}
 				}
@@ -166,6 +211,6 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if err != nil || strings.TrimSpace(string(out)) != "1" {
 		return fmt.Errorf("target executions %s %v", out, err)
 	}
-	fmt.Printf("active scheduler %s retained one run %s and callback after lost replies, restart and Go takeover\n", original, rid)
+	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and Go takeover\n", transport, original, rid)
 	return nil
 }

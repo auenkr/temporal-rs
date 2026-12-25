@@ -75,14 +75,19 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_active" {
-			req := migrate(real)
-			if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
-				_, err := c.CreateFromMigrationState(ctx, req)
-				return err
-			}); err != nil {
-				return err
+			for _, transport := range []string{cluster.Go, cluster.Rust} {
+				req := migrate(real + "-" + transport)
+				if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
+					_, err := c.CreateFromMigrationState(ctx, req)
+					return err
+				}); err != nil {
+					return err
+				}
+				if err := checkActive(ctx, env, original, run, req, transport); err != nil {
+					return fmt.Errorf("%s scheduler dispatch: %w", transport, err)
+				}
 			}
-			return checkActive(ctx, env, original, run, req)
+			return nil
 		}
 		if name == "scheduler_migration" {
 			return checkPausedMigration(ctx, env, original, run, migrate(real), describe(real), interval)

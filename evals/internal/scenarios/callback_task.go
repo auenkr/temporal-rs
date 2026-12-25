@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -219,7 +220,8 @@ AND data IS NOT NULL;`)
 			return err
 		}
 		if state.GetRequestId() != requestID || state.GetRegistrationTime() == nil || state.GetStatus() != callbackpb.CALLBACK_STATUS_STANDBY ||
-			state.GetAttempt() != 0 || state.GetCallback().GetNexus().GetUrl() != cb.GetNexus().GetUrl() {
+			state.GetAttempt() != 0 || state.GetCallback().GetNexus().GetUrl() != cb.GetNexus().GetUrl() ||
+			!maps.Equal(state.GetCallback().GetNexus().GetHeader(), cb.GetNexus().GetHeader()) {
 			return fmt.Errorf("unexpected standby callback at %s: %v", key, state)
 		}
 	}

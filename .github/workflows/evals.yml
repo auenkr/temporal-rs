@@ -117,7 +117,7 @@ jobs:
       - name: Build isolated scheduler invocation
         if: inputs.scenario == 'scheduler_active'
         working-directory: rust
-        run: cargo build --release --locked -p temporal-chasm --example active_schedule
+        run: cargo build --release --locked -p temporal-chasm --features eval-scheduler-dispatch --example active_schedule
       - name: Build the official Rust SDK application
         if: inputs.scenario == 'official_sdk'
         working-directory: rust
