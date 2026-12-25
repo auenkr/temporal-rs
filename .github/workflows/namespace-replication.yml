@@ -75,6 +75,9 @@ jobs:
       - name: Build the Rust server
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server --features worker-batch
+      - name: Lint the opt-in worker, which CI builds without its feature
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-server --all-targets --features worker-batch -- -D warnings
       - name: Install separate active and standby databases
         run: |
           evals/scripts/setup-postgres.sh global_active visibility_active
