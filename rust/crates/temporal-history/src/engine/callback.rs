@@ -20,6 +20,7 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::callbacks::{CallbackEvent, Validation};
 
 pub struct CallbackInvocation {
+    pub internal: Option<Box<api::CompleteNexusOperationChasmRequest>>,
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub result: Option<Payload>,
@@ -148,7 +149,28 @@ impl WorkflowApi {
         };
         let start = time::from_proto_timestamp(execution.start_time.as_ref());
         let close = time::from_proto_timestamp(event.event_time.as_ref());
+        let internal = if cfg!(feature = "eval-scheduler-delivery")
+            && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+        {
+            if task.destination() != Some(nexus.url.as_str()) || event.event_time.is_none() {
+                return Err(Error::invalid_argument("invalid internal callback task"));
+            }
+            let token = crate::workflow::mutable_state::callbacks::scheduler_token(
+                &task.workflow_key.namespace_id, &cb.request_id, &nexus.header,
+            )?;
+            Some(Box::new(api::CompleteNexusOperationChasmRequest {
+                completion: Some(token),
+                close_time: event.event_time,
+                outcome: Some(api::complete_nexus_operation_chasm_request::Outcome::Success(
+                    payloads.first().cloned().unwrap_or_default(),
+                )),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         let invocation = CallbackInvocation {
+            internal,
             link: temporal_proto::temporal::api::common::v1::Link {
                 variant: Some(
                     temporal_proto::temporal::api::common::v1::link::Variant::WorkflowEvent(link),

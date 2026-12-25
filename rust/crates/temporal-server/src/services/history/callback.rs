@@ -1,4 +1,4 @@
-//! External Nexus completions. The workflow lease is released during HTTP I/O.
+//! Nexus completions. The workflow lease is released before HTTP or History I/O.
 //! History validates the physical task again when persisting the response.
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ use crate::startup::Shared;
 
 pub(super) struct Delivery {
     http: Client,
+    history: Arc<dyn temporal_client::HistoryClient>,
     settings: Arc<Collection>,
 }
 
@@ -30,6 +31,7 @@ impl Delivery {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             http,
+            history: shared.clients.history(),
             settings: shared.dynamic_config.clone(),
         })
     }
@@ -42,6 +44,16 @@ impl Delivery {
     ) -> Result<CallbackOutcome, TaskError> {
         if invocation.workflow_key != task.workflow_key {
             return Err(TaskError::DependencyNotCompleted);
+        }
+        if let Some(request) = invocation.internal {
+            // Internal callbacks route by the scheduler component reference.
+            // Never pass their tokens to the external HTTP transport.
+            let response = self.history.complete_nexus_operation_chasm(tonic::Request::new(*request)).await;
+            return Ok(match response {
+                Ok(_) => CallbackOutcome::Succeeded,
+                Err(status) if matches!(status.code(), tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::ResourceExhausted | tonic::Code::Aborted | tonic::Code::Internal | tonic::Code::Unknown) => CallbackOutcome::Retryable(status.to_string()),
+                Err(status) => CallbackOutcome::Failed(status.to_string()),
+            });
         }
         let url = Url::parse(&invocation.url).map_err(|_| TaskError::DependencyNotCompleted)?;
         let destination = task

@@ -111,29 +111,14 @@ impl StartCallbacks {
                 ..Default::default()
             };
             // A scheduler token identifies a CHASM root, never an HTTP
-            // destination. Keep delivery guarded until it is implemented.
+            // destination. Delivery has a separate opt-in gate.
             if cfg!(feature = "eval-scheduler-start")
                 && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
             {
-                let invalid = || Error::invalid_argument("invalid scheduler callback");
-                let token = nexus
-                    .header
-                    .get("temporal-callback-token")
-                    .ok_or_else(invalid)?;
-                let (bytes, id) =
-                    temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
-                let reference = temporal_chasm::component_ref::ComponentRef::deserialize(&bytes)
-                    .map_err(|_| invalid())?;
-                if callbacks.len() != 1
-                    || id.is_empty()
-                    || id != request_id
-                    || reference.key.namespace_id != namespace_id
-                    || reference.key.run_id.is_empty()
-                    || !reference.path.is_empty()
-                    || reference.archetype_id != temporal_chasm::scheduler::archetype()
-                {
-                    return Err(invalid());
+                if callbacks.len() != 1 {
+                    return Err(Error::invalid_argument("invalid scheduler callback"));
                 }
+                super::callbacks::scheduler_token(namespace_id, request_id, &nexus.header)?;
             } else {
                 super::callbacks::destination(&state)?;
             }

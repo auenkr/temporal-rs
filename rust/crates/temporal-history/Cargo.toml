@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # Isolated scheduler_active Actions build. Registration only, never delivery.
 eval-scheduler-start = []
+# Successful workflow closure to an exact scheduler root in scheduler_delivery only.
+eval-scheduler-delivery = ["eval-scheduler-start"]
 
 [dependencies]
 async-trait = { workspace = true }

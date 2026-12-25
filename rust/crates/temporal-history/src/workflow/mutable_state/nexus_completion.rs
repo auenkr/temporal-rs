@@ -182,6 +182,7 @@ impl MutableState {
         let start = crate::time::time_value(scheduled.as_ref());
         let close = crate::time::time_value(backend.state.execution_info().close_time.as_ref());
         Ok(Some(crate::engine::callback::CallbackInvocation {
+            internal: None,
             link: Link {
                 variant: Some(link::Variant::NexusOperation(link::NexusOperation {
                     namespace: backend.state.namespace().name().into(),

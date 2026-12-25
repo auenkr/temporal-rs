@@ -41,6 +41,12 @@ fn unsupported() -> Error {
 pub(in crate::workflow::mutable_state) fn destination(state: &CallbackState) -> Result<String> {
     match state.callback.as_ref().and_then(|cb| cb.variant.as_ref()) {
         Some(Variant::Nexus(nexus)) => {
+            if cfg!(feature = "eval-scheduler-delivery")
+                && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
+                && state.request_id.starts_with("sched-auto-")
+            {
+                return Ok(nexus.url.clone());
+            }
             let (scheme, rest) = nexus.url.split_once("://").ok_or_else(unsupported)?;
             let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
             if !matches!(scheme, "http" | "https")
@@ -197,7 +203,13 @@ impl MutableState {
             if state.has_unknown_fields() || state.attempt < 0 {
                 return Err(unsupported());
             }
-            destination(&state)?;
+            if destination(&state)? == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL {
+                let Some(Variant::Nexus(nexus)) = state.callback.as_ref().and_then(|c| c.variant.as_ref()) else { return Err(unsupported()); };
+                if self.chasm_nodes.len() != 3 || key != &format!("{}-0", state.request_id) {
+                    return Err(unsupported());
+                }
+                super::scheduler_token(self.namespace().id(), &state.request_id, &nexus.header)?;
+            }
             let Some(Attributes::ComponentAttributes(attrs)) = &node.metadata.attributes else {
                 return Err(unsupported());
             };
