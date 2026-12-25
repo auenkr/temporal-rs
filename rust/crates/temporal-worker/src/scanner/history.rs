@@ -14,7 +14,8 @@ use temporal_common::{
 use temporal_persistence::manager::history::{
     DeleteHistoryBranchRequest, GetAllHistoryTreeBranchesResponse, HistoryBranchDetail,
 };
-use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_persistence::{manager::ExecutionManager, types::{PageRequest,workflow_archetype_id}};
+use temporal_proto::temporal::{api::common::v1::{Payloads,WorkflowExecution},server::api::historyservice::v1::{DescribeMutableStateRequest,history_service_server::HistoryService}};
 use temporal_workflow::{ActivityContext, Error, Registry, value};
 
 pub const WORKFLOW_ID: &str = "temporal-sys-history-scanner";
@@ -41,6 +42,36 @@ pub trait Branches: Send + Sync {
         run: &str,
     ) -> Result<(), ServiceError>;
     async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError>;
+}
+
+/// Persistence and History bindings for an explicitly supplied inventory.
+/// No global worker constructs this adapter.
+pub struct PersistentBranches {
+    pub executions: ExecutionManager,
+    pub history: Arc<dyn HistoryService>,
+}
+
+#[async_trait::async_trait]
+impl Branches for PersistentBranches {
+    async fn page(&self,page_size:i32,next_page_token:Vec<u8>)->Result<GetAllHistoryTreeBranchesResponse,ServiceError>{
+        Ok(self.executions.get_all_history_tree_branches(&PageRequest{page_size,next_page_token}).await?)
+    }
+
+    async fn describe(&self,namespace:&str,workflow:&str,run:&str)->Result<(),ServiceError>{
+        let mut request=tonic::Request::new(DescribeMutableStateRequest{
+            namespace_id:namespace.to_owned(),
+            execution:Some(WorkflowExecution{workflow_id:workflow.to_owned(),run_id:run.to_owned()}),
+            archetype_id:workflow_archetype_id(),
+            ..Default::default()
+        });
+        temporal_common::headers::propagate_current(request.metadata_mut());
+        self.history.describe_mutable_state(request).await?;
+        Ok(())
+    }
+
+    async fn delete(&self,request:DeleteHistoryBranchRequest)->Result<(),ServiceError>{
+        Ok(self.executions.delete_history_branch(&request).await?)
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

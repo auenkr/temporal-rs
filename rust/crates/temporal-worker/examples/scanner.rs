@@ -54,7 +54,7 @@ impl WorkflowService for PublicClient {
     }
 }
 
-async fn tasks() -> anyhow::Result<TaskManager> {
+fn database() -> anyhow::Result<Sql> {
     ensure!(
         env::var("DBNAME")? == "temporal_scanner_eval" && env::var("SQL_HOST")? == "127.0.0.1",
         "scanner requires its isolated loopback database"
@@ -71,7 +71,11 @@ async fn tasks() -> anyhow::Result<TaskManager> {
         max_idle_conns: 10,
         ..Sql::default()
     };
-    let factory = SqlFactory::new(&config, "active").await?;
+    Ok(config)
+}
+
+async fn tasks() -> anyhow::Result<TaskManager> {
+    let factory = SqlFactory::new(&database()?, "active").await?;
     let calls = Calls::new(RetryPolicy::default(), None);
     Ok(TaskManager::new(factory.new_task_store()?, calls))
 }
@@ -108,9 +112,9 @@ async fn main() -> anyhow::Result<()> {
     let mode = env::args().nth(1);
     let history_worker = matches!(
         mode.as_deref(),
-        Some("--history-workflow" | "--history-activity")
+        Some("--history-workflow" | "--history-activity" | "--history-store")
     );
-    if mode.as_deref() != Some("--history-activity") {
+    if !matches!(mode.as_deref(),Some("--history-activity"|"--history-store")) {
         if history_worker || mode.as_deref() == Some("--replay") {
             branch_scan::register_workflow(&mut registry);
         }
@@ -152,7 +156,15 @@ async fn main() -> anyhow::Result<()> {
                 && address.starts_with("127.0.0.1:"),
             "isolated fixture required"
         );
-        if mode.as_deref() == Some("--history-activity") {
+        if mode.as_deref()==Some("--history-store") {
+            ensure!(env::var("SCENARIO")?=="history-store" && address=="127.0.0.1:7233","isolated History scanner only");
+            let mut db=database()?;
+            db.database_name="temporal_history_inventory_eval".into();
+            let factory=SqlFactory::new(&db,"active").await?;
+            let executions=temporal_persistence::manager::ExecutionManager::new(factory.new_execution_store()?,Calls::new(RetryPolicy::default(),None),Default::default());
+            let history=branches::loopback_history().await?;
+            branch_scan::register_activities(&mut registry,Arc::new(branch_scan::PersistentBranches{executions,history}),4.try_into()?,std::time::Duration::from_secs(48*3600));
+        } else if mode.as_deref() == Some("--history-activity") {
             let fixture = Arc::new(branches::Inventory::new(serde_json::from_str(&env::var(
                 "HISTORY_FIXTURE",
             )?)?));
