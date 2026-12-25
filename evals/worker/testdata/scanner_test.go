@@ -4,7 +4,7 @@ package main
 import (
 	"bytes"
 	"context"
- dbsql "database/sql"
+	dbsql "database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +23,6 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
- _ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -38,6 +37,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/sql"
+	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/postgresql"
 	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/sdk"
@@ -154,33 +154,43 @@ type scannerWorker struct {
 }
 
 func scannerTasks(t *testing.T) persistence.TaskManager {
- t.Helper()
- if os.Getenv("DBNAME")!="temporal_scanner_eval" || os.Getenv("SQL_HOST")!="127.0.0.1" {t.Fatal("scanner requires its isolated loopback database")}
- address:=net.JoinHostPort(os.Getenv("SQL_HOST"),os.Getenv("SQL_PORT"))
+	t.Helper()
+	if os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("SQL_HOST") != "127.0.0.1" {
+		t.Fatal("scanner requires its isolated loopback database")
+	}
+	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
 	factory := sql.NewFactory(config.SQL{
 		PluginName: os.Getenv("SQL_PLUGIN"), DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
 		ConnectAddr: address, ConnectProtocol: "tcp", MaxConns: 10, MaxIdleConns: 10,
 		// The default of the server. With 0, listing the task queues in Go never ends.
 		TaskScanPartitions: 1,
 	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
-	t.Cleanup(func(){factory.Close()})
+	t.Cleanup(func() { factory.Close() })
 	store, err := factory.NewTaskStore()
-	if err!=nil{t.Fatal(err)}
+	if err != nil {
+		t.Fatal(err)
+	}
 	return persistence.NewTaskManager(store, serialization.NewSerializer())
 
 }
 
 // Execute the original Go worker in its own process so SIGKILL cannot run SDK cleanup.
-func TestScannerCrashWorker(t *testing.T){
- namespace:=os.Getenv("SCANNER_CRASH_NAMESPACE")
- if !strings.HasPrefix(namespace,"evals-"){t.Skip("only run in the scanner crash subprocess")}
- cli,err:=client.DialContext(t.Context(),client.Options{HostPort:cluster.FrontendAddress,Namespace:namespace,DataConverter:sdk.PreferProtoDataConverter})
- if err!=nil{t.Fatal(err)}
- defer cli.Close()
- w:=scanner.WorkerForEval(cli,scannerTasks(t),metrics.NoopMetricsHandler,cluster.Go)
- if err:=w.Start();err!=nil{t.Fatal(err)}
- defer w.Stop()
- <-t.Context().Done()
+func TestScannerCrashWorker(t *testing.T) {
+	namespace := os.Getenv("SCANNER_CRASH_NAMESPACE")
+	if !strings.HasPrefix(namespace, "evals-") {
+		t.Skip("only run in the scanner crash subprocess")
+	}
+	cli, err := client.DialContext(t.Context(), client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace, DataConverter: sdk.PreferProtoDataConverter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	w := scanner.WorkerForEval(cli, scannerTasks(t), metrics.NoopMetricsHandler, cluster.Go)
+	if err := w.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	<-t.Context().Done()
 }
 
 // The scanner on workers in Go and in Rust, against task queues that only this test uses, in the
@@ -203,9 +213,9 @@ func TestTaskQueueScanner(t *testing.T) {
 		}
 	}
 	serverEnv, err := serverEnvironment()
- if os.Getenv("SQL_PLUGIN")=="mysql8" {
- serverEnv=append(serverEnv,"DB=mysql8","MYSQL_SEEDS="+os.Getenv("SQL_HOST"),"MYSQL_USER="+os.Getenv("SQL_USER"),"MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
- }
+	if os.Getenv("SQL_PLUGIN") == "mysql8" {
+		serverEnv = append(serverEnv, "DB=mysql8", "MYSQL_SEEDS="+os.Getenv("SQL_HOST"), "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	}
 	must(t, err)
 	impl := map[string]string{}
 	for _, service := range cluster.Services {
@@ -467,25 +477,25 @@ func TestTaskQueueScanner(t *testing.T) {
 		same(t, outcomes)
 	})
 
- driver:="pgx"
- dsn:=fmt.Sprintf("postgres://%s:%s@%s/%s",os.Getenv("SQL_USER"),os.Getenv("SQL_PASSWORD"),address,os.Getenv("DBNAME"))
- lockQuery:="SELECT 1 FROM tasks WHERE task_id >= $1 FOR UPDATE"
- waits:="SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM tasks %'"
- if os.Getenv("SQL_PLUGIN")=="mysql8"{
- driver="mysql"
- dsn=fmt.Sprintf("%s:%s@tcp(%s)/%s",os.Getenv("SQL_USER"),os.Getenv("SQL_PASSWORD"),address,os.Getenv("DBNAME"))
- lockQuery="SELECT 1 FROM tasks WHERE task_id >= ? FOR UPDATE"
- waits="SELECT count(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID=l.ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='tasks' AND l.LOCK_MODE LIKE 'X%'"
- }
- db,err:=dbsql.Open(driver,dsn)
- must(t,err)
- defer db.Close()
+	driver := "pgx"
+	dsn := fmt.Sprintf("postgres://%s:%s@%s/%s", os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD"), address, os.Getenv("DBNAME"))
+	lockQuery := "SELECT 1 FROM tasks WHERE task_id >= $1 FOR UPDATE"
+	waits := "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE 'DELETE FROM tasks %'"
+	if os.Getenv("SQL_PLUGIN") == "mysql8" {
+		driver = "mysql"
+		dsn = fmt.Sprintf("%s:%s@tcp(%s)/%s", os.Getenv("SQL_USER"), os.Getenv("SQL_PASSWORD"), address, os.Getenv("DBNAME"))
+		lockQuery = "SELECT 1 FROM tasks WHERE task_id >= ? FOR UPDATE"
+		waits = "SELECT count(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID=l.ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='tasks' AND l.LOCK_MODE LIKE 'X%'"
+	}
+	db, err := dbsql.Open(driver, dsn)
+	must(t, err)
+	defer db.Close()
 	// Three batches, the first of which waits for the test.
 	interrupted := scannerQueueFixture{name: "interrupted", idle: 49, expiries: hours(-1, 48), firstID: lockedTasks}
 	lock := func(t *testing.T) (release func()) {
-		tx, err := db.BeginTx(ctx,&dbsql.TxOptions{Isolation:dbsql.LevelReadCommitted})
+		tx, err := db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
 		must(t, err)
-		_, err = tx.ExecContext(ctx,lockQuery,lockedTasks)
+		_, err = tx.ExecContext(ctx, lockQuery, lockedTasks)
 		must(t, err)
 		var once sync.Once
 		release = func() { once.Do(func() { must(t, tx.Rollback()) }) }
@@ -495,7 +505,7 @@ func TestTaskQueueScanner(t *testing.T) {
 	waitForDelete := func(t *testing.T) {
 		eventually(t, "no delete waits for the lock", time.Minute, func() bool {
 			var count int
-			must(t, db.QueryRowContext(ctx,waits).Scan(&count))
+			must(t, db.QueryRowContext(ctx, waits).Scan(&count))
 			return count > 0
 		})
 	}
@@ -521,7 +531,9 @@ func TestTaskQueueScanner(t *testing.T) {
 				eventually(t, "the scan goes on", 2*time.Minute, func() bool { return len(w.scans()) > 0 })
 				stoppedAfter := time.Since(cancelAt)
 				t.Logf("%s cancellation to workflow close %s, to scanner stop %s", side, closedAfter, stoppedAfter)
-				if side==cluster.Rust && stoppedAfter > 10*time.Second { t.Errorf("scanner still running after cancellation for %s",stoppedAfter) }
+				if side == cluster.Rust && stoppedAfter > 10*time.Second {
+					t.Errorf("scanner still running after cancellation for %s", stoppedAfter)
+				}
 				release()
 				time.Sleep(3 * time.Second)
 				// The database may finish the delete that it had already begun, but there are no others.
@@ -539,63 +551,72 @@ func TestTaskQueueScanner(t *testing.T) {
 
 	for i, first := range sides {
 		second := sides[1-i]
-		for _,kind:=range []string{"handoff","kill"} {
- t.Run(kind+"-"+first+"-"+second, func(t *testing.T) {
-			cli, namespace := setup(t)
-			namespaceID, fixtures := uuid.NewString(), append(scannerFixtures(), interrupted)
-			for _, f := range fixtures {
-				seed(t, namespaceID, f)
-			}
-			release := lock(t)
-			var stop func()
- if kind=="kill" {
- cmd:=rustCommand(namespace)
- if first==cluster.Go {
- cmd=exec.CommandContext(ctx,os.Args[0],"-test.run=^TestScannerCrashWorker$","-test.v")
- cmd.Env=append(os.Environ(),"SCANNER_CRASH_NAMESPACE="+namespace)
- }
- cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
- must(t,cmd.Start())
- var once sync.Once
- stop=func(){once.Do(func(){
- must(t,cmd.Process.Kill())
- err:=cmd.Wait()
- var exit *exec.ExitError
- if !errors.As(err,&exit) || exit.Sys().(syscall.WaitStatus).Signal()!=syscall.SIGKILL{t.Fatalf("worker exit: %v",err)}
- })}
- t.Cleanup(stop)
- }else{stop=startWorker(t,first,cli,namespace).stop}
-			run := startWorkflow(t, cli)
-			waitForDelete(t)
-			stopped := time.Now()
- stop()
-			next := startWorker(t, second, cli, namespace)
-			release()
-			finish(t, run)
-			t.Logf("the scan ended %s after the first worker stopped", time.Since(stopped).Round(time.Second))
-			next.stop()
-			check(t, namespaceID, fixtures)
-			events, workers := history(t, cli, namespace)
- if kind=="kill"{
- it:=cli.GetWorkflowHistory(ctx,scannerID,run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- recovered:=false
- for it.HasNext(){
- e,err:=it.Next();must(t,err)
- if a:=e.GetActivityTaskStartedEventAttributes();a!=nil && a.Attempt==2 && a.Identity==second{
- recovered=a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType()==enumspb.TIMEOUT_TYPE_HEARTBEAT
- }
- }
- if !recovered{t.Fatal("replacement did not recover from heartbeat timeout on attempt two")}
- }
-			if !workers[first] || !workers[second] {
-				t.Errorf("only %v took part", workers)
-			}
-			if text := strings.Join(events, "\n"); !strings.Contains(text, "ActivityTaskStarted attempt 2") {
-				t.Errorf("there was no second attempt:\n%s", text)
-			}
-		})
+		for _, kind := range []string{"handoff", "kill"} {
+			t.Run(kind+"-"+first+"-"+second, func(t *testing.T) {
+				cli, namespace := setup(t)
+				namespaceID, fixtures := uuid.NewString(), append(scannerFixtures(), interrupted)
+				for _, f := range fixtures {
+					seed(t, namespaceID, f)
+				}
+				release := lock(t)
+				var stop func()
+				if kind == "kill" {
+					cmd := rustCommand(namespace)
+					if first == cluster.Go {
+						cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestScannerCrashWorker$", "-test.v")
+						cmd.Env = append(os.Environ(), "SCANNER_CRASH_NAMESPACE="+namespace)
+					}
+					cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+					must(t, cmd.Start())
+					var once sync.Once
+					stop = func() {
+						once.Do(func() {
+							must(t, cmd.Process.Kill())
+							err := cmd.Wait()
+							var exit *exec.ExitError
+							if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+								t.Fatalf("worker exit: %v", err)
+							}
+						})
+					}
+					t.Cleanup(stop)
+				} else {
+					stop = startWorker(t, first, cli, namespace).stop
+				}
+				run := startWorkflow(t, cli)
+				waitForDelete(t)
+				stopped := time.Now()
+				stop()
+				next := startWorker(t, second, cli, namespace)
+				release()
+				finish(t, run)
+				t.Logf("the scan ended %s after the first worker stopped", time.Since(stopped).Round(time.Second))
+				next.stop()
+				check(t, namespaceID, fixtures)
+				events, workers := history(t, cli, namespace)
+				if kind == "kill" {
+					it := cli.GetWorkflowHistory(ctx, scannerID, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					recovered := false
+					for it.HasNext() {
+						e, err := it.Next()
+						must(t, err)
+						if a := e.GetActivityTaskStartedEventAttributes(); a != nil && a.Attempt == 2 && a.Identity == second {
+							recovered = a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() == enumspb.TIMEOUT_TYPE_HEARTBEAT
+						}
+					}
+					if !recovered {
+						t.Fatal("replacement did not recover from heartbeat timeout on attempt two")
+					}
+				}
+				if !workers[first] || !workers[second] {
+					t.Errorf("only %v took part", workers)
+				}
+				if text := strings.Join(events, "\n"); !strings.Contains(text, "ActivityTaskStarted attempt 2") {
+					t.Errorf("there was no second attempt:\n%s", text)
+				}
+			})
+		}
 	}
-}
 
 }
 func orEmpty(p *commonpb.Payloads) *commonpb.Payloads {

@@ -52,7 +52,10 @@ impl WorkflowService for PublicClient {
 }
 
 async fn tasks() -> anyhow::Result<TaskManager> {
-    ensure!(env::var("DBNAME")? == "temporal_scanner_eval" && env::var("SQL_HOST")? == "127.0.0.1", "scanner requires its isolated loopback database");
+    ensure!(
+        env::var("DBNAME")? == "temporal_scanner_eval" && env::var("SQL_HOST")? == "127.0.0.1",
+        "scanner requires its isolated loopback database"
+    );
     let config = Sql {
         plugin_name: env::var("SQL_PLUGIN").unwrap_or_else(|_| "postgres12".into()),
         user: env::var("SQL_USER")?,
