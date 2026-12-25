@@ -1047,3 +1047,27 @@ Coverage remains limited to one automatic SKIP action in the isolated evals
 namespace, with real process replacement and no simultaneous History owners.
 
 Default CI 51829510053 passed both jobs on bc97a0b7 with 352 scenario pass lines.
+
+### Completion before scheduler start acknowledgment
+
+At 89afb0dc, Actions scheduler_early 51841968665 passed 8/8 combinations.
+The pinned Go overlay and opt-in Rust History handler hold the original successful
+Frontend reply outside the lease. Only then does the worker complete the target.
+The harness reads the success payload and completed status with a close time,
+HasCallback set, and no RunId or StartTime in the Invoker. It checks the queued
+physical and logical task before releasing the reply. A tracked completion does
+not invalidate the pending acknowledgment. Rust now permits the matching pair
+of Completed and HasCallback on a pending one-shot SKIP action. The stored
+result and close time survive the late acknowledgment and conflicting redelivery.
+
+All 16 trials observed one target execution and the same run ID. Each pairing
+of Go and Rust owners ran four times. Ownership changed after acknowledgment,
+with 48 restart, duplicate callback and final Go read phases. Regressions passed
+in scheduler_chain 51842016830, scheduler_reverse 51842020665 and
+scheduler_predispatch 51842024252. Production starts remain disabled.
+
+Keep dropped responses separate. Earlier Go baseline 51838755731 dropped the
+original response, persisted the real completion and still had no recorded run
+at the 35 second deadline, with Attempt 2 and BackoffTime. That run did not
+capture the RPC status. See the separate scheduler_closed diagnostic for
+observations with instrumented retries.
