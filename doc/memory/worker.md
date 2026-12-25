@@ -514,3 +514,11 @@ namespace. Workflow task totals may vary with signal delivery timing.
 The visibility median was 898 ms versus 129.1 ms in baseline. Rust driver
 timings include extra per-run history validation. Treat these as end-to-end
 scenario measurements, not an isolated client throughput benchmark.
+
+The same 5dc95fbf passed the second ten-iteration comparison 51786228744
+and full CI 51783809337 including the isolated Worker controls. In the
+repeat, namespace evals-d336c2f1-caaa-480f-9b27-3b1dccc33edc recorded
+rust-client-25338 for 70 starts and 20 signals and rust-sdk-25343 for
+123 workflow task starts and 40 activity task starts. The Rust driver's
+visibility median remained higher at 694.8 ms versus baseline 134.1 ms.
+No quota was raised. Keep the Go controls for comparison.
