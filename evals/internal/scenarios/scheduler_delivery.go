@@ -261,14 +261,20 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return run(recovery, func(_ schedulerpb.SchedulerServiceClient) error {
 					observed, cancel := context.WithTimeout(ctx, 38*time.Second)
 					defer cancel()
-					if err:=eventually(observed,10*time.Second,func()error{
-                        desc,err:=env.Client.DescribeWorkflowExecution(observed,pending.WorkflowId,rid)
-                        if err!=nil{return err}
-                        info:=desc.GetWorkflowExecutionInfo()
-                        if info.GetExecution().GetRunId()!=rid||info.GetStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED{return fmt.Errorf("unexpected closed target %v",info)}
-                        return nil
-                    });err!=nil{return err}
-                    for sample := 0; ; sample++ {
+					if err := eventually(observed, 10*time.Second, func() error {
+						desc, err := env.Client.DescribeWorkflowExecution(observed, pending.WorkflowId, rid)
+						if err != nil {
+							return err
+						}
+						info := desc.GetWorkflowExecutionInfo()
+						if info.GetExecution().GetRunId() != rid || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED {
+							return fmt.Errorf("unexpected closed target %v", info)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+					for sample := 0; ; sample++ {
 						if sample > 0 {
 							select {
 							case <-observed.Done():
@@ -291,29 +297,44 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						if !proto.Equal(last.Success, want) || last.Failure != nil {
 							return fmt.Errorf("lost persisted callback %v", last)
 						}
-						if len(inv.BufferedStarts)!=1{return fmt.Errorf("expected exactly one retained action %v",inv)}
-                        for _, b := range inv.BufferedStarts {
+						if len(inv.BufferedStarts) != 1 {
+							return fmt.Errorf("expected exactly one retained action %v", inv)
+						}
+						for _, b := range inv.BufferedStarts {
 							if b.RequestId != pending.RequestId || b.WorkflowId != pending.WorkflowId || !proto.Equal(b.Completed, pending.Completed) || b.RunId != "" && b.RunId != rid {
 								return fmt.Errorf("changed action %v", b)
 							}
 						}
-                        b:=inv.BufferedStarts[0]
-                        if !b.HasCallback || b.Completed==nil {return fmt.Errorf("missing callback %v",b)}
-                        injected:=strings.Contains(id,"-closed-inject-")
-                        if injected&&!strings.Contains(strings.Join(rows," "),"injected=true") {if sample>=4{return fmt.Errorf("missing injected response %q",rows)};continue}
-                        if b.RunId==rid && sample>=2 {
-                            if b.StartTime==nil || !strings.Contains(strings.Join(rows," "),"status=OK run="+rid){return fmt.Errorf("missing successful retry %q",rows)}
-                            fmt.Printf("scheduler retry outcome from=%s to=%s injected=%t recovered=true executions=1 run=%s\n",owner,recovery,injected,rid)
-                            return nil
-                        }
-                        if b.RunId=="" && b.BackoffTime!=nil && sample>=8 && time.Since(b.BackoffTime.AsTime())>=10*time.Second {
-                            desc,err:=env.Client.DescribeWorkflowExecution(observed,pending.WorkflowId,rid)
-                            if err!=nil{return err}
-                            if desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()!=rid{return fmt.Errorf("wrong target after backoff")}
-                            fmt.Printf("scheduler retry outcome from=%s to=%s injected=%t recovered=false executions=1 run=%s ready=true backoff=%v watermark=%v elapsed=%v\n",owner,recovery,injected,rid,b.BackoffTime,inv.LastProcessedTime,time.Since(b.BackoffTime.AsTime()))
-                            return nil
-                        }
-                    }
+						b := inv.BufferedStarts[0]
+						if !b.HasCallback || b.Completed == nil {
+							return fmt.Errorf("missing callback %v", b)
+						}
+						injected := strings.Contains(id, "-closed-inject-")
+						if injected && !strings.Contains(strings.Join(rows, " "), "injected=true") {
+							if sample >= 4 {
+								return fmt.Errorf("missing injected response %q", rows)
+							}
+							continue
+						}
+						if b.RunId == rid && sample >= 2 {
+							if b.StartTime == nil || !strings.Contains(strings.Join(rows, " "), "status=OK run="+rid) {
+								return fmt.Errorf("missing successful retry %q", rows)
+							}
+							fmt.Printf("scheduler retry outcome from=%s to=%s injected=%t recovered=true executions=1 run=%s\n", owner, recovery, injected, rid)
+							return nil
+						}
+						if b.RunId == "" && b.BackoffTime != nil && sample >= 8 && time.Since(b.BackoffTime.AsTime()) >= 10*time.Second {
+							desc, err := env.Client.DescribeWorkflowExecution(observed, pending.WorkflowId, rid)
+							if err != nil {
+								return err
+							}
+							if desc.GetWorkflowExecutionInfo().GetExecution().GetRunId() != rid {
+								return fmt.Errorf("wrong target after backoff")
+							}
+							fmt.Printf("scheduler retry outcome from=%s to=%s injected=%t recovered=false executions=1 run=%s ready=true backoff=%v watermark=%v elapsed=%v\n", owner, recovery, injected, rid, b.BackoffTime, inv.LastProcessedTime, time.Since(b.BackoffTime.AsTime()))
+							return nil
+						}
+					}
 				})
 			}
 			if early {
