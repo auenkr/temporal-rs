@@ -158,6 +158,13 @@ func runPausedMigration(t *testing.T, ctx context.Context, env *scenarios.Env, c
 	if err := env.Cluster.SwapHistory(ctx, history); err != nil {
 		t.Fatal(err)
 	}
+	// Membership can converge before Frontend reconnects to History. Probe
+	// the exact V1 run through Frontend without replaying a migration signal.
+	ready, cancelReady := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelReady()
+	if _, err := cli.DescribeWorkflowExecution(ready, legacyID, legacy.GetRunID()); err != nil {
+		t.Fatalf("read V1 through Frontend after History swap: %v", err)
+	}
 	signal := func() {
 		if out, err := command("--migrate", legacyID, legacy.GetRunID()).CombinedOutput(); err != nil {
 			t.Fatalf("official SDK migration signal: %v %s", err, out)
