@@ -193,11 +193,11 @@ func TestScannerCrashWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	if strings.HasPrefix(os.Getenv("SCENARIO"),"history-kill-go-") {
-        scanStore(t.Context(), t, cli, namespace, "go", false, nil)
-        return
-    }
-    w := scanner.WorkerForEval(cli, scannerTasks(t), metrics.NoopMetricsHandler, cluster.Go)
+	if strings.HasPrefix(os.Getenv("SCENARIO"), "history-kill-go-") {
+		scanStore(t.Context(), t, cli, namespace, "go", false, nil)
+		return
+	}
+	w := scanner.WorkerForEval(cli, scannerTasks(t), metrics.NoopMetricsHandler, cluster.Go)
 	if err := w.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -439,17 +439,19 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	sides := []string{cluster.Go, cluster.Rust}
 
-	if name:=os.Getenv("SCENARIO");strings.HasPrefix(name,"history-kill-"){
-        t.Run(name,func(t *testing.T){
-            cli,ns:=setup(t)
-            side:=strings.Split(name,"-")[3]
-            scanStore(ctx,t,cli,ns,side,false,rustCommand(ns,"--history-store"))
-            events,owners:=history(t,cli,ns)
-            if !owners[side] || !strings.Contains(strings.Join(events,"\n"),"ActivityTaskStarted attempt 2"){t.Fatalf("missing recovery %v",events)}
-        })
-        return
-    }
-    if os.Getenv("SCENARIO") == "history-store" {
+	if name := os.Getenv("SCENARIO"); strings.HasPrefix(name, "history-kill-") {
+		t.Run(name, func(t *testing.T) {
+			cli, ns := setup(t)
+			side := strings.Split(name, "-")[3]
+			scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"))
+			events, owners := history(t, cli, ns)
+			if !owners[side] || !strings.Contains(strings.Join(events, "\n"), "ActivityTaskStarted attempt 2") {
+				t.Fatalf("missing recovery %v", events)
+			}
+		})
+		return
+	}
+	if os.Getenv("SCENARIO") == "history-store" {
 		t.Run("history-store", func(t *testing.T) {
 			for _, resume := range []bool{false, true} {
 				outcomes := map[string][]string{}

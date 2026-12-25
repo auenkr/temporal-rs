@@ -39,7 +39,9 @@ pub fn register_workflow(registry: &mut Registry) {
 #[async_trait::async_trait]
 pub trait Branches: Send + Sync {
     /// SQL cursors advance only on full pages. Other inventories may return short pages.
-    fn full_pages(&self) -> bool { false }
+    fn full_pages(&self) -> bool {
+        false
+    }
 
     async fn page(
         &self,
@@ -64,7 +66,9 @@ pub struct PersistentBranches {
 
 #[async_trait::async_trait]
 impl Branches for PersistentBranches {
-    fn full_pages(&self)->bool {true}
+    fn full_pages(&self) -> bool {
+        true
+    }
 
     async fn page(
         &self,
@@ -140,10 +144,18 @@ async fn scan(
     // Go publishes the cursor on fetch. If fewer records finished than
     // that SQL cursor covers, restarting is safer than skipping an orphan.
     // A committed delete disappears from the inventory on a repeat pass.
-    let finished=i128::from(progress.success_count)+i128::from(progress.skip_count)+i128::from(progress.error_count);
-    if branches.full_pages() && (finished != i128::from(progress.current_page)*100 ||
-        (progress.current_page>0 && progress.next_page_token.as_ref().is_none_or(|s|s.is_empty() || STANDARD.decode(s).is_err()))) {
-        progress=Progress::default();
+    let finished = i128::from(progress.success_count)
+        + i128::from(progress.skip_count)
+        + i128::from(progress.error_count);
+    if branches.full_pages()
+        && (finished != i128::from(progress.current_page) * 100
+            || (progress.current_page > 0
+                && progress
+                    .next_page_token
+                    .as_ref()
+                    .is_none_or(|s| s.is_empty() || STANDARD.decode(s).is_err())))
+    {
+        progress = Progress::default();
     }
     let mut token = progress
         .next_page_token

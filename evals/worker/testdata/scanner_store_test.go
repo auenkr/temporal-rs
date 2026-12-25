@@ -2,9 +2,8 @@
 package main
 
 import (
+	"bytes"
 	"context"
-    "bytes"
-    "syscall"
 	dbsql "database/sql"
 	"encoding/json"
 	"errors"
@@ -15,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,11 +47,11 @@ import (
 func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side string, resume bool, cmd *exec.Cmd) {
 	const inventory = "temporal_history_inventory_eval"
 	const queue = "temporal-sys-history-scanner-taskqueue-0"
-	scenario:=os.Getenv("SCENARIO")
-    crash:=strings.HasPrefix(scenario,"history-kill-")
-    rustFirst:=scenario=="history-kill-rust-go"
-    baseline:=scenario=="history-kill-go-go"
-    if os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("SQL_HOST") != "127.0.0.1" || !strings.HasPrefix(ns, "evals-") || (!crash && scenario!="history-store") {
+	scenario := os.Getenv("SCENARIO")
+	crash := strings.HasPrefix(scenario, "history-kill-")
+	rustFirst := scenario == "history-kill-rust-go"
+	baseline := scenario == "history-kill-go-go"
+	if os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("SQL_HOST") != "127.0.0.1" || !strings.HasPrefix(ns, "evals-") || (!crash && scenario != "history-store") {
 		t.Fatal("disposable scanner cluster required")
 	}
 	must := func(err error) {
@@ -92,15 +92,17 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	defer conn.Close()
 	history := historyservice.NewHistoryServiceClient(conn)
-	if cmd==nil {
-        if !crash || rustFirst || os.Getenv("SCANNER_CRASH_NAMESPACE")!=ns {t.Fatal("invalid child worker")}
-        w:=scanner.HistoryWorkerForEval(cli,manager,history,true)
-        must(w.Start())
-        defer w.Stop()
-        <-ctx.Done()
-        return
-    }
-    desc, err := cli.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
+	if cmd == nil {
+		if !crash || rustFirst || os.Getenv("SCANNER_CRASH_NAMESPACE") != ns {
+			t.Fatal("invalid child worker")
+		}
+		w := scanner.HistoryWorkerForEval(cli, manager, history, true)
+		must(w.Start())
+		defer w.Stop()
+		<-ctx.Done()
+		return
+	}
+	desc, err := cli.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: ns})
 	must(err)
 	nsid := desc.NamespaceInfo.Id
 	start := func(id string) client.WorkflowRun {
@@ -132,12 +134,16 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	defer tx.Rollback()
 	want := map[uuid.UUID]string{}
-    var committed,blocked uuid.UUID
+	var committed, blocked uuid.UUID
 	seed := func(index int, label, info string, shard int32, age time.Duration, keep bool) {
 		tree := uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index))
 		branch := uuid.New()
-        if label=="committed"{committed=branch}
-        if label=="blocked"{blocked=branch}
+		if label == "committed" {
+			committed = branch
+		}
+		if label == "blocked" {
+			blocked = branch
+		}
 		data, err := proto.Marshal(&pb.HistoryTreeInfo{BranchInfo: &pb.HistoryBranch{TreeId: tree.String(), BranchId: branch.String()}, ForkTime: timestamppb.New(time.Now().Add(-age)), Info: info})
 		must(err)
 		_, err = tx.ExecContext(ctx, bind("INSERT INTO history_tree (shard_id,tree_id,branch_id,data,data_encoding) VALUES (?,?,?,?,'Proto3')"), shard, tree[:], branch[:], data)
@@ -149,25 +155,35 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		}
 	}
 	old := 72 * time.Hour
-    offset:=0
-    if crash {
-        offset=100
-        // Go reports its first fetched cursor immediately. Rust should
-        // report the last fully completed page, so block it on page two.
-        first:=1
-        if rustFirst {first=101}
-        for i:=1;i<=200;i++{
-            if i==first || i==first+1{
-                label:="committed"
-                if i>first {label="blocked"}
-                id:="orphan:"+label
-                for common.WorkflowIDToHistoryShard(nsid,id,4)!=1{id+="x"}
-                seed(i,label,nsid+":"+id+":"+uuid.NewString(),1,old,false)
-            }else{seed(i,"first-page","young",1,time.Hour,true)}
-        }
-    }else{
-        for i:=1;i<=100;i++{seed(i,"first-page","young",1,time.Hour,true)}
-    }
+	offset := 0
+	if crash {
+		offset = 100
+		// Go reports its first fetched cursor immediately. Rust should
+		// report the last fully completed page, so block it on page two.
+		first := 1
+		if rustFirst {
+			first = 101
+		}
+		for i := 1; i <= 200; i++ {
+			if i == first || i == first+1 {
+				label := "committed"
+				if i > first {
+					label = "blocked"
+				}
+				id := "orphan:" + label
+				for common.WorkflowIDToHistoryShard(nsid, id, 4) != 1 {
+					id += "x"
+				}
+				seed(i, label, nsid+":"+id+":"+uuid.NewString(), 1, old, false)
+			} else {
+				seed(i, "first-page", "young", 1, time.Hour, true)
+			}
+		}
+	} else {
+		for i := 1; i <= 100; i++ {
+			seed(i, "first-page", "young", 1, time.Hour, true)
+		}
+	}
 	for i, r := range []client.WorkflowRun{live, closed} {
 		seed(101+offset+i, r.GetID(), nsid+":"+r.GetID()+":"+r.GetRunID(), common.WorkflowIDToHistoryShard(nsid, r.GetID(), 4), old, true)
 	}
@@ -196,22 +212,23 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(wf.Start())
 	defer wf.Stop()
 	var stopFirst func()
-    var lock *dbsql.Tx
-    var killed *exec.Cmd
-    if crash {
-        lock,err=db.BeginTx(ctx,&dbsql.TxOptions{Isolation:dbsql.LevelReadCommitted});must(err)
-        defer lock.Rollback()
-        var row int
-        must(lock.QueryRowContext(ctx,bind("SELECT 1 FROM history_node WHERE branch_id=? FOR UPDATE"),blocked[:]).Scan(&row))
-        killed=cmd
-        if !rustFirst {
-            killed=exec.CommandContext(ctx,os.Args[0],"-test.run=^TestScannerCrashWorker$","-test.v")
-            killed.Env=append(os.Environ(),"SCANNER_CRASH_NAMESPACE="+ns)
-        }
-        killed.Stdout,killed.Stderr=os.Stdout,os.Stderr
-        must(killed.Start())
-        defer killed.Process.Kill()
-    }
+	var lock *dbsql.Tx
+	var killed *exec.Cmd
+	if crash {
+		lock, err = db.BeginTx(ctx, &dbsql.TxOptions{Isolation: dbsql.LevelReadCommitted})
+		must(err)
+		defer lock.Rollback()
+		var row int
+		must(lock.QueryRowContext(ctx, bind("SELECT 1 FROM history_node WHERE branch_id=? FOR UPDATE"), blocked[:]).Scan(&row))
+		killed = cmd
+		if !rustFirst {
+			killed = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestScannerCrashWorker$", "-test.v")
+			killed.Env = append(os.Environ(), "SCANNER_CRASH_NAMESPACE="+ns)
+		}
+		killed.Stdout, killed.Stderr = os.Stdout, os.Stderr
+		must(killed.Start())
+		defer killed.Process.Kill()
+	}
 	if resume {
 		// Use a real Go SQL cursor. Make one already visited row malformed
 		// after the checkpoint, so a full rescan changes both error and skip totals.
@@ -229,61 +246,73 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "temporal-sys-history-scanner", TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
 	must(err)
 	expectedAttempt := int32(1)
-    if crash {
-        expectedAttempt=2
-        waits:="SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%delete%history_node%'"
-        if plugin=="mysql8" {waits="SELECT count(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID=l.ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='history_node'"}
-        var checkpoint scannerhistory.ScavengerHeartbeatDetails
-        for deadline:=time.Now().Add(35*time.Second);;time.Sleep(100*time.Millisecond){
-            var waiting,left int
-            must(db.QueryRowContext(ctx,waits).Scan(&waiting))
-            must(db.QueryRowContext(ctx,bind("SELECT count(*) FROM history_node WHERE branch_id=?"),committed[:]).Scan(&left))
-            state,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID());must(err)
-            if waiting>0 && left==0 && len(state.PendingActivities)==1{
-                a:=state.PendingActivities[0]
-                if a.Attempt==1 && len(a.HeartbeatDetails.GetPayloads())>0 {
-                    must(json.Unmarshal(a.HeartbeatDetails.Payloads[0].Data,&checkpoint))
-                    if checkpoint.CurrentPage==1 && bytes.Equal(checkpoint.NextPageToken,page.NextPageToken){
-                        if rustFirst && (a.LastWorkerIdentity!="rust" || checkpoint.SkipCount!=100){t.Fatalf("unsafe Rust cursor %+v",checkpoint)}
-                        if !rustFirst && a.LastWorkerIdentity!="go" {t.Fatalf("unexpected Go issuer %s",a.LastWorkerIdentity)}
-                        t.Logf("SIGKILL %s after committed delete with blocked second delete, page %d skip %d success %d",a.LastWorkerIdentity,checkpoint.CurrentPage,checkpoint.SkipCount,checkpoint.SuccessCount)
-                        break
-                    }
-                }
-            }
-            if time.Now().After(deadline){t.Fatalf("no confirmed mid-page checkpoint, waiting %d committed row %d checkpoint %+v",waiting,left,checkpoint)}
-        }
-        must(killed.Process.Kill())
-        var exit *exec.ExitError
-        if !errors.As(killed.Wait(),&exit) || exit.Sys().(syscall.WaitStatus).Signal()!=syscall.SIGKILL {t.Fatal("expected SIGKILL")}
-        must(lock.Rollback())
-        // Both SQL stores delete the tree row first in the same transaction.
-        // Wait for rollback, so the replacement must really delete this branch.
-        verify,err:=db.BeginTx(ctx,nil);must(err)
-        defer verify.Rollback()
-        var row int
-        must(verify.QueryRowContext(ctx,bind("SELECT 1 FROM history_tree WHERE branch_id=? FOR UPDATE"),blocked[:]).Scan(&row))
-        must(verify.Rollback())
-        if baseline {
-            // The pinned Go loader has already advertised the end of page one.
-            want[blocked]="skipped by Go read-ahead"
-        }
-    }
-	if resume || rustFirst {
+	if crash {
 		expectedAttempt = 2
-        if resume {
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		waits := "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%delete%history_node%'"
+		if plugin == "mysql8" {
+			waits = "SELECT count(*) FROM performance_schema.data_lock_waits w JOIN performance_schema.data_locks l ON w.REQUESTING_ENGINE_LOCK_ID=l.ENGINE_LOCK_ID WHERE l.OBJECT_SCHEMA=DATABASE() AND l.OBJECT_NAME='history_node'"
+		}
+		var checkpoint scannerhistory.ScavengerHeartbeatDetails
+		for deadline := time.Now().Add(35 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			var waiting, left int
+			must(db.QueryRowContext(ctx, waits).Scan(&waiting))
+			must(db.QueryRowContext(ctx, bind("SELECT count(*) FROM history_node WHERE branch_id=?"), committed[:]).Scan(&left))
 			state, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 			must(err)
-			if len(state.PendingActivities) == 1 && state.PendingActivities[0].Attempt == 2 && state.PendingActivities[0].HeartbeatDetails != nil {
-				break
+			if waiting > 0 && left == 0 && len(state.PendingActivities) == 1 {
+				a := state.PendingActivities[0]
+				if a.Attempt == 1 && len(a.HeartbeatDetails.GetPayloads()) > 0 {
+					must(json.Unmarshal(a.HeartbeatDetails.Payloads[0].Data, &checkpoint))
+					if checkpoint.CurrentPage == 1 && bytes.Equal(checkpoint.NextPageToken, page.NextPageToken) {
+						if rustFirst && (a.LastWorkerIdentity != "rust" || checkpoint.SkipCount != 100) {
+							t.Fatalf("unsafe Rust cursor %+v", checkpoint)
+						}
+						if !rustFirst && a.LastWorkerIdentity != "go" {
+							t.Fatalf("unexpected Go issuer %s", a.LastWorkerIdentity)
+						}
+						t.Logf("SIGKILL %s after committed delete with blocked second delete, page %d skip %d success %d", a.LastWorkerIdentity, checkpoint.CurrentPage, checkpoint.SkipCount, checkpoint.SuccessCount)
+						break
+					}
+				}
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("checkpoint not persisted")
+				t.Fatalf("no confirmed mid-page checkpoint, waiting %d committed row %d checkpoint %+v", waiting, left, checkpoint)
 			}
 		}
-		stopFirst()
-        }
+		must(killed.Process.Kill())
+		var exit *exec.ExitError
+		if !errors.As(killed.Wait(), &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Fatal("expected SIGKILL")
+		}
+		must(lock.Rollback())
+		// Both SQL stores delete the tree row first in the same transaction.
+		// Wait for rollback, so the replacement must really delete this branch.
+		verify, err := db.BeginTx(ctx, nil)
+		must(err)
+		defer verify.Rollback()
+		var row int
+		must(verify.QueryRowContext(ctx, bind("SELECT 1 FROM history_tree WHERE branch_id=? FOR UPDATE"), blocked[:]).Scan(&row))
+		must(verify.Rollback())
+		if baseline {
+			// The pinned Go loader has already advertised the end of page one.
+			want[blocked] = "skipped by Go read-ahead"
+		}
+	}
+	if resume || rustFirst {
+		expectedAttempt = 2
+		if resume {
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+				state, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+				must(err)
+				if len(state.PendingActivities) == 1 && state.PendingActivities[0].Attempt == 2 && state.PendingActivities[0].HeartbeatDetails != nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("checkpoint not persisted")
+				}
+			}
+			stopFirst()
+		}
 		b := page.Branches[0].BranchInfo
 		data, err := proto.Marshal(&pb.HistoryTreeInfo{BranchInfo: b, ForkTime: timestamppb.New(time.Now().Add(-old)), Info: "already-visited"})
 		must(err)
@@ -320,17 +349,23 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		must(err)
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
 			started = a.Identity == side && a.Attempt == expectedAttempt
-            if crash && a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType()!=enumspb.TIMEOUT_TYPE_HEARTBEAT {t.Fatalf("unexpected retry reason %v",a.LastFailure)}
+			if crash && a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT {
+				t.Fatalf("unexpected retry reason %v", a.LastFailure)
+			}
 		}
 		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
 			must(json.Unmarshal(a.Result.Payloads[0].Data, &counts))
 		}
 	}
 	t.Logf("%s attempt %d SQL progress %+v", side, expectedAttempt, counts)
-	pages,successes,skips:=2,4,101
-    if crash {pages,successes,skips=3,3,199}
-    if baseline {successes,skips=2,101}
-    if !started || counts.CurrentPage != pages || counts.SuccessCount != successes || counts.SkipCount != skips || counts.ErrorCount != 2 || len(counts.NextPageToken) != 0 {
+	pages, successes, skips := 2, 4, 101
+	if crash {
+		pages, successes, skips = 3, 3, 199
+	}
+	if baseline {
+		successes, skips = 2, 101
+	}
+	if !started || counts.CurrentPage != pages || counts.SuccessCount != successes || counts.SkipCount != skips || counts.ErrorCount != 2 || len(counts.NextPageToken) != 0 {
 		t.Errorf("unexpected SQL scan or owner %v %+v", started, counts)
 	}
 	for _, table := range tables {
