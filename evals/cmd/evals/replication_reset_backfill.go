@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
@@ -191,6 +192,67 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		}
 	}
 	fmt.Println("verified newer reset suppressed open sibling without changing its history and duplicates retained current")
+	// Compare Go's existing-workflow path with Rust's explicit redrive guard.
+	// Each trial advances a different zombie so even a rejected delivery has
+	// a contiguous event ID. Run the winning clock last.
+	tied := run()
+	ht := fork(tied, 75)
+	if err := send(tied, ht.Events[3:]); err != nil {
+		return fmt.Errorf("create tied trial: %w", err)
+	}
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	rust := mode == "receiver" || mode == "receiver-reverse" || mode == "sender-rust"
+	for _, trial := range []struct {
+		target *commonpb.WorkflowExecution
+		h      *historypb.History
+		offset int64
+	}{{stale, hs, -1}, {tied, ht, 0}, {b, hb, 1}} {
+		if err := zombie(trial.target, trial.h); err != nil {
+			return err
+		}
+		signal := &historypb.HistoryEvent{
+			EventId: 6, Version: v, EventTime: hc.Events[4].EventTime, TaskId: hc.Events[4].TaskId + trial.offset,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: "advance-sibling"}},
+		}
+		winner, loser := c, trial.target
+		wantCurrent, wantZombie := hc, trial.h
+		if !rust {
+			trial.h.Events = append(trial.h.Events, signal)
+			if trial.offset > 0 {
+				winner, loser = trial.target, c
+				wantCurrent, wantZombie = trial.h, hc
+			}
+		}
+		for pass := 0; pass < 2; pass++ {
+			err := send(trial.target, []*historypb.HistoryEvent{signal})
+			if rust {
+				if status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "advancing a suppressed reset" {
+					return fmt.Errorf("unexpected Rust guard offset %d: %v", trial.offset, err)
+				}
+			} else if err != nil {
+				return fmt.Errorf("Go sibling offset %d: %w", trial.offset, err)
+			}
+			s, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wid}})
+			if err != nil {
+				return err
+			}
+			if !proto.Equal(s.Execution, winner) || s.WorkflowState != serverenum.WORKFLOW_EXECUTION_STATE_RUNNING || s.NextEventId != int64(len(wantCurrent.Events)+1) {
+				return fmt.Errorf("offset %d expected current %v got %v", trial.offset, winner, s)
+			}
+			if err := zombie(loser, wantZombie); err != nil {
+				return fmt.Errorf("offset %d: %w", trial.offset, err)
+			}
+			got, err := fullLocalHistory(ctx, peer.workflow, name, winner)
+			if err != nil {
+				return err
+			}
+			if !proto.Equal(got, wantCurrent) {
+				return fmt.Errorf("offset %d unexpected winner history %v", trial.offset, got)
+			}
+		}
+		fmt.Printf("verified suppressed sibling offset=%d guarded=%v promoted=%v duplicate=true\n", trial.offset, rust, winner == trial.target)
+	}
 	for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha, b: hb, stale: hs, c: hc} {
 		got, err := fullLocalHistory(ctx, peer.workflow, name, target)
 		if err != nil {
