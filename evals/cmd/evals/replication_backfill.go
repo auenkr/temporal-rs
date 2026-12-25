@@ -29,6 +29,9 @@ import (
 type gapRelay struct {
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
+	resetDropped      atomic.Bool
+	resetRequest      atomic.Pointer[string]
+	resetRun          atomic.Pointer[string]
 }
 
 func (r *gapRelay) listen() (string, func(), error) {
@@ -62,6 +65,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "gap-") && req.StartEventId == 2 && req.EndEventId == 4 && len(page.HistoryBatches) == 1 {
 			r.repaired.Store(true)
+		}
+		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reset-gap-") && req.StartEventId == 0 && req.EndEventId == 4 && len(page.HistoryBatches) > 0 {
+			id := req.Execution.RunId
+			r.resetRequest.Store(&id)
 		}
 		return down.SendMsg(page)
 	}
@@ -98,6 +105,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
+				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
+					if a.GetBaseExecutionInfo() == nil {
+						r.resetDropped.Store(true)
+						continue
+					}
+					id := a.RunId
+					r.resetRun.Store(&id)
+				}
 				if strings.HasPrefix(a.GetWorkflowId(), "gap-") {
 					blob := a.GetEvents()
 					if blob == nil && len(a.EventsBatches) == 1 {
@@ -201,5 +216,5 @@ func delayedPredecessor(ctx context.Context, peer *restoreCluster, client histor
 		}
 	}
 	fmt.Println("verified successor-first delivery, exclusive retry ranges (0,4) (2,4), predecessor backfill and duplicate replay")
-	return nil
+	return delayedAncestry(ctx, peer, client, name, ns, closed)
 }

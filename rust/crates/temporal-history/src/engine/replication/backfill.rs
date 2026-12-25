@@ -12,6 +12,16 @@ pub(super) fn gap(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent
     } else {
         "Resend events due to out of order delivery"
     };
+    retry(key, id, version, first, message)
+}
+
+pub(super) fn retry(
+    key: &WorkflowKey,
+    id: i64,
+    version: i64,
+    first: &HistoryEvent,
+    message: &'static str,
+) -> Error {
     ServiceError::new(
         ErrorKind::RetryReplication(RetryReplicationFailure {
             namespace_id: key.namespace_id.clone(),
@@ -27,14 +37,20 @@ pub(super) fn gap(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent
     .into()
 }
 
-// A matching chain ID alone is insufficient: verify the current run's
-// immutable start names this exact predecessor before bypassing current.
+pub(super) enum Late {
+    Continuation(String),
+    Reset,
+}
+
+// Walk from current toward the delayed run. The result is the immediate
+// child the delayed run must close into, not necessarily the current run.
 pub(super) async fn current_successor(
     shard: &dyn ShardContext,
     key: &WorkflowKey,
     chain: &str,
     version: i64,
-) -> Result<Option<String>> {
+    incoming_previous: Option<&str>,
+) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
         namespace_id: key.namespace_id.clone(),
@@ -47,42 +63,94 @@ pub(super) async fn current_successor(
         Err(err) if is_not_found(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if current.run_id == key.run_id || chain.is_empty() {
+    if current.run_id == key.run_id
+        || chain.is_empty()
+        || incoming_previous == Some(current.run_id.as_str())
+    {
         return Ok(None);
     }
-    req.run_id.clone_from(&current.run_id);
-    let record = shard.get_workflow_execution(req).await?;
-    let info = &record.state.execution_info;
-    if info.first_execution_run_id != chain {
-        return Ok(None);
+    let mut seen = std::collections::HashSet::new();
+    let mut child = None;
+    req.run_id = current.run_id;
+    loop {
+        if !seen.insert(req.run_id.clone()) || incoming_previous == Some(req.run_id.as_str()) {
+            return Err(Error::invalid_argument("cyclic continuation ancestry"));
+        }
+        let record = shard.get_workflow_execution(req.clone()).await?;
+        let info = &record.state.execution_info;
+        if info.first_execution_run_id != chain {
+            return Err(Error::NotPorted("unrelated or reset continuation ancestry"));
+        }
+        if let Some(ref expected) = child
+            && (record.state.execution_state.state() != State::Completed
+                || &info.new_execution_run_id != expected)
+        {
+            return Err(Error::unavailable(
+                "incomplete or divergent continuation ancestry",
+            ));
+        }
+        let histories = info
+            .version_histories
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing current version history"))?;
+        let branch = version_history::current(histories)?;
+        if histories.histories.len() != 1
+            || branch.items.len() != 1
+            || version_history::last_item(branch)?.version != version
+        {
+            return Err(Error::NotPorted(
+                "competing or cross-version continuation ancestry",
+            ));
+        }
+        let page = shard
+            .services()
+            .execution_manager
+            .read_history_branch(&ReadHistoryBranchRequest {
+                shard_id: shard.shard_id(),
+                branch_token: branch.branch_token.to_vec(),
+                min_event_id: 1,
+                max_event_id: 2,
+                page_size: 1,
+                next_page_token: Vec::new(),
+            })
+            .await?;
+        let first = page
+            .history_events
+            .first()
+            .ok_or_else(|| Error::unavailable("missing current start"))?;
+        let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+        // A reset inherits its base start. It can prove a direct predecessor
+        // but cannot serve as a bridge in a continuation chain.
+        if let Some(base) = &info.base_execution_info {
+            if child.is_none()
+                && base.run_id == key.run_id
+                && first.event_id == 1
+                && first.version == version
+                && start.first_execution_run_id == chain
+                && start.original_execution_run_id == key.run_id
+            {
+                return Ok(Some(Late::Reset));
+            }
+            return Err(Error::NotPorted("reset in continuation ancestry"));
+        }
+        if first.event_id != 1
+            || first.version != version
+            || start.first_execution_run_id != chain
+            || start.original_execution_run_id != req.run_id
+        {
+            return Err(Error::invalid_argument(
+                "invalid continuation ancestor start",
+            ));
+        }
+        let previous = &start.continued_execution_run_id;
+        if previous == &key.run_id {
+            return Ok(Some(Late::Continuation(req.run_id)));
+        }
+        if req.run_id == chain || uuid::Uuid::parse_str(previous).is_err() {
+            return Err(Error::NotPorted("unrelated continuation branch"));
+        }
+        child = Some(std::mem::replace(&mut req.run_id, previous.clone()));
     }
-    let histories = info
-        .version_histories
-        .as_ref()
-        .ok_or_else(|| Error::internal("missing current version history"))?;
-    let branch = version_history::current(histories)?;
-    let page = shard
-        .services()
-        .execution_manager
-        .read_history_branch(&ReadHistoryBranchRequest {
-            shard_id: shard.shard_id(),
-            branch_token: branch.branch_token.to_vec(),
-            min_event_id: 1,
-            max_event_id: 2,
-            page_size: 1,
-            next_page_token: Vec::new(),
-        })
-        .await?;
-    let first = page
-        .history_events
-        .first()
-        .ok_or_else(|| Error::unavailable("missing current start"))?;
-    let start = WorkflowExecutionStartedEventAttributes::of(first)?;
-    Ok((first.event_id == 1
-        && first.version == version
-        && start.continued_execution_run_id == key.run_id
-        && start.original_execution_run_id == current.run_id)
-        .then_some(current.run_id))
 }
 
 impl WorkflowApi {
@@ -142,18 +210,32 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
-                self.apply_replication_history(
-                    source,
-                    HistoryTaskAttributes {
-                        namespace_id: gap.namespace_id.clone(),
-                        workflow_id: gap.workflow_id.clone(),
-                        run_id: gap.run_id.clone(),
-                        version_history_items: branch.items.clone(),
-                        events: Some(blob),
-                        ..Default::default()
-                    },
-                )
-                .await?;
+                let base_execution_info = task
+                    .base_execution_info
+                    .clone()
+                    .filter(|b| events[0].event_id > b.lowest_common_ancestor_event_id);
+                let refill = HistoryTaskAttributes {
+                    namespace_id: gap.namespace_id.clone(),
+                    workflow_id: gap.workflow_id.clone(),
+                    run_id: gap.run_id.clone(),
+                    version_history_items: branch.items.clone(),
+                    events: Some(blob),
+                    base_execution_info,
+                    ..Default::default()
+                };
+                // A later suffix can arrive before both the fork and the base.
+                // Only the first fork node can request one nested prefix. Its
+                // exclusive range ends before the fork, so this cannot recurse
+                // again on an inherited node.
+                if refill
+                    .base_execution_info
+                    .as_ref()
+                    .is_some_and(|b| events[0].event_id == b.lowest_common_ancestor_event_id + 1)
+                {
+                    Box::pin(self.apply_stream_history(source, remote, refill)).await?;
+                } else {
+                    self.apply_replication_history(source, refill).await?;
+                }
             }
             if page.next_page_token.is_empty() {
                 break;
