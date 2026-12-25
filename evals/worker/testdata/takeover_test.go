@@ -21,6 +21,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
@@ -739,6 +740,33 @@ func TestScheduleTakeover(t *testing.T) {
 			if err := failure.Details(&details); err != nil || !proto.Equal(details.TaskQueueFamilySummary, workerdeployment.FamilySummaryForEval(before)) {
 				t.Fatalf("%s family summary mismatch: %v, %v", owner, &details, err)
 			}
+			// Inspect the actual reply before SDK failure decoding can normalize it.
+			input, err := sdk.PreferProtoDataConverter.ToPayloads(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := cli.WorkflowService().UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
+				Namespace:         env.Namespace,
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: version, RunId: current(version)},
+				WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+				Request: &updatepb.Request{
+					Meta:  &updatepb.Meta{UpdateId: fmt.Sprintf("limit-%s-%d", owner, count), Identity: "limit-eval"},
+					Input: &updatepb.Input{Name: workerdeployment.RegisterWorkerInDeploymentVersion, Args: input},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected, err := sdk.PreferProtoDataConverter.ToPayloads(&deploymentspb.MaxTaskQueuesInVersionFailureDetails{
+				TaskQueueFamilySummary: workerdeployment.FamilySummaryForEval(before),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual := response.GetOutcome().GetFailure().GetApplicationFailureInfo().GetDetails()
+			if !proto.Equal(actual, expected) {
+				t.Fatalf("%s raw details at %d: got %v, want %v", owner, count, actual, expected)
+			}
 			if !proto.Equal(before, describe()) {
 				t.Fatalf("%s rejection changed version state", owner)
 			}
@@ -1220,6 +1248,46 @@ func TestScheduleTakeover(t *testing.T) {
 			if v := describe(); v.RevisionNumber != 2 || v.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT || len(v.TaskQueueFamilies) != 2 {
 				t.Fatalf("wrong final revision: %v", v)
 			}
+			// Register through the real version workflow. Each write closes a
+			// run that both replay engines must accept below.
+			for count := 3; count <= 14; count++ {
+				family := fmt.Sprintf("limit-family-%02d", count)
+				if count == 7 || count == 14 {
+					// Force both sides of the 63/64 and 127/128 boundaries.
+					state := describe()
+					word := count / 7
+					for trial := 0; ; trial++ {
+						if trial == 10000 {
+							t.Fatalf("no boundary fixture for %d families", count)
+						}
+						family = fmt.Sprintf("limit-%d-界-%d", count, trial)
+						state.TaskQueueFamilies[family] = state.TaskQueueFamilies[applicationQueue]
+						words := workerdeployment.FamilySummaryForEval(state).BloomFilterWords
+						delete(state.TaskQueueFamilies, family)
+						if len(words) == word+1 && words[word-1] < 0 && words[word]&1 != 0 {
+							break
+						}
+					}
+				}
+				previous := current(version)
+				if err := update(version, workerdeployment.RegisterWorkerInDeploymentVersion, &deploymentspb.RegisterWorkerInVersionArgs{
+					TaskQueueName: family, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 14, Version: key,
+					RoutingConfig: deployment().RoutingConfig,
+				}, nil); err != nil {
+					t.Fatal(err)
+				}
+				waitForRun(version, previous)
+				if count == 6 || count == 7 || count == 13 || count == 14 {
+					checkLimit("Rust", count)
+					snapshot := describe()
+					next(startGo)
+					checkLimit("Go", count)
+					next(rust)
+					if !proto.Equal(snapshot, describe()) {
+						t.Fatalf("%d families changed across Rust-Go-Rust handoff", count)
+					}
+				}
+			}
 		}
 		stop()
 		stop = func() {}
@@ -1278,7 +1346,7 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
-			if id == deletedID && count < 2 || automatic && id != deletedID && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 8)) {
+			if id == deletedID && count < 2 || automatic && id != deletedID && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 20)) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
