@@ -767,3 +767,58 @@ run through Frontend with a 20-second deadline before signaling. This
 keeps the readiness check free of writes and preserves the two expected
 migration calls. Full Worker 51761372740 passed all four pairings,
 Worker components 51761373652 passed and CI 51761373630 passed 176/176.
+
+### One active fixed-interval start in isolation
+
+The temporal-chasm active_schedule example handles one automatic SKIP
+action from a single whole-second interval with zero phase. It takes
+a scheduler snapshot and exact-run component reference in a private
+directory. It advances the generator watermark and saves a BufferedStart
+before exposing StartWorkflowExecutionRequest to the harness. File sync,
+rename and directory sync keep that boundary across process restarts.
+There is one writer per directory. This is an eval substitute for a
+CHASM transaction, with no concurrent writer or shard ownership logic.
+
+Use Go's GenerateRequestID inputs, including the quoted namespace ID,
+quoted schedule ID, conflict token and both Unix millisecond times.
+The workflow ID uses UTC RFC3339 truncated to seconds. The internal
+callback envelope carries the same request ID and original component
+reference. Reuse the durable entry after an ambiguous reply, even when
+another interval has elapsed. Reject an unsolicited result or conflicting
+run. A second acknowledgment for the same run leaves action_count at one.
+
+CHASM interop runs TestRustActiveSchedule with Go's actual invoker
+handler and a mocked Frontend. It compares the complete request,
+decodes the callback and hands the recorded result back to Go for
+duplicate task validation. The scheduler_active Evals scenario uses
+a live Frontend and real History owners. The source schedule remains
+paused in the cluster. Only the isolated copy is active. The Go harness
+discards two start replies, restarting History and then handing it to Go,
+checks callback registration on every delivery and counts target rows
+directly in PostgreSQL.
+
+This does not enable production active migration or dispatch. It does
+not test a second action after completion, callback delivery to an
+active schedule, arbitrary calendar specs, jitter, multiple overdue
+actions, versioning, cancellation, backfill or concurrent owners.
+
+After SwapHistory, read the target through Frontend before writing.
+The first read must be NotFound and later reads must return the original
+run. Run 51768113423 hit a connection refusal before the first Rust
+start. With the read probe, 51770763564 exposed a separate registration
+gap. Rust History tried to validate temporal://internal as HTTP.
+The scheduler_active build now opts into temporal-history's
+eval-scheduler-start feature. Only a single internal envelope pointing
+to a scheduler root in the same namespace with a nonempty run and
+matching request ID bypasses HTTP destination validation at registration.
+The dispatch path remains guarded. Do not use this build for general
+workloads, since closing a target requires internal delivery support.
+
+CHASM interop 51770347462 passed the Go request and result comparison.
+At 4eaa8a53 History CHASM handoff 51773061382 and scheduler_active
+51773060686 passed. The latter used iterations=1 across eight service
+combinations, four with Rust History. Each combination sent the same
+request three times and observed one target execution and one callback.
+Worker components 51773061444 passed. After Actions formatting at
+67534393, default-build CI 51773149560 passed 176/176 comparisons
+with the eval-only registration feature disabled.
