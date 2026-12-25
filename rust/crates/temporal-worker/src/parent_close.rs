@@ -4,9 +4,11 @@ use std::sync::Arc;
 use temporal_common::{
     error::{ErrorKind, ServiceError},
     go::Duration,
-    headers::{current_caller, scope},
+    headers::{CallerInfo, caller_type, current_caller, scope},
     metrics::{
         Handler,
+        defs::names::PARENT_CLOSE_POLICY_PROCESSOR_SCOPE,
+        tags,
         defs::{PARENT_CLOSE_POLICY_PROCESSOR_FAILURES, PARENT_CLOSE_POLICY_PROCESSOR_SUCCESS},
     },
     timestamp::to_proto_duration,
@@ -86,6 +88,8 @@ pub fn register_activity(
     history: Arc<dyn HistoryService>,
     metrics: Handler,
 ) {
+    registry.run_activities_as(CallerInfo::system(caller_type::BACKGROUND_HIGH));
+    let metrics = metrics.with_tags(&[tags::operation(PARENT_CLOSE_POLICY_PROCESSOR_SCOPE)]);
     registry.activity(ACTIVITY, move |_, input| {
         let history = history.clone();
         let metrics = metrics.clone();

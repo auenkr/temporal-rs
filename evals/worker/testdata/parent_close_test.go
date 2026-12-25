@@ -144,6 +144,9 @@ func TestParentCloseHandoff(t *testing.T) {
 			missing := batch.Executions[0]
 			missing.WorkflowID += "-missing"
 			batch.Executions = append([]pcp.RequestDetail{missing}, batch.Executions...)
+			legacy,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:queue+"-legacy",TaskQueue:childrenQueue},waitingChild)
+			if err!=nil{t.Fatal(err)}
+			legacyBatch:=pcp.Request{Executions:[]pcp.RequestDetail{{Namespace:env.Namespace, NamespaceID:ns.NamespaceInfo.Id,WorkflowID:legacy.GetID(),RunID:legacy.GetRunID(),Policy:enumspb.PARENT_CLOSE_POLICY_TERMINATE}}}
 			stop := start(first, "workflow")
 			defer func() { stop() }()
 			run, err := cli.SignalWithStartWorkflow(ctx, queue, "ParentClosePolicyProcessorChannelName", batch, client.StartWorkflowOptions{TaskQueue: queue}, processor)
@@ -153,6 +156,7 @@ func TestParentCloseHandoff(t *testing.T) {
 			it := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			var owners []string
 			var completed int
+			var scheduled int
 			for it.HasNext() {
 				event, err := it.Next()
 				if err != nil {
@@ -165,8 +169,12 @@ func TestParentCloseHandoff(t *testing.T) {
 					if a.ActivityType.Name != processActivity || a.ScheduleToStartTimeout.AsDuration() != time.Minute || a.StartToCloseTimeout.AsDuration() != 5*time.Minute || a.RetryPolicy.GetBackoffCoefficient() != 1.7 {
 						t.Fatalf("activity options %v", a)
 					}
+					scheduled++
+					if scheduled!=1{continue}
 					stop()
 					stop = func() {}
+					// Queue a legacy request without parent IDs during the gap between workers.
+					if err:=cli.SignalWorkflow(ctx,queue,run.GetRunID(),"ParentClosePolicyProcessorChannelName",legacyBatch);err!=nil{t.Fatal(err)}
 					stop = start(second, "full")
 				}
 				if a := event.GetActivityTaskCompletedEventAttributes(); a != nil {
@@ -179,9 +187,13 @@ func TestParentCloseHandoff(t *testing.T) {
 			if err := run.Get(ctx, nil); err != nil {
 				t.Fatal(err)
 			}
-			if completed != 1 || len(owners) < 2 || owners[0] != first+"-parent-close" || owners[len(owners)-1] != second+"-parent-close" {
+			if scheduled != 2 || completed != 2 || len(owners) < 2 || owners[0] != first+"-parent-close" || owners[len(owners)-1] != second+"-parent-close" {
 				t.Fatalf("owners %v completed %d", owners, completed)
 			}
+			closeEvents:=cli.GetWorkflowHistory(ctx,legacy.GetID(),legacy.GetRunID(),true,enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+			if !closeEvents.HasNext(){t.Fatal("legacy request missing close event")}
+			closed,err:=closeEvents.Next()
+			if err!=nil || closed.GetWorkflowExecutionTerminatedEventAttributes().GetIdentity()!=processor{t.Fatalf("legacy close %v error %v",closed,err)}
 			if err := cli.SignalWorkflow(ctx, children[2].ID, children[2].RunID, "finish", true); err != nil {
 				t.Fatal(err)
 			}

@@ -17,14 +17,16 @@ struct LiveHistory(HistoryServiceClient<Channel>);
 impl HistoryService for LiveHistory {
     async fn terminate_workflow_execution(
         &self,
-        request: Request<TerminateWorkflowExecutionRequest>,
+        mut request: Request<TerminateWorkflowExecutionRequest>,
     ) -> Result<Response<TerminateWorkflowExecutionResponse>, Status> {
+        temporal_common::headers::propagate_current(request.metadata_mut());
         self.0.clone().terminate_workflow_execution(request).await
     }
     async fn request_cancel_workflow_execution(
         &self,
-        request: Request<RequestCancelWorkflowExecutionRequest>,
+        mut request: Request<RequestCancelWorkflowExecutionRequest>,
     ) -> Result<Response<RequestCancelWorkflowExecutionResponse>, Status> {
+        temporal_common::headers::propagate_current(request.metadata_mut());
         self.0
             .clone()
             .request_cancel_workflow_execution(request)
@@ -42,7 +44,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut registry = Registry::new();
     parent_close::register_workflow(&mut registry);
-    if env::var("PARENT_CLOSE_MODE")? == "full" {
+    let mode = env::var("PARENT_CLOSE_MODE")?;
+    anyhow::ensure!(matches!(mode.as_str(), "workflow" | "full"), "invalid mode");
+    if mode == "full" {
         let history = HistoryServiceClient::connect("http://127.0.0.1:7234").await?;
         parent_close::register_activity(
             &mut registry,
