@@ -30,7 +30,7 @@ pub(super) fn settled(i: &InvokerState) -> bool {
         && i.terminate_workflows.is_empty()
         && i.buffered_starts
             .iter()
-            .all(|b| !b.run_id.is_empty() && (b.completed.is_some() || b.has_callback))
+            .all(|b| (!b.run_id.is_empty() && (b.completed.is_some() || b.has_callback)) || (b.completed.is_some() && b.has_callback && b.attempt>0))
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -89,7 +89,6 @@ pub fn record_successes(
         };
         if result.run_id.is_empty()
             || b.attempt <= 0
-            || b.completed.is_some()
             || result.workflow_id != b.workflow_id
         {
             return Err(ServiceError::failed_precondition("invalid invoker result"));

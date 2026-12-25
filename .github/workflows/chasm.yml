@@ -47,7 +47,7 @@ jobs:
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/nexusoperation -run '^TestRustNexusOperations$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustWorkflows$' -count=1
-          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run ^TestRustInvoker$ -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run '^(TestRustInvoker|TestRustEarlyCallback)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./service/history/hsm/nexusoperations -run '^(TestRustHSM|TestRustNexusCalls)$' -count=1
           test -s "$CHASM_IDS.live-tree"
           test -s "$CHASM_IDS.nexus-operations"
