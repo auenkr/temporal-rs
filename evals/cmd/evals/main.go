@@ -195,8 +195,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_predispatch" {
-        selected = []scenarios.Scenario{scenarios.SchedulerPredispatch(impl["history"])}
-    }
+		selected = []scenarios.Scenario{scenarios.SchedulerPredispatch(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_reverse" {
 		selected = []scenarios.Scenario{scenarios.SchedulerReverse(impl["history"])}
 	}

@@ -2,9 +2,9 @@ package scenarios
 
 import (
 	"context"
-    "errors"
-    "go.temporal.io/api/serviceerror"
+	"errors"
 	"fmt"
+	"go.temporal.io/api/serviceerror"
 	"os"
 	"os/exec"
 	"strings"
@@ -46,7 +46,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
-    if !chain {
+	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
 	target := s.Schedule.Action.GetStartWorkflow()
@@ -74,7 +74,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
-            env.Cluster.DropSchedulerReply = attempt < 2 && !env.Cluster.BlockSchedulerDispatch
+			env.Cluster.DropSchedulerReply = attempt < 2 && !env.Cluster.BlockSchedulerDispatch
 			owner := original
 			if reverse && attempt == 0 {
 				owner = cluster.Go
@@ -101,18 +101,24 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
 					if pre && attempt == 0 {
-                        var missing *serviceerror.NotFound
-                        if !errors.As(err, &missing) || !env.Cluster.SchedulerDispatchBlocked(b.RequestId,b.WorkflowId) || b.RunId != "" || b.HasCallback || b.StartTime != nil { return fmt.Errorf("waiting for blocked dispatch %v describe=%v", b, err) }
-                        pending = proto.Clone(b).(*schedulespb.BufferedStart)
-                        return nil
-                    }
-                    if err != nil {return err}
-                    current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+						var missing *serviceerror.NotFound
+						if !errors.As(err, &missing) || !env.Cluster.SchedulerDispatchBlocked(b.RequestId, b.WorkflowId) || b.RunId != "" || b.HasCallback || b.StartTime != nil {
+							return fmt.Errorf("waiting for blocked dispatch %v describe=%v", b, err)
+						}
+						pending = proto.Clone(b).(*schedulespb.BufferedStart)
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 					if current == "" || (rid != "" && current != rid) {
 						return fmt.Errorf("changed run %q to %q", rid, current)
 					}
-					if pre && attempt == 1 && env.Cluster.SchedulerReplyDropped(b.RequestId,b.WorkflowId,current) { rid = current }
-                    if pending == nil && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
+					if pre && attempt == 1 && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
+						rid = current
+					}
+					if pending == nil && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
 						pending = proto.Clone(b).(*schedulespb.BufferedStart)
 						rid = current
 					}
@@ -140,15 +146,19 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
-				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {return err}
-                if pre && attempt == 0 {
-                    if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {return err}
-                    fmt.Printf("scheduler blocked before acceptance owner=%s recovery=%s request=%s zero executions\n", owner,recovery,pending.RequestId)
-                }
-                return nil
+				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
+					return err
+				}
+				if pre && attempt == 0 {
+					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+						return err
+					}
+					fmt.Printf("scheduler blocked before acceptance owner=%s recovery=%s request=%s zero executions\n", owner, recovery, pending.RequestId)
+				}
+				return nil
 			})
 			env.Cluster.BlockSchedulerDispatch = false
-            env.Cluster.DropSchedulerReply = false
+			env.Cluster.DropSchedulerReply = false
 			if err != nil {
 				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
 			}

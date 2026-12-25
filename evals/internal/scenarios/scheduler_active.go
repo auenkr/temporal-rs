@@ -212,7 +212,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 }
 
 func singleSchedulerTarget(ctx context.Context, ns, id string) error {
-    return schedulerTargetCount(ctx, ns, id, 1)
+	return schedulerTargetCount(ctx, ns, id, 1)
 }
 func schedulerTargetCount(ctx context.Context, ns, id string, count int) error {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "prefix="+id+"-target")
