@@ -74,7 +74,12 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_early" {
+		if name=="scheduler_ownership" {
+        id:="chain-fence-"+real
+        if original==cluster.Go {interval=5*time.Second;id="chain-reverse-fence-"+real}
+        return checkSchedulerDelivery(ctx,env,original,run,migrate(id),describe(id),original)
+    }
+    if name == "scheduler_early" {
 			interval = 5 * time.Second
 			id := "chain-reverse-early-" + real
 			if err := checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original); err != nil || original == cluster.Go {

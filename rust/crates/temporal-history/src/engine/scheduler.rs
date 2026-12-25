@@ -204,6 +204,9 @@ impl WorkflowApi {
             );
             return Err(Error::unavailable("injected scheduler dispatch barrier"));
         }
+        // The lease is released across the RPC. Check the current owner on
+        // each side, retaining the range-conditional write as the final fence.
+        shard.assert_ownership().await?;
         let result = dispatch(DESTINATION, &request)
             .await
             .map_err(|err| Error::unavailable(err.to_string()))?;
@@ -212,6 +215,7 @@ impl WorkflowApi {
                 "scheduler held reply {} {} {}",
                 result.request_id, result.workflow_id, result.run_id
             );
+            eprintln!("scheduler held range {} {}",request.request_id,shard.range_id());
             let path = std::path::Path::new(&path);
             tokio::time::timeout(std::time::Duration::from_secs(45), async {
                 while !path.exists() {
@@ -228,6 +232,7 @@ impl WorkflowApi {
             );
             return Err(Error::unavailable("injected lost scheduler reply"));
         }
+        shard.assert_ownership().await?;
         let mut lease = self
             .any_run(&shard, &task.workflow_key, archetype())
             .await?;

@@ -61,7 +61,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	early := strings.HasPrefix(id, "chain-reverse-early-") || strings.HasPrefix(id, "chain-early-")
-	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
+	fence:=strings.Contains(id,"-fence-")
+    held:=early || fence
+    pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
 	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
@@ -100,8 +102,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
-			env.Cluster.HoldSchedulerReply = early
-			env.Cluster.DropSchedulerReply = !early && attempt < 2 && !env.Cluster.BlockSchedulerDispatch
+			env.Cluster.HoldSchedulerReply = held
+			env.Cluster.DropSchedulerReply = !held && attempt < 2 && !env.Cluster.BlockSchedulerDispatch
 			owner := original
 			if reverse && attempt == 0 {
 				owner = cluster.Go
@@ -142,7 +144,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if current == "" || (rid != "" && current != rid) {
 						return fmt.Errorf("changed run %q to %q", rid, current)
 					}
-					if early {
+					if held {
 						if !env.Cluster.SchedulerReplyHeld(b.RequestId, b.WorkflowId, current) || b.RunId != "" || b.StartTime != nil || b.HasCallback {
 							return fmt.Errorf("waiting for held reply %v", b)
 						}
@@ -173,7 +175,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
-				if err != nil || attempt == 2 || !reverse && !((pre || early) && attempt == 0) {
+				if err != nil || attempt == 2 || !reverse && !((pre || held) && attempt == 0) {
 					return err
 				}
 				if reverse && attempt == 0 {
@@ -208,8 +210,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
 					return err
 				}
-				if early {
-					if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
+				if fence {
+                    if err:=rotateSchedulerShard(ctx,env,c,describe,ns,id,pending,rid,owner);err!=nil{return err}
+                }
+                if held {
+                    if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
 						return err
 					}
 					return eventually(ctx, 35*time.Second, func() error {
@@ -217,15 +222,15 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						if err != nil {
 							return err
 						}
-						if len(inv.BufferedStarts) != 1 || !proto.Equal(last.Success, want) || last.Failure != nil {
+						if len(inv.BufferedStarts) != 1 || early && !proto.Equal(last.Success, want) || last.Failure != nil {
 							return fmt.Errorf("lost early result %v %v", inv, last)
 						}
 						b := inv.BufferedStarts[0]
-						if b.RunId != rid || b.StartTime == nil || b.RequestId != pending.RequestId || b.WorkflowId != pending.WorkflowId || !b.HasCallback || !proto.Equal(b.Completed, beforeAck.Completed) {
+						if b.RunId != rid || b.StartTime == nil || b.RequestId != pending.RequestId || b.WorkflowId != pending.WorkflowId || !b.HasCallback || !proto.Equal(b.Completed, beforeAck.GetCompleted()) {
 							return fmt.Errorf("waiting for acknowledgment after completion %v", b)
 						}
 						start = b
-						fmt.Printf("scheduler acknowledged early result owner=%s request=%s run=%s\n", owner, b.RequestId, b.RunId)
+						fmt.Printf("scheduler acknowledged held result owner=%s request=%s run=%s\n", owner, b.RequestId, b.RunId)
 						return singleSchedulerTarget(ctx, ns, id)
 					})
 				}
@@ -243,7 +248,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			if err != nil {
 				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
 			}
-			if early {
+			if held {
 				break
 			}
 		}
