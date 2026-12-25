@@ -169,7 +169,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
-    if os.Getenv("EVALS_SCENARIO") == "build_handoff" { selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])} }
+	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
+		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
@@ -336,7 +338,9 @@ func runScenario(ctx context.Context, env *scenarios.Env, scenario scenarios.Sce
 // caller. Both implementations read the configuration template embedded in the Go server.
 func serverEnvironment() ([]string, error) {
 	dynamicConfig, err := filepath.Abs(getenv("DYNAMIC_CONFIG", "config/dynamicconfig.yaml"))
-    if os.Getenv("EVALS_SCENARIO") == "build_handoff" { dynamicConfig, err = filepath.Abs("config/build-handoff.yaml") }
+	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
+		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
+	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {
 		dynamicConfig, err = filepath.Abs("config/nexus-delivery.yaml")
 	}
