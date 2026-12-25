@@ -208,5 +208,8 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		}
 	}
 	fmt.Printf("verified %s linked runs %s -> %s at version %d after two duplicate deliveries\n", kind, old.RunId, id, version)
+	if os.Getenv("HISTORY_BACKFILL")=="true" {
+		if err:=delayedPredecessor(local,peer,client,req.Namespace,ns.NamespaceInfo.Id,closed,opened);err!=nil{return nil,err}
+	}
 	return next, nil
 }

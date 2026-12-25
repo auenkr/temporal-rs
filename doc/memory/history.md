@@ -1302,3 +1302,27 @@ old-to-new NamespaceNotActive rejection for this namespace is retried, with
 the original request ID and deadline. Timeout links have ID validation only.
 State-based tasks, missing predecessors, resets and competing linked branches
 remain outside this path.
+
+### Delayed HistoryV2 predecessors and missing batches
+
+Go history_replicator.go returns Aborted with RetryReplicationFailure for an
+unknown non-start run. branch_manager.go uses the last committed event as the
+lower bound when only a prefix is present. Both endpoints are exclusive. A
+direct ReplicateEventsV2 caller owns resend. The Rust stream instead reads
+GetWorkflowExecutionRawHistoryV2 from the source after releasing the lease,
+requires contiguous nodes of the expected version, persists each node, and
+retries the blocked task before acknowledging the watermark.
+
+A split successor arriving first can create current only if the pointer is
+absent. For a late direct predecessor, check the current start's backward link,
+same chain and version. Create and update that predecessor bypassing current,
+using Zombie while open and checking the close's forward link. This is limited
+to the directly linked, same-version predecessor and current history branch.
+It does not resolve competing chains, reset bases, state-based tasks, missing
+multi-hop ancestry or inputs needing reapplication.
+
+The gap-* fixture uses an eval-only relay for the standby connection, hiding
+event 3 of a retry predecessor. It requires an actual raw read for (2,4),
+exact histories, acknowledgements, duplicate delivery and promoted takeover.
+A separate direct RPC probe rekeys the captured pair, sends the successor
+first, checks both retry bounds and replays the delayed predecessor twice.

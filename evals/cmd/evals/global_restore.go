@@ -33,6 +33,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	relayAddress string
 	name, address, config string
 	httpPort              int
 	env                   []string
@@ -118,6 +119,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
             enabled: true
             initialFailoverVersion: 1
             rpcAddress: "127.0.0.1:7233"`, 1)
+		if c.relayAddress != "" {
+			config = strings.ReplaceAll(config, "127.0.0.1:7233", c.relayAddress)
+		}
 	}
 	c.config = filepath.Join(os.Getenv("RESULTS"), c.name+".yaml")
 	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil {
@@ -232,6 +236,15 @@ func globalRestore() (err error) {
 	if err := active.start(ctx, 0); err != nil {
 		return err
 	}
+	var relay *gapRelay
+	if os.Getenv("HISTORY_BACKFILL")=="true" {
+		relay=&gapRelay{source:active.conn}
+		address,stop,e:=relay.listen()
+		if e!=nil{return e}
+		defer stop()
+		standby.relayAddress=address
+		active.address=address
+	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
@@ -294,6 +307,14 @@ func globalRestore() (err error) {
 	}
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
+	}
+	if relay!=nil{
+		if err:=compareFailover(ctx,active,standby,"retry");err!=nil{return err}
+		if !relay.dropped.Load() || !relay.repaired.Load(){
+			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v",relay.dropped.Load(),relay.repaired.Load())
+		}
+		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		return nil
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
 		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
@@ -523,6 +544,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
 			configureSuccessor(request, successor)
+			if os.Getenv("HISTORY_BACKFILL")=="true"{request.WorkflowId="gap-"+request.WorkflowId}
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
