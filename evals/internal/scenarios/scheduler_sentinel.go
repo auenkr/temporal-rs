@@ -24,12 +24,18 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func SchedulerSentinel(original string) Scenario {return schedulerScenario(original,"scheduler_sentinel")}
-func SchedulerGenerator(original string) Scenario {return schedulerScenario(original,"scheduler_generator")}
-func schedulerScenario(original,name string) Scenario {
-    return Scenario{Name:name,Once:true,Run:func(ctx context.Context,env *Env)error{
-    interval:=time.Hour
-    if name=="scheduler_generator" {interval=5*time.Second}
+func SchedulerSentinel(original string) Scenario {
+	return schedulerScenario(original, "scheduler_sentinel")
+}
+func SchedulerGenerator(original string) Scenario {
+	return schedulerScenario(original, "scheduler_generator")
+}
+func schedulerScenario(original, name string) Scenario {
+	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
+		interval := time.Hour
+		if name == "scheduler_generator" {
+			interval = 5 * time.Second
+		}
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 		if err != nil {
 			return err
@@ -73,7 +79,9 @@ func schedulerScenario(original,name string) Scenario {
 		}); err != nil {
 			return fmt.Errorf("seed schedules: %w", err)
 		}
-    if name=="scheduler_generator" {return checkGenerator(ctx,env,namespaceID,real,original,run,describe(real),interval)}
+		if name == "scheduler_generator" {
+			return checkGenerator(ctx, env, namespaceID, real, original, run, describe(real), interval)
+		}
 		check := func(c schedulerpb.SchedulerServiceClient) error {
 			for _, id := range []string{seed, reserved} {
 				_, err := c.DescribeSchedule(ctx, describe(id))
