@@ -324,7 +324,11 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
-	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
+	if os.Getenv("MIXED_REAPPLY")=="true" {
+        standby.conflict=&signalConflict{relay:relay}
+        return compareFailover(ctx,active,standby,nil,true,"reset-closed")
+    }
+    if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
 		return formerPrefix(ctx, active, standby, name, mode)
 	}
 	// Require actual execution refresh and nonzero final stats, not only the record.
@@ -865,7 +869,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
-			if standby.reverse != nil {
+			if standby.reverse != nil || os.Getenv("MIXED_REAPPLY")=="true" {
 				desc, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
 				if err != nil {
 					return err
