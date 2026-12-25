@@ -609,3 +609,28 @@ No mutation, quota, service endpoint or scenario assertion changed.
 
 Full CI 51803539896 passed on ebb8d259, including the independent service
 swaps, production rejection check and all eight isolated Worker controls.
+
+### SDK workflow execution timeout across mixed services
+
+After ebb8d259 passed all ten main workflows including CI 51820426292,
+86c7997b added `execution_timeout` to the dedicated `application_worker`
+comparison. Start the existing signal waiter with a three-second workflow
+execution timeout and send no signal. The Go driver requires a typed
+`temporal.TimeoutError` and the Rust SDK 1.4.0 driver requires
+`WorkflowGetResultError::TimedOut`. Both reread the same run and require
+contiguous event IDs and exactly execution started, workflow task scheduled,
+started and completed, then execution timed out. This excludes a client
+deadline, an unpolled queue and workflow task timeout. The original five
+cases and worker identity checks remain. Expected starts per iteration
+increase from seven to eight while signals stay at two and activities at four.
+
+Actions 51829527188 passed 960 samples across 16 official Rust SDK client
+and poller combinations at ten iterations each. All 80 timeout samples on
+Go History took 3009.77–3015.49 ms and all 80 on Rust History took
+3009.11–3017.06 ms including history validation. The Go baseline and both
+Go-driver controls passed ten timeouts each. Timing is observational.
+This checks idle execution expiry without retries or cancellation. It does
+not cover a worker restart during expiry. Production settings are unchanged.
+
+Full CI 51829453163 passed on 86c7997b, including all eight isolated
+Worker comparisons and the unconfigured production Worker rejection.
