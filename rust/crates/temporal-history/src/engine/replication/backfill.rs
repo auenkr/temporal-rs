@@ -2,9 +2,106 @@
 use super::*;
 use temporal_client::AdminClient;
 use temporal_common::error::ErrorKind;
+use temporal_proto::temporal::server::api::workflow::v1::BaseExecutionInfo;
 use temporal_proto::temporal::server::api::{
     adminservice::v1 as admin, errordetails::v1::RetryReplicationFailure,
 };
+
+pub(super) async fn verify_replay(
+    shard: &dyn ShardContext,
+    key: &WorkflowKey,
+    remote: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+    successor: &NewRun,
+    base: Option<&BaseExecutionInfo>,
+) -> Result<()> {
+    let mut lookup = WorkflowKeyRequest {
+        shard_id: shard.shard_id(),
+        namespace_id: key.namespace_id.clone(),
+        workflow_id: key.workflow_id.clone(),
+        run_id: key.run_id.clone(),
+        archetype_id: workflow_archetype_id(),
+    };
+    let record = shard.get_workflow_execution(lookup.clone()).await?;
+    let info = &record.state.execution_info;
+    let local = version_history::current(
+        info.version_histories
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing replay branch"))?,
+    )?;
+    let last = batches.last().unwrap().last().unwrap();
+    let end = version_history::item(last.event_id, last.version);
+    if base != info.base_execution_info.as_ref()
+        || !version_history::contains_item(local, &end)
+        || version_history::copy_until_lca(local, &end)?.items
+            != version_history::copy_until_lca(remote, &end)?.items
+    {
+        return Err(Error::unavailable(
+            "earlier epoch does not match persisted branch",
+        ));
+    }
+    verify_stored_batches(shard, local, batches).await?;
+    if !successor.history.is_empty() {
+        if info.new_execution_run_id != successor.run_id {
+            return Err(Error::unavailable("earlier epoch successor mismatch"));
+        }
+        lookup.run_id.clone_from(&successor.run_id);
+        let child = shard.get_workflow_execution(lookup).await?;
+        let branch = version_history::current(
+            child
+                .state
+                .execution_info
+                .version_histories
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing replay successor branch"))?,
+        )?;
+        verify_stored_batches(shard, branch, std::slice::from_ref(&successor.history)).await?;
+    }
+    Ok(())
+}
+
+async fn verify_stored_batches(
+    shard: &dyn ShardContext,
+    branch: &VersionHistory,
+    batches: &[Vec<Stored<HistoryEvent>>],
+) -> Result<()> {
+    let last = batches.last().unwrap().last().unwrap();
+    if !version_history::contains_item(branch, &version_history::item(last.event_id, last.version))
+    {
+        return Err(Error::unavailable("earlier epoch not committed"));
+    }
+    let mut read = ReadHistoryBranchRequest {
+        shard_id: shard.shard_id(),
+        branch_token: branch.branch_token.to_vec(),
+        min_event_id: batches[0][0].event_id,
+        max_event_id: last.event_id + 1,
+        page_size: 100,
+        next_page_token: Vec::new(),
+    };
+    let mut expected = batches.iter().flatten();
+    loop {
+        let page = shard
+            .services()
+            .execution_manager
+            .read_raw_history_branch(&read)
+            .await?;
+        for blob in page.history_event_blobs {
+            for event in deserialize_stored_events(&blob)? {
+                if expected.next() != Some(&event) {
+                    return Err(Error::unavailable("earlier epoch event mismatch"));
+                }
+            }
+        }
+        read.next_page_token = page.next_page_token;
+        if read.next_page_token.is_empty() {
+            break;
+        }
+    }
+    if expected.next().is_some() {
+        return Err(Error::unavailable("incomplete earlier epoch history"));
+    }
+    Ok(())
+}
 
 pub(super) fn gap(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent) -> Error {
     let message = if id == 0 {

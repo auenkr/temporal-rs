@@ -1537,3 +1537,9 @@ first failover. This keeps the default shard flush intervals and leaves the
 post-commit cursor, restart, duplicate and exact history checks intact.
 
 The combined ca4049ee case also hit this precondition in job 160039214142 after rejecting versions 11 and 12 on task 1048625. The follow-up integrates a3d2ff8d and keeps the cursor and exact replay assertions unchanged.
+
+### Read-only replay and signal recovery
+
+On 56d4ecbc, Actions 51774690504 job 160060029268 (artifact 17846345079) persisted reader 1048576, rejected versions 11 and 12, then applied and replayed task 1048612. Both histories matched before and after restart. The subsequent forward reset timed out with missing history. The run was retained without retry.
+
+The bd19278b integration routes earlier events from the current owner through verify_replay, including direct RPCs. It checks persisted bytes and cannot write. Only direct former-local signals on the passive side can enter the suppressed-reset path. The focused restart case injects a previous-epoch delivery before the reset and checks rejection of changed payloads. The full live matrix separately verifies the lost signal reply.

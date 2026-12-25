@@ -173,16 +173,15 @@ impl WorkflowApi {
         let former = version < active_version;
         // A direct redrive on the passive cluster can carry signals written
         // here before failback. Never grant this exception to a stream peer.
-        let redrive = direct && former && ns.active_cluster_name() == source;
-        let origin = if redrive { local } else { source };
+        let origin = services
+            .clusters
+            .cluster_name_for_failover_version(true, version);
+        let redrive = direct && former && ns.active_cluster_name() == source && origin == local;
         if version <= 0
             || version > active_version
-            || services
-                .clusters
-                .cluster_name_for_failover_version(true, version)
-                != origin
+            || (!redrive && origin != source)
             || if former {
-                (!redrive && ns.active_cluster_name() != local)
+                (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
                     || !ns
                         .replication_config()
                         .failover_history
@@ -235,6 +234,19 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
+        if former && !redrive && ns.active_cluster_name() == source {
+            // After A -> B -> A, restarting A may replay A's first epoch
+            // from its persisted cursor. This path must never write history.
+            return backfill::verify_replay(
+                shard.as_ref(),
+                &key,
+                &history,
+                &batches,
+                &successor,
+                task.base_execution_info.as_ref(),
+            )
+            .await;
+        }
         if former
             && !redrive
             && (!successor.history.is_empty() || task.base_execution_info.is_some())
