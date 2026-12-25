@@ -59,8 +59,9 @@ async fn tasks() -> anyhow::Result<TaskManager> {
         database_name: env::var("DBNAME")?,
         connect_addr: format!("{}:{}", env::var("SQL_HOST")?, env::var("SQL_PORT")?),
         connect_protocol: "tcp".into(),
-        max_conns: 40,
-        max_idle_conns: 40,
+        // Postgres has 100 for the cluster and the workers of both sides.
+        max_conns: 10,
+        max_idle_conns: 10,
         ..Sql::default()
     };
     let factory = SqlFactory::new(&config, "active").await?;

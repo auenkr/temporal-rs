@@ -186,7 +186,7 @@ func TestTaskQueueScanner(t *testing.T) {
 	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
 	factory := sql.NewFactory(config.SQL{
 		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
-		ConnectAddr: address, ConnectProtocol: "tcp", MaxConns: 40, MaxIdleConns: 40,
+		ConnectAddr: address, ConnectProtocol: "tcp", MaxConns: 10, MaxIdleConns: 10,
 		// The default of the server. With 0, listing the task queues in Go never ends.
 		TaskScanPartitions: 1,
 	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
