@@ -75,16 +75,21 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_closed" {
-			interval = 5 * time.Second
-			id := "chain-reverse-early-closed-" + real
-			if err := checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original); err != nil || original == cluster.Go {
-				return err
-			}
-			interval = time.Hour
-			id = "chain-early-closed-" + uuid.NewString()
-			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original)
-		}
-		if name == "scheduler_early" {
+            interval = 5*time.Second
+            id:="chain-reverse-early-closed-"+real
+            if err:=checkSchedulerDelivery(ctx,env,original,run,migrate(id),describe(id),original);err!=nil{return err}
+            if original==cluster.Go {
+                id="chain-reverse-early-closed-inject-"+uuid.NewString()
+                return checkSchedulerDelivery(ctx,env,original,run,migrate(id),describe(id),cluster.Go)
+            }
+            interval=time.Hour
+            for _,recovery:=range []string{cluster.Rust,cluster.Go} {
+                id="chain-early-closed-"+uuid.NewString()
+                if err:=checkSchedulerDelivery(ctx,env,original,run,migrate(id),describe(id),recovery);err!=nil{return err}
+            }
+            return nil
+        }
+        if name == "scheduler_early" {
 			interval = 5 * time.Second
 			id := "chain-reverse-early-" + real
 			if err := checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original); err != nil || original == cluster.Go {

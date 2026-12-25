@@ -37,7 +37,13 @@ text = text.replace(before, r'''
 ''' + before)
 rpc = '\tresult, err := h.frontendClient.StartWorkflowExecution(ctx, request)'
 assert text.count(rpc) == 1
-text = text.replace(rpc, rpc + r'''
+text = text.replace('import (', 'import (\n\t"strings"', 1)
+text = text.replace(rpc, r'''
+    if strings.HasPrefix(start.WorkflowId, "chain-reverse-early-closed-inject-") && start.Completed != nil && start.Attempt == 1 && os.Getenv("EVALS_DROP_SCHEDULER_REPLY") == "" {
+        fmt.Fprintf(os.Stderr, "scheduler rpc %s status=Unavailable injected=true\n", start.RequestId)
+        return serviceerror.NewUnavailable("injected transient after closure")
+    }
+''' + rpc + r''' 
     if err != nil {
         fmt.Fprintf(os.Stderr, "scheduler rpc %s status=%s err=%v\n", start.RequestId, serviceerror.ToStatus(err).Code(), err)
     } else {
