@@ -210,22 +210,22 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		if err := zombie(trial.target, trial.h); err != nil {
 			return err
 		}
-		signal := &historypb.HistoryEvent{
-			EventId: 6, Version: v, EventTime: hc.Events[4].EventTime, TaskId: hc.Events[4].TaskId + trial.offset,
-			EventType:  enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
-			Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: "advance-sibling"}},
-		}
+		// A workflow task start advances the clock without remote signal reapplication.
+		advance := proto.Clone(base.Events[2]).(*historypb.HistoryEvent)
+		advance.EventId, advance.EventTime, advance.TaskId = 6, hc.Events[4].EventTime, hc.Events[4].TaskId+trial.offset
+		started := advance.GetWorkflowTaskStartedEventAttributes()
+		started.ScheduledEventId, started.RequestId = 5, uuid.NewString()
 		winner, loser := c, trial.target
 		wantCurrent, wantZombie := hc, trial.h
 		if !rust {
-			trial.h.Events = append(trial.h.Events, signal)
+			trial.h.Events = append(trial.h.Events, advance)
 			if trial.offset > 0 {
 				winner, loser = trial.target, c
 				wantCurrent, wantZombie = trial.h, hc
 			}
 		}
 		for pass := 0; pass < 2; pass++ {
-			err := send(trial.target, []*historypb.HistoryEvent{signal})
+			err := send(trial.target, []*historypb.HistoryEvent{advance})
 			if rust {
 				if status.Code(err) != codes.Unimplemented || status.Convert(err).Message() != "advancing a suppressed reset" {
 					return fmt.Errorf("unexpected Rust guard offset %d: %v", trial.offset, err)
