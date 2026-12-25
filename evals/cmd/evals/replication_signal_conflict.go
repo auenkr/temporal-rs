@@ -112,29 +112,126 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 			return fmt.Errorf("unsupported mixed batch: %v", err)
 		}
 	}
-	if err := send(event); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 1 {
+	events := []*historypb.HistoryEvent{event}
+	mixed := os.Getenv("MIXED_REAPPLY") == "true"
+	activeEvents := 3
+	rustPeer := mode == "receiver" || mode == "sender-rust"
+	if mixed {
+		second := proto.Clone(event).(*historypb.HistoryEvent)
+		second.EventId = 7
+		second.GetWorkflowExecutionSignaledEventAttributes().SignalName = "second-sibling"
+		second.GetWorkflowExecutionSignaledEventAttributes().RequestId = uuid.NewString()
+		task := proto.Clone(p.history.Events[2]).(*historypb.HistoryEvent)
+		task.EventId, task.Version, task.TaskId, task.EventTime = 8, 2, 1, event.EventTime
+		task.GetWorkflowTaskStartedEventAttributes().ScheduledEventId = 5
+		task.GetWorkflowTaskStartedEventAttributes().RequestId = uuid.NewString()
+		activeEvents = 4
+		if rustPeer {
+			invalid := proto.Clone(task).(*historypb.HistoryEvent)
+			invalid.GetWorkflowTaskStartedEventAttributes().ScheduledEventId = 2
+			if err := send(event, second, invalid); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 0 {
+				return fmt.Errorf("unrelated task schedule accepted: %v", err)
+			}
+			if err := check(); err != nil {
+				return err
+			}
+		}
+		events = append(events, second, task)
+		p.relay.expectedSignals.Store(&historypb.History{Events: events[:2]})
+	}
+	restart := func(cluster *restoreCluster, rust bool, label string, ready func() error) error {
+		oldPID := cluster.peers[0].Process.Pid
+		if err := stopRestoreServer(cluster.peers[0]); err != nil {
+			return err
+		}
+		cluster.peers[0] = nil
+		binary, services := os.Getenv("GO_SERVER"), []string{"worker", "matching", "history"}
+		if cluster == active {
+			services = []string{"history"}
+		}
+		if rust {
+			binary, services = os.Getenv("RUST_SERVER"), []string{"history"}
+		}
+		restarted, err := cluster.launch(ctx, binary, label, services...)
+		if err != nil {
+			return err
+		}
+		cluster.peers[0] = restarted
+		fmt.Printf("%s History pid %d -> %d binary=%s\n", label, oldPID, restarted.Process.Pid, binary)
+		return awaitRestore(ctx, label, func(context.Context) error { return ready() })
+	}
+	if err := send(events...); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 1 {
 		return fmt.Errorf("expected lost reply, got %v calls=%d", err, p.relay.reapplications.Load())
 	}
 	if err := check(); err != nil {
 		return fmt.Errorf("passive progress on failure: %w", err)
 	}
+	if mixed {
+		if err := restart(peer, rustPeer, "passive-after-lost-reply", check); err != nil {
+			return err
+		}
+	}
 	first, err := fullLocalHistory(local, active.workflow, name, run)
-	if err != nil || len(first.GetEvents()) != 3 || first.Events[2].Version != 11 || !proto.Equal(first.Events[2].GetWorkflowExecutionSignaledEventAttributes(), attr) {
+	if err != nil || len(first.GetEvents()) != activeEvents || first.Events[2].Version != 11 || !proto.Equal(first.Events[2].GetWorkflowExecutionSignaledEventAttributes(), attr) {
 		return fmt.Errorf("active signal missing %v: %v", first, err)
 	}
-	p.history.Events = append(p.history.Events, event)
+	if mixed && (first.Events[3].Version != 11 || !proto.Equal(first.Events[3].GetWorkflowExecutionSignaledEventAttributes(), events[1].GetWorkflowExecutionSignaledEventAttributes())) {
+		return fmt.Errorf("second active signal differs %v", first)
+	}
+	restartActive := mixed && os.Getenv("ACTIVE_REAPPLY_RESTART") == "true"
+	if restartActive {
+		ready := func() error {
+			got, err := fullLocalHistory(local, active.workflow, name, run)
+			if err != nil || !proto.Equal(first, got) {
+				return fmt.Errorf("committed history after active restart %v: %v", got, err)
+			}
+			return nil
+		}
+		wasRust := mode == "sender" || mode == "sender-rust"
+		toRust := wasRust != (os.Getenv("ACTIVE_REAPPLY_SWAP") == "true")
+		fmt.Printf("active History before Rust=%t after Rust=%t\n", wasRust, toRust)
+		if err := restart(active, toRust, "active-after-lost-reply", ready); err != nil {
+			return err
+		}
+		fmt.Printf("active restart preserved %d events before retry\n", len(first.Events))
+	}
+	p.history.Events = append(p.history.Events, events...)
 	for i := 0; i < 2; i++ {
-		if err := send(event); err != nil {
+		if mixed && i == 1 {
+			if err := restart(peer, rustPeer, "passive-after-commit", check); err != nil {
+				return err
+			}
+		}
+		if mixed && rustPeer && i == 1 {
+			changed := proto.Clone(event).(*historypb.HistoryEvent)
+			changed.GetWorkflowExecutionSignaledEventAttributes().SignalName = "changed"
+			if err := send(changed, events[1], events[2]); err == nil || p.relay.reapplications.Load() != 2 {
+				return fmt.Errorf("changed duplicate accepted: %v", err)
+			}
+		}
+		if err := send(events...); err != nil {
 			return fmt.Errorf("retry %d: %w", i, err)
 		}
 		if err := check(); err != nil {
 			return err
 		}
 		got, err := fullLocalHistory(local, active.workflow, name, run)
+		if restartActive && i == 0 {
+			// Go tracks applied source IDs in memory. A cold owner appends both signals again.
+			if err != nil || len(got.GetEvents()) != 6 || !proto.Equal(first, &historypb.History{Events: got.Events[:4]}) {
+				return fmt.Errorf("unexpected active retry history %v: %v", got, err)
+			}
+			for j, signal := range got.Events[4:] {
+				if signal.EventId != int64(5+j) || signal.Version != 11 || signal.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED || !proto.Equal(signal.GetWorkflowExecutionSignaledEventAttributes(), events[j].GetWorkflowExecutionSignaledEventAttributes()) {
+					return fmt.Errorf("unexpected redelivered signal %v", signal)
+				}
+			}
+			first = got
+		}
 		if err != nil || !proto.Equal(first, got) || p.relay.reapplications.Load() != 2 {
 			return fmt.Errorf("redelivery %d changed active history %v calls=%d: %v", i, got, p.relay.reapplications.Load(), err)
 		}
 	}
-	fmt.Println("verified suppressed signal v2 -> v11, lost response, retry and duplicate with two Admin calls and one active signal")
+	fmt.Printf("verified suppressed v2 -> v11, lost response, retry and duplicate with two Admin calls and %d active signals\n", len(first.Events)-2)
 	return nil
 }

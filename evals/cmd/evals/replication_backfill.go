@@ -36,14 +36,22 @@ type gapRelay struct {
 	replayed          atomic.Bool
 	release           chan struct{}
 	committed         chan struct{}
+	disconnect        chan struct{}
+	heldAck           atomic.Int64
+	streams           atomic.Int32
+	originalStream    atomic.Int32
+	markerStream      atomic.Int32
+	retryStream       atomic.Int32
 	attempt           atomic.Int32
 	firstID           atomic.Int64
+	mixedLast         atomic.Int64
 	resetID           atomic.Int64
 	blockAck          atomic.Bool
 	unsafeAck         atomic.Bool
 	checks            []func() error
 	conflictID        atomic.Pointer[string]
 	reapplications    atomic.Int32
+	expectedSignals   atomic.Pointer[historypb.History]
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -75,6 +83,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		req := new(adminservice.ReapplyEventsRequest)
 		if err := down.RecvMsg(req); err != nil {
 			return err
+		}
+		if want := r.expectedSignals.Load(); want != nil && r.conflictID.Load() != nil && req.GetWorkflowExecution().GetWorkflowId() == *r.conflictID.Load() {
+			got := new(historypb.History)
+			if err := proto.Unmarshal(req.GetEvents().GetData(), got); err != nil || !proto.Equal(want, got) {
+				return status.Errorf(codes.InvalidArgument, "unexpected filtered events %v: %v", got, err)
+			}
+			fmt.Printf("verified filtered Admin payload run=%s signals=%d\n", req.WorkflowExecution.RunId, len(got.Events))
 		}
 		resp, err := adminservice.NewAdminServiceClient(r.source).ReapplyEvents(ctx, req)
 		if err != nil {
@@ -120,6 +135,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	if err != nil {
 		return err
 	}
+	var stream int32
+	if r.disconnect != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+		stream = r.streams.Add(1)
+		fmt.Printf("commit stream opened %d\n", stream)
+	}
 	go func() {
 		defer cancel()
 		for {
@@ -130,6 +150,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 				state := req.GetSyncReplicationState()
 				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
+					if r.disconnect != nil {
+						r.heldAck.Store(state.GetInclusiveLowWatermark())
+						fmt.Printf("blocked ack stream=%d exclusive=%d first=%d\n", stream, r.heldAck.Load(), id)
+						select {
+						case <-ctx.Done():
+						case <-r.disconnect:
+						}
+						return
+					}
 					if r.attempt.Load() < 3 {
 						r.unsafeAck.Store(true)
 					}
@@ -143,6 +172,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if formerNegative() && r.firstID.Load() > 0 && r.attempt.Load() < 4 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
 					r.unsafeAck.Store(true)
 				}
+				if os.Getenv("FORMER_PREFIX") == "stream" && r.firstID.Load() > 0 && r.attempt.Load() < 2 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
+					r.unsafeAck.Store(true)
+				}
 				r.cursor.Store(state.GetInclusiveLowWatermark())
 				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
@@ -151,6 +183,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 	}()
+	var pending []*replicationspb.ReplicationTask
+	var grouped historypb.History
+	var groupedRun string
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -162,6 +197,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
 				if os.Getenv("FORMER_PREFIX") != "" {
 					if strings.HasPrefix(a.GetWorkflowId(), "marker-") {
+						if r.disconnect != nil && r.gate.Load() {
+							if stream == r.originalStream.Load() {
+								<-ctx.Done()
+								return ctx.Err()
+							}
+							r.markerStream.Store(stream)
+						}
 						r.resetID.Store(task.SourceTaskId)
 					}
 					if !r.gate.Load() {
@@ -181,6 +223,21 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					case <-ctx.Done():
 						return ctx.Err()
 					}
+				}
+				if os.Getenv("FORMER_PREFIX") == "stream" {
+					if task.SourceTaskId == r.firstID.Load() {
+						n := r.attempt.Add(1)
+						fmt.Printf("mixed stream delivery=%d id=%d stream=%d\n", n, task.SourceTaskId, stream)
+						if n == 2 {
+							r.retryStream.Store(stream)
+						}
+						if n == 1 && r.disconnect != nil {
+							r.originalStream.Store(stream)
+						} else if n == 1 {
+							return status.Error(codes.Unavailable, "disconnect before delayed signals")
+						}
+					}
+					r.mixedLast.Store(task.SourceTaskId)
 				}
 				if formerNegative() && task.SourceTaskId == r.firstID.Load() {
 					attempt := r.attempt.Add(1)
@@ -237,6 +294,44 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						fmt.Printf("reverse negative version=%d id=%d\n", v, task.SourceTaskId)
 					}
 				}
+			}
+			// Keep all original tasks and watermarks in native mode. The grouped
+			// control holds frames until the start and uses its real task ID and
+			// watermark for the three consecutive events from the same run.
+			if os.Getenv("GROUP_STREAM") == "true" && r.gate.Load() {
+				for _, task := range batch.ReplicationTasks {
+					a := task.GetHistoryTaskAttributes()
+					if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+						if len(grouped.Events) != 0 {
+							return fmt.Errorf("interleaved task in mixed stream")
+						}
+						pending = append(pending, task)
+						continue
+					}
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) != 1 || h.Events[0].EventId != int64(3+len(grouped.Events)) || (groupedRun != "" && groupedRun != a.RunId) {
+						return fmt.Errorf("unexpected grouped stream task %v", a)
+					}
+					groupedRun = a.RunId
+					grouped.Events = append(grouped.Events, h.Events[0])
+					if len(grouped.Events) == 3 {
+						blob.Data, err = proto.Marshal(&grouped)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("grouped mixed events 3..5 run=%s task=%d\n", groupedRun, task.SourceTaskId)
+						pending = append(pending, task)
+						grouped.Events = nil
+					}
+				}
+				if len(grouped.Events) != 0 {
+					continue
+				}
+				batch.ReplicationTasks, pending = pending, nil
 			}
 		} else if batch != nil {
 			if os.Getenv("GAP_ORDER") == "restart" {
