@@ -20,13 +20,15 @@ import (
 
 // Fresh keys keep the live stream from repairing the intentionally omitted base.
 func delayedReset(ctx context.Context, peer *restoreCluster, client historyservice.HistoryServiceClient, name, ns string, closed, opened *historypb.History) error {
-	for _,openBase:=range []bool{false,true} {
-		if err:=competingResets(ctx,peer,client,name,ns,closed,opened,openBase);err!=nil{return fmt.Errorf("open base %v: %w",openBase,err)}
+	for _, openBase := range []bool{false, true} {
+		if err := competingResets(ctx, peer, client, name, ns, closed, opened, openBase); err != nil {
+			return fmt.Errorf("open base %v: %w", openBase, err)
+		}
 	}
 	return nil
 }
 
-func competingResets(ctx context.Context, peer *restoreCluster, client historyservice.HistoryServiceClient, name, ns string, closed, opened *historypb.History,openBase bool) error {
+func competingResets(ctx context.Context, peer *restoreCluster, client historyservice.HistoryServiceClient, name, ns string, closed, opened *historypb.History, openBase bool) error {
 	wid := uuid.NewString()
 	run := func() *commonpb.WorkflowExecution {
 		return &commonpb.WorkflowExecution{WorkflowId: wid, RunId: uuid.NewString()}
@@ -69,32 +71,56 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		}
 		return nil
 	}
-	zombie:=func(target *commonpb.WorkflowExecution,want *historypb.History)error{
-		s,err:=client.GetMutableState(ctx,&historyservice.GetMutableStateRequest{NamespaceId:ns,Execution:target})
-		if err!=nil{return err}
-		if !proto.Equal(s.Execution,target)||s.WorkflowState!=serverenum.WORKFLOW_EXECUTION_STATE_ZOMBIE||s.WorkflowStatus!=enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING||s.NextEventId!=int64(len(want.Events)+1){return fmt.Errorf("wrong suppressed state %v",s)}
-		got,err:=fullLocalHistory(ctx,peer.workflow,name,target)
-		if err!=nil{return err}
-		if !proto.Equal(got,want){return fmt.Errorf("suppression changed history %v vs %v",got,want)}
+	zombie := func(target *commonpb.WorkflowExecution, want *historypb.History) error {
+		s, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: target})
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(s.Execution, target) || s.WorkflowState != serverenum.WORKFLOW_EXECUTION_STATE_ZOMBIE || s.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || s.NextEventId != int64(len(want.Events)+1) {
+			return fmt.Errorf("wrong suppressed state %v", s)
+		}
+		got, err := fullLocalHistory(ctx, peer.workflow, name, target)
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(got, want) {
+			return fmt.Errorf("suppression changed history %v vs %v", got, want)
+		}
 		return nil
 	}
 	if openBase {
-		for _,events:=range [][]*historypb.HistoryEvent{base.Events[:2],base.Events[2:3]} {
-			if err:=send(old,events);err!=nil{return err}
+		for _, events := range [][]*historypb.HistoryEvent{base.Events[:2], base.Events[2:3]} {
+			if err := send(old, events); err != nil {
+				return err
+			}
 		}
-		for i:=0;i<2;i++{
-			if err:=send(a,ha.Events[3:]);err!=nil{return fmt.Errorf("suppress base: %w",err)}
-			if err:=current(a);err!=nil{return err}
-			if err:=zombie(old,&historypb.History{Events:base.Events[:3]});err!=nil{return err}
+		for i := 0; i < 2; i++ {
+			if err := send(a, ha.Events[3:]); err != nil {
+				return fmt.Errorf("suppress base: %w", err)
+			}
+			if err := current(a); err != nil {
+				return err
+			}
+			if err := zombie(old, &historypb.History{Events: base.Events[:3]}); err != nil {
+				return err
+			}
 		}
-		for i:=0;i<2;i++{
-			if err:=send(old,base.Events[3:]);err!=nil{return fmt.Errorf("late close: %w",err)}
-			if err:=current(a);err!=nil{return err}
+		for i := 0; i < 2; i++ {
+			if err := send(old, base.Events[3:]); err != nil {
+				return fmt.Errorf("late close: %w", err)
+			}
+			if err := current(a); err != nil {
+				return err
+			}
 		}
-		for target,want:=range map[*commonpb.WorkflowExecution]*historypb.History{old:base,a:ha}{
-			got,err:=fullLocalHistory(ctx,peer.workflow,name,target)
-			if err!=nil{return err}
-			if !proto.Equal(got,want){return fmt.Errorf("late close history differs %v vs %v",got,want)}
+		for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha} {
+			got, err := fullLocalHistory(ctx, peer.workflow, name, target)
+			if err != nil {
+				return err
+			}
+			if !proto.Equal(got, want) {
+				return fmt.Errorf("late close history differs %v vs %v", got, want)
+			}
 		}
 		fmt.Println("verified open base suppression, duplicate reset, delayed close and duplicate close")
 		return nil
@@ -146,17 +172,26 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 			}
 		}
 	}
-	c:=run()
-	hc:=fork(c,200)
-	for i:=0;i<2;i++ {
-		for _,entry:=range []struct{target *commonpb.WorkflowExecution; h *historypb.History}{{c,hc},{b,hb},{stale,hs}}{
-			if err:=send(entry.target,entry.h.Events[3:]);err!=nil{return fmt.Errorf("open sibling suppression %s: %w",entry.target.RunId,err)}
-			if err:=current(c);err!=nil{return err}
-			if err:=zombie(b,hb);err!=nil{return err}
+	c := run()
+	hc := fork(c, 200)
+	for i := 0; i < 2; i++ {
+		for _, entry := range []struct {
+			target *commonpb.WorkflowExecution
+			h      *historypb.History
+		}{{c, hc}, {b, hb}, {stale, hs}} {
+			if err := send(entry.target, entry.h.Events[3:]); err != nil {
+				return fmt.Errorf("open sibling suppression %s: %w", entry.target.RunId, err)
+			}
+			if err := current(c); err != nil {
+				return err
+			}
+			if err := zombie(b, hb); err != nil {
+				return err
+			}
 		}
 	}
 	fmt.Println("verified newer reset suppressed open sibling without changing its history and duplicates retained current")
-	for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha, b: hb, stale: hs,c:hc} {
+	for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha, b: hb, stale: hs, c: hc} {
 		got, err := fullLocalHistory(ctx, peer.workflow, name, target)
 		if err != nil {
 			return err

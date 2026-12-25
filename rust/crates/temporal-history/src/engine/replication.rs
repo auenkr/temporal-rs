@@ -372,8 +372,12 @@ impl WorkflowApi {
                 let write = match placement {
                     reset::Placement::Create(write) => write,
                     reset::Placement::Suppress(incumbent) => {
-                        rebuilt.apply_events(&uuid::Uuid::new_v4().to_string(),batches,NewRun::default())?;
-                        return self.suppress_for_reset(incumbent,rebuilt).await;
+                        rebuilt.apply_events(
+                            &uuid::Uuid::new_v4().to_string(),
+                            batches,
+                            NewRun::default(),
+                        )?;
+                        return self.suppress_for_reset(incumbent, rebuilt).await;
                     }
                 };
                 if matches!(

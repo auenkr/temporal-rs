@@ -88,28 +88,46 @@ impl WorkflowApi {
     ) -> Result<()> {
         let shard = self.shard()?;
         let settings = (self.settings)(&incumbent.namespace_id);
-        let mut lease = self.cache.acquire(incumbent, workflow_archetype_id(), Priority::High).await?;
-        if !matches!(lease.load(shard.clone(),settings).await?, Start::Ready) {
+        let mut lease = self
+            .cache
+            .acquire(incumbent, workflow_archetype_id(), Priority::High)
+            .await?;
+        if !matches!(lease.load(shard.clone(), settings).await?, Start::Ready) {
             return Err(Error::NotPorted("reset suppression during failover"));
         }
         let old = lease.state().expect("loaded");
         let version = old.last_write_version()?;
-        let owner = shard.cluster_name_for_failover_version(true,version);
-        if !old.is_running() || !incoming.is_running()
+        let owner = shard.cluster_name_for_failover_version(true, version);
+        if !old.is_running()
+            || !incoming.is_running()
             || version != incoming.last_write_version()?
             || owner != incoming.namespace().active_cluster_name()
             || owner == shard.current_cluster_name()
             || old.has_buffered_events()
             || !old.execution_info().transition_history.is_empty()
-            || old.execution_info().first_execution_run_id != incoming.execution_info().first_execution_run_id
-            || old.execution_info().last_running_clock >= incoming.execution_info().last_running_clock
+            || old.execution_info().first_execution_run_id
+                != incoming.execution_info().first_execution_run_id
+            || old.execution_info().last_running_clock
+                >= incoming.execution_info().last_running_clock
         {
             return Err(Error::NotPorted("unsafe replicated reset suppression"));
         }
-        old.update_state_status(State::Zombie,temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running)?;
+        old.update_state_status(
+            State::Zombie,
+            temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running,
+        )?;
         // The passive two-run write checks the incumbent's record version and
         // current ID, and creates the fork in the same transaction.
-        lease.persist(shard.as_ref(),Write::ContinueAsNew(Box::new(incoming)),TransactionPolicy::Passive,None,WriteEffects::default()).await?.release()
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::ContinueAsNew(Box::new(incoming)),
+                TransactionPolicy::Passive,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 
     pub(super) async fn replicated_reset(
@@ -152,9 +170,7 @@ impl WorkflowApi {
             record.state,
             record.db_record_version,
         )?;
-        if old.has_buffered_events()
-            || !old.execution_info().transition_history.is_empty()
-        {
+        if old.has_buffered_events() || !old.execution_info().transition_history.is_empty() {
             return Err(Error::NotPorted(
                 "replicated reset needs an unbuffered event-based predecessor",
             ));
@@ -209,8 +225,13 @@ impl WorkflowApi {
         if old.is_running() && (current.run_id != base.run_id || !wins) {
             return Err(Error::NotPorted("unrelated running reset base"));
         }
-        if wins && incumbent.is_running() && (version != clock.0 || incumbent.has_buffered_events()
-            || shard.cluster_name_for_failover_version(true,version) != namespace.active_cluster_name()) {
+        if wins
+            && incumbent.is_running()
+            && (version != clock.0
+                || incumbent.has_buffered_events()
+                || shard.cluster_name_for_failover_version(true, version)
+                    != namespace.active_cluster_name())
+        {
             return Err(Error::NotPorted("reset needs current termination"));
         }
         let request_id = uuid::Uuid::new_v4().to_string();
@@ -230,7 +251,7 @@ impl WorkflowApi {
         rebuilt.restart_timeouts(&loader(shard.as_ref())).await?;
         rebuilt.set_base_run(base);
         if wins && incumbent.is_running() {
-            return Ok((rebuilt,Placement::Suppress(incumbent.workflow_key())));
+            return Ok((rebuilt, Placement::Suppress(incumbent.workflow_key())));
         }
         let write = Write::Create {
             mode: if wins {
