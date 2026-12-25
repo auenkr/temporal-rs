@@ -253,6 +253,17 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		}
 		fmt.Printf("verified suppressed sibling offset=%d guarded=%v promoted=%v duplicate=true\n", trial.offset, rust, winner == trial.target)
 	}
+	if !rust {
+		// This synthetic run only exists on the standby. Close the promoted
+		// task before failover so its timeout cannot enter the live stream.
+		closeEvent := proto.Clone(end).(*historypb.HistoryEvent)
+		closeEvent.EventId, closeEvent.TaskId = 7, hb.Events[5].TaskId+1
+		closeEvent.EventTime = hb.Events[5].EventTime
+		hb.Events = append(hb.Events, closeEvent)
+		if err := send(b, hb.Events[6:]); err != nil {
+			return fmt.Errorf("close promoted sibling: %w", err)
+		}
+	}
 	for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha, b: hb, stale: hs, c: hc} {
 		got, err := fullLocalHistory(ctx, peer.workflow, name, target)
 		if err != nil {
