@@ -283,7 +283,8 @@ async fn rejects_collisions_and_invalid_tasks() {
     }
 
     let valid = update(ID, "one");
-    let cases: [(fn(&mut NamespaceTaskAttributes), &str); 7] = [
+    type Change = fn(&mut NamespaceTaskAttributes);
+    let cases: [(Change, &str); 7] = [
         (|t| t.id.clear(), "invalid namespace ID attribute"),
         (|t| t.info = None, "invalid namespace info attribute"),
         (|t| t.config = None, "invalid namespace config attribute"),
@@ -373,40 +374,36 @@ async fn merges_the_dead_letter_queue_up_to_the_first_error() {
     let queue = standby.factory.namespace_replication_queue().await.unwrap();
     let merge = || merge_dlq(&standby.executor, &queue, i64::MAX, 10, &[]);
 
-    // Nothing to do, and the next task, whose ID is 0, must stay visible.
     merge().await.unwrap();
-    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), -1);
-
-    let mut last = 0;
     for task in [create(ID, "one"), failover(update(ID, "one"), 2)] {
         let task = queued(Attributes::NamespaceTaskAttributes(task));
-        last = queue.publish_to_dlq(&task).await.unwrap();
+        queue.publish_to_dlq(&task).await.unwrap();
     }
     merge().await.unwrap();
     let stored = standby.read("one").await.unwrap().detail;
     assert_eq!(stored.failover_version, 2);
-    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), last);
     let read = async || {
         let page = queue.get_messages_from_dlq(-1, i64::MAX, 10, &[]).await;
         page.unwrap().0.len()
     };
     assert_eq!(read().await, 0);
 
+    // The IDs of an empty queue start again, so the next merge must see them.
+    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), -1);
     let collision = create(OTHER_ID, "one");
-    for task in [create(OTHER_ID, "two"), collision] {
+    for (id, task) in [create(OTHER_ID, "two"), collision].into_iter().enumerate() {
         let task = queued(Attributes::NamespaceTaskAttributes(task));
-        queue.publish_to_dlq(&task).await.unwrap();
+        assert_eq!(queue.publish_to_dlq(&task).await.unwrap(), id as i64);
     }
     let error = merge().await.unwrap_err();
     assert_eq!(*error.kind(), ErrorKind::InvalidArgument);
     assert!(standby.read("two").await.is_some());
     assert_eq!(read().await, 2);
-    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), last);
 
     let other = SyncShardStatusTaskAttributes::default();
     let other = queued(Attributes::SyncShardStatusTaskAttributes(other));
     let id = queue.publish_to_dlq(&other).await.unwrap();
-    (queue.range_delete_messages_from_dlq(last, id - 1))
+    (queue.range_delete_messages_from_dlq(-1, id - 1))
         .await
         .unwrap();
     let error = merge().await.unwrap_err();

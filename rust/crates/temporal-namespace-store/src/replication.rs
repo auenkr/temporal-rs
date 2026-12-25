@@ -389,8 +389,8 @@ impl TaskExecutor {
 /// (`DLQMessageHandler.Merge`). Stops at the first error and then removes nothing. Returns the token
 /// of the next page.
 ///
-/// Go also moves the ack level to 0 if there is no task. That would hide the first task that
-/// arrives later, whose ID is 0, so an empty page changes nothing here.
+/// Go also advances the ack level. The IDs of an SQL queue start at 0 again when it is empty, so that
+/// would hide later tasks. Without it, the result is the same because the merged tasks are gone.
 pub async fn merge_dlq(
     executor: &TaskExecutor,
     queue: &NamespaceReplicationQueue,
@@ -417,9 +417,6 @@ pub async fn merge_dlq(
         .range_delete_messages_from_dlq(ack_level, merged)
         .await
         .inspect_err(|error| tracing::error!(%error, "Failed to delete merged namespace tasks."))?;
-    if let Err(error) = queue.update_dlq_ack_level(merged).await {
-        tracing::error!(%error, "Failed to update the ack level after merging namespace tasks.");
-    }
     Ok(token)
 }
 

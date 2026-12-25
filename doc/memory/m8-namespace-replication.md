@@ -46,8 +46,10 @@ No Actions runs yet.
   default) are not emitted; a warning is logged if one is enabled.
 - Operator repair and the CHASM transport of the Go executor are not ported.
 - `Stored` keeps unknown fields of a replaced config, which Go drops.
-- Merging an empty DLQ page changes nothing. Go moves the ack level to 0, which hides the first message that
-  arrives later (ID 0).
+- A DLQ merge deletes the merged messages but does not advance the DLQ ack level. SQL queues number messages from
+  `MAX(message_id) + 1`, so IDs start at 0 again once the DLQ is empty, and Go's ack level then hides new messages
+  from reads and merges. Read from the Go source and seen in a Rust test that copied Go. By the same source, a Go
+  purge without an end ID sets the ack level to the largest ID and hides all later messages.
 - Tasks fetched over gRPC lose fields that this version does not know, also in the DLQ.
 - A missing client for a remote cluster is logged; Go panics.
 - A failed queue cleanup is repeated; Go skips to the next watermark.

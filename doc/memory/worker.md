@@ -208,7 +208,8 @@ queue components can handle every registered task.
 batcher and the dummy workflow. The component for worker deployments is missing, and matching does
 not look at workflow types, so such a worker would fail deployment tasks. That is why the service
 starts only with the feature `worker-batch` and TEMPORAL_WORKER_BATCH_NAMESPACE, which must not be a
-system namespace. The regular server continues to reject worker startup. The feature needs no SDK Core.
+system namespace. TEMPORAL_WORKER_NAMESPACE_REPLICATION=true starts it for namespace replication instead or as
+well ([m8-namespace-replication.md](m8-namespace-replication.md)); all members of the Worker ring need that part. The regular server continues to reject worker startup. The feature needs no SDK Core.
 TEMPORAL_WORKER_BATCH_PAGE_SIZE=2 (default 1000) makes the cursor visible with 15 targets in the
 recovery eval. The CLI identity contains the PID of the actual Rust server.
 
