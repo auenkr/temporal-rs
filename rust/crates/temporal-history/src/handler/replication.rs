@@ -348,25 +348,42 @@ impl Sender {
         } else {
             // Go's branch-token fields are deprecated. Resolve the successor
             // by run ID even when the task originated on a Go shard owner.
-            let successor = self.shard.get_workflow_execution(WorkflowKeyRequest {
-                shard_id,
-                namespace_id: key.namespace_id.clone(),
-                workflow_id: key.workflow_id.clone(),
-                run_id: history.new_run_id.clone(),
-                archetype_id: workflow_archetype_id(),
-            }).await?.state;
-            let versions = successor.execution_info.version_histories.as_ref()
+            let successor = self
+                .shard
+                .get_workflow_execution(WorkflowKeyRequest {
+                    shard_id,
+                    namespace_id: key.namespace_id.clone(),
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: history.new_run_id.clone(),
+                    archetype_id: workflow_archetype_id(),
+                })
+                .await?
+                .state;
+            let versions = successor
+                .execution_info
+                .version_histories
+                .as_ref()
                 .ok_or_else(|| Error::internal("missing successor version histories"))?;
             let start = version_history::current(versions)?;
             if info.new_execution_run_id != history.new_run_id
-                || version_history::event_version(start, 1)? != history.version {
+                || version_history::event_version(start, 1)? != history.version
+            {
                 return Err(Error::unavailable("divergent replication successor"));
             }
-            let mut page = services.execution_manager.read_raw_history_branch(&ReadHistoryBranchRequest {
-                shard_id, branch_token: start.branch_token.to_vec(), min_event_id: 1,
-                max_event_id: 2, page_size: 1, next_page_token: Vec::new(),
-            }).await?;
-            let blob = page.history_event_blobs.pop()
+            let mut page = services
+                .execution_manager
+                .read_raw_history_branch(&ReadHistoryBranchRequest {
+                    shard_id,
+                    branch_token: start.branch_token.to_vec(),
+                    min_event_id: 1,
+                    max_event_id: 2,
+                    page_size: 1,
+                    next_page_token: Vec::new(),
+                })
+                .await?;
+            let blob = page
+                .history_event_blobs
+                .pop()
                 .ok_or_else(|| Error::unavailable("missing successor start batch"))?;
             Some(blob.into())
         };

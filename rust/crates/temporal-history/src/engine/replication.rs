@@ -1,7 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
 use super::*;
 use crate::history_builder::EventAttributes;
-use temporal_proto::temporal::api::history::v1::{WorkflowExecutionContinuedAsNewEventAttributes, WorkflowExecutionStartedEventAttributes};
 use crate::workflow::cache::Start;
 use crate::workflow::event_loader::is_not_found;
 use crate::workflow::mutable_state::{NewRun, Stored};
@@ -14,29 +13,43 @@ use temporal_persistence::types::CreateWorkflowMode;
 use temporal_persistence::version_history;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowExecutionContinuedAsNewEventAttributes, WorkflowExecutionStartedEventAttributes,
+};
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
 use temporal_proto::temporal::server::api::replication::v1::HistoryTaskAttributes;
 
 impl WorkflowApi {
-    pub async fn replicate_events_v2(&self, request: api::ReplicateEventsV2Request) -> Result<api::ReplicateEventsV2Response> {
-        let execution = request.workflow_execution.ok_or_else(|| Error::invalid_argument("missing workflow execution"))?;
+    pub async fn replicate_events_v2(
+        &self,
+        request: api::ReplicateEventsV2Request,
+    ) -> Result<api::ReplicateEventsV2Response> {
+        let execution = request
+            .workflow_execution
+            .ok_or_else(|| Error::invalid_argument("missing workflow execution"))?;
         let shard = self.shard()?;
         let services = shard.services();
         let ns = services.namespaces.by_id(&request.namespace_id).await?;
         if ns.active_cluster_name() == services.clusters.current_cluster_name() {
-            return Err(Error::unavailable("replication requires a passive namespace"));
+            return Err(Error::unavailable(
+                "replication requires a passive namespace",
+            ));
         }
-        self.apply_replication_history(ns.active_cluster_name(), HistoryTaskAttributes {
-            namespace_id: request.namespace_id,
-            workflow_id: execution.workflow_id,
-            run_id: execution.run_id,
-            version_history_items: request.version_history_items,
-            events: request.events,
-            new_run_events: request.new_run_events,
-            new_run_id: request.new_run_id,
-            base_execution_info: request.base_execution_info,
-            ..Default::default()
-        }).await?;
+        self.apply_replication_history(
+            ns.active_cluster_name(),
+            HistoryTaskAttributes {
+                namespace_id: request.namespace_id,
+                workflow_id: execution.workflow_id,
+                run_id: execution.run_id,
+                version_history_items: request.version_history_items,
+                events: request.events,
+                new_run_events: request.new_run_events,
+                new_run_id: request.new_run_id,
+                base_execution_info: request.base_execution_info,
+                ..Default::default()
+            },
+        )
+        .await?;
         Ok(api::ReplicateEventsV2Response::default())
     }
 
@@ -109,18 +122,28 @@ impl WorkflowApi {
         let successor = if last.event_type() == EventType::WorkflowExecutionContinuedAsNew {
             let close = WorkflowExecutionContinuedAsNewEventAttributes::of(last)?;
             let run_id = close.new_execution_run_id.clone();
-            if uuid::Uuid::parse_str(&run_id).is_err() || run_id == key.run_id
-                || (!task.new_run_id.is_empty() && task.new_run_id != run_id) {
+            if uuid::Uuid::parse_str(&run_id).is_err()
+                || run_id == key.run_id
+                || (!task.new_run_id.is_empty() && task.new_run_id != run_id)
+            {
                 return Err(Error::invalid_argument("invalid continuation run ID"));
             }
-            let blob = task.new_run_events.ok_or_else(|| Error::invalid_argument("missing continuation start"))?;
+            let blob = task
+                .new_run_events
+                .ok_or_else(|| Error::invalid_argument("missing continuation start"))?;
             let history = deserialize_stored_events(&blob.try_into()?)?;
-            let first = history.first().ok_or_else(|| Error::invalid_argument("empty continuation start"))?;
+            let first = history
+                .first()
+                .ok_or_else(|| Error::invalid_argument("empty continuation start"))?;
             let start = WorkflowExecutionStartedEventAttributes::of(first)?;
             if first.event_type() != EventType::WorkflowExecutionStarted
                 || start.continued_execution_run_id != key.run_id
                 || start.original_execution_run_id != run_id
-                || history.iter().enumerate().any(|(i,e)| e.event_id != i as i64 + 1 || e.version != version) {
+                || history
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| e.event_id != i as i64 + 1 || e.version != version)
+            {
                 return Err(Error::invalid_argument("invalid continuation start batch"));
             }
             NewRun { run_id, history }
@@ -142,7 +165,8 @@ impl WorkflowApi {
                 let next = state.next_event_id();
                 if let Some(event) = successor.history.first() {
                     let start = WorkflowExecutionStartedEventAttributes::of(event)?;
-                    if start.first_execution_run_id != state.execution_info().first_execution_run_id {
+                    if start.first_execution_run_id != state.execution_info().first_execution_run_id
+                    {
                         return Err(Error::invalid_argument("continuation chain mismatch"));
                     }
                     if first.event_id < next && state.event_version(first.event_id)? != version {
@@ -172,7 +196,9 @@ impl WorkflowApi {
                 if batches.is_empty() {
                     // The original atomic write installed both runs. Never move
                     // current back to this successor on a delayed redelivery.
-                    if !successor.history.is_empty() && state.execution_info().new_execution_run_id != successor.run_id {
+                    if !successor.history.is_empty()
+                        && state.execution_info().new_execution_run_id != successor.run_id
+                    {
                         return Err(Error::invalid_argument("conflicting continuation replay"));
                     }
                     return lease.release();
@@ -214,11 +240,7 @@ impl WorkflowApi {
             Err(error) => return Err(error),
         };
         let state = lease.state().expect("installed");
-        let next = state.apply_events(
-            &uuid::Uuid::new_v4().to_string(),
-            batches,
-            successor,
-        )?;
+        let next = state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, successor)?;
         let write = match next {
             Some(next) => Write::ContinueAsNew(Box::new(next)),
             None => write,

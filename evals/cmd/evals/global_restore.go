@@ -494,10 +494,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
-                terminate := takeover
-                if os.Getenv("HISTORY_CONTINUE") == "true" {
-                    terminate = &commonpb.WorkflowExecution{WorkflowId: takeover.WorkflowId}
-                }
+				terminate := takeover
+				if os.Getenv("HISTORY_CONTINUE") == "true" {
+					terminate = &commonpb.WorkflowExecution{WorkflowId: takeover.WorkflowId}
+				}
 				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
 					Namespace: name, WorkflowExecution: terminate, Reason: "replication takeover",
 				}); err != nil {
@@ -548,11 +548,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}); err != nil {
 				return err
 			}
-            if os.Getenv("HISTORY_CONTINUE") == "true" {
-                next,err:=continueReplica(ctx,target,replica,request,takeover,version)
-                if err!=nil{return fmt.Errorf("continue replicated run: %w",err)}
-                takeover=next
-            }
+			if os.Getenv("HISTORY_CONTINUE") == "true" {
+				next, err := continueReplica(ctx, target, replica, request, takeover, version)
+				if err != nil {
+					return fmt.Errorf("continue replicated run: %w", err)
+				}
+				takeover = next
+			}
 		}
 	}
 	if fork != nil {
