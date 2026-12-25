@@ -22,6 +22,9 @@ use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1 as conc
 use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::{
     ConcurrencyService, ConcurrencyServiceServer,
 };
+use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
+    self as scheduler, scheduler_service_server::{SchedulerService, SchedulerServiceServer},
+};
 use temporal_rpc::client::{Connection, Options, Target};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -167,6 +170,7 @@ impl Server {
         });
         let serve = tonic::transport::Server::builder()
             .add_service(HistoryServiceServer::new(Service(server.clone())))
+            .add_service(SchedulerServiceServer::new(Service(server.clone())))
             .add_service(ConcurrencyServiceServer::new(Service(server.clone())))
             .add_service(MatchingServiceServer::new(Service(server.clone())))
             .serve_with_incoming(temporal_rpc::server::incoming(listener, None));
@@ -280,6 +284,20 @@ impl HistoryService for Service {
             Ok(message.map(|_| (Default::default(), requests)))
         });
         Ok(Response::new(Box::pin(echo)))
+    }
+}
+
+#[tonic::async_trait]
+impl SchedulerService for Service {
+    async fn create_from_migration_state(
+        &self,
+        request: Request<scheduler::CreateFromMigrationStateRequest>,
+    ) -> Result<Response<scheduler::CreateFromMigrationStateResponse>, Status> {
+        let id = request.get_ref().state.as_ref()
+            .and_then(|state| state.scheduler_state.as_ref())
+            .ok_or_else(|| Status::invalid_argument("missing scheduler state"))?
+            .schedule_id.clone();
+        self.respond("CreateFromMigrationState", &request, id, Default::default())
     }
 }
 

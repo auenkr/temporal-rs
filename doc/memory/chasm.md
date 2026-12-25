@@ -332,9 +332,8 @@ successful sibling, transfers the retry to Go and reloads both outcomes.
 
 History owns HTTP invocation and backoff. These callbacks require no
 temporal-worker registration. The scheduler MigrateScheduleToChasm
-activity has a separate MigrationTarget dependency. The worker still
-registers it with no target. Keep shared polling guarded until the scheduler
-client and service are available. HSM fallback when CHASM callbacks are
+activity uses the scheduler service on History through HistoryMigrationTarget.
+Shared polling stays guarded while other worker registrations are incomplete. HSM fallback when CHASM callbacks are
 disabled, NexusHandler registration, subsequent attachment, update
 callbacks and non-successful workflow closes still need coverage.
 
@@ -489,3 +488,27 @@ The live case exercises a single external callback per operation.
 Handler callbacks, concurrent sibling delivery and recovery while a
 request is in flight still need separate comparisons. Running operation
 timeouts are outside the closed-root callback timer path.
+
+## V1 scheduler handoff into CHASM
+
+The scheduler service runs on History. The generated client in temporal-client
+already routes CreateFromMigrationState by the namespace ID and
+state.scheduler_state.schedule_id. Use the registered namespace to check
+the migration before dispatch. The live rollout switch must still allow it.
+Backfills defer migration, and the running workflow gate applies to automatic
+selection. The local activity and SDK activity share those checks and
+service error handling. AlreadyExists means the previous write won. An
+Unavailable sentinel keeps the workflow alive to retry on a later wake-up.
+
+The isolated takeover test starts a paused V1 schedule on Go, sends
+migrate-to-chasm through the official Rust SDK connection, and switches
+the worker that records the local activity. It reads the state through
+the Go History scheduler service. A second V1 execution targets the same
+business ID with different notes to check that the first write survives.
+The direct Go test client must restore service errors from gRPC status so
+the production activity can distinguish AlreadyExists from Unavailable.
+
+Rust History still lacks SchedulerService and scheduler task execution.
+The live handoff uses Go History, with dedicated worker queues. It does
+not establish general shared polling, reverse migration or takeover with
+running workflows.

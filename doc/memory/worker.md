@@ -215,7 +215,8 @@ recovery eval. The CLI identity contains the PID of the actual Rust server.
 - `batcher.rs` has all operations of Go, including standalone activities, Nexus operations and admin
   batches. Admin batches run only in `temporal-system`, so the service does not reach them yet; only
   tests in the crate do.
-- A migration of a schedule to CHASM fails: nothing implements `MigrationTarget` in the server.
+- The namespace scheduler injects `HistoryMigrationTarget` using the existing History client.
+  Go History serves the scheduler RPC. Rust History still needs the scheduler service.
 - All workers of the process share one sticky cache, one spec builder and one limit for admin batches.
 - The limit for starts of a scheduler follows the dynamic configuration while the worker runs. It is
   the share of this host: rate * local / total.
@@ -249,7 +250,8 @@ history directly. It follows retry and continue-as-new runs, treats paused
 as running, and only fetches the close event after history reports closure.
 The close result allowance leaves 1024 bytes for the record. Start overrides
 the input namespace with the registered namespace. This is activity support
-only. The stateful scheduler workflow and CHASM migration remain separate.
+only. The SDK worker also registers MigrateScheduleToChasm. The stateful scheduler
+workflow runs on the server workflow runtime.
 
 ### Standalone target RPC comparison
 
@@ -344,7 +346,7 @@ Keep the production guard in place. In particular:
   fallback for unsupported tasks on the shared queue.
 - System namespace and dedicated workers still need scanner, replication,
   parent-close policy, migration, namespace deletion and restoration, DLQ,
-  CHASM schedule migration, callback and controller registrations. Verify
+  CHASM scheduler service support, callback and controller registrations. Verify
   rolling upgrades with default and dedicated activity queues.
 - General polling remains disabled. Full matrix runs use the Go worker.
   The isolated evals cover opt-in Rust service swaps and task queue handoffs.
