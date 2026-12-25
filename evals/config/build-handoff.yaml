@@ -1,0 +1,7 @@
+# Legacy compatibility APIs are enabled only for this isolated comparison.
+frontend.workerVersioningDataAPIs:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - value: 1
+matching.numTaskqueueWritePartitions:
+  - value: 1

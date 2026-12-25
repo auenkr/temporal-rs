@@ -426,3 +426,17 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	fmt.Printf("history takeover impl=%s pid=%d executable=%s\n", impl, pid, c.cfg.Binaries[impl])
 	return nil
 }
+
+// SwapMatching reuses the queue storage and checks the new process before any poll.
+func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
+ previous := c.PIDs()["matching"]
+ if err := c.StopService("matching"); err != nil { return err }
+ c.cfg.Impl["matching"] = impl
+ if err := c.StartService(ctx,"matching"); err != nil {return err}
+ pid:=c.PIDs()["matching"]
+ actual,err:=os.Stat(fmt.Sprintf("/proc/%d/exe",pid));if err!=nil{return err}
+ expected,err:=os.Stat(c.cfg.Binaries[impl]);if err!=nil{return err}
+ if pid==previous || !os.SameFile(actual,expected){return fmt.Errorf("unexpected matching replacement %d -> %d",previous,pid)}
+ fmt.Printf("matching takeover impl=%s pid=%d previous=%d\n",impl,pid,previous)
+ return nil
+}
