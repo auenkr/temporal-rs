@@ -29,3 +29,21 @@ recovering the earlier start. With a reader, require redelivery of the
 original task ID and protobuf equality of both complete histories. This
 comparison does not exercise administrative backfill, tiered priorities,
 state-based replication or a restarted receiver.
+
+## Live evidence
+
+Actions 51791041311 on db86d956 passed all four cases. Each wire baseline
+was 1048576. Both missing readers stayed absent across restart. Both warm
+readers stayed at 1048576. All four markers matched exactly at two events,
+with final wire and persisted exclusive cursors 2097160.
+
+| Sender | Reader | Job | Held task | Replay | Replica events | Marker task |
+| --- | --- | --- | --- | --- | --- | --- |
+| Go | absent | 160112339899 | 1048579 | none | missing | 2097156 |
+| Rust | absent | 160112339762 | 1048581 | none | missing | 2097157 |
+| Go | persisted | 160112340003 | 1048582 | 1048582 | 2 | 2097158 |
+| Rust | persisted | 160112340111 | 1048581 | 1048581 | 2 | 2097157 |
+
+The source retained both events in every case. A healthy later cursor does
+not prove that the receiver obtained the pending start before the first
+checkpoint. No runtime change is warranted by these results.
