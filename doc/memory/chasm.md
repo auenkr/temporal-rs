@@ -972,3 +972,13 @@ incorrectly required Attempt 1 even after Go took ownership. Check exact
 pending data on the Rust restarts. After Go recovery allow positive retry
 counts while still requiring the original request, workflow and run IDs,
 a start timestamp, callback attachment and exactly one execution.
+
+Actions 51808083483 passed the Rust recovery trial on e60f0c9f. Expanded
+run 51813742520 on 55f7b040 passed all eight service combinations. Four
+native Go controls and eight Rust-initiated schedules yielded 36 successful
+closure, restart and takeover checks. Four pending requests recovered under
+Rust and four under Go. Go recorded Attempt 2 twice and Attempt 1 twice.
+Each retained exactly one target execution and the original payload after
+conflicting duplicates. Default CI 51808161609 on 16e62f03 passed both jobs
+with 352 scenario pass lines. Later changes affect the focused Go harness
+and documentation only.
