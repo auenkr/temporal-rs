@@ -31,7 +31,19 @@ type Result struct {
 	Scenarios []Scenario `json:"scenarios"`
 }
 
+type VisibilityProbe struct {
+ Pattern string `json:"pattern"`
+ Outcomes string `json:"outcomes"`
+ ElapsedUS int64 `json:"elapsed_us"`
+}
+
 type VisibilityTiming struct {
+ ListCalls int `json:"list_calls"`
+ ListThrottles int `json:"list_throttles"`
+ CountCalls int `json:"count_calls"`
+ CountThrottles int `json:"count_throttles"`
+ Polls int `json:"polls"`
+ Probes []VisibilityProbe `json:"probes"`
 	SleepUS   int64 `json:"sleep_us"`
 	RPCUS     int64 `json:"rpc_us"`
 	Calls     int   `json:"calls"`

@@ -27,6 +27,19 @@ struct Visibility {
     rpc_us: u64,
     calls: usize,
     throttles: usize,
+    list_calls: usize,
+    list_throttles: usize,
+    count_calls: usize,
+    count_throttles: usize,
+    polls: usize,
+    probes: Vec<Probe>,
+}
+
+#[derive(Default, Serialize)]
+struct Probe {
+    pattern: String,
+    outcomes: String,
+    elapsed_us: u64,
 }
 
 #[derive(Default, Serialize)]
@@ -127,11 +140,49 @@ pub(super) async fn run(endpoint: Url, namespace: String) -> Result<()> {
                 .push(start.elapsed().as_micros() as u64);
         }
     }
+    // Run only after all timed scenarios so the probe cannot change their quotas.
+    driver.probe_visibility().await?;
     println!("{}", serde_json::to_string(&driver.evidence)?);
     Ok(())
 }
 
 impl Driver {
+    async fn probe_visibility(&mut self) -> Result<()> {
+        let mut service = self.client.connection().workflow_service();
+        let query = format!("WorkflowId = 'probe-{}'", Uuid::new_v4());
+        // Reverse order to distinguish method priority from token consumption order.
+        for (pattern, count_first, spacing) in [("list_first", false, 0), ("count_first", true, 0), ("paced", false, 125)] {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut outcomes = String::new();
+            let start = Instant::now();
+            for i in 0..20 {
+                if i > 0 && spacing > 0 {
+                    tokio::time::sleep(Duration::from_millis(spacing)).await;
+                }
+                let list = (i % 2 == 0) != count_first;
+                let response = if list {
+                    service.list_workflow_executions(api::ListWorkflowExecutionsRequest {
+                        namespace: self.namespace.clone(), query: query.clone(), page_size: 2,
+                        ..Default::default()
+                    }.into_request()).await.map(|r| r.into_inner().executions.is_empty())
+                } else {
+                    service.count_workflow_executions(api::CountWorkflowExecutionsRequest {
+                        namespace: self.namespace.clone(), query: query.clone(),
+                    }.into_request()).await.map(|r| r.into_inner().count == 0)
+                };
+                let letter = if list { 'L' } else { 'C' };
+                outcomes.push(match response {
+                    Ok(true) => letter,
+                    Ok(false) => anyhow::bail!("unexpected probe workflow"),
+                    Err(status) if status.code() == tonic::Code::ResourceExhausted => letter.to_ascii_lowercase(),
+                    Err(status) => return Err(status.into()),
+                });
+            }
+            self.evidence.visibility.probes.push(Probe { pattern: pattern.to_string(), outcomes, elapsed_us: start.elapsed().as_micros() as u64 });
+        }
+        Ok(())
+    }
+
     async fn scenario(&mut self, name: &str) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let options =
@@ -207,6 +258,7 @@ impl Driver {
                     loop {
                         // Visibility is eventually consistent and list/count share a quota.
                         // Retry only these reads, never the three workflow starts.
+                        self.evidence.visibility.polls += 1;
                         match self.visible(&prefix, &expected).await {
                             Ok(true) => return Ok(()),
                             Ok(false) => {}
@@ -270,6 +322,8 @@ impl Driver {
                 .await;
             self.evidence.visibility.rpc_us += start.elapsed().as_micros() as u64;
             self.evidence.visibility.calls += 1;
+self.evidence.visibility.list_calls += 1;
+if page.as_ref().is_err_and(|s| s.code() == tonic::Code::ResourceExhausted) { self.evidence.visibility.list_throttles += 1; }
             let page = page?.into_inner();
             ensure!(
                 page.executions.len() <= 2,
@@ -303,6 +357,8 @@ impl Driver {
             .await;
         self.evidence.visibility.rpc_us += start.elapsed().as_micros() as u64;
         self.evidence.visibility.calls += 1;
+self.evidence.visibility.count_calls += 1;
+if counted.as_ref().is_err_and(|s| s.code() == tonic::Code::ResourceExhausted) { self.evidence.visibility.count_throttles += 1; }
         let counted = counted?.into_inner();
         Ok(&seen == expected && counted.count == 3)
     }
