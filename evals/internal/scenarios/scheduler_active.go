@@ -26,7 +26,7 @@ func SchedulerActive(original string) Scenario {
 
 // The persisted schedule stays paused. Only its isolated snapshot advances,
 // so a production poller can never race this test's deliberately lost reply.
-func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, transport string, acknowledged **schedulespb.BufferedStart) error {
+func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, transport string) error {
 	id, ns := seed.State.SchedulerState.ScheduleId, seed.NamespaceId
 	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
@@ -66,11 +66,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	}
 	var first *workflowservice.StartWorkflowExecutionRequest
 	var rid string
-	lastOwner := cluster.Go
-	if acknowledged != nil {
-		lastOwner = original
-	}
-	for phase, owner := range []string{original, original, lastOwner} {
+	for phase, owner := range []string{original, original, cluster.Go} {
 		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
 			target := id + "-target-" + at.Format(time.RFC3339)
 			// Frontend can still have a disconnected History channel after
@@ -211,10 +207,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 		return err
 	}
-	if acknowledged != nil {
-		*acknowledged = starts[0]
-	}
-	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
+	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and Go takeover\n", transport, original, rid)
 	return nil
 }
 

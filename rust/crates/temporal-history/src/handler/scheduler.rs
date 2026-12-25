@@ -48,11 +48,6 @@ impl SchedulerService for HistoryHandler {
         &self,
         request: Request<CreateFromMigrationStateRequest>,
     ) -> Result<Response<CreateFromMigrationStateResponse>, Status> {
-        #[cfg(feature = "eval-scheduler-chain")]
-        let import = request
-            .metadata()
-            .get("x-evals-scheduler-run")
-            .map(|v| v.to_str().unwrap_or_default().to_owned());
         let req = request.into_inner();
         let migration = req
             .state
@@ -67,14 +62,12 @@ impl SchedulerService for HistoryHandler {
                 "migration namespace ID does not match execution namespace ID",
             ));
         }
-        let op = Operation::Migrate(migration);
-        #[cfg(feature = "eval-scheduler-chain")]
-        let op = match import.as_deref() {
-            Some(run) => Operation::Import(run, migration),
-            None => op,
-        };
-        self.scheduler_reservation(&req.namespace_id, &state.schedule_id, op)
-            .await?;
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &state.schedule_id,
+            Operation::Migrate(migration),
+        )
+        .await?;
         Ok(Response::new(CreateFromMigrationStateResponse {}))
     }
 

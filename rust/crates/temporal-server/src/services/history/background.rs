@@ -163,6 +163,8 @@ impl Background {
                     dispatch::activity_task(api, self.matching.as_ref(), request).await?;
                 }
             }
+            #[cfg(feature="eval-scheduler-chain")]
+            TaskKind::Chasm(c) if c.category == Category::OUTBOUND && c.destination == "http://127.0.0.1:7233" && c.info.path == ["Invoker"] => api.process_scheduler_outbound(task).await?,
             TaskKind::Chasm(chasm) if chasm.category == Category::OUTBOUND => {
                 self.deliver_callback(shard.as_ref(), api, task).await?;
             }

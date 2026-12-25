@@ -110,7 +110,7 @@ jobs:
         working-directory: rust
         run: |
           if [[ "$EVALS_SCENARIO" == scheduler_chain ]]; then
-            cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-chain
+            cargo build --release -p temporal-server --locked --features eval-scheduler-chain
           elif [[ "$EVALS_SCENARIO" == scheduler_delivery ]]; then
             cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-delivery
           elif [[ "$EVALS_SCENARIO" == scheduler_active ]]; then
@@ -119,7 +119,7 @@ jobs:
             cargo build --release -p temporal-server --locked
           fi
       - name: Build isolated scheduler invocation
-        if: inputs.scenario == 'scheduler_active' || inputs.scenario == 'scheduler_chain'
+        if: inputs.scenario == 'scheduler_active'
         working-directory: rust
         run: cargo build --release --locked -p temporal-chasm --features eval-scheduler-dispatch --example active_schedule
       - name: Build the official Rust SDK application

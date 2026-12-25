@@ -90,7 +90,7 @@ func schedulerScenario(original, name string) Scenario {
 				}); err != nil {
 					return err
 				}
-				if err := checkActive(ctx, env, original, run, req, transport, nil); err != nil {
+				if err := checkActive(ctx, env, original, run, req, transport); err != nil {
 					return fmt.Errorf("%s scheduler dispatch: %w", transport, err)
 				}
 			}

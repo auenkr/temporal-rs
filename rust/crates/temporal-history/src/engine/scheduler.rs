@@ -13,8 +13,6 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
-    #[cfg(feature = "eval-scheduler-chain")]
-    Import(&'a str, &'a SchedulerMigrationState),
     Describe,
 }
 
@@ -39,32 +37,6 @@ impl WorkflowApi {
                 ns.active_cluster_name(),
             )
             .into());
-        }
-        #[cfg(feature = "eval-scheduler-chain")]
-        if let Operation::Import(run, input) = op {
-            if run.is_empty() || !ns.name().starts_with("evals-") {
-                return Err(Error::invalid_argument("isolated scheduler run required"));
-            }
-            let key = WorkflowKey::new(namespace, id, run);
-            let mut lease = self.any_run(&shard, &key, archetype()).await?;
-            let state = lease.state().expect("loaded scheduler");
-            super::child::require_active(state, shard.as_ref())?;
-            if !state.is_running() || state.scheduler_sentinel()? {
-                return Err(Error::not_found("scheduler not found"));
-            }
-            if !state.import_scheduler_start(input, &shard.services().metrics)? {
-                return lease.release();
-            }
-            return lease
-                .persist(
-                    shard.as_ref(),
-                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
-                    TransactionPolicy::Active,
-                    None,
-                    WriteEffects::default(),
-                )
-                .await?
-                .release();
         }
         let pointer = self
             .cache
@@ -140,8 +112,6 @@ impl WorkflowApi {
             Operation::Migrate(input) => {
                 state.migrate_paused_schedule(input, &shard.services().metrics)?
             }
-            #[cfg(feature = "eval-scheduler-chain")]
-            Operation::Import(..) => unreachable!(),
             Operation::Describe => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"
@@ -201,5 +171,35 @@ impl WorkflowApi {
             )
             .await?
             .release()
+    }
+}
+
+#[cfg(feature="eval-scheduler-chain")]
+impl WorkflowApi {
+    /// Run the SDK call outside the scheduler lease. Both reads validate the
+    /// logical task and rebuild the request from the exact persisted run.
+    pub async fn process_scheduler_outbound(&self,task:&Task)->Result<()> {
+        use temporal_chasm::scheduler::{dispatch,outbound::DESTINATION};
+        let crate::tasks::TaskKind::Chasm(c)=&task.kind else {return Err(Error::NotPorted("scheduler task"));};
+        if task.workflow_key.run_id.is_empty() || c.info.archetype_id!=archetype() {return Err(Error::invalid_argument("missing scheduler run"));}
+        let shard=self.shard()?;
+        let mut lease=self.any_run(&shard,&task.workflow_key,archetype()).await?;
+        let state=lease.state().expect("loaded scheduler");
+        super::child::require_active(state,shard.as_ref())?;
+        let pending=state.scheduler_request(c,&shard.services().metrics)?;
+        lease.release()?;
+        let Some(request)=pending else {return Ok(());};
+        let result=dispatch(DESTINATION,&request).await.map_err(|err|Error::unavailable(err.to_string()))?;
+        if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref()==Ok("1") {
+            eprintln!("scheduler dropped reply {} {} {}",result.request_id,result.workflow_id,result.run_id);
+            return Err(Error::unavailable("injected lost scheduler reply"));
+        }
+        let mut lease=self.any_run(&shard,&task.workflow_key,archetype()).await?;
+        let state=lease.state().expect("loaded scheduler");
+        super::child::require_active(state,shard.as_ref())?;
+        let Some(current)=state.scheduler_request(c,&shard.services().metrics)? else {return lease.release();};
+        if current!=request {return Err(Error::unavailable("scheduler request changed"));}
+        state.acknowledge_scheduler_start(result,&shard.services().metrics)?;
+        lease.persist(shard.as_ref(),Write::Update(UpdateWorkflowMode::UpdateCurrent),TransactionPolicy::Active,None,WriteEffects::default()).await?.release()
     }
 }

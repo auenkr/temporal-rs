@@ -149,44 +149,6 @@ pub fn record_successes(
     Ok(outcome)
 }
 
-/// Import a single isolated dispatcher acknowledgement into its paused root.
-#[cfg(feature = "eval-scheduler-chain")]
-pub fn import_start(
-    ctx: &mut MutableContext<'_>,
-    root: Handle<Scheduler>,
-    result: &BufferedStart,
-) -> Result<bool, ServiceError> {
-    let s = ctx.data(root)?;
-    let invalid = || ServiceError::failed_precondition("invalid isolated scheduler start");
-    if !s.namespace.starts_with("evals-")
-        || !s.schedule_id.starts_with("chain-")
-        || !result
-            .workflow_id
-            .starts_with(&format!("{}-target-", s.schedule_id))
-        || !result.request_id.starts_with("sched-auto-")
-        || !result.has_callback
-        || result.completed.is_some()
-        || result.manual
-        || result.attempt != 1
-        || result.overlap_policy != ScheduleOverlapPolicy::Skip as i32
-    {
-        return Err(invalid());
-    }
-    let empty = s.info.as_ref().is_some_and(|i| i.action_count == 0);
-    let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
-    match ctx.data(inv)?.buffered_starts.as_slice() {
-        [existing] if existing == result => return Ok(false),
-        [] if empty => (),
-        _ => return Err(invalid()),
-    }
-    let mut pending = result.clone();
-    pending.run_id.clear();
-    pending.start_time = None;
-    pending.has_callback = false;
-    ctx.data_mut(inv)?.buffered_starts.push(pending);
-    Ok(record_successes(ctx, root, std::slice::from_ref(result))?.started == 1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

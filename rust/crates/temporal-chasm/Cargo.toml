@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-eval-scheduler-chain = []
+eval-scheduler-chain = ["eval-scheduler-dispatch"]
 # Only the isolated active_schedule example dispatches starts.
 eval-scheduler-dispatch = ["dep:temporalio-client", "dep:temporalio-protos", "dep:tokio", "dep:tonic"]
 

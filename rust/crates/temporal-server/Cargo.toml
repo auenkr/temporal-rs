@@ -52,6 +52,7 @@ uuid = { version = "1", features = ["v4"] }
 prost = { workspace = true }
 
 [features]
+eval-scheduler-chain = ["temporal-history/eval-scheduler-chain"]
 # The worker service, as long as components are missing. See `doc/memory/worker.md`.
 worker-batch = []
 
