@@ -1324,7 +1324,9 @@ counts and Go namespace Workers. They compare both complete histories through
 local reads with redirection disabled, check the standby's branch ancestry and
 current run, and require stream acknowledgement before duplicate RPC delivery.
 Promotion terminates the reset run by workflow ID and checks the result by run
-ID. Run 51705359720 exercised completed and running bases in the Go control,
+ID. Require the termination to replicate back to the original owner before
+planned failback. The independent immediate-failback cases remain unchanged.
+Run 51705359720 exercised completed and running bases in the Go control,
 both Go-to-Rust directions, Rust-to-Go and Rust-to-Rust. The expanded probe
 also forks before workflow task start and checks that a later signal survives
 two duplicate deliveries of the initial reset suffix.

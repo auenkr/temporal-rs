@@ -536,6 +536,20 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 						return fmt.Errorf("wrong takeover prefix %v", event)
 					}
 				}
+				if strings.HasPrefix(successor, "reset-") {
+					if err := awaitRestore(local, "original owner observed termination of reset fork", func(ctx context.Context) error {
+						back, err := fullLocalHistory(ctx, previous.workflow, name, takeover)
+						if err != nil {
+							return err
+						}
+						if !proto.Equal(back, closed) {
+							return fmt.Errorf("reset termination differs after reverse replication: %v vs %v", back, closed)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
+				}
 				fmt.Printf("new owner terminated replicated run %s at version %d\n", takeover.RunId, version)
 			}
 		}
