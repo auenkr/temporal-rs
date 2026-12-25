@@ -1469,3 +1469,43 @@ Suppression CI 51740016367 passed all 154 Go/Rust comparisons and History
 51740146314 passed. The separate controller merge passed CI 51740578072
 with the same 154 comparisons, History 51740581906 and live 51740585875
 with all 28 jobs. Neither head includes the other follow-up.
+
+### Advancing a suppressed reset sibling
+
+The controller and suppression merge 2ec0b9dc passed CI 51746627099,
+History 51746630931 and all 28 live jobs 51746634405. It deliberately
+rejects advancing a suppressed reset with Unimplemented. The following
+experiments are separate eval-only branches.
+
+Go NDC transaction_manager_existing_workflow.go compares the updated run
+against current after applying the incoming batch. In 51754607438 job
+159995216813, three different suppressed reset runs received event 6
+(workflow task started) at the same version with a task ID one below,
+equal to, or one above the incumbent clock. The first two persisted the
+event but stayed Zombie. Only the third replaced current, reviving the
+winner and parking the old current as Zombie without truncation. Each
+event was sent twice. Check the exact histories, state and empty-run lookup
+after both requests. A Rust guard result means no change on either run.
+It is not parity with Go's successful advancement.
+
+A signal is a different comparison. In 51747043292 on 6a81c19f, the older
+sibling signal required reapplication on the active cluster during a
+bypass-current update (Go workflow/context.go ReapplyEvents). The synthetic
+workflow existed only on standby. The Go control returned NotFound
+(159971041845) and the Rust source returned Unimplemented (159971041861).
+Use a real active target for the separate signal test. Do not acknowledge
+unsupported signals or infer promotion semantics from those errors.
+
+The task-start comparison on 49a29089 passed all three clock assertions in
+159980028942 before the subsequent live reverse check stalled with
+"resend outside requested history gap". A synthetic standby-only open task
+can time out after promotion and request history the original cluster never
+had. Close that artificial winner before failover, retaining the full
+reverse replication assertion for the live workflow. Cross-version resend
+remains unsupported. This is a fixture isolation measure, not evidence of
+cross-version support or a proven cause of every reverse stream delay.
+
+The isolated rerun 51754607438 on 64cad451 passed 28/28, including the
+Go standby with Rust source (159995216917) and the Rust standby with Go
+source (159995216735). The latter requires the specific guarded error and
+unchanged state and histories on each delivery. M6 owns active reapplication.
