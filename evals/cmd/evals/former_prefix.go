@@ -103,7 +103,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	}
 	divergent := os.Getenv("DIVERGENT_RESET") == "true"
 	var winner *commonpb.WorkflowExecution
-	var prefix, committed, beforeDisconnect *historypb.History
+	var prefix, committed, beforeDisconnect, partial *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		if winner != nil && run.RunId == winner.RunId {
@@ -119,6 +119,9 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				if event.EventId != int64(i+6) || event.Version != 11 || !proto.Equal(event.GetWorkflowExecutionSignaledEventAttributes(), committed.Events[4+2*i].GetWorkflowExecutionSignaledEventAttributes()) {
 					return fmt.Errorf("wrong reapplied signal %v", event)
 				}
+			}
+			if partial != nil && !proto.Equal(partial, &historypb.History{Events: h.Events[:6]}) {
+				return fmt.Errorf("partial commit changed on replay %v", h)
 			}
 			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, h) {
 				return fmt.Errorf("winning history changed after replay %v", h)
@@ -234,6 +237,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	if err := switchOwner(b, a, 11); err != nil {
 		return err
 	}
+	cut := os.Getenv("RESET_CUT") == "true"
+	baseID := first.RunId
 	if divergent {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		reset, err := a.workflow.ResetWorkflowExecution(local, &wf.ResetWorkflowExecutionRequest{Namespace: name, WorkflowExecution: first, WorkflowTaskFinishEventId: 4, RequestId: uuid.NewString(), Reason: "divergent reset"})
@@ -256,9 +261,19 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	if n < 0 || n > r.firstID.Load() || r.cursor.Load() > r.firstID.Load() {
 		return fmt.Errorf("unsafe pre-release cursor")
 	}
+	if cut {
+		if err := installResetCut(ctx, a, baseID); err != nil {
+			return err
+		}
+	}
 	close(r.release)
 	if r.disconnect != nil {
-		if err := awaitRestore(ctx, "committed before disconnect", func(ctx context.Context) error {
+		if cut {
+			partial, err = interruptReset(ctx, a, r, baseID, winner.RunId, prefix, committed, cursor)
+			if err != nil {
+				return err
+			}
+		} else if err := awaitRestore(ctx, "committed before disconnect", func(ctx context.Context) error {
 			if err := exact(ctx, first, count); err != nil {
 				return err
 			}
@@ -271,8 +286,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}); err != nil {
 			return err
 		}
-		cold := os.Getenv("STREAM_COMMIT") == "cold"
-		if cold {
+		cold := cut || os.Getenv("STREAM_COMMIT") == "cold"
+		if cold && !cut {
 			if err := stopRestoreServer(a.peers[0]); err != nil {
 				return err
 			}
@@ -282,7 +297,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		r.blockAck.Store(false)
 		if cold {
 			binary := os.Getenv("GO_SERVER")
-			if mode := os.Getenv("RESTORE_RUST_PEERS"); mode == "sender" || mode == "sender-rust" {
+			mode := os.Getenv("RESTORE_RUST_PEERS")
+			if (mode == "sender" || mode == "sender-rust") != (os.Getenv("STREAM_COMMIT") == "takeover") {
 				binary = os.Getenv("RUST_SERVER")
 			}
 			restarted, err := a.launch(ctx, binary, "receiver-after-commit", "history")
@@ -290,7 +306,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 				return err
 			}
 			a.peers[0] = restarted
-			fmt.Printf("receiver restarted pid=%d\n", restarted.Process.Pid)
+			fmt.Printf("receiver restarted pid=%d binary=%s\n", restarted.Process.Pid, binary)
 		}
 	}
 	return awaitRestore(ctx, "both histories and marker checkpoint", func(ctx context.Context) error {
