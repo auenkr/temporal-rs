@@ -35,9 +35,16 @@ const noAck = int64(-1)
 const purgedAck = int64(1<<63 - 1)
 
 func (c *workerCluster) sql(ctx context.Context, query string) (string, error) {
-	cmd := exec.CommandContext(ctx, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"),
-		"-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", "global_"+c.name, "-c", query)
-	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	var cmd *exec.Cmd
+	if c.mysqlFixture {
+		cmd = exec.CommandContext(ctx, "mysql", "--no-defaults", "--protocol=TCP", "-h", "127.0.0.1", "-P", "33306", "-u", os.Getenv("SQL_USER"),
+			"--batch", "--raw", "--skip-column-names", "global_"+c.name, "-e", query)
+		cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	} else {
+		cmd = exec.CommandContext(ctx, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"),
+			"-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", "global_"+c.name, "-c", query)
+		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	}
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -47,6 +54,9 @@ func (c *workerCluster) sql(ctx context.Context, query string) (string, error) {
 }
 
 func (c *workerCluster) saveAcks(ctx context.Context, queue string) (string, error) {
+	if c.mysqlFixture {
+		return c.sql(ctx, "SELECT HEX(data) FROM queue_metadata WHERE queue_type = "+queue)
+	}
 	return c.sql(ctx, "SELECT encode(data, 'hex') FROM queue_metadata WHERE queue_type = "+queue)
 }
 
@@ -56,17 +66,25 @@ func (c *workerCluster) restoreAcks(ctx context.Context, queue, saved string) er
 	if queue == deadQueue {
 		version = "0"
 	}
-	_, err := c.sql(ctx, "UPDATE queue_metadata SET data = decode('"+saved+"', 'hex'), version = "+version+" WHERE queue_type = "+queue)
+	value := "decode('" + saved + "', 'hex')"
+	if c.mysqlFixture {
+		value = "UNHEX('" + saved + "')"
+	}
+	_, err := c.sql(ctx, "UPDATE queue_metadata SET data = "+value+", version = "+version+" WHERE queue_type = "+queue)
 	return err
 }
 
 // stored returns the IDs and the ack level of the DLQ in the database.
 func (c *workerCluster) stored(ctx context.Context) (string, int64, error) {
-	ids, err := c.sql(ctx, "SELECT coalesce(string_agg(message_id::text, ',' ORDER BY message_id), '') FROM queue WHERE queue_type = "+deadQueue)
+	aggregate, payload := "string_agg(message_id::text, ',' ORDER BY message_id)", "convert_from(data, 'UTF8')"
+	if c.mysqlFixture {
+		aggregate, payload = "GROUP_CONCAT(message_id ORDER BY message_id)", "CONVERT(data USING utf8mb4)"
+	}
+	ids, err := c.sql(ctx, "SELECT coalesce("+aggregate+", '') FROM queue WHERE queue_type = "+deadQueue)
 	if err != nil {
 		return "", 0, err
 	}
-	data, err := c.sql(ctx, "SELECT convert_from(data, 'UTF8') FROM queue_metadata WHERE queue_type = "+deadQueue)
+	data, err := c.sql(ctx, "SELECT "+payload+" FROM queue_metadata WHERE queue_type = "+deadQueue)
 	if err != nil {
 		return "", 0, err
 	}
@@ -235,9 +253,6 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	}
 
 	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" {
-		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || p.standby.name != "standby" {
-			return errors.New("bounded DLQ probe requires the disposable Actions PostgreSQL fixture")
-		}
 		for _, operation := range []string{"purge", "merge"} {
 			for _, version := range []string{"RUST", "GO"} {
 				if err := p.boundedRefill(ctx, operation, version, original[1].SourceTaskId, unacked); err != nil {
@@ -368,7 +383,11 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 			return err
 		}
 	}
-	const retained = "SELECT message_encoding || ':' || encode(message_payload, 'hex') FROM queue WHERE queue_type = -1 AND message_id = 2"
+	payload := "encode(message_payload, 'hex')"
+	if p.standby.mysqlFixture {
+		payload = "HEX(message_payload)"
+	}
+	retained := "SELECT concat(message_encoding, ':', " + payload + ") FROM queue WHERE queue_type = -1 AND message_id = 2"
 	before, err := p.standby.sql(ctx, retained)
 	if err != nil || before == "" {
 		return fmt.Errorf("missing replacement before request: %v", err)
@@ -417,5 +436,45 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, names[2]), p.expect(ctx, label+" drained", "", ack)); err != nil {
 		return err
 	}
-	return p.standby.restoreAcks(ctx, deadQueue, unacked)
+	return p.restartRefill(ctx, label, version, ack, unacked)
+}
+
+// Keep the persisted ack across both process boundaries. A second collision
+// proves the restarted Worker actually consumed a new source task.
+func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous string, ack int64, unacked string) error {
+	next := map[string]string{"GO": "RUST", "RUST": "GO"}[previous]
+	var names []string
+	for i, phase := range []string{"replacement", "restart"} {
+		step := label + "-" + next + "-" + phase
+		if err := p.worker(ctx, next, step); err != nil {
+			return err
+		}
+		name, _, err := p.collide(ctx)
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+		visible := names
+		if ack >= 1 {
+			visible = nil
+		}
+		if err := p.expect(ctx, step, []string{"0", "0,1"}[i], ack, visible...); err != nil {
+			return err
+		}
+	}
+	if err := p.free(ctx, names...); err != nil {
+		return err
+	}
+	if ack >= 1 {
+		if err := errors.Join(p.merge(ctx, next), p.missing(ctx, names[0]), p.missing(ctx, names[1]), p.expect(ctx, label+" still hidden", "0,1", ack)); err != nil {
+			return err
+		}
+	}
+	if err := p.standby.restoreAcks(ctx, deadQueue, unacked); err != nil {
+		return err
+	}
+	if err := p.expect(ctx, label+" recoverable", "0,1", noAck, names...); err != nil {
+		return err
+	}
+	return errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, names...), p.expect(ctx, label+" recovered", "", noAck))
 }

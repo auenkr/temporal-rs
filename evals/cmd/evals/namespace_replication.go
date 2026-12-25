@@ -37,7 +37,7 @@ type workerCluster struct {
 }
 
 func startWorkerCluster(ctx context.Context, name string, offset int) (*workerCluster, error) {
-	c := &workerCluster{restoreCluster: &restoreCluster{name: name}}
+	c := &workerCluster{restoreCluster: &restoreCluster{name: name, mysqlFixture: os.Getenv("SQL_PLUGIN") == "mysql8"}}
 	if err := c.start(ctx, offset); err != nil {
 		return c, err
 	}
@@ -305,6 +305,12 @@ func (p replicationPair) stage(ctx context.Context, label, binary string, letter
 }
 
 func namespaceReplication() (err error) {
+	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" || os.Getenv("SQL_PLUGIN") == "mysql8" {
+		port := map[string]string{"mysql8": "33306", "postgres12": "5432"}[os.Getenv("SQL_PLUGIN")]
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("NAMESPACE_DLQ_DISPOSABLE") != "1" || os.Getenv("SQL_HOST") != "127.0.0.1" || port == "" || os.Getenv("SQL_PORT") != port {
+			return errors.New("DLQ probe requires the disposable Actions SQL fixture")
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	if err := os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0755); err != nil {
