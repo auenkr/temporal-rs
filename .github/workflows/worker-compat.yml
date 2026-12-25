@@ -55,6 +55,7 @@ jobs:
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
+      DLQ_WORKER: ${{ github.workspace }}/rust/target/debug/examples/dlq
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -68,7 +69,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close --example dlq
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -97,6 +98,19 @@ jobs:
           go test -mod=mod -overlay "$RUNNER_TEMP/parent-close.json" -v -count=1 -run '^TestParentCloseHandoff$' ./cmd/evals | tee "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/go-to-rust' "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
+      - name: Purge and merge dead letter queues with Go and Rust workers that replace each other
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
+          for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go; do
+            grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
+          done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:

@@ -5,6 +5,7 @@ mod batch;
 pub mod batcher;
 pub mod components;
 pub mod deployment;
+pub mod dlq;
 pub mod dummy;
 pub mod parent_close;
 pub mod per_namespace;
