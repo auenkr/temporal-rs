@@ -26,7 +26,9 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -646,4 +648,51 @@ func TestDLQTakeover(t *testing.T) {
 			}
 		})
 	}
+
+	// The activities of the workflow above do not send heartbeats, so that History has to tell the worker
+	// about the cancellation. Here the workflow waits for the activity to notice.
+	t.Run("cancel-command", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		const queue = "cancel-command"
+		started := make(chan struct{}, 1)
+		w := worker.New(cli, queue, worker.Options{})
+		w.RegisterActivityWithOptions(func(ctx context.Context) error {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(30 * time.Second):
+				return temporal.NewNonRetryableApplicationError("the worker was not told", "NotTold", nil)
+			}
+		}, activity.RegisterOptions{Name: "wait"})
+		w.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+			activityCtx, cancel := workflow.WithCancel(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+				StartToCloseTimeout: time.Minute, WaitForCancellation: true,
+			}))
+			future := workflow.ExecuteActivity(activityCtx, "wait")
+			workflow.GetSignalChannel(ctx, "cancel").Receive(ctx, nil)
+			cancel()
+			err := future.Get(ctx, nil)
+			if temporal.IsCanceledError(err) {
+				return "canceled", nil
+			}
+			return fmt.Sprint(err), nil
+		}, workflow.RegisterOptions{Name: "cancel-command"})
+		must(t, w.Start())
+		defer w.Stop()
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue + "-" + uuid.NewString()[:8], TaskQueue: queue}, "cancel-command")
+		must(t, err)
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("the activity has not started")
+		}
+		must(t, cli.SignalWorkflow(ctx, run.GetID(), "", "cancel", nil))
+		var result string
+		must(t, run.Get(ctx, &result))
+		if result != "canceled" {
+			t.Errorf("the activity ended with %q", result)
+		}
+	})
 }

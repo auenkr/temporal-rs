@@ -72,6 +72,11 @@ Two branches. CI does not start by itself on either: use `gh workflow run lock.y
 - Go enqueues the shards of a batch in the random order of a map, Rust in the order of their numbers.
   Compare calls sorted, and inject errors into `AddTasks` only when a batch has one shard.
 
+- `TestDLQTakeover/cancel` found that Rust History refused to cancel a running activity whose worker has a
+  control queue, which every worker with the Go SDK 1.51 has: `Error::NotPorted`, and the workflow task
+  timed out until the activity ended. `engine/commands.rs` now collects the commands and adds them after
+  the last command and message, like Go. `TestDLQTakeover/cancel-command` checks that they arrive.
+
 ## Checks
 
 - Worker compatibility run 51707557790 (9ce2b186): passed, with all 14 comparisons and both takeovers

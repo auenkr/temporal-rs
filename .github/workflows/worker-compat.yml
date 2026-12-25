@@ -100,7 +100,7 @@ jobs:
           grep -F -- '--- PASS: TestDLQHistory (' "$RUNNER_TEMP/dlq-history.log"
           for history in go rust; do
             DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
-            for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go; do
+            for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go cancel-command; do
               grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
             done
             DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQJobs$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-jobs.log"

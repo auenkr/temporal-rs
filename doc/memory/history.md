@@ -892,7 +892,6 @@ the task times out, as in Go. Differences from Go, all intended to be closed lat
 - `retry_activity` writes the ActivityRetry timer, but `process_timer` still returns
   NotPorted for it and for activity timeouts. **A failed activity is not dispatched
   again until M2's timer queue handles them.**
-- Canceling an activity whose worker has a control queue is UNIMPLEMENTED.
 
 ### Starts on a workflow ID in use
 

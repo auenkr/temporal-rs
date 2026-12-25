@@ -9,7 +9,7 @@ use crate::workflow::event_loader::EventLoader;
 use crate::workflow::mutable_state::RetryOrCron;
 use crate::workflow::retry;
 use crate::workflow::update::{PROTOCOL_V1, Registry, StoredUpdates, WithEffects};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use temporal_common::backoff::cron;
 use temporal_common::enums::GoEnum;
 use temporal_common::error::ErrorKind;
@@ -35,6 +35,7 @@ use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionFailedEventAttributes, WorkflowExecutionStartedEventAttributes,
 };
 use temporal_proto::temporal::api::protocol::v1::Message;
+use temporal_proto::temporal::api::worker::v1::WorkerCommand;
 use temporal_validation::size;
 use uuid::Uuid;
 
@@ -267,6 +268,8 @@ pub(super) struct Commands<'a> {
     pub next: Option<Box<MutableState>>,
     /// Workflow IDs of the children that this workflow task starts.
     pub children: HashSet<String>,
+    /// Commands for the workers of canceled activities, by control queue.
+    pub worker_commands: BTreeMap<String, Vec<WorkerCommand>>,
 }
 
 impl Commands<'_> {
@@ -285,6 +288,8 @@ impl Commands<'_> {
         for message in std::mem::take(&mut self.messages) {
             self.process(&message).await?;
         }
+        self.state
+            .add_worker_commands(std::mem::take(&mut self.worker_commands));
         Ok(())
     }
 
@@ -399,6 +404,12 @@ impl Commands<'_> {
             ),
         )?;
         self.activity_canceled |= ended;
+        let activity = self.state.pending().activity(command.scheduled_event_id);
+        if let Some((queue, command)) =
+            activity.and_then(|ai| self.state.cancel_activity_command(ai))
+        {
+            self.worker_commands.entry(queue).or_default().push(command);
+        }
         Ok(event_id)
     }
 
