@@ -61,9 +61,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	early := strings.HasPrefix(id, "chain-reverse-early-") || strings.HasPrefix(id, "chain-early-")
-	fence:=strings.Contains(id,"-fence-")
-    held:=early || fence
-    pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
+	fence := strings.Contains(id, "-fence-")
+	held := early || fence
+	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
 	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
@@ -211,10 +211,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return err
 				}
 				if fence {
-                    if err:=rotateSchedulerShard(ctx,env,c,describe,ns,id,pending,rid,owner);err!=nil{return err}
-                }
-                if held {
-                    if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
+					if err := rotateSchedulerShard(ctx, env, c, describe, ns, id, pending, rid, owner); err != nil {
+						return err
+					}
+				}
+				if held {
+					if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
 						return err
 					}
 					return eventually(ctx, 35*time.Second, func() error {

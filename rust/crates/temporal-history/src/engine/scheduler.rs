@@ -215,7 +215,11 @@ impl WorkflowApi {
                 "scheduler held reply {} {} {}",
                 result.request_id, result.workflow_id, result.run_id
             );
-            eprintln!("scheduler held range {} {}",request.request_id,shard.range_id());
+            eprintln!(
+                "scheduler held range {} {}",
+                request.request_id,
+                shard.range_id()
+            );
             let path = std::path::Path::new(&path);
             tokio::time::timeout(std::time::Duration::from_secs(45), async {
                 while !path.exists() {

@@ -486,7 +486,7 @@ func (c *Cluster) ReleaseSchedulerReply() error {
 	return os.WriteFile(c.processes["history"].logPath+".release", nil, 0600)
 }
 
-func (c *Cluster) SchedulerHeldRange(request string,epoch int64)bool{
-    data,err:=os.ReadFile(c.processes["history"].logPath)
-    return err==nil && strings.Contains(string(data),fmt.Sprintf("scheduler held range %s %d\n",request,epoch))
+func (c *Cluster) SchedulerHeldRange(request string, epoch int64) bool {
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	return err == nil && strings.Contains(string(data), fmt.Sprintf("scheduler held range %s %d\n", request, epoch))
 }
