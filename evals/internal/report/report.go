@@ -17,7 +17,7 @@ const (
 )
 
 type Result struct {
-    Driver *ApplicationDriver `json:"application_driver,omitempty"`
+	Driver        *ApplicationDriver `json:"application_driver,omitempty"`
 	Application   *ApplicationWorker `json:"application_worker,omitempty"`
 	SchemaVersion int                `json:"schema_version"`
 	Label         string             `json:"label"`
@@ -32,11 +32,11 @@ type Result struct {
 }
 
 type ApplicationDriver struct {
-    PID int `json:"pid"`
-    Executable string `json:"executable"`
-    Identity string `json:"identity"`
-    Runs int `json:"runs"`
-    Signals int `json:"signals"`
+	PID        int    `json:"pid"`
+	Executable string `json:"executable"`
+	Identity   string `json:"identity"`
+	Runs       int    `json:"runs"`
+	Signals    int    `json:"signals"`
 }
 
 type ApplicationWorker struct {

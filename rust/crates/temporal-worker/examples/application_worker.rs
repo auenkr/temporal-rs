@@ -83,7 +83,9 @@ async fn main() -> Result<()> {
         "expected an isolated eval namespace"
     );
     let endpoint = Url::parse(&env::var("TEMPORAL_ADDRESS")?)?;
-    if env::args().nth(1).as_deref()==Some("--driver"){return driver::run(endpoint,namespace).await;}
+    if env::args().nth(1).as_deref() == Some("--driver") {
+        return driver::run(endpoint, namespace).await;
+    }
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let identity = format!("rust-sdk-{}@{namespace}", process::id());
     let connection =
