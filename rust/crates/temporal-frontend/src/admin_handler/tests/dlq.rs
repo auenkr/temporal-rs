@@ -2,8 +2,7 @@ use prost::Message;
 use temporal_common::{payload, primitives::SYSTEM_LOCAL_NAMESPACE};
 use temporal_proto::temporal::{
     api::{
-        common::v1::Payloads,
-        enums::v1::WorkflowExecutionStatus,
+        common::v1::Payloads, enums::v1::WorkflowExecutionStatus,
         errordetails::v1::WorkflowExecutionAlreadyStartedFailure,
         workflow::v1::WorkflowExecutionInfo,
     },

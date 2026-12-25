@@ -53,9 +53,8 @@ fn check_key(key: Option<HistoryDlqKey>) -> Result<HistoryDlqKey, ServiceError> 
 
 /// Go panics without it. A default would be the first message.
 fn last_message(metadata: Option<HistoryDlqTaskMetadata>) -> Result<i64, ServiceError> {
-    let metadata = metadata.ok_or_else(|| {
-        ServiceError::invalid_argument("must supply inclusive_max_task_metadata")
-    })?;
+    let metadata = metadata
+        .ok_or_else(|| ServiceError::invalid_argument("must supply inclusive_max_task_metadata"))?;
     Ok(metadata.message_id)
 }
 
