@@ -102,6 +102,9 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 	check := func(ctx context.Context) error {
 		var base persistencepb.HistoryBranch
 		for i, run := range []*commonpb.WorkflowExecution{old, next} {
+			if kind == "reset-gap" && i == 0 {
+				continue
+			}
 			want := []*historypb.History{closed, opened}[i]
 			got, err := fullLocalHistory(ctx, peer.workflow, req.Namespace, run)
 			if err != nil {
@@ -135,7 +138,7 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 				base.BranchId = branch.BranchId
 				continue
 			}
-			if branch.TreeId == "" || branch.TreeId != base.TreeId || branch.BranchId == base.BranchId || len(branch.Ancestors) != 1 || branch.Ancestors[0].BranchId != base.BranchId || branch.Ancestors[0].EndNodeId != fork {
+			if branch.TreeId == "" || branch.BranchId == "" || (kind != "reset-gap" && (branch.TreeId != base.TreeId || branch.BranchId == base.BranchId || len(branch.Ancestors) != 1 || branch.Ancestors[0].BranchId != base.BranchId || branch.Ancestors[0].EndNodeId != fork)) {
 				return fmt.Errorf("wrong fork %v from %v", &branch, &base)
 			}
 			if installed != "" && installed != branch.BranchId {

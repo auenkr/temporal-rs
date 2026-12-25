@@ -341,6 +341,14 @@ func globalRestore() (err error) {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		if err := compareFailover(ctx, active, standby, nil, true, "reset-gap"); err != nil {
+			return err
+		}
+		request, run := relay.resetRequest.Load(), relay.resetRun.Load()
+		if !relay.resetDropped.Load() || request == nil || run == nil || *request != *run {
+			return fmt.Errorf("missing raw reset recovery for the reset run")
+		}
+		fmt.Println("verified missing reset base recovered through reset run raw history (0,4)")
 		return nil
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
@@ -610,7 +618,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				events := closed.GetEvents()
 				length := 3
 				switch successor {
-				case "reset-closed", "reset-scheduled":
+				case "reset-closed", "reset-scheduled", "reset-gap":
 					length = 7
 				case "reset-running":
 					length = 8
@@ -668,7 +676,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
 			configureSuccessor(request, successor)
-			if os.Getenv("HISTORY_BACKFILL") == "true" {
+			if successor == "reset-gap" {
+				request.WorkflowId = "reset-gap-" + request.WorkflowId
+			} else if os.Getenv("HISTORY_BACKFILL") == "true" {
 				request.WorkflowId = "gap-" + request.WorkflowId
 			}
 			if fork != nil {
@@ -685,6 +695,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				return err
 			}
 			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
+				if successor == "reset-gap" {
+					// The relay withholds the predecessor through the reset.
+					return nil
+				}
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
 				before, err := target.workflow.GetWorkflowExecutionHistory(local, read)

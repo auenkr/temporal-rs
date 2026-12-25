@@ -1380,3 +1380,28 @@ because namespace-smoke cancels an earlier run on the same non-main ref.
 M2 owns replicated resets on a separate branch. During integration keep reset
 base execution metadata distinct from the delayed predecessor path and keep
 the reset exception to task pairing. Worker namespace replication is separate.
+
+### HistoryV2 reset recovery after delayed delivery
+
+The preceding reset limits describe the original fork-only implementation.
+Go NDC requests the reset ID when the base is absent. The first fork node
+requests the inherited prefix from zero, while a later suffix requests from
+the common ancestor. Both bounds are exclusive. Only attach base metadata to
+resent nodes after that ancestor. The first fork node may itself need the
+inherited prefix. Require the original run ID and the exact version history
+through the fork before binding a recovered prefix. Its tree can be independent
+of the original run's tree.
+
+For sibling forks, read the actual incumbent. Compare the incoming version
+and last event task ID against its version and LastRunningClock, in that order.
+A newer fork replaces a closed incumbent using its run ID and version for
+the current-row comparison. A losing fork bypasses current. The direct fixture
+checks two retry ranges, duplicate delayed predecessor and sibling delivery,
+current selection and all four histories. The gap relay separately withholds
+all predecessor tasks and checks the reset ID on the Admin request in addition
+to the existing continuation repair.
+
+Scope is same-version event replication. A newer reset that must suppress a
+still-running current, advancing an already suppressed fork, missing ancestors
+on another original run, state-based replication and cross-version raw reads
+still require reconciliation. Do not acknowledge these as successful repairs.

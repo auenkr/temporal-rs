@@ -156,9 +156,7 @@ impl WorkflowApi {
                     expected += 1;
                 }
                 let base_execution_info = task.base_execution_info.clone().filter(|b| events[0].event_id > b.lowest_common_ancestor_event_id);
-                self.apply_replication_history(
-                    source,
-                    HistoryTaskAttributes {
+                let refill = HistoryTaskAttributes {
                         namespace_id: gap.namespace_id.clone(),
                         workflow_id: gap.workflow_id.clone(),
                         run_id: gap.run_id.clone(),
@@ -166,9 +164,16 @@ impl WorkflowApi {
                         events: Some(blob),
                         base_execution_info,
                         ..Default::default()
-                    },
-                )
-                .await?;
+                    };
+                // A later suffix can arrive before both the fork and the base.
+                // Only the first fork node can request one nested prefix. Its
+                // exclusive range ends before the fork, so this cannot recurse
+                // again on an inherited node.
+                if refill.base_execution_info.as_ref().is_some_and(|b| events[0].event_id == b.lowest_common_ancestor_event_id + 1) {
+                    Box::pin(self.apply_stream_history(source,remote,refill)).await?;
+                } else {
+                    self.apply_replication_history(source,refill).await?;
+                }
             }
             if page.next_page_token.is_empty() {
                 break;
