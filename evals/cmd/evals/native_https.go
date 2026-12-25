@@ -28,7 +28,7 @@ func nativeHTTPS(ctx context.Context, env []string) error {
 	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil {
 		return err
 	}
-    live:=filepath.Join(dir,"..","live")
+	live := filepath.Join(dir, "..", "live")
 	c.env = append(env, "TEMPORAL_TLS_REFRESH_INTERVAL=500ms", "FRONTEND_HTTP_PORT=7243", "TEMPORAL_TLS_FRONTEND_CERT="+live+"/server.pem", "TEMPORAL_TLS_FRONTEND_KEY="+live+"/server.key", "TEMPORAL_TLS_REQUIRE_CLIENT_AUTH=true", "TEMPORAL_TLS_CLIENT1_CA_CERT="+live+"/ca.pem", "TEMPORAL_TLS_CLIENT2_CA_CERT="+live+"/ca.pem")
 	ca, err := os.ReadFile(dir + "/ca.pem")
 	if err != nil {
@@ -54,7 +54,9 @@ func nativeHTTPS(ctx context.Context, env []string) error {
 			return err
 		}
 		err = probeNativeHTTPS(ctx, impl, cfg, bad, &id)
-        if err==nil {err=rotateListener(ctx,impl,cfg,dir)}
+		if err == nil {
+			err = rotateListener(ctx, impl, cfg, dir)
+		}
 		if err = errors.Join(err, stopRestoreServer(cmd)); err != nil {
 			return err
 		}

@@ -592,9 +592,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
 				}
 				answers = append(answers, dispatches...)
-                if target.gateway!=nil && ((mode=="go" && i==2)||(mode=="both" && i==1)){
-                    if err:=rotateForwarding(ctx,previous.httpPort,name);err!=nil{return fmt.Errorf("rotation at version %d: %w",version,err)}
-                }
+				if target.gateway != nil && ((mode == "go" && i == 2) || (mode == "both" && i == 1)) {
+					if err := rotateForwarding(ctx, previous.httpPort, name); err != nil {
+						return fmt.Errorf("rotation at version %d: %w", version, err)
+					}
+				}
 				if baseline {
 					goHTTP[version] = answers
 				} else if !slices.Equal(goHTTP[version], answers) {

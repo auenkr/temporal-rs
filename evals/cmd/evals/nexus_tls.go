@@ -46,9 +46,13 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("bad Nexus test CA")
 	}
-    other,err:=os.ReadFile(filepath.Join(dir,"..","replacement","ca.pem"))
-    if err!=nil{return nil,err}
-    if !roots.AppendCertsFromPEM(other){return nil,fmt.Errorf("bad replacement CA")}
+	other, err := os.ReadFile(filepath.Join(dir, "..", "replacement", "ca.pem"))
+	if err != nil {
+		return nil, err
+	}
+	if !roots.AppendCertsFromPEM(other) {
+		return nil, fmt.Errorf("bad replacement CA")
+	}
 	g := &nexusTLSGateway{}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,10 +64,10 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 			http.Error(w, "unexpected gateway identity", http.StatusForbidden)
 			return
 		}
-        if strings.HasSuffix(r.URL.Path,"/nexus-services/svc/rotation"){
-            fmt.Fprintf(w,"%s %x",r.RemoteAddr,r.TLS.PeerCertificates[0].SerialNumber)
-            return
-        }
+		if strings.HasSuffix(r.URL.Path, "/nexus-services/svc/rotation") {
+			fmt.Fprintf(w, "%s %x", r.RemoteAddr, r.TLS.PeerCertificates[0].SerialNumber)
+			return
+		}
 		if strings.Contains(r.URL.Path, "/nexus-services/") {
 			g.connections.Store(r.RemoteAddr, true)
 			g.calls.Add(1)
@@ -92,7 +96,7 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
                     certFile: "%[2]s/client.pem"
                     keyFile: "%[2]s/client.key"
                     clientCaFiles: ["%[1]s/ca.pem"]
-`, dir,filepath.Join(dir,"..","live"))
+`, dir, filepath.Join(dir, "..", "live"))
 	return g, nil
 }
 
