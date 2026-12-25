@@ -965,3 +965,10 @@ by the harness. The Go SDK workflow worker starts only after that check.
 
 No production activation, concurrent invocations, early workflow closure,
 backfills, general calendar support or terminal error handling are enabled.
+
+In 51811246532 Go recovered the original run and marked HasCallback, but
+retained a backoff timestamp and advanced Attempt to 2. The initial test
+incorrectly required Attempt 1 even after Go took ownership. Check exact
+pending data on the Rust restarts. After Go recovery allow positive retry
+counts while still requiring the original request, workflow and run IDs,
+a start timestamp, callback attachment and exactly one execution.

@@ -87,7 +87,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return fmt.Errorf("waiting for one durable start: %v", inv)
 					}
 					b := inv.BufferedStarts[0]
-					if !strings.HasPrefix(b.RequestId, "sched-auto-") || b.Completed != nil || b.Manual || b.Attempt != 1 {
+					if !strings.HasPrefix(b.RequestId, "sched-auto-") || b.Completed != nil || b.Manual || b.Attempt < 1 || (owner == cluster.Rust && b.Attempt != 1) {
 						return fmt.Errorf("unexpected pending start %v", b)
 					}
 					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
@@ -115,7 +115,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 						return err
 					}
-					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t\n", owner, attempt, b.RequestId, rid, b.HasCallback)
+					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
 			})
