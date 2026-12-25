@@ -539,7 +539,7 @@ func (c *Cluster) ReplaceHeldHistory(ctx context.Context, impl, request, workflo
 				continue
 			}
 			reason := strings.ToLower(line)
-			if !strings.Contains(reason, "ownership") && !strings.Contains(reason, "range id") && !strings.Contains(reason, "rangeid") && !strings.Contains(reason, "shard is closed") {
+			if !strings.Contains(reason, "shard is owned by:") && !strings.Contains(reason, "ownership") && !strings.Contains(reason, "range id") && !strings.Contains(reason, "rangeid") && !strings.Contains(reason, "shard is closed") {
 				return fmt.Errorf("unexpected stale rejection %s", line)
 			}
 			if err := verify(); err != nil {
