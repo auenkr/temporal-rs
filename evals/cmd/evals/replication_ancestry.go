@@ -94,6 +94,14 @@ func delayedAncestry(ctx context.Context, peer *restoreCluster, client historyse
 	}
 	rust := os.Getenv("RESTORE_RUST_PEERS") == "receiver" || os.Getenv("RESTORE_RUST_PEERS") == "sender-rust"
 	if rust {
+		// Reusing D's event version cannot replace its original C -> D link.
+		start := histories[3].Events[0].GetWorkflowExecutionStartedEventAttributes()
+		start.ContinuedExecutionRunId = runs[0].RunId
+		err := deliver(3, 0, 2, -1)
+		start.ContinuedExecutionRunId = runs[2].RunId
+		if status.Code(err) != codes.InvalidArgument {
+			return fmt.Errorf("conflicting start replay accepted or unexpected error: %v", err)
+		}
 		if err := deliver(0, 0, 2, -1); status.Code(err) != codes.NotFound {
 			return fmt.Errorf("missing bridge accepted or unexpected error: %v", err)
 		}
@@ -102,6 +110,15 @@ func delayedAncestry(ctx context.Context, peer *restoreCluster, client historyse
 		}
 	}
 	for _, i := range []int{2, 1, 0, 1, 2, 0} {
+		if rust && i == 1 {
+			start := histories[1].Events[0].GetWorkflowExecutionStartedEventAttributes()
+			start.ContinuedExecutionRunId = ""
+			err := deliver(1, 0, 2, -1)
+			start.ContinuedExecutionRunId = runs[0].RunId
+			if status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("missing intermediate link accepted or unexpected error: %v", err)
+			}
+		}
 		if err := deliver(i, 0, 2, -1); err != nil {
 			return fmt.Errorf("ancestor %d start: %w", i, err)
 		}

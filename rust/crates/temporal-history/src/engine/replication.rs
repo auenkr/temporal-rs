@@ -237,7 +237,7 @@ impl WorkflowApi {
                     }
                 }
                 if first.event_id < next && state.event_version(first.event_id)? != version {
-                    if late_for.is_some() {
+                    if late_for.is_some() || !state.execution_info().new_execution_run_id.is_empty() {
                         return Err(Error::NotPorted("non-current replication fork"));
                     }
                     return self.resolve_replication_fork(lease, history, batches).await;
@@ -309,8 +309,7 @@ impl WorkflowApi {
                 if !successor.history.is_empty() {
                     return Err(Error::NotPorted("continuation missing predecessor"));
                 }
-                if first.event_id != 1 || first.event_type() != EventType::WorkflowExecutionStarted
-                {
+                if first.event_type() != EventType::WorkflowExecutionStarted {
                     return Err(Error::NotPorted("replication missing start event"));
                 }
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
@@ -333,6 +332,12 @@ impl WorkflowApi {
                 )
                 .await?;
                 let prior = if previous_run_id.is_empty() || late_for.is_some() {
+                    if late_for.is_some()
+                        && (start.original_execution_run_id != key.run_id
+                            || (previous_run_id.is_empty() && start.first_execution_run_id != key.run_id))
+                    {
+                        return Err(Error::invalid_argument("incomplete delayed run identity"));
+                    }
                     None
                 } else {
                     match shard

@@ -1341,3 +1341,26 @@ because namespace-smoke cancels an earlier run on the same non-main ref.
 M2 owns replicated resets on a separate branch. During integration keep reset
 base execution metadata distinct from the delayed predecessor path and keep
 the reset exception to task pairing. Worker namespace replication is separate.
+
+### Multi-hop continuation ancestry
+
+For A → B → C → D with D current, an A close must name B. Walking from D
+through immutable starts finds that immediate child. Check every intermediate
+run is completed and links forward to the run just visited. Require one
+branch, a single failover version, the same chain ID and matching original
+run IDs. Detect cycles and refuse absent or incomplete intermediates. If a
+bridge is missing, redeliver after that run has arrived. There is no search
+for missing ancestors on other clusters. Use bypass-current writes throughout
+the delayed prefix. Validating only the last event version on replay can hide
+a different start or close link, so check the IDs as well.
+
+The four gap-* cases in Actions 51719951502 passed on 4298ca87. The direct
+RPC comparison rekeys live workflow-task batches into four runs with ordered
+task clocks and continue-as-new closes. It delivers D C B A, then B C A
+again, verifying exact history on each run and current D. This is separate
+from the live dropped-node stream probe. The Rust negative cases require
+rejection of missing bridges and skipped successors. Further checks cover
+a changed start replay and an absent intermediate backward link. These are
+Rust safety assertions, not claims about Go rejection of malformed inputs.
+Cross-version and competing ancestry, resets and state-based histories are
+out of scope. M2's reset integration has a separate Late::Reset branch.
