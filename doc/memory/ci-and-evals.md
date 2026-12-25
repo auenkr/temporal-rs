@@ -175,3 +175,11 @@ the Go overlays use the shared cluster, CLI, configuration and schema scripts.
 The Actions selector test checks the repository manifests and a synthetic
 two-hop dependency. Look under Worker components for the sdk and compare
 jobs on worker pushes. Manual dispatch stays independent.
+
+## Isolated Rust Worker matrix
+
+Full Evals runs keep the all-Go baseline, seven production swaps and the negative check on the normal binary. They then build temporal-server with worker-batch and run all eight Frontend, History and Matching combinations with a Rust Worker. Each gets fresh PostgreSQL databases, a UUID namespace and its own result and service logs under worker_<control>. The harness compares the full general scenario set against both the all-Go baseline and the corresponding Go Worker control. A failed combination is reported and fails the step after the other combinations run.
+
+Only the explicit -isolated-worker flag passes TEMPORAL_WORKER_BATCH_NAMESPACE to the cluster. It requires WORKER_IMPL=rust and the full scenario set. The harness checks executable paths and PIDs, requires a new Rust PID after restart_worker and checks every started batch workflow task and activity against its exact namespace-qualified identity. The SDK worker on the application queue remains separate. Missing or mixed ownership fails the comparison.
+
+This covers the dedicated namespace runtime only. Unrestricted shared production polling, arbitrary namespaces, global system queues, scanners and namespace replication are outside this mode. Those opt-ins are not inherited. Focused scenarios keep their existing selectors. Selecting a general Rust Worker without the isolated mode remains unsupported.

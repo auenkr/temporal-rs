@@ -30,9 +30,11 @@ type Result struct {
 }
 
 type Service struct {
-	Executable string `json:"executable,omitempty"`
-	Impl       string `json:"impl"`
-	PID        int    `json:"pid,omitempty"`
+	Executable     string `json:"executable,omitempty"`
+	Impl           string `json:"impl"`
+	PID            int    `json:"pid,omitempty"`
+	ReplacementPID int    `json:"replacement_pid,omitempty"`
+	BatchOwner     string `json:"batch_owner,omitempty"`
 }
 
 type Scenario struct {

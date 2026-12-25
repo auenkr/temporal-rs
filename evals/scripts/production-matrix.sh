@@ -37,6 +37,7 @@ verify_processes() {
   done
 }
 
+run_flags=()
 run_candidate() {
   local label=$1 service
   shift
@@ -44,11 +45,27 @@ run_candidate() {
   scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
   for service in "${services[@]}"; do export "${service^^}_IMPL=go"; done
   for service in "$@"; do export "${service^^}_IMPL=rust"; done
-  ../bin/evals run -label "$label" -iterations "$ITERATIONS" \
+  ../bin/evals run "${run_flags[@]}" -label "$label" -iterations "$ITERATIONS" \
     -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs"
   verify_processes "$label" "$@"
   ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/$label.json" | tee -a "$GITHUB_STEP_SUMMARY"
 }
+
+# This mode only runs after the production guard and all Go Worker controls.
+# Each invocation has a fresh pair of databases and fails independently.
+if [[ ${1:-} == isolated-worker ]]; then
+  shift
+  control=$1
+  shift
+  label="worker_$control"
+  run_flags=(-isolated-worker)
+  run_candidate "$label" worker "$@"
+  jq -er '.services.worker | select(.impl == "rust" and .replacement_pid > 0 and .replacement_pid != .pid)
+    | select(.batch_owner | startswith("temporal-system@rust-worker-"))
+    | "- Replacement PID \(.replacement_pid), batch owner \(.batch_owner)"' "$RESULTS/$label.json" >> "$GITHUB_STEP_SUMMARY"
+  ../bin/evals compare "$RESULTS/$control.json" "$RESULTS/$label.json" >> "$GITHUB_STEP_SUMMARY"
+  exit 0
+fi
 
 verify_processes baseline
 if [[ ${EVALS_SCENARIO:-} == official_sdk ]]; then

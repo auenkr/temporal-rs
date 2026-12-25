@@ -30,10 +30,11 @@ const taskQueue = "evals"
 
 // Env is what scenarios run against.
 type Env struct {
-	Cluster   *cluster.Cluster
-	Client    client.Client
-	Namespace string
-	worker    worker.Worker
+	Cluster    *cluster.Cluster
+	Client     client.Client
+	Namespace  string
+	BatchOwner *string
+	worker     worker.Worker
 }
 
 type Scenario struct {
@@ -73,7 +74,11 @@ var All = []Scenario{
 
 // Setup registers a fresh namespace and starts an SDK worker in it.
 func Setup(ctx context.Context, c *cluster.Cluster) (*Env, error) {
-	namespace := "evals-" + uuid.NewString()
+	return SetupNamespace(ctx, c, "evals-"+uuid.NewString())
+}
+
+// SetupNamespace lets an isolated Worker and the scenario client share a fresh namespace.
+func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (*Env, error) {
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
@@ -779,7 +784,7 @@ func restartWorker(ctx context.Context, e *Env) error {
 		if job.State != enumspb.BATCH_OPERATION_STATE_COMPLETED || job.Query != filter || job.CompleteOperationCount != 1 || job.FailureOperationCount != 0 || job.TotalOperationCount != 1 {
 			return fmt.Errorf("unexpected completed batch: %v", job)
 		}
-		return CheckBatchWire(ctx, e.Client, jobID, 1)
+		return checkBatchWire(ctx, e.Client, jobID, 1, e.BatchOwner)
 	})
 }
 
