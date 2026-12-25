@@ -38,6 +38,9 @@ pub fn register_workflow(registry: &mut Registry) {
 /// Use the store's opaque page tokens and the History service's typed errors.
 #[async_trait::async_trait]
 pub trait Branches: Send + Sync {
+    /// SQL cursors advance only on full pages. Other inventories may return short pages.
+    fn full_pages(&self) -> bool { false }
+
     async fn page(
         &self,
         size: i32,
@@ -61,6 +64,8 @@ pub struct PersistentBranches {
 
 #[async_trait::async_trait]
 impl Branches for PersistentBranches {
+    fn full_pages(&self)->bool {true}
+
     async fn page(
         &self,
         page_size: i32,
@@ -132,6 +137,14 @@ async fn scan(
 ) -> Result<Option<Payloads>, Error> {
     let mut progress: Progress =
         value::from_json(value::first(context.info.heartbeat_details.as_ref())).unwrap_or_default();
+    // Go publishes the cursor on fetch. If fewer records finished than
+    // that SQL cursor covers, restarting is safer than skipping an orphan.
+    // A committed delete disappears from the inventory on a repeat pass.
+    let finished=i128::from(progress.success_count)+i128::from(progress.skip_count)+i128::from(progress.error_count);
+    if branches.full_pages() && (finished != i128::from(progress.current_page)*100 ||
+        (progress.current_page>0 && progress.next_page_token.as_ref().is_none_or(|s|s.is_empty() || STANDARD.decode(s).is_err()))) {
+        progress=Progress::default();
+    }
     let mut token = progress
         .next_page_token
         .as_ref()
@@ -146,11 +159,11 @@ async fn scan(
                 Err(err) => {tracing::warn!(%err,"history scanner listing failed"); break;}
             }
         };
-        progress.current_page += 1;
-        token = page.next_page_token;
-        progress.next_page_token = (!token.is_empty()).then(|| STANDARD.encode(&token));
+        // Publish only completed pages, even while blocked halfway through
+        // the next one. Go retries consume these same counters and cursor.
+        let checkpoint = value::single(value::json(&progress));
         for branch in page.branches {
-            context.heartbeat(Some(value::single(value::json(&progress))));
+            context.heartbeat(Some(checkpoint.clone()));
             if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref()))
                 < min_age
             {
@@ -162,9 +175,13 @@ async fn scan(
                 ok = inspect(branches.as_ref(),branch,shards) => if ok {progress.success_count+=1;} else {progress.error_count+=1;}
             }
         }
+        progress.current_page += 1;
+        token = page.next_page_token;
+        progress.next_page_token = (!token.is_empty()).then(|| STANDARD.encode(&token));
         if token.is_empty() {
             break;
         }
+        context.heartbeat(Some(value::single(value::json(&progress))));
     }
     Ok(Some(value::single(value::json(&progress))))
 }
