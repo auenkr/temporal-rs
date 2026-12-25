@@ -210,3 +210,54 @@ CI 51753809363 passed including Go baseline and service swaps at
 `d77a1574`. The only subsequent code change in `472367b3` strengthened
 the Go retry fixture from one prior success to seven. The full scanner
 matrix above exercised that change.
+
+## History inventory on PostgreSQL and MySQL
+
+Branch `wip/m4-history-store` preserves `4b300703`. Tested revision
+`749746964cae903bd3feb979675ee78ddbf623fd` adds PersistentBranches.
+It delegates listing and deletion to ExecutionManager. DescribeMutableState
+uses the workflow archetype, propagates caller headers and preserves typed
+service errors. The Go eval connection also converts gRPC status to Temporal
+service errors. Raw status errors would miss the Go scavenger's type switch.
+
+Actions 51760468084 passed the focused `history_store_only=true` run.
+Jobs 160014245838 (PostgreSQL) and 160014245828 (MySQL) each ran the Go
+workflow with the pinned Go activity and then the Rust activity, once
+from the beginning and once from a saved cursor. Go and Rust replayed
+each history. The comparison verifies activity identity, attempt, result
+payload, final cursor and normalized events.
+
+Use the dedicated `temporal_history_inventory_eval` schema, separate from
+the loopback cluster's `temporal_scanner_eval`. Never point the scanner
+at an existing deployment. The fixture checks the connected database name
+and requires both history tables to start empty. It writes synthetic branch
+metadata and node rows using the real SQL schema. The running and terminated
+workflow IDs and run IDs come from the live Go cluster. Both activities
+call its real History service on loopback port 7234. The fixture checks
+both execution statuses after the scan. These nodes exercise deletion,
+not event decoding or replay of the synthetic node data.
+
+All eight trials visited two pages and returned four successes, two errors,
+101 skips and no remaining cursor. Only the two old orphans on shards
+2 and 3 disappeared. The exact 105 expected branch IDs remained in both
+history_tree and history_node. This includes the running and terminated
+executions, young records, malformed cleanup info and an invalid namespace
+that fails mutable-state lookup. A valid mutable state counts as success.
+
+For recovery a Go SDK activity records a real Go persistence cursor after
+100 young rows and returns an injected retryable error. Once History
+persists the checkpoint, the harness changes one visited row so a restart
+from scratch would produce a third error. Go and Rust both finished on
+attempt two in about 10 seconds. This tests Go cursor consumption and
+page-boundary recovery. It does not simulate process death mid-page or
+prove reverse handoff of a Rust-generated heartbeat.
+
+The adapter is only wired in the guarded example. Production registration,
+the experimental Admin retention path, and changes to shared Worker startup
+remain out of scope. The scan is still serial without the Go pool and QPS
+limiter. Coordinate with M3 before adding any global polling.
+
+Full scanner 51761526122 passed all 21 jobs on the same revision,
+including repeat SQL trials, both in-memory History handoffs and all
+previous task queue scanner scenarios. CI 51760354703 passed including
+the Go baseline and service comparisons in job 160016948419.
