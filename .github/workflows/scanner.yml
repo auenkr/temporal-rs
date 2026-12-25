@@ -11,6 +11,8 @@ on:
       - go
       - rust/Cargo.lock
       - rust/crates/temporal-persistence/**
+      - rust/crates/temporal-server/src/services/worker.rs
+      - rust/crates/temporal-server/src/services/worker/scanner_target.rs
       - rust/crates/temporal-worker/Cargo.toml
       - rust/crates/temporal-worker/examples/scanner.rs
       - rust/crates/temporal-worker/src/lib.rs
@@ -50,6 +52,13 @@ jobs:
           rustup toolchain install --no-self-update
           cargo test -p temporal-worker --locked --lib scanner:: | tee "$RUNNER_TEMP/unit.log"
           grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/unit.log"
+
+      - name: Check scanner target restrictions without a database
+        working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test --locked -p temporal-server --features worker-batch --lib scanner_target:: | tee "$RUNNER_TEMP/target.log"
+          grep -F 'test result: ok. 4 passed' "$RUNNER_TEMP/target.log"
 
   compare:
     name: ${{ matrix.store }} / ${{ matrix.scenario }}

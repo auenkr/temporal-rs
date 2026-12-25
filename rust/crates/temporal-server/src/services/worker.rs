@@ -1,6 +1,9 @@
 //! Worker startup and shutdown for an injected per-namespace runtime. The
 //! CLI must wait for all shared-queue components and the global worker.
 
+#[cfg(feature = "worker-batch")]
+mod scanner_target;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -147,12 +150,11 @@ fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
         Arc::new(dlq),
         forwarding,
     )?;
-    // The activity scans the entire SQL store, even from an eval namespace.
-    // Only opt in on a disposable database dedicated to this comparison.
-    let global = if std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1")
-        && shared.config.persistence.default_store_type() == "sql"
-        && temporal_worker::scanner::is_enabled(&shared.dynamic_config)
-    {
+    let global = if scanner_target::enabled(
+        &shared.config.persistence,
+        std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1"),
+        temporal_worker::scanner::is_enabled(&shared.dynamic_config),
+    )? {
         let tasks = shared
             .persistence
             .task_manager()
