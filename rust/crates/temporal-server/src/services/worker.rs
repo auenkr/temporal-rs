@@ -54,6 +54,13 @@ fn admin_batch_limiter(
 /// are incomplete.
 #[cfg(feature = "worker-batch")]
 pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
+    if let Ok(namespace)=std::env::var("TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE"){
+        if std::env::var_os("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some(){return Err("select either global eval or batch worker".into());}
+        let clients=shared.clients.clone();
+        let dlq=temporal_worker::dlq::Dlq{history:clients.history(),admin:Arc::new(move |cluster|Ok(clients.admin(cluster)?))};
+        let global=temporal_worker::global::Global::isolated(namespace,Frontend::new(shared.rpc.local_frontend()),shared.dynamic_config.clone(),shared.metrics.clone(),Arc::new(dlq))?;
+        return namespace_service(shared,format!("rust-global-{}",std::process::id()),Arc::new(global)).await;
+    }
     let namespace = std::env::var("TEMPORAL_WORKER_BATCH_NAMESPACE").map_err(|e| e.to_string())?;
     if namespace.trim().is_empty() || namespace.starts_with("temporal-") {
         return Err("expected a dedicated non-system batch namespace".into());

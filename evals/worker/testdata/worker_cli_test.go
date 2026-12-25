@@ -291,3 +291,70 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 	}
 	return out
 }
+
+// A single real Rust server process must own the workflow, dedicated DLQ
+// activities and parent-close processor. Never target a production namespace.
+func TestGlobalWorkerCLI(t *testing.T){
+    ctx,cancel:=context.WithTimeout(t.Context(),3*time.Minute)
+    defer cancel()
+    ns:="evals-global-"+uuid.NewString()
+    env,err:=serverEnvironment()
+    if err!=nil{t.Fatal(err)}
+    env=append(env,"TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+    binaries:=map[string]string{cluster.Go:os.Getenv("GO_SERVER"),cluster.Rust:os.Getenv("RUST_SERVER")}
+    c,err:=cluster.Start(ctx,cluster.Config{Binaries:binaries,Impl:map[string]string{"frontend":cluster.Go,"history":cluster.Go,"matching":cluster.Go,"worker":cluster.Rust},Env:env,LogDir:t.TempDir()})
+    if err!=nil{t.Fatal(err)}
+    defer c.Kill()
+    pid:=workerProcess(t,c,binaries[cluster.Rust])
+    identity:=fmt.Sprintf("temporal-system@rust-global-%d@%s",pid,ns)
+    cli,err:=client.DialContext(ctx,client.Options{HostPort:cluster.FrontendAddress,Namespace:ns})
+    if err!=nil{t.Fatal(err)}
+    defer cli.Close()
+    svc:=cli.WorkflowService()
+    _,err=svc.RegisterNamespace(ctx,&workflowservice.RegisterNamespaceRequest{Namespace:ns,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)})
+    if err!=nil{t.Fatal(err)}
+    for {
+        if _,err=cli.CountWorkflow(ctx,&workflowservice.CountWorkflowExecutionsRequest{Namespace:ns});err==nil{break}
+        if ctx.Err()!=nil{t.Fatal(err)}
+        time.Sleep(200*time.Millisecond)
+    }
+    verify:=func(run client.WorkflowRun,queue string){
+        t.Helper()
+        events:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+        workflows,activities:=0,0
+        for events.HasNext(){
+            event,err:=events.Next()
+            if err!=nil{t.Fatal(err)}
+            if failed:=event.GetWorkflowTaskFailedEventAttributes();failed!=nil{t.Fatal(failed)}
+            if a:=event.GetWorkflowTaskCompletedEventAttributes();a!=nil{
+                if a.Identity!=identity{t.Fatalf("workflow owner %q",a.Identity)}
+                workflows++
+            }
+            if a:=event.GetActivityTaskScheduledEventAttributes();a!=nil && a.TaskQueue.Name!=queue{t.Fatalf("activity queue %v",a.TaskQueue)}
+            if a:=event.GetActivityTaskStartedEventAttributes();a!=nil{
+                if a.Identity!=identity || a.Attempt!=1{t.Fatalf("activity %v",a)}
+                activities++
+            }
+        }
+        if workflows<2||activities!=1{t.Fatalf("missing tasks on %s workflows=%d activities=%d",queue,workflows,activities)}
+        t.Logf("%s served %s workflow and %s activity",identity,run.GetID(),queue)
+    }
+    const parentQueue="temporal-sys-processor-parent-close-policy"
+    run,err:=cli.SignalWithStartWorkflow(ctx,"eval-parent","ParentClosePolicyProcessorChannelName",map[string]any{"Executions":[]any{}},client.StartWorkflowOptions{TaskQueue:parentQueue},"temporal-sys-parent-close-policy-workflow")
+    if err!=nil{t.Fatal(err)}
+    if err:=run.Get(ctx,nil);err!=nil{t.Fatal(err)}
+    verify(run,parentQueue)
+    // An unknown category has a deterministic, terminal Go History response.
+    // This exercises the actual History routing without reading any real DLQ.
+    job,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"eval-merge",TaskQueue:primitives.DefaultWorkerTaskQueue},"temporal-sys-dlq-workflow",map[string]any{"WorkflowType":"merge","MergeParams":map[string]any{"TaskCategoryID":-77,"SourceCluster":ns,"TargetCluster":ns,"BatchSize":1}})
+    if err!=nil{t.Fatal(err)}
+    if err:=job.Get(ctx,nil);err==nil||!strings.Contains(err.Error(),"Invalid task category id: -77"){t.Fatalf("unexpected DLQ outcome %v",err)}
+    verify(job,primitives.DLQActivityTQ)
+    for _,queue:=range []string{parentQueue,primitives.DefaultWorkerTaskQueue,primitives.DLQActivityTQ}{
+        for _,kind:=range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW,enumspb.TASK_QUEUE_TYPE_ACTIVITY}{
+            response,err:=svc.DescribeTaskQueue(ctx,&workflowservice.DescribeTaskQueueRequest{Namespace:"temporal-system",TaskQueue:&taskqueuepb.TaskQueue{Name:queue},TaskQueueType:kind})
+            if err!=nil{t.Fatal(err)}
+            if len(response.Pollers)!=0{t.Fatalf("unexpected system pollers %v",response.Pollers)}
+        }
+    }
+}
