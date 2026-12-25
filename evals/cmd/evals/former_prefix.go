@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+ "os"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -13,6 +14,13 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+// Only inject malformed identities on the Rust receiver. The valid task
+// must be redelivered on the same stream cursor after each rejection.
+func formerNegative()bool{
+ mode:=os.Getenv("RESTORE_RUST_PEERS")
+ return os.Getenv("FORMER_PREFIX")=="absent" && (mode=="sender" || mode=="sender-rust")
+}
 
 func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) error {
 	r := b.reverse
@@ -150,7 +158,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if y != nil {
 			return y
 		}
-		if r.resetID.Load() <= r.firstID.Load() || n <= r.resetID.Load() || r.cursor.Load() <= r.resetID.Load() {
+		if formerNegative() && (r.unsafeAck.Load() || r.attempt.Load()<4){return fmt.Errorf("unsafe former start ack after %d attempts",r.attempt.Load())}
+        if r.resetID.Load() <= r.firstID.Load() || n <= r.resetID.Load() || r.cursor.Load() <= r.resetID.Load() {
 			return fmt.Errorf("missing marker acknowledgement")
 		}
 		return nil

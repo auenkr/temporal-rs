@@ -122,7 +122,8 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					<-ctx.Done()
 					return
 				}
-				r.cursor.Store(state.GetInclusiveLowWatermark())
+				if formerNegative() && r.firstID.Load()>0 && r.attempt.Load()<4 && state.GetInclusiveLowWatermark()>r.firstID.Load(){r.unsafeAck.Store(true)}
+                r.cursor.Store(state.GetInclusiveLowWatermark())
 				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
 			if up.Send(req) != nil {
@@ -161,8 +162,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						return ctx.Err()
 					}
 				}
-				if os.Getenv("GAP_ORDER") == "restart" {
-					attempt := r.attempt.Add(1)
+				if formerNegative() && task.SourceTaskId == r.firstID.Load() {
+                    attempt := r.attempt.Add(1)
+                    if attempt<=3 {
+                        blob:=a.Events
+                        if blob==nil && len(a.EventsBatches)>0 {blob=a.EventsBatches[0]}
+                        h:=new(historypb.History)
+                        if proto.Unmarshal(blob.GetData(),h)!=nil || len(h.Events)==0 || h.Events[0].GetWorkflowExecutionStartedEventAttributes()==nil{return fmt.Errorf("expected a delayed start")}
+                        start:=h.Events[0].GetWorkflowExecutionStartedEventAttributes()
+                        switch attempt {
+                        case 1: start.WorkflowId=uuid.NewString()
+                        case 2: start.FirstExecutionRunId=uuid.NewString()
+                        case 3: start.ContinuedExecutionRunId=uuid.NewString()
+                        }
+                        blob.Data,err=proto.Marshal(h);if err!=nil{return err}
+                    }
+                    fmt.Printf("former start delivery=%d id=%d\n",attempt,task.SourceTaskId)
+                }
+                if os.Getenv("GAP_ORDER") == "restart" {
+                    attempt := r.attempt.Add(1)
 					fmt.Printf("reverse restart delivery=%d id=%d\n", attempt, task.SourceTaskId)
 					if task.SourceTaskId != r.firstID.Load() {
 						return fmt.Errorf("changed redelivery ID")

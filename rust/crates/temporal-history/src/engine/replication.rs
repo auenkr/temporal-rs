@@ -461,10 +461,11 @@ impl WorkflowApi {
                 write
             }
             Err(error) if is_not_found(&error) => {
-                if former {
-                    return Err(Error::NotPorted(
-                        "former-owner history without a local prefix",
-                    ));
+                // A complete root start may still be in flight when the peer
+                // hands ownership back. Never infer a missing prefix, attach a
+                // delayed successor, or replace another current execution.
+                if former && (first.event_id != 1 || history.items.len() != 1) {
+                    return Err(Error::NotPorted("incomplete former-owner start"));
                 }
                 if first.event_id != 1 {
                     return Err(backfill::gap(&key, 0, 0, first));
@@ -476,6 +477,14 @@ impl WorkflowApi {
                     return Err(Error::NotPorted("replication missing start event"));
                 }
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+                if former
+                    && (start.workflow_id != key.workflow_id
+                        || start.original_execution_run_id != key.run_id
+                        || start.first_execution_run_id != key.run_id
+                        || !start.continued_execution_run_id.is_empty())
+                {
+                    return Err(Error::invalid_argument("invalid former-owner root identity"));
+                }
                 let mut previous_run_id = start.continued_execution_run_id.clone();
                 if !previous_run_id.is_empty()
                     && (uuid::Uuid::parse_str(&previous_run_id).is_err()
@@ -494,6 +503,9 @@ impl WorkflowApi {
                     Some(&previous_run_id),
                 )
                 .await?;
+                if former && late_for.is_some() {
+                    return Err(Error::NotPorted("former-owner start with a current successor"));
+                }
                 let prior = if previous_run_id.is_empty() || late_for.is_some() {
                     if late_for.is_some()
                         && (start.original_execution_run_id != key.run_id

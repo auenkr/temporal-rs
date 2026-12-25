@@ -203,6 +203,8 @@ jobs:
             export FORMER_PREFIX="${RESTORE_RUST_PEERS%%-*}"
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#*-}"
             export GAP_ORDER=prefix
+            # Observe the second durable write within the bounded live trial.
+            printf "\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\n" >> "$DYNAMIC_CONFIG"
           fi
           if [[ "$RESTORE_RUST_PEERS" == reset-* ]]; then
             export HISTORY_RESET=true
