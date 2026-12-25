@@ -1210,3 +1210,34 @@ trust roots, forced session revocation, or recovery from partial writes.
 Full CI 51716451356 passed at c89f0c8a, including the Go comparison
 matrix in job 159878039011. This follow-up stays separate from the
 Worker recovery integration.
+
+### TLS rotation with the global Worker
+
+49210989c778e6ef95663ea2e92c3e2cc6ce6d7b merges frozen d9a4c3c2 with
+222c764e. Worker code is unchanged. Namespace replication retains its
+independent selector, batch and global eval namespaces stay mutually
+exclusive, and scanner SQL still requires explicit opt-in.
+
+The official SDK comparison 51754890590, namespace handoff 51754890715
+and all eight mTLS jobs in 51754890626 passed. Job 159996162514 confirmed
+native listener rotation on both Frontends, retained sessions, rejection
+of old trust and identity on reconnect, and HTTP/2 idle replacement.
+Job 159996162461 confirmed HTTP/1.1 idle replacement. For both protocols,
+Go and Rust kept the original client on an open connection and used a
+new peer and the replacement client serial after 96 seconds idle.
+
+Plaintext 51754890751 first passed 27 of 28 cases. In gap-sender-rust
+job 159996164173 the original owner had six events and never observed
+event seven, the v2 reset fork termination, within 90 seconds. M2 found
+in artifact 17838406173 that standby ownership warnings on shards 4 and
+3 started just after the preceding retry trial failed back to v11,
+before the reset namespace existed. The trials share shard streams.
+A stale task blocking later delivery is a hypothesis under investigation.
+The warning alone does not identify the namespace. No History code,
+assertion or timing was changed for the retry.
+
+Full CI 51754890504 passed. Repeating only gap-sender-rust on the same
+commit passed in job 160014774077, bringing 51754890751 to 28/28.
+Artifact 17839580027 covers the retry. The original owner observed the
+reset termination at 09:13:49.644 UTC and failback to v11 passed. This
+is evidence of an intermittent failure, not a fix. M2 owns diagnosis.
