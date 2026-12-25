@@ -1578,3 +1578,30 @@ sibling restart and gap jobs cover lost signal responses. `history_backfill`
 checks restart and cursor safety. `former_prefix` checks absent and known
 prefixes through failback. Neither signal redrive nor sibling promotion may
 consume a task meant for the delayed-root recovery path.
+
+#### Integrated evidence for e3085c9e
+
+All times below are UTC on 2026-12-25. History 51802869162 and all 46
+live jobs passed on attempt 1. The tested head includes f85859c6, f0397d55
+and afa80308. Results are on a separate notes branch to preserve that head.
+
+* In 51802873418 (28/28), reset-go 160149918909 at 15:07:20 and
+  reset-sender-rust 160149918912 at 15:07:25 both confirmed exact current
+  and sibling histories after restart. The version 11 task with a lower ID
+  won and the delayed version 1 task with a higher ID stayed suppressed.
+  Signal jobs 160149919050, 160149918980, 160149919132 and 160149919008
+  matched across Go, both mixed directions and Rust. Losing the committed
+  response, retrying and duplicating produced two Admin RPCs and one active
+  signal. The Rust controls also reject unsupported mixed batches.
+* In 51802876958 (10/10), job 160149930399 rejected the changed payload at
+  15:03:53 and replayed epoch 1 task 1048635 before reset task 2097180.
+  With acknowledgments withheld, the persisted cursor remained 1048576 and
+  the two histories matched all 3 and 7 source events at 15:04:01.
+* In 51802880369 (8/8), job 160149941419 delayed root task 1048589 and
+  marker 1048602. At 14:58:59 both persisted and wire cursors reached
+  1048604 and both three-event histories matched. This checks an absent
+  receiver prefix with a complete root. A sender without a durable reader
+  is a different failure mode and remains outside this comparison.
+* Expanded CI 51802865789 passed on attempt 1. Job 160154161566 logged
+  330 successful comparison rows across 15 Rust configurations against 22
+  Go controls, including the isolated Worker comparisons.
