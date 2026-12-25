@@ -840,7 +840,7 @@ func TestScheduleTakeover(t *testing.T) {
 						summary := deployment().Versions[spareKey]
 						groups := v.VersionState.GetComputeConfig().GetScalingGroups()
 						primary := groups["primary"]
-						if len(groups) == n && len(live.Spec.ScalingGroupSpecs) == n && primary.GetProviderType() == "test-invoke" && strings.Join(primary.RegionIds, ",") == region && strings.Join(live.Spec.ScalingGroupSpecs["primary"].RegionIds, ",") == region && v.VersionState.LastModifierIdentity == identity && v.VersionState.GetComputeStatus().GetProviderValidation() != nil && proto.Equal(v.VersionState.ComputeConfig, summary.GetComputeConfig()) && (n == 1 || groups["extra"].GetProviderType() == "test-invoke") {
+						if len(groups) == n && len(live.Spec.ScalingGroupSpecs) == n && primary.GetProviderType() == "test-invoke" && len(primary.TaskQueueTypes) == 1 && primary.TaskQueueTypes[0] == enumspb.TASK_QUEUE_TYPE_WORKFLOW && strings.Join(primary.RegionIds, ",") == region && strings.Join(live.Spec.ScalingGroupSpecs["primary"].RegionIds, ",") == region && v.VersionState.LastModifierIdentity == identity && v.VersionState.GetComputeStatus().GetProviderValidation() != nil && proto.Equal(v.VersionState.ComputeConfig, summary.GetComputeConfig()) && (n == 1 || groups["extra"].GetProviderType() == "test-invoke") {
 							return
 						}
 						if time.Now().After(deadline) {
@@ -867,7 +867,8 @@ func TestScheduleTakeover(t *testing.T) {
 				check("go", 2, "")
 				next(rust)
 				check("go", 2, "")
-				primary := testGroup(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+				// The region-only mask must preserve the original workflow task type.
+				primary := testGroup(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 				primary.RegionIds = []string{"eval"}
 				if err := mutate(&deploymentspb.UpdateComputeConfigArgs{Identity: "rust", RemoveScalingGroups: []string{"extra"}, UpsertScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{"primary": {ScalingGroup: primary, UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"region_ids"}}}}}); err != nil {
 					t.Fatal(err)
@@ -1172,11 +1173,13 @@ func TestScheduleTakeover(t *testing.T) {
 			if id == deletedID {
 				last = ""
 			}
+			seen := make(map[string]bool)
 			count := 0
 			for runID := start; runID != last; {
-				if runID == "" || count > 20 {
-					t.Fatalf("broken continuation chain for %s", id)
+				if runID == "" || seen[runID] {
+					t.Fatalf("broken continuation chain for %s after %d runs at %q", id, count, runID)
 				}
+				seen[runID] = true
 				events := cli.GetWorkflowHistory(ctx, id, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 				history := &historypb.History{}
 				runID = ""
@@ -1222,6 +1225,7 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				count++
 			}
+			t.Logf("Go and Rust replayed %d closed runs for %s", count, id)
 			if id == deletedID && count < 2 || automatic && id != deletedID && count < 4 || !automatic && ((id == parent && count != 5) || (id == version && count != 8)) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
