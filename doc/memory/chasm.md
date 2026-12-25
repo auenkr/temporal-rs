@@ -860,3 +860,44 @@ on retry after deployment-parent timed out at takeover_test.go:852
 on the first run. No deadline change was needed. The initial manifest
 push preceded Actions lockfile generation. Use the post-lock results
 above for this branch.
+
+### Internal scheduler completion after real workflow closure
+
+The scheduler_delivery scenario uses the opt-in History feature
+eval-scheduler-delivery. It includes eval-scheduler-start. A normal
+build keeps both paths guarded. The only supported outbound case here
+is a successful workflow with one automatic schedule callback. The
+callback destination is temporal://internal. Require the request ID
+from the envelope to match the callback state, the same namespace, a
+scheduler root with an exact run, and the matching callback map key.
+Revalidate persisted callbacks when loading a Go-owned workflow.
+The namespace and run must survive handoff. Never relax a scheduler
+reference to the current run.
+
+Workflow completion persists the outbound invocation with the normal
+callback task. Read the first result payload and close timestamp from
+the workflow completion event under its lease. Release that lease,
+route CompleteNexusOperationChasm through the existing History client,
+then revalidate the invocation before recording the outcome. This
+avoids holding the source workflow lock while acquiring the scheduler.
+Internal callback tokens stay out of HTTP.
+
+For this comparison Go owns generation of a single automatic interval
+start and records its real target run in the scheduler. Limit actions
+to one and pause before starting the target worker. The selected
+History then owns both workflow closure and scheduler completion.
+Check the source callback and receiver independently before injecting
+a late result. A successful callback alone cannot prove reconciliation,
+because unknown request IDs are intentionally acknowledged. Check
+the receiver's exact result, run, request ID and close time across a
+restart and Go takeover. This fixture does not enable ongoing active
+scheduling, failed workflow closure or legacy tokens without envelopes.
+
+At ff4d338d scheduler_delivery 51787484574 passed all eight combinations
+with iterations=1. The logs show four Rust closures, four Go closures,
+eight same-owner restarts and eight Go takeovers. Each of the 24 phases
+verified a single successful callback attempt and replayed a conflicting
+duplicate while preserving the completed start and payload. History
+CHASM handoff 51787113917 and Worker components 51787113767 passed.
+After formatting and a test-only borrow fix, default CI 51790416117 at
+84d1bce1 passed 176/176 comparisons and the negative envelope tests.
