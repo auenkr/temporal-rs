@@ -31,7 +31,15 @@ type Result struct {
 	Scenarios []Scenario `json:"scenarios"`
 }
 
+type VisibilityTiming struct {
+	SleepUS int64 `json:"sleep_us"`
+	RPCUS int64 `json:"rpc_us"`
+	Calls int `json:"calls"`
+	Throttles int `json:"throttles"`
+}
+
 type ApplicationDriver struct {
+	Visibility VisibilityTiming `json:"visibility"`
 	PID        int    `json:"pid"`
 	Executable string `json:"executable"`
 	Identity   string `json:"identity"`

@@ -129,7 +129,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	namespace := "evals-" + uuid.NewString()
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
 	applicationCandidate := application && os.Getenv("APPLICATION_IMPL") != ""
-	if applicationCandidate {
+	rustDriver := applicationCandidate && os.Getenv("APPLICATION_IMPL") == "rust" && os.Getenv("APPLICATION_DRIVER") == "rust"
+	if applicationCandidate && !rustDriver {
 		for _, service := range cluster.Services {
 			if impl[service] != impl["worker"] {
 				return errors.New("application comparison requires uniform service implementations")
@@ -169,11 +170,11 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 
 	if application && os.Getenv("APPLICATION_IMPL") == "rust" {
+		if rustDriver {
+			return runRustDriver(ctx, namespace, result, iterations)
+		}
 		if impl["worker"] != cluster.Rust {
 			return errors.New("Rust application requires all Rust services")
-		}
-		if os.Getenv("APPLICATION_DRIVER") == "rust" {
-			return runRustDriver(ctx, namespace, result, iterations)
 		}
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}

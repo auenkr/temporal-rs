@@ -22,7 +22,16 @@ use tonic::IntoRequest;
 use uuid::Uuid;
 
 #[derive(Default, Serialize)]
+struct Visibility {
+    sleep_us: u64,
+    rpc_us: u64,
+    calls: usize,
+    throttles: usize,
+}
+
+#[derive(Default, Serialize)]
 struct Evidence {
+    visibility: Visibility,
     identity: String,
     worker: String,
     runs: usize,
@@ -207,9 +216,12 @@ impl Driver {
                                 {
                                     return Err(error);
                                 }
+                                self.evidence.visibility.throttles += 1;
                             }
                         }
+                        let sleep = Instant::now();
                         tokio::time::sleep(Duration::from_millis(200)).await;
+                        self.evidence.visibility.sleep_us += sleep.elapsed().as_micros() as u64;
                     }
                 })
                 .await
@@ -236,7 +248,7 @@ impl Driver {
         self.history(id, handle.run_id(), "workflow_activity").await
     }
 
-    async fn visible(&self, prefix: &str, expected: &BTreeSet<String>) -> Result<bool> {
+    async fn visible(&mut self, prefix: &str, expected: &BTreeSet<String>) -> Result<bool> {
         let query = format!(
             "WorkflowId STARTS_WITH \"{prefix}\" AND WorkflowType = 'activityWorkflow' AND ExecutionStatus = 'Completed'"
         );
@@ -244,6 +256,7 @@ impl Driver {
         let mut seen = BTreeSet::new();
         let mut next_page_token = Default::default();
         loop {
+            let start = Instant::now();
             let page = service
                 .list_workflow_executions(
                     api::ListWorkflowExecutionsRequest {
@@ -254,8 +267,10 @@ impl Driver {
                     }
                     .into_request(),
                 )
-                .await?
-                .into_inner();
+                .await;
+            self.evidence.visibility.rpc_us += start.elapsed().as_micros() as u64;
+            self.evidence.visibility.calls += 1;
+            let page = page?.into_inner();
             ensure!(
                 page.executions.len() <= 2,
                 "visibility page exceeded requested size"
@@ -276,6 +291,7 @@ impl Driver {
                 break;
             }
         }
+        let start = Instant::now();
         let counted = service
             .count_workflow_executions(
                 api::CountWorkflowExecutionsRequest {
@@ -284,8 +300,10 @@ impl Driver {
                 }
                 .into_request(),
             )
-            .await?
-            .into_inner();
+            .await;
+        self.evidence.visibility.rpc_us += start.elapsed().as_micros() as u64;
+        self.evidence.visibility.calls += 1;
+        let counted = counted?.into_inner();
         Ok(&seen == expected && counted.count == 3)
     }
 
