@@ -94,7 +94,7 @@ jobs:
           set -o pipefail
           printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/activity_cancel_test.go" "$PWD/worker/testdata/activity_cancel_test.go" > "$RUNNER_TEMP/cancel.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/cancel.json" -v -count=1 -timeout 15m -run '^TestActivityCancel$' ./cmd/evals | tee "$RUNNER_TEMP/cancel.log"
-          for name in history-go swap-go-rust history-rust swap-rust-go; do
+          for name in history-go swap-go-rust history-rust swap-rust-go history-{go,rust}/pagination/{running,closed} history-{go,rust}/{go,rust}-worker; do
             grep -F -- "--- PASS: TestActivityCancel/$name (" "$RUNNER_TEMP/cancel.log"
           done
       - name: Compare the DLQ calls of History and Frontend, and purge and merge with workers that replace each other

@@ -589,6 +589,69 @@ func TestActivityCancel(t *testing.T) {
 		}
 	}
 
+	// Keep a real persistence continuation while committing more events. The
+	// last page must include those writes, even if one of them closes the run.
+	pagination := func(t *testing.T) {
+		for _, mode := range []string{"running", "closed"} {
+			t.Run(mode, func(t *testing.T) {
+				r := newRun(t)
+				r.begin("a")
+				r.startActivities(1)
+				r.signal()
+				r.poll()
+				if mode == "closed" {
+					r.must(r.respond(cancelActivityCommand(5)))
+					r.awaitCommand()
+					r.must(r.cancelActivity("a"))
+					r.poll()
+				}
+				before, err := cancelHistory(ctx, api, r.ns, r.id)
+				r.must(err)
+				req := &workflowservice.GetWorkflowExecutionHistoryRequest{
+					Namespace: r.ns, Execution: &commonpb.WorkflowExecution{WorkflowId: r.id}, MaximumPageSize: 2,
+				}
+				page, err := api.GetWorkflowExecutionHistory(ctx, req)
+				r.must(err)
+				got := &historypb.History{Events: page.GetHistory().GetEvents()}
+				if len(page.NextPageToken) == 0 || len(got.Events) == 0 || len(got.Events) >= len(before.Events) {
+					t.Fatalf("expected a partial first page, got %d of %d events", len(got.Events), len(before.Events))
+				}
+				if mode == "closed" {
+					r.must(r.respond(completeCommand()))
+				} else {
+					r.must(r.respond(cancelActivityCommand(5)))
+					r.awaitCommand()
+					r.must(r.cancelActivity("a"))
+				}
+				pages := 1
+				for len(page.NextPageToken) > 0 {
+					if pages > len(before.Events)+2 {
+						t.Fatal("history pagination did not terminate")
+					}
+					req.NextPageToken = page.NextPageToken
+					page, err = api.GetWorkflowExecutionHistory(ctx, req)
+					r.must(err)
+					got.Events = append(got.Events, page.GetHistory().GetEvents()...)
+					pages++
+				}
+				want, err := cancelHistory(ctx, api, r.ns, r.id)
+				r.must(err)
+				if len(want.Events) <= len(before.Events) || !proto.Equal(got, want) {
+					t.Fatalf("writes during pagination: before=%d paged=%v fresh=%v", len(before.Events), got, want)
+				}
+				if !cancelHas(got, enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED) ||
+					cancelHas(got, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED) != (mode == "closed") {
+					t.Fatalf("unexpected %s history %v", mode, got)
+				}
+				t.Logf("%s: %d pages, %d original events, %d after writes", mode, pages, len(before.Events), len(got.Events))
+				compare(t, "pagination-"+mode, r.result())
+				if mode == "running" {
+					r.finish()
+				}
+			})
+		}
+	}
+
 	raw := func(t *testing.T) {
 		runs := map[string]*cancelRun{}
 		for _, test := range cancelCases {
@@ -810,6 +873,7 @@ func TestActivityCancel(t *testing.T) {
 		}
 	}
 	all := func(t *testing.T) {
+		t.Run("pagination", pagination)
 		t.Run("calls", raw)
 		t.Run("race", rawRace)
 		for _, side := range []string{cluster.Go, cluster.Rust} {

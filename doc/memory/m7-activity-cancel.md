@@ -28,7 +28,7 @@ started events of the next attempt, which are not written yet. It now adds them 
 speculative task too, unless the caller is the CLI or the UI or
 `history.sendTransientOrSpeculativeWorkflowTaskEvents` is off. As in Go, the last page also gets the
 events that were written while the client read the pages before (`append_latest_events` in
-`temporal-history/src/engine/history.rs`). No test covers that second part.
+`temporal-history/src/engine/history.rs`). The pagination comparison below covers that second part.
 
 ## Good to know
 
@@ -45,3 +45,7 @@ events that were written while the client read the pages before (`append_latest_
 - Worker compatibility, run 51734229092 on `f50f1d1b`: passed, all of `TestActivityCancel` and the DLQ,
   schedule, drainage and batch comparisons that were there before.
 - CI, run 51734225356 on `f50f1d1b`: passed, with the general evals.
+
+## Integration with main 919987de
+
+Preserve the DLQ and activity_cancel examples and the original Worker gates. TestActivityCancel now reads a partial page with a nonempty continuation before committing a cancellation request and activity cancellation, or before completing a workflow after cancellation. Each case drains the original token and requires exact protobuf equality with a fresh contiguous history, including the expected open or closed state. The normalized histories and control commands are compared across Go and Rust History. The workflow explicitly requires both pagination cases and both SDK worker cases on each History implementation.
