@@ -560,3 +560,49 @@ system queue ownership tests, which remain separate CI gates.
 
 Full CI 51794744229 also passed on fe38e3d0, including the production
 rejection gate and isolated Rust Worker against all eight Go Worker controls.
+
+### Visibility throttling with History integration e3085c9e
+
+Actions 51803595828 on ebb8d259 (e3085c9e plus SDK grid and notes
+39fff289, with probe instrumentation) passed 16 combinations × five
+scenarios × ten iterations and the original controls. In the earlier
+51794847441 artifacts, grouping `app_rust_driver*.json` by
+`services.frontend.impl` gives 346 throttled out of 1,227 calls on Go
+and 352 out of 1,229 on Rust. Those artifacts lacked per-method counters.
+
+The new run used the same official SDK driver for both Frontends.
+These totals cover 80 visibility iterations per Frontend, excluding
+registration, readiness and the separate controlled probes.
+
+| Frontend | Poll attempts | List throttled / calls | Count throttled / calls | Sleep seconds | SDK read seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Go | 510 | 48 / 978 | 379 / 462 | 86.467 | 1.626 |
+| Rust | 450 | 48 / 857 | 321 / 402 | 74.390 | 1.379 |
+
+The number of reads varies with timing. Both implementations assign
+priority 1 to ListWorkflowExecutions and CountWorkflowExecutions in the
+same visibility category. Go `common/dynamicconfig/constants.go` and
+Rust `temporal-dynamicconfig/src/keys.rs` default to 10 per namespace
+per second, burst ratio 1 and global override 0. The eval uses one
+Frontend per cluster and leaves these values unchanged.
+
+For equal offered load, inspect `application_driver.visibility.probes`.
+After the timed scenarios each arm waits 1.5 seconds before each of three
+sequences using an empty-result workflow ID. Uppercase L/C denotes a
+successful empty List/Count and lowercase denotes ResourceExhausted.
+All 16 arms returned `LCLCLCLCLClclclclclc` and `CLCLCLCLCLclclclclcl`
+for reversed 20-call bursts (10.7–28.3 ms). Exactly ten calls succeeded
+in each order, consistent with one shared burst of ten. All 320 calls
+spaced by 125 ms plus request time succeeded. The probe records timing
+and outcomes without asserting a scheduling-sensitive exact cutoff.
+
+For three completed workflows the usual timed poll requires two pages
+and a Count. A throttled read restarts the Rust driver's entire poll
+after 200 ms, enough for about two new tokens at 10 RPS. The two pages
+can consume both before Count. This explains why Count took 700 of 796
+throttles despite equal priority. The Go SDK control's outer loop waits
+50 ms on failure and checks list cardinality before Count. SDK-internal
+retries are outside the outer counters. Compare Frontends with the same
+driver and fixed probes. Neither absolute elapsed time nor the different
+number of poll attempts demonstrates a server latency difference.
+No mutation, quota, service endpoint or scenario assertion changed.
