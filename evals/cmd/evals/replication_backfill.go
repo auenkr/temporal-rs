@@ -41,6 +41,7 @@ type gapRelay struct {
 	streams           atomic.Int32
 	originalStream    atomic.Int32
 	markerStream      atomic.Int32
+	retryStream       atomic.Int32
 	attempt           atomic.Int32
 	firstID           atomic.Int64
 	mixedLast         atomic.Int64
@@ -226,7 +227,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if os.Getenv("FORMER_PREFIX") == "stream" {
 					if task.SourceTaskId == r.firstID.Load() {
 						n := r.attempt.Add(1)
-						fmt.Printf("mixed stream delivery=%d id=%d\n", n, task.SourceTaskId)
+						fmt.Printf("mixed stream delivery=%d id=%d stream=%d\n", n, task.SourceTaskId, stream)
+						if n == 2 {
+							r.retryStream.Store(stream)
+						}
 						if n == 1 && r.disconnect != nil {
 							r.originalStream.Store(stream)
 						} else if n == 1 {

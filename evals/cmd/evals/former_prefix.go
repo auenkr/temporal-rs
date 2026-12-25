@@ -93,7 +93,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
-	var committed *historypb.History
+	var committed, beforeDisconnect *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		source, err := fullLocalHistory(local, b.workflow, name, run)
@@ -109,9 +109,15 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			return fmt.Errorf("history mismatch %s", run.RunId)
 		}
 		if count == 7 {
+			if beforeDisconnect != nil && !proto.Equal(beforeDisconnect, replica) {
+				return fmt.Errorf("committed history changed on replay %v", replica)
+			}
 			failed := source.Events[5].GetWorkflowTaskFailedEventAttributes()
 			if !proto.Equal(committed, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.StartedEventId != 5 || failed.ScheduledEventId != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 				return fmt.Errorf("unexpected failover history %v", source)
+			}
+			if r.disconnect != nil && beforeDisconnect == nil {
+				beforeDisconnect = replica
 			}
 		}
 		return nil
@@ -235,8 +241,8 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if y != nil {
 			return y
 		}
-		if r.disconnect != nil && r.markerStream.Load() <= r.originalStream.Load() {
-			return fmt.Errorf("marker did not cross a replacement stream")
+		if r.disconnect != nil && (r.retryStream.Load() <= r.originalStream.Load() || r.markerStream.Load() < r.retryStream.Load()) {
+			return fmt.Errorf("missing replacement stream retry or marker")
 		}
 		if mode == "stream" && (r.attempt.Load() < 2 || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
 			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
@@ -246,6 +252,9 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		if r.resetID.Load() <= r.firstID.Load() || n <= r.resetID.Load() || r.cursor.Load() <= r.resetID.Load() {
 			return fmt.Errorf("missing marker acknowledgement")
+		}
+		if r.disconnect != nil {
+			fmt.Printf("commit retry stream=%d marker stream=%d unchanged events=%d signals=2 duplicates=0\n", r.retryStream.Load(), r.markerStream.Load(), len(beforeDisconnect.Events))
 		}
 		return nil
 	})
