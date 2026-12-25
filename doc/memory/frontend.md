@@ -1104,3 +1104,30 @@ replication configurations (51690355952), joint HTTP takeover
 (51690356583) and full CI (51690240484). These changes are separate
 from the HTTP completion candidate 67bb2ad9, whose exact-head SDK
 and CI results are 51681666242 and 51681666411.
+
+### Forwarding on controlled handoffs and replication continuation
+
+Candidate f54eea8d on wip/m5-forward-handoffs merges the forwarding work
+with cd1b3d89. M6's combined base contains Worker drainage d4ba712e,
+controlled handoffs 02e681b4 and linked replication d0c0ead5. It excludes
+the later provisioning controller and retry/cron branches.
+
+Actions 51703098277 passed all 15 global_restore configurations. Eight
+swap Frontend and compare HTTP dispatch in both directions. The other
+seven exercise two History fork and five continuation topologies without
+a Frontend swap. Keep the reverse receiver's open-run setup after the
+first promotion. Skipping that iteration would bypass successor replay.
+Actions 51703098385 passed the eight Frontend swaps with nexus_tls=true,
+including mutual authentication, HTTP/2, HTTP/1.1 and rejection of the
+wrong server identity. The standalone delivery paths use separate
+fixtures. Forwarded workflow callbacks still require Go History to
+schedule the original operations.
+
+Test invalid certificates before the first valid dispatch to a peer.
+In 51702135704 closing an existing pooled Go HTTP/2 connection returned
+500 without a fresh handshake. Require an actual wrong certificate to
+be presented and zero HTTP requests to reach that peer during rejection.
+A separate receiver job on that first attempt stopped on a canceled
+workflow poll. The new 15 and 8 case runs passed without reruns or
+relaxed status checks. Official SDK 51703098258 matched the duplicate
+run ID, NotFound, query 3, result 7 and replay using unchanged endpoints.
