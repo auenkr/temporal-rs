@@ -131,18 +131,35 @@ impl MutableState {
 }
 
 impl MutableState {
-    pub(crate) fn complete_scheduler_action(&mut self,reference:&ComponentRef,completion:temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion,metrics:&Handler)->Result<bool>{
+    pub(crate) fn complete_scheduler_action(
+        &mut self,
+        reference: &ComponentRef,
+        completion: temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion,
+        metrics: &Handler,
+    ) -> Result<bool> {
         if !reference.path.is_empty() || !self.is_running() || self.scheduler_sentinel()? {
             return Err(Error::not_found("scheduler not found"));
         }
-        if self.chasm_nodes.keys().any(|path|path.starts_with("Backfillers#")) {
+        if self
+            .chasm_nodes
+            .keys()
+            .any(|path| path.starts_with("Backfillers#"))
+        {
             return Err(Error::NotPorted("scheduler backfills"));
         }
-        let nodes=self.chasm_nodes.clone();
-        let mut backend=Backend{state:self,metrics,tasks:Vec::new()};
-        let mut tree=Tree::load(registry()?,&backend,nodes)?;
-        let changed=tree.update(&mut backend,reference,Intent::Progress,|ctx,root|scheduler::handle_completion(ctx,root,completion))?;
-        if changed {Self::commit_tree(tree,&mut backend)?;}
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let changed = tree.update(&mut backend, reference, Intent::Progress, |ctx, root| {
+            scheduler::handle_completion(ctx, root, completion)
+        })?;
+        if changed {
+            Self::commit_tree(tree, &mut backend)?;
+        }
         Ok(changed)
     }
 }
