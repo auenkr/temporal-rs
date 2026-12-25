@@ -1482,3 +1482,24 @@ cursor reached 1048592, but GetShard had no reader yet when the relay
 held the ack for task 1048596. Wait for the reader before initiating the
 first failover. This keeps the default shard flush intervals and leaves the
 post-commit cursor, restart, duplicate and exact history checks intact.
+
+### Cold sender before the first replication checkpoint
+
+Go's single-stack StreamSenderImpl.catchupBeginWatermark in
+go/service/history/replication/stream_sender.go and Rust's reader_position
+fallback in rust/crates/temporal-history/src/handler/replication.rs both
+begin at the queue end if the queue or reader is missing. If a sender dies
+before its first reader state reaches storage, reconnecting to a cold sender
+can skip an earlier unacknowledged backlog. Neither implementation promises
+automatic replay across that boundary. A wire ack alone does not establish
+a durable reader. This is a shared limitation inferred from both code paths,
+not an observed production loss or a tested sender crash.
+
+The restart control in dff52b15 waits for a persisted sender reader via
+GetShard, withholds a subsequent acknowledgment after the receiver commits,
+and restarts only the receiver. The sender retains its in-memory reader.
+The test checks replay of the same task ID and final exact histories.
+Jobs 160030538425 and 160044824682 on 03cf5404 stopped at the absent
+checkpoint before actually restarting History. Do not count those as
+evidence of losing a committed event or change the sender fallback to make
+the test pass.
