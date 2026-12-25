@@ -73,3 +73,10 @@ fixtures for inactive History and a remote Frontend. It checks grouped payloads,
 request IDs, caller identity, deadlines and the activity attempt after an outage
 and a timeout. This exercises the forwarding protocol without running two
 replicated clusters.
+
+[Worker compatibility](https://github.com/auenkr/temporal-rs/actions/runs/51713700903)
+and [CI including the eight-way matrix](https://github.com/auenkr/temporal-rs/actions/runs/51713340986)
+passed on `13dfa91f`. Both History implementations used `history-service` at nine
+children and `temporal-sys-parent-close-policy-workflow` at ten. Both processors
+forwarded terminate and cancel together, omitted abandon and completed on attempt
+three after Unavailable and deadline expiry. Both live Worker handoffs passed.
