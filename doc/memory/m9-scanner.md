@@ -413,3 +413,42 @@ passed disabled and enabled History startup, shutdown, SQL crash recovery,
 Go/Rust handoffs, cancellation and task queue server comparisons. Worker
 compatibility 51795303606 and CI 51795306635 passed on the same commit.
 These results cover disposable fixtures only. Production activation stays off.
+
+### Execution scanner, read-only mutable state checks
+
+Branch wip/m4-execution-read, code 6452604a based on 50adadf7. At Go pin
+6f1263af4e13f70502187053004d4680d582e043 the executions task pages with
+ListConcreteExecutions, but common/persistence/sql/execution.go returns
+Unimplemented. Rust SQL returns the same error. Assert this on both stores
+before claiming SQL coverage. Do not register a SQL execution scanner on
+this basis. In particular, the Go task's handleFailures can call Admin
+DeleteWorkflowExecution. The overlay calls only NewMutableStateValidator
+and Validate, exposes private failure tags and never invokes that task.
+
+Actions scanner.yml with execution_only=true passed 51804693533 on
+PostgreSQL (160155716376), MySQL (160155715990) and scanner unit and
+server guards (160155716276). The eval starts eight unique single-run
+workflows in a fresh evals namespace on temporal_scanner_eval, terminating
+four as fixture setup. The harness pages the namespace by workflow ID
+in groups of 3, 3 and 2 and checks every run ID against the start result.
+This cursor is valid only for these unique IDs. Each reader loads the
+full key via its own execution manager. All injected defects stay in
+memory. Rust starts a fresh process per read. The harness discards the
+first result of page two, rereads from the previous completed boundary
+and compares the result across the restart. Both stores passed Go-only,
+Rust-only, Go/Rust/Go and Rust/Go/Rust. These are reader handoffs with a
+simulated interrupted page. Native SQL scanner tokens, durable workflow
+recovery, history event traversal and repair remain outside this check.
+
+The healthy open and closed states had no failures. Zero and last+1
+failed for activity, timer, child, request cancellation and signal IDs,
+while 1 and last passed. Empty current history skipped validation. Invalid
+history index and missing closed update time gave distinct errors. With
+24h retention plus a 2h buffer the 48h state reported only retention,
+whereas the 25h state still reported the injected signal failure. The
+Rust validator accepts a namespace retention lookup and clock from its
+caller. No global registration, dynamic defaults or SQL guards changed.
+
+The expanded scanner matrix 51805485719 passed 35/35, including the
+existing task queue and History cases. CI 51804633341 passed on the same
+6452604a revision, including service swaps and isolated Worker controls.
