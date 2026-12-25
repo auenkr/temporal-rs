@@ -1,92 +1,184 @@
 //! The scheduler reservation used while a V1 schedule owns the business ID.
-use temporal_common::{clock::add,error::ServiceError,go::Duration,timestamp::{from_proto_duration,from_proto_timestamp,to_proto_timestamp,to_proto_duration}};
-use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{SchedulerState,SchedulerIdleTask,Event,EventLog};
-use crate::component::{Component,ComponentField,Handle,LifecycleState};
-use crate::context::{Context,MutableContext};
-use crate::registry::{ComponentType,Library};
-use crate::task::{TaskHandler,PureTaskHandler,TaskAttributes,TaskInvocation};
+use crate::component::{Component, ComponentField, Handle, LifecycleState};
+use crate::context::{Context, MutableContext};
+use crate::registry::{ComponentType, Library};
+use crate::task::{PureTaskHandler, TaskAttributes, TaskHandler, TaskInvocation};
 use crate::type_id::generate_type_id;
+use temporal_common::{
+    clock::add,
+    error::ServiceError,
+    go::Duration,
+    timestamp::{from_proto_duration, from_proto_timestamp, to_proto_duration, to_proto_timestamp},
+};
+use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
+    Event, EventLog, SchedulerIdleTask, SchedulerState,
+};
 
-pub fn archetype()->u32{generate_type_id("scheduler.scheduler")}
-pub fn library()->Library{
+pub fn archetype() -> u32 {
+    generate_type_id("scheduler.scheduler")
+}
+pub fn library() -> Library {
     Library::new("scheduler")
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
-        .task(crate::task::TaskType::pure("idle",Idle))
+        .task(crate::task::TaskType::pure("idle", Idle))
 }
 pub struct Scheduler;
 struct Log;
 struct Idle;
-const LOG:ComponentField<Log>=ComponentField::new("EventLog");
+const LOG: ComponentField<Log> = ComponentField::new("EventLog");
 
-impl Component for Scheduler{
-    type Data=SchedulerState;
-    const FIELDS:&'static [&'static str]=&[LOG.name(),"Generator","Invoker","Backfillers","LastCompletionResult","Visibility"];
-    fn lifecycle_state(ctx:&Context<'_>,this:Handle<Self>)->Result<LifecycleState,ServiceError>{
-        Ok(if ctx.data(this)?.closed{LifecycleState::Completed}else{LifecycleState::Running})
+impl Component for Scheduler {
+    type Data = SchedulerState;
+    const FIELDS: &'static [&'static str] = &[
+        LOG.name(),
+        "Generator",
+        "Invoker",
+        "Backfillers",
+        "LastCompletionResult",
+        "Visibility",
+    ];
+    fn lifecycle_state(
+        ctx: &Context<'_>,
+        this: Handle<Self>,
+    ) -> Result<LifecycleState, ServiceError> {
+        Ok(if ctx.data(this)?.closed {
+            LifecycleState::Completed
+        } else {
+            LifecycleState::Running
+        })
     }
 }
-impl Component for Log{
-    type Data=EventLog;
-    fn lifecycle_state(_:&Context<'_>,_:Handle<Self>)->Result<LifecycleState,ServiceError>{Ok(LifecycleState::Running)}
-}
-
-pub fn reserve(ctx:&mut MutableContext<'_>,root:Handle<Scheduler>)->Result<(),ServiceError>{
-    let now=ctx.now();
-    ctx.data_mut(root)?.info.get_or_insert_default().create_time=Some(to_proto_timestamp(now));
-    ctx.set_component(root,LOG,EventLog::default())?;
-    let ttl=Duration::from_secs(15*60);
-    ctx.add_task::<Idle>(root,TaskAttributes::at(add(now,ttl)),SchedulerIdleTask{idle_time_total:Some(to_proto_duration(ttl))})
-}
-
-impl TaskHandler for Idle{
-    type Component=Scheduler;
-    type Task=SchedulerIdleTask;
-}
-
-impl PureTaskHandler for Idle{
-    fn validate(&self,ctx:&Context<'_>,root:Handle<Scheduler>,invocation:&TaskInvocation,task:&SchedulerIdleTask)->Result<bool,ServiceError>{
-        let s=ctx.data(root)?;
-        if !s.sentinel || s.closed{return Ok(false)}
-        let Some(created)=s.info.as_ref().and_then(|info|info.create_time.as_ref()) else{return Ok(false)};
-        let deadline=add(from_proto_timestamp(Some(created)),from_proto_duration(task.idle_time_total.as_ref()));
-        Ok(invocation.attributes.scheduled_time.is_some_and(|at|at>=deadline))
+impl Component for Log {
+    type Data = EventLog;
+    fn lifecycle_state(_: &Context<'_>, _: Handle<Self>) -> Result<LifecycleState, ServiceError> {
+        Ok(LifecycleState::Running)
     }
-    fn execute(&self,ctx:&mut MutableContext<'_>,root:Handle<Scheduler>,_:&TaskAttributes,_:&SchedulerIdleTask)->Result<(),ServiceError>{
-        let log=match ctx.component(root,LOG)?{
-            Some(log)=>log,
-            None=>ctx.set_component(root,LOG,EventLog::default())?,
+}
+
+pub fn reserve(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>) -> Result<(), ServiceError> {
+    let now = ctx.now();
+    ctx.data_mut(root)?.info.get_or_insert_default().create_time = Some(to_proto_timestamp(now));
+    ctx.set_component(root, LOG, EventLog::default())?;
+    let ttl = Duration::from_secs(15 * 60);
+    ctx.add_task::<Idle>(
+        root,
+        TaskAttributes::at(add(now, ttl)),
+        SchedulerIdleTask {
+            idle_time_total: Some(to_proto_duration(ttl)),
+        },
+    )
+}
+
+impl TaskHandler for Idle {
+    type Component = Scheduler;
+    type Task = SchedulerIdleTask;
+}
+
+impl PureTaskHandler for Idle {
+    fn validate(
+        &self,
+        ctx: &Context<'_>,
+        root: Handle<Scheduler>,
+        invocation: &TaskInvocation,
+        task: &SchedulerIdleTask,
+    ) -> Result<bool, ServiceError> {
+        let s = ctx.data(root)?;
+        if !s.sentinel || s.closed {
+            return Ok(false);
+        }
+        let Some(created) = s.info.as_ref().and_then(|info| info.create_time.as_ref()) else {
+            return Ok(false);
         };
-        let now=ctx.now();
-        ctx.data_mut(log)?.events.push(Event{time:Some(to_proto_timestamp(now)),message:"schedule closed from idle timer".into()});
-        ctx.data_mut(root)?.closed=true;
+        let deadline = add(
+            from_proto_timestamp(Some(created)),
+            from_proto_duration(task.idle_time_total.as_ref()),
+        );
+        Ok(invocation
+            .attributes
+            .scheduled_time
+            .is_some_and(|at| at >= deadline))
+    }
+    fn execute(
+        &self,
+        ctx: &mut MutableContext<'_>,
+        root: Handle<Scheduler>,
+        _: &TaskAttributes,
+        _: &SchedulerIdleTask,
+    ) -> Result<(), ServiceError> {
+        let log = match ctx.component(root, LOG)? {
+            Some(log) => log,
+            None => ctx.set_component(root, LOG, EventLog::default())?,
+        };
+        let now = ctx.now();
+        ctx.data_mut(log)?.events.push(Event {
+            time: Some(to_proto_timestamp(now)),
+            message: "schedule closed from idle timer".into(),
+        });
+        ctx.data_mut(root)?.closed = true;
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests{
+mod tests {
     use super::*;
+    use crate::{
+        component_ref::ComponentRef,
+        context::Intent,
+        live::{
+            Tree,
+            tests::{Backend, seconds},
+        },
+        registry::Registry,
+    };
     use std::sync::Arc;
-    use crate::{component_ref::ComponentRef,context::Intent,live::{Tree,tests::{Backend,seconds}},registry::Registry};
 
     #[test]
-    fn idle_task_survives_reload_and_closes_only_at_the_deadline(){
-        let mut registry=Registry::default();
+    fn idle_task_survives_reload_and_closes_only_at_the_deadline() {
+        let mut registry = Registry::default();
         registry.register(library()).unwrap();
-        let registry=Arc::new(registry);
-        let mut backend=Backend::new(false);
-        let mut tree=Tree::create::<Scheduler>(registry.clone(),&backend,SchedulerState{sentinel:true,..Default::default()}).unwrap();
-        tree.update(&mut backend,&ComponentRef::default(),Intent::Progress,reserve).unwrap();
-        let nodes=tree.close(&mut backend,None).unwrap().updated;
+        let registry = Arc::new(registry);
+        let mut backend = Backend::new(false);
+        let mut tree = Tree::create::<Scheduler>(
+            registry.clone(),
+            &backend,
+            SchedulerState {
+                sentinel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            reserve,
+        )
+        .unwrap();
+        let nodes = tree.close(&mut backend, None).unwrap().updated;
         backend.commit();
-        let mut tree=Tree::load(registry,&backend,nodes).unwrap();
-        backend.now=seconds(899);
-        assert_eq!(tree.run_due_pure_tasks(&mut backend,seconds(899)).unwrap(),0);
-        backend.now=seconds(900);
-        assert_eq!(tree.run_due_pure_tasks(&mut backend,seconds(900)).unwrap(),1);
-        tree.close(&mut backend,None).unwrap();
-        assert!(tree.read::<Scheduler,_>(&backend,&ComponentRef::default(),|ctx,h|Ok(ctx.data(h)?.closed)).unwrap());
-        assert_eq!(tree.run_due_pure_tasks(&mut backend,seconds(901)).unwrap(),0);
+        let mut tree = Tree::load(registry, &backend, nodes).unwrap();
+        backend.now = seconds(899);
+        assert_eq!(
+            tree.run_due_pure_tasks(&mut backend, seconds(899)).unwrap(),
+            0
+        );
+        backend.now = seconds(900);
+        assert_eq!(
+            tree.run_due_pure_tasks(&mut backend, seconds(900)).unwrap(),
+            1
+        );
+        tree.close(&mut backend, None).unwrap();
+        assert!(
+            tree.read::<Scheduler, _>(&backend, &ComponentRef::default(), |ctx, h| Ok(ctx
+                .data(h)?
+                .closed))
+                .unwrap()
+        );
+        assert_eq!(
+            tree.run_due_pure_tasks(&mut backend, seconds(901)).unwrap(),
+            0
+        );
     }
 }

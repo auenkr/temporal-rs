@@ -230,7 +230,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let concurrency = temporal_history::handler::concurrency::Handler::new(handler.clone());
     use temporal_proto::temporal::server::chasm::lib::flowcontrol::proto::v1::concurrency_service_server::ConcurrencyServiceServer;
     let routes = Routes::new(reporter)
-        .add_service(SchedulerServiceServer::from_arc(handler.clone()).accept_compressed(tonic::codec::CompressionEncoding::Gzip))
+        .add_service(
+            SchedulerServiceServer::from_arc(handler.clone())
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+        )
         .add_service(
             ConcurrencyServiceServer::new(concurrency)
                 .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
