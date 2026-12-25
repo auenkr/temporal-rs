@@ -263,6 +263,7 @@ impl WorkflowApi {
                             &key,
                             &state.execution_info().first_execution_run_id,
                             version,
+                            None,
                         )
                         .await?
                         .ok_or(Error::NotPorted("unrelated non-current replication"))?,
@@ -279,7 +280,8 @@ impl WorkflowApi {
                     }
                 }
                 if first.event_id < next && state.event_version(first.event_id)? != version {
-                    if late_for.is_some() {
+                    if late_for.is_some() || !state.execution_info().new_execution_run_id.is_empty()
+                    {
                         return Err(Error::NotPorted("non-current replication fork"));
                     }
                     return self.resolve_replication_fork(lease, history, batches).await;
@@ -300,12 +302,30 @@ impl WorkflowApi {
                         return Err(Error::NotPorted("replication branch conflict"));
                     }
                 }
-                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
-                if batches.is_empty() {
+                if first.event_id == 1 {
+                    let incoming = WorkflowExecutionStartedEventAttributes::of(first)?;
+                    let stored = super::updates::loader(shard.as_ref())
+                        .start_event(state)
+                        .await?;
+                    let original = WorkflowExecutionStartedEventAttributes::of(&stored)?;
+                    if incoming.first_execution_run_id != original.first_execution_run_id
+                        || incoming.original_execution_run_id != original.original_execution_run_id
+                        || incoming.continued_execution_run_id
+                            != original.continued_execution_run_id
+                    {
+                        return Err(Error::invalid_argument(
+                            "conflicting continuation start replay",
+                        ));
+                    }
+                }
+                if last.event_id < next {
                     // The original atomic write installed both runs. Never move
                     // current back to this successor on a delayed redelivery.
-                    if !successor.history.is_empty()
-                        && state.execution_info().new_execution_run_id != successor.run_id
+                    let linked = &state.execution_info().new_execution_run_id;
+                    if (!successor.history.is_empty() && *linked != successor.run_id)
+                        || (last.event_id == next - 1
+                            && !linked.is_empty()
+                            && successor_id(last, linked.clone()).is_err())
                     {
                         return Err(Error::invalid_argument("conflicting continuation replay"));
                     }
@@ -314,6 +334,7 @@ impl WorkflowApi {
                 if stale_reset {
                     return Err(Error::NotPorted("advancing a suppressed reset"));
                 }
+                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
                 if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
                     return Err(Error::NotPorted(
                         "replication backfill or partial batch overlap",
@@ -367,29 +388,38 @@ impl WorkflowApi {
                 if !successor.history.is_empty() {
                     return Err(Error::NotPorted("continuation missing predecessor"));
                 }
-                if first.event_id != 1 || first.event_type() != EventType::WorkflowExecutionStarted
-                {
+                if first.event_type() != EventType::WorkflowExecutionStarted {
                     return Err(Error::NotPorted("replication missing start event"));
                 }
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
                 let mut previous_run_id = start.continued_execution_run_id.clone();
+                if !previous_run_id.is_empty()
+                    && (uuid::Uuid::parse_str(&previous_run_id).is_err()
+                        || previous_run_id == key.run_id
+                        || start.original_execution_run_id != key.run_id
+                        || start.first_execution_run_id == key.run_id)
+                {
+                    return Err(Error::invalid_argument("invalid successor predecessor"));
+                }
                 let time = crate::time::time_value(first.event_time.as_ref());
                 late_for = backfill::current_successor(
                     shard.as_ref(),
                     &key,
                     &start.first_execution_run_id,
                     version,
+                    Some(&previous_run_id),
                 )
                 .await?;
                 let prior = if previous_run_id.is_empty() || late_for.is_some() {
+                    if late_for.is_some()
+                        && (start.original_execution_run_id != key.run_id
+                            || (previous_run_id.is_empty()
+                                && start.first_execution_run_id != key.run_id))
+                    {
+                        return Err(Error::invalid_argument("incomplete delayed run identity"));
+                    }
                     None
                 } else {
-                    if uuid::Uuid::parse_str(&previous_run_id).is_err()
-                        || previous_run_id == key.run_id
-                        || start.original_execution_run_id != key.run_id
-                    {
-                        return Err(Error::invalid_argument("invalid successor predecessor"));
-                    }
                     match shard
                         .get_workflow_execution(WorkflowKeyRequest {
                             shard_id: shard.shard_id(),
@@ -475,7 +505,7 @@ impl WorkflowApi {
                 if matches!(current,backfill::Late::Continuation(id) if state.execution_info().new_execution_run_id != id)
                 {
                     return Err(Error::invalid_argument(
-                        "backfill close does not link to current",
+                        "backfill close does not link to immediate successor",
                     ));
                 }
             } else {
