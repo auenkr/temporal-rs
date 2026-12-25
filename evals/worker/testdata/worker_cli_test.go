@@ -384,6 +384,18 @@ func TestGlobalWorkerCLI(t *testing.T) {
 	verify(job, primitives.DLQActivityTQ)
 	for _, queue := range []string{parentQueue, primitives.DefaultWorkerTaskQueue, primitives.DLQActivityTQ} {
 		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			local, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if queue == primitives.DLQActivityTQ && kind == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+				want = 0
+			}
+			if len(local.Pollers) != want || (want == 1 && local.Pollers[0].Identity != identity) {
+				t.Fatalf("queue %s %v expected %d owners with identity %q, got %v", queue, kind, want, identity, local.Pollers)
+			}
+			t.Logf("global queue %s %v owners=%d", queue, kind, want)
 			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: "temporal-system", TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
 			if err != nil {
 				t.Fatal(err)
