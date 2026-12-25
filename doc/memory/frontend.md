@@ -712,8 +712,8 @@ GetNamespaceReplicationMessages reads 100 entries and falls back to the
 cluster acknowledgement for last_retrieved_message_id = -1. Use -1 for
 last_processed_message_id to avoid advancing it in read comparisons.
 GetDLQMessages defaults to 1000, MergeDLQMessages does not. Replication
-merges return the input token in this pin. Namespace DLQ merge still needs
-the namespace replication task executor. Never purge or merge valid tasks
+merges return the input token in this pin, Namespace merges the token of the
+next page ([m8-namespace-replication.md](m8-namespace-replication.md)). Never purge or merge valid tasks
 as part of a read comparison.
 
 Admin and Operator RemoveRemoteCluster both check references from replicated
@@ -762,7 +762,7 @@ available while namespace replication writes are throttled and that rejected
 aliases are absent. HTTP namespace swaps check a typed NamespaceNotFoundFailure
 alongside the successful aliases. Unknown Any types are skipped in the gateway.
 Other remaining gaps include HTTP shorthand, TLS, Nexus, OpenAPI, remote
-namespace restore, replication streams and namespace DLQ execution.
+namespace restore and replication streams.
 
 Run 51597880163 verified Rust deployment creation and Go replay including
 the conflict token and typed HTTP error. In 51598608624 both the version

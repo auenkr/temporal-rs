@@ -1,0 +1,420 @@
+use std::sync::{Mutex, atomic::AtomicBool, atomic::Ordering};
+use std::time::SystemTime;
+
+use async_trait::async_trait;
+use temporal_common::metrics::Capture;
+use temporal_config::Sql;
+use temporal_dynamicconfig::Property;
+use temporal_membership::{ChangedEvent, ResolverError};
+use temporal_persistence::manager::{
+    Calls, ExecutionOptions, ManagerFactory, MetadataManager, RetryPolicy,
+};
+use temporal_persistence::sql::SqlFactory;
+use temporal_persistence::types::GetNamespaceRequest;
+use temporal_proto::temporal::api::{
+    enums::v1::NamespaceState, namespace::v1 as namespacepb, replication::v1 as replicationpb,
+};
+use temporal_proto::temporal::server::api::{
+    adminservice::v1::GetNamespaceReplicationMessagesResponse, enums::v1::NamespaceOperation,
+    matchingservice::v1::ApplyTaskQueueUserDataReplicationEventResponse,
+};
+use tonic::{Response, Status};
+
+use super::*;
+
+const ID: &str = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01";
+const OTHER_ID: &str = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a02";
+
+/// The queue of the source cluster: the ID of a message is its position.
+#[derive(Default)]
+struct Source {
+    tasks: Mutex<Vec<ReplicationTask>>,
+    requests: Mutex<Vec<GetNamespaceReplicationMessagesRequest>>,
+}
+
+impl Source {
+    fn push(&self, task_type: ReplicationTaskType, attributes: Attributes) {
+        let mut tasks = self.tasks.lock().unwrap();
+        let source_task_id = tasks.len().try_into().unwrap();
+        tasks.push(ReplicationTask {
+            task_type: task_type.into(),
+            source_task_id,
+            attributes: Some(attributes),
+            ..Default::default()
+        });
+    }
+
+    fn push_namespace(&self, id: &str, name: &str) {
+        let attributes = Attributes::NamespaceTaskAttributes(namespace(id, name));
+        self.push(ReplicationTaskType::NamespaceTask, attributes);
+    }
+
+    fn push_user_data(&self, id: &str, task_queue: &str) {
+        let attributes = Attributes::TaskQueueUserDataAttributes(TaskQueueUserDataAttributes {
+            namespace_id: id.into(),
+            task_queue_name: task_queue.into(),
+            user_data: Some(Default::default()),
+        });
+        self.push(ReplicationTaskType::TaskQueueUserData, attributes);
+    }
+
+    /// The cursors of all requests, which are equal in each.
+    fn cursors(&self) -> Vec<i64> {
+        let requests = self.requests.lock().unwrap();
+        (requests.iter())
+            .map(|request| {
+                assert_eq!(request.cluster_name, "standby");
+                let cursor = request.last_retrieved_message_id;
+                assert_eq!(request.last_processed_message_id, cursor);
+                cursor
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl AdminService for Source {
+    async fn get_namespace_replication_messages(
+        &self,
+        request: Request<GetNamespaceReplicationMessagesRequest>,
+    ) -> Result<Response<GetNamespaceReplicationMessagesResponse>, Status> {
+        let caller = CallerInfo::from_metadata(request.metadata());
+        assert_eq!(caller, super::caller());
+        let request = request.into_inner();
+        let after = request.last_retrieved_message_id;
+        self.requests.lock().unwrap().push(request);
+        let tasks = self.tasks.lock().unwrap();
+        let new = tasks.iter().filter(|task| task.source_task_id > after);
+        let replication_tasks: Vec<_> = new.cloned().collect();
+        let last = replication_tasks.last().map(|task| task.source_task_id);
+        Ok(Response::new(GetNamespaceReplicationMessagesResponse {
+            messages: Some(ReplicationMessages {
+                replication_tasks,
+                last_retrieved_message_id: last.unwrap_or(after),
+                ..Default::default()
+            }),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Matching {
+    fails: AtomicBool,
+    requests: Mutex<Vec<ApplyTaskQueueUserDataReplicationEventRequest>>,
+}
+
+#[async_trait]
+impl MatchingService for Matching {
+    async fn apply_task_queue_user_data_replication_event(
+        &self,
+        request: Request<ApplyTaskQueueUserDataReplicationEventRequest>,
+    ) -> Result<Response<ApplyTaskQueueUserDataReplicationEventResponse>, Status> {
+        self.requests.lock().unwrap().push(request.into_inner());
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("no matching host"));
+        }
+        Ok(Response::new(Default::default()))
+    }
+}
+
+/// A ring whose owner of everything is the host with this address.
+struct Ring(&'static str);
+
+impl ServiceResolver for Ring {
+    fn lookup(&self, _: &str) -> Result<HostInfo, ResolverError> {
+        Ok(HostInfo::new(self.0, Default::default()))
+    }
+    fn lookup_n(&self, _: &str, _: usize) -> Vec<HostInfo> {
+        self.members()
+    }
+    fn add_listener(
+        &self,
+        _: &str,
+        _: mpsc::Sender<Arc<ChangedEvent>>,
+    ) -> Result<(), ResolverError> {
+        Ok(())
+    }
+    fn remove_listener(&self, _: &str) {}
+    fn members(&self) -> Vec<HostInfo> {
+        vec![HostInfo::new(self.0, Default::default())]
+    }
+    fn available_members(&self) -> Vec<HostInfo> {
+        self.members()
+    }
+    fn request_refresh(&self) {}
+    fn next_lookup_change(&self, _: &str, _: usize) -> Option<SystemTime> {
+        None
+    }
+}
+
+fn namespace(id: &str, name: &str) -> NamespaceTaskAttributes {
+    NamespaceTaskAttributes {
+        namespace_operation: NamespaceOperation::Create.into(),
+        id: id.into(),
+        info: Some(namespacepb::NamespaceInfo {
+            name: name.into(),
+            state: NamespaceState::Registered.into(),
+            ..Default::default()
+        }),
+        config: Some(Default::default()),
+        replication_config: Some(replicationpb::NamespaceReplicationConfig {
+            active_cluster_name: "active".into(),
+            clusters: vec![replicationpb::ClusterReplicationConfig {
+                cluster_name: "standby".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+struct Fixture {
+    source: Arc<Source>,
+    matching: Arc<Matching>,
+    metadata: MetadataManager,
+    queue: NamespaceReplicationQueue,
+    metrics: Arc<Capture>,
+}
+
+/// The standby cluster with an enabled and a disabled remote cluster.
+async fn standby(database: &str, owner: &'static str) -> (Fixture, Dependencies) {
+    let config = Sql {
+        plugin_name: "sqlite".into(),
+        database_name: database.into(),
+        connect_attributes: [("mode".to_owned(), "memory".to_owned())].into(),
+        ..Sql::default()
+    };
+    let stores = Arc::new(SqlFactory::new(&config, "standby").await.unwrap());
+    let calls = Calls::new(RetryPolicy::NEVER, None);
+    let options = ExecutionOptions::default();
+    let factory = ManagerFactory::new(stores, "standby", calls, options, Handler::noop());
+    let metrics = Arc::new(Capture::default());
+    let fixture = Fixture {
+        source: Arc::default(),
+        matching: Arc::default(),
+        metadata: factory.metadata_manager().unwrap(),
+        queue: factory.namespace_replication_queue().await.unwrap(),
+        metrics: metrics.clone(),
+    };
+
+    let clusters = [("active", 1, true), ("standby", 2, true), ("off", 3, false)];
+    let clusters = clusters.map(|(name, version, enabled)| {
+        let info = temporal_config::ClusterInformation {
+            enabled,
+            initial_failover_version: version,
+            rpc_address: "127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        (name.to_owned(), info)
+    });
+    let clusters = temporal_config::ClusterMetadata {
+        enable_global_namespace: true,
+        failover_version_increment: 10,
+        master_cluster_name: "active".into(),
+        current_cluster_name: "standby".into(),
+        cluster_information: clusters.into(),
+        ..Default::default()
+    };
+    let hour = go::Duration::HOUR;
+    let namespaces = temporal_namespace_store::Namespaces(fixture.metadata.clone());
+    let source = fixture.source.clone();
+    let dependencies = Dependencies {
+        cluster: cluster::Metadata::new(&clusters, None, Property::fixed(hour)).unwrap(),
+        remote_admin: Box::new(move |name| {
+            assert_eq!(name, "active");
+            Ok(source.clone())
+        }),
+        matching: fixture.matching.clone(),
+        namespaces: Registry::new(
+            Arc::new(namespaces),
+            "standby",
+            Property::fixed(hour),
+            Property::fixed(false),
+            &Handler::noop(),
+        ),
+        resolver: Arc::new(Ring(owner)),
+        host: HostInfo::new("local", Default::default()),
+        queue: fixture.queue.clone(),
+        executor: TaskExecutor::new("standby", fixture.metadata.clone(), metrics.handler()),
+        metrics: metrics.handler(),
+    };
+    (fixture, dependencies)
+}
+
+impl Fixture {
+    fn processor(&self, dependencies: Dependencies) -> Processor {
+        let source = self.source.clone();
+        let mut processor = Processor::new(Arc::new(dependencies), "active".into(), source);
+        let fast = Exponential::new(go::Duration::MILLISECOND).coefficient(1.0);
+        processor.namespace_retry = fast.max_attempts(3);
+        processor.retry = fast.max_attempts(2);
+        processor
+    }
+
+    async fn exists(&self, name: &str) -> bool {
+        let request = GetNamespaceRequest {
+            name: name.into(),
+            ..Default::default()
+        };
+        self.metadata.get_namespace(&request).await.is_ok()
+    }
+
+    async fn dead_letters(&self) -> Vec<Stored<ReplicationTask>> {
+        let page = self.queue.get_messages_from_dlq(-1, i64::MAX, 10, &[]);
+        page.await.unwrap().0
+    }
+
+    fn outcomes(&self, metric: &str) -> Vec<String> {
+        let recordings = self.metrics.named(metric);
+        let outcomes = recordings.iter().map(|r| r.tags["outcome"].clone());
+        outcomes.collect()
+    }
+}
+
+#[tokio::test]
+async fn applies_batches_in_order() {
+    let (standby, dependencies) = standby("replicator-apply", "local").await;
+    let mut processor = standby.processor(dependencies);
+    standby.source.push_namespace(ID, "one");
+    standby.source.push_user_data(ID, "queue");
+    // Of a namespace that is not here.
+    standby.source.push_user_data(OTHER_ID, "queue");
+    processor.poll().await;
+    assert!(standby.exists("one").await);
+    let expected = ApplyTaskQueueUserDataReplicationEventRequest {
+        namespace_id: ID.into(),
+        task_queue: "queue".into(),
+        user_data: Some(Default::default()),
+        ..Default::default()
+    };
+    assert_eq!(*standby.matching.requests.lock().unwrap(), [expected]);
+    let outcomes = standby.outcomes("task_queue_user_data_replication_apply_outcomes");
+    assert_eq!(outcomes, ["applied", "not_admitted"]);
+
+    // The next request acknowledges the batch, and an empty one changes nothing.
+    processor.poll().await;
+    processor.poll().await;
+    assert_eq!(standby.source.cursors(), [-1, 2, 2]);
+    let attempts = standby.metrics.named("replicator_messages");
+    let types: Vec<_> = (attempts.iter())
+        .map(|r| {
+            assert_eq!(r.tags["operation"], "NamespaceReplicationTask");
+            r.tags["replicationTaskType"].as_str()
+        })
+        .collect();
+    let user_data = "TaskQueueUserData";
+    assert_eq!(types, ["NamespaceTask", user_data, user_data]);
+    assert!(standby.dead_letters().await.is_empty());
+}
+
+#[tokio::test]
+async fn failed_tasks_go_to_the_dead_letter_queue() {
+    let (standby, dependencies) = standby("replicator-dlq", "local").await;
+    let mut processor = standby.processor(dependencies);
+    standby.source.push_namespace(ID, "one");
+    standby.source.push_namespace(OTHER_ID, "one");
+    standby.source.push_user_data(ID, "queue");
+    standby.source.push_namespace(OTHER_ID, "two");
+    standby.matching.fails.store(true, Ordering::SeqCst);
+    processor.poll().await;
+    // The tasks after them are applied.
+    assert!(standby.exists("two").await);
+    assert_eq!(processor.cursor, 3);
+    let dead = standby.dead_letters().await;
+    let source = standby.source.tasks.lock().unwrap().clone();
+    let attributes: Vec<_> = dead.iter().map(|task| &task.attributes).collect();
+    assert_eq!(attributes, [&source[1].attributes, &source[2].attributes]);
+    // A collision is final, but an unavailable host is not.
+    assert_eq!(standby.matching.requests.lock().unwrap().len(), 2);
+    assert_eq!(standby.metrics.named("replicator_messages").len(), 5);
+    assert_eq!(standby.metrics.named("replicator_errors").len(), 2);
+    let outcomes = standby.outcomes("namespace_replication_apply_outcomes");
+    assert_eq!(outcomes, ["applied", "terminal_failure", "applied"]);
+    let outcomes = standby.outcomes("task_queue_user_data_replication_apply_outcomes");
+    assert_eq!(outcomes, ["terminal_failure"]);
+}
+
+#[tokio::test]
+async fn tasks_of_unknown_types_block_the_batch() {
+    let (standby, dependencies) = standby("replicator-unknown", "local").await;
+    let mut processor = standby.processor(dependencies);
+    standby.source.push_namespace(ID, "one");
+    let attributes = Attributes::SyncShardStatusTaskAttributes(Default::default());
+    let task_type = ReplicationTaskType::SyncShardStatusTask;
+    standby.source.push(task_type, attributes);
+    standby.source.push_namespace(OTHER_ID, "two");
+    processor.poll().await;
+    processor.poll().await;
+    assert_eq!(standby.source.cursors(), [-1, -1]);
+    assert!(standby.exists("one").await);
+    assert!(!standby.exists("two").await);
+    assert!(standby.dead_letters().await.is_empty());
+    let failures = standby.metrics.named("replicator_dlq_enqueue_fails");
+    assert_eq!(failures.len(), 2);
+}
+
+#[tokio::test]
+async fn only_the_owner_reads_the_queue() {
+    let (standby, dependencies) = standby("replicator-owner", "other").await;
+    standby.processor(dependencies).poll().await;
+    assert!(standby.source.cursors().is_empty());
+}
+
+#[tokio::test]
+async fn follows_enabled_clusters_until_it_is_stopped() {
+    let (standby, dependencies) = standby("replicator-run", "local").await;
+    standby.source.push_namespace(ID, "one");
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(run(dependencies, stop.clone()));
+    let acknowledged = async {
+        while !standby.source.cursors().contains(&0) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), acknowledged)
+        .await
+        .unwrap();
+    assert!(standby.exists("one").await);
+    stop.cancel();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deletes_what_connected_clusters_have_read() {
+    let (standby, _) = standby("replicator-cleanup", "local").await;
+    let queue = &standby.queue;
+    let clean = async |connected: &[&str], deleted| {
+        let is_connected = |name: &str| connected.contains(&name);
+        let result = delete_acknowledged(queue, "standby", is_connected, deleted).await;
+        result.unwrap()
+    };
+    let left = async || {
+        let page = queue.get_replication_messages(-1, 100).await.unwrap().0;
+        let ids = page.iter().map(|task| task.source_task_id);
+        ids.collect::<Vec<_>>()
+    };
+    for _ in 0..6 {
+        (queue.publish(&mut Stored::default())).await.unwrap();
+    }
+    let first = left().await[0];
+    assert_eq!(clean(&["active"], NO_MESSAGE).await, NO_MESSAGE);
+
+    // The own cluster never reads, so its level means nothing.
+    for (cluster, read) in [("standby", 0), ("active", 2), ("other", 3), ("gone", 1)] {
+        (queue.update_ack_level(first + read, cluster))
+            .await
+            .unwrap();
+    }
+    let connected = ["standby", "active", "other"];
+    let deleted = clean(&connected, NO_MESSAGE).await;
+    assert_eq!(deleted, first + 2);
+    assert_eq!(left().await, [first + 2, first + 3, first + 4, first + 5]);
+    assert_eq!(clean(&connected, deleted).await, deleted);
+    // If none is connected, everything that one of them has read can go.
+    assert_eq!(clean(&["standby"], deleted).await, first + 3);
+    assert_eq!(left().await, [first + 3, first + 4, first + 5]);
+}

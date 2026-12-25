@@ -7,6 +7,7 @@ pub mod components;
 pub mod deployment;
 pub mod dummy;
 pub mod per_namespace;
+pub mod replicator;
 #[cfg(feature = "sdk")]
 pub mod reservation;
 pub mod runtime;

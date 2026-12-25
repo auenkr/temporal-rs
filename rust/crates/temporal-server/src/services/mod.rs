@@ -25,7 +25,7 @@ impl Services for Implementations {
     async fn build(&self, shared: &Shared) -> Result<Box<dyn Service>, String> {
         #[cfg(feature = "worker-batch")]
         if shared.name == ServiceName::Worker {
-            return worker::build_batch(shared).await;
+            return worker::build(shared).await;
         }
         if shared.name == ServiceName::Frontend {
             return frontend::build(shared).await;

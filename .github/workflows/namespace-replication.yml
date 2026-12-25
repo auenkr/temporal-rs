@@ -1,0 +1,98 @@
+name: Namespace replication worker interoperability
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, "worker/**", t3/claude-m8-namespace-replication-worker]
+    paths:
+      - .github/workflows/namespace-replication.yml
+      - evals/cmd/evals/namespace_dlq.go
+      - evals/cmd/evals/namespace_replication.go
+      - evals/config/namespace-replication.yaml
+      - rust/crates/temporal-namespace-store/src/replication.rs
+      - rust/crates/temporal-worker/src/replicator.rs
+      - rust/crates/temporal-server/src/services/worker.rs
+      - rust/crates/temporal-frontend/src/admin_handler/replication.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: namespace-replication-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  namespace-replication:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Reconstruct pinned h2 and compare library, manifest and license
+        run: bash evals/scripts/verify-h2.sh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the harness
+        working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust server
+        working-directory: rust
+        run: cargo build --locked -p temporal-server --bin temporal-server --features worker-batch
+      - name: Lint the opt-in worker, which CI builds without its feature
+        working-directory: rust
+        run: cargo clippy --locked -p temporal-server --all-targets --features worker-batch -- -D warnings
+      - name: Install separate active and standby databases
+        run: |
+          evals/scripts/setup-postgres.sh global_active visibility_active
+          evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - name: Swap the replication workers from Go to Rust and back
+        working-directory: evals
+        env:
+          RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+          DYNAMIC_CONFIG: config/namespace-replication.yaml
+        run: ../bin/evals namespace-replication
+      - if: failure()
+        run: tail -n 25 results/namespace-logs/*worker*.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: namespace-replication-logs
+          path: results/namespace-logs
