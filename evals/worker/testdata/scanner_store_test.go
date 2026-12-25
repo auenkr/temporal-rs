@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+    "github.com/auenkr/temporal-rs/evals/internal/cluster"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
@@ -44,14 +45,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side string, resume bool, cmd *exec.Cmd) {
+func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side string, resume bool, cmd *exec.Cmd,server *cluster.Cluster) {
 	const inventory = "temporal_history_inventory_eval"
 	const queue = "temporal-sys-history-scanner-taskqueue-0"
 	scenario := os.Getenv("SCENARIO")
 	crash := strings.HasPrefix(scenario, "history-kill-")
 	rustFirst := scenario == "history-kill-rust-go"
 	baseline := scenario == "history-kill-go-go"
-	if os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("SQL_HOST") != "127.0.0.1" || !strings.HasPrefix(ns, "evals-") || (!crash && scenario != "history-store") {
+	if os.Getenv("DBNAME") != "temporal_scanner_eval" || os.Getenv("SQL_HOST") != "127.0.0.1" || !strings.HasPrefix(ns, "evals-") || (!crash && scenario != "history-store" && scenario!="history-server" && scenario!="history-shutdown") {
 		t.Fatal("disposable scanner cluster required")
 	}
 	must := func(err error) {
@@ -92,7 +93,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	must(err)
 	defer conn.Close()
 	history := historyservice.NewHistoryServiceClient(conn)
-	if cmd == nil {
+	if server==nil && cmd == nil {
 		if !crash || rustFirst || os.Getenv("SCANNER_CRASH_NAMESPACE") != ns {
 			t.Fatal("invalid child worker")
 		}
@@ -211,9 +212,13 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 			t.Fatal("unexpected first page", b.Info)
 		}
 	}
-	wf := scanner.HistoryWorkerForEval(cli, nil, nil, false)
-	must(wf.Start())
-	defer wf.Stop()
+	startWorkflowWorker:=func(){
+        wf:=scanner.HistoryWorkerForEval(cli,nil,nil,false)
+        must(wf.Start())
+        t.Cleanup(wf.Stop)
+    }
+    workflowID:="temporal-sys-history-scanner"
+    if server==nil {startWorkflowWorker()}else{workflowID="eval-history-server"}
 	var stopFirst func()
 	var lock *dbsql.Tx
 	var killed *exec.Cmd
@@ -246,7 +251,7 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 		stopFirst = func() { once.Do(first.Stop) }
 	}
 
-	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "temporal-sys-history-scanner", TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
+	run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: workflowID, TaskQueue: queue}, "temporal-sys-history-scanner-workflow")
 	must(err)
 	expectedAttempt := int32(1)
 	if crash {
@@ -328,11 +333,30 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 			t.Fatal("missing checkpoint sentinel")
 		}
 	}
-	if side == "go" {
-		w := scanner.HistoryWorkerForEval(cli, manager, history, true)
+	qps:=100
+    if server!=nil{qps=20}
+    if scenario=="history-shutdown"{
+        for deadline:=time.Now().Add(time.Minute);;time.Sleep(100*time.Millisecond){
+            state,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID());must(err)
+            if len(state.PendingActivities)==1{
+                a:=state.PendingActivities[0]
+                if a.Attempt==1 && a.LastWorkerIdentity==side && a.LastHeartbeatTime!=nil{break}
+            }
+            if time.Now().After(deadline){t.Fatal("no active server scanner heartbeat")}
+        }
+        stopped:=time.Now()
+        must(server.StopService("worker"))
+        t.Logf("SIGTERM stopped %s during scan in %s",side,time.Since(stopped))
+        if time.Since(stopped)>10*time.Second{t.Fatal("shutdown did not interrupt rate wait")}
+        side="go"
+        expectedAttempt=2
+        startWorkflowWorker()
+    }
+    if side == "go" {
+        w:=scanner.HistoryWorkerAtRate(cli,manager,history,true,qps)
 		must(w.Start())
 		defer w.Stop()
-	} else {
+	} else if server==nil {
 		cmd.Stdout = os.Stdout
 		must(cmd.Start())
 		defer cmd.Process.Kill()
@@ -347,17 +371,26 @@ func scanStore(ctx context.Context, t *testing.T, cli client.Client, ns, side st
 	it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var counts scannerhistory.ScavengerHeartbeatDetails
 	started := false
-	for it.HasNext() {
+    var began time.Time
+    for it.HasNext() {
 		e, err := it.Next()
 		must(err)
 		if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
-			started = a.Identity == side && a.Attempt == expectedAttempt
+			began=e.EventTime.AsTime()
+            started = a.Identity == side && a.Attempt == expectedAttempt
+            if scenario=="history-shutdown" && (a.LastFailure==nil || a.LastFailure.GetTimeoutFailureInfo()!=nil){t.Fatalf("expected retry from shutdown, got %v",a.LastFailure)}
 			if crash && a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() != enumspb.TIMEOUT_TYPE_HEARTBEAT {
 				t.Fatalf("unexpected retry reason %v", a.LastFailure)
 			}
 		}
 		if a := e.GetActivityTaskCompletedEventAttributes(); a != nil {
 			must(json.Unmarshal(a.Result.Payloads[0].Data, &counts))
+            if server!=nil {
+                elapsed:=e.EventTime.AsTime().Sub(began)
+                t.Logf("%s scanned 107 records at 20 QPS in %s",side,elapsed)
+                // 20 tokens initially, then 87 at 20/s. Allow clock jitter.
+                if elapsed<4*time.Second || elapsed>30*time.Second{t.Fatalf("unexpected scan duration %s",elapsed)}
+            }
 		}
 	}
 	t.Logf("%s attempt %d SQL progress %+v", side, expectedAttempt, counts)

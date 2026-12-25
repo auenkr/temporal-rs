@@ -28,6 +28,7 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	commonpb "go.temporal.io/api/common/v1"
+    taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
@@ -194,7 +195,7 @@ func TestScannerCrashWorker(t *testing.T) {
 	}
 	defer cli.Close()
 	if strings.HasPrefix(os.Getenv("SCENARIO"), "history-kill-go-") {
-		scanStore(t.Context(), t, cli, namespace, "go", false, nil)
+		scanStore(t.Context(), t, cli, namespace, "go", false, nil,nil)
 		return
 	}
 	w := scanner.WorkerForEval(cli, scannerTasks(t), metrics.NoopMetricsHandler, cluster.Go)
@@ -235,7 +236,14 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
 	ns := "evals-global-" + uuid.NewString()
-	server := os.Getenv("SCENARIO") == "server"
+	scenario:=os.Getenv("SCENARIO")
+    historyServer:=scenario=="history-server"||scenario=="history-shutdown"||scenario=="history-disabled"
+    if historyServer {
+        impl["worker"]=cluster.Rust
+        serverEnv=append(serverEnv,"TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+        if scenario!="history-disabled" {serverEnv=append(serverEnv,"TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1")}
+    }
+    server := os.Getenv("SCENARIO") == "server"
 	if server {
 		impl["worker"] = cluster.Rust
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_SCANNER_EVAL=1")
@@ -382,7 +390,8 @@ func TestTaskQueueScanner(t *testing.T) {
 		if strings.HasPrefix(os.Getenv("SCENARIO"), "history") {
 			id = "temporal-sys-history-scanner"
 		}
-		events := cli.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		if historyServer {id="eval-history-server"}
+        events := cli.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for events.HasNext() {
 			event, err := events.Next()
 			must(t, err)
@@ -439,11 +448,77 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	sides := []string{cluster.Go, cluster.Rust}
 
-	if name := os.Getenv("SCENARIO"); strings.HasPrefix(name, "history-kill-") {
+	if historyServer {
+        t.Run(scenario,func(t *testing.T){
+            cli,err:=client.DialContext(ctx,client.Options{HostPort:cluster.FrontendAddress,Namespace:ns})
+            must(t,err)
+            defer cli.Close()
+            svc:=cli.WorkflowService()
+            _,err=svc.RegisterNamespace(ctx,&workflowservice.RegisterNamespaceRequest{Namespace:ns,WorkflowExecutionRetentionPeriod:durationpb.New(24*time.Hour)})
+            must(t,err)
+            pid:=c.PIDs()["worker"]
+            actual,err:=os.Stat(fmt.Sprintf("/proc/%d/exe",pid));must(t,err)
+            binary,err:=os.Stat(os.Getenv("RUST_SERVER"));must(t,err)
+            if !os.SameFile(actual,binary){t.Fatal("expected real Rust server")}
+            owner:=fmt.Sprintf("temporal-system@rust-global-%d@%s",pid,ns)
+            const queue="temporal-sys-history-scanner-taskqueue-0"
+            const cron="temporal-sys-history-scanner"
+            enabled:=scenario!="history-disabled"
+            pollers:=func(namespace,q string,kind enumspb.TaskQueueType)(int,error){
+                r,err:=svc.DescribeTaskQueue(ctx,&workflowservice.DescribeTaskQueueRequest{Namespace:namespace,TaskQueue:&taskqueuepb.TaskQueue{Name:q},TaskQueueType:kind})
+                if err!=nil{return 0,err}
+                for _,p:=range r.Pollers {if p.Identity!=owner{t.Fatalf("unexpected %s poller %s",q,p.Identity)}}
+                return len(r.Pollers),nil
+            }
+            eventually(t,"global worker active",2*time.Minute,func()bool{
+                n,err:=pollers(ns,"default-worker-tq",enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+                return err==nil && n==1
+            })
+            verify:=func(){
+                for _,kind:=range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW,enumspb.TASK_QUEUE_TYPE_ACTIVITY}{
+                    want:=0
+                    if enabled {want=1}
+                    n,err:=pollers(ns,queue,kind);must(t,err)
+                    if n!=want{t.Fatalf("%v owners %d expected %d",kind,n,want)}
+                    t.Logf("%s %v owners %d",owner,kind,n)
+                    n,err=pollers("temporal-system",queue,kind);must(t,err)
+                    if n!=0{t.Fatalf("unexpected production owners %d",n)}
+                }
+            }
+            if !enabled{
+                verify()
+                _,err:=cli.DescribeWorkflowExecution(ctx,cron,"")
+                var missing *serviceerror.NotFound
+                if !errors.As(err,&missing){t.Fatalf("expected no History cron, got %v",err)}
+                must(t,c.StopService("worker"))
+                return
+            }
+            var cronRun string
+            eventually(t,"automatic History cron",time.Minute,func()bool{
+                state,err:=cli.DescribeWorkflowExecution(ctx,cron,"")
+                if err!=nil{return false}
+                cronRun=state.WorkflowExecutionInfo.Execution.RunId
+                return cronRun!=""
+            })
+            e,err:=cli.GetWorkflowHistory(ctx,cron,cronRun,false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next();must(t,err)
+            a:=e.GetWorkflowExecutionStartedEventAttributes()
+            if a.GetCronSchedule()!="0 */12 * * *" || a.GetIdentity()!=owner || a.GetTaskQueue().GetName()!=queue || a.GetWorkflowType().GetName()!="temporal-sys-history-scanner-workflow" || a.GetWorkflowRunTimeout().AsDuration()!=0 {t.Fatalf("unexpected History cron %v",a)}
+            t.Logf("registered History cron %s by %s",cronRun,owner)
+            verify()
+            scanStore(ctx,t,cli,ns,owner,false,nil,c)
+            _,owners:=history(t,cli,ns)
+            if !owners[owner] || (scenario=="history-shutdown" && !owners["go"]){t.Fatalf("missing workers %v",owners)}
+            if scenario=="history-server"{verify();must(t,c.StopService("worker"))}
+            state,err:=cli.DescribeWorkflowExecution(ctx,cron,"");must(t,err)
+            if state.WorkflowExecutionInfo.Execution.RunId!=cronRun{t.Fatal("cron changed during handoff")}
+        })
+        return
+    }
+    if name := os.Getenv("SCENARIO"); strings.HasPrefix(name, "history-kill-") {
 		t.Run(name, func(t *testing.T) {
 			cli, ns := setup(t)
 			side := strings.Split(name, "-")[3]
-			scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"))
+			scanStore(ctx, t, cli, ns, side, false, rustCommand(ns, "--history-store"),nil)
 			events, owners := history(t, cli, ns)
 			if !owners[side] || !strings.Contains(strings.Join(events, "\n"), "ActivityTaskStarted attempt 2") {
 				t.Fatalf("missing recovery %v", events)
@@ -458,7 +533,7 @@ func TestTaskQueueScanner(t *testing.T) {
 				for _, side := range sides {
 					t.Run(fmt.Sprintf("%s-resume-%t", side, resume), func(t *testing.T) {
 						cli, ns := setup(t)
-						scanStore(ctx, t, cli, ns, side, resume, rustCommand(ns, "--history-store"))
+						scanStore(ctx, t, cli, ns, side, resume, rustCommand(ns, "--history-store"),nil)
 						events, owners := history(t, cli, ns)
 						if !owners[side] {
 							t.Fatalf("missing owner %s", side)

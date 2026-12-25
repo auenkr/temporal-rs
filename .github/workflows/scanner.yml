@@ -7,6 +7,9 @@ on:
     paths:
       - .github/workflows/scanner.yml
       - evals/config/scanner.yaml
+      - evals/config/history-scanner.yaml
+      - rust/crates/temporal-worker/src/global.rs
+      - rust/crates/temporal-server/src/services/worker.rs
       - evals/worker/testdata/scanner*
       - go
       - rust/Cargo.lock
@@ -20,6 +23,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      history_server_only:
+        description: Verify disabled and enabled History server registration and shutdown handoff
+        type: boolean
+        default: false
       history_crash_only:
         description: History branch worker crashes and reverse SQL checkpoint recovery
         type: boolean
@@ -72,7 +79,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -121,7 +128,11 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          if [[ "${{ matrix.scenario }}" == server ]]; then
+          if [[ "${{ matrix.scenario }}" =~ ^history-(server|shutdown|disabled)$ ]]; then
+            cargo build -p temporal-server --locked --features worker-batch
+            cargo build -p temporal-worker --locked --features sdk --example scanner
+            echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/history-scanner.yaml" >> "$GITHUB_ENV"
+          elif [[ "${{ matrix.scenario }}" == server ]]; then
             cargo build -p temporal-server --locked --features worker-batch
             echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/dynamicconfig.yaml" >> "$GITHUB_ENV"
           else
@@ -152,7 +163,7 @@ jobs:
             ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           fi
       - name: Install separate history inventory schema
-        if: matrix.scenario == 'history-store' || startsWith(matrix.scenario, 'history-kill-')
+        if: matrix.scenario == 'history-server' || matrix.scenario == 'history-shutdown' || matrix.scenario == 'history-store' || startsWith(matrix.scenario, 'history-kill-')
         working-directory: go
         run: |
           db=temporal_history_inventory_eval
