@@ -35,13 +35,52 @@ text = text.replace(before, r'''
         return serviceerror.NewUnavailable("injected scheduler dispatch barrier")
     }
 ''' + before)
-failure = '\t\treturn fmt.Errorf("failed to update component state: %w", err)'
-assert text.count(failure) == 1
-text = text.replace(failure, r'''
-        if os.Getenv("EVALS_HOLD_SCHEDULER_REPLY") != "" && len(result.CompletedStarts)==1 {
-            fmt.Fprintf(os.Stderr, "scheduler stale rejection %s %v\n", result.CompletedStarts[0].RequestId, err)
-        }
-''' + failure)
 replacement = out / 'scheduler-invoker.go'
 replacement.write_text(text)
-(out / 'scheduler-overlay.json').write_text(json.dumps({'Replace': {str(source): str(replacement)}}))
+replacements = {str(source): str(replacement)}
+
+# Only the first Go owner gets a nonempty release file. Park the actual
+# acknowledgment mutation after it has captured its original range, before
+# opening a transaction. Give the resumed write a fresh, bounded I/O deadline
+# so cancellation cannot masquerade as rejection by the real SQL range check.
+sql = pathlib.Path('common/persistence/sql/execution.go').resolve()
+store = sql.read_text()
+anchor = '\treturn m.txExecuteShardLocked(ctx,\n\t\t"UpdateWorkflowExecution",'
+assert store.count(anchor) == 1
+store = store.replace('import (', 'import (\n\t"os"', 1).replace(anchor, r'''
+    var parkedRequest string
+    if path := os.Getenv("EVALS_HOLD_SCHEDULER_REPLY"); path != "" {
+        marker, _ := os.ReadFile(path)
+        fields := bytes.Fields(marker)
+        if len(fields) == 2 {
+            for _, node := range request.UpdateWorkflowMutation.UpsertChasmNodes {
+                data := node.Data.GetData()
+                if !bytes.Contains(data, fields[0]) || !bytes.Contains(data, fields[1]) { continue }
+                parkedRequest = string(fields[0])
+                fmt.Fprintf(os.Stderr, "scheduler parked write %s %d\n", parkedRequest, request.RangeID)
+                deadline := time.Now().Add(100*time.Second)
+                for {
+                    if _, err := os.Stat(path+".resume"); err == nil { break }
+                    if time.Now().After(deadline) { return serviceerror.NewUnavailable("stale write barrier timed out") }
+                    time.Sleep(20*time.Millisecond)
+                }
+                var cancel context.CancelFunc
+                ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+                defer cancel()
+                break
+            }
+        }
+    }
+    writeErr := m.txExecuteShardLocked(ctx,
+        "UpdateWorkflowExecution",''')
+end = '\t\t\treturn m.updateWorkflowExecutionTx(ctx, tx, request)\n\t\t})'
+assert store.count(end) == 1
+store = store.replace(end, end + r'''
+    if parkedRequest != "" {
+        fmt.Fprintf(os.Stderr, "scheduler stale rejection %s %v\n", parkedRequest, writeErr)
+    }
+    return writeErr''')
+store_path = out / 'scheduler-execution.go'
+store_path.write_text(store)
+replacements[str(sql)] = str(store_path)
+(out / 'scheduler-overlay.json').write_text(json.dumps({'Replace': replacements}))
