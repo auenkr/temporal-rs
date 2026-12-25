@@ -295,3 +295,46 @@ async fn update_registry() {
     assert_eq!(status.await.unwrap().outcome, Some(outcome));
     assert!(updates_of_run.find(&updates, "other").await.is_none());
 }
+
+#[test]
+fn scheduler_callback_requires_exact_root_and_envelope() {
+    use temporal_chasm::component_ref::{ComponentRef, ExecutionKey};
+    use temporal_proto::temporal::api::common::v1::callback::Variant;
+
+    let root = ComponentRef::root(
+        ExecutionKey {
+            namespace_id: "ns".into(),
+            business_id: "schedule".into(),
+            run_id: "original".into(),
+        },
+        temporal_chasm::scheduler::archetype(),
+    );
+    let headers = |target: &ComponentRef, envelope| {
+        let callback = temporal_chasm::nexus::generate_callback(
+            target.serialize(),
+            "sched-auto-one",
+            envelope,
+        );
+        let Some(Variant::Nexus(nexus)) = callback.variant else {
+            panic!("expected Nexus callback");
+        };
+        nexus.header
+    };
+    let validate = |ns, request, target, envelope| {
+        super::super::callbacks::scheduler_token(ns, request, &headers(target, envelope))
+    };
+    let valid = validate("ns", "sched-auto-one", &root, true).unwrap();
+    assert_eq!(valid.component_ref.as_ref(), root.serialize());
+    assert!(validate("other", "sched-auto-one", &root, true).is_err());
+    assert!(validate("ns", "different", &root, true).is_err());
+    assert!(validate("ns", "sched-auto-one", &root, false).is_err());
+    let mut current = root.clone();
+    current.key.run_id.clear();
+    let mut nested = root.clone();
+    nested.path.push("Invoker".into());
+    let mut other = root;
+    other.archetype_id = temporal_chasm::type_id::workflow_archetype_id();
+    for invalid in [current, nested, other] {
+        assert!(validate("ns", "sched-auto-one", &invalid, true).is_err());
+    }
+}
