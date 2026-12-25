@@ -490,3 +490,40 @@ func (c *Cluster) SchedulerHeldRange(request string, epoch int64) bool {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	return err == nil && strings.Contains(string(data), fmt.Sprintf("scheduler held range %s %d\n", request, epoch))
 }
+
+// ReplaceHeldHistory preserves the first process while its successful start
+// reply is blocked. The second History uses the same database and ring.
+func (c *Cluster) ReplaceHeldHistory(ctx context.Context,impl,request,workflow,run string,verify func()error) error {
+    old:=c.processes["history"]
+    if !c.HoldSchedulerReply || !c.SchedulerReplyHeld(request,workflow,run){return errors.New("missing original held reply")}
+    if err:=old.cmd.Process.Signal(syscall.SIGSTOP);err!=nil{return err}
+    defer func(){_ = old.cmd.Process.Kill();<-old.done}()
+    delete(c.processes,"history")
+    original:=c.cfg.Env
+    c.cfg.Env=append(append([]string{},original...),"BIND_ON_IP=127.0.0.2","TEMPORAL_BROADCAST_ADDRESS=127.0.0.2","CLUSTER_RPC_ADDRESS=127.0.0.1:7233","CLUSTER_HTTP_ADDRESS=127.0.0.1:7243")
+    c.cfg.Impl["history"]=impl
+    err:=c.launch("history")
+    c.cfg.Env=original
+    if err!=nil{return err}
+    next:=c.processes["history"]
+    fmt.Printf("concurrent History old=%d replacement=%d impl=%s request=%s\n",old.cmd.Process.Pid,next.cmd.Process.Pid,impl,request)
+    if err:=c.waitFor(ctx,func(ctx context.Context)error{
+        if !c.SchedulerReplyHeld(request,workflow,run){return fmt.Errorf("waiting for replacement reply: %s",next.logPath)}
+        return verify()
+    });err!=nil{return err}
+    if err:=os.WriteFile(old.logPath+".release",nil,0600);err!=nil{return err}
+    if err:=old.cmd.Process.Signal(syscall.SIGCONT);err!=nil{return err}
+    resumed,cancel:=context.WithTimeout(ctx,8*time.Second);defer cancel()
+    return c.waitFor(resumed,func(context.Context)error{
+        data,err:=os.ReadFile(old.logPath);if err!=nil{return err}
+        for _,line:=range strings.Split(string(data),"\n"){
+            if !strings.HasPrefix(line,"scheduler stale rejection "+request+" "){continue}
+            reason:=strings.ToLower(line)
+            if !strings.Contains(reason,"ownership")&&!strings.Contains(reason,"range id")&&!strings.Contains(reason,"rangeid")&&!strings.Contains(reason,"shard is closed"){return fmt.Errorf("unexpected stale rejection %s",line)}
+            if err:=verify();err!=nil{return err}
+            fmt.Println(line)
+            return nil
+        }
+        return fmt.Errorf("waiting for stale write rejection: %s",tail(string(data),700))
+    })
+}

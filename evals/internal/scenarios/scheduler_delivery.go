@@ -62,7 +62,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	early := strings.HasPrefix(id, "chain-reverse-early-") || strings.HasPrefix(id, "chain-early-")
 	fence := strings.Contains(id, "-fence-")
-	held := early || fence
+	concurrent:=strings.Contains(id,"-concurrent-")
+    held := early || fence || concurrent
 	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
 	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
@@ -210,7 +211,10 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
 					return err
 				}
-				if fence {
+				if concurrent {
+                    if err:=replaceSchedulerOwner(ctx,env,ns,id,pending,rid,owner,recovery);err!=nil{return err}
+                }
+                if fence {
 					if err := rotateSchedulerShard(ctx, env, c, describe, ns, id, pending, rid, owner); err != nil {
 						return err
 					}
@@ -349,7 +353,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return nil
 	}
 	owners := []string{original, original, cluster.Go}
-	if early {
+	if early || concurrent {
 		owners = []string{recovery, recovery, cluster.Go}
 	}
 	for phase, owner := range owners {

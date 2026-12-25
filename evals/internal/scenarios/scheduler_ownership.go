@@ -74,3 +74,28 @@ func rotateSchedulerShard(ctx context.Context, env *Env, c schedulerpb.Scheduler
 		return nil
 	})
 }
+
+func SchedulerConcurrent(original string)Scenario{return schedulerScenario(original,"scheduler_concurrent")}
+
+func replaceSchedulerOwner(ctx context.Context,env *Env,ns,id string,pending *schedulespb.BufferedStart,rid,owner,recovery string)error{
+    epoch:=func()(int64,error){
+        cmd:=exec.CommandContext(ctx,"psql","-XAt","-v","ON_ERROR_STOP=1","-h",os.Getenv("SQL_HOST"),"-p",os.Getenv("SQL_PORT"),"-U",os.Getenv("SQL_USER"),"-d",os.Getenv("DBNAME"),"-v","ns="+ns,"-v","wid="+id)
+        cmd.Env=append(os.Environ(),"PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+        cmd.Stdin=strings.NewReader(`SELECT s.range_id FROM chasm_node_maps c JOIN shards s USING(shard_id) WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.chasm_path=convert_to('Invoker','UTF8');`)
+        out,err:=cmd.CombinedOutput();if err!=nil{return 0,fmt.Errorf("scheduler range: %w %s",err,out)}
+        var value int64;_,err=fmt.Sscan(string(out),&value);return value,err
+    }
+    first,err:=epoch();if err!=nil{return err}
+    var replacement int64
+    return env.Cluster.ReplaceHeldHistory(ctx,recovery,pending.RequestId,pending.WorkflowId,rid,func()error{
+        current,err:=epoch();if err!=nil{return err}
+        if current<=first || replacement!=0 && current!=replacement{return fmt.Errorf("unexpected range %d -> %d -> %d",first,replacement,current)}
+        if recovery==cluster.Rust&&!env.Cluster.SchedulerHeldRange(pending.RequestId,current){return fmt.Errorf("missing held range %d",current)}
+        _,inv,_,err:=schedulerCallbackRows(ctx,ns,id);if err!=nil{return err}
+        if len(inv.BufferedStarts)!=1||!samePendingAction(pending,inv.BufferedStarts[0],recovery){return fmt.Errorf("unexpected stale mutation %v",inv)}
+        if err:=singleSchedulerTarget(ctx,ns,id);err!=nil{return err}
+        fmt.Printf("scheduler concurrent from=%s to=%s range=%d next=%d resumed=%t pending=true executions=1 run=%s\n",owner,recovery,first,current,replacement!=0,rid)
+        replacement=current
+        return nil
+    })
+}

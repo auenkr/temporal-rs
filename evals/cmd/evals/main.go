@@ -197,7 +197,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
-	if os.Getenv("EVALS_SCENARIO") == "scheduler_ownership" {
+	if os.Getenv("EVALS_SCENARIO")=="scheduler_concurrent" { selected=[]scenarios.Scenario{scenarios.SchedulerConcurrent(impl["history"])} }
+    if os.Getenv("EVALS_SCENARIO") == "scheduler_ownership" {
 		selected = []scenarios.Scenario{scenarios.SchedulerOwnership(impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_early" {

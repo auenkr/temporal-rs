@@ -221,7 +221,7 @@ impl WorkflowApi {
                 shard.range_id()
             );
             let path = std::path::Path::new(&path);
-            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            tokio::time::timeout(std::time::Duration::from_secs(100), async {
                 while !path.exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
@@ -236,7 +236,12 @@ impl WorkflowApi {
             );
             return Err(Error::unavailable("injected lost scheduler reply"));
         }
-        shard.assert_ownership().await?;
+        if let Err(err) = shard.assert_ownership().await {
+            if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
+                eprintln!("scheduler stale rejection {} {}",request.request_id,err);
+            }
+            return Err(err);
+        }
         let mut lease = self
             .any_run(&shard, &task.workflow_key, archetype())
             .await?;
