@@ -41,6 +41,10 @@ func samePendingAction(previous, current *schedulespb.BufferedStart, owner strin
 	return proto.Equal(previous, current)
 }
 
+func SchedulerEarly(original string) Scenario {
+    return schedulerScenario(original, "scheduler_early")
+}
+
 func SchedulerChain(original string) Scenario {
 	return schedulerScenario(original, "scheduler_chain")
 }
@@ -56,7 +60,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
-	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
+	early := strings.HasPrefix(id,"chain-reverse-early-") || strings.HasPrefix(id,"chain-early-")
+    pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
 	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
@@ -76,6 +81,14 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return err
 	}
 	var start *schedulespb.BufferedStart
+    var beforeAck *schedulespb.BufferedStart
+    complete := func(workflow, runID string) error {
+        w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
+        w.RegisterWorkflow(completeWorkflow)
+        if err := w.Start(); err != nil {return err}
+        defer w.Stop()
+        return wantResult(ctx, env.Client.GetWorkflow(ctx, workflow, runID), "completed:"+id)
+    }
 	if chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 		if !reverse {
@@ -89,7 +102,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 			owner := original
 			if reverse && attempt == 0 {
 				owner = cluster.Go
-			} else if attempt == 2 || pre && attempt == 1 {
+			} else if attempt == 2 || (pre || early) && attempt == 1 {
 				owner = recovery
 			}
 			err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
@@ -99,7 +112,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 				}
 				err := eventually(ctx, 35*time.Second, func() error {
-					_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+					_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
 					if err != nil {
 						return err
 					}
@@ -107,7 +120,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return fmt.Errorf("waiting for one durable start: %v", inv)
 					}
 					b := inv.BufferedStarts[0]
-					if !strings.HasPrefix(b.RequestId, "sched-auto-") || b.Completed != nil || b.Manual || b.Attempt < 1 || (!reverse && owner == cluster.Rust && b.Attempt != 1) {
+					if !strings.HasPrefix(b.RequestId, "sched-auto-") || (b.Completed != nil) != (early && attempt > 0) || b.Manual || b.Attempt < 1 || (!reverse && owner == cluster.Rust && b.Attempt != 1) {
 						return fmt.Errorf("unexpected pending start %v", b)
 					}
 					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
@@ -133,8 +146,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						pending = proto.Clone(b).(*schedulespb.BufferedStart)
 						rid = current
 					}
-					if attempt < 2 {
-						if pending == nil || !samePendingAction(pending, b, owner) || b.RunId != "" || b.HasCallback || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
+					if early && attempt > 0 {
+                        if !proto.Equal(last.Success,want) || last.Failure != nil || !proto.Equal(b.Completed,beforeAck.Completed) || !b.HasCallback {return fmt.Errorf("early result changed %v %v", b,last)}
+                    }
+                    if attempt < 2 {
+						if pending == nil || !samePendingAction(pending, b, owner) || b.RunId != "" || b.HasCallback != (early && attempt > 0) || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
 							return fmt.Errorf("waiting for lost reply %d on pending start %v", attempt, b)
 						}
 					} else {
@@ -149,7 +165,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
-				if err != nil || attempt == 2 || !reverse && !(pre && attempt == 0) {
+				if err != nil || attempt == 2 || !reverse && !((pre || early) && attempt == 0) {
 					return err
 				}
 				if reverse && attempt == 0 {
@@ -157,7 +173,21 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return err
 					}
 				}
-				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
+				if early && attempt == 0 {
+                    if err := complete(pending.WorkflowId,rid); err != nil { return err }
+                    if err := eventually(ctx,40*time.Second,func() error {
+                        _, inv,last,err := schedulerCallbackRows(ctx,ns,id)
+                        if err != nil {return err}
+                        if len(inv.BufferedStarts)!=1 || !proto.Equal(last.Success,want) || last.Failure!=nil {return fmt.Errorf("waiting for early payload %v %v",inv,last)}
+                        b:=inv.BufferedStarts[0]
+                        if b.GetCompleted().GetStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.Completed.CloseTime==nil || !b.HasCallback || b.RunId!="" || b.StartTime!=nil || b.RequestId!=pending.RequestId || b.WorkflowId!=pending.WorkflowId {return fmt.Errorf("expected completion before acknowledgment %v",b)}
+                        beforeAck=b
+                        pending=b
+                        return singleSchedulerTarget(ctx,ns,id)
+                    }); err!=nil {return err}
+                    fmt.Printf("scheduler early callback owner=%s recovery=%s request=%s run=%s close=%v before acknowledgment\n", owner,recovery,pending.RequestId,rid,pending.Completed.CloseTime)
+                }
+                if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
 					return err
 				}
 				if pre && attempt == 0 {
@@ -258,7 +288,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		if b.GetCompleted().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.Completed.CloseTime == nil || b.RunId != start.RunId || b.RequestId != start.RequestId || !b.HasCallback {
 			return fmt.Errorf("unexpected completion %v", b)
 		}
-		if finished == nil {
+		if early && !proto.Equal(beforeAck.Completed,b.Completed) {return fmt.Errorf("early close changed %v", b)}
+        if finished == nil {
 			finished = b
 		} else if !proto.Equal(finished, b) {
 			return fmt.Errorf("completion changed %v -> %v", finished, b)
@@ -267,16 +298,10 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	for phase, owner := range []string{original, original, cluster.Go} {
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
-			if phase == 0 {
-				w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
-				w.RegisterWorkflow(completeWorkflow)
-				if err := w.Start(); err != nil {
-					return err
-				}
-				defer w.Stop()
-				if err := wantResult(ctx, env.Client.GetWorkflow(ctx, start.WorkflowId, start.RunId), "completed:"+id); err != nil {
-					return err
-				}
+            if phase == 0 {
+                if !early {
+                    if err := complete(start.WorkflowId,start.RunId); err != nil {return err}
+                }
 				if err := eventually(ctx, 40*time.Second, check); err != nil {
 					return err
 				}

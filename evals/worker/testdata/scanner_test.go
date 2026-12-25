@@ -451,6 +451,13 @@ func TestTaskQueueScanner(t *testing.T) {
 		t.Logf("the same on both sides:\n%s", strings.Join(g, "\n"))
 	}
 	sides := []string{cluster.Go, cluster.Rust}
+	if scenario == "execution-read" {
+		t.Run(scenario, func(t *testing.T) {
+			cli, namespace := setup(t)
+			executionRead(ctx, t, cli, namespace, rustCommand)
+		})
+		return
+	}
 
 	if historyServer {
 		t.Run(scenario, func(t *testing.T) {

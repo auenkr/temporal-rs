@@ -564,3 +564,45 @@ With the registration wait, both this test and the stale-Matching PinnedCaN test
 5/5 each on both sides (51584862979). The physical queue regression test publishes the
 version during a pending write and requires zero unnecessary registration calls.
 Go and Rust also passed the separate drain comparison 51571922127 attempt 2.
+
+## Legacy build-ID compatible sets across Matching replacement
+
+Evals `build_handoff` on wip/m4-build-routing (53518b4e, Go pin
+6f1263af4e13f70502187053004d4680d582e043) covers a gap between the
+unversioned restart_matching_with_backlog check and replication of version sets.
+Dispatch evals.yml with scenario=build_handoff and iterations=3. Only
+this config enables frontend.workerVersioningDataAPIs and fixes reads
+and writes to one partition. Frontend, History and Worker stay Go.
+
+On each fresh queue complete the first workflow task with a1 and no
+sticky queue. Add compatible a2, then make incompatible b1 the default.
+Signal the old run and start a new one. Wait for a backlog count of two
+before replacing Matching. Check the PID and executable, then read back
+both ordered sets. A stale a1 poll must return the full Go gRPC status
+for NewerBuildExists(a2) without a task. Poll b1 first and require the
+new run, then a2 for the old run. Check both workflow and run IDs,
+attempt one and successful completion. This tests graceful process
+replacement with shared PostgreSQL storage, not abrupt loss or a
+multi-partition forwarding race.
+
+Run 51817361543 job 160196084143 passed three iterations on each side.
+The baseline verified nine Go restarts. The candidate verified three
+each of Rust to Rust, Rust to Go and Go to Rust. No routing difference
+was observed and no service or scanner default changed. The earlier
+6655e10b comparison 51814985088 covered mixed replacements and the
+stale error type and message before adding the same-binary candidate
+restart and complete protobuf status comparison.
+Full CI 51814911506 passed on 6655e10b. The only subsequent code
+changes are in the focused scenario, exercised by 51817361543.
+
+### Combined scanner and Matching verification
+
+`wip/m4-scanner-build-integration` combines 0e37fecd and f0828814.
+Keep `application_worker` and `build_handoff` as independent choices in
+Evals, the scenario dispatcher and the production matrix script. Only
+`build_handoff` uses the single-partition compatibility config. Select
+three iterations for nine same-binary Go controls and nine candidate
+replacements including both mixed directions. Run CI and the default
+scanner matrix on that same merge. The 35 scanner jobs include the two
+read-only execution comparisons and both independent SQL guard suites.
+The fixture cursor limitation is documented in m9-scanner.md.

@@ -24,6 +24,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      execution_only:
+        description: Read-only execution validation and fixture cursor handoffs
+        type: boolean
+        default: false
       history_server_only:
         description: Verify disabled and enabled History server registration and shutdown handoff
         type: boolean
@@ -93,7 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.execution_only && '["execution-read"]' || inputs.history_server_only && '["history-disabled","history-server","history-shutdown"]' || inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["execution-read","history-disabled","history-server","history-shutdown","history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -194,7 +198,9 @@ jobs:
         run: |
           set -o pipefail
           scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_execution_test.go" "$PWD/worker/testdata/scanner_execution_test.go" \
+            "$scanner/executions/eval_execution.go" "$PWD/worker/testdata/scanner_executions.go" \
             "$PWD/cmd/evals/scanner_store_test.go" "$PWD/worker/testdata/scanner_store_test.go" \
             "$PWD/cmd/evals/scanner_test.go" "$PWD/worker/testdata/scanner_test.go" \
             "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \

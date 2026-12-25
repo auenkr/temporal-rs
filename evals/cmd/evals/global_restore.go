@@ -184,8 +184,18 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
+	// Keep Matching and Worker alive across both directions of the active History swap.
+	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
 	goServices := []string{"worker"}
 	for _, service := range []string{"matching", "history"} {
+		if isolateHistory && service == "history" && mode == "go" {
+			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
+			if err != nil {
+				return err
+			}
+			c.peers = append(c.peers, peer)
+			continue
+		}
 		if mode != "both" && mode != service {
 			goServices = append(goServices, service)
 			continue
@@ -271,6 +281,10 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
+		if os.Getenv("STREAM_COMMIT") != "" {
+			standby.reverse.disconnect = make(chan struct{})
+			standby.reverse.blockAck.Store(true)
+		}
 		if os.Getenv("GAP_ORDER") == "restart" {
 			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)
@@ -323,6 +337,10 @@ func globalRestore() (err error) {
 	}
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
+	}
+	if os.Getenv("MIXED_REAPPLY") == "true" {
+		standby.conflict = &signalConflict{relay: relay}
+		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
 	}
 	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {
 		return formerPrefix(ctx, active, standby, name, mode)
@@ -865,7 +883,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
-			if standby.reverse != nil {
+			if standby.reverse != nil || os.Getenv("MIXED_REAPPLY") == "true" {
 				desc, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
 				if err != nil {
 					return err

@@ -279,10 +279,7 @@ impl WorkflowApi {
                 pair[0].event_id >= pair[1].event_id || pair[0].version >= pair[1].version
             }) || task.base_execution_info.is_none()
                 || !successor.history.is_empty()
-                || batches
-                    .iter()
-                    .flatten()
-                    .any(|e| e.event_type() != EventType::WorkflowExecutionSignaled))
+                || !reapply::supported_redrive(&batches))
         {
             return Err(Error::invalid_argument("divergent replication version"));
         }
@@ -450,6 +447,20 @@ impl WorkflowApi {
                         ));
                     }
                 }
+                if redrive
+                    && last.event_id < next
+                    && last.event_type() == EventType::WorkflowTaskStarted
+                {
+                    return backfill::verify_replay(
+                        shard.as_ref(),
+                        &key,
+                        &history,
+                        &batches,
+                        &successor,
+                        task.base_execution_info.as_ref(),
+                    )
+                    .await;
+                }
                 if last.event_id < next {
                     // The original atomic write installed both runs. Never move
                     // current back to this successor on a delayed redelivery.
@@ -487,6 +498,12 @@ impl WorkflowApi {
                         .await;
                 }
                 if stale_reset {
+                    if !redrive
+                        && batches.last().unwrap().last().unwrap().event_type()
+                            == EventType::WorkflowTaskStarted
+                    {
+                        return Err(Error::NotPorted("mixed signals outside passive redrive"));
+                    }
                     return self
                         .reapply_suppressed(lease, source, history, batches)
                         .await;

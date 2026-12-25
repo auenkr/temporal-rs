@@ -35,7 +35,7 @@ impl SideEffectTaskHandler for Execute {
         _: &InvokerExecuteTask,
     ) -> Result<bool, ServiceError> {
         Ok(
-            matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt>0 && b.run_id.is_empty() && b.completed.is_none()),
+            matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt>0 && b.run_id.is_empty() && b.completed.is_some() == b.has_callback),
         )
     }
 }
@@ -196,9 +196,11 @@ pub fn request(
         || !eligible
         || !b.request_id.starts_with("sched-auto-")
         || !b.run_id.is_empty()
-        || b.completed.is_some()
+        // A tracked completion may arrive before the start reply. Keep the
+        // original request eligible until its run ID has been recorded.
+        || b.completed.is_some() != b.has_callback
+        || b.start_time.is_some()
         || b.manual
-        || b.has_callback
         || b.overlap_policy != ScheduleOverlapPolicy::Skip as i32
         || b.nominal_time.is_none()
         || b.actual_time != b.nominal_time
