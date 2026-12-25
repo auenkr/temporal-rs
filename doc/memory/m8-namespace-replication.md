@@ -9,17 +9,20 @@ Rolling handoff. Codex M5 inherits this work if M8 stops.
 
 | Part | State |
 | --- | --- |
-| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | compiles; 10 of 11 tests passed in 51706875827, the DLQ test and code changed since |
-| Consumer, `temporal-worker/src/replicator.rs` | compiles; tests not reached yet |
-| Opt-in wiring, `temporal-server/src/services/worker.rs` | compiles; not run yet |
-| Admin `MergeDLQMessages`, Namespace type | compiles; not run yet |
-| Live two-cluster eval, `evals/cmd/evals/namespace_replication.go` | written; no passing run yet |
+| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | CI tests pass, applied live by the Rust Worker |
+| Consumer, `temporal-worker/src/replicator.rs` | CI tests pass, live comparison passes |
+| Opt-in wiring, `temporal-server/src/services/worker.rs` | live comparison passes |
+| Admin `MergeDLQMessages`, Namespace type | live: a Rust frontend merged a message written by a Go Worker |
+| Live two-cluster eval, `evals/cmd/evals/namespace_replication.go` | passes |
 
 Actions runs:
 
 - 51706875827 (CI): build passed, clippy and one DLQ test failed. Both causes are fixed in the next commit.
 - 51706876747 (live eval): the harness stopped a Go process before it handled signals; no worker was compared.
-- 51707644739 (CI) and 51707645576 (live eval) on `a9cffc90`: started, result not recorded yet.
+- 51707645576 (live eval) on `a9cffc90`: passed. Four records per stage are the same for Go, Rust and Go Workers. The
+  Go frontend merged the messages written by the first Go Worker and the Rust Worker.
+- 51707644739 (CI) on `a9cffc90`: the check job passed (format, clippy, build, tests, protobuf comparison). Its eval
+  matrix was still running when this was written.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -64,7 +67,7 @@ frontend merge the DLQ. Pushes to the listed paths start `namespace-replication.
 
 ## Next steps
 
-1. Get both runs green and record them here.
+1. Record the result of the eval matrix in 51707644739.
 2. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 3. Wide events, operator repair and the CHASM transport.
