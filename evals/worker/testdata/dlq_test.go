@@ -214,6 +214,34 @@ type dlqOutcome struct {
 	Events   []string
 }
 
+// dlqManager writes to the queues like History does when a task fails.
+func dlqManager(t *testing.T) persistence.HistoryTaskQueueManager {
+	factory := sql.NewFactory(config.SQL{
+		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
+		ConnectAddr: net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT")), ConnectProtocol: "tcp", MaxConns: 2, MaxIdleConns: 2,
+	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
+	t.Cleanup(factory.Close)
+	queues, err := factory.NewQueueV2()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return persistence.NewHistoryTaskQueueManager(queues, serialization.NewSerializer())
+}
+
+// dlqTimers returns the timers in the database that contain the text, in hexadecimal.
+func dlqTimers(ctx context.Context, t *testing.T, text string) []string {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"),
+		"-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "text="+text)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader("SELECT encode(data, 'hex') FROM timer_tasks WHERE position(convert_to(:'text', 'UTF8') IN data) > 0;")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	return strings.Fields(string(out))
+}
+
 // The DLQ workflow on workers in Go and in Rust, against queues that only this test uses. The timers
 // in them belong to workflows that do not exist, and are not due before the test is over.
 func TestDLQTakeover(t *testing.T) {
@@ -231,8 +259,12 @@ func TestDLQTakeover(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	// Which History the workers call.
+	if history := os.Getenv("DLQ_HISTORY"); history != "" {
+		impl["history"] = history
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
 		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
 	})
 	must(t, err)
@@ -268,14 +300,7 @@ func TestDLQTakeover(t *testing.T) {
 	defer server.Stop()
 	recorderAddress := listener.Addr().String()
 
-	factory := sql.NewFactory(config.SQL{
-		PluginName: "postgres12", DatabaseName: os.Getenv("DBNAME"), User: os.Getenv("SQL_USER"), Password: os.Getenv("SQL_PASSWORD"),
-		ConnectAddr: net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT")), ConnectProtocol: "tcp", MaxConns: 2, MaxIdleConns: 2,
-	}, resolver.NewNoopResolver(), "active", log.NewNoopLogger(), metrics.NoopMetricsHandler, serialization.NewSerializer())
-	defer factory.Close()
-	queues, err := factory.NewQueueV2()
-	must(t, err)
-	manager := persistence.NewHistoryTaskQueueManager(queues, serialization.NewSerializer())
+	manager := dlqManager(t)
 
 	component := func(conn grpc.ClientConnInterface) interface {
 		RegisterWorkflow(worker.Registry)
@@ -377,19 +402,7 @@ func TestDLQTakeover(t *testing.T) {
 		}
 		return ids
 	}
-	enqueued := func(t *testing.T) int {
-		cmd := exec.CommandContext(ctx, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"),
-			"-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "wid=dlq-target-")
-		cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-		cmd.Stdin = strings.NewReader("SELECT count(*) FROM timer_tasks WHERE position(convert_to(:'wid', 'UTF8') IN data) > 0;")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
-		count, err := strconv.Atoi(strings.TrimSpace(string(out)))
-		must(t, err)
-		return count
-	}
+	enqueued := func(t *testing.T) int { return len(dlqTimers(ctx, t, "dlq-target-")) }
 
 	unavailable := func(n int) []error {
 		return slices.Repeat([]error{status.Error(codes.Unavailable, "try again")}, n)
