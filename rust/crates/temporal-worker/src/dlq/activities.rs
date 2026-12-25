@@ -93,7 +93,7 @@ async fn answer<R>(
 }
 
 impl Dlq {
-    async fn delete(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
+    pub(super) async fn delete(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
         let params: DeleteParams = value::from_json(argument(input, 0)).map_err(undecodable)?;
         let message = DeleteDlqTasksRequest {
             dlq_key: Some(proto_key(params.key)),
@@ -106,7 +106,7 @@ impl Dlq {
         Ok(Some(value::single(value::message(&response))))
     }
 
-    async fn read(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
+    pub(super) async fn read(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
         let params: MergeParams = value::from_json(argument(input, 0)).map_err(undecodable)?;
         let message = GetDlqTasksRequest {
             dlq_key: Some(proto_key(params.key)),
@@ -119,7 +119,7 @@ impl Dlq {
     }
 
     /// Makes a request for each shard, because the shards can be on different hosts.
-    async fn re_enqueue(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
+    pub(super) async fn re_enqueue(&self, context: &ActivityContext, input: Option<&Payloads>) -> Outcome {
         let params: MergeParams = value::from_json(argument(input, 0)).map_err(undecodable)?;
         let tasks: Vec<HistoryTaskJson> =
             value::from_json(argument(input, 1)).map_err(undecodable)?;
