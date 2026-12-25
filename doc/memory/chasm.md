@@ -1014,3 +1014,7 @@ showed 16 matching physical and logical pending transfers, 16 dropped
 reply checks, four Rust recoveries, four Go controls and 24 successful
 closure, restart and final Go handoff checks. Two Go controls finished at
 Attempt 2. All Rust recoveries in this run finished at Attempt 1.
+
+On the Actions-formatted head e710e9b1 the original forward scheduler_chain
+regression 51819888337 passed eight combinations and 36 completion phases.
+Default CI 51817652942 passed both jobs with 352 scenario pass lines.
