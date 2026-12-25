@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	commandpb "go.temporal.io/api/command/v1"
@@ -187,9 +188,20 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		return nil, err
 	}
 	replay := &historyservice.ReplicateEventsV2Request{NamespaceId: ns.NamespaceInfo.Id, WorkflowExecution: old, VersionHistoryItems: []*historyspb.VersionHistoryItem{{EventId: 5, Version: version}}, Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: batch}, NewRunEvents: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: first}, NewRunId: id}
+	deliveries := []*historyservice.ReplicateEventsV2Request{replay}
+	if kind != "continue" && os.Getenv("HISTORY_MERGE") != "true" {
+		deliveries = append(deliveries, &historyservice.ReplicateEventsV2Request{
+			NamespaceId: ns.NamespaceInfo.Id, WorkflowExecution: next,
+			VersionHistoryItems: []*historyspb.VersionHistoryItem{{EventId: int64(len(initial.Events)), Version: version}},
+			Events: replay.NewRunEvents,
+		})
+		replay.NewRunEvents, replay.NewRunId = nil, ""
+	}
 	for i := 0; i < 2; i++ {
-		if _, err := client.ReplicateEventsV2(local, replay); err != nil {
-			return nil, fmt.Errorf("replay %d: %w", i, err)
+		for _, delivery := range deliveries {
+			if _, err := client.ReplicateEventsV2(local, delivery); err != nil {
+				return nil, fmt.Errorf("replay %d for %s: %w", i, delivery.WorkflowExecution.RunId, err)
+			}
 		}
 		if err := check(local); err != nil {
 			return nil, fmt.Errorf("changed after replay %d: %w", i, err)

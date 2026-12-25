@@ -1283,13 +1283,17 @@ The two-cluster tests keep Go namespace Workers and equal shard counts.
 ### HistoryV2 retry and cron successors
 
 A failed or completed run stays Failed or Completed when followed by another
-run. Unlike the legacy ContinuedAsNew envelope, a retry or cron successor must
-have an explicit task run ID matching the closing event. Reject a missing or
-conflicting link before writing either history. The shared passive transaction
-installs the successor and advances current. A delayed first workflow task
+run. Go defaults history.ReplicationEnableUpdateWithNewTaskMerge to false
+for retry and cron. In 51698530375 both Go-to-Rust directions stopped after
+event 3 because the receiver expected a merged task. With separate tasks the
+close persists its announced successor. The start verifies the closed run,
+chain ID, forward and backward links and version, then advances current
+conditionally on the predecessor run ID and last write version. With merging
+enabled the envelope must carry the explicit matching successor ID and the
+passive update installs both histories together. A delayed first workflow task
 arrives in its own batch, so duplicate replay supplies only the initial node.
 
-The continue-* live comparisons use separate promoted namespaces for ordinary
+The continue-* (default) and merged-* comparisons use separate promoted namespaces for ordinary
 continuation, retry, successful cron and failed cron. They verify the attempt,
 initiator, input and carried failure or result, both histories, current run,
 two duplicate deliveries and termination by workflow ID on the promoted owner.

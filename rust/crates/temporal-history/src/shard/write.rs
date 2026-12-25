@@ -352,7 +352,12 @@ impl ShardImpl {
     ) -> Result<WrittenUpdate> {
         let shard = self.arc()?;
         detached(async move {
-            link_continuation(&mut request)?;
+            if request.update_workflow_mutation.execution_state.status()
+                == temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::ContinuedAsNew
+                || shard.services.config.replication_merge_successor.get()
+            {
+                link_continuation(&mut request)?;
+            }
             shard
                 .validate_events(&[
                     &request.update_workflow_events,
