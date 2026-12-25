@@ -1244,3 +1244,11 @@ certificates each, exact 500 responses, no HTTP delivery, and 12 matching
 callback responses with terminal histories. The one failure in the
 earlier fixture was the separate native Go write reset on port 49506
 in job 160102012857. It occurred before the forwarding comparison.
+
+Final combined 5af354dbff6b9329c58d793f5891dcd1c366a146 includes
+the cdbbe95a scanner guard. Full mTLS 51791165386 passed 8/8 on the
+first attempt. Matching job 160112630792 presented one invalid certificate
+and received zero requests on each of four exact 500 probes before the
+12 matching callback responses. Job 160112630537 observed four remote
+unknown-CA alerts across both implementations and protocols, and both
+HTTP/2 forwarding clients reconnected with new identities after 96s idle.
