@@ -140,11 +140,15 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 		p.relay.expectedSignals.Store(&historypb.History{Events: events[:2]})
 	}
 	restart := func(cluster *restoreCluster, rust bool, label string, ready func() error) error {
+		oldPID := cluster.peers[0].Process.Pid
 		if err := stopRestoreServer(cluster.peers[0]); err != nil {
 			return err
 		}
 		cluster.peers[0] = nil
 		binary, services := os.Getenv("GO_SERVER"), []string{"worker", "matching", "history"}
+		if cluster == active {
+			services = []string{"history"}
+		}
 		if rust {
 			binary, services = os.Getenv("RUST_SERVER"), []string{"history"}
 		}
@@ -153,6 +157,7 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 			return err
 		}
 		cluster.peers[0] = restarted
+		fmt.Printf("%s History pid %d -> %d binary=%s\n", label, oldPID, restarted.Process.Pid, binary)
 		return awaitRestore(ctx, label, func(context.Context) error { return ready() })
 	}
 	if err := send(events...); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 1 {
@@ -182,7 +187,10 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 			}
 			return nil
 		}
-		if err := restart(active, mode == "sender" || mode == "sender-rust", "active-after-lost-reply", ready); err != nil {
+		wasRust := mode == "sender" || mode == "sender-rust"
+		toRust := wasRust != (os.Getenv("ACTIVE_REAPPLY_SWAP") == "true")
+		fmt.Printf("active History before Rust=%t after Rust=%t\n", wasRust, toRust)
+		if err := restart(active, toRust, "active-after-lost-reply", ready); err != nil {
 			return err
 		}
 		fmt.Printf("active restart preserved %d events before retry\n", len(first.Events))

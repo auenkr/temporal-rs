@@ -184,8 +184,18 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if mode != "go" && mode != "history" && mode != "matching" && mode != "both" {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
+	// Keep Matching and Worker alive across both directions of the active History swap.
+	isolateHistory := offset == 0 && os.Getenv("ACTIVE_REAPPLY_RESTART") == "true"
 	goServices := []string{"worker"}
 	for _, service := range []string{"matching", "history"} {
+		if isolateHistory && service == "history" && mode == "go" {
+			peer, err := c.launch(ctx, os.Getenv("GO_SERVER"), "history-go", service)
+			if err != nil {
+				return err
+			}
+			c.peers = append(c.peers, peer)
+			continue
+		}
 		if mode != "both" && mode != service {
 			goServices = append(goServices, service)
 			continue
