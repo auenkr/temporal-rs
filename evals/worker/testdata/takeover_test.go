@@ -633,8 +633,8 @@ func TestScheduleTakeover(t *testing.T) {
 				if err := update(parent, method, args, nil); err == nil || !strings.Contains(err.Error(), reason) {
 					t.Fatalf("expected %s: %v", reason, err)
 				}
-				if !proto.Equal(snapshot, deployment()) {
-					t.Fatalf("rejected %s mutated deployment", method)
+				if after := deployment(); !proto.Equal(snapshot, after) {
+					t.Fatalf("rejected %s (%s) mutated deployment: before %v after %v", method, reason, snapshot, after)
 				}
 			}
 			reject(workerdeployment.SetCurrentVersion, &deploymentspb.SetCurrentVersionArgs{Version: key, Identity: "operator"}, "not found in deployment")
@@ -749,19 +749,25 @@ func TestScheduleTakeover(t *testing.T) {
 			if v := describe(); v.LastDeactivationTime == nil || v.CurrentSinceTime != nil || deployment().RoutingConfig.CurrentVersion != "__unversioned__" {
 				t.Fatalf("demoted version %v", v)
 			}
-			reject(workerdeployment.DeleteVersion, remove, "it is draining")
-			remove.SkipDrainage = true
-			reject(workerdeployment.DeleteVersion, remove, "active pollers")
+			// The first visibility check sends sync-version-summary even when
+			// the status stays draining. Observe it on both workflows before
+			// taking the immutable snapshots around rejected updates.
+			initial := deployment().GetVersions()[key].GetDrainageInfo()
 			for {
 				v := describe()
 				if v.Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING {
 					t.Fatalf("premature drainage %v", v)
 				}
-				if !proto.Equal(v.DrainageInfo.LastCheckedTime, v.DrainageInfo.LastChangedTime) {
+				published := deployment().GetVersions()[key].GetDrainageInfo()
+				if !proto.Equal(v.DrainageInfo.LastCheckedTime, v.DrainageInfo.LastChangedTime) && proto.Equal(published, v.DrainageInfo) {
+					t.Logf("draining %s before visibility sync %v published %v", key, initial, published)
 					break
 				}
 				time.Sleep(200 * time.Millisecond)
 			}
+			reject(workerdeployment.DeleteVersion, remove, "it is draining")
+			remove.SkipDrainage = true
+			reject(workerdeployment.DeleteVersion, remove, "active pollers")
 			next(startGo)
 			if describe().Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINING {
 				t.Fatal("Go lost drainage")
