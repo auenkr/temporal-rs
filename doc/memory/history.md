@@ -1437,3 +1437,41 @@ current run's inherited start and base metadata both identify the delayed
 run. Never walk through a reset as a continuation bridge. For continuations
 the returned child ID remains mandatory on close. Keep delayedAncestry in
 the four gap jobs alongside both independent raw resend observations.
+
+### Late HistoryV2 ownership after failback
+
+A replication stream is shared by namespaces on the same shard. In Actions
+51754890751, job 159996164173, the first namespace's standby termination
+finished at 09:01:58.452 UTC. Version 11 was observed at 09:01:58.460.
+The first standby-source rejections were at 09:01:58.564 and 09:01:58.626
+on shards 4 and 3. The reset namespace only appeared at 09:02:00.666.
+The warning on its own does not identify the blocked namespace.
+
+Use global_restore=true and history_backfill=true in namespace-smoke.
+The reverse relay holds the retry namespace's version 2 termination through
+version 11, then starts the reset trial in another namespace on shard 1.
+Catch-up controls wait for reverse writes before failback. On 2ec0b9dc
+with evals only, 51761283736, and on 7624b6ac with evals only, 51762311885,
+both immediate Rust receivers stalled. All four catch-up controls and
+both immediate Go receivers passed on the suppression baseline. In main
+job 160020152156, task 1048616 repeated while the last wire cursor stayed
+at 1048611 and the persisted reader stayed at 1048598. Both original
+histories were intact. The receiver had 2/3 and 6/7 events. The defect was
+blocked delivery, with no observed acknowledgement past the missing writes.
+
+Go NDC derives the source from the event version in replication_task.go.
+For a delayed previous owner require both clusters in the namespace, a
+matching cluster version mapping, a retained failover record, current local
+ownership and a matching local branch prefix. Reject future or local-origin
+writes, branch conflicts, missing prefixes, zombies, buffered and state-based
+writes, bundled successors and reset metadata on the former-owner path.
+The direct ReplicateEventsV2 passive namespace guard remains. This does not
+implement arbitrary cross-version gap filling or conflicting-branch recovery.
+
+The restart fixtures inject wrong-owner version 11 and future version 12
+before releasing the real version 2 event. Drop the first valid ack after
+commit, check the source history and persisted reader, restart receiving
+History and require the same task ID and exact histories again. Shard
+metadata persistence is throttled, so the durable cursor can trail the wire
+ack. In 51763654644 both sender variants passed with IDs 1048600 and
+1048643. Never advance a checkpoint to skip an unresolved earlier task.

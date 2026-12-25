@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -23,10 +24,19 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// Only the standby's connection to the source goes through this fixture.
+// The forward relay drops nodes. The optional reverse relay gates delivery
+// until failback and traces acknowledgements without inventing watermarks.
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	release           chan struct{}
+	committed         chan struct{}
+	attempt           atomic.Int32
+	firstID           atomic.Int64
+	resetID           atomic.Int64
+	blockAck          atomic.Bool
+	unsafeAck         atomic.Bool
+	checks            []func() error
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -91,7 +101,25 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		defer cancel()
 		for {
 			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
-			if down.RecvMsg(req) != nil || up.Send(req) != nil {
+			if down.RecvMsg(req) != nil {
+				return
+			}
+			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+				state := req.GetSyncReplicationState()
+				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
+					if r.attempt.Load() < 3 {
+						r.unsafeAck.Store(true)
+					}
+					select {
+					case r.committed <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					return
+				}
+				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
+			}
+			if up.Send(req) != nil {
 				return
 			}
 		}
@@ -101,7 +129,54 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err != nil {
 			return err
 		}
-		if batch := resp.GetMessages(); batch != nil {
+		if batch := resp.GetMessages(); batch != nil && r.release != nil {
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
+				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
+					r.resetID.Store(task.SourceTaskId)
+				}
+				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+					continue
+				}
+				r.firstID.CompareAndSwap(0, task.SourceTaskId)
+				if os.Getenv("GAP_ORDER") != "catchup" {
+					select {
+					case <-r.release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				if os.Getenv("GAP_ORDER") == "restart" {
+					attempt := r.attempt.Add(1)
+					fmt.Printf("reverse restart delivery=%d id=%d\n", attempt, task.SourceTaskId)
+					if task.SourceTaskId != r.firstID.Load() {
+						return fmt.Errorf("changed redelivery ID")
+					}
+					if attempt <= 2 {
+						// Keep the branch and event internally consistent. The first
+						// forged version belongs to the local cluster, the second is
+						// a future version of the remote cluster.
+						v := []int64{11, 12}[attempt-1]
+						blob := a.Events
+						if blob == nil && len(a.EventsBatches) == 1 {
+							blob = a.EventsBatches[0]
+						}
+						h := new(historypb.History)
+						if proto.Unmarshal(blob.GetData(), h) != nil || len(h.Events) != 1 || h.Events[0].Version != 2 || len(a.VersionHistoryItems) == 0 {
+							return fmt.Errorf("unexpected reverse event")
+						}
+						h.Events[0].Version = v
+						a.VersionHistoryItems[len(a.VersionHistoryItems)-1].Version = v
+						blob.Data, err = proto.Marshal(h)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse negative version=%d id=%d\n", v, task.SourceTaskId)
+					}
+				}
+			}
+		} else if batch != nil {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
