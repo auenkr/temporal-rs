@@ -60,7 +60,7 @@ pub(super) async fn verify_replay(
     Ok(())
 }
 
-async fn verify_stored_batches(
+pub(super) async fn verify_stored_batches(
     shard: &dyn ShardContext,
     branch: &VersionHistory,
     batches: &[Vec<Stored<HistoryEvent>>],

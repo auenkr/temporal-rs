@@ -1,4 +1,5 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod divergent;
 mod reapply;
 mod reset;
 mod sibling;
@@ -338,6 +339,9 @@ impl WorkflowApi {
                             != version_history::copy_until_lca(&history, &lca)?.items
                         || (last.event_id >= next && state.last_write_version()? > version)
                     {
+                        if !direct && !info.reset_run_id.is_empty() && task.base_execution_info.is_none() {
+                            return self.delayed_reset_signal(lease, history, batches).await;
+                        }
                         return Err(Error::NotPorted("former-owner branch conflict"));
                     }
                 }
