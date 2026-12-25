@@ -54,6 +54,7 @@ config! {
     events_cache_max_size_bytes: i64, Global = EVENTS_CACHE_MAX_SIZE_BYTES;
     events_cache_ttl: Duration, Global = EVENTS_CACHE_TTL;
     events_host_level_cache_max_size_bytes: i64, Global = EVENTS_HOST_LEVEL_CACHE_MAX_SIZE_BYTES;
+    replication_merge_successor: bool, Global = REPLICATION_ENABLE_UPDATE_WITH_NEW_TASK_MERGE;
     shard_finalizer_timeout: Duration, Global = SHARD_FINALIZER_TIMEOUT;
     shard_first_update_interval: Duration, Global = SHARD_FIRST_UPDATE_INTERVAL;
     shard_io_concurrency: i64, Global = SHARD_IO_CONCURRENCY;

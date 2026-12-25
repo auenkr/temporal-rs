@@ -1279,3 +1279,65 @@ separate. This covers ordinary same-version continuations with a stored
 predecessor. Retry and cron successors, a continuation on a competing branch,
 missing predecessor backfill, state-based replication and reset are still open.
 The two-cluster tests keep Go namespace Workers and equal shard counts.
+
+### HistoryV2 retry and cron successors
+
+A failed or completed run stays Failed or Completed when followed by another
+run. Go defaults history.ReplicationEnableUpdateWithNewTaskMerge to false
+for retry and cron. In 51698530375 both Go-to-Rust directions stopped after
+event 3 because the receiver expected a merged task. With separate tasks the
+close persists its announced successor. The start verifies the closed run,
+chain ID, forward and backward links and version, then advances current
+conditionally on the predecessor run ID and last write version. With merging
+enabled the envelope must carry the explicit matching successor ID and the
+passive update installs both histories together. A delayed first workflow task
+arrives in its own batch, so duplicate replay supplies only the initial node.
+
+The continue-* (default) and merged-* comparisons use separate promoted namespaces for ordinary
+continuation, retry, successful cron and failed cron. They verify the attempt,
+initiator, input and carried failure or result, both histories, current run,
+two duplicate deliveries and termination by workflow ID on the promoted owner.
+A stale forwarded start can follow a successful signal probe. Only the typed
+old-to-new NamespaceNotActive rejection for this namespace is retried, with
+the original request ID and deadline. Timeout links have ID validation only.
+State-based tasks, missing predecessors, resets and competing linked branches
+remain outside this path.
+
+### Delayed HistoryV2 predecessors and missing batches
+
+Go history_replicator.go returns Aborted with RetryReplicationFailure for an
+unknown non-start run. branch_manager.go uses the last committed event as the
+lower bound when only a prefix is present. Both endpoints are exclusive. A
+direct ReplicateEventsV2 caller owns resend. The Rust stream instead reads
+GetWorkflowExecutionRawHistoryV2 from the source after releasing the lease,
+requires contiguous nodes of the expected version, persists each node, and
+retries the blocked task before acknowledging the watermark.
+
+A split successor arriving first can create current only if the pointer is
+absent. For a late direct predecessor, check the current start's backward link,
+same chain and version. Create and update that predecessor bypassing current,
+using Zombie while open and checking the close's forward link. This is limited
+to the directly linked, same-version predecessor and current history branch.
+It does not resolve competing chains, reset bases, state-based tasks, missing
+multi-hop ancestry or inputs needing reapplication.
+
+The gap-* fixture uses an eval-only relay for the standby connection, hiding
+event 3 of a retry predecessor. It requires an actual raw read for (2,4),
+exact histories, acknowledgements, duplicate delivery and promoted takeover.
+A separate direct RPC probe rekeys the captured pair, sends the successor
+first, checks both retry bounds and replays the delayed predecessor twice.
+
+### Integrating retry, cron and backfill with Nexus forwarding
+
+The integration combines f54eea8d and 40764a2a, with cd1b3d89 as the common
+base. Keep both the optional TLS gateway and the gap relay in restoreCluster.
+The relay changes only the advertised gRPC route in gap cases. The eight
+ordinary global_restore modes compare Go and Rust HTTP forwarding at both
+failovers. The other fifteen cover forks, default and merged successors, and
+dropped nodes. Keep the HTTP owner probe and the bounded typed retry of the
+same forwarded start. Run the eight nexus_tls modes separately after plaintext
+because namespace-smoke cancels an earlier run on the same non-main ref.
+
+M2 owns replicated resets on a separate branch. During integration keep reset
+base execution metadata distinct from the delayed predecessor path and keep
+the reset exception to task pairing. Worker namespace replication is separate.
