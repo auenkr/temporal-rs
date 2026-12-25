@@ -71,6 +71,8 @@ pub struct WorkerConfig {
     pub activities_per_second: f64,
     pub local_activities_per_second: f64,
     pub sticky_timeout: Duration,
+    /// Maximum delay between activity heartbeat RPCs. Zero keeps the SDK default.
+    pub max_heartbeat_throttle_interval: std::time::Duration,
     /// How long running tasks may go on after the worker is told to stop.
     pub stop_timeout: Duration,
 }
@@ -96,6 +98,7 @@ impl WorkerConfig {
             activities_per_second: 100_000.0,
             local_activities_per_second: 100_000.0,
             sticky_timeout: Duration::from_secs(5),
+            max_heartbeat_throttle_interval: std::time::Duration::from_secs(60),
             stop_timeout: Duration::ZERO,
         }
     }

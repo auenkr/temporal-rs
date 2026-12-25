@@ -53,6 +53,10 @@ pub fn is_enabled(config: &Arc<Collection>) -> bool {
 
 pub fn worker_config(namespace: &str, identity: &str, config: &Arc<Collection>) -> WorkerConfig {
     let mut worker = WorkerConfig::new(namespace, TASK_QUEUE, identity);
+    // This dedicated queue has no worker control stream. A blocked delete can
+    // only observe cancellation in a heartbeat response. Keep the five-minute
+    // failure detector in workflow history independent of cancellation latency.
+    worker.max_heartbeat_throttle_interval = taskqueue::HEARTBEAT_INTERVAL;
     let limits = [
         (
             &mut worker.concurrent_activities,

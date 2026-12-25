@@ -500,7 +500,7 @@ func TestTaskQueueScanner(t *testing.T) {
 		})
 	}
 
-	// The activity hears of it with a heartbeat, up to a minute later.
+	// A workflow can close before a blocked activity has observed cancellation.
 	t.Run("cancel", func(t *testing.T) {
 		outcomes := map[string][]string{}
 		for _, side := range sides {
@@ -521,6 +521,7 @@ func TestTaskQueueScanner(t *testing.T) {
 				eventually(t, "the scan goes on", 2*time.Minute, func() bool { return len(w.scans()) > 0 })
 				stoppedAfter := time.Since(cancelAt)
 				t.Logf("%s cancellation to workflow close %s, to scanner stop %s", side, closedAfter, stoppedAfter)
+				if side==cluster.Rust && stoppedAfter > 10*time.Second { t.Errorf("scanner still running after cancellation for %s",stoppedAfter) }
 				release()
 				time.Sleep(3 * time.Second)
 				// The database may finish the delete that it had already begun, but there are no others.

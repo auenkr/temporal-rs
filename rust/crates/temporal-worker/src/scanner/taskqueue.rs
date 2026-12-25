@@ -46,7 +46,7 @@ const MAX_DEFERRED: usize = 10_000;
 /// How long a queue must be idle before it can be deleted.
 const GRACE_PERIOD: chrono::Duration = chrono::Duration::hours(48);
 const OUTSTANDING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// The queues of the scanner itself in old versions.
 const SCANNER_PREFIX: &str = "temporal-sys-tl-scanner";
 const RETRY: Exponential = Exponential::new(Duration::from_millis(250))

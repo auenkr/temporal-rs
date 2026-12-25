@@ -22,13 +22,13 @@ use crate::{ActivityContext, ActivityInfo, Error, local};
 type Outcome = Result<Option<Payloads>, Error>;
 
 /// Heartbeats are sent at most this often.
-fn heartbeat_interval(timeout: go::Duration) -> Duration {
+fn heartbeat_interval(timeout: go::Duration, maximum: Duration) -> Duration {
     let interval = if timeout > go::Duration::ZERO {
         timeout.to_std().mul_f64(0.8)
     } else {
         Duration::from_secs(30)
     };
-    interval.min(Duration::from_secs(60))
+    interval.min(if maximum.is_zero() {Duration::from_secs(60)} else {maximum})
 }
 
 fn time(timestamp: Option<&prost_types::Timestamp>) -> DateTime<Utc> {
@@ -50,7 +50,7 @@ impl Shared {
         let cancel = self.end_activities.child_token();
         let (heartbeat, mut beats) = watch::channel(None);
         let heartbeat_timeout = from_proto_duration(task.heartbeat_timeout.as_ref());
-        let interval = heartbeat_interval(heartbeat_timeout);
+        let interval = heartbeat_interval(heartbeat_timeout,self.config.max_heartbeat_throttle_interval);
         let scheduled_time = time(task.scheduled_time.as_ref());
         let now = Utc::now();
         let mut left = from_proto_duration(task.start_to_close_timeout.as_ref()).to_std();
@@ -267,16 +267,17 @@ mod tests {
 
     #[test]
     fn heartbeats_leave_time_before_the_timeout() {
+        assert_eq!(heartbeat_interval(go::Duration::from_secs(300),Duration::from_secs(1)),Duration::from_secs(1));
         assert_eq!(
-            heartbeat_interval(go::Duration::from_secs(10)),
+            heartbeat_interval(go::Duration::from_secs(10),Duration::ZERO),
             Duration::from_secs(8)
         );
         assert_eq!(
-            heartbeat_interval(go::Duration::from_secs(600)),
+            heartbeat_interval(go::Duration::from_secs(600),Duration::ZERO),
             Duration::from_secs(60)
         );
         assert_eq!(
-            heartbeat_interval(go::Duration::ZERO),
+            heartbeat_interval(go::Duration::ZERO,Duration::ZERO),
             Duration::from_secs(30)
         );
     }

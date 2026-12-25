@@ -66,3 +66,10 @@ async fn stops_starting() {
     let requests = frontend.requests.into_inner().unwrap().len();
     assert!((2..6).contains(&requests), "{requests}");
 }
+
+#[test]
+fn only_scanner_workers_request_frequent_heartbeats() {
+    let scanner=worker_config("ns","scanner",&Collection::noop());
+    assert_eq!(scanner.max_heartbeat_throttle_interval,std::time::Duration::from_secs(1));
+    assert_eq!(WorkerConfig::new("ns","other","worker").max_heartbeat_throttle_interval,std::time::Duration::from_secs(60));
+}
