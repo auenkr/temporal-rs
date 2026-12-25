@@ -343,7 +343,10 @@ impl TaskExecutor {
         let Ok(by_name) = self.by_name(name(task)).await else {
             return Err(error.into());
         };
-        if by_name.as_ref().is_some_and(|found| stored(found).id != task.id) {
+        if by_name
+            .as_ref()
+            .is_some_and(|found| stored(found).id != task.id)
+        {
             return Err(collision());
         }
         let request = GetNamespaceRequest {
