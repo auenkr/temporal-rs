@@ -18,6 +18,11 @@ on:
       - rust/crates/temporal-worker/src/scanner/**
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
+    inputs:
+      cancellation_only:
+        description: Only compare cancellation latency
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [scan, start, cancel, handoff-go-rust, handoff-rust-go]
+        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["scan","start","cancel","handoff-go-rust","handoff-rust-go"]') }}
     services:
       postgres:
         image: postgres:17.5

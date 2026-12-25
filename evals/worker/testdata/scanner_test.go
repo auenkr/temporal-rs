@@ -480,11 +480,15 @@ func TestTaskQueueScanner(t *testing.T) {
 				w := startWorker(t, side, cli, namespace)
 				run := startWorkflow(t, cli)
 				waitForDelete(t)
+				cancelAt := time.Now()
 				must(t, cli.CancelWorkflow(ctx, scannerID, ""))
 				if err := run.Get(ctx, nil); err == nil || !strings.Contains(err.Error(), "canceled") {
 					t.Errorf("the workflow ended with %v", err)
 				}
+				closedAfter := time.Since(cancelAt)
 				eventually(t, "the scan goes on", 2*time.Minute, func() bool { return len(w.scans()) > 0 })
+				stoppedAfter := time.Since(cancelAt)
+				t.Logf("%s cancellation to workflow close %s, to scanner stop %s", side, closedAfter, stoppedAfter)
 				release()
 				time.Sleep(3 * time.Second)
 				// The database may finish the delete that it had already begun, but there are no others.
