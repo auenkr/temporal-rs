@@ -3392,7 +3392,11 @@ dependencies = [
  "temporal-proto",
  "temporal-schedule",
  "temporal-searchattribute",
+ "temporalio-client",
+ "temporalio-protos",
  "thiserror",
+ "tokio",
+ "tonic",
  "tracing",
  "uuid",
 ]

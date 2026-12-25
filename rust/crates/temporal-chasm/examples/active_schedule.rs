@@ -205,58 +205,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn acknowledge(state: &mut SchedulerMigrationState, result: BufferedStart) -> Result<(), Box<dyn std::error::Error>> {
+fn acknowledge(
+    state: &mut SchedulerMigrationState,
+    result: BufferedStart,
+) -> Result<(), Box<dyn std::error::Error>> {
     let s = state.scheduler_state.as_mut().ok_or("missing scheduler")?;
     let info = s.info.as_mut().ok_or("missing info")?;
     let inv = state.invoker_state.as_mut().ok_or("missing invoker")?;
-    let [b] = inv.buffered_starts.as_mut_slice() else { return Err("one durable start required".into()) };
-        if result.request_id != b.request_id
-            || result.workflow_id != b.workflow_id
-            || result.run_id.is_empty()
-            || result.start_time.is_none()
-        {
-            return Err("mismatched start result".into());
-        }
-        if !b.run_id.is_empty() {
-            return if b.run_id == result.run_id {
-                Ok(())
-            } else {
-                Err("conflicting run".into())
-            };
-        }
-        b.run_id = result.run_id;
-        b.start_time = result.start_time;
-        b.has_callback = true;
-        info.action_count = info
-            .action_count
-            .checked_add(1)
-            .ok_or("action count overflow")?;
-        if s.last_event_time.is_none()
-            || from_proto_timestamp(s.last_event_time.as_ref())
-                < from_proto_timestamp(b.start_time.as_ref())
-        {
-            s.last_event_time = b.start_time;
-        }
+    let [b] = inv.buffered_starts.as_mut_slice() else {
+        return Err("one durable start required".into());
+    };
+    if result.request_id != b.request_id
+        || result.workflow_id != b.workflow_id
+        || result.run_id.is_empty()
+        || result.start_time.is_none()
+    {
+        return Err("mismatched start result".into());
+    }
+    if !b.run_id.is_empty() {
+        return if b.run_id == result.run_id {
+            Ok(())
+        } else {
+            Err("conflicting run".into())
+        };
+    }
+    b.run_id = result.run_id;
+    b.start_time = result.start_time;
+    b.has_callback = true;
+    info.action_count = info
+        .action_count
+        .checked_add(1)
+        .ok_or("action count overflow")?;
+    if s.last_event_time.is_none()
+        || from_proto_timestamp(s.last_event_time.as_ref())
+            < from_proto_timestamp(b.start_time.as_ref())
+    {
+        s.last_event_time = b.start_time;
+    }
     persist(state)?;
     Ok(())
 }
 
 #[cfg(feature = "eval-scheduler-dispatch")]
-async fn dispatch(request: &StartWorkflowExecutionRequest) -> Result<BufferedStart, Box<dyn std::error::Error>> {
+async fn dispatch(
+    request: &StartWorkflowExecutionRequest,
+) -> Result<BufferedStart, Box<dyn std::error::Error>> {
     use temporalio_client::{Connection, ConnectionOptions, Url};
     let address = std::env::var("TEMPORAL_ADDRESS")?;
-    if address != "http://127.0.0.1:7233" || !request.namespace.starts_with("evals-")
-        || request.task_queue.as_ref().is_none_or(|q|q.name!="sentinel-test") {
+    if address != "http://127.0.0.1:7233"
+        || !request.namespace.starts_with("evals-")
+        || request
+            .task_queue
+            .as_ref()
+            .is_none_or(|q| q.name != "sentinel-test")
+    {
         return Err("requires isolated scheduler fixture".into());
     }
     let options = ConnectionOptions::new(Url::parse(&address)?)
-        .identity(request.identity.clone()).build();
+        .identity(request.identity.clone())
+        .build();
     let connection = Connection::connect(options).await?;
     let mut client = connection.workflow_service();
-    let response = client.start_workflow_execution(tonic::Request::new(
-        Message::decode(request.encode_to_vec().as_slice())?,
-    )).await?.into_inner();
-    if response.run_id.is_empty() { return Err("empty start run".into()); }
+    let response = client
+        .start_workflow_execution(tonic::Request::new(Message::decode(
+            request.encode_to_vec().as_slice(),
+        )?))
+        .await?
+        .into_inner();
+    if response.run_id.is_empty() {
+        return Err("empty start run".into());
+    }
     Ok(BufferedStart {
         request_id: request.request_id.clone(),
         workflow_id: request.workflow_id.clone(),
