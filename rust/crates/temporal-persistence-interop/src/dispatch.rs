@@ -575,6 +575,19 @@ impl Stores {
             "RangeDeleteMessagesFromDLQ" => {
                 done(queue.range_delete_messages_from_dlq(first, last).await)
             }
+            "DeleteUnchangedMessagesFromDLQ" => {
+                let messages: Vec<_> = a
+                    .list("Messages")
+                    .map(|m| QueueMessage {
+                        queue_type: m.i32("queue_type"),
+                        id: m.i64("message_id"),
+                        data: m.bytes("message_payload"),
+                        encoding: m.string("message_encoding"),
+                    })
+                    .collect();
+                let deleted = queue.delete_unchanged_messages_from_dlq(&messages).await?;
+                Ok(deleted.into())
+            }
             "UpdateDLQAckLevel" => done(queue.update_dlq_ack_level(&metadata()).await),
             "GetDLQAckLevels" => Ok(queue_metadata(&queue.get_dlq_ack_levels().await?)),
             _ => panic!("unknown method {method}"),

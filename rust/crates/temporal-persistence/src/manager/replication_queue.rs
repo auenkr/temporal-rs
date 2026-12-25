@@ -18,6 +18,13 @@ use crate::types::{self, EMPTY_QUEUE_MESSAGE_ID, QueueMessage};
 /// The key of the ack level of the dead letter queue.
 const DLQ_CLUSTER: &str = "namespaceReplication";
 
+/// A task in the dead letter queue, with the row that it was read from.
+#[derive(Clone, Debug)]
+pub struct DeadLetter {
+    pub task: Stored<ReplicationTask>,
+    row: QueueMessage,
+}
+
 /// Namespace changes for other clusters, and changes from them that could not be applied.
 #[derive(Clone)]
 pub struct NamespaceReplicationQueue {
@@ -140,6 +147,51 @@ impl NamespaceReplicationQueue {
         page_token: &[u8],
     ) -> Result<(Vec<Stored<ReplicationTask>>, Vec<u8>)> {
         let (messages, token) = self
+            .read_dlq(first_message_id, last_message_id, page_size, page_token)
+            .await?;
+        Ok((replication_tasks(messages, "dlq task")?, token))
+    }
+
+    /// Like [`get_messages_from_dlq`](Self::get_messages_from_dlq), for
+    /// [`delete_dead_letters`](Self::delete_dead_letters).
+    pub async fn get_dead_letters(
+        &self,
+        first_message_id: i64,
+        last_message_id: i64,
+        page_size: i32,
+        page_token: &[u8],
+    ) -> Result<(Vec<DeadLetter>, Vec<u8>)> {
+        let (rows, token) = self
+            .read_dlq(first_message_id, last_message_id, page_size, page_token)
+            .await?;
+        let tasks = replication_tasks(rows.clone(), "dlq task")?;
+        let letters = tasks.into_iter().zip(rows);
+        let letters = letters.map(|(task, row)| DeadLetter { task, row });
+        Ok((letters.collect(), token))
+    }
+
+    /// Tasks that Go and Rust neither show nor merge, because their IDs are not above the stored ack
+    /// level, and the next page token. For recovery by an operator: nothing calls it by default, and
+    /// it changes nothing. They were not necessarily applied, as the IDs of an empty queue start again
+    /// below the ack level.
+    pub async fn get_hidden_messages_from_dlq(
+        &self,
+        page_size: i32,
+        page_token: &[u8],
+    ) -> Result<(Vec<Stored<ReplicationTask>>, Vec<u8>)> {
+        let ack_level = self.get_dlq_ack_level().await?;
+        self.get_messages_from_dlq(EMPTY_QUEUE_MESSAGE_ID, ack_level, page_size, page_token)
+            .await
+    }
+
+    async fn read_dlq(
+        &self,
+        first_message_id: i64,
+        last_message_id: i64,
+        page_size: i32,
+        page_token: &[u8],
+    ) -> Result<(Vec<QueueMessage>, Vec<u8>)> {
+        self
             .calls
             .run(Call::new("ReadMessagesFromDLQ"), || {
                 self.queue.read_messages_from_dlq(
@@ -149,8 +201,7 @@ impl NamespaceReplicationQueue {
                     page_token,
                 )
             })
-            .await?;
-        Ok((replication_tasks(messages, "dlq task")?, token))
+            .await
     }
 
     /// Ignores IDs that are not higher than the stored one.
@@ -191,6 +242,16 @@ impl NamespaceReplicationQueue {
             .run(Call::new("RangeDeleteMessagesFromDLQ"), || {
                 self.queue
                     .range_delete_messages_from_dlq(first_message_id, last_message_id)
+            })
+            .await
+    }
+
+    /// Deletes tasks unless another one has taken their ID since they were read. Returns how many.
+    pub async fn delete_dead_letters(&self, letters: &[DeadLetter]) -> Result<i64> {
+        let rows: Vec<_> = letters.iter().map(|letter| letter.row.clone()).collect();
+        self.calls
+            .run(Call::new("DeleteUnchangedMessagesFromDLQ"), || {
+                self.queue.delete_unchanged_messages_from_dlq(&rows)
             })
             .await
     }

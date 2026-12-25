@@ -172,14 +172,21 @@ mod tests {
         }
     }
 
-    pub(crate) async fn factory(database: &str) -> (Arc<Callers>, ManagerFactory) {
+    pub(crate) async fn stores(database: &str) -> Arc<SqlFactory> {
         let config = Sql {
             plugin_name: "sqlite".into(),
             database_name: database.into(),
             connect_attributes: [("mode".to_owned(), "memory".to_owned())].into(),
             ..Sql::default()
         };
-        let stores = Arc::new(SqlFactory::new(&config, "active").await.unwrap());
+        Arc::new(SqlFactory::new(&config, "active").await.unwrap())
+    }
+
+    async fn factory(database: &str) -> (Arc<Callers>, ManagerFactory) {
+        managers(stores(database).await)
+    }
+
+    pub(crate) fn managers(stores: Arc<SqlFactory>) -> (Arc<Callers>, ManagerFactory) {
         let callers = Arc::new(Callers::default());
         let calls = Calls::new(RetryPolicy::NEVER, Some(callers.clone()));
         let options = ExecutionOptions::default();

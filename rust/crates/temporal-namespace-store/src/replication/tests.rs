@@ -1,9 +1,15 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use temporal_common::error::ErrorKind;
 use temporal_common::metrics::{Capture, RecordedValue};
-use temporal_persistence::manager::ManagerFactory;
+use temporal_persistence::DataBlob;
+use temporal_persistence::manager::{Calls, ManagerFactory, RetryPolicy};
+use temporal_persistence::sql::SqlFactory;
+use temporal_persistence::store::{DataStoreFactory as _, Queue};
+use temporal_persistence::types::{NAMESPACE_REPLICATION_QUEUE_TYPE, QueueMessage, QueueMetadata};
 use temporal_proto::temporal::api::enums::v1::{ArchivalState, ReplicationState};
 use temporal_proto::temporal::api::namespace::v1 as namespacepb;
 use temporal_proto::temporal::api::replication::v1 as replicationpb;
@@ -19,6 +25,7 @@ const ID: &str = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a01";
 const OTHER_ID: &str = "7d3b1a52-6f0e-4c0b-9d53-0a5f6f1f0a02";
 
 struct Fixture {
+    stores: Arc<SqlFactory>,
     factory: ManagerFactory,
     metadata: MetadataManager,
     executor: TaskExecutor,
@@ -27,11 +34,13 @@ struct Fixture {
 
 /// A standby cluster with its own database.
 async fn standby(database: &str) -> Fixture {
-    let (_, factory) = crate::tests::factory(database).await;
+    let stores = crate::tests::stores(database).await;
+    let (_, factory) = crate::tests::managers(stores.clone());
     let metadata = factory.metadata_manager().unwrap();
     let metrics = Arc::new(Capture::default());
     Fixture {
         executor: TaskExecutor::new("standby", metadata.clone(), metrics.handler()),
+        stores,
         factory,
         metadata,
         metrics,
@@ -454,4 +463,170 @@ async fn a_persisted_ack_level_hides_a_refilled_queue_but_deletes_nothing() {
         assert_eq!(left.unwrap().0.len(), 1);
         assert_eq!(queue.get_dlq_ack_level().await.unwrap(), 0);
     }
+}
+
+type Action = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Does something after the next page of dead letters is read, like another cluster member.
+struct Interrupted {
+    queue: Arc<dyn Queue>,
+    after_read: Mutex<Option<Action>>,
+}
+
+type StoreResult<T> = temporal_persistence::Result<T>;
+
+#[async_trait]
+impl Queue for Interrupted {
+    async fn init(&self, blob: &DataBlob) -> StoreResult<()> {
+        self.queue.init(blob).await
+    }
+    async fn enqueue_message(&self, blob: &DataBlob) -> StoreResult<()> {
+        self.queue.enqueue_message(blob).await
+    }
+    async fn read_messages(&self, last: i64, count: i32) -> StoreResult<Vec<QueueMessage>> {
+        self.queue.read_messages(last, count).await
+    }
+    async fn delete_messages_before(&self, id: i64) -> StoreResult<()> {
+        self.queue.delete_messages_before(id).await
+    }
+    async fn update_ack_level(&self, metadata: &QueueMetadata) -> StoreResult<()> {
+        self.queue.update_ack_level(metadata).await
+    }
+    async fn get_ack_levels(&self) -> StoreResult<QueueMetadata> {
+        self.queue.get_ack_levels().await
+    }
+    async fn enqueue_message_to_dlq(&self, blob: &DataBlob) -> StoreResult<i64> {
+        self.queue.enqueue_message_to_dlq(blob).await
+    }
+    async fn read_messages_from_dlq(
+        &self,
+        first: i64,
+        last: i64,
+        page_size: i32,
+        page_token: &[u8],
+    ) -> StoreResult<(Vec<QueueMessage>, Vec<u8>)> {
+        let page = (self.queue)
+            .read_messages_from_dlq(first, last, page_size, page_token)
+            .await;
+        let action = self.after_read.lock().unwrap().take();
+        if let Some(action) = action {
+            action.await;
+        }
+        page
+    }
+    async fn delete_message_from_dlq(&self, id: i64) -> StoreResult<()> {
+        self.queue.delete_message_from_dlq(id).await
+    }
+    async fn range_delete_messages_from_dlq(&self, first: i64, last: i64) -> StoreResult<()> {
+        (self.queue)
+            .range_delete_messages_from_dlq(first, last)
+            .await
+    }
+    async fn delete_unchanged_messages_from_dlq(&self, messages: &[QueueMessage]) -> StoreResult<i64> {
+        (self.queue)
+            .delete_unchanged_messages_from_dlq(messages)
+            .await
+    }
+    async fn update_dlq_ack_level(&self, metadata: &QueueMetadata) -> StoreResult<()> {
+        self.queue.update_dlq_ack_level(metadata).await
+    }
+    async fn get_dlq_ack_levels(&self) -> StoreResult<QueueMetadata> {
+        self.queue.get_dlq_ack_levels().await
+    }
+}
+
+impl Fixture {
+    /// Merges, and does `action` between reading and applying.
+    async fn merge_interrupted(&self, action: impl Future<Output = ()> + Send + 'static) {
+        let interrupted = Interrupted {
+            queue: (self.stores.new_queue(NAMESPACE_REPLICATION_QUEUE_TYPE)).unwrap(),
+            after_read: Mutex::new(Some(Box::pin(action))),
+        };
+        let calls = Calls::new(RetryPolicy::NEVER, None);
+        let queue = NamespaceReplicationQueue::new(Arc::new(interrupted), calls, Handler::noop());
+        merge_dlq(&self.executor, &queue.await.unwrap(), i64::MAX, 10, &[])
+            .await
+            .unwrap();
+    }
+}
+
+async fn publish(queue: &NamespaceReplicationQueue, id: &str, name: &str) -> i64 {
+    let task = queued(Attributes::NamespaceTaskAttributes(create(id, name)));
+    queue.publish_to_dlq(&task).await.unwrap()
+}
+
+/// The namespaces of all stored dead letters, whether hidden or not.
+async fn stored(queue: &NamespaceReplicationQueue) -> Vec<String> {
+    let page = queue.get_messages_from_dlq(-1, i64::MAX, 10, &[]).await;
+    names(&page.unwrap().0)
+}
+
+fn names(tasks: &[Stored<ReplicationTask>]) -> Vec<String> {
+    let name = |task: &Stored<ReplicationTask>| match &task.attributes {
+        Some(Attributes::NamespaceTaskAttributes(task)) => task.info.as_ref().unwrap().name.clone(),
+        other => panic!("{other:?}"),
+    };
+    tasks.iter().map(name).collect()
+}
+
+/// Two merges read the same task. The first removes it, and another one takes its ID before the
+/// second gets to delete.
+#[tokio::test]
+async fn a_merge_does_not_delete_a_task_that_replaced_a_merged_one() {
+    let standby = standby("replication-dlq-refill").await;
+    let queue = standby.factory.namespace_replication_queue().await.unwrap();
+    assert_eq!(publish(&queue, ID, "one").await, 0);
+
+    let other = queue.clone();
+    let executor = TaskExecutor::new("standby", standby.metadata.clone(), Handler::noop());
+    let refill = async move {
+        (merge_dlq(&executor, &other, i64::MAX, 10, &[]).await).unwrap();
+        assert_eq!(publish(&other, OTHER_ID, "two").await, 0);
+    };
+    standby.merge_interrupted(refill).await;
+    assert!(standby.read("one").await.is_some());
+    assert!(standby.read("two").await.is_none());
+    assert_eq!(stored(&queue).await, ["two"]);
+
+    (merge_dlq(&standby.executor, &queue, i64::MAX, 10, &[]).await).unwrap();
+    assert!(standby.read("two").await.is_some());
+    assert!(stored(&queue).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_merge_does_not_delete_or_hide_a_new_task() {
+    let standby = standby("replication-dlq-empty").await;
+    let queue = standby.factory.namespace_replication_queue().await.unwrap();
+    let other = queue.clone();
+    let refill = async move {
+        publish(&other, ID, "one").await;
+    };
+    standby.merge_interrupted(refill).await;
+    assert_eq!(stored(&queue).await, ["one"]);
+    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), -1);
+}
+
+#[tokio::test]
+async fn lists_hidden_dead_letters_without_changing_them() {
+    let standby = standby("replication-dlq-hidden").await;
+    let queue = standby.factory.namespace_replication_queue().await.unwrap();
+    for name in ["one", "two", "three"] {
+        publish(&queue, ID, name).await;
+    }
+    let hidden = async |token: Vec<u8>| {
+        let page = queue.get_hidden_messages_from_dlq(1, &token).await;
+        let (tasks, token) = page.unwrap();
+        (names(&tasks), token)
+    };
+    assert!(hidden(Vec::new()).await.0.is_empty());
+
+    queue.update_dlq_ack_level(1).await.unwrap();
+    let (first, token) = hidden(Vec::new()).await;
+    let (second, token) = hidden(token).await;
+    let (last, token) = hidden(token).await;
+    assert_eq!(first, ["one"]);
+    assert_eq!(second, ["two"]);
+    assert!(last.is_empty() && token.is_empty());
+    assert_eq!(stored(&queue).await, ["one", "two", "three"]);
+    assert_eq!(queue.get_dlq_ack_level().await.unwrap(), 1);
 }
