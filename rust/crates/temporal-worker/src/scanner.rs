@@ -145,20 +145,28 @@ pub async fn start_with_retry(
     identity: &str,
     stop: &CancellationToken,
 ) {
-    start_queue(frontend,namespace,identity,stop,start_request).await;
+    start_queue(frontend, namespace, identity, stop, start_request).await;
 }
 
-pub(crate) fn history_request(namespace:&str,identity:&str)->StartWorkflowExecutionRequest {
-    let mut request=start_request(namespace,identity);
-    request.workflow_id=history::WORKFLOW_ID.into();
-    request.workflow_type=Some(WorkflowType{name:history::WORKFLOW_TYPE.into()});
-    request.task_queue.as_mut().unwrap().name=history::TASK_QUEUE.into();
-    request.workflow_run_timeout=Some(Default::default());
+pub(crate) fn history_request(namespace: &str, identity: &str) -> StartWorkflowExecutionRequest {
+    let mut request = start_request(namespace, identity);
+    request.workflow_id = history::WORKFLOW_ID.into();
+    request.workflow_type = Some(WorkflowType {
+        name: history::WORKFLOW_TYPE.into(),
+    });
+    request.task_queue.as_mut().unwrap().name = history::TASK_QUEUE.into();
+    request.workflow_run_timeout = Some(Default::default());
     request
 }
 
-type StartRequest=fn(&str,&str)->StartWorkflowExecutionRequest;
-pub(crate) async fn start_queue(frontend:&dyn WorkflowService,namespace:&str,identity:&str,stop:&CancellationToken,make:StartRequest){
+type StartRequest = fn(&str, &str) -> StartWorkflowExecutionRequest;
+pub(crate) async fn start_queue(
+    frontend: &dyn WorkflowService,
+    namespace: &str,
+    identity: &str,
+    stop: &CancellationToken,
+    make: StartRequest,
+) {
     let policy = Exponential::new(Duration::SECOND)
         .maximum(Duration::MINUTE)
         .expiration(Duration::ZERO);
@@ -166,7 +174,7 @@ pub(crate) async fn start_queue(frontend:&dyn WorkflowService,namespace:&str,ide
         policy,
         |_: &ServiceError| true,
         None,
-        || start(frontend, make(namespace,identity)),
+        || start(frontend, make(namespace, identity)),
     );
     tokio::select! {
         biased;
@@ -177,9 +185,13 @@ pub(crate) async fn start_queue(frontend:&dyn WorkflowService,namespace:&str,ide
 
 async fn start(
     frontend: &dyn WorkflowService,
-    start:StartWorkflowExecutionRequest,
+    start: StartWorkflowExecutionRequest,
 ) -> Result<(), ServiceError> {
-    let workflow_type=start.workflow_type.as_ref().map(|t|t.name.clone()).unwrap_or_default();
+    let workflow_type = start
+        .workflow_type
+        .as_ref()
+        .map(|t| t.name.clone())
+        .unwrap_or_default();
     let mut request = Request::new(start);
     request.set_timeout(START_TIMEOUT.to_std());
     let response = tokio::time::timeout(

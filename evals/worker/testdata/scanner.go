@@ -50,12 +50,12 @@ func RegisterHistoryForEval(r worker.WorkflowRegistry) {
 }
 
 func HistoryWorkerForEval(cli sdkclient.Client, db persistence.ExecutionManager, history historyservice.HistoryServiceClient, activityOnly bool) worker.Worker {
-	return HistoryWorkerAtRate(cli,db,history,activityOnly,100)
+	return HistoryWorkerAtRate(cli, db, history, activityOnly, 100)
 }
 
-func HistoryWorkerAtRate(cli sdkclient.Client, db persistence.ExecutionManager, history historyservice.HistoryServiceClient, activityOnly bool,qps int) worker.Worker {
-    ctx := context.WithValue(context.Background(), scannerContextKey, scannerContext{
-        cfg: &Config{Persistence: &config.Persistence{NumHistoryShards: 4}, PersistenceMaxQPS: func() int { return qps },
+func HistoryWorkerAtRate(cli sdkclient.Client, db persistence.ExecutionManager, history historyservice.HistoryServiceClient, activityOnly bool, qps int) worker.Worker {
+	ctx := context.WithValue(context.Background(), scannerContextKey, scannerContext{
+		cfg: &Config{Persistence: &config.Persistence{NumHistoryShards: 4}, PersistenceMaxQPS: func() int { return qps },
 			HistoryScannerDataMinAge: func() time.Duration { return 48 * time.Hour }, HistoryScannerVerifyRetention: func() bool { return false }},
 		logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler, serializer: serialization.NewSerializer(), executionManager: db, historyClient: history,
 	})

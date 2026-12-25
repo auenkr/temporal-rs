@@ -127,7 +127,7 @@ pub fn register_activities(
     shards: std::num::NonZeroU32,
     min_age: std::time::Duration,
 ) {
-    register_limited(registry,branches,shards,min_age,||100);
+    register_limited(registry, branches, shards, min_age, || 100);
 }
 
 pub(crate) fn register_limited(
@@ -135,12 +135,12 @@ pub(crate) fn register_limited(
     branches: Arc<dyn Branches>,
     shards: std::num::NonZeroU32,
     min_age: std::time::Duration,
-    qps:impl Fn()->i64+Send+Sync+'static,
+    qps: impl Fn() -> i64 + Send + Sync + 'static,
 ) {
     let shards = i32::try_from(shards.get()).expect("history shard count fits i32");
     let min_age = chrono::Duration::from_std(min_age).expect("valid history minimum age");
     registry.activity(ACTIVITY, move |context, _| {
-        scan(context, branches.clone(), shards, min_age,qps())
+        scan(context, branches.clone(), shards, min_age, qps())
     });
 }
 
@@ -149,14 +149,18 @@ async fn scan(
     branches: Arc<dyn Branches>,
     shards: i32,
     min_age: chrono::Duration,
-    qps:i64,
+    qps: i64,
 ) -> Result<Option<Payloads>, Error> {
-    if qps<=0 {
-        return Err(Error::application("scanner persistence QPS must be positive","InvalidArgument",true));
+    if qps <= 0 {
+        return Err(Error::application(
+            "scanner persistence QPS must be positive",
+            "InvalidArgument",
+            true,
+        ));
     }
     // Go snapshots PersistenceMaxQPS once per activity and spends one token
     // before filtering each row, including young and malformed branches.
-    let limiter=DynamicRateLimiter::outgoing(move ||qps as f64);
+    let limiter = DynamicRateLimiter::outgoing(move || qps as f64);
     let mut progress: Progress =
         value::from_json(value::first(context.info.heartbeat_details.as_ref())).unwrap_or_default();
     // Go publishes the cursor on fetch. If fewer records finished than

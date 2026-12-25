@@ -91,10 +91,15 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
         } else {
             global
         };
-        let global=if std::env::var("TEMPORAL_WORKER_HISTORY_SCANNER_EVAL").as_deref()==Ok("1")
-            && keys::HISTORY_SCANNER_ENABLED.get(&shared.dynamic_config).get() {
-            with_history_inventory(shared,global).await?
-        }else{global};
+        let global = if std::env::var("TEMPORAL_WORKER_HISTORY_SCANNER_EVAL").as_deref() == Ok("1")
+            && keys::HISTORY_SCANNER_ENABLED
+                .get(&shared.dynamic_config)
+                .get()
+        {
+            with_history_inventory(shared, global).await?
+        } else {
+            global
+        };
         return namespace_service(
             shared,
             format!("rust-global-{}", std::process::id()),
@@ -249,22 +254,58 @@ impl Service for Worker {
 
 /// Never let this scanner enumerate the server's own history tables. Both
 /// the cluster and the separate inventory must be disposable loopback SQL.
-#[cfg(feature="worker-batch")]
-async fn with_history_inventory(shared:&Shared,global:temporal_worker::global::Global)->Result<temporal_worker::global::Global,String>{
-    use temporal_persistence::{manager::{Calls,ExecutionManager,RetryPolicy},sql::SqlFactory,store::DataStoreFactory};
+#[cfg(feature = "worker-batch")]
+async fn with_history_inventory(
+    shared: &Shared,
+    global: temporal_worker::global::Global,
+) -> Result<temporal_worker::global::Global, String> {
+    use temporal_persistence::{
+        manager::{Calls, ExecutionManager, RetryPolicy},
+        sql::SqlFactory,
+        store::DataStoreFactory,
+    };
     use temporal_worker::scanner::history::PersistentBranches;
-    let persistence=&shared.config.persistence;
-    let mut sql=persistence.data_stores.get(&persistence.default_store).and_then(|s|s.sql.clone()).ok_or("history scanner eval requires SQL")?;
-    if sql.database_name!="temporal_scanner_eval"
-        || !sql.connect_addr.parse::<std::net::SocketAddr>().is_ok_and(|address|address.ip().is_loopback())
-        || !matches!(sql.plugin_name.as_str(),"postgres12"|"mysql8")
-        || keys::HISTORY_SCANNER_VERIFY_RETENTION.get(&shared.dynamic_config).get()
-        || keys::SCANNER_PERSISTENCE_MAX_QPS.get(&shared.dynamic_config).get()<=0 {
+    let persistence = &shared.config.persistence;
+    let mut sql = persistence
+        .data_stores
+        .get(&persistence.default_store)
+        .and_then(|s| s.sql.clone())
+        .ok_or("history scanner eval requires SQL")?;
+    if sql.database_name != "temporal_scanner_eval"
+        || !sql
+            .connect_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback())
+        || !matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
+        || keys::HISTORY_SCANNER_VERIFY_RETENTION
+            .get(&shared.dynamic_config)
+            .get()
+        || keys::SCANNER_PERSISTENCE_MAX_QPS
+            .get(&shared.dynamic_config)
+            .get()
+            <= 0
+    {
         return Err("history scanner requires isolated loopback SQL, disabled retention verification and positive scanner QPS".into());
     }
-    let shards=std::num::NonZeroU32::new(u32::try_from(persistence.num_history_shards).map_err(|e|e.to_string())?).ok_or("invalid history shard count")?;
-    sql.database_name="temporal_history_inventory_eval".into();
-    let factory=SqlFactory::new(&sql,shared.cluster.current_cluster_name()).await.map_err(|e|e.to_string())?;
-    let executions=ExecutionManager::new(factory.new_execution_store().map_err(|e|e.to_string())?,Calls::new(RetryPolicy::default(),None),Default::default());
-    Ok(global.with_history_scanner(Arc::new(PersistentBranches{executions,history:shared.clients.history()}),shards,shared.clients.frontend()))
+    let shards = std::num::NonZeroU32::new(
+        u32::try_from(persistence.num_history_shards).map_err(|e| e.to_string())?,
+    )
+    .ok_or("invalid history shard count")?;
+    sql.database_name = "temporal_history_inventory_eval".into();
+    let factory = SqlFactory::new(&sql, shared.cluster.current_cluster_name())
+        .await
+        .map_err(|e| e.to_string())?;
+    let executions = ExecutionManager::new(
+        factory.new_execution_store().map_err(|e| e.to_string())?,
+        Calls::new(RetryPolicy::default(), None),
+        Default::default(),
+    );
+    Ok(global.with_history_scanner(
+        Arc::new(PersistentBranches {
+            executions,
+            history: shared.clients.history(),
+        }),
+        shards,
+        shared.clients.frontend(),
+    ))
 }
