@@ -106,6 +106,17 @@ func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, w
 	if err := proto.Unmarshal(raw, &batch); err != nil || len(batch.Events) != 1 || batch.Events[0].EventId != 6 || batch.Events[0].Version != 11 || !proto.Equal(batch.Events[0].GetWorkflowExecutionSignaledEventAttributes(), committed.Events[4].GetWorkflowExecutionSignaledEventAttributes()) {
 		return nil, fmt.Errorf("wrong durable first signal %v: %v", &batch, err)
 	}
-	fmt.Println("confirmed durable winner event 6 and no losing branch metadata")
+	request := batch.Events[0].GetWorkflowExecutionSignaledEventAttributes().GetRequestId()
+	if request == "" || current.SignalCount != 1 {
+		return nil, fmt.Errorf("unexpected durable request %q or winner signal count %d", request, current.SignalCount)
+	}
+	for _, run := range []uuid.UUID{baseID, id} {
+		rows, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*), count(*) FILTER (WHERE signal_id=convert_from(decode('%x','hex'),'UTF8')) FROM signals_requested_sets WHERE shard_id=1 AND run_id=decode('%x','hex')`, []byte(request), run[:]))
+		if err != nil {
+			return nil, err
+		}
+		fmt.Printf("cut dedup run=%s total|matching=%s request=%q\n", run, rows, request)
+	}
+	fmt.Printf("confirmed durable winner event 6 and no losing branch metadata base=%s winner=%s reset_run_id=%q signal_counts=%d/%d\n", base, winner, old.ResetRunId, old.SignalCount, current.SignalCount)
 	return &historypb.History{Events: append(prefix.Events[:5:5], batch.Events[0])}, nil
 }
