@@ -115,3 +115,44 @@ commit still needs exact history matching before publishing only the base.
 Non-SQL stores fail closed. Unmodified Go → Go remains a separate failing
 control under `reset_cut`. `reset_atomic` selects the six cases involving a
 Rust winner before or after the cut, retaining strict final history checks.
+
+## Verification on 5cba9a7f901d4c97c0433f6d1d4f4c7e19715d53
+
+PostgreSQL live cut 51860920536 passed 6/6. Rust → Go jobs 160335497803
+and 160335497951 show the blocked transaction could see winner next ID 7,
+while an independent reader saw 6. At 23:02:44.968 UTC on December 25,
+2026, job 160335497803 killed PID 6508 with first task 1048605, persisted
+1048597, wire 1048601 and no withheld acknowledgment. At 23:02:45.093 the
+winner still had next ID 6, zero signals and no node 6. No losing branch
+was published. Go PID 6904 replayed stream 4. At 23:02:48.794 the winner had
+exactly seven events and two distinct signals in order. Both cursors reached
+1048615 past marker 1048613. Go → Rust jobs 160335497811 and 160335497839
+recovered the Go partial commit. Rust → Rust jobs 160335497569 and
+160335497847 recovered the rolled back transaction.
+
+CI 51860905946 job 160335447905 recorded the SQLite fence test passing at
+23:06:55.720 UTC. A stale shard range returned ownership lost. Wrong winner
+and base DB versions each returned workflow condition failed. A mismatched
+current ID returned current workflow condition failed. After those failures
+the current pointer was unchanged, both original record versions remained,
+and no nodes or replication task survived. Valid publication then advanced
+both versions, inserted two nodes and one task and preserved the pointer.
+This is a store test. The live process interruption uses the networked SQL
+stores. Normal reconnect/restart 51861002095 passed 8/8 and History
+compatibility 51861004804 passed. The intermediate 36a7c754 build failed
+Matching's `estimates_distinct_keys` test in 51860713230. The same test
+passed on 5cba9a7f without Matching changes at 23:06:45.188 UTC.
+
+MySQL 8.4 live cut 51861888881 passed 6/6 on 004a440e, with the same Rust
+tree as 5cba9a7f. Dispatch `namespace-smoke.yml` with `global_restore`,
+`reset_atomic` and `reset_mysql` true. The active database trigger takes a
+named lock after seeing the winning mutation inside the transaction. A separate
+connection verifies isolation, the harness kills History and terminates only
+the named lock holder if still connected. Rust → Go jobs 160338560438 and
+160338560450, Go → Rust jobs 160338560401 and 160338560458, and Rust → Rust
+jobs 160338560261 and 160338560389 all passed. At 23:10:43.360 UTC job
+160338560438 stopped before task 1048605 was acknowledged, with persisted
+1048597 and wire 1048601. After rollback there was no winner node 6 and no
+published fork. At 23:10:47.109 Go PID 6609 had replayed on stream 5 with
+seven events, two signals, no duplicates and both cursors 1048615 past marker
+1048613. No schema migration or change to the pinned Go server was needed.
