@@ -413,3 +413,33 @@ passed disabled and enabled History startup, shutdown, SQL crash recovery,
 Go/Rust handoffs, cancellation and task queue server comparisons. Worker
 compatibility 51795303606 and CI 51795306635 passed on the same commit.
 These results cover disposable fixtures only. Production activation stays off.
+
+### Combined scanner and History integration on ebb8d259
+
+The verified integration 0e37fecd combines ebb8d259 with History notes
+1e7799dd and scanner 50adadf7. The scanner implementation, tests and
+workflow match 50adadf7. The SDK example, application selection and
+production rejection before the isolated Worker build match ebb8d259.
+Registration remains disabled by default. Each scanner requires its own
+opt-in and dynamic switch. Only the task queue scanner may use the global
+scanner database. History still requires a separate disposable inventory.
+
+Actions 51812470007 passed 33/33 on attempt 1. Job 160180450619 passed
+10 scanner tests, all four scanner_target checks and the independent
+history_inventory_tests rejection before opening inventory. The full run
+included cancellation, crashes, persisted SQL recovery and Go/Rust handoff.
+
+| Store | History startup job | Rust scan | Shutdown job | SIGTERM | Go replacement scan |
+| --- | --- | --- | --- | --- | --- |
+| PostgreSQL | 160180451325 | 4.365 s | 160180451380 | 19.91 ms | 4.359 s |
+| MySQL | 160180451455 | 4.361 s | 160180451487 | 16.28 ms | 4.360 s |
+
+Each scan covered 107 records at a configured 20 QPS. These measurements
+apply to the loopback fixtures only. Worker compatibility 51812463250
+passed all three jobs and History compatibility 51812466551 passed on the
+same SHA on attempt 1.
+
+Expanded CI 51812459743 passed on attempt 1. Job 160185306698 recorded
+330 successful paired comparisons against 22 Go controls, including all
+eight isolated Worker configurations. The focused application_worker
+scenario remains separately selectable and was not part of this dispatch.
