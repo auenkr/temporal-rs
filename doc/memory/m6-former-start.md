@@ -55,3 +55,12 @@ matched at three events, wire advanced to 1048604, persistence advanced to
 1048590 then 1048604, beyond marker close 1048602. Go→Rust 160122913598
 also advanced past marker close 1048601 to 1048604 on both cursors.
 Formatting by Actions 51794383039 produced d6c32781.
+
+On d6c32781 expanded CI 51794786984 passed all 352 comparisons and eight
+Worker replacements. Live 51795023233 passed 28/28. In job 160124941949
+the original owner observed the termination of reset fork
+`ddd88f7f-0291-4338-9de0-4d1ab449c72d` after two duplicate deliveries.
+M3 verified the same commit with prefix 51798230729 (8/8), restart and
+backfill 51798234060 (10/10), mTLS 51798237564 (8/8) and History 51798241053.
+Separate Worker 51798244510 failed the DLQ fixture's role comparison. M3
+owns the follow-up f85859c6. Do not treat this branch as entirely green.
