@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,7 +107,14 @@ type deadLetterProbe struct {
 
 // expect waits for the rows of the DLQ, then compares its ack level and what both frontends show.
 func (p deadLetterProbe) expect(ctx context.Context, step, ids string, ack int64, visible ...string) error {
-	return awaitRestore(ctx, fmt.Sprintf("%s: rows [%s], ack %d, %d visible", step, ids, ack, len(visible)), func(ctx context.Context) error {
+	var last string
+	return awaitRestore(ctx, fmt.Sprintf("%s: rows [%s], ack %d, %d visible", step, ids, ack, len(visible)), func(ctx context.Context) (err error) {
+		defer func() {
+			if err != nil && err.Error() != last {
+				last = err.Error()
+				fmt.Printf("%s waiting: %s\n", step, last)
+			}
+		}()
 		gotIDs, gotAck, err := p.standby.stored(ctx)
 		if err != nil {
 			return err
@@ -369,6 +377,9 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 // request still names an ID from that first listing, without a generation.
 func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version string, end int64, unacked string) error {
 	label := version + "-bounded-" + operation
+	if err := p.sourceCommitted(ctx, label); err != nil {
+		return err
+	}
 	if err := p.worker(ctx, version, label); err != nil {
 		return err
 	}
@@ -439,6 +450,37 @@ func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version s
 	return p.restartRefill(ctx, label, version, ack, unacked)
 }
 
+// A DLQ write precedes the source acknowledgement by one poll. Wait for
+// that poll at orderly boundaries, unlike the intentional redelivery test.
+func (p deadLetterProbe) sourceCommitted(ctx context.Context, label string) error {
+	high, err := p.active.sql(ctx, "SELECT MAX(message_id) FROM queue WHERE queue_type = "+sourceQueue)
+	if err != nil {
+		return err
+	}
+	id, err := strconv.ParseInt(high, 10, 64)
+	if err != nil {
+		return err
+	}
+	return awaitRestore(ctx, label+" source acknowledged through "+high, func(ctx context.Context) error {
+		payload := "convert_from(data, 'UTF8')"
+		if p.active.mysqlFixture {
+			payload = "CONVERT(data USING utf8mb4)"
+		}
+		data, err := p.active.sql(ctx, "SELECT "+payload+" FROM queue_metadata WHERE queue_type = "+sourceQueue)
+		if err != nil {
+			return err
+		}
+		var metadata persistencespb.QueueMetadata
+		if err := protojson.Unmarshal([]byte(data), &metadata); err != nil {
+			return fmt.Errorf("source ack %q: %w", data, err)
+		}
+		if ack, ok := metadata.ClusterAckLevels[p.standby.name]; !ok || ack < id {
+			return fmt.Errorf("source acks %v, need %d", metadata.ClusterAckLevels, id)
+		}
+		return nil
+	})
+}
+
 // Keep the persisted ack across both process boundaries. A second collision
 // proves the restarted Worker actually consumed a new source task.
 func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous string, ack int64, unacked string) error {
@@ -446,6 +488,9 @@ func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous stri
 	var names []string
 	for i, phase := range []string{"replacement", "restart"} {
 		step := label + "-" + next + "-" + phase
+		if err := p.sourceCommitted(ctx, step); err != nil {
+			return err
+		}
 		if err := p.worker(ctx, next, step); err != nil {
 			return err
 		}
@@ -461,6 +506,9 @@ func (p deadLetterProbe) restartRefill(ctx context.Context, label, previous stri
 		if err := p.expect(ctx, step, []string{"0", "0,1"}[i], ack, visible...); err != nil {
 			return err
 		}
+	}
+	if err := p.sourceCommitted(ctx, label+" final"); err != nil {
+		return err
 	}
 	if err := p.free(ctx, names...); err != nil {
 		return err
