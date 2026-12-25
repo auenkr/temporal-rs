@@ -542,7 +542,8 @@ func TestTaskQueueScanner(t *testing.T) {
 				const queue = "temporal-sys-history-scanner-taskqueue-0"
 				first := worker.New(cli, queue, worker.Options{Identity: "go-checkpoint", DisableWorkflowWorker: true})
 				first.RegisterActivityWithOptions(func(ctx context.Context) error {
-					activity.RecordHeartbeat(ctx, scannerhistory.ScavengerHeartbeatDetails{SuccessCount: 1, CurrentPage: 1, NextPageToken: []byte{255, 1}})
+					// Six earlier orphans are already gone. Restarting at page one would count only three records.
+					activity.RecordHeartbeat(ctx, scannerhistory.ScavengerHeartbeatDetails{SuccessCount: 7, CurrentPage: 1, NextPageToken: []byte{255, 1}})
 					return errors.New("fixture handoff")
 				}, activity.RegisterOptions{Name: "temporal-sys-history-scanner-scvg-activity"})
 				must(t, first.Start())
@@ -585,7 +586,7 @@ func TestTaskQueueScanner(t *testing.T) {
 						must(t, json.Unmarshal(a.Result.Payloads[0].Data, &counts))
 					}
 				}
-				if counts.CurrentPage != 2 || counts.SuccessCount != 3 || counts.ErrorCount != 0 || counts.SkipCount != 0 || len(counts.NextPageToken) != 0 || !strings.Contains(output.String(), "retained live") || !strings.Contains(output.String(), "retained closed") || strings.Contains(output.String(), "retained orphan:") {
+				if counts.CurrentPage != 2 || counts.SuccessCount != 9 || counts.ErrorCount != 0 || counts.SkipCount != 0 || len(counts.NextPageToken) != 0 || !strings.Contains(output.String(), "retained live") || !strings.Contains(output.String(), "retained closed") || strings.Contains(output.String(), "retained orphan:") {
 					t.Fatalf("bad resume %+v %s", counts, output.String())
 				}
 				t.Logf("Rust resumed Go checkpoint %+v %s", counts, output.String())
