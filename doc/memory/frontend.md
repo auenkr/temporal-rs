@@ -1206,3 +1206,7 @@ precise socket retirement time. The forwarding gateway server CA stays
 fixed. The trust change is on the native listener and its probe client.
 The tests do not establish live replacement of outbound remote server
 trust roots, forced session revocation, or recovery from partial writes.
+
+Full CI 51716451356 passed at c89f0c8a, including the Go comparison
+matrix in job 159878039011. This follow-up stays separate from the
+Worker recovery integration.
