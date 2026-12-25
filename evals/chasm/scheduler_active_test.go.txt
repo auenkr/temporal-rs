@@ -1,0 +1,114 @@
+package scheduler_test
+
+import (
+ "context"
+ "fmt"
+ "os"
+ "os/exec"
+ "path/filepath"
+ "testing"
+ "time"
+
+ "github.com/stretchr/testify/require"
+ enumspb "go.temporal.io/api/enums/v1"
+ "go.temporal.io/api/workflowservice/v1"
+ schedulespb "go.temporal.io/server/api/schedule/v1"
+ "go.temporal.io/server/chasm"
+ schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+ "go.temporal.io/server/chasm/lib/scheduler/internal"
+ "go.uber.org/mock/gomock"
+ "google.golang.org/grpc"
+ "google.golang.org/protobuf/proto"
+ "google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// Go takes over the durable pending entry after Rust loses the first reply.
+// The mock checks the real Go handler's wire request before returning the
+// original run. The live Worker comparison exercises Frontend deduplication.
+func TestRustActiveSchedule(t *testing.T) {
+ env := newInvokerExecuteTestEnv(t)
+ s := env.Scheduler
+ s.Schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_SKIP
+ s.Schedule.Spec = defaultSchedule().Spec
+ at := env.TimeSource.Now().UTC().Truncate(time.Minute)
+ dir := t.TempDir()
+ write := func(name string, m proto.Message) {
+  data, err := proto.Marshal(m)
+  require.NoError(t, err)
+  require.NoError(t, os.WriteFile(filepath.Join(dir,name),data,0600))
+ }
+ read := func() *schedulerpb.SchedulerMigrationState {
+  data, err := os.ReadFile(filepath.Join(dir,"state"))
+  require.NoError(t,err)
+  state := &schedulerpb.SchedulerMigrationState{}
+  require.NoError(t,proto.Unmarshal(data,state))
+  return state
+ }
+ ref, err := env.MutableContext().Ref(s)
+ require.NoError(t,err)
+ require.NoError(t,os.WriteFile(filepath.Join(dir,"ref"),ref,0600))
+ initial := &schedulerpb.SchedulerMigrationState{SchedulerState:s.SchedulerState,GeneratorState:&schedulerpb.GeneratorState{LastProcessedTime:timestamppb.New(at.Add(-time.Minute))},InvokerState:&schedulerpb.InvokerState{}}
+ invoke := func(when time.Time, reject bool, args ...string) []byte {
+  cmd := exec.Command(os.Getenv("ACTIVE_SCHEDULE"),append([]string{fmt.Sprint(when.Unix())},args...)...)
+  cmd.Dir = dir
+  data, err := cmd.CombinedOutput()
+  if reject {require.Error(t,err)} else {require.NoError(t,err,"%s",data)}
+  return data
+ }
+ for _, bad := range []string{"paused","overlap","multiple","backlog"} {
+  x:=proto.Clone(initial).(*schedulerpb.SchedulerMigrationState)
+  schedule:=x.SchedulerState.Schedule
+  switch bad {
+  case "paused": schedule.State.Paused=true
+  case "overlap": schedule.Policies.OverlapPolicy=enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL
+  case "multiple": schedule.Spec.Interval=append(schedule.Spec.Interval,schedule.Spec.Interval[0])
+  case "backlog": x.GeneratorState.LastProcessedTime=timestamppb.New(at.Add(-2*time.Minute))
+  }
+  write("state",x)
+  invoke(at,true)
+  require.True(t,proto.Equal(x,read()))
+ }
+ write("state",initial)
+ require.Empty(t,invoke(at.Add(-time.Second),false))
+ request:=&workflowservice.StartWorkflowExecutionRequest{}
+ require.NoError(t,proto.Unmarshal(invoke(at,false),request))
+ pending:=read()
+ require.Len(t,pending.InvokerState.BufferedStarts,1)
+ b:=pending.InvokerState.BufferedStarts[0]
+ require.Equal(t,internal.GenerateRequestID(s.NamespaceId,s.ScheduleId,s.ConflictToken,"",at,at),b.RequestId)
+ require.Equal(t,internal.GenerateWorkflowID(s.Schedule.Action.GetStartWorkflow().WorkflowId,at),b.WorkflowId)
+ require.Len(t,request.CompletionCallbacks,1)
+ decoded,id,err:=chasm.UnpackNexusCallbackToken(request.CompletionCallbacks[0].GetNexus().Header["temporal-callback-token"])
+ require.NoError(t,err)
+ require.Equal(t,ref,decoded)
+ require.Equal(t,b.RequestId,id)
+ retry:=&workflowservice.StartWorkflowExecutionRequest{}
+ require.NoError(t,proto.Unmarshal(invoke(at.Add(2*time.Minute),false),retry))
+ require.True(t,proto.Equal(request,retry))
+ require.True(t,proto.Equal(pending,read()))
+ var goRequest *workflowservice.StartWorkflowExecutionRequest
+ env.mockFrontendClient.EXPECT().StartWorkflowExecution(gomock.Any(),gomock.Any()).DoAndReturn(func(_ context.Context, req *workflowservice.StartWorkflowExecutionRequest,_ ...grpc.CallOption)(*workflowservice.StartWorkflowExecutionResponse,error){
+  goRequest=req
+  return &workflowservice.StartWorkflowExecutionResponse{RunId:"original-run"},nil
+ })
+ runExecuteTestCase(t,env,&executeTestCase{InitialBufferedStarts:pending.InvokerState.BufferedStarts,ExpectedBufferedStarts:1,ExpectedRunningWorkflows:1,ExpectedActionCount:1})
+ require.True(t,proto.Equal(goRequest,request),"Go %v Rust %v",goRequest,request)
+ inv:=s.Invoker.Get(env.MutableContext())
+ result:=inv.BufferedStarts[0]
+ require.True(t,result.HasCallback)
+ write("result",result)
+ for range 2 {
+  require.Empty(t,invoke(at,false,"result"))
+  require.Empty(t,invoke(at.Add(time.Minute),false))
+  recovered:=read()
+  require.Equal(t,int64(1),recovered.SchedulerState.Info.ActionCount)
+  require.True(t,proto.Equal(result,recovered.InvokerState.BufferedStarts[0]))
+  inv.InvokerState=recovered.InvokerState
+  require.True(t,executeTaskOnce(t,env,inv))
+ }
+ conflict:=proto.Clone(result).(*schedulespb.BufferedStart)
+ conflict.RunId="other-run"
+ write("result",conflict)
+ invoke(at,true,"result")
+ require.Equal(t,result.RunId,read().InvokerState.BufferedStarts[0].RunId)
+}

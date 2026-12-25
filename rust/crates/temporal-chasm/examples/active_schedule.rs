@@ -36,7 +36,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
  || !inv.cancel_workflows.is_empty() || !inv.terminate_workflows.is_empty()
  || !info.running_workflows.is_empty() || info.buffer_size != 0
  || !schedule.state.as_ref().is_some_and(|v| !v.paused && !v.limited_actions)
- || !schedule.policies.as_ref().is_some_and(|p| p.overlap==skip)
+ || !schedule.policies.as_ref().is_some_and(|p| p.overlap_policy==skip)
  || period.seconds < 1 || period.nanos!=0 || interval.phase.unwrap_or_default()!=Default::default()
  || *spec != (ScheduleSpec{interval:spec.interval.clone(),..Default::default()})
  || state.last_completion_result.as_ref().is_some_and(|r|r.failure.is_some() || r.success.is_some())

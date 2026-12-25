@@ -40,6 +40,7 @@ jobs:
             overlay chasm/lib/nexusoperation/rust_live_test.go chasm/nexus_operation_test.go.txt
             overlay chasm/lib/workflow/rust_live_test.go chasm/workflow_test.go.txt
             overlay chasm/lib/scheduler/rust_invoker_test.go chasm/scheduler_invoker_test.go.txt
+            overlay chasm/lib/scheduler/rust_active_test.go chasm/scheduler_active_test.go.txt
             overlay service/history/hsm/nexusoperations/rust_hsm_test.go chasm/hsm_test.go.txt
             overlay service/history/hsm/nexusoperations/rust_calls_test.go nexus/calls_test.go.txt
           } | jq -s '{Replace: add}' > "$RUNNER_TEMP/overlay.json"
@@ -61,3 +62,11 @@ jobs:
       - name: Replay duplicate invoker results on Go after Rust reload
         working-directory: go
         run: INVOKER_RELOAD=1 go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run ^TestRustInvoker$ -count=1
+      - name: Build isolated active scheduler invoker
+        working-directory: rust
+        run: cargo build --locked -p temporal-chasm --example active_schedule
+      - name: Compare active start, callback and lost-reply takeover with Go
+        working-directory: go
+        env:
+          ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/debug/examples/active_schedule
+        run: go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run '^TestRustActiveSchedule$' -count=1 -v
