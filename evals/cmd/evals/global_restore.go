@@ -316,6 +316,11 @@ func globalRestore() (err error) {
 	}); err != nil {
 		return err
 	}
+	if relay != nil {
+		if err := compareReapplication(ctx, active, name); err != nil {
+			return fmt.Errorf("active reapplication: %w", err)
+		}
+	}
 	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("soft delete: %w", err)
 	}

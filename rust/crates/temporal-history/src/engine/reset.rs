@@ -1,5 +1,6 @@
 //! Replace the current run with one that goes on from an earlier event of a run
 //! (`api/resetworkflow` and `ndc/workflow_resetter.go`).
+mod reapply;
 use super::signal_with_start::is_not_found;
 use super::updates::loader;
 use super::*;
@@ -128,6 +129,7 @@ pub(super) struct ReplayPrefix<'a> {
 }
 
 struct Reset {
+    extra_signals: Vec<HistoryEvent>,
     point: ResetPoint,
     base: Branch,
     /// Of the new run.
@@ -291,6 +293,7 @@ impl WorkflowApi {
             .get(&self.dynamic)
             .value(name);
         let reset = Reset {
+            extra_signals: Vec::new(),
             point: ResetPoint {
                 base_run_id,
                 last: VersionHistoryItem {
@@ -414,6 +417,9 @@ impl WorkflowApi {
             for event in batches.iter().flat_map(|batch| &batch.events) {
                 run.reapply_event(event, &reset.excluded)?;
             }
+        }
+        for event in reset.extra_signals {
+            run.reapply_event(&event, &reset.excluded)?;
         }
         for (options, mask) in reset.updates {
             workflow_options::merge_and_apply(&mut run, &options, &mask, String::new())?;
@@ -734,6 +740,7 @@ impl WorkflowApi {
         };
         let last = finish - 1;
         let reset = Reset {
+            extra_signals: Vec::new(),
             point: ResetPoint {
                 base_run_id,
                 last: VersionHistoryItem {

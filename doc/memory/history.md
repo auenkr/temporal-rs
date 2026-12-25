@@ -1469,3 +1469,9 @@ Suppression CI 51740016367 passed all 154 Go/Rust comparisons and History
 51740146314 passed. The separate controller merge passed CI 51740578072
 with the same 154 comparisons, History 51740581906 and live 51740585875
 with all 28 jobs. Neither head includes the other follow-up.
+
+### Active signal reapplication
+
+The standby sibling probe at 6a81c19f used a synthetic workflow ID absent on the active cluster. Go returned NotFound before filtering same-cluster events. The active History ReapplyEvents receiver must load the current run by workflow ID, using the supplied run only for the in-memory (run, event ID, version) duplicate key. Go loses that set on cache eviction. A remote signal on a closed workflow can fork a reset, but a run without a workflow task stays closed. Non-signal remote batches remain guarded in Rust. This does not implement passive stale-branch dispatch or state-based replication.
+
+Run namespace-smoke with global_restore and history_backfill enabled. The gap cases call the active Admin endpoint with a distinct source run, local and remote versions, duplicate delivery, an absent workflow, a terminated workflow and a terminated delayed start. Rust also checks rejection of a mixed signal/cancellation batch before mutation.

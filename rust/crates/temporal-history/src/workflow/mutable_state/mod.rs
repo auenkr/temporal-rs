@@ -212,6 +212,8 @@ pub struct MutableState {
     execution_info: Stored<WorkflowExecutionInfo>,
     execution_state: Stored<WorkflowExecutionState>,
     pending: Pending,
+    /// Go keeps event reapplication IDs only for the lifetime of this cached run.
+    pub(crate) reapplied: BTreeSet<(String, i64, i64)>,
     chasm_nodes: BTreeMap<String, temporal_persistence::manager::execution::ChasmNode>,
     new_chasm_root: Option<VersionedTransition>,
     start_callbacks: Option<chasm::StartCallbacks>,
@@ -310,6 +312,7 @@ impl MutableState {
             execution_info,
             execution_state,
             pending: Pending::default(),
+            reapplied: BTreeSet::new(),
             chasm_nodes: BTreeMap::new(),
             new_chasm_root: None,
             start_callbacks: None,
