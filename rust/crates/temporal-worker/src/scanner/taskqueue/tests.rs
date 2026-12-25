@@ -13,7 +13,7 @@ use temporal_config::Sql;
 use temporal_persistence::{
     PersistenceError, Stored,
     manager::{Call, Calls, Interceptor, RetryPolicy, task::NewTask},
-    sql::factory::SqlFactory,
+    sql::SqlFactory,
     store::DataStoreFactory,
     types::GetTaskQueueRequest,
 };
@@ -263,10 +263,11 @@ async fn deletes_only_what_nobody_needs() {
 async fn keeps_a_queue_that_matching_took_over() {
     let f = Fixture::new().await;
     f.queue("queue", 49, &[]).await;
-    let listed = f.tasks.list_task_queue(&ListTaskQueueRequest {
+    let request = ListTaskQueueRequest {
         page_size: 10,
         page_token: Vec::new(),
-    });
+    };
+    let listed = f.tasks.list_task_queue(&request);
     let listed = listed.await.unwrap().items.remove(0);
     let taken = f.tasks.update_task_queue(2, &listed.info, 1);
     taken.await.unwrap();
@@ -347,7 +348,7 @@ async fn calls_come_from_the_system() {
     impl Interceptor for Callers {
         fn admit(&self, _: &Call<'_>) -> Result<(), PersistenceError> {
             let caller = current_caller();
-            self.0.lock().unwrap().push(caller.caller_type.to_string());
+            self.0.lock().unwrap().push(caller.kind);
             Ok(())
         }
     }

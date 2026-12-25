@@ -11,7 +11,7 @@ use temporal_config::Sql;
 use temporal_dynamicconfig::{Collection, MemoryClient};
 use temporal_persistence::{
     manager::{Calls, RetryPolicy, TaskManager},
-    sql::factory::SqlFactory,
+    sql::SqlFactory,
     store::DataStoreFactory,
 };
 use temporal_proto::temporal::api::{
@@ -24,8 +24,7 @@ use temporal_proto::temporal::api::{
 };
 use temporal_rpc::client::{Connection, Options, Target};
 use temporal_worker::scanner::{
-    activity_caller, register_activities, register_workflow, start_with_retry,
-    worker_config,
+    activity_caller, register_activities, register_workflow, start_with_retry, worker_config,
 };
 use temporal_workflow::{Registry, replay, worker};
 use temporalio_client::{ConnectionOptions, Url};
