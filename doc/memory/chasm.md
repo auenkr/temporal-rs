@@ -664,3 +664,40 @@ Actions at 700a0dc1 passed scheduler_completion 51739976362 (8/8,
 including four Rust restarts and eight Go rereads), CHASM interop
 51739946897 (early callback and duplicate replay), nexus_chasm
 51741392419 (8/8) and CI 51739902751 (176/176).
+
+## CHASM scheduler visibility writes
+
+The root provides search attributes and a ScheduleListInfo memo. CHASM
+compares the loaded values with the closing transaction, and the existing
+Visibility child invalidates earlier queue tasks by transition count.
+Do not attach a Visibility child to a sentinel. The History visibility
+executor acquires the exact scheduler run and validates the task before
+reading the latest tree. It releases the lease before the store write.
+
+ExecutionStatus uses TemporalLowCardinalityKeyword01. The predefined
+TemporalSchedulePaused flag stays under its own name. The next action
+and idle deadline use TemporalDatetime01 and TemporalDatetime02. Write
+TemporalInt01 and TemporalInt02 even for zero running or buffered starts.
+A run with a completion is retained history. Only tracked, incomplete
+runs count as running. Starts without run IDs count as buffered.
+
+The combined visibility memo keeps user Memo under __user__ and
+ScheduleListInfo under __chasm__, both as JSON protobuf payloads.
+Merge stored start-only actions and recorded invoker runs, sort by actual
+start time, then retain the last five. Include the generator's full future
+list. Omit timezone data and cap interval, structured calendar and excluded
+structured calendar fields at ten each.
+
+The scheduler_visibility comparison uses a paused Go-created schedule
+with six callback-tracked runs. It filters ListSchedules on schedule ID,
+paused state, next action time, running count and zero buffered starts.
+Both Go and Rust Frontends must read the five expected workflows with
+their timestamps and statuses, ten future times and the original user
+memo. It observes counts of six, three and zero across two callback
+batches, a History restart and Go takeover. This covers upserts on an
+existing schedule. Fresh migration, outbound starts, backfill execution
+and closed-schedule deletion remain outside the comparison.
+
+At 7584b0d1, Actions scheduler_visibility 51746642761 passed 8/8 with
+48 listing checks. CHASM interop 51746646607, nexus_visibility
+51746713344 (8/8) and CI 51746603773 (176/176) also passed.
