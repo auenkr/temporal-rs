@@ -35,6 +35,7 @@ type Env struct {
 	Namespace  string
 	BatchOwner *string
 	worker     worker.Worker
+    observed *[]client.WorkflowRun
 }
 
 type Scenario struct {
@@ -79,6 +80,10 @@ func Setup(ctx context.Context, c *cluster.Cluster) (*Env, error) {
 
 // SetupNamespace lets an isolated Worker and the scenario client share a fresh namespace.
 func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (*Env, error) {
+    return setupNamespace(ctx,c,namespace,true)
+}
+
+func setupNamespace(ctx context.Context,c *cluster.Cluster,namespace string,startGoWorker bool)(*Env,error){
 	sdk, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: namespace})
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
@@ -97,6 +102,7 @@ func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (
 		sdk.Close()
 		return nil, fmt.Errorf("namespace not usable: %w", err)
 	}
+    if !startGoWorker{return env,nil}
 	env.worker = worker.New(sdk, taskQueue, worker.Options{})
 	register(env.worker)
 	if err := env.worker.Start(); err != nil {
@@ -107,7 +113,7 @@ func SetupNamespace(ctx context.Context, c *cluster.Cluster, namespace string) (
 }
 
 func (e *Env) Close() {
-	e.worker.Stop()
+    if e.worker!=nil {e.worker.Stop()}
 	e.Client.Close()
 }
 
@@ -125,11 +131,13 @@ func (e *Env) start(ctx context.Context, wf any, args ...any) (client.WorkflowRu
 }
 
 func (e *Env) startID(ctx context.Context, id string, wf any, args ...any) (client.WorkflowRun, error) {
-	return e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+	run,err:=e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:                       id,
 		TaskQueue:                taskQueue,
 		WorkflowExecutionTimeout: 5 * time.Minute,
 	}, wf, args...)
+    if err==nil && e.observed!=nil{*e.observed=append(*e.observed,run)}
+    return run,err
 }
 
 func (e *Env) countEvents(ctx context.Context, run client.WorkflowRun, eventType enumspb.EventType) (int, error) {

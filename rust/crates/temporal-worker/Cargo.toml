@@ -82,3 +82,7 @@ required-features = ["sdk"]
 [[example]]
 name = "scanner"
 required-features = ["sdk"]
+
+[[example]]
+name = "application_worker"
+required-features = ["sdk"]
