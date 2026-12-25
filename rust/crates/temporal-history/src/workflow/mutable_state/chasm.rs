@@ -116,9 +116,12 @@ impl StartCallbacks {
                 && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
             {
                 let invalid = || Error::invalid_argument("invalid scheduler callback");
-                let token = nexus.header.get("temporal-callback-token").ok_or_else(invalid)?;
-                let (bytes, id) = temporal_chasm::nexus::unpack_callback_token(token)
-                    .map_err(|_| invalid())?;
+                let token = nexus
+                    .header
+                    .get("temporal-callback-token")
+                    .ok_or_else(invalid)?;
+                let (bytes, id) =
+                    temporal_chasm::nexus::unpack_callback_token(token).map_err(|_| invalid())?;
                 let reference = temporal_chasm::component_ref::ComponentRef::deserialize(&bytes)
                     .map_err(|_| invalid())?;
                 if callbacks.len() != 1
