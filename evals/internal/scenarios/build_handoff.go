@@ -16,12 +16,13 @@ import (
 	tq "go.temporal.io/api/taskqueue/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"google.golang.org/protobuf/proto"
 )
 
-// BuildHandoff exercises v1 compatible sets, not deployment routing or assignment rules.
+// BuildHandoff checks v1 compatible sets through a same-binary restart and two handoffs.
 func BuildHandoff(original string) Scenario {
 	return Scenario{Name: "build_handoff", Once: true, Run: func(ctx context.Context, e *Env) error {
-		for _, next := range []string{cluster.Go, original} {
+		for _, next := range []string{original, cluster.Go, original} {
 			if err := buildTakeover(ctx, e, next); err != nil {
 				return fmt.Errorf("takeover by %s: %w", next, err)
 			}
@@ -111,7 +112,7 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	}
 	task, err := poll("a1")
 	var stale *serviceerror.NewerBuildExists
-	if !errors.As(err, &stale) || err.Error() != serviceerror.NewNewerBuildExists("a2").Error() || len(task.GetTaskToken()) != 0 {
+	if !errors.As(err, &stale) || !proto.Equal(serviceerror.ToStatus(stale).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("a2")).Proto()) || len(task.GetTaskToken()) != 0 {
 		return fmt.Errorf("superseded a1 expected NewerBuildExists(a2), got %v, task %v", err, task.GetWorkflowExecution())
 	}
 	if err := deliver("b1", fresh, true); err != nil {
