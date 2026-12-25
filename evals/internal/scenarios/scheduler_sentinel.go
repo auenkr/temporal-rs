@@ -76,8 +76,9 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
 			req := migrate(real)
-			if name == "scheduler_completion" {
+			if name == "scheduler_completion" || name=="scheduler_visibility" {
 				seedSchedulerCallbacks(req)
+                if name=="scheduler_visibility" {req.State.Memo=map[string]*commonpb.Payload{"team":scheduleUserMemo()}}
 			}
 			if name == "scheduler_invoker" {
 				retained = seedInvoker(req)
@@ -90,8 +91,8 @@ func schedulerScenario(original, name string) Scenario {
 		}); err != nil {
 			return fmt.Errorf("seed schedules: %w", err)
 		}
-		if name == "scheduler_completion" {
-			return checkSchedulerCallbacks(ctx, env, namespaceID, real, original, run, describe(real))
+		if name == "scheduler_completion" || name=="scheduler_visibility" {
+			return checkSchedulerCallbacks(ctx, env, namespaceID, real, original, run, describe(real), name=="scheduler_visibility")
 		}
 		if name == "scheduler_generator" || name == "scheduler_invoker" {
 			return checkGenerator(ctx, env, namespaceID, real, original, run, describe(real), interval, retained)

@@ -107,9 +107,10 @@ impl WorkflowApi {
     ) -> Result<()> {
         let shard = self.shard()?;
         let key = &task.workflow_key;
-        let operation = match &task.kind {
+        let chasm = match &task.kind {
             TaskKind::Chasm(c)
                 if c.info.archetype_id
+                    ==temporal_chasm::scheduler::archetype() || c.info.archetype_id
                     == temporal_chasm::type_id::generate_type_id("nexusoperation.operation") =>
             {
                 Some(c)
@@ -121,7 +122,7 @@ impl WorkflowApi {
             .acquire_run(
                 shard.as_ref(),
                 key.clone(),
-                operation.map_or_else(workflow_archetype_id, |c| c.info.archetype_id),
+                chasm.map_or_else(workflow_archetype_id, |c| c.info.archetype_id),
                 Priority::Low,
             )
             .await?;
@@ -138,29 +139,29 @@ impl WorkflowApi {
             TaskKind::CloseVisibility { version } => {
                 !state.is_running() && (!global || state.close_version()? == version)
             }
-            TaskKind::Chasm(_) if operation.is_some() => true,
+            TaskKind::Chasm(_) if chasm.is_some() => true,
             _ => return Err(Error::NotPorted("visibility task kind")),
         };
         if !relevant {
             return lease.release();
         }
         let mut base = visibility_base(state, task, shard.shard_id());
-        if let Some(c) = operation {
-            let Some(attrs) = state.operation_visibility(c, &shard.services().metrics)? else {
+        if let Some(c) = chasm {
+            let Some((attrs,memo)) = state.chasm_visibility(c, &shard.services().metrics)? else {
                 return lease.release();
             };
             base.search_attributes = Some(attrs);
-            base.memo = None;
+            base.memo = memo;
         }
         let closed = if matches!(task.kind, TaskKind::CloseVisibility { .. })
-            || (operation.is_some() && !state.is_running())
+            || (chasm.is_some() && !state.is_running())
         {
             let loader = EventLoader {
                 cache: shard.event_cache().clone(),
                 shard_id: shard.shard_id(),
                 shard_uuid: shard.owner().to_owned(),
             };
-            let close_time = if operation.is_some() {
+            let close_time = if chasm.is_some() {
                 time_value(state.execution_info().close_time.as_ref())
             } else {
                 loader.close_time(state).await?

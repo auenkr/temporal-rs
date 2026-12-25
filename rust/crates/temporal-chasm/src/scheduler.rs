@@ -17,6 +17,8 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 mod completion;
 pub use completion::handle_completion;
 mod generator;
+mod listing;
+pub use listing::list_info;
 pub mod invoker;
 
 pub fn archetype() -> u32 {
@@ -37,6 +39,8 @@ struct Idle;
 const LOG: ComponentField<Log> = ComponentField::new("EventLog");
 
 impl Component for Scheduler {
+    fn search_attributes(ctx:&Context<'_>,this:Handle<Self>)->Result<Option<Vec<crate::search_attribute::SearchAttribute>>,ServiceError>{listing::attributes(ctx,this).map(Some)}
+    fn memo(ctx:&Context<'_>,this:Handle<Self>)->Result<Option<prost_types::Any>,ServiceError>{list_info(ctx,this)?.as_ref().map(prost_types::Any::from_msg).transpose().map_err(|e|ServiceError::internal(e.to_string()))}
     type Data = SchedulerState;
     const FIELDS: &'static [&'static str] = &[
         LOG.name(),

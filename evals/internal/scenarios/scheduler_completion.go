@@ -72,7 +72,7 @@ func schedulerCallbackRows(ctx context.Context, ns, id string) ([]byte, *schedul
 	return ref, inv, last, err
 }
 
-func checkSchedulerCallbacks(ctx context.Context, env *Env, ns, id, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, describe *schedulerpb.DescribeScheduleRequest) error {
+func checkSchedulerCallbacks(ctx context.Context, env *Env, ns, id, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, describe *schedulerpb.DescribeScheduleRequest, listing bool) error {
 	ref, want, last, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
 		return err
@@ -91,6 +91,7 @@ func checkSchedulerCallbacks(ctx context.Context, env *Env, ns, id, original str
 			}
 			defer conn.Close()
 			h := historyservice.NewHistoryServiceClient(conn)
+            if listing {if err:=verifyScheduleList(ctx,env,id,want,owner);err!=nil{return err}}
 			send := func(request string, index int) error {
 				req := &historyservice.CompleteNexusOperationChasmRequest{Completion: &tokenpb.NexusOperationCompletion{ComponentRef: ref, RequestId: request}, CloseTime: timestamppb.New(now.Add(time.Duration(index) * time.Second))}
 				if failures[index] != nil {
@@ -157,6 +158,7 @@ func checkSchedulerCallbacks(ctx context.Context, env *Env, ns, id, original str
 					}
 				}
 			}
+            if listing {if err:=verifyScheduleList(ctx,env,id,want,owner);err!=nil{return err}}
 			fmt.Printf("scheduler callbacks phase %d verified on %s\n", phase, owner)
 			return nil
 		})
