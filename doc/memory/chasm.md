@@ -556,3 +556,39 @@ comparisons, including four Rust History handoffs back to Go. CI
 51720428153 passed all 176 comparisons and the idle deadline reload
 test. Nexus delivery 51721787746 passed all eight comparisons after
 extracting the shared History CHASM persistence backend.
+
+## Paused generator handoff
+
+Go still runs scheduler.generate on a paused schedule. It advances the
+action cursor to the end of the skipped range, advances the independent
+task watermark and computes future actions. A paused tick must never
+buffer the skipped starts. Use the namespace ID and schedule ID joined
+with a hyphen for jitter. Compute from the latest of now, the action
+cursor and the update time. The next wake must be strictly later than
+both watermarks even after a clock rollback. The History physical timer
+is only a wakeup. Compare its visibility with the first logical task
+before processing the tree so an older duplicate cannot consume a
+later tick.
+
+At 263fd340 the scheduler_generator comparison (Actions 51726939833)
+passed all eight service combinations. Go migrated a paused five-second
+interval schedule. PostgreSQL reads checked both watermarks, the ten
+future actions and one logical timer at the first action. Each owner
+advanced the generator before and after restart. Go then advanced it
+again and described a paused schedule with zero actions. Four cases
+used Rust History for both middle steps. The CHASM test in job
+159906446889 reloaded the persisted nodes and replayed the same due
+time after each of two ticks. The live comparison does not inject a
+duplicate physical queue row.
+
+Only paused schedules with an empty start buffer and no backfill or
+migration in progress are supported here. Invoker registration lets
+History load Go trees. It does not implement workflow starts, cancellation
+or termination. Keep fresh migration guarded until the invoker, startup
+callback reconciliation and visibility writes work together. Go starts
+the invoker as well as the generator because a migrated buffered action
+can already be behind the generator cursor. The live comparison covers
+a fixed interval, not jitter, calendar exclusions or clock rollback.
+
+The same revision passed all 176 comparisons in CI 51726862611 and all
+eight scheduler_sentinel regressions in 51728853375.
