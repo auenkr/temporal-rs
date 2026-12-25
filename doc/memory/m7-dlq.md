@@ -54,6 +54,6 @@ Found by reading the code. Without these the workflow only works next to Go serv
 
 - Worker compatibility run 51707557790 (9ce2b186): passed, with all 14 comparisons and both takeovers
   of `TestDLQTakeover`, and the older schedule, deployment, batch and CLI comparisons.
-- CI run 51706478155 (7c911ad9): build, lints and unit tests passed, general evals still running.
+- CI run 51706478155 (7c911ad9): passed, including the general evals.
   Since then only the eval, `worker-compat.yml` and this file changed.
 - An earlier run failed in `merge-retries`, because the test had not allowed for the random order above.
