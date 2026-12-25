@@ -309,14 +309,16 @@ async fn with_history_inventory(
 // parsing connect_addr. This fixture needs no connection overrides.
 #[cfg(feature = "worker-batch")]
 fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
     sql.database_name == "temporal_scanner_eval"
         && sql.connect_protocol == "tcp"
         && sql.connect_attributes.is_empty()
         && matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
         && sql
             .connect_addr
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|address| address.ip().is_loopback() && address.port() != 0)
+            .parse::<SocketAddrV4>()
+            .is_ok_and(|address| address.ip() == &Ipv4Addr::LOCALHOST && address.port() != 0)
 }
 
 #[cfg(all(test, feature = "worker-batch"))]
@@ -344,7 +346,13 @@ mod history_inventory_tests {
         sql.connect_protocol = "unix".into();
         assert!(!isolated_history_sql(&sql));
         sql.connect_protocol = "tcp".into();
-        for addr in ["192.0.2.1:3306", "localhost:3306", "127.0.0.1:0"] {
+        for addr in [
+            "192.0.2.1:3306",
+            "localhost:3306",
+            "127.0.0.1:0",
+            "127.0.0.2:3306",
+            "[::1]:3306",
+        ] {
             sql.connect_addr = addr.into();
             assert!(!isolated_history_sql(&sql));
         }
