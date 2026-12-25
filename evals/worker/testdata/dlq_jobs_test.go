@@ -171,6 +171,11 @@ func TestDLQJobs(t *testing.T) {
 			all := history.History.Events
 			started := all[0].GetWorkflowExecutionStartedEventAttributes()
 			input := dlqPayloads(started.Input)
+			if started.WorkflowId != run.WorkflowId {
+				t.Errorf("%s %s: started as %q, not %q", side, name, started.WorkflowId, run.WorkflowId)
+			}
+			// It ends in a hash of the cluster names.
+			started.WorkflowId = ""
 			started.Input, started.Identity, started.OriginalExecutionRunId, started.FirstExecutionRunId = nil, "", "", ""
 			names = append(names, run.RunId, "RUN")
 			record(name+" workflow ID", run.WorkflowId[:strings.LastIndex(run.WorkflowId, "_")])
@@ -207,7 +212,8 @@ func TestDLQJobs(t *testing.T) {
 			stable := proto.Clone(job).(*adminservice.DescribeDLQJobResponse)
 			stable.StartTime, stable.EndTime = nil, nil
 			record(name+" job", dlqText(stable))
-			record(name+" rest", fmt.Sprint(left(key), len(dlqTimers(ctx, t, key.TargetCluster))))
+			// The job itself has timers too, but no hyphen after the name of the cluster.
+			record(name+" rest", fmt.Sprint(left(key), len(dlqTimers(ctx, t, key.TargetCluster+"-"))))
 			events(name, token)
 			canceled, err := admin.CancelDLQJob(ctx, &adminservice.CancelDLQJobRequest{JobToken: token, Reason: "late"})
 			must(err)

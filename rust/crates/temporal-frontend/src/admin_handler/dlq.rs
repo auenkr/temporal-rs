@@ -103,6 +103,11 @@ impl AdminHandler {
                 ..Default::default()
             }),
             input: Some(payload::payloads([input])),
+            // The Go SDK sends these even if they are empty, and the history keeps them.
+            workflow_execution_timeout: Some(Default::default()),
+            workflow_run_timeout: Some(Default::default()),
+            workflow_task_timeout: Some(Default::default()),
+            header: Some(Default::default()),
             request_id: uuid::Uuid::new_v4().to_string(),
             identity: IDENTITY.into(),
             ..Default::default()
