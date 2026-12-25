@@ -107,18 +107,20 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let services = shard.services();
         let ns = services.namespaces.by_id(&key.namespace_id).await?;
+        let local = services.clusters.current_cluster_name();
         if !ns.is_global()
-            || ns.active_cluster_name() != source
+            || source == local
+            || !ns.cluster_names().iter().any(|name| name == source)
             || !ns
                 .cluster_names()
                 .iter()
-                .any(|name| name == services.clusters.current_cluster_name())
+                .any(|name| name == local)
         {
             return Err(Error::unavailable(
-                "replication source is not the active namespace owner",
+                "replication requires two namespace members",
             ));
         }
-        let version = ns.failover_version();
+        let active_version = ns.failover_version();
         let history = VersionHistory {
             items: task.version_history_items,
             ..Default::default()
@@ -134,12 +136,14 @@ impl WorkflowApi {
         };
         let mut batches = Vec::new();
         let mut expected = None;
+        let mut batch_version = None;
         for blob in blobs {
             let batch = deserialize_stored_events(&blob.try_into()?)?;
             if batch.is_empty() {
                 return Err(Error::invalid_argument("empty replicated event batch"));
             }
             for event in &batch {
+                let version = *batch_version.get_or_insert(event.version);
                 if event.event_id <= 0
                     || event.event_id == i64::MAX
                     || expected.is_some_and(|id| id != event.event_id)
@@ -153,6 +157,22 @@ impl WorkflowApi {
                 expected = Some(event.event_id + 1);
             }
             batches.push(batch);
+        }
+        // Go NDC derives the origin from the event version. A task can still
+        // be queued when ownership returns to us. Only accept a recorded
+        // former epoch from its own peer, never a future or local epoch.
+        let version = batch_version.ok_or_else(|| Error::invalid_argument("empty history"))?;
+        let former = version < active_version;
+        if version <= 0 || version > active_version
+            || services.clusters.cluster_name_for_failover_version(true, version) != source
+            || if former {
+                ns.active_cluster_name() != local
+                    || !ns.replication_config().failover_history.iter().any(|entry| entry.failover_version == version)
+            } else {
+                ns.active_cluster_name() != source
+            }
+        {
+            return Err(Error::unavailable("replication source does not own event version"));
         }
         let last = batches.last().unwrap().last().unwrap();
         let run_id = if task.new_run_id.is_empty()
@@ -193,6 +213,9 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
+        if former && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
+            return Err(Error::NotPorted("former-owner reset or continuation"));
+        }
         if let Some(base) = &task.base_execution_info {
             reset::validate(
                 base,
@@ -212,6 +235,25 @@ impl WorkflowApi {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
                 let next = state.next_event_id();
+                if former {
+                    let info = state.execution_info();
+                    if state.has_buffered_events() || !info.transition_history.is_empty()
+                        || state.execution_state().state() == State::Zombie
+                        || state.namespace().failover_version()!=active_version
+                        || state.namespace().active_cluster_name()!=local
+                    {
+                        return Err(Error::unavailable("unsafe former-owner update"));
+                    }
+                    let local_branch = version_history::current(info.version_histories.as_ref().ok_or_else(||Error::internal("missing version history"))?)?;
+                    let overlap = (next-1).min(last.event_id);
+                    let lca = version_history::item(overlap,state.event_version(overlap)?);
+                    if !version_history::contains_item(&history,&lca)
+                        || version_history::copy_until_lca(local_branch,&lca)?.items != version_history::copy_until_lca(&history,&lca)?.items
+                        || (last.event_id >= next && state.last_write_version()? > version)
+                    {
+                        return Err(Error::NotPorted("former-owner branch conflict"));
+                    }
+                }
                 if let Some(base) = &task.base_execution_info
                     && state.execution_info().base_execution_info.as_ref() != Some(base)
                 {
@@ -393,6 +435,9 @@ impl WorkflowApi {
                 write
             }
             Err(error) if is_not_found(&error) => {
+                if former {
+                    return Err(Error::NotPorted("former-owner history without a local prefix"));
+                }
                 if first.event_id != 1 {
                     return Err(backfill::gap(&key, 0, 0, first));
                 }
