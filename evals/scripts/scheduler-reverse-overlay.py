@@ -9,6 +9,16 @@ text = source.read_text()
 anchor = '\t// Record action results on the Invoker (internal state), as well as the'
 assert text.count(anchor) == 1 and text.count('import (') == 1
 text = text.replace('import (', 'import (\n\t"os"', 1).replace(anchor, '''
+    if path := os.Getenv("EVALS_HOLD_SCHEDULER_REPLY"); path != "" && len(result.CompletedStarts) == 1 {
+        start := result.CompletedStarts[0]
+        fmt.Fprintf(os.Stderr, "scheduler held reply %s %s %s\\n", start.RequestId, start.WorkflowId, start.RunId)
+        deadline := time.Now().Add(45*time.Second)
+        for {
+            if _, err := os.Stat(path); err == nil { break }
+            if time.Now().After(deadline) { return serviceerror.NewUnavailable("scheduler acknowledgment barrier timed out") }
+            select { case <-ctx.Done(): return ctx.Err(); case <-time.After(20*time.Millisecond): }
+        }
+    }
     if os.Getenv("EVALS_DROP_SCHEDULER_REPLY") == "1" && len(result.CompletedStarts) == 1 {
         start := result.CompletedStarts[0]
         fmt.Fprintf(os.Stderr, "scheduler dropped reply %s %s %s\\n", start.RequestId, start.WorkflowId, start.RunId)

@@ -100,11 +100,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
-			env.Cluster.DropSchedulerReply = attempt < 2 && !env.Cluster.BlockSchedulerDispatch
+			env.Cluster.HoldSchedulerReply = early
+            env.Cluster.DropSchedulerReply = !early && attempt < 2 && !env.Cluster.BlockSchedulerDispatch
 			owner := original
 			if reverse && attempt == 0 {
 				owner = cluster.Go
-			} else if attempt == 2 || (pre || early) && attempt == 1 {
+			} else if attempt == 2 || pre && attempt == 1 {
 				owner = recovery
 			}
 			err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
@@ -114,7 +115,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					}
 				}
 				err := eventually(ctx, 35*time.Second, func() error {
-					_, inv, last, err := schedulerCallbackRows(ctx, ns, id)
+					_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
 					if err != nil {
 						return err
 					}
@@ -122,7 +123,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return fmt.Errorf("waiting for one durable start: %v", inv)
 					}
 					b := inv.BufferedStarts[0]
-					if !strings.HasPrefix(b.RequestId, "sched-auto-") || (b.Completed != nil) != (early && attempt > 0) || b.Manual || b.Attempt < 1 || (!reverse && owner == cluster.Rust && b.Attempt != 1) {
+					if !strings.HasPrefix(b.RequestId, "sched-auto-") || b.Completed != nil || b.Manual || b.Attempt < 1 || (!reverse && owner == cluster.Rust && b.Attempt != 1) {
 						return fmt.Errorf("unexpected pending start %v", b)
 					}
 					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
@@ -141,20 +142,21 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if current == "" || (rid != "" && current != rid) {
 						return fmt.Errorf("changed run %q to %q", rid, current)
 					}
-					if pre && attempt == 1 && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
+					if early {
+                        if !env.Cluster.SchedulerReplyHeld(b.RequestId,b.WorkflowId,current) || b.RunId!="" || b.StartTime!=nil || b.HasCallback {return fmt.Errorf("waiting for held reply %v",b)}
+                        pending=proto.Clone(b).(*schedulespb.BufferedStart)
+                        rid=current
+                        return singleSchedulerTarget(ctx,ns,id)
+                    }
+                    if pre && attempt == 1 && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
 						rid = current
 					}
 					if pending == nil && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
 						pending = proto.Clone(b).(*schedulespb.BufferedStart)
 						rid = current
 					}
-					if early && attempt > 0 {
-						if !proto.Equal(last.Success, want) || last.Failure != nil || !proto.Equal(b.Completed, beforeAck.Completed) || !b.HasCallback {
-							return fmt.Errorf("early result changed %v %v", b, last)
-						}
-					}
 					if attempt < 2 {
-						if pending == nil || !samePendingAction(pending, b, owner) || b.RunId != "" || b.HasCallback != (early && attempt > 0) || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
+						if pending == nil || !samePendingAction(pending, b, owner) || b.RunId != "" || b.HasCallback || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
 							return fmt.Errorf("waiting for lost reply %d on pending start %v", attempt, b)
 						}
 					} else {
@@ -204,19 +206,34 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {
 					return err
 				}
-				if pre && attempt == 0 {
-					if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
+				if early {
+                    if err:=env.Cluster.ReleaseSchedulerReply();err!=nil{return err}
+                    return eventually(ctx,35*time.Second,func() error {
+                        _,inv,last,err:=schedulerCallbackRows(ctx,ns,id)
+                        if err!=nil{return err}
+                        if len(inv.BufferedStarts)!=1 || !proto.Equal(last.Success,want) || last.Failure!=nil {return fmt.Errorf("lost early result %v %v",inv,last)}
+                        b:=inv.BufferedStarts[0]
+                        if b.RunId!=rid || b.StartTime==nil || b.RequestId!=pending.RequestId || b.WorkflowId!=pending.WorkflowId || !b.HasCallback || !proto.Equal(b.Completed,beforeAck.Completed) {return fmt.Errorf("waiting for acknowledgment after completion %v",b)}
+                        start=b
+                        fmt.Printf("scheduler acknowledged early result owner=%s request=%s run=%s\n",owner,b.RequestId,b.RunId)
+                        return singleSchedulerTarget(ctx,ns,id)
+                    })
+                }
+                if pre && attempt == 0 {
+                    if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {
 						return err
 					}
 					fmt.Printf("scheduler blocked before acceptance owner=%s recovery=%s request=%s zero executions\n", owner, recovery, pending.RequestId)
 				}
 				return nil
 			})
-			env.Cluster.BlockSchedulerDispatch = false
+			env.Cluster.HoldSchedulerReply=false
+            env.Cluster.BlockSchedulerDispatch = false
 			env.Cluster.DropSchedulerReply = false
 			if err != nil {
 				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
 			}
+            if early { break }
 		}
 	} else {
 		err = run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
@@ -312,7 +329,9 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		}
 		return nil
 	}
-	for phase, owner := range []string{original, original, cluster.Go} {
+	owners:=[]string{original,original,cluster.Go}
+    if early { owners=[]string{recovery,recovery,cluster.Go} }
+    for phase, owner := range owners {
 		err := run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 			if phase == 0 {
 				if !early {

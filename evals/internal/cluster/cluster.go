@@ -74,6 +74,7 @@ type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply     bool
 	BlockSchedulerDispatch bool
+    HoldSchedulerReply bool
 	cfg                    Config
 	processes              map[string]*process
 	starts                 int
@@ -148,7 +149,10 @@ func (c *Cluster) launch(service string) error {
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
-	if service == "history" && c.DropSchedulerReply {
+	if service == "history" && c.HoldSchedulerReply {
+        cmd.Env = append(append([]string{},cmd.Env...),"EVALS_HOLD_SCHEDULER_REPLY="+logPath+".release")
+    }
+    if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
 	cmd.Stdout = logFile
@@ -472,4 +476,12 @@ func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
 	}
 	fmt.Printf("matching takeover impl=%s pid=%d previous=%d\n", impl, pid, previous)
 	return nil
+}
+
+func (c *Cluster) SchedulerReplyHeld(request,workflow,run string) bool {
+    data,err:=os.ReadFile(c.processes["history"].logPath)
+    return err==nil && strings.Contains(string(data),"scheduler held reply "+request+" "+workflow+" "+run+"\n")
+}
+func (c *Cluster) ReleaseSchedulerReply() error {
+    return os.WriteFile(c.processes["history"].logPath+".release",nil,0600)
 }
