@@ -1158,3 +1158,19 @@ Dispatch namespace-smoke with global_restore and nexus_tls. The go matrix
 entry also launches the production Frontends sequentially on the same
 database and port after the plaintext swap. The gateway probes count
 distinct TCP peers separately for each implementation and direction.
+
+Actions 51710605947 passed all eight TLS jobs on 10fea72a. In job
+159853652642 both production listeners returned the same temporal-system
+namespace ID and reused connections over HTTP/1.1 and HTTP/2. Both clients
+rejected a wrong server name. Both listeners required a client certificate
+and rejected a trusted certificate restricted to server authentication.
+For that last case Go sent the TLS alert "bad certificate" and rustls sent
+"unsupported certificate". The probe requires a TLS rejection and records
+the alert. Protocol versions were observed in the native logs. The remote
+gateways additionally enforce the negotiated protocol and one connection
+per ten dispatches in each direction. Rotation during an established
+connection and idle expiry were not exercised.
+
+Full CI 51710583817 passed on the same commit, including the Go baseline
+and combined service swaps in job 159855742078. The dedicated Worker
+compatibility workflow on main is independent of these results.
