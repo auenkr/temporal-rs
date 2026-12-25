@@ -13,6 +13,7 @@ impl WorkflowApi {
     ) -> Result<()> {
         let workflow = reference.archetype_id == workflow_archetype_id();
         if !workflow
+            && reference.archetype_id != temporal_chasm::scheduler::archetype()
             && reference.archetype_id
                 != temporal_chasm::type_id::generate_type_id("nexusoperation.operation")
         {
@@ -85,12 +86,17 @@ impl WorkflowApi {
         }
         let state = lease.state().expect("loaded");
         super::child::require_active(state, shard.as_ref())?;
+        if reference.archetype_id == temporal_chasm::scheduler::archetype(){
+            *invoked=true;
+            if !state.complete_scheduler_action(&reference,completion.clone(),&shard.services().metrics)? {return lease.release();}
+        }else{
         state.complete_chasm_operation(
             &reference,
             completion.clone(),
             &shard.services().metrics,
             invoked,
         )?;
+        }
         if workflow {
             return super::callback::persist(lease, shard.as_ref()).await;
         }

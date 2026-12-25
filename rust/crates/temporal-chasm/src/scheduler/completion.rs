@@ -1,0 +1,96 @@
+//! Reconcile callbacks against the request that owns a buffered start.
+use super::generator::{Generate,Generator};
+use super::invoker::{INVOKER,settled};
+use super::*;
+use crate::component::DataField;
+use prost::Message;
+use temporal_proto::temporal::{
+    api::{common::v1::WorkflowExecution,enums::v1::{ScheduleOverlapPolicy,WorkflowExecutionStatus as Status},failure::v1::failure::FailureInfo,schedule::v1::ScheduleActionResult},
+    server::{api::{persistence::v1::{ChasmNexusCompletion,chasm_nexus_completion::Outcome},schedule::v1::CompletedResult},chasm::lib::scheduler::proto::v1::{GeneratorTask,LastCompletionResult}},
+};
+
+const LAST:DataField<LastCompletionResult>=DataField::new("LastCompletionResult");
+
+fn log(ctx:&mut MutableContext<'_>,parent:Handle<impl Component>,message:String)->Result<(),ServiceError>{
+    let log=match ctx.component(parent,LOG)? {Some(l)=>l,None=>ctx.set_component(parent,LOG,EventLog::default())?};
+    let time=Some(to_proto_timestamp(ctx.now()));
+    let events=&mut ctx.data_mut(log)?.events;
+    events.push(Event{message,time});
+    events.drain(..events.len().saturating_sub(30));
+    Ok(())
+}
+
+/// Return false for callbacks which can be acknowledged without persisting a change.
+pub fn handle_completion(ctx:&mut MutableContext<'_>,root:Handle<Scheduler>,completion:ChasmNexusCompletion)->Result<bool,ServiceError>{
+    let s=ctx.data(root)?;
+    if s.closed || s.sentinel || s.workflow_migration.is_some(){
+        return Err(ServiceError::failed_precondition("scheduler is not accepting callbacks"));
+    }
+    let inv=ctx.component(root,INVOKER)?.ok_or_else(||ServiceError::internal("missing invoker"))?;
+    let id=completion.request_id;
+    let Some(start)=ctx.data(inv)?.buffered_starts.iter().find(|b|b.request_id==id) else{return Ok(false)};
+    let tracked=start.overlap_policy!=ScheduleOverlapPolicy::AllowAll as i32;
+    if !tracked && start.run_id.is_empty(){return Ok(false);}
+    if start.completed.is_some(){
+        log(ctx,root,format!("handled Nexus completion for an already-completed buffered start: {id}"))?;
+        return Ok(true);
+    }
+    // Wait for the start result to establish identity. Never consume a tracked
+    // completion that we cannot reconcile safely.
+    if start.run_id.is_empty(){return Err(ServiceError::unavailable("scheduler start not yet recorded"));}
+    let workflow_id=start.workflow_id.clone();
+    let outcome=completion.outcome.ok_or_else(||ServiceError::invalid_argument("invalid completion outcome"))?;
+    let status=match &outcome {
+        Outcome::Success(_)=>Status::Completed,
+        Outcome::Failure(f)=>match &f.failure_info{
+            Some(FailureInfo::CanceledFailureInfo(_))=>Status::Canceled,
+            Some(FailureInfo::TimeoutFailureInfo(_))=>Status::TimedOut,
+            Some(FailureInfo::TerminatedFailureInfo(_))=>Status::Terminated,
+            _=>Status::Failed,
+        }
+    };
+    let recent=(!tracked).then(||ScheduleActionResult{
+        schedule_time:start.actual_time, actual_time:start.start_time,
+        start_workflow_result:Some(WorkflowExecution{workflow_id:workflow_id.clone(),run_id:start.run_id.clone()}),
+        start_workflow_status:status as i32,
+    });
+    let s=ctx.data_mut(root)?;
+    let schedule=s.schedule.as_mut().ok_or_else(||ServiceError::internal("missing schedule"))?;
+    let state=schedule.state.as_mut().ok_or_else(||ServiceError::internal("missing schedule state"))?;
+    if !state.paused {
+        if !tracked || !matches!(status,Status::Failed|Status::TimedOut) || !schedule.policies.as_ref().is_some_and(|p|p.pause_on_failure) {
+            return Err(ServiceError::failed_precondition("active scheduler execution unsupported"));
+        }
+        state.paused=true;
+        let reason=if status==Status::Failed {"failed"} else {"timedout"};
+        state.notes=format!("paused, workflow {reason}: {workflow_id}");
+        s.conflict_token=s.conflict_token.wrapping_add(1);
+    }
+    if let Some(action)=recent {
+        let info=s.info.as_mut().ok_or_else(||ServiceError::internal("missing schedule info"))?;
+        info.recent_actions.push(action);
+        info.recent_actions.sort_by_key(|a|from_proto_timestamp(a.actual_time.as_ref()));
+        info.recent_actions.drain(..info.recent_actions.len().saturating_sub(10));
+        ctx.data_mut(inv)?.buffered_starts.retain(|b|b.request_id!=id);
+    }else{
+        let last=ctx.data_field(root,LAST)?.ok_or_else(||ServiceError::internal("missing last completion result"))?;
+        match outcome {
+            Outcome::Success(p)=>{last.failure=None;last.success=(p.encoded_len()!=0).then_some(p);}
+            Outcome::Failure(f)=>last.failure=Some(f),
+        }
+        let i=ctx.data_mut(inv)?;
+        let b=i.buffered_starts.iter_mut().find(|b|b.request_id==id).expect("matched start");
+        b.has_callback=true;
+        b.completed=Some(CompletedResult{status:status as i32,close_time:completion.close_time});
+    }
+    let i=ctx.data_mut(inv)?;
+    if !settled(i){return Err(ServiceError::failed_precondition("pending invoker work"));}
+    i.buffered_starts.sort_by_key(|b|b.completed.as_ref().map(|c|from_proto_timestamp(c.close_time.as_ref())));
+    let first=i.buffered_starts.partition_point(|b|b.completed.is_none());
+    let end=i.buffered_starts.len().saturating_sub(10);
+    if end>first {i.buffered_starts.drain(first..end);}
+    log(ctx,inv,format!("recording completed action: {id}"))?;
+    let generator=ctx.component(root,ComponentField::<Generator>::new("Generator"))?.ok_or_else(||ServiceError::internal("missing generator"))?;
+    ctx.add_task::<Generate>(generator,TaskAttributes::immediate(),GeneratorTask::default())?;
+    Ok(true)
+}

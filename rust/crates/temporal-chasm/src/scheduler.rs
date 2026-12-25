@@ -14,6 +14,8 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     Event, EventLog, SchedulerIdleTask, SchedulerState,
 };
 
+mod completion;
+pub use completion::handle_completion;
 mod generator;
 pub mod invoker;
 
