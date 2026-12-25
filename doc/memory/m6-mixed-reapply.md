@@ -132,3 +132,40 @@ of forged local and future versions. CI 51826367010 passed 352 scenario
 runs and eight Worker replacements (job 160228688989). The separate
 application_worker matrix 51826370419 passed all 16 service combinations.
 No change to runtime ownership checks or event handling was needed.
+
+## Stream loss after receiver commit, before sender acknowledgment
+
+Run `namespace-smoke.yml` with `global_restore=true` and `stream_commit=true`.
+This uses native HistoryV2 frames. The relay stops forwarding acknowledgments
+as soon as the receiver advertises an exclusive cursor past the first signal.
+It holds the later marker on the original stream. While the acknowledgment
+is blocked, both local Frontends must return identical seven-event histories
+including the original five v2 events and the two v11 failover events. The
+sender's persisted reader and the last forwarded cursor must still be at or
+before the first signal. Only then does the test break the stream or stop
+and replace the isolated receiver History process. Active-side Matching and
+Worker stay up. The same task ID must recur on a newer stream before the
+marker can pass. Both histories must still equal the pre-disconnect snapshot.
+
+Actions 51835128498 passed 8/8. The strengthened snapshot and stream identity
+checks passed 8/8 in 51835972874 on b823593b8b2fa1b539aafe28c8914f36ff6a16d2
+(combining 9f17a676 and b925725a). Directions below follow v2 → v11.
+
+| Sender → receiver | Reconnect job | Receiver restart job | First withheld cursor |
+| --- | --- | --- | --- |
+| Go → Go | 160255430815 | 160255430490 | 1048603 |
+| Go → Rust | 160255430847 | 160255430990 | 1048595 |
+| Rust → Go | 160255430726 | 160255430704 | 1048603 |
+| Rust → Rust | 160255430809 | 160255430701 | 1048595 |
+
+The first withheld cursor varied by receiver in this run. It is an observation,
+not a required batching policy. Before disconnect the forwarded cursor was
+1048592 and persisted values ranged from 1048576 to 1048592. All eight
+replayed 1048594, retained exactly two signals with zero duplicates and
+passed a later shard 1 marker (1048605–1048608). Final persisted and wire
+cursors were both 1048612. No runtime change was needed.
+
+This tests replay of an already committed history prefix. Direct Admin
+ReapplyEvents uses in-memory source IDs and the earlier active restart
+comparison observed two additional signals after losing the response.
+Do not infer exactly-once Admin delivery from stream replay.
