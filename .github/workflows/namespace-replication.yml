@@ -88,6 +88,7 @@ jobs:
         env:
           RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
           DYNAMIC_CONFIG: config/namespace-replication.yaml
+          NAMESPACE_DLQ_DISPOSABLE: "1"
         run: ../bin/evals namespace-replication
       - if: failure()
         run: tail -n 25 results/namespace-logs/*worker*.log

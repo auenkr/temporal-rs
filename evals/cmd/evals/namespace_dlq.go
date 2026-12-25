@@ -214,6 +214,14 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	if err := p.expect(ctx, "messages of Go, Rust and Go Workers", "0,1,2", noAck, clashes...); err != nil {
 		return err
 	}
+	// Keep the inclusive bound from the original listing across several refills.
+	original, err := deadLetters(ctx, p.frontends["GO"])
+	if err != nil {
+		return err
+	}
+	if len(original) != 3 || original[1].SourceTaskId != 1 {
+		return fmt.Errorf("unexpected initial DLQ listing: %v", original)
+	}
 	for _, name := range clashes {
 		wait, cancel := context.WithTimeout(ctx, time.Minute)
 		_, err := p.standby.operator.DeleteNamespace(wait, &op.DeleteNamespaceRequest{Namespace: name})
@@ -224,6 +232,19 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 	}
 	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, clashes...), p.expect(ctx, "Rust emptied the DLQ", "", noAck)); err != nil {
 		return err
+	}
+
+	if os.Getenv("NAMESPACE_DLQ_DISPOSABLE") == "1" {
+		if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("SQL_HOST") != "127.0.0.1" || os.Getenv("SQL_PORT") != "5432" || p.standby.name != "standby" {
+			return errors.New("bounded DLQ probe requires the disposable Actions PostgreSQL fixture")
+		}
+		for _, operation := range []string{"purge", "merge"} {
+			for _, version := range []string{"RUST", "GO"} {
+				if err := p.boundedRefill(ctx, operation, version, original[1].SourceTaskId, unacked); err != nil {
+					return fmt.Errorf("%s bounded %s: %w", version, operation, err)
+				}
+			}
+		}
 	}
 
 	// Rust Worker, crash, Go Worker, Go merge.
@@ -327,4 +348,74 @@ func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []strin
 		}
 	}
 	return nil
+}
+
+// boundedRefill runs after the previous writer's queue was emptied. The admin
+// request still names an ID from that first listing, without a generation.
+func (p deadLetterProbe) boundedRefill(ctx context.Context, operation, version string, end int64, unacked string) error {
+	label := version + "-bounded-" + operation
+	if err := p.worker(ctx, version, label); err != nil {
+		return err
+	}
+	var names []string
+	for _, ids := range []string{"0", "0,1", "0,1,2"} {
+		name, _, err := p.collide(ctx)
+		if err != nil {
+			return err
+		}
+		names = append(names, name)
+		if err := p.expect(ctx, label+" refill", ids, noAck, names...); err != nil {
+			return err
+		}
+	}
+	const retained = "SELECT message_encoding || ':' || encode(message_payload, 'hex') FROM queue WHERE queue_type = -1 AND message_id = 2"
+	before, err := p.standby.sql(ctx, retained)
+	if err != nil || before == "" {
+		return fmt.Errorf("missing replacement before request: %v", err)
+	}
+	if err := p.free(ctx, names...); err != nil {
+		return err
+	}
+	admin := adminservice.NewAdminServiceClient(p.frontends[version])
+	ack := end
+	if operation == "purge" {
+		if _, err := admin.PurgeDLQMessages(ctx, &adminservice.PurgeDLQMessagesRequest{
+			Type: enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE, InclusiveEndMessageId: end,
+		}); err != nil {
+			return err
+		}
+		if err := errors.Join(p.missing(ctx, names[0]), p.missing(ctx, names[1])); err != nil {
+			return err
+		}
+	} else {
+		page, err := admin.MergeDLQMessages(ctx, &adminservice.MergeDLQMessagesRequest{
+			Type: enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE, InclusiveEndMessageId: end, MaximumPageSize: 10,
+		})
+		if err != nil {
+			return err
+		}
+		if len(page.NextPageToken) != 0 {
+			return errors.New("unexpected continuation for two bounded messages")
+		}
+		if err := p.applied(ctx, names[:2]...); err != nil {
+			return err
+		}
+		if version == "RUST" {
+			ack = noAck
+		}
+	}
+	if err := p.expect(ctx, label+" retained", "2", ack, names[2]); err != nil {
+		return err
+	}
+	after, err := p.standby.sql(ctx, retained)
+	if err != nil || before != after {
+		return fmt.Errorf("replacement above bound changed: %v", err)
+	}
+	if err := p.missing(ctx, names[2]); err != nil {
+		return err
+	}
+	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, names[2]), p.expect(ctx, label+" drained", "", ack)); err != nil {
+		return err
+	}
+	return p.standby.restoreAcks(ctx, deadQueue, unacked)
 }
