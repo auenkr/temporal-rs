@@ -27,7 +27,7 @@ impl HistoryService for LiveHistory {
 async fn main() -> anyhow::Result<()> {
     let ns = env::var("TEMPORAL_NAMESPACE")?;
     let queue = env::var("TASK_QUEUE")?;
-    anyhow::ensure!(!ns.trim().is_empty() && !ns.starts_with("temporal-") && queue.starts_with("eval-parent-close-"),"expected isolated eval namespace and queue");
+    anyhow::ensure!(ns.starts_with("evals-") && queue.starts_with("eval-parent-close-"),"expected isolated eval namespace and queue");
     let mut registry = Registry::new();
     parent_close::register_workflow(&mut registry);
     if env::var("PARENT_CLOSE_MODE")? == "full" {

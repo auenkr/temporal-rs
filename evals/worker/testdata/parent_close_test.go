@@ -18,8 +18,9 @@ import (
     "go.temporal.io/sdk/workflow"
     "go.temporal.io/server/api/historyservice/v1"
     pcp "go.temporal.io/server/service/worker/parentclosepolicy"
-    "google.golang.org/grpc"
-    "google.golang.org/grpc/credentials/insecure"
+    "go.temporal.io/server/common/log"
+    "go.temporal.io/server/common/metrics"
+    "go.temporal.io/server/common/rpc"
 )
 
 const processor = "temporal-sys-parent-close-policy-workflow"
@@ -62,7 +63,7 @@ func TestParentCloseHandoff(t *testing.T) {
     cli:=env.Client
     ns,err:=cli.WorkflowService().DescribeNamespace(ctx,&workflowservice.DescribeNamespaceRequest{Namespace:env.Namespace})
     if err!=nil{t.Fatal(err)}
-    conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
+    conn,err:=rpc.Dial("127.0.0.1:7234",nil,log.NewNoopLogger(),metrics.NoopMetricsHandler)
     if err!=nil{t.Fatal(err)}
     defer conn.Close()
     const childrenQueue="eval-child-workflows"
