@@ -199,7 +199,8 @@ impl WorkflowApi {
                 (None, Vec::new())
             } else {
                 run.reapply_event(first, &Default::default())?;
-                let (mutation, events) = run.close_transaction_as_mutation(TransactionPolicy::Active, None)?;
+                let (mutation, events) =
+                    run.close_transaction_as_mutation(TransactionPolicy::Active, None)?;
                 (Some(mutation), events)
             };
             if initial {
@@ -247,25 +248,25 @@ impl WorkflowApi {
                 .next()
                 .ok_or_else(|| Error::internal("missing transaction ID"))?;
             let request = ConflictResolveWorkflowExecutionRequest {
-                    shard_id: shard.shard_id(),
-                    range_id: 0,
-                    archetype_id: workflow_archetype_id(),
-                    mode: ConflictResolveWorkflowMode::BypassCurrent,
-                    reset_workflow_snapshot: snapshot,
-                    reset_workflow_events: vec![WorkflowEvents {
-                        namespace_id: key.namespace_id,
-                        workflow_id: key.workflow_id,
-                        run_id: key.run_id,
-                        branch_token: branch.branch_token.to_vec(),
-                        prev_transaction_id: previous,
-                        transaction_id,
-                        events: batches.into_iter().next().unwrap(),
-                    }],
-                    new_workflow_snapshot: None,
-                    new_workflow_events: Vec::new(),
-                    current_workflow_mutation: mutation,
-                    current_workflow_events: winner_events,
-                };
+                shard_id: shard.shard_id(),
+                range_id: 0,
+                archetype_id: workflow_archetype_id(),
+                mode: ConflictResolveWorkflowMode::BypassCurrent,
+                reset_workflow_snapshot: snapshot,
+                reset_workflow_events: vec![WorkflowEvents {
+                    namespace_id: key.namespace_id,
+                    workflow_id: key.workflow_id,
+                    run_id: key.run_id,
+                    branch_token: branch.branch_token.to_vec(),
+                    prev_transaction_id: previous,
+                    transaction_id,
+                    events: batches.into_iter().next().unwrap(),
+                }],
+                new_workflow_snapshot: None,
+                new_workflow_events: Vec::new(),
+                current_workflow_mutation: mutation,
+                current_workflow_events: winner_events,
+            };
             if found {
                 shard.conflict_resolve_workflow_execution(request).await?;
             } else {

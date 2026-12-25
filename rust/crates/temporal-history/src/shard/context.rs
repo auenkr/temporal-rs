@@ -730,7 +730,10 @@ impl ShardContext for ShardImpl {
         self.conflict_resolve(request, false).await
     }
 
-    async fn publish_reset_signal(&self, request: ConflictResolveWorkflowExecutionRequest<Task>) -> Result<WrittenConflictResolve> {
+    async fn publish_reset_signal(
+        &self,
+        request: ConflictResolveWorkflowExecutionRequest<Task>,
+    ) -> Result<WrittenConflictResolve> {
         self.conflict_resolve(request, true).await
     }
 
