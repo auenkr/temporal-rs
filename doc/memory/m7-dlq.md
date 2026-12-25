@@ -5,7 +5,7 @@ Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start
 
 ## Status
 
-- The port and the live comparison are written. Neither has passed CI yet: see Checks.
+- The port and the live comparison are written. See Checks for what has passed.
 
 ## Files
 
@@ -44,7 +44,11 @@ Found by reading the code. Without these the workflow only works next to Go serv
   enqueue activity are `json/plain` in the form of `encoding/json`, not of protojson.
 - Activities do not heartbeat, so a canceled workflow closes at once while a call goes on.
 - A batch that failed halfway is enqueued again as a whole, so tasks can reach history twice, as in Go.
+- Go enqueues the shards of a batch in the random order of a map, Rust in the order of their numbers.
+  Compare calls sorted, and inject errors into `AddTasks` only when a batch has one shard.
 
 ## Checks
 
-- CI run 51705851382 (8b074b27) and worker compatibility run 51706100637 (38c342de): started, no result.
+- Worker compatibility run 51706554602 (7c911ad9): 54 unit tests passed. `TestDLQTakeover` passed 13 of
+  14 comparisons and both takeovers. `merge-retries` failed because of the random order above, which
+  the test had not allowed for. It now uses one message; the rerun is pending.

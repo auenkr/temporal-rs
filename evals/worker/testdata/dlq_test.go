@@ -418,7 +418,8 @@ func TestDLQTakeover(t *testing.T) {
 		{name: "merge", messages: 5, kind: dlq.WorkflowTypeMerge, last: 3, batch: 2, want: completed, left: []int64{4}, enqueued: 4},
 		{name: "merge-part-of-batch", messages: 5, kind: dlq.WorkflowTypeMerge, last: 2, want: completed, left: []int64{3, 4}, enqueued: 3},
 		{name: "merge-empty", messages: 0, kind: dlq.WorkflowTypeMerge, last: 2, want: completed, left: []int64{}},
-		{name: "merge-retries", messages: 2, kind: dlq.WorkflowTypeMerge, last: 1, want: completed, left: []int64{}, enqueued: 2,
+		// One message, because Go picks the shard that gets the error at random.
+		{name: "merge-retries", messages: 1, kind: dlq.WorkflowTypeMerge, want: completed, left: []int64{}, enqueued: 1,
 			errors: map[string][]error{getDLQ: unavailable(2), addDLQ: unavailable(1), deleteDLQ: unavailable(2)}},
 		{name: "merge-gives-up", messages: 5, kind: dlq.WorkflowTypeMerge, last: 3, batch: 2, want: failed, left: all, failure: "try again",
 			errors: map[string][]error{getDLQ: unavailable(10)}},

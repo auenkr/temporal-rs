@@ -95,7 +95,7 @@ jobs:
             "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
-          for name in purge merge merge-retries cancel takeover-go-rust takeover-rust-go; do
+          for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go; do
             grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
           done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
