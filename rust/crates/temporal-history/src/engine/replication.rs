@@ -235,7 +235,10 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
-        if former && !redrive && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
+        if former
+            && !redrive
+            && (!successor.history.is_empty() || task.base_execution_info.is_some())
+        {
             return Err(Error::NotPorted("former-owner reset or continuation"));
         }
         if let Some(base) = &task.base_execution_info {
@@ -250,8 +253,7 @@ impl WorkflowApi {
         if redrive
             && (history.items.windows(2).any(|pair| {
                 pair[0].event_id >= pair[1].event_id || pair[0].version >= pair[1].version
-            })
-                || task.base_execution_info.is_none()
+            }) || task.base_execution_info.is_none()
                 || !successor.history.is_empty()
                 || batches
                     .iter()
@@ -282,7 +284,8 @@ impl WorkflowApi {
                         || (state.execution_state().state() == State::Zombie) != redrive
                         || (redrive && info.base_execution_info != task.base_execution_info)
                         || state.namespace().failover_version() != active_version
-                        || state.namespace().active_cluster_name() != if redrive { source } else { local }
+                        || state.namespace().active_cluster_name()
+                            != if redrive { source } else { local }
                     {
                         return Err(Error::unavailable("unsafe former-owner update"));
                     }
