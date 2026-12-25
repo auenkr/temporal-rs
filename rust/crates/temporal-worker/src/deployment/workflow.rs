@@ -8,6 +8,8 @@ pub(crate) mod propagation;
 pub use propagation::register_matching;
 mod version;
 pub use creation::register_start;
+#[cfg(feature = "sdk")]
+pub(crate) use version::compute::register_status;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -36,6 +38,7 @@ const EXISTS: &str = "worker deployment already exists";
 
 #[derive(Clone, Copy)]
 pub struct DrainageSettings {
+    pub signal_demotion: bool,
     pub grace_ns: fn() -> i64,
     pub refresh_ns: fn() -> i64,
 }
@@ -45,6 +48,7 @@ pub fn register(registry: &mut Registry, version: fn() -> i64) {
         registry,
         version,
         DrainageSettings {
+            signal_demotion: false,
             grace_ns: || 180_000_000_000,
             refresh_ns: || 300_000_000_000,
         },
@@ -59,7 +63,9 @@ pub fn register_with_drainage(
     registry.workflow(super::VERSION_WORKFLOW_TYPE, move |ctx, input| {
         version::run(ctx, input, version, settings)
     });
-    registry.workflow(WORKFLOW_TYPE, move |ctx, input| run(ctx, input, version));
+    registry.workflow(WORKFLOW_TYPE, move |ctx, input| {
+        run(ctx, input, version, settings.signal_demotion)
+    });
 }
 
 fn decode<T: Name + Default>(input: Option<&Payloads>) -> Result<T, value::DecodeError> {
@@ -86,6 +92,7 @@ struct State {
     data: WorkerDeploymentLocalState,
     dirty: bool,
     revision: i64,
+    signal_demotion: bool,
     deleted: bool,
 }
 
@@ -236,7 +243,12 @@ async fn updates(ctx: &Context, state: &Shared, name: &str) {
 }
 
 #[allow(deprecated)]
-async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> WorkflowResult {
+async fn run(
+    ctx: Context,
+    input: Option<Payloads>,
+    version: fn() -> i64,
+    signal_demotion: bool,
+) -> WorkflowResult {
     let mut args: WorkerDeploymentWorkflowArgs =
         decode(input.as_ref()).map_err(|e| Error::application(e.to_string(), "", false))?;
     let revision = workflow_version(&ctx, version);
@@ -257,6 +269,7 @@ async fn run(ctx: Context, input: Option<Payloads>, version: fn() -> i64) -> Wor
     let state = Arc::new(Mutex::new(State {
         data,
         revision,
+        signal_demotion,
         ..Default::default()
     }));
     queries(&ctx, &state);
