@@ -11,12 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_client::{
-    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowCancelOptions, WorkflowGetResultOptions,
-    WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowCancelOptions,
+    WorkflowGetResultOptions, WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
     errors::WorkflowGetResultError,
 };
 use temporalio_common::protos::temporal::api::{
-    common::v1::WorkflowExecution, enums::v1::EventType, history::v1::{HistoryEvent,history_event::Attributes},
+    common::v1::WorkflowExecution,
+    enums::v1::EventType,
+    history::v1::{HistoryEvent, history_event::Attributes},
     workflowservice::v1 as api,
 };
 use tonic::IntoRequest;
@@ -232,19 +234,30 @@ impl Driver {
                 self.history(&id, handle.run_id(), name).await?;
             }
             "cancellation" => {
-                let handle = self.client.start_workflow(CancelWait::run, (), options(&id)).await?;
+                let handle = self
+                    .client
+                    .start_workflow(CancelWait::run, (), options(&id))
+                    .await?;
                 tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         let events = self.events(&id, handle.run_id()).await?;
-                        if events.iter().any(|event| event.event_type() == EventType::TimerStarted) {
+                        if events
+                            .iter()
+                            .any(|event| event.event_type() == EventType::TimerStarted)
+                        {
                             return Ok::<(), anyhow::Error>(());
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                }).await.context("timer never started")??;
+                })
+                .await
+                .context("timer never started")??;
                 handle.cancel(WorkflowCancelOptions::default()).await?;
                 let result = handle.get_result(WorkflowGetResultOptions::default()).await;
-                ensure!(matches!(result, Err(WorkflowGetResultError::Cancelled { .. })), "expected cancellation, got {result:?}");
+                ensure!(
+                    matches!(result, Err(WorkflowGetResultError::Cancelled { .. })),
+                    "expected cancellation, got {result:?}"
+                );
                 self.history(&id, handle.run_id(), name).await?;
             }
             "execution_timeout" => {
@@ -429,7 +442,7 @@ impl Driver {
         Ok(&seen == expected && counted.count == 3)
     }
 
-    async fn events(&self,id:&str,run:Option<&str>)->Result<Vec<HistoryEvent>> {
+    async fn events(&self, id: &str, run: Option<&str>) -> Result<Vec<HistoryEvent>> {
         let execution = WorkflowExecution {
             workflow_id: id.to_owned(),
             run_id: run.context("missing run ID")?.to_owned(),
@@ -458,7 +471,7 @@ impl Driver {
 
     async fn history(&mut self, id: &str, run: Option<&str>, name: &str) -> Result<()> {
         use EventType::*;
-        let events = self.events(id,run).await?;
+        let events = self.events(id, run).await?;
         let mut types = Vec::new();
         let mut client_starts = 0;
         let before = self.evidence.workflows;
@@ -501,7 +514,9 @@ impl Driver {
                 _ => {}
             }
         }
-        let terminal = if name == "cancellation" {WorkflowExecutionCanceled} else if name == "execution_timeout" {
+        let terminal = if name == "cancellation" {
+            WorkflowExecutionCanceled
+        } else if name == "execution_timeout" {
             WorkflowExecutionTimedOut
         } else {
             WorkflowExecutionCompleted
@@ -514,15 +529,29 @@ impl Driver {
         );
         let count = |kind: EventType| types.iter().filter(|&&t| t == kind).count();
         match name {
-            "cancellation" => ensure!(types == [
-                WorkflowExecutionStarted,
-                WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted,
-                TimerStarted, WorkflowExecutionCancelRequested,
-                WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted,
-                TimerCanceled, ActivityTaskScheduled, ActivityTaskStarted, ActivityTaskCompleted,
-                WorkflowTaskScheduled, WorkflowTaskStarted, WorkflowTaskCompleted,
-                WorkflowExecutionCanceled,
-            ], "wrong cancellation history {types:?}"),
+            "cancellation" => ensure!(
+                types
+                    == [
+                        WorkflowExecutionStarted,
+                        WorkflowTaskScheduled,
+                        WorkflowTaskStarted,
+                        WorkflowTaskCompleted,
+                        TimerStarted,
+                        WorkflowExecutionCancelRequested,
+                        WorkflowTaskScheduled,
+                        WorkflowTaskStarted,
+                        WorkflowTaskCompleted,
+                        TimerCanceled,
+                        ActivityTaskScheduled,
+                        ActivityTaskStarted,
+                        ActivityTaskCompleted,
+                        WorkflowTaskScheduled,
+                        WorkflowTaskStarted,
+                        WorkflowTaskCompleted,
+                        WorkflowExecutionCanceled,
+                    ],
+                "wrong cancellation history {types:?}"
+            ),
             "workflow_complete" | "execution_timeout" => ensure!(
                 types
                     == [

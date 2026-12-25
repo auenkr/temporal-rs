@@ -23,7 +23,7 @@ func ApplicationSubset() []Scenario {
 			selected = append(selected, s)
 		}
 	}
-	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout},Scenario{Name:"cancellation",Run:applicationCancellation})
+	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout}, Scenario{Name: "cancellation", Run: applicationCancellation})
 }
 
 // SetupExternalApplication never constructs or starts a Go poller.
@@ -89,25 +89,29 @@ func applicationExecutionTimeout(ctx context.Context, e *Env) error {
 		return fmt.Errorf("expected workflow timeout, got %v", err)
 	}
 	want := []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT}
- return checkApplicationHistory(ctx,e,run,want)
+	return checkApplicationHistory(ctx, e, run, want)
 }
 
-func applicationCancellation(ctx context.Context,e *Env) error {
- run,err:=e.start(ctx,cancelWorkflow)
- if err!=nil{return err}
- if err:=cancelAfterTimer(ctx,e,run);err!=nil{return err}
- return checkApplicationHistory(ctx,e,run,[]enumspb.EventType{
- enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
- enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
- enumspb.EVENT_TYPE_TIMER_STARTED,enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
- enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
- enumspb.EVENT_TYPE_TIMER_CANCELED,enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
- enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
- enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
- })
+func applicationCancellation(ctx context.Context, e *Env) error {
+	run, err := e.start(ctx, cancelWorkflow)
+	if err != nil {
+		return err
+	}
+	if err := cancelAfterTimer(ctx, e, run); err != nil {
+		return err
+	}
+	return checkApplicationHistory(ctx, e, run, []enumspb.EventType{
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_TIMER_STARTED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_TIMER_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+	})
 }
 
-func checkApplicationHistory(ctx context.Context,e *Env,run client.WorkflowRun,want []enumspb.EventType)error{
+func checkApplicationHistory(ctx context.Context, e *Env, run client.WorkflowRun, want []enumspb.EventType) error {
 	events := e.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	var got []enumspb.EventType
 	for events.HasNext() {
@@ -122,7 +126,7 @@ func checkApplicationHistory(ctx context.Context,e *Env,run client.WorkflowRun,w
 	}
 
 	if !slices.Equal(got, want) {
-		return fmt.Errorf("wrong application history %v, want %v", got,want)
+		return fmt.Errorf("wrong application history %v, want %v", got, want)
 	}
 	return nil
 }

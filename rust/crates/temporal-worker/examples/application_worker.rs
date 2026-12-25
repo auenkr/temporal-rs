@@ -7,8 +7,9 @@ use std::{env, process, time::Duration};
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, TimerResult, WorkflowCancellationToken, WorkflowTermination, Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext,
-    WorkflowContextView, WorkflowResult,
+    ActivityOptions, Runtime, SyncWorkflowContext, TimerResult, Worker, WorkerOptions,
+    WorkflowCancellationToken, WorkflowContext, WorkflowContextView, WorkflowResult,
+    WorkflowTermination,
     activities::{ActivityContext, ActivityError},
 };
 
@@ -87,8 +88,11 @@ impl CancelWait {
         assert_eq!(timer, TimerResult::Cancelled);
         // Mirror Go's disconnected cleanup after the parent token is cancelled.
         let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
-            .cancellation_token(WorkflowCancellationToken::new()).build();
-        let value = ctx.execute_activity(EchoActivities::echo, "cleanup".to_string(), options).await?;
+            .cancellation_token(WorkflowCancellationToken::new())
+            .build();
+        let value = ctx
+            .execute_activity(EchoActivities::echo, "cleanup".to_string(), options)
+            .await?;
         assert_eq!(value, "cleanup");
         Err(WorkflowTermination::cancelled())
     }

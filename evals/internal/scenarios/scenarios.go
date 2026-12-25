@@ -591,11 +591,11 @@ func cancellation(ctx context.Context, e *Env) error {
 	if err != nil {
 		return err
 	}
-	return cancelAfterTimer(ctx,e,run)
+	return cancelAfterTimer(ctx, e, run)
 }
 
-func cancelAfterTimer(ctx context.Context,e *Env,run client.WorkflowRun) error {
- // Without this, cancellation could arrive before the workflow has started its timer.
+func cancelAfterTimer(ctx context.Context, e *Env, run client.WorkflowRun) error {
+	// Without this, cancellation could arrive before the workflow has started its timer.
 	err := eventually(ctx, 30*time.Second, func() error {
 		return e.wantEvents(ctx, run, enumspb.EVENT_TYPE_TIMER_STARTED, 1)
 	})
