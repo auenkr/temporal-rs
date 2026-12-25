@@ -391,7 +391,7 @@ mod tests {
         let error = delete_tasks(&missing, &categories, request)
             .await
             .unwrap_err();
-        check(error, ErrorKind::NotFound, "gone");
+        check(error, ErrorKind::NotFound(Default::default()), "gone");
         let error = list_queues(&missing, list.clone()).await.unwrap_err();
         let message = "ListQueues failed. Error: gone";
         check(error, ErrorKind::Unavailable, message);
