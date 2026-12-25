@@ -261,3 +261,61 @@ Full scanner 51761526122 passed all 21 jobs on the same revision,
 including repeat SQL trials, both in-memory History handoffs and all
 previous task queue scanner scenarios. CI 51760354703 passed including
 the Go baseline and service comparisons in job 160016948419.
+
+## History scanner crash recovery and cursor ownership
+
+Branch `wip/m4-history-crash` preserves `335aa253`. The pinned Go
+history scavenger sets CurrentPage and NextPageToken in getPaginationFn
+when it fetches a page. Its loader heartbeats before filtering the first
+row, while deletes run in parallel. A persisted SQL cursor can therefore
+point past work that has not committed. The original Rust implementation
+also copied the fetched cursor into heartbeats before processing the page.
+
+Rust now sends the counters and cursor of the last fully completed page
+while processing the next one. A nonterminal SQL page has exactly 100
+rows. If a saved SQL cursor covers more records than the sum of success,
+error and skip counts, Rust discards that checkpoint and scans the remaining
+inventory from the beginning. This can revisit retained rows. Deletes
+already committed are no longer in the inventory. Counts describe the
+recovery scan, not a cumulative count of deletes across attempts. Short
+pages with continuation tokens are valid for other inventory adapters,
+so the SQL check is restricted to stores declaring full pages.
+
+Use the scanner workflow input `history_crash_only=true` for six SIGKILL
+trials. Each job seeds 205 isolated history_tree and history_node rows
+and holds the second orphan's node lock. Before killing a process the test
+requires the first orphan's delete to have committed, a database lock wait
+on the second delete, and a persisted first-page token equal to the one
+read by Go. It verifies SIGKILL and the rolled-back tree row before
+starting the replacement. The server's five-minute heartbeat timeout
+and retry policy remain intact. The final attempt must identify the
+replacement, report TIMEOUT_TYPE_HEARTBEAT and pass both replayers.
+
+The first MySQL fixture in 51766736702 blocked both deletes before the
+first commit. Keep the lock on the full primary key and separate the
+target rows. InnoDB range deletes can lock the next key. The revised
+fixture places the interrupted delete at row 50 of the target page.
+
+Actions 51769856981 passed all 27 jobs at `9c7b07e8`. CI 51766606380
+passed on `8a5cb447` before the fixture-only lock adjustment. Both
+versions contain the same Rust implementation. The full matrix exercised
+the adjusted fixture. Job IDs and survivors per table follow.
+
+| Issuer → replacement | PostgreSQL | MySQL | Survivors | Success / error / skip |
+| --- | --- | --- | ---: | --- |
+| Go → Go | 160044362094 | 160044362258 | 204 | 2 / 2 / 101 |
+| Go → Rust | 160044362063 | 160044362373 | 203 | 3 / 2 / 199 |
+| Rust → Go | 160044361995 | 160044362439 | 203 | 3 / 2 / 199 |
+
+The Go-only case explicitly characterizes a defect in the pinned baseline.
+Its first heartbeat advertises page one with zero completed rows. After
+the crash on page one, Go skips the blocked orphan until a future scan.
+Rust detects the incomplete Go checkpoint and revisits the page. For
+Rust → Go the crash occurs on page two, with 100 skips and the completed
+first page's cursor already persisted. Changing a row behind that cursor
+to malformed metadata would expose a restart from scratch. Go resumed
+without revisiting that row. Both cross-language paths removed both
+orphans and retained all other rows in both tables. Each replacement
+finished on attempt two after about 311 seconds. Both SDK replayers
+accepted all six histories. No pinned Go or production registration
+changes were made. Experimental retention deletion remains off.
