@@ -44,7 +44,7 @@ type gapRelay struct {
 	checks            []func() error
 	conflictID        atomic.Pointer[string]
 	reapplications    atomic.Int32
- expectedSignals atomic.Pointer[historypb.History]
+	expectedSignals   atomic.Pointer[historypb.History]
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -77,12 +77,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err := down.RecvMsg(req); err != nil {
 			return err
 		}
-		if want:=r.expectedSignals.Load();want!=nil && r.conflictID.Load()!=nil && req.GetWorkflowExecution().GetWorkflowId()==*r.conflictID.Load(){
-            got:=new(historypb.History)
-            if err:=proto.Unmarshal(req.GetEvents().GetData(),got);err!=nil || !proto.Equal(want,got){return status.Errorf(codes.InvalidArgument,"unexpected filtered events %v: %v",got,err)}
-            fmt.Printf("verified filtered Admin payload run=%s signals=%d\n",req.WorkflowExecution.RunId,len(got.Events))
-        }
-        resp, err := adminservice.NewAdminServiceClient(r.source).ReapplyEvents(ctx, req)
+		if want := r.expectedSignals.Load(); want != nil && r.conflictID.Load() != nil && req.GetWorkflowExecution().GetWorkflowId() == *r.conflictID.Load() {
+			got := new(historypb.History)
+			if err := proto.Unmarshal(req.GetEvents().GetData(), got); err != nil || !proto.Equal(want, got) {
+				return status.Errorf(codes.InvalidArgument, "unexpected filtered events %v: %v", got, err)
+			}
+			fmt.Printf("verified filtered Admin payload run=%s signals=%d\n", req.WorkflowExecution.RunId, len(got.Events))
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).ReapplyEvents(ctx, req)
 		if err != nil {
 			return err
 		}
