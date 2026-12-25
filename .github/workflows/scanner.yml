@@ -52,16 +52,17 @@ jobs:
           grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/unit.log"
 
   compare:
-    name: ${{ matrix.scenario }}
+    name: ${{ matrix.store }} / ${{ matrix.scenario }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["scan","start","cancel","handoff-go-rust","handoff-rust-go"]') }}
+        store: [postgres12, mysql8]
+        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -71,10 +72,22 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      mysql:
+        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
     env:
+      SQL_PLUGIN: ${{ matrix.store }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
+      SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       DBNAME: temporal_scanner_eval
       VISIBILITY_DBNAME: temporal_scanner_eval_visibility
@@ -108,7 +121,17 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
-          ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          if [[ "$SQL_PLUGIN" == mysql8 ]]; then
+            for db in "$DBNAME" "$VISIBILITY_DBNAME"; do
+              kind=temporal
+              if [[ "$db" == "$VISIBILITY_DBNAME" ]]; then kind=visibility; fi
+              "$SQL_TOOL" --db "$db" create
+              "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+              "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/mysql/v8/$kind/versioned"
+            done
+          else
+            ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+          fi
       - name: Compare Go and Rust workers
         working-directory: evals
         env:
