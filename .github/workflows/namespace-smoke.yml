@@ -167,6 +167,15 @@ jobs:
             openssl x509 -req -days 1 -in "$role.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -extfile extensions -out "$role.pem"
           done
           echo "NEXUS_TLS_DIR=$PWD" >> "$GITHUB_ENV"
+      - name: Compare native Frontend HTTPS listeners on the namespace database
+        if: inputs.global_restore && inputs.nexus_tls && matrix.peers == 'go'
+        working-directory: evals
+        env:
+          DBNAME: temporal_namespace
+          VISIBILITY_DBNAME: temporal_visibility_namespace
+          NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
+          NATIVE_HTTPS: "true"
+        run: ../bin/evals namespace-smoke
       - name: Compare global namespace restore through Go and Rust frontends
         if: inputs.global_restore
         working-directory: evals
