@@ -110,7 +110,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if r.attempt.Load() < 3 {
 						r.unsafeAck.Store(true)
 					}
-					select {case r.committed <- struct{}{}: default:}
+					select {
+					case r.committed <- struct{}{}:
+					default:
+					}
 					<-ctx.Done()
 					return
 				}
@@ -133,8 +136,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					r.resetID.Store(task.SourceTaskId)
 				}
-				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {continue}
-				r.firstID.CompareAndSwap(0,task.SourceTaskId)
+				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+					continue
+				}
+				r.firstID.CompareAndSwap(0, task.SourceTaskId)
 				if os.Getenv("GAP_ORDER") != "catchup" {
 					select {
 					case <-r.release:
@@ -144,22 +149,30 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 				if os.Getenv("GAP_ORDER") == "restart" {
 					attempt := r.attempt.Add(1)
-					fmt.Printf("reverse restart delivery=%d id=%d\n",attempt,task.SourceTaskId)
-					if task.SourceTaskId != r.firstID.Load() {return fmt.Errorf("changed redelivery ID")}
+					fmt.Printf("reverse restart delivery=%d id=%d\n", attempt, task.SourceTaskId)
+					if task.SourceTaskId != r.firstID.Load() {
+						return fmt.Errorf("changed redelivery ID")
+					}
 					if attempt <= 2 {
 						// Keep the branch and event internally consistent. The first
 						// forged version belongs to the local cluster, the second is
 						// a future version of the remote cluster.
-						v:=[]int64{11,12}[attempt-1]
-						blob:=a.Events
-						if blob==nil && len(a.EventsBatches)==1 {blob=a.EventsBatches[0]}
-						h:=new(historypb.History)
-						if proto.Unmarshal(blob.GetData(),h)!=nil || len(h.Events)!=1 || h.Events[0].Version!=2 || len(a.VersionHistoryItems)==0 {return fmt.Errorf("unexpected reverse event")}
-						h.Events[0].Version=v
-						a.VersionHistoryItems[len(a.VersionHistoryItems)-1].Version=v
-						blob.Data,err=proto.Marshal(h)
-						if err!=nil{return err}
-						fmt.Printf("reverse negative version=%d id=%d\n",v,task.SourceTaskId)
+						v := []int64{11, 12}[attempt-1]
+						blob := a.Events
+						if blob == nil && len(a.EventsBatches) == 1 {
+							blob = a.EventsBatches[0]
+						}
+						h := new(historypb.History)
+						if proto.Unmarshal(blob.GetData(), h) != nil || len(h.Events) != 1 || h.Events[0].Version != 2 || len(a.VersionHistoryItems) == 0 {
+							return fmt.Errorf("unexpected reverse event")
+						}
+						h.Events[0].Version = v
+						a.VersionHistoryItems[len(a.VersionHistoryItems)-1].Version = v
+						blob.Data, err = proto.Marshal(h)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse negative version=%d id=%d\n", v, task.SourceTaskId)
 					}
 				}
 			}

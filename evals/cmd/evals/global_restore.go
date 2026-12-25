@@ -268,8 +268,8 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
-		if os.Getenv("GAP_ORDER")=="restart" {
-			standby.reverse.committed=make(chan struct{},1)
+		if os.Getenv("GAP_ORDER") == "restart" {
+			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)
 		}
 		address, stop, err := standby.reverse.listen()
@@ -618,20 +618,36 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if i == 2 && standby.reverse != nil && successor == "retry" {
 				fmt.Println("reverse release after retry failback v11")
 				close(standby.reverse.release)
-				if os.Getenv("GAP_ORDER")=="restart" {
-					r:=standby.reverse
-					select {case <-r.committed: case <-time.After(45*time.Second):return fmt.Errorf("no post-commit ack")}
-					if r.unsafeAck.Load() || r.attempt.Load()!=3 {return fmt.Errorf("unsafe reverse acknowledgement at attempt %d",r.attempt.Load())}
-					if err:=r.checks[0]();err!=nil{return err}
-					if err:=stopRestoreServer(active.peers[0]);err!=nil{return err}
+				if os.Getenv("GAP_ORDER") == "restart" {
+					r := standby.reverse
+					select {
+					case <-r.committed:
+					case <-time.After(45 * time.Second):
+						return fmt.Errorf("no post-commit ack")
+					}
+					if r.unsafeAck.Load() || r.attempt.Load() != 3 {
+						return fmt.Errorf("unsafe reverse acknowledgement at attempt %d", r.attempt.Load())
+					}
+					if err := r.checks[0](); err != nil {
+						return err
+					}
+					if err := stopRestoreServer(active.peers[0]); err != nil {
+						return err
+					}
 					r.blockAck.Store(false)
-					restarted,err:=active.launch(ctx,os.Getenv("RUST_SERVER"),"history-restarted","history")
-					if err!=nil{return err}
-					active.peers[0]=restarted
-					if err:=awaitRestore(ctx,"redelivered after History restart",func(context.Context)error{
-						if r.attempt.Load()<4{return fmt.Errorf("missing restart replay")}
+					restarted, err := active.launch(ctx, os.Getenv("RUST_SERVER"), "history-restarted", "history")
+					if err != nil {
+						return err
+					}
+					active.peers[0] = restarted
+					if err := awaitRestore(ctx, "redelivered after History restart", func(context.Context) error {
+						if r.attempt.Load() < 4 {
+							return fmt.Errorf("missing restart replay")
+						}
 						return r.checks[0]()
-					});err!=nil{return err}
+					}); err != nil {
+						return err
+					}
 				}
 			}
 			if fork != nil && i == 1 {
@@ -677,9 +693,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 							return fmt.Errorf("no persisted replication reader on shard 1")
 						}
 						cursor := reader.Scopes[0].GetRange().GetInclusiveMin().GetTaskId()
-						taskID:=standby.reverse.firstID.Load()
-						if successor=="reset-gap"{taskID=standby.reverse.resetID.Load()}
-						if standby.reverse.blockAck.Load() && cursor>taskID {return fmt.Errorf("checkpoint passed blocked task %d",taskID)}
+						taskID := standby.reverse.firstID.Load()
+						if successor == "reset-gap" {
+							taskID = standby.reverse.resetID.Load()
+						}
+						if standby.reverse.blockAck.Load() && cursor > taskID {
+							return fmt.Errorf("checkpoint passed blocked task %d", taskID)
+						}
 						fmt.Printf("reverse persisted shard=1 exclusive=%d run=%s source=%d intact=true\n", cursor, run.RunId, len(source.Events))
 						got, err := fullLocalHistory(readCtx, previous.workflow, name, run)
 						if err != nil {
@@ -687,7 +707,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 						}
 						fmt.Printf("reverse history %s run=%s events=%d want=%d equal=%v\n", name, run.RunId, len(got.Events), len(closed.Events), proto.Equal(got, closed))
 						if !proto.Equal(got, closed) {
-							if taskID>0 && cursor>taskID {return fmt.Errorf("acknowledged missing history task %d at %d",taskID,cursor)}
+							if taskID > 0 && cursor > taskID {
+								return fmt.Errorf("acknowledged missing history task %d at %d", taskID, cursor)
+							}
 							return fmt.Errorf("reverse history missing for %s", run.RunId)
 						}
 						return nil
