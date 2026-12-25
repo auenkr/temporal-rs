@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.temporal.io/api/serviceerror"
 	"os"
 	"os/exec"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
@@ -29,6 +29,17 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// Go may persist a transient start failure while the previous History owner
+// shuts down. Only a later attempt with a retry deadline may differ.
+func samePendingAction(previous, current *schedulespb.BufferedStart, owner string) bool {
+	if owner == cluster.Go && current.Attempt > previous.Attempt && current.BackoffTime != nil && current.BackoffTime.AsTime().After(previous.GetBackoffTime().AsTime()) {
+		previous = proto.Clone(previous).(*schedulespb.BufferedStart)
+		previous.Attempt = current.Attempt
+		previous.BackoffTime = current.BackoffTime
+	}
+	return proto.Equal(previous, current)
+}
 
 func SchedulerChain(original string) Scenario {
 	return schedulerScenario(original, "scheduler_chain")
@@ -123,7 +134,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						rid = current
 					}
 					if attempt < 2 {
-						if pending == nil || !proto.Equal(pending, b) || b.RunId != "" || b.HasCallback || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
+						if pending == nil || !samePendingAction(pending, b, owner) || b.RunId != "" || b.HasCallback || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
 							return fmt.Errorf("waiting for lost reply %d on pending start %v", attempt, b)
 						}
 					} else {
