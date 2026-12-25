@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,7 +41,18 @@ func startWorkerCluster(ctx context.Context, name string, offset int) (*workerCl
 	if err := c.start(ctx, offset); err != nil {
 		return c, err
 	}
-	// The shared starter puts the Worker into one process with History and Matching.
+	matching := fmt.Sprintf("127.0.0.1:%d", 7235+offset)
+	// The shared starter puts the Worker into one process with History and Matching. The process
+	// handles signals only when it has started.
+	if err := awaitRestore(ctx, name+" shared process ready", func(ctx context.Context) error {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", matching)
+		if err != nil {
+			return err
+		}
+		return conn.Close()
+	}); err != nil {
+		return c, err
+	}
 	shared := c.peers
 	c.peers = nil
 	for _, peer := range shared {
@@ -55,7 +67,7 @@ func startWorkerCluster(ctx context.Context, name string, offset int) (*workerCl
 	c.peers = append(c.peers, peer)
 	// Go servers ignore this variable.
 	c.env = append(c.env, "TEMPORAL_WORKER_NAMESPACE_REPLICATION=true")
-	c.internal, err = grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", 7235+offset), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	c.internal, err = grpc.NewClient(matching, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return c, err
 	}
