@@ -2,7 +2,10 @@
 //! describes how messages and tasks are written.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::io::Read as _;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use prost::{Message, Name};
 use serde_json::{Map, Value, json};
@@ -18,9 +21,9 @@ use temporal_persistence::manager::task::{
     NewTask, PersistedTaskQueueInfo, UserDataUpdate, VersionedUserData,
 };
 use temporal_persistence::manager::{
-    Calls, ClusterMetadataManager, ExecutionManager, ExecutionOptions, HistoryTaskQueueManager,
-    ManagerFactory, MetadataManager, NamespaceReplicationQueue, NexusEndpointManager, ShardManager,
-    TaskManager,
+    Call, Calls, ClusterMetadataManager, ExecutionManager, ExecutionOptions,
+    HistoryTaskQueueManager, Interceptor, ManagerFactory, MetadataManager,
+    NamespaceReplicationQueue, NexusEndpointManager, RetryPolicy, ShardManager, TaskManager,
 };
 use temporal_persistence::store::DataStoreFactory;
 use temporal_persistence::types::{
@@ -28,7 +31,7 @@ use temporal_persistence::types::{
     CreateWorkflowMode, DeleteReplicationTaskFromDlqRequest, DeleteTaskQueueRequest,
     GetHistoryTasksResponse, GetNamespaceRequest, GetReplicationTasksFromDlqRequest,
     GetTaskQueueRequest, GetTasksRequest, ListNexusEndpointsRequest, ListTaskQueueRequest,
-    ListTaskQueueUserDataEntriesRequest, RangeDeleteReplicationTaskFromDlqRequest,
+    ListTaskQueueUserDataEntriesRequest, NAMESPACE_REPLICATION_QUEUE_TYPE, RangeDeleteReplicationTaskFromDlqRequest,
     UpdateWorkflowMode,
 };
 use temporal_persistence::{DataBlob, PersistenceError, Result, Stored};
@@ -277,6 +280,44 @@ fn cluster_metadata(c: &VersionedClusterMetadata) -> Result<Value> {
     Ok(json!({ "ClusterMetadata": stored(&c.metadata)?, "Version": c.version }))
 }
 
+/// Lets a test do something in the middle of a merge: connects to its socket and waits until it closes
+/// the connection.
+struct Interruption {
+    /// `read`, after a page is read, or `delete`, before its applied tasks are deleted.
+    at: String,
+    socket: Mutex<Option<String>>,
+}
+
+impl Interruption {
+    fn reach(&self, point: &str) {
+        if point != self.at {
+            return;
+        }
+        let Some(socket) = self.socket.lock().unwrap().take() else {
+            return;
+        };
+        tokio::task::block_in_place(|| {
+            let mut test = UnixStream::connect(socket).expect("the socket of the test");
+            test.read_to_end(&mut Vec::new()).expect("closed");
+        });
+    }
+}
+
+impl Interceptor for Interruption {
+    fn admit(&self, call: &Call<'_>) -> Result<()> {
+        if call.operation == "DeleteUnchangedMessagesFromDLQ" {
+            self.reach("delete");
+        }
+        Ok(())
+    }
+
+    fn observe(&self, call: &Call<'_>, _: Duration, _: Option<&PersistenceError>) {
+        if call.operation == "ReadMessagesFromDLQ" {
+            self.reach("read");
+        }
+    }
+}
+
 pub struct Managers {
     shard: ShardManager,
     task: TaskManager,
@@ -289,13 +330,15 @@ pub struct Managers {
     /// Creating it writes to the database, so only the tests that need it do.
     replication: OnceCell<NamespaceReplicationQueue>,
     factory: ManagerFactory,
+    stores: Arc<dyn DataStoreFactory>,
 }
 
 impl Managers {
     pub fn new(stores: Arc<dyn DataStoreFactory>, cluster_name: &str) -> Result<Self> {
         let options = ExecutionOptions::default();
         let metrics = Handler::noop();
-        let factory = ManagerFactory::new(stores, cluster_name, Calls::default(), options, metrics);
+        let calls = Calls::default();
+        let factory = ManagerFactory::new(stores.clone(), cluster_name, calls, options, metrics);
         Ok(Self {
             shard: factory.shard_manager()?,
             task: factory.task_manager()?,
@@ -307,6 +350,7 @@ impl Managers {
             history_tasks: factory.history_task_queue_manager()?,
             replication: OnceCell::new(),
             factory,
+            stores,
         })
     }
 
@@ -885,7 +929,14 @@ impl Managers {
                 let metadata = self.metadata.clone();
                 let executor = TaskExecutor::new(a.str("ClusterName"), metadata, Handler::noop());
                 let (size, token) = (a.i32("PageSize"), a.bytes("PageToken"));
-                match merge_dlq(&executor, queue, last, size, &token).await {
+                let interruption = Interruption {
+                    at: a.string("InterruptAt"),
+                    socket: Mutex::new(Some(a.string("Socket"))),
+                };
+                let calls = Calls::new(RetryPolicy::NAMESPACE_QUEUE, Some(Arc::new(interruption)));
+                let store = self.stores.new_queue(NAMESPACE_REPLICATION_QUEUE_TYPE)?;
+                let queue = NamespaceReplicationQueue::new(store, calls, Handler::noop()).await?;
+                match merge_dlq(&executor, &queue, last, size, &token).await {
                     Ok(token) => Ok(json!({ "NextPageToken": bytes(&token) })),
                     Err(e) => Err(PersistenceError::Internal(e.message().to_owned())),
                 }

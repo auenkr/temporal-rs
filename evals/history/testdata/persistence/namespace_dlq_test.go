@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -228,14 +230,10 @@ func (f *dlqFixture) merge(by implementation, token []byte, during func()) error
 		_, err := nsreplication.NewDLQMessageHandler(f.executor, queue, f.env.logger).Merge(f.ctx, math.MaxInt64, 100, token)
 		return err
 	}
-	if during == nil && f.protection != anchor {
-		_, err := rust[replicationTaskPage](f.ctx, f.queues[inRust].(*rustReplicationQueue).m, "MergeDLQ", map[string]any{
-			"ClusterName": rustTestCluster, "LastMessageID": int64(math.MaxInt64), "PageSize": 100, "PageToken": token,
-		})
-		return err
+	if f.protection != anchor {
+		return f.rustMerge(token, "read", during)
 	}
-	// The same steps as merge_dlq, which cannot be interrupted from here. The tests of
-	// temporal-namespace-store interrupt it.
+	// What a merge that keeps the anchor could do.
 	ack, err := f.queues[inRust].GetDLQAckLevel(f.ctx)
 	if err != nil {
 		return err
@@ -259,10 +257,6 @@ func (f *dlqFixture) merge(by implementation, token []byte, during func()) error
 	if len(rows) == 0 {
 		return nil
 	}
-	if f.protection != anchor {
-		_, err = f.deleteUnchanged(rows)
-		return err
-	}
 	last := rows[len(rows)-1]
 	if _, err = f.deleteUnchanged(rows[:len(rows)-1]); err != nil || len(token) > 0 {
 		return err
@@ -273,6 +267,46 @@ func (f *dlqFixture) merge(by implementation, token []byte, during func()) error
 		return err
 	}
 	return f.queues[inRust].UpdateDLQAckLevel(f.ctx, last.ID)
+}
+
+// rustMerge runs merge_dlq in the Rust process. If `during` is set, the merge waits for it either after it
+// has read the page (`read`), or after it has applied the tasks (`delete`).
+func (f *dlqFixture) rustMerge(token []byte, at string, during func()) error {
+	args := map[string]any{
+		"ClusterName": rustTestCluster, "LastMessageID": int64(math.MaxInt64), "PageSize": 100, "PageToken": token,
+	}
+	merge := func() error {
+		_, err := rust[replicationTaskPage](f.ctx, f.queues[inRust].(*rustReplicationQueue).m, "MergeDLQ", args)
+		return err
+	}
+	if during == nil {
+		return merge()
+	}
+	dir, err := os.MkdirTemp("", "dlq")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	socket := filepath.Join(dir, "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	args["InterruptAt"], args["Socket"] = at, socket
+	merged := make(chan error, 1)
+	go func() {
+		err := merge()
+		merged <- err
+		_ = listener.Close()
+	}()
+	conn, err := listener.Accept()
+	if err != nil {
+		return fmt.Errorf("the merge was not interrupted, its error is %v", <-merged)
+	}
+	defer func() { _ = conn.Close() }()
+	during()
+	_ = conn.Close()
+	return <-merged
 }
 
 func (f *dlqFixture) deleteUnchanged(rows []*p.QueueMessage) (int64, error) {
@@ -481,6 +515,77 @@ func TestRustNamespaceDLQIDReuse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRustNamespaceDLQInterruptedMerge interrupts merge_dlq while another merge removes the same task and
+// a new one takes its ID.
+func TestRustNamespaceDLQInterruptedMerge(t *testing.T) {
+	fixture := newDLQFixture(t, unprotected)
+	both := []implementation{inGo, inRust}
+	rows := func(f *dlqFixture) []*p.QueueMessage {
+		rows, _, err := f.store.ReadMessagesFromDLQ(f.ctx, -1, math.MaxInt64, 100, nil)
+		require.NoError(f, err)
+		return rows
+	}
+	for _, at := range []string{"read", "delete"} {
+		for _, other := range both {
+			for _, writer := range both {
+				name := fmt.Sprintf("at %s/%s merges/%s writes", at, other, writer)
+				t.Run(name+"/another task", func(t *testing.T) {
+					f := fixture.reset(t)
+					f.publish(writer, "old")
+					require.NoError(t, f.rustMerge(nil, at, func() {
+						old := rows(f)
+						require.NoError(t, f.merge(other, nil, nil))
+						f.publish(writer.other(), "new")
+						require.Len(t, rows(f), 1)
+						require.Equal(t, old[0].ID, rows(f)[0].ID)
+					}))
+					require.Equal(t, applied, f.state("old"))
+					want := visible
+					if other == inGo {
+						want = hidden
+					}
+					require.Equal(t, want, f.state("new"))
+				})
+
+				// The source delivers at least once, so the same bytes can come again. Nothing tells the
+				// two rows apart, and the second is deleted too.
+				identical := func(t *testing.T, change func(f *dlqFixture, id string)) *dlqFixture {
+					f := fixture.reset(t)
+					id := uuid.NewString()
+					f.published["task"] = id
+					task := f.task("task", id)
+					require.NoError(t, f.queues[writer].PublishToDLQ(f.ctx, task))
+					require.NoError(t, f.rustMerge(nil, at, func() {
+						old := rows(f)
+						require.NoError(t, f.merge(other, nil, nil))
+						require.Empty(t, rows(f))
+						change(f, id)
+						require.NoError(t, f.queues[writer.other()].PublishToDLQ(f.ctx, task))
+						require.Equal(t, old, rows(f))
+					}))
+					require.Empty(t, rows(f))
+					return f
+				}
+				t.Run(name+"/the same task", func(t *testing.T) {
+					f := identical(t, func(*dlqFixture, string) {})
+					require.Equal(t, applied, f.state("task"))
+				})
+				// The known limitation: the repeated task would have created the namespace again.
+				t.Run(name+"/the same task after its namespace was deleted", func(t *testing.T) {
+					f := identical(t, func(f *dlqFixture, id string) {
+						require.NoError(f, f.namespaces.DeleteNamespace(f.ctx, &p.DeleteNamespaceRequest{ID: id}))
+					})
+					want := applied
+					if at == "delete" {
+						want = lost
+					}
+					require.Equal(t, want, f.state("task"))
+				})
+			}
+		}
 	}
 }
 

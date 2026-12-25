@@ -246,6 +246,7 @@ impl NamespaceReplicationQueue {
     }
 
     /// Deletes tasks unless another one has taken their ID since they were read. Returns how many.
+    /// A repeated task with the same content cannot be told apart, so it is deleted too.
     pub async fn delete_dead_letters(&self, letters: &[DeadLetter]) -> Result<i64> {
         let rows: Vec<_> = letters.iter().map(|letter| letter.row.clone()).collect();
         self.calls
