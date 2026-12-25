@@ -259,6 +259,12 @@ impl WorkflowApi {
                         "replication backfill or partial batch overlap",
                     ));
                 }
+                if let Some(base) = state.execution_info().base_execution_info.as_ref()
+                    && next - 2 == base.lowest_common_ancestor_event_id
+                    && state.has_started_workflow_task()
+                {
+                    reset::validate_failure(base, &key, &batches[0][0])?;
+                }
                 Write::Update(UpdateWorkflowMode::UpdateCurrent)
             }
             Ok(Start::FlushBeforeUse) => {

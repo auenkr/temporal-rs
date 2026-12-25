@@ -1329,8 +1329,13 @@ both Go-to-Rust directions, Rust-to-Go and Rust-to-Rust. The expanded probe
 also forks before workflow task start and checks that a later signal survives
 two duplicate deliveries of the initial reset suffix.
 
+In 51706528073 both Go-to-Rust receivers stopped before acknowledging a
+synthetic task start. Go may send it in its own node. Validate the start,
+persist it, then check the failure against the stored base before accepting
+the next batch. The same checks apply when both arrive together.
+
 Limits include an absent or non-current base, a close that has not arrived,
-missing ancestor backfill, competing reset branches, split synthetic starts,
+missing ancestor backfill, competing reset branches,
 a bundled successor on the first reset batch, and state-based replication.
 These paths must fail before acknowledgement. The fixture uses Go service
 RPCs in the existing interoperability harness and adds no Rust SDK clients.
