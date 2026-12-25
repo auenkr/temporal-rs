@@ -144,7 +144,9 @@ func verifyInvoker(ctx context.Context, ns, id string, want *schedulerpb.Invoker
 	if !proto.Equal(got, want) {
 		return fmt.Errorf("invoker changed across ownership: got %v want %v", got, want)
 	}
-    if len(got.BufferedStarts)==0{return nil}
+	if len(got.BufferedStarts) == 0 {
+		return nil
+	}
 	fmt.Printf("retained invoker request %s with original run and completion\n", got.BufferedStarts[0].RequestId)
 	return nil
 }

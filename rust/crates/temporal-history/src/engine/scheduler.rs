@@ -6,7 +6,9 @@ use temporal_persistence::{
     PersistenceError,
     types::{CreateWorkflowMode, WorkflowKeyRequest},
 };
-use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{CreateSentinelRequest,SchedulerMigrationState};
+use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
+    CreateSentinelRequest, SchedulerMigrationState,
+};
 
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
@@ -104,9 +106,17 @@ impl WorkflowApi {
             shard.now(),
         );
         match op {
-            Operation::Reserve(req)=>state.reserve_schedule(req,&request_id,&shard.services().metrics)?,
-            Operation::Migrate(input)=>state.migrate_paused_schedule(input,&shard.services().metrics)?,
-            Operation::Describe=>return Err(Error::not_found(format!("scheduler not found for ID: {id}"))),
+            Operation::Reserve(req) => {
+                state.reserve_schedule(req, &request_id, &shard.services().metrics)?
+            }
+            Operation::Migrate(input) => {
+                state.migrate_paused_schedule(input, &shard.services().metrics)?
+            }
+            Operation::Describe => {
+                return Err(Error::not_found(format!(
+                    "scheduler not found for ID: {id}"
+                )));
+            }
         }
         let mut lease = self
             .cache

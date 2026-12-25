@@ -52,16 +52,22 @@ impl SchedulerService for HistoryHandler {
         let migration = req
             .state
             .as_ref()
-            .ok_or_else(||Status::invalid_argument("missing scheduler state"))?;
-        let state=migration.scheduler_state.as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing scheduler state"))?;
+        let state = migration
+            .scheduler_state
+            .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing scheduler state"))?;
         if req.namespace_id != state.namespace_id {
             return Err(Status::invalid_argument(
                 "migration namespace ID does not match execution namespace ID",
             ));
         }
-        self.scheduler_reservation(&req.namespace_id, &state.schedule_id, Operation::Migrate(migration))
-            .await?;
+        self.scheduler_reservation(
+            &req.namespace_id,
+            &state.schedule_id,
+            Operation::Migrate(migration),
+        )
+        .await?;
         Ok(Response::new(CreateFromMigrationStateResponse {}))
     }
 

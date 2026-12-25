@@ -164,18 +164,40 @@ impl MutableState {
     }
 }
 
-impl MutableState{
-    pub(crate) fn migrate_paused_schedule(&mut self,input:&temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::SchedulerMigrationState,metrics:&Handler)->Result<()>{
-        if !scheduler::can_migrate(input){return Err(Error::NotPorted("scheduler migration requires a paused schedule without pending work"));}
-        let mut state=input.scheduler_state.clone().ok_or_else(||Error::invalid_argument("missing scheduler state"))?;
-        let key=self.workflow_key();
-        if state.namespace_id!=key.namespace_id || state.schedule_id!=key.workflow_id{
-            return Err(Error::invalid_argument("migration state does not match execution"));
+impl MutableState {
+    pub(crate) fn migrate_paused_schedule(
+        &mut self,
+        input:&temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
+        metrics: &Handler,
+    ) -> Result<()> {
+        if !scheduler::can_migrate(input) {
+            return Err(Error::NotPorted(
+                "scheduler migration requires a paused schedule without pending work",
+            ));
         }
-        state.namespace=self.namespace().name().to_owned();
-        let mut backend=Backend{state:self,metrics,tasks:Vec::new()};
-        let mut tree=Tree::create::<scheduler::Scheduler>(registry()?,&backend,state)?;
-        tree.update(&mut backend,&ComponentRef::default(),Intent::Progress,|ctx,root|scheduler::initialize_migration(ctx,root,input))?;
-        Self::commit_tree(tree,&mut backend)
+        let mut state = input
+            .scheduler_state
+            .clone()
+            .ok_or_else(|| Error::invalid_argument("missing scheduler state"))?;
+        let key = self.workflow_key();
+        if state.namespace_id != key.namespace_id || state.schedule_id != key.workflow_id {
+            return Err(Error::invalid_argument(
+                "migration state does not match execution",
+            ));
+        }
+        state.namespace = self.namespace().name().to_owned();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::create::<scheduler::Scheduler>(registry()?, &backend, state)?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::initialize_migration(ctx, root, input),
+        )?;
+        Self::commit_tree(tree, &mut backend)
     }
 }
