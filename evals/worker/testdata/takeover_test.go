@@ -722,6 +722,40 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return handle.Get(ctx, out)
 		}
+		rawFailure := func(id, operation, updateID string, args any, kind, message string) *commonpb.Payloads {
+			t.Helper()
+			// Inspect the actual reply before SDK failure decoding can normalize it.
+			input, err := sdk.PreferProtoDataConverter.ToPayloads(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := cli.WorkflowService().UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
+				Namespace:         env.Namespace,
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: current(id)},
+				WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+				Request: &updatepb.Request{
+					Meta:  &updatepb.Meta{UpdateId: updateID, Identity: "deployment-eval"},
+					Input: &updatepb.Input{Name: operation, Args: input},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			failure := response.GetOutcome().GetFailure()
+			info := failure.GetApplicationFailureInfo()
+			if info.GetType() != kind || failure.GetMessage() != message || info.GetNonRetryable() {
+				t.Fatalf("%s unexpected rejection: %v", updateID, failure)
+			}
+			return info.GetDetails()
+		}
+		checkToken := func(operation, label string, args any, token []byte, message string) {
+			t.Helper()
+			actual := rawFailure(parent, operation, label, args, "errNoChange", message)
+			expected, err := converter.GetDefaultDataConverter().ToPayloads(token)
+			if err != nil || !proto.Equal(actual, expected) || !bytes.Equal(deployment().ConflictToken, token) {
+				t.Fatalf("%s token details: got %v, want %v, %v", label, actual, expected, err)
+			}
+		}
 		checkLimit := func(owner string, count int) {
 			t.Helper()
 			before := describe()
@@ -741,30 +775,13 @@ func TestScheduleTakeover(t *testing.T) {
 			if err := failure.Details(&details); err != nil || !proto.Equal(details.TaskQueueFamilySummary, workerdeployment.FamilySummaryForEval(before)) {
 				t.Fatalf("%s family summary mismatch: %v, %v", owner, &details, err)
 			}
-			// Inspect the actual reply before SDK failure decoding can normalize it.
-			input, err := sdk.PreferProtoDataConverter.ToPayloads(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			response, err := cli.WorkflowService().UpdateWorkflowExecution(ctx, &workflowservice.UpdateWorkflowExecutionRequest{
-				Namespace:         env.Namespace,
-				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: version, RunId: current(version)},
-				WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
-				Request: &updatepb.Request{
-					Meta:  &updatepb.Meta{UpdateId: fmt.Sprintf("limit-%s-%d", owner, count), Identity: "limit-eval"},
-					Input: &updatepb.Input{Name: workerdeployment.RegisterWorkerInDeploymentVersion, Args: input},
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			actual := rawFailure(version, workerdeployment.RegisterWorkerInDeploymentVersion, fmt.Sprintf("limit-%s-%d", owner, count), args, "errMaxTaskQueuesInVersion", want)
 			expected, err := converter.GetDefaultDataConverter().ToPayloads(&deploymentspb.MaxTaskQueuesInVersionFailureDetails{
 				TaskQueueFamilySummary: workerdeployment.FamilySummaryForEval(before),
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			actual := response.GetOutcome().GetFailure().GetApplicationFailureInfo().GetDetails()
 			// Go protojson can add spaces after commas based on the test binary.
 			// Keep Go's exact output for Go. For Rust compact only the oracle,
 			// never the reply. This preserves field order and integer spelling.
@@ -855,11 +872,16 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			reject(workerdeployment.SetRampingVersion, &deploymentspb.SetRampingVersionArgs{Version: key, Percentage: 25, Identity: "other"}, "ManagerIdentity")
 			reject(workerdeployment.SetRampingVersion, &deploymentspb.SetRampingVersionArgs{Version: key, Percentage: 25, Identity: "operator", ConflictToken: before.ConflictToken}, "conflict token mismatch")
+			checkManager := func(owner string) {
+				t.Helper()
+				checkToken(workerdeployment.SetManagerIdentity, "manager-"+owner, &deploymentspb.SetManagerIdentityArgs{Identity: "operator", ManagerIdentity: "operator"}, deployment().ConflictToken, "no change")
+			}
 			token := manager.ConflictToken
 			for i, percent := range []float32{25, 50} {
 				if i == 1 {
 					next(startGo)
 				}
+				checkManager([]string{"Rust", "Go"}[i])
 				var response deploymentspb.SetRampingVersionResponse
 				args := &deploymentspb.SetRampingVersionArgs{Identity: "operator", Version: key, Percentage: percent, ConflictToken: token}
 				if err := update(parent, workerdeployment.SetRampingVersion, args, &response); err != nil {
@@ -874,6 +896,7 @@ func TestScheduleTakeover(t *testing.T) {
 					t.Fatalf("ramp %v", got)
 				}
 				reject(workerdeployment.SetRampingVersion, args, "no change")
+				checkToken(workerdeployment.SetRampingVersion, fmt.Sprintf("ramp-%d", i), args, token, "version already ramping, no change")
 			}
 			next(rust)
 			var promoted deploymentspb.SetCurrentVersionResponse
@@ -884,8 +907,14 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatalf("promotion %v", &promoted)
 			}
 			wait(3, enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT)
+			checkCurrent := func(owner string) {
+				t.Helper()
+				checkToken(workerdeployment.SetCurrentVersion, "current-"+owner, &deploymentspb.SetCurrentVersionArgs{Identity: "operator", Version: key}, promoted.ConflictToken, "no change")
+			}
+			checkCurrent("Rust")
 			reject(workerdeployment.SetRampingVersion, &deploymentspb.SetRampingVersionArgs{Version: key, Percentage: 10, Identity: "operator"}, "already current")
 			next(startGo)
+			checkCurrent("Go")
 			final := deployment()
 			if !bytes.Equal(final.ConflictToken, promoted.ConflictToken) || final.RoutingConfig.CurrentVersion != key || final.RoutingConfig.RampingVersion != "" || describe().Status != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT {
 				t.Fatalf("Go takeover %v", final)
@@ -1166,12 +1195,32 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatalf("missing ramp: %v", &routed)
 			}
 			checkRouting(enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING, 25)
+			checkSync := func(owner string) {
+				t.Helper()
+				before := describe()
+				args := &deploymentspb.SyncVersionStateUpdateArgs{RoutingUpdateTime: ramp, RampingSinceTime: ramp, RampPercentage: 25}
+				actual := rawFailure(version, workerdeployment.SyncVersionState, "sync-"+owner, args, "errNoChange", "no change")
+				want := &deploymentspb.SyncVersionStateResponse{VersionState: before}
+				dc := converter.GetDefaultDataConverter()
+				expected, err := dc.ToPayloads(want)
+				if err != nil || len(actual.GetPayloads()) != 1 {
+					t.Fatalf("%s malformed sync details: %v, %v", owner, actual, err)
+				}
+				// Compare metadata exactly and decode the entire state independently of JSON map order.
+				expected.Payloads[0].Data = actual.Payloads[0].Data
+				var got deploymentspb.SyncVersionStateResponse
+				if err := dc.FromPayloads(actual, &got); err != nil || !proto.Equal(actual, expected) || !proto.Equal(&got, want) || !proto.Equal(before, describe()) {
+					t.Fatalf("%s sync rejection: got %v, want %v, %v", owner, actual, want, err)
+				}
+			}
+			checkSync("Rust")
 			next(startGo)
 			if got := describe(); got.RampPercentage != 25 || !proto.Equal(got.FirstActivationTime, ramp) || got.LastModifierIdentity != "rust" ||
 				!proto.Equal(got.Metadata, meta.Metadata) {
 				t.Fatalf("Go lost Rust ramp or metadata: %v", got)
 			}
 			checkLimit("Go", 1)
+			checkSync("Go")
 			promoted := timestamppb.Now()
 			if err := update(version, workerdeployment.SyncVersionState, &deploymentspb.SyncVersionStateUpdateArgs{
 				RoutingUpdateTime: promoted, CurrentSinceTime: promoted,

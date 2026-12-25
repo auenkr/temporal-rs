@@ -1,33 +1,21 @@
 //! Failure details consumed by the Go deployment client's queue-family cache.
 use murmur3::murmur3_x64_128_of_slice;
-use temporal_common::payload::{ENCODING, encoding};
-use temporal_persistence::serialization::json;
 use temporal_proto::temporal::server::api::deployment::v1::{
     MaxTaskQueuesInVersionFailureDetails, TaskQueueFamilySummary, VersionLocalState,
 };
 
-use super::{Error, value};
+use super::{Error, failure_details};
 
 pub(super) fn limit_error(state: &VersionLocalState, limit: i32) -> Error {
-    // Go uses the SDK default failure converter even when workflow inputs
-    // use PreferProtoDataConverter. Its failure details are protobuf JSON.
     let details = MaxTaskQueuesInVersionFailureDetails {
         task_queue_family_summary: Some(summary(state)),
     };
-    let mut payload = value::message(&details);
-    payload.data = match json::encode(&details) {
-        Ok(data) => data.into(),
-        Err(err) => return Error::application(err.to_string(), "Internal", false),
-    };
-    payload
-        .metadata
-        .insert(ENCODING.to_owned(), encoding::PROTO_JSON.into());
-    Error::application(
+    let error = Error::application(
         format!("maximum number of task queues ({limit}) have been registered in deployment"),
         "errMaxTaskQueuesInVersion",
         false,
-    )
-    .with_details(value::single(payload))
+    );
+    failure_details(error, &details)
 }
 
 fn summary(state: &VersionLocalState) -> TaskQueueFamilySummary {

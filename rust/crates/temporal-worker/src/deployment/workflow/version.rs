@@ -3,6 +3,8 @@ pub(super) mod compute;
 mod family;
 mod lifecycle;
 mod routing;
+use temporal_common::payload::{ENCODING, encoding};
+use temporal_persistence::serialization::json;
 use temporal_proto::temporal::{
     api::enums::v1::{VersionDrainageStatus, WorkerDeploymentVersionStatus as Status},
     server::api::deployment::v1::{
@@ -54,18 +56,30 @@ fn check_history(ctx: &Context) -> Result<(), Error> {
     Ok(())
 }
 
+fn failure_details<T: prost::Name>(error: Error, details: &T) -> Error {
+    // Go uses the SDK default failure converter even when workflow inputs
+    // use PreferProtoDataConverter. Its failure details are protobuf JSON.
+    let mut payload = value::message(details);
+    payload.data = match json::encode(details) {
+        Ok(data) => data.into(),
+        Err(err) => return Error::application(err.to_string(), "Internal", false),
+    };
+    payload
+        .metadata
+        .insert(ENCODING.to_owned(), encoding::PROTO_JSON.into());
+    error.with_details(value::single(payload))
+}
+
 #[allow(deprecated)]
 fn validate(data: &VersionLocalState, args: &SyncVersionStateUpdateArgs) -> Result<(), Error> {
     if args.routing_update_time.unwrap_or_default() == data.routing_update_time.unwrap_or_default()
     {
-        return Err(
-            Error::application("no change", "errNoChange", false).with_details(encode(
-                &SyncVersionStateResponse {
-                    version_state: Some(data.clone()),
-                    ..Default::default()
-                },
-            )),
-        );
+        let details = SyncVersionStateResponse {
+            version_state: Some(data.clone()),
+            ..Default::default()
+        };
+        let error = Error::application("no change", "errNoChange", false);
+        return Err(failure_details(error, &details));
     }
     if let Some(config) = args.routing_config.as_ref() {
         return routing::target(data, config).map(|_| ());
