@@ -3,10 +3,11 @@
 //!
 //! The parts of Go's executor for repairs by an operator and for the CHASM transport are not ported.
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use prost_types::Timestamp;
 use temporal_common::error::ServiceError;
+use temporal_common::go::Duration;
 use temporal_common::metrics::tags::{self, Tag};
 use temporal_common::metrics::{CounterDef, Handler, TimerDef, defs};
 use temporal_persistence::manager::metadata::Namespace;
@@ -70,13 +71,14 @@ impl Delivery {
     }
 }
 
-/// The time since a valid timestamp, and zero for one in the future.
+/// The time since a valid timestamp up to the longest duration, and zero for one in the future.
 fn elapsed(time: &Timestamp) -> Option<Duration> {
     // The years 1 to 9999.
     let valid = (-62_135_596_800..=253_402_300_799).contains(&time.seconds)
         && (0..1_000_000_000).contains(&time.nanos);
     let time = valid.then(|| SystemTime::try_from(*time).ok())??;
-    Some(SystemTime::now().duration_since(time).unwrap_or_default())
+    let elapsed = SystemTime::now().duration_since(time).unwrap_or_default();
+    Some(i64::try_from(elapsed.as_nanos()).map_or(Duration::MAX, Duration::from_nanos))
 }
 
 fn collision() -> ServiceError {

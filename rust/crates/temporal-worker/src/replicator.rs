@@ -369,9 +369,10 @@ impl Processor {
                 other.go_name()
             ))),
         };
+        let elapsed = go::Duration::from_nanos(start.elapsed().as_nanos() as i64);
         defs::REPLICATOR_LATENCY
             .with(&self.metrics)
-            .record_with(start.elapsed(), &tags);
+            .record_with(elapsed, &tags);
         result
     }
 
