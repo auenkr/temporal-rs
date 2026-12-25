@@ -49,7 +49,10 @@ impl SchedulerService for HistoryHandler {
         request: Request<CreateFromMigrationStateRequest>,
     ) -> Result<Response<CreateFromMigrationStateResponse>, Status> {
         #[cfg(feature = "eval-scheduler-chain")]
-        let import = request.metadata().get("x-evals-scheduler-run").map(|v| v.to_str().unwrap_or_default().to_owned());
+        let import = request
+            .metadata()
+            .get("x-evals-scheduler-run")
+            .map(|v| v.to_str().unwrap_or_default().to_owned());
         let req = request.into_inner();
         let migration = req
             .state
@@ -70,12 +73,8 @@ impl SchedulerService for HistoryHandler {
             Some(run) => Operation::Import(run, migration),
             None => op,
         };
-        self.scheduler_reservation(
-            &req.namespace_id,
-            &state.schedule_id,
-            op,
-        )
-        .await?;
+        self.scheduler_reservation(&req.namespace_id, &state.schedule_id, op)
+            .await?;
         Ok(Response::new(CreateFromMigrationStateResponse {}))
     }
 

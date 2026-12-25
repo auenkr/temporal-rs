@@ -230,13 +230,25 @@ mod tests {
 
 /// Import a single isolated dispatcher acknowledgement into its paused root.
 #[cfg(feature = "eval-scheduler-chain")]
-pub fn import_start(ctx: &mut MutableContext<'_>, root: Handle<Scheduler>, result: &BufferedStart) -> Result<bool, ServiceError> {
+pub fn import_start(
+    ctx: &mut MutableContext<'_>,
+    root: Handle<Scheduler>,
+    result: &BufferedStart,
+) -> Result<bool, ServiceError> {
     let s = ctx.data(root)?;
     let invalid = || ServiceError::failed_precondition("invalid isolated scheduler start");
-    if !s.namespace.starts_with("evals-") || !s.schedule_id.starts_with("chain-")
-        || !result.workflow_id.starts_with(&format!("{}-target-", s.schedule_id))
-        || !result.request_id.starts_with("sched-auto-") || !result.has_callback || result.completed.is_some()
-        || result.manual || result.attempt != 1 || result.overlap_policy != ScheduleOverlapPolicy::Skip as i32 {
+    if !s.namespace.starts_with("evals-")
+        || !s.schedule_id.starts_with("chain-")
+        || !result
+            .workflow_id
+            .starts_with(&format!("{}-target-", s.schedule_id))
+        || !result.request_id.starts_with("sched-auto-")
+        || !result.has_callback
+        || result.completed.is_some()
+        || result.manual
+        || result.attempt != 1
+        || result.overlap_policy != ScheduleOverlapPolicy::Skip as i32
+    {
         return Err(invalid());
     }
     let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;

@@ -67,8 +67,10 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	var first *workflowservice.StartWorkflowExecutionRequest
 	var rid string
 	lastOwner := cluster.Go
-    if acknowledged != nil { lastOwner = original }
-    for phase, owner := range []string{original, original, lastOwner} {
+	if acknowledged != nil {
+		lastOwner = original
+	}
+	for phase, owner := range []string{original, original, lastOwner} {
 		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
 			target := id + "-target-" + at.Format(time.RFC3339)
 			// Frontend can still have a disconnected History channel after
@@ -213,7 +215,9 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if err != nil || strings.TrimSpace(string(out)) != "1" {
 		return fmt.Errorf("target executions %s %v", out, err)
 	}
-	if acknowledged != nil { *acknowledged = starts[0] }
-    fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
+	if acknowledged != nil {
+		*acknowledged = starts[0]
+	}
+	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
 	return nil
 }

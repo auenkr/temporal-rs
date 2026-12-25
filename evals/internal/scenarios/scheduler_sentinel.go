@@ -75,10 +75,10 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if name == "scheduler_chain" {
-            id := "chain-" + real
-            return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original == cluster.Rust)
-        }
-        if name == "scheduler_delivery" {
+			id := "chain-" + real
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original == cluster.Rust)
+		}
+		if name == "scheduler_delivery" {
 			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real), false)
 		}
 		if name == "scheduler_active" {

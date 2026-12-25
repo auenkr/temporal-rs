@@ -42,14 +42,29 @@ impl WorkflowApi {
         }
         #[cfg(feature = "eval-scheduler-chain")]
         if let Operation::Import(run, input) = op {
-            if run.is_empty() || !ns.name().starts_with("evals-") {return Err(Error::invalid_argument("isolated scheduler run required"));}
+            if run.is_empty() || !ns.name().starts_with("evals-") {
+                return Err(Error::invalid_argument("isolated scheduler run required"));
+            }
             let key = WorkflowKey::new(namespace, id, run);
             let mut lease = self.any_run(&shard, &key, archetype()).await?;
             let state = lease.state().expect("loaded scheduler");
             super::child::require_active(state, shard.as_ref())?;
-            if !state.is_running() || state.scheduler_sentinel()? {return Err(Error::not_found("scheduler not found"));}
-            if !state.import_scheduler_start(input, &shard.services().metrics)? {return lease.release();}
-            return lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release();
+            if !state.is_running() || state.scheduler_sentinel()? {
+                return Err(Error::not_found("scheduler not found"));
+            }
+            if !state.import_scheduler_start(input, &shard.services().metrics)? {
+                return lease.release();
+            }
+            return lease
+                .persist(
+                    shard.as_ref(),
+                    Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                    TransactionPolicy::Active,
+                    None,
+                    WriteEffects::default(),
+                )
+                .await?
+                .release();
         }
         let pointer = self
             .cache
