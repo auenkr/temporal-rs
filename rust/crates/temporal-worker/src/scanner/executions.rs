@@ -11,14 +11,22 @@ pub fn validate(
     retention_with_buffer: impl FnOnce(&str) -> Result<TimeDelta, &'static str>,
 ) -> Result<Vec<&'static str>, &'static str> {
     let info = &state.execution_info;
-    let current = info.version_histories.as_ref().and_then(|v| {
-        v.histories.get(usize::try_from(v.current_version_history_index).ok()?)
-    }).ok_or("invalid version history")?;
+    let current = info
+        .version_histories
+        .as_ref()
+        .and_then(|v| {
+            v.histories
+                .get(usize::try_from(v.current_version_history_index).ok()?)
+        })
+        .ok_or("invalid version history")?;
     let Some(last) = current.items.last() else {
         return Ok(vec![]); // CHASM has no workflow event IDs.
     };
     if state.execution_state.state() == WorkflowExecutionState::Completed {
-        let updated = info.last_update_time.as_ref().ok_or("missing last update")?;
+        let updated = info
+            .last_update_time
+            .as_ref()
+            .ok_or("missing last update")?;
         let age = now - from_proto_timestamp(Some(updated));
         let limit = retention_with_buffer(&info.namespace_id)?;
         if age > TimeDelta::zero() && age > limit {
