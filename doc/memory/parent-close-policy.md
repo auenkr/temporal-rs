@@ -118,3 +118,18 @@ destination refused the first connection, both processors succeeded on attempt
 two, and the recorded child outcomes were terminated, canceled and completed.
 All four standby probes returned NamespaceNotActive for a never-started run.
 The comparison includes the M6 HistoryV2 base `75ab82f6`.
+
+## Integration with Worker recovery
+
+The integration commit `d4d72fc2eefc9ab76b87ca1faace4f54a3f0f26b` combines the
+live comparison and its notes with `bff3031e`. Three Actions runs passed on that
+same commit.
+
+- [Worker compatibility](https://github.com/auenkr/temporal-rs/actions/runs/51725581826)
+  passed the processor handoffs and the deployment-version and deployment-controller
+  takeover reads. Those reads had reported RST_STREAM CANCEL on the earlier base.
+- [Live two-cluster comparison](https://github.com/auenkr/temporal-rs/actions/runs/51725581697)
+  passed all four History pairings. All eight source trials recovered on attempt
+  two and verified the destination signal and all three child outcomes.
+- [CI](https://github.com/auenkr/temporal-rs/actions/runs/51725581880) passed both
+  the check job and the standard eight-way service matrix.
