@@ -20,6 +20,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      history_store_only:
+        description: Only exercise persisted History branches with live mutable-state checks
+        type: boolean
+        default: false
       history_only:
         description: Only compare History scanner workflow and activity handoffs
         type: boolean
@@ -64,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -143,6 +147,16 @@ jobs:
           else
             ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           fi
+      - name: Install separate history inventory schema
+        if: matrix.scenario == 'history-store'
+        working-directory: go
+        run: |
+          db=temporal_history_inventory_eval
+          schema=postgresql/v12
+          if [[ "$SQL_PLUGIN" == mysql8 ]]; then schema=mysql/v8; fi
+          "$SQL_TOOL" --db "$db" create
+          "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+          "$SQL_TOOL" --db "$db" update-schema -d "$PWD/schema/$schema/temporal/versioned"
       - name: Compare Go and Rust workers
         working-directory: evals
         env:
@@ -151,7 +165,8 @@ jobs:
         run: |
           set -o pipefail
           scanner="$GITHUB_WORKSPACE/go/service/worker/scanner"
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/scanner_store_test.go" "$PWD/worker/testdata/scanner_store_test.go" \
             "$PWD/cmd/evals/scanner_test.go" "$PWD/worker/testdata/scanner_test.go" \
             "$scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$scanner/taskqueue/eval_scavenger.go" "$PWD/worker/testdata/scanner_taskqueue.go" > "$RUNNER_TEMP/scanner.json"

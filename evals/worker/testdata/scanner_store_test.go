@@ -1,0 +1,191 @@
+// Overlaid into cmd/evals. The inventory has its own schema, never the server's.
+package main
+
+import (
+ "context"
+ dbsql "database/sql"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "net"
+ "os"
+ "os/exec"
+ "reflect"
+ "strings"
+ "sync"
+ "testing"
+ "time"
+
+ "github.com/google/uuid"
+ "go.temporal.io/api/workflowservice/v1"
+ enumspb "go.temporal.io/api/enums/v1"
+ "go.temporal.io/sdk/activity"
+ "go.temporal.io/sdk/client"
+ "go.temporal.io/sdk/worker"
+ "go.temporal.io/server/api/historyservice/v1"
+ pb "go.temporal.io/server/api/persistence/v1"
+ "go.temporal.io/server/common"
+ "go.temporal.io/server/common/config"
+ "go.temporal.io/server/common/log"
+ "go.temporal.io/server/common/metrics"
+ "go.temporal.io/server/common/persistence"
+ "go.temporal.io/server/common/persistence/serialization"
+ "go.temporal.io/server/common/persistence/sql"
+ "go.temporal.io/server/common/resolver"
+ "go.temporal.io/server/common/serviceerror"
+ "go.temporal.io/server/service/worker/scanner"
+ scannerhistory "go.temporal.io/server/service/worker/scanner/history"
+ "google.golang.org/grpc"
+ "google.golang.org/grpc/credentials/insecure"
+ "google.golang.org/grpc/status"
+ "google.golang.org/protobuf/proto"
+ "google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func scanStore(ctx context.Context,t *testing.T,cli client.Client,ns,side string,resume bool,cmd *exec.Cmd){
+ const inventory="temporal_history_inventory_eval"
+ const queue="temporal-sys-history-scanner-taskqueue-0"
+ if os.Getenv("DBNAME")!="temporal_scanner_eval" || os.Getenv("SQL_HOST")!="127.0.0.1" || !strings.HasPrefix(ns,"evals-") || os.Getenv("SCENARIO")!="history-store"{t.Fatal("disposable scanner cluster required")}
+ must:=func(err error){t.Helper();if err!=nil{t.Fatal(err)}}
+ address:=net.JoinHostPort("127.0.0.1",os.Getenv("SQL_PORT"))
+ user,password:=os.Getenv("SQL_USER"),os.Getenv("SQL_PASSWORD")
+ plugin:=os.Getenv("SQL_PLUGIN")
+ driver,dsn:="pgx",fmt.Sprintf("postgres://%s:%s@%s/%s",user,password,address,inventory)
+ current:="SELECT current_database()"
+ if plugin=="mysql8" {driver,dsn="mysql",fmt.Sprintf("%s:%s@tcp(%s)/%s",user,password,address,inventory);current="SELECT DATABASE()"}
+ db,err:=dbsql.Open(driver,dsn);must(err);defer db.Close()
+ var name string
+ must(db.QueryRowContext(ctx,current).Scan(&name))
+ if name!=inventory {t.Fatal("unexpected inventory database",name)}
+ factory:=sql.NewFactory(config.SQL{PluginName:plugin,DatabaseName:inventory,User:user,Password:password,ConnectAddr:address,ConnectProtocol:"tcp",MaxConns:10,MaxIdleConns:10},resolver.NewNoopResolver(),"active",log.NewNoopLogger(),metrics.NoopMetricsHandler,serialization.NewSerializer())
+ defer factory.Close()
+ store,err:=factory.NewExecutionStore();must(err)
+ manager:=persistence.NewExecutionManager(store,serialization.NewSerializer(),nil,log.NewNoopLogger(),func()int{return 4<<20},func()bool{return false})
+ defer manager.Close()
+ conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()),grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req,resp any,cc *grpc.ClientConn,next grpc.UnaryInvoker,opts ...grpc.CallOption)error{
+   if err:=next(ctx,method,req,resp,cc,opts...);err!=nil{return serviceerror.FromStatus(status.Convert(err))};return nil
+ }));must(err);defer conn.Close()
+ history:=historyservice.NewHistoryServiceClient(conn)
+ desc,err:=cli.WorkflowService().DescribeNamespace(ctx,&workflowservice.DescribeNamespaceRequest{Namespace:ns});must(err)
+ nsid:=desc.NamespaceInfo.Id
+ start:=func(id string)client.WorkflowRun{
+   r,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:"eval-unpolled"},"fixture");must(err);return r
+ }
+ live,closed:=start("live"),start("closed")
+ must(cli.TerminateWorkflow(ctx,closed.GetID(),closed.GetRunID(),"fixture"))
+ bind:=func(q string)string{
+   if plugin=="mysql8" {return q}
+   for i:=1;strings.Contains(q,"?");i++{q=strings.Replace(q,"?",fmt.Sprintf("$%d",i),1)}
+   return q
+ }
+ // The dedicated schema must be empty before seeding each trial.
+ tables:=[]string{"history_node","history_tree"}
+ for _,table:=range tables{
+   var n int;must(db.QueryRowContext(ctx,"SELECT count(*) FROM "+table).Scan(&n));if n!=0 {t.Fatalf("%s has %d unexpected records",table,n)}
+ }
+ tx,err:=db.BeginTx(ctx,nil);must(err);defer tx.Rollback()
+ want:=map[uuid.UUID]string{}
+ seed:=func(index int,label,info string,shard int32,age time.Duration,keep bool){
+   tree:=uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d",index))
+   branch:=uuid.New()
+   data,err:=proto.Marshal(&pb.HistoryTreeInfo{BranchInfo:&pb.HistoryBranch{TreeId:tree.String(),BranchId:branch.String()},ForkTime:timestamppb.New(time.Now().Add(-age)),Info:info});must(err)
+   _,err=tx.ExecContext(ctx,bind("INSERT INTO history_tree (shard_id,tree_id,branch_id,data,data_encoding) VALUES (?,?,?,?,'Proto3')"),shard,tree[:],branch[:],data);must(err)
+   _,err=tx.ExecContext(ctx,bind("INSERT INTO history_node (shard_id,tree_id,branch_id,node_id,txn_id,data,data_encoding) VALUES (?,?,?,1,-1,?,'Proto3')"),shard,tree[:],branch[:],[]byte{1});must(err)
+   if keep {want[branch]=label}
+ }
+ for i:=1;i<=100;i++ {seed(i,"first-page","young",1,time.Hour,true)}
+ old:=72*time.Hour
+ for i,r:=range []client.WorkflowRun{live,closed}{
+   seed(101+i,r.GetID(),nsid+":"+r.GetID()+":"+r.GetRunID(),common.WorkflowIDToHistoryShard(nsid,r.GetID(),4),old,true)
+ }
+ for i:=0;i<2;i++{
+   id:=fmt.Sprintf("orphan:%d",i)
+   for common.WorkflowIDToHistoryShard(nsid,id,4)!=int32(i+2){id+="x"}
+   seed(103+i,id,nsid+":"+id+":"+uuid.NewString(),int32(i+2),old,false)
+ }
+ seed(105,"invalid-info","malformed",1,old,true)
+ seed(106,"invalid-namespace","invalid:bad:"+uuid.NewString(),common.WorkflowIDToHistoryShard("invalid","bad",4),old,true)
+ seed(107,"young",nsid+":young:"+uuid.NewString(),common.WorkflowIDToHistoryShard(nsid,"young",4),time.Hour,true)
+ must(tx.Commit())
+ page,err:=manager.GetAllHistoryTreeBranches(ctx,&persistence.GetAllHistoryTreeBranchesRequest{PageSize:100});must(err)
+ if len(page.Branches)!=100 || len(page.NextPageToken)==0 {t.Fatal("missing SQL cursor")}
+ for _,b:=range page.Branches{if b.Info!="young"{t.Fatal("unexpected first page",b.Info)}}
+ wf:=scanner.HistoryWorkerForEval(cli,nil,nil,false);must(wf.Start());defer wf.Stop()
+ var stopFirst func()
+ if resume{
+   // Use a real Go SQL cursor. Make one already visited row malformed
+   // after the checkpoint, so a full rescan changes both error and skip totals.
+   first:=worker.New(cli,queue,worker.Options{Identity:"go-sql-checkpoint",DisableWorkflowWorker:true})
+   first.RegisterActivityWithOptions(func(ctx context.Context)error{
+     activity.RecordHeartbeat(ctx,scannerhistory.ScavengerHeartbeatDetails{SkipCount:100,CurrentPage:1,NextPageToken:page.NextPageToken})
+     return errors.New("SQL scanner handoff")
+   },activity.RegisterOptions{Name:"temporal-sys-history-scanner-scvg-activity"})
+   must(first.Start())
+   var once sync.Once
+   defer once.Do(first.Stop)
+   stopFirst=func(){once.Do(first.Stop)}
+ }
+
+ run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"temporal-sys-history-scanner",TaskQueue:queue},"temporal-sys-history-scanner-workflow");must(err)
+ expectedAttempt:=int32(1)
+ if resume{
+   expectedAttempt=2
+   for deadline:=time.Now().Add(30*time.Second);;time.Sleep(100*time.Millisecond){
+     state,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID());must(err)
+     if len(state.PendingActivities)==1 && state.PendingActivities[0].Attempt==2 && state.PendingActivities[0].HeartbeatDetails!=nil {break}
+     if time.Now().After(deadline){t.Fatal("checkpoint not persisted")}
+   }
+   stopFirst()
+   b:=page.Branches[0].BranchInfo
+   data,err:=proto.Marshal(&pb.HistoryTreeInfo{BranchInfo:b,ForkTime:timestamppb.New(time.Now().Add(-old)),Info:"already-visited"});must(err)
+   id:=uuid.MustParse(b.BranchId)
+   changed,err:=db.ExecContext(ctx,bind("UPDATE history_tree SET data=? WHERE branch_id=?"),data,id[:]);must(err)
+   n,err:=changed.RowsAffected();must(err);if n!=1 {t.Fatal("missing checkpoint sentinel")}
+ }
+ if side=="go" {
+   w:=scanner.HistoryWorkerForEval(cli,manager,history,true)
+   must(w.Start());defer w.Stop()
+ }else{
+   cmd.Stdout=os.Stdout
+   must(cmd.Start());defer cmd.Process.Kill()
+ }
+ bounded,cancel:=context.WithTimeout(ctx,90*time.Second);defer cancel()
+ must(run.Get(bounded,nil))
+ if side=="rust"{must(cmd.Process.Signal(os.Interrupt));must(cmd.Wait())}
+ it:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ var counts scannerhistory.ScavengerHeartbeatDetails
+ started:=false
+ for it.HasNext(){
+    e,err:=it.Next();must(err)
+    if a:=e.GetActivityTaskStartedEventAttributes();a!=nil{started=a.Identity==side && a.Attempt==expectedAttempt}
+    if a:=e.GetActivityTaskCompletedEventAttributes();a!=nil{must(json.Unmarshal(a.Result.Payloads[0].Data,&counts))}
+ }
+ t.Logf("%s attempt %d SQL progress %+v",side,expectedAttempt,counts)
+ if !started || counts.CurrentPage!=2 || counts.SuccessCount!=4 || counts.SkipCount!=101 || counts.ErrorCount!=2 || len(counts.NextPageToken)!=0 {t.Errorf("unexpected SQL scan or owner %v %+v",started,counts)}
+ for _,table:=range tables{
+    rows,err:=db.QueryContext(ctx,"SELECT branch_id FROM "+table);must(err)
+    got:=map[uuid.UUID]string{}
+    for rows.Next(){
+       var raw []byte;must(rows.Scan(&raw))
+       id,err:=uuid.FromBytes(raw);must(err)
+       got[id]=want[id]
+    }
+    must(rows.Err());must(rows.Close())
+    if !reflect.DeepEqual(got,want){
+        for id,label:=range want{if _,ok:=got[id];!ok{t.Errorf("%s lost %s",table,label)}}
+        t.Fatalf("%s retained %d branches, expected %d",table,len(got),len(want))
+    }
+    t.Logf("%s retained %d including live, closed, young and both error records",table,len(got))
+ }
+ for _,r:=range []client.WorkflowRun{live,closed}{
+    state,err:=cli.DescribeWorkflowExecution(ctx,r.GetID(),r.GetRunID());must(err)
+    expected:=enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+    if r.GetID()=="closed"{expected=enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED}
+    if state.WorkflowExecutionInfo.Status!=expected{t.Fatal("unexpected state",r.GetID())}
+ }
+ // Reset only the verified isolated records from this trial.
+ for _,table:=range tables{
+   result,err:=db.ExecContext(ctx,"DELETE FROM "+table);must(err)
+   n,err:=result.RowsAffected();must(err);if n!=int64(len(want)){t.Fatal("inventory changed during cleanup")}
+ }
+}

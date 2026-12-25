@@ -375,7 +375,7 @@ func TestTaskQueueScanner(t *testing.T) {
 		var out []string
 		workers := map[string]bool{}
 		id := scannerID
-		if os.Getenv("SCENARIO") == "history" {
+		if strings.HasPrefix(os.Getenv("SCENARIO"),"history") {
 			id = "temporal-sys-history-scanner"
 		}
 		events := cli.GetWorkflowHistory(ctx, id, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -435,7 +435,26 @@ func TestTaskQueueScanner(t *testing.T) {
 	}
 	sides := []string{cluster.Go, cluster.Rust}
 
-	if os.Getenv("SCENARIO") == "history" {
+	if os.Getenv("SCENARIO")=="history-store" {
+        t.Run("history-store",func(t *testing.T){
+            for _,resume:=range []bool{false,true}{
+                outcomes:=map[string][]string{}
+                for _,side:=range sides {
+                    t.Run(fmt.Sprintf("%s-resume-%t",side,resume),func(t *testing.T){
+                        cli,ns:=setup(t)
+                        scanStore(ctx,t,cli,ns,side,resume,rustCommand(ns,"--history-store"))
+                        events,owners:=history(t,cli,ns)
+                        if !owners[side] {t.Fatalf("missing owner %s",side)}
+                        outcomes[side]=events
+                    })
+                }
+                same(t,outcomes)
+            }
+        })
+        return
+    }
+
+    if os.Getenv("SCENARIO") == "history" {
 		t.Run("history", func(t *testing.T) {
 			outcomes := map[string][]string{}
 			for _, side := range sides {
