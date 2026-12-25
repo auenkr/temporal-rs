@@ -1,93 +1,143 @@
 package scenarios
 
 import (
- "context"
- "fmt"
- "os"
- "os/exec"
- "path/filepath"
- "strings"
- "time"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
 
- "github.com/auenkr/temporal-rs/evals/internal/cluster"
- "go.temporal.io/api/workflowservice/v1"
- schedulespb "go.temporal.io/server/api/schedule/v1"
- "go.temporal.io/server/chasm"
- schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
- "google.golang.org/protobuf/proto"
- "google.golang.org/protobuf/types/known/timestamppb"
+	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"go.temporal.io/api/workflowservice/v1"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/chasm"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func SchedulerActive(original string) Scenario { return schedulerScenario(original,"scheduler_active") }
+func SchedulerActive(original string) Scenario {
+	return schedulerScenario(original, "scheduler_active")
+}
 
 // The persisted schedule stays paused. Only its isolated snapshot advances,
 // so a production poller can never race this test's deliberately lost reply.
-func checkActive(ctx context.Context,env *Env,original string,run func(string,func(schedulerpb.SchedulerServiceClient)error)error,seed *schedulerpb.CreateFromMigrationStateRequest) error {
- id,ns:=seed.State.SchedulerState.ScheduleId,seed.NamespaceId
- ref,_,_,err:=schedulerCallbackRows(ctx,ns,id)
- if err!=nil{return err}
- dir,err:=os.MkdirTemp("","active-schedule-*")
- if err!=nil{return err}
- defer os.RemoveAll(dir)
- write:=func(name string,m proto.Message)error{
-  data,err:=proto.Marshal(m)
-  if err!=nil{return err}
-  return os.WriteFile(filepath.Join(dir,name),data,0600)
- }
- if err:=os.WriteFile(filepath.Join(dir,"ref"),ref,0600);err!=nil{return err}
- at:=time.Now().UTC().Truncate(time.Hour)
- state:=seed.State
- state.SchedulerState.Schedule.State.Paused=false
- state.GeneratorState.LastProcessedTime=timestamppb.New(at.Add(-time.Hour))
- if err:=write("state",state);err!=nil{return err}
- invoke:=func(args ...string)([]byte,error){
-  cmd:=exec.CommandContext(ctx,os.Getenv("ACTIVE_SCHEDULE"),append([]string{fmt.Sprint(at.Unix())},args...)...)
-  cmd.Dir=dir
-  data,err:=cmd.CombinedOutput()
-  if err!=nil{return nil,fmt.Errorf("active scheduler: %w %s",err,data)}
-  return data,nil
- }
- var first *workflowservice.StartWorkflowExecutionRequest
- var rid string
- for phase,owner:=range []string{original,original,cluster.Go}{
-  err:=run(owner,func(_ schedulerpb.SchedulerServiceClient)error{
-   data,err:=invoke()
-   if err!=nil{return err}
-   req:=&workflowservice.StartWorkflowExecutionRequest{}
-   if err:=proto.Unmarshal(data,req);err!=nil{return err}
-   if len(req.CompletionCallbacks)!=1 || req.WorkflowId!=id+"-target-"+at.Format(time.RFC3339) || req.RequestId==""{return fmt.Errorf("invalid generated start %v",req)}
-   ref2,key,err:=chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
-   if err!=nil || string(ref2)!=string(ref) || key!=req.RequestId{return fmt.Errorf("callback identity changed: %v %q",err,key)}
-   if phase==0{first=proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)}else if !proto.Equal(first,req){return fmt.Errorf("changed start across restart: %v",req)}
-   resp,err:=env.Client.WorkflowService().StartWorkflowExecution(ctx,req)
-   if err!=nil{return fmt.Errorf("start via %s History phase %d: %w",owner,phase,err)}
-   if phase==0 {rid=resp.RunId}
-   if rid=="" || rid!=resp.RunId{return fmt.Errorf("duplicate run %q vs %q",rid,resp.RunId)}
-   if err:=inspectRegistration(ctx,ns,env.Client.GetWorkflow(ctx,req.WorkflowId,rid),req.RequestId,first.CompletionCallbacks);err!=nil{return err}
-   // Drop both earlier responses. Only Go takeover acknowledges the run.
-   if phase==2 {
-    result:=&schedulespb.BufferedStart{RequestId:req.RequestId,WorkflowId:req.WorkflowId,RunId:rid,StartTime:timestamppb.Now()}
-    if err:=write("result",result);err!=nil{return err}
-    for range 2 {
-     if _,err:=invoke("result");err!=nil{return err}
-     if data,err:=invoke();err!=nil || len(data)!=0{return fmt.Errorf("re-emitted acknowledged start: %v %x",err,data)}
-    }
-   }
-   return nil
-  })
-  if err!=nil{return err}
- }
- data,err:=os.ReadFile(filepath.Join(dir,"state"))
- if err!=nil{return err}
- done:=&schedulerpb.SchedulerMigrationState{}
- if err:=proto.Unmarshal(data,done);err!=nil{return err}
- starts:=done.InvokerState.BufferedStarts
- if done.SchedulerState.Info.ActionCount!=1 || len(starts)!=1 || !starts[0].HasCallback || starts[0].RunId!=rid{return fmt.Errorf("unexpected acknowledged state %v",done)}
- cmd:=exec.CommandContext(ctx,"psql","-XAt","-v","ON_ERROR_STOP=1","-h",os.Getenv("SQL_HOST"),"-p",os.Getenv("SQL_PORT"),"-U",os.Getenv("SQL_USER"),"-d",os.Getenv("DBNAME"),"-v","ns="+ns,"-v","prefix="+id+"-target")
- cmd.Env=append(os.Environ(),"PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
- cmd.Stdin=strings.NewReader("SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND starts_with(workflow_id,:'prefix');")
- out,err:=cmd.CombinedOutput()
- if err!=nil || strings.TrimSpace(string(out))!="1"{return fmt.Errorf("target executions %s %v",out,err)}
- fmt.Printf("active scheduler %s retained one run %s and callback after lost replies, restart and Go takeover\n",original,rid)
- return nil
+func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest) error {
+	id, ns := seed.State.SchedulerState.ScheduleId, seed.NamespaceId
+	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "active-schedule-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	write := func(name string, m proto.Message) error {
+		data, err := proto.Marshal(m)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dir, name), data, 0600)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ref"), ref, 0600); err != nil {
+		return err
+	}
+	at := time.Now().UTC().Truncate(time.Hour)
+	state := seed.State
+	state.SchedulerState.Schedule.State.Paused = false
+	state.GeneratorState.LastProcessedTime = timestamppb.New(at.Add(-time.Hour))
+	if err := write("state", state); err != nil {
+		return err
+	}
+	invoke := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, os.Getenv("ACTIVE_SCHEDULE"), append([]string{fmt.Sprint(at.Unix())}, args...)...)
+		cmd.Dir = dir
+		data, err := cmd.CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("active scheduler: %w %s", err, data)
+		}
+		return data, nil
+	}
+	var first *workflowservice.StartWorkflowExecutionRequest
+	var rid string
+	for phase, owner := range []string{original, original, cluster.Go} {
+		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
+			data, err := invoke()
+			if err != nil {
+				return err
+			}
+			req := &workflowservice.StartWorkflowExecutionRequest{}
+			if err := proto.Unmarshal(data, req); err != nil {
+				return err
+			}
+			if len(req.CompletionCallbacks) != 1 || req.WorkflowId != id+"-target-"+at.Format(time.RFC3339) || req.RequestId == "" {
+				return fmt.Errorf("invalid generated start %v", req)
+			}
+			ref2, key, err := chasm.UnpackNexusCallbackToken(req.CompletionCallbacks[0].GetNexus().GetHeader()["temporal-callback-token"])
+			if err != nil || string(ref2) != string(ref) || key != req.RequestId {
+				return fmt.Errorf("callback identity changed: %v %q", err, key)
+			}
+			if phase == 0 {
+				first = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
+			} else if !proto.Equal(first, req) {
+				return fmt.Errorf("changed start across restart: %v", req)
+			}
+			resp, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, req)
+			if err != nil {
+				return fmt.Errorf("start via %s History phase %d: %w", owner, phase, err)
+			}
+			if phase == 0 {
+				rid = resp.RunId
+			}
+			if rid == "" || rid != resp.RunId {
+				return fmt.Errorf("duplicate run %q vs %q", rid, resp.RunId)
+			}
+			if err := inspectRegistration(ctx, ns, env.Client.GetWorkflow(ctx, req.WorkflowId, rid), req.RequestId, first.CompletionCallbacks); err != nil {
+				return err
+			}
+			// Drop both earlier responses. Only Go takeover acknowledges the run.
+			if phase == 2 {
+				result := &schedulespb.BufferedStart{RequestId: req.RequestId, WorkflowId: req.WorkflowId, RunId: rid, StartTime: timestamppb.Now()}
+				if err := write("result", result); err != nil {
+					return err
+				}
+				for range 2 {
+					if _, err := invoke("result"); err != nil {
+						return err
+					}
+					if data, err := invoke(); err != nil || len(data) != 0 {
+						return fmt.Errorf("re-emitted acknowledged start: %v %x", err, data)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "state"))
+	if err != nil {
+		return err
+	}
+	done := &schedulerpb.SchedulerMigrationState{}
+	if err := proto.Unmarshal(data, done); err != nil {
+		return err
+	}
+	starts := done.InvokerState.BufferedStarts
+	if done.SchedulerState.Info.ActionCount != 1 || len(starts) != 1 || !starts[0].HasCallback || starts[0].RunId != rid {
+		return fmt.Errorf("unexpected acknowledged state %v", done)
+	}
+	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "prefix="+id+"-target")
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stdin = strings.NewReader("SELECT count(*) FROM executions WHERE namespace_id=uuid_send(:'ns'::uuid) AND starts_with(workflow_id,:'prefix');")
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "1" {
+		return fmt.Errorf("target executions %s %v", out, err)
+	}
+	fmt.Printf("active scheduler %s retained one run %s and callback after lost replies, restart and Go takeover\n", original, rid)
+	return nil
 }
