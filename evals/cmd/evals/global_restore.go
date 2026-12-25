@@ -34,7 +34,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
-	reverse *gapRelay
+	reverse               *gapRelay
 	gateway               *nexusTLSGateway
 	relayAddress          string
 	name, address, config string
@@ -269,12 +269,16 @@ func globalRestore() (err error) {
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
 		address, stop, err := standby.reverse.listen()
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer stop()
 		standby.address = address
 		defer func() {
 			for _, check := range standby.reverse.checks {
-				if e := check(); e != nil { err = errors.Join(err,e) }
+				if e := check(); e != nil {
+					err = errors.Join(err, e)
+				}
 			}
 		}()
 	}
@@ -636,18 +640,26 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				if standby.reverse != nil {
 					run := proto.Clone(takeover).(*commonpb.WorkflowExecution)
 					check := func() error {
-						readCtx, cancel := context.WithTimeout(local,5*time.Second)
+						readCtx, cancel := context.WithTimeout(local, 5*time.Second)
 						defer cancel()
-						got, err := fullLocalHistory(readCtx,previous.workflow,name,run)
-						if err != nil {return err}
-						fmt.Printf("reverse history %s run=%s events=%d want=%d equal=%v\n",name,run.RunId,len(got.Events),len(closed.Events),proto.Equal(got,closed))
-						if !proto.Equal(got,closed) {return fmt.Errorf("reverse history missing for %s",run.RunId)}
+						got, err := fullLocalHistory(readCtx, previous.workflow, name, run)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse history %s run=%s events=%d want=%d equal=%v\n", name, run.RunId, len(got.Events), len(closed.Events), proto.Equal(got, closed))
+						if !proto.Equal(got, closed) {
+							return fmt.Errorf("reverse history missing for %s", run.RunId)
+						}
 						return nil
 					}
-					standby.reverse.checks = append(standby.reverse.checks,check)
+					standby.reverse.checks = append(standby.reverse.checks, check)
 					if os.Getenv("GAP_ORDER") == "catchup" {
-						if err := waitForReplicationAcks(ctx,previous.name,time.Time{},time.Time{}); err != nil {return err}
-						if err := awaitRestore(ctx,"exact reverse history before failback",func(context.Context)error{return check()});err!=nil{return err}
+						if err := waitForReplicationAcks(ctx, previous.name, time.Time{}, time.Time{}); err != nil {
+							return err
+						}
+						if err := awaitRestore(ctx, "exact reverse history before failback", func(context.Context) error { return check() }); err != nil {
+							return err
+						}
 					}
 				}
 				length := 3
@@ -719,12 +731,16 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
 			if standby.reverse != nil {
-				desc, err := target.workflow.DescribeNamespace(ctx,&wf.DescribeNamespaceRequest{Namespace:name})
-				if err != nil {return err}
+				desc, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil {
+					return err
+				}
 				prefix := "gap-"
-				if successor == "reset-gap" {prefix = "reset-gap-"}
-				request.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id,prefix)
-				fmt.Printf("reverse case=%s order=%s namespace=%s workflow=%s shard=1\n",successor,os.Getenv("GAP_ORDER"),desc.NamespaceInfo.Id,request.WorkflowId)
+				if successor == "reset-gap" {
+					prefix = "reset-gap-"
+				}
+				request.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, prefix)
+				fmt.Printf("reverse case=%s order=%s namespace=%s workflow=%s shard=1\n", successor, os.Getenv("GAP_ORDER"), desc.NamespaceInfo.Id, request.WorkflowId)
 			}
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
 				started, err := target.workflow.StartWorkflowExecution(ctx, request)

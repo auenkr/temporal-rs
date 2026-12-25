@@ -48,12 +48,12 @@ func (p *forkProbe) terminate(ctx context.Context, name string, run *commonpb.Wo
 
 // Match Go common.WorkflowIDToHistoryShard for four shards.
 func shardOneWorkflow(ns string) string {
-	return shardOnePrefixed(ns,"")
+	return shardOnePrefixed(ns, "")
 }
 
 func shardOnePrefixed(ns, prefix string) string {
 	for {
-		id := prefix+uuid.NewString()
+		id := prefix + uuid.NewString()
 		if farm.Fingerprint32([]byte(ns+"_"+id))%4 == 0 {
 			return id
 		}
