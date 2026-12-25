@@ -74,7 +74,9 @@ pub fn handle_completion(
         )?;
         return Ok(true);
     }
-    if start.run_id.is_empty() && start.attempt <= 0 {return Err(ServiceError::failed_precondition("start not dispatched"));}
+    if start.run_id.is_empty() && start.attempt <= 0 {
+        return Err(ServiceError::failed_precondition("start not dispatched"));
+    }
     let workflow_id = start.workflow_id.clone();
     let outcome = completion
         .outcome
@@ -190,59 +192,95 @@ pub fn handle_completion(
 }
 
 #[cfg(test)]
-mod tests{
-use super::*;
-use crate::{component_ref::ComponentRef,context::Intent,live::{Tree,tests::Backend},registry::Registry,scheduler::invoker::record_successes};
-use temporal_proto::temporal::server::{api::schedule::v1::BufferedStart,chasm::lib::scheduler::proto::v1::{GeneratorState,SchedulerMigrationState}};
-use std::{fs,sync::Arc};
+mod tests {
+    use super::*;
+    use crate::{
+        component_ref::ComponentRef,
+        context::Intent,
+        live::{Tree, tests::Backend},
+        registry::Registry,
+        scheduler::invoker::record_successes,
+    };
+    use std::{fs, sync::Arc};
+    use temporal_proto::temporal::server::{
+        api::schedule::v1::BufferedStart,
+        chasm::lib::scheduler::proto::v1::{GeneratorState, SchedulerMigrationState},
+    };
 
-#[test]
-#[ignore="requires Go early scheduler callback fixtures"]
-fn completion_precedes_start_response_across_reload(){
-    for policy in [ScheduleOverlapPolicy::Skip, ScheduleOverlapPolicy::AllowAll] {
-        let base=std::env::var("CHASM_IDS").unwrap();
-        let read=|name:&str|fs::read(format!("{base}.early.{}.{name}",policy as i32)).unwrap();
-        let input=SchedulerMigrationState::decode(read("input").as_slice()).unwrap();
-        let callback=ChasmNexusCompletion::decode(read("callback").as_slice()).unwrap();
-        let result=BufferedStart::decode(read("result").as_slice()).unwrap();
-        let mut backend=Backend::new(false);
-        let mut registry=Registry::default();
-        registry.register(library()).unwrap();
-        let registry=Arc::new(registry);
-        let mut tree=Tree::create::<Scheduler>(registry.clone(),&backend,input.scheduler_state.unwrap()).unwrap();
-        let reference=ComponentRef::default();
-        tree.update::<Scheduler,_>(&mut backend,&reference,Intent::Progress,|ctx,root|{
-            ctx.set_component(root,INVOKER,input.invoker_state.unwrap())?;
-            ctx.set_component(root,ComponentField::<Generator>::new("Generator"),GeneratorState::default())?;
-            ctx.set_data(root,LAST,input.last_completion_result.unwrap_or_default())
-        }).unwrap();
-        let mut nodes=tree.close(&mut backend,None).unwrap().updated;
-        backend.commit();
-        for phase in ["early","record","final"]{
-            let mut tree=Tree::load(registry.clone(),&backend,nodes.clone()).unwrap();
-            tree.update::<Scheduler,_>(&mut backend,&reference,Intent::Progress,|ctx,root|{
-                if phase=="record"{
-                    assert_eq!(record_successes(ctx,root,std::slice::from_ref(&result))?.started,1);
-                }else{
-                    handle_completion(ctx,root,callback.clone())?;
-                }
-                Ok(())
-            }).unwrap();
-            nodes.extend(tree.close(&mut backend,None).unwrap().updated);
+    #[test]
+    #[ignore = "requires Go early scheduler callback fixtures"]
+    fn completion_precedes_start_response_across_reload() {
+        for policy in [ScheduleOverlapPolicy::Skip, ScheduleOverlapPolicy::AllowAll] {
+            let base = std::env::var("CHASM_IDS").unwrap();
+            let read =
+                |name: &str| fs::read(format!("{base}.early.{}.{name}", policy as i32)).unwrap();
+            let input = SchedulerMigrationState::decode(read("input").as_slice()).unwrap();
+            let callback = ChasmNexusCompletion::decode(read("callback").as_slice()).unwrap();
+            let result = BufferedStart::decode(read("result").as_slice()).unwrap();
+            let mut backend = Backend::new(false);
+            let mut registry = Registry::default();
+            registry.register(library()).unwrap();
+            let registry = Arc::new(registry);
+            let mut tree = Tree::create::<Scheduler>(
+                registry.clone(),
+                &backend,
+                input.scheduler_state.unwrap(),
+            )
+            .unwrap();
+            let reference = ComponentRef::default();
+            tree.update::<Scheduler, _>(&mut backend, &reference, Intent::Progress, |ctx, root| {
+                ctx.set_component(root, INVOKER, input.invoker_state.unwrap())?;
+                ctx.set_component(
+                    root,
+                    ComponentField::<Generator>::new("Generator"),
+                    GeneratorState::default(),
+                )?;
+                ctx.set_data(root, LAST, input.last_completion_result.unwrap_or_default())
+            })
+            .unwrap();
+            let mut nodes = tree.close(&mut backend, None).unwrap().updated;
             backend.commit();
-            if phase=="record"{continue;}
-            let tree=Tree::load(registry.clone(),&backend,nodes.clone()).unwrap();
-            let actual=tree.read::<Scheduler,_>(&backend,&reference,|ctx,root|{
-                let inv=ctx.component(root,INVOKER)?.unwrap();
-                Ok(SchedulerMigrationState{
-                    scheduler_state:Some(ctx.data(root)?.clone()),
-                    invoker_state:Some(ctx.data(inv)?.clone()),
-                    last_completion_result:ctx.data_field(root,LAST)?.cloned(),
-                    ..Default::default()
-                })
-            }).unwrap();
-            assert_eq!(actual,SchedulerMigrationState::decode(read(phase).as_slice()).unwrap());
+            for phase in ["early", "record", "final"] {
+                let mut tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+                tree.update::<Scheduler, _>(
+                    &mut backend,
+                    &reference,
+                    Intent::Progress,
+                    |ctx, root| {
+                        if phase == "record" {
+                            assert_eq!(
+                                record_successes(ctx, root, std::slice::from_ref(&result))?.started,
+                                1
+                            );
+                        } else {
+                            handle_completion(ctx, root, callback.clone())?;
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                nodes.extend(tree.close(&mut backend, None).unwrap().updated);
+                backend.commit();
+                if phase == "record" {
+                    continue;
+                }
+                let tree = Tree::load(registry.clone(), &backend, nodes.clone()).unwrap();
+                let actual = tree
+                    .read::<Scheduler, _>(&backend, &reference, |ctx, root| {
+                        let inv = ctx.component(root, INVOKER)?.unwrap();
+                        Ok(SchedulerMigrationState {
+                            scheduler_state: Some(ctx.data(root)?.clone()),
+                            invoker_state: Some(ctx.data(inv)?.clone()),
+                            last_completion_result: ctx.data_field(root, LAST)?.cloned(),
+                            ..Default::default()
+                        })
+                    })
+                    .unwrap();
+                assert_eq!(
+                    actual,
+                    SchedulerMigrationState::decode(read(phase).as_slice()).unwrap()
+                );
+            }
         }
     }
-}
 }

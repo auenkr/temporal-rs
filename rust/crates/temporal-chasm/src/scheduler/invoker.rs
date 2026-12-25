@@ -28,9 +28,10 @@ impl Component for Invoker {
 pub(super) fn settled(i: &InvokerState) -> bool {
     i.cancel_workflows.is_empty()
         && i.terminate_workflows.is_empty()
-        && i.buffered_starts
-            .iter()
-            .all(|b| (!b.run_id.is_empty() && (b.completed.is_some() || b.has_callback)) || (b.completed.is_some() && b.has_callback && b.attempt>0))
+        && i.buffered_starts.iter().all(|b| {
+            (!b.run_id.is_empty() && (b.completed.is_some() || b.has_callback))
+                || (b.completed.is_some() && b.has_callback && b.attempt > 0)
+        })
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -87,10 +88,7 @@ pub fn record_successes(
         let Some(time) = result.start_time else {
             return Err(ServiceError::invalid_argument("missing start time"));
         };
-        if result.run_id.is_empty()
-            || b.attempt <= 0
-            || result.workflow_id != b.workflow_id
-        {
+        if result.run_id.is_empty() || b.attempt <= 0 || result.workflow_id != b.workflow_id {
             return Err(ServiceError::failed_precondition("invalid invoker result"));
         }
         outcome.started += 1;
