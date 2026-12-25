@@ -1,7 +1,9 @@
 //! A losing reset may acquire remote signals after it was suppressed.
 use super::*;
 use temporal_persistence::serialization::serialize_events;
-use temporal_proto::temporal::api::history::v1::{WorkflowExecutionSignaledEventAttributes, WorkflowTaskStartedEventAttributes};
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowExecutionSignaledEventAttributes, WorkflowTaskStartedEventAttributes,
+};
 use temporal_proto::temporal::server::api::adminservice::v1::ReapplyEventsRequest;
 
 // Only the direct passive redrive may carry a trailing task start. A
@@ -12,7 +14,9 @@ pub(super) fn supported_redrive(batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
     while let Some(event) = events.next() {
         match event.event_type() {
             EventType::WorkflowExecutionSignaled => signal = true,
-            EventType::WorkflowTaskStarted => return signal && batches.len() == 1 && events.peek().is_none(),
+            EventType::WorkflowTaskStarted => {
+                return signal && batches.len() == 1 && events.peek().is_none();
+            }
             _ => return false,
         }
     }
@@ -56,10 +60,14 @@ impl WorkflowApi {
         for event in batches.iter().flatten() {
             if event.event_type() == EventType::WorkflowTaskStarted {
                 let started = WorkflowTaskStartedEventAttributes::of(event)?;
-                if !state.has_pending_workflow_task() || state.has_started_workflow_task()
+                if !state.has_pending_workflow_task()
+                    || state.has_started_workflow_task()
                     || started.scheduled_event_id != info.workflow_task_scheduled_event_id
-                    || event.task_id <= 0 {
-                    return Err(Error::invalid_argument("invalid suppressed workflow task start"));
+                    || event.task_id <= 0
+                {
+                    return Err(Error::invalid_argument(
+                        "invalid suppressed workflow task start",
+                    ));
                 }
             } else {
                 WorkflowExecutionSignaledEventAttributes::of(event)?;

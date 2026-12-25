@@ -447,8 +447,19 @@ impl WorkflowApi {
                         ));
                     }
                 }
-                if redrive && last.event_id < next && last.event_type() == EventType::WorkflowTaskStarted {
-                    return backfill::verify_replay(shard.as_ref(), &key, &history, &batches, &successor, task.base_execution_info.as_ref()).await;
+                if redrive
+                    && last.event_id < next
+                    && last.event_type() == EventType::WorkflowTaskStarted
+                {
+                    return backfill::verify_replay(
+                        shard.as_ref(),
+                        &key,
+                        &history,
+                        &batches,
+                        &successor,
+                        task.base_execution_info.as_ref(),
+                    )
+                    .await;
                 }
                 if last.event_id < next {
                     // The original atomic write installed both runs. Never move
