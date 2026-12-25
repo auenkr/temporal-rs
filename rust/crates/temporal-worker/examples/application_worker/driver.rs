@@ -196,8 +196,17 @@ impl Driver {
                 }
                 tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
-                        if self.visible(&prefix, &expected).await? {
-                            return Ok::<_, anyhow::Error>(());
+                        // Visibility is eventually consistent and list/count share a quota.
+                        // Retry only these reads, never the three workflow starts.
+                        match self.visible(&prefix, &expected).await {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(error) => {
+                                let status = error.downcast_ref::<tonic::Status>();
+                                if status.map(|s| s.code()) != Some(tonic::Code::ResourceExhausted) {
+                                    return Err(error);
+                                }
+                            }
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
