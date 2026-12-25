@@ -8,8 +8,8 @@ use temporal_common::{
     metrics::{
         Handler,
         defs::names::PARENT_CLOSE_POLICY_PROCESSOR_SCOPE,
-        tags,
         defs::{PARENT_CLOSE_POLICY_PROCESSOR_FAILURES, PARENT_CLOSE_POLICY_PROCESSOR_SUCCESS},
+        tags,
     },
     timestamp::to_proto_duration,
 };
