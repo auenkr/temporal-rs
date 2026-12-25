@@ -163,6 +163,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		}
 	}()
+	var pending []*replicationspb.ReplicationTask
+	var grouped historypb.History
+	var groupedRun string
 	for {
 		resp, err := up.Recv()
 		if err != nil {
@@ -259,6 +262,44 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 						fmt.Printf("reverse negative version=%d id=%d\n", v, task.SourceTaskId)
 					}
 				}
+			}
+			// Keep all original tasks and watermarks in native mode. The grouped
+			// control holds frames until the start and uses its real task ID and
+			// watermark for the three consecutive events from the same run.
+			if os.Getenv("GROUP_STREAM") == "true" && r.gate.Load() {
+				for _, task := range batch.ReplicationTasks {
+					a := task.GetHistoryTaskAttributes()
+					if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+						if len(grouped.Events) != 0 {
+							return fmt.Errorf("interleaved task in mixed stream")
+						}
+						pending = append(pending, task)
+						continue
+					}
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) != 1 || h.Events[0].EventId != int64(3+len(grouped.Events)) || (groupedRun != "" && groupedRun != a.RunId) {
+						return fmt.Errorf("unexpected grouped stream task %v", a)
+					}
+					groupedRun = a.RunId
+					grouped.Events = append(grouped.Events, h.Events[0])
+					if len(grouped.Events) == 3 {
+						blob.Data, err = proto.Marshal(&grouped)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("grouped mixed events 3..5 run=%s task=%d\n", groupedRun, task.SourceTaskId)
+						pending = append(pending, task)
+						grouped.Events = nil
+					}
+				}
+				if len(grouped.Events) != 0 {
+					continue
+				}
+				batch.ReplicationTasks, pending = pending, nil
 			}
 		} else if batch != nil {
 			if os.Getenv("GAP_ORDER") == "restart" {

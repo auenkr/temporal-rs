@@ -8,6 +8,8 @@ import (
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -91,6 +93,7 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		return &commonpb.WorkflowExecution{WorkflowId: req.WorkflowId, RunId: res.RunId}, nil
 	}
+	var committed *historypb.History
 	exact := func(ctx context.Context, run *commonpb.WorkflowExecution, count int) error {
 		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 		source, err := fullLocalHistory(local, b.workflow, name, run)
@@ -104,6 +107,12 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		if len(source.Events) != count || !proto.Equal(source, replica) {
 			return fmt.Errorf("history mismatch %s", run.RunId)
+		}
+		if count == 7 {
+			failed := source.Events[5].GetWorkflowTaskFailedEventAttributes()
+			if !proto.Equal(committed, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.StartedEventId != 5 || failed.ScheduledEventId != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
+				return fmt.Errorf("unexpected failover history %v", source)
+			}
 		}
 		return nil
 	}
@@ -141,7 +150,16 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
 			return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
 		}
-		runs, count = runs[1:], 5
+		committed, err = fullLocalHistory(local, b.workflow, name, first)
+		if err != nil || len(committed.GetEvents()) != 5 || committed.Events[2].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "first-delayed" || committed.Events[3].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "second-delayed" || committed.Events[4].GetWorkflowTaskStartedEventAttributes().GetScheduledEventId() != 2 {
+			return fmt.Errorf("unexpected mixed source history %v: %v", committed, err)
+		}
+		for i, event := range committed.Events {
+			if event.Version != 2 || event.EventId != int64(i+1) {
+				return fmt.Errorf("wrong source epoch or event ID %v", event)
+			}
+		}
+		runs, count = runs[1:], 7
 	}
 	for _, run := range runs {
 		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {
