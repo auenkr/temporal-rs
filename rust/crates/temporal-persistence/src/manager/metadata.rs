@@ -347,7 +347,7 @@ mod tests {
                 ErrorKind::NotFound(Default::default()),
             ),
             // Does not decode, and has no info.
-            (row(&[0xff]), ErrorKind::Unknown),
+            (row(&[0xff]), ErrorKind::DataLoss),
             (row(&[]), ErrorKind::Internal),
         ];
         for (result, kind) in failures {

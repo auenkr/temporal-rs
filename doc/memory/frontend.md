@@ -346,10 +346,10 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | GetRemoteClusterNamespace | no |
 | ApplyRemoteClusterNamespaceRepair | no |
 | GetDLQTasks | yes |
-| PurgeDLQTasks | no |
-| MergeDLQTasks | no |
-| DescribeDLQJob | no |
-| CancelDLQJob | no |
+| PurgeDLQTasks | yes |
+| MergeDLQTasks | yes |
+| DescribeDLQJob | yes |
+| CancelDLQJob | yes |
 | AddTasks | yes |
 | ListQueues | yes |
 | DeepHealthCheck | no |

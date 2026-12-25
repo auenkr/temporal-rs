@@ -166,6 +166,7 @@ pub(super) fn handler(shared: &Shared, stores: Stores) -> Result<AdminHandler, S
         matching: shared.matching().map_err(|e| e.to_string())?,
         scheduler: shared.clients.history(),
         operator: shared.clients.operator(),
+        frontend: shared.clients.frontend(),
         stores,
         hosts: Arc::new(Members {
             monitor: shared.monitor.clone(),

@@ -260,6 +260,7 @@ impl WorkflowApi {
                 activity_canceled: false,
                 next: None,
                 children: HashSet::new(),
+                worker_commands: Default::default(),
             };
             let result = Box::pin(commands.run(&request.commands)).await;
             buffered = commands.buffered;

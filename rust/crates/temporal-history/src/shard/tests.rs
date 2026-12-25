@@ -4,6 +4,7 @@ mod activity_control;
 mod admin;
 mod context;
 mod controller;
+mod dlq;
 mod executors;
 mod queues;
 mod race;

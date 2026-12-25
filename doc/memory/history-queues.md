@@ -141,8 +141,8 @@ of a multi-session worker; its activities wait until a workflow task binds the r
 Without sticky attributes in a completed workflow task, the run now leaves its sticky queue.
 
 Worker commands: services/history/worker_commands.rs sends them to the control queue of the
-worker as a Nexus task. Rust creates them when a run closes, but not yet when a workflow
-cancels a single activity. Only errors of the transport are tried again.
+worker as a Nexus task. Rust creates them when a run closes and when a workflow cancels an
+activity that a worker runs. Only errors of the transport are tried again.
 
 Workflow rules: workflow/rules.rs evaluates the rules of the namespace before the first
 start and before each retry of an activity. `LastFailure contains` is a syntax error in Go
@@ -184,8 +184,8 @@ Other differences from Go:
 - If the answer to a speculative task fails, Go also clears the sticky queue in the
   database. Rust only drops the run from the cache.
 - Updates return no link.
-- GetWorkflowExecutionHistory does not append the events of a transient or
-  speculative workflow task, as Go does.
+- GetWorkflowExecutionHistory appends the events of a transient or speculative workflow
+  task to the last page, as Go does, but not for the CLI and the UI.
 
 DeleteWorkflowExecution is ported with the executors. A running workflow is
 terminated and its close task deletes it. A closed one gets a DeleteExecution

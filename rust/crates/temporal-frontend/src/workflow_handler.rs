@@ -204,7 +204,7 @@ impl Context {
     }
 
     /// Like [`Self::call`], but with at most the given time to answer.
-    fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
+    pub(crate) fn call_within<T>(&self, timeout: Duration, message: T) -> Request<T> {
         let mut request = self.call_without_deadline(message);
         let timeout = timeout.min(self.remaining().unwrap_or(Duration::MAX));
         if timeout != Duration::MAX {

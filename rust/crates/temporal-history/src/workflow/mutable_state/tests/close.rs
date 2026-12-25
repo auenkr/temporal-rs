@@ -1,5 +1,7 @@
 //! The end of a run.
 
+use std::collections::BTreeMap;
+
 use prost::Message as _;
 use temporal_proto::temporal::api::enums::v1::{ArchivalState, RetryState};
 use temporal_proto::temporal::api::history::v1::{
@@ -209,6 +211,38 @@ fn running_activities_are_canceled() {
         ..Default::default()
     };
     assert_eq!(token, expected);
+}
+
+#[test]
+fn commands_for_the_worker_of_an_activity() {
+    let mut state = run_with_activity(None);
+    start_activity(&mut state);
+    let set = |state: &mut MutableState, queue: &str, clock| {
+        let changed = state.pending.change_and_sync_activity(SCHEDULED, |ai| {
+            ai.worker_control_task_queue = queue.to_owned();
+            ai.started_clock = clock;
+        });
+        changed.unwrap();
+        state.cancel_activity_command(state.pending().activity(SCHEDULED).unwrap())
+    };
+    let clock = Some(VectorClock::default());
+    assert_eq!(set(&mut state, "", clock), None);
+    // It waits for its next attempt.
+    assert_eq!(set(&mut state, "control", None), None);
+    let (queue, command) = set(&mut state, "control", clock).unwrap();
+    assert_eq!(queue, "control");
+
+    let commands = BTreeMap::from([(queue, vec![command])]);
+    state.settings.enable_cancel_activity_worker_command = false;
+    state.add_worker_commands(commands.clone());
+    assert!(!state.insert_tasks().contains_key(&Category::OUTBOUND));
+    state.settings.enable_cancel_activity_worker_command = true;
+    state.add_worker_commands(commands.clone());
+    let expected = TaskKind::WorkerCommands {
+        commands: commands["control"].clone(),
+        control_task_queue: "control".to_owned(),
+    };
+    assert_eq!(last_task(&state, Category::OUTBOUND).kind, expected);
 }
 
 #[test]
