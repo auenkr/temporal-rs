@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -19,8 +21,11 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
+	"go.temporal.io/server/service/worker/scanner"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -337,7 +342,8 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	verify := func(run client.WorkflowRun, queue string) {
+	verify := func(run client.WorkflowRun, queue string) *historypb.History {
+		history := &historypb.History{}
 		t.Helper()
 		events := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		workflows, activities := 0, 0
@@ -346,6 +352,7 @@ func TestGlobalWorkerCLI(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			history.Events = append(history.Events, event)
 			if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
 				t.Fatal(failed)
 			}
@@ -371,6 +378,7 @@ func TestGlobalWorkerCLI(t *testing.T) {
 			t.Fatalf("missing tasks on %s workflows=%d activities=%d", queue, workflows, activities)
 		}
 		t.Logf("%s served %s workflow and %s activity", identity, run.GetID(), queue)
+		return history
 	}
 	const parentQueue = "temporal-sys-processor-parent-close-policy"
 	run, err := cli.SignalWithStartWorkflow(ctx, "eval-parent", "ParentClosePolicyProcessorChannelName", map[string]any{"Executions": []any{}}, client.StartWorkflowOptions{TaskQueue: parentQueue}, "temporal-sys-parent-close-policy-workflow")
@@ -440,7 +448,22 @@ func TestGlobalWorkerCLI(t *testing.T) {
 			if i == 1 && (a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetContinuedExecutionRunId() != first.GetRunID()) {
 				t.Fatalf("second run was not started by cron %v", a)
 			}
-			verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
+			history := verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
+			replayer := worker.NewWorkflowReplayer()
+			scanner.RegisterForEval(replayer)
+			if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
+				t.Fatalf("Go cron replay: %v", err)
+			}
+			encoded, err := proto.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(ctx, os.Getenv("SCANNER_WORKER"), "--replay")
+			cmd.Env = append(os.Environ(), "TEMPORAL_NAMESPACE="+ns)
+			cmd.Stdin = bytes.NewReader(encoded)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Rust cron replay: %v %s", err, output)
+			}
 			t.Logf("scanner cron run %d %s successor %s", i+1, id, next)
 			id = next
 		}

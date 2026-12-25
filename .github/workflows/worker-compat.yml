@@ -55,6 +55,7 @@ jobs:
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
       PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
       DLQ_WORKER: ${{ github.workspace }}/rust/target/debug/examples/dlq
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
@@ -69,7 +70,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close --example dlq
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close --example dlq --example scanner
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -121,7 +122,8 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
             "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
