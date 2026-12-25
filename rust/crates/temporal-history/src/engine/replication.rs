@@ -217,15 +217,28 @@ impl WorkflowApi {
                 {
                     // Admin resend reconstructs the inherited prefix under the
                     // reset ID. Bind it only at the verified fork boundary.
-                    if state.execution_info().base_execution_info.is_some() || !state.is_reset_run()
+                    if state.execution_info().base_execution_info.is_some()
+                        || !state.is_reset_run()
                         || state.execution_info().original_execution_run_id != base.run_id
-                        || next > base.lowest_common_ancestor_event_id + 1 {
+                        || next > base.lowest_common_ancestor_event_id + 1
+                    {
                         return Err(Error::invalid_argument("conflicting replicated reset base"));
                     }
                     if first.event_id == next {
-                        let branch = version_history::current(state.execution_info().version_histories.as_ref().ok_or_else(||Error::internal("missing prefix history"))?)?;
-                        let ancestor = version_history::item(next-1,base.lowest_common_ancestor_event_version);
-                        if version_history::copy_until_lca(&history,&ancestor)?.items != branch.items {
+                        let branch = version_history::current(
+                            state
+                                .execution_info()
+                                .version_histories
+                                .as_ref()
+                                .ok_or_else(|| Error::internal("missing prefix history"))?,
+                        )?;
+                        let ancestor = version_history::item(
+                            next - 1,
+                            base.lowest_common_ancestor_event_version,
+                        );
+                        if version_history::copy_until_lca(&history, &ancestor)?.items
+                            != branch.items
+                        {
                             return Err(Error::invalid_argument("conflicting reset prefix"));
                         }
                         state.set_base_run(base.clone());
@@ -239,7 +252,8 @@ impl WorkflowApi {
                         first,
                     ));
                 }
-                let stale_reset = state.execution_state().state() == State::Zombie && state.execution_info().base_execution_info.is_some();
+                let stale_reset = state.execution_state().state() == State::Zombie
+                    && state.execution_info().base_execution_info.is_some();
                 if stale_reset {
                     late_for = Some(backfill::Late::Reset);
                 } else if state.execution_state().state() == State::Zombie {
@@ -332,9 +346,15 @@ impl WorkflowApi {
                     .max()
                     .expect("nonempty");
                 let (rebuilt, write) = self
-                    .replicated_reset(&key, &history, base, first, (version,last.task_id),time)
+                    .replicated_reset(&key, &history, base, first, (version, last.task_id), time)
                     .await?;
-                if matches!(write,Write::Create{mode:CreateWorkflowMode::BypassCurrent,..}) {
+                if matches!(
+                    write,
+                    Write::Create {
+                        mode: CreateWorkflowMode::BypassCurrent,
+                        ..
+                    }
+                ) {
                     late_for = Some(backfill::Late::Reset);
                 }
                 lease.install(rebuilt)?;
@@ -440,7 +460,9 @@ impl WorkflowApi {
         };
         let state = lease.state().expect("installed");
         let successor = if let Some(current) = &late_for {
-            if !successor.run_id.is_empty() && !matches!(current,backfill::Late::Continuation(id) if id == &successor.run_id) {
+            if !successor.run_id.is_empty()
+                && !matches!(current,backfill::Late::Continuation(id) if id == &successor.run_id)
+            {
                 return Err(Error::invalid_argument("backfill successor changed"));
             }
             NewRun::default()
@@ -450,7 +472,8 @@ impl WorkflowApi {
         let next = state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, successor)?;
         if let Some(current) = late_for {
             if state.execution_state().state() == State::Completed {
-                if matches!(current,backfill::Late::Continuation(id) if state.execution_info().new_execution_run_id != id) {
+                if matches!(current,backfill::Late::Continuation(id) if state.execution_info().new_execution_run_id != id)
+                {
                     return Err(Error::invalid_argument(
                         "backfill close does not link to current",
                     ));

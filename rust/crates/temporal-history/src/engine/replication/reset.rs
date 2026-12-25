@@ -80,12 +80,18 @@ impl WorkflowApi {
         remote: &VersionHistory,
         base: BaseExecutionInfo,
         first: &HistoryEvent,
-        clock: (i64,i64),
+        clock: (i64, i64),
         time: crate::time::Time,
     ) -> Result<(MutableState, Write)> {
         let last = ancestor(&base);
         if first.event_id != last.event_id + 1 {
-            return Err(backfill::retry(key,last.event_id,last.version,first,"Resend events due to missing mutable state"));
+            return Err(backfill::retry(
+                key,
+                last.event_id,
+                last.version,
+                first,
+                "Resend events due to missing mutable state",
+            ));
         }
         let shard = self.shard()?;
         let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
@@ -96,7 +102,7 @@ impl WorkflowApi {
             run_id: base.run_id.clone(),
             archetype_id: workflow_archetype_id(),
         };
-        let missing = || backfill::retry(key,0,0,first,"Resend events due to reset workflow");
+        let missing = || backfill::retry(key, 0, 0, first, "Resend events due to reset workflow");
         let record = match shard.get_workflow_execution(lookup.clone()).await {
             Err(err) if is_not_found(&err) => return Err(missing()),
             result => result?,
@@ -138,15 +144,33 @@ impl WorkflowApi {
         let incumbent = if current.run_id == base.run_id {
             &old
         } else {
-            let record = shard.get_workflow_execution(WorkflowKeyRequest{run_id:current.run_id.clone(),..lookup}).await?;
-            other = MutableState::from_record(shard.clone(),(self.settings)(&key.namespace_id),namespace.clone(),record.state,record.db_record_version)?;
-            if other.execution_info().first_execution_run_id != old.execution_info().first_execution_run_id || !other.execution_info().transition_history.is_empty() {
+            let record = shard
+                .get_workflow_execution(WorkflowKeyRequest {
+                    run_id: current.run_id.clone(),
+                    ..lookup
+                })
+                .await?;
+            other = MutableState::from_record(
+                shard.clone(),
+                (self.settings)(&key.namespace_id),
+                namespace.clone(),
+                record.state,
+                record.db_record_version,
+            )?;
+            if other.execution_info().first_execution_run_id
+                != old.execution_info().first_execution_run_id
+                || !other.execution_info().transition_history.is_empty()
+            {
                 return Err(Error::NotPorted("reset across unrelated histories"));
             }
             &other
         };
-        let version = if incumbent.is_running() {incumbent.last_write_version()?} else {incumbent.close_version()?};
-        let wins = clock > (version,incumbent.execution_info().last_running_clock);
+        let version = if incumbent.is_running() {
+            incumbent.last_write_version()?
+        } else {
+            incumbent.close_version()?
+        };
+        let wins = clock > (version, incumbent.execution_info().last_running_clock);
         if wins && incumbent.is_running() {
             return Err(Error::NotPorted("reset needs current termination"));
         }
@@ -166,9 +190,13 @@ impl WorkflowApi {
             .await?;
         rebuilt.restart_timeouts(&loader(shard.as_ref())).await?;
         let write = Write::Create {
-            mode: if wins {CreateWorkflowMode::UpdateCurrent} else {CreateWorkflowMode::BypassCurrent},
-            previous_run_id: if wins {current.run_id} else {String::new()},
-            previous_last_write_version: if wins {version} else {0},
+            mode: if wins {
+                CreateWorkflowMode::UpdateCurrent
+            } else {
+                CreateWorkflowMode::BypassCurrent
+            },
+            previous_run_id: if wins { current.run_id } else { String::new() },
+            previous_last_write_version: if wins { version } else { 0 },
             check_run_already_exists: true,
         };
         rebuilt.set_base_run(base);

@@ -96,7 +96,9 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 	defer conn.Close()
 	client := historyservice.NewHistoryServiceClient(conn)
 	if kind == "reset-closed" {
-		if err := delayedReset(local,peer,client,req.Namespace,ns.NamespaceInfo.Id,closed,opened); err != nil {return nil,fmt.Errorf("delayed reset: %w",err)}
+		if err := delayedReset(local, peer, client, req.Namespace, ns.NamespaceInfo.Id, closed, opened); err != nil {
+			return nil, fmt.Errorf("delayed reset: %w", err)
+		}
 	}
 	var installed string
 	check := func(ctx context.Context) error {

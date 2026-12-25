@@ -29,9 +29,9 @@ import (
 type gapRelay struct {
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
-	resetDropped atomic.Bool
-	resetRequest atomic.Pointer[string]
-	resetRun atomic.Pointer[string]
+	resetDropped      atomic.Bool
+	resetRequest      atomic.Pointer[string]
+	resetRun          atomic.Pointer[string]
 }
 
 func (r *gapRelay) listen() (string, func(), error) {
