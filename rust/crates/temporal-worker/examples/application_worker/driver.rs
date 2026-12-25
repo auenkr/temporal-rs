@@ -203,7 +203,8 @@ impl Driver {
                             Ok(false) => {}
                             Err(error) => {
                                 let status = error.downcast_ref::<tonic::Status>();
-                                if status.map(|s| s.code()) != Some(tonic::Code::ResourceExhausted) {
+                                if status.map(|s| s.code()) != Some(tonic::Code::ResourceExhausted)
+                                {
                                     return Err(error);
                                 }
                             }
