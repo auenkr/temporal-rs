@@ -73,11 +73,11 @@ impl WorkflowApi {
         let shard = self.shard()?;
         let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
         let lookup = WorkflowKeyRequest {
-                shard_id: shard.shard_id(),
-                namespace_id: key.namespace_id.clone(),
-                workflow_id: key.workflow_id.clone(),
-                run_id: base.run_id.clone(),
-                archetype_id: workflow_archetype_id(),
+            shard_id: shard.shard_id(),
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: base.run_id.clone(),
+            archetype_id: workflow_archetype_id(),
         };
         let current = shard.get_current_execution(lookup.clone()).await?;
         if current.run_id != base.run_id {
@@ -154,21 +154,25 @@ mod tests {
             lowest_common_ancestor_event_id: 3,
             lowest_common_ancestor_event_version: 1,
         };
-        let history = version_history::new_history(Vec::new(), vec![
-            version_history::item(3, 1), version_history::item(5, 2)
-        ]);
+        let history = version_history::new_history(
+            Vec::new(),
+            vec![version_history::item(3, 1), version_history::item(5, 2)],
+        );
         let failure = HistoryEvent {
             event_id: 4,
             event_type: EventType::WorkflowTaskFailed as i32,
             version: 2,
-            attributes: Some(WorkflowTaskFailedEventAttributes {
-                started_event_id: 3,
-                cause: WorkflowTaskFailedCause::ResetWorkflow as i32,
-                base_run_id: base.run_id.clone(),
-                new_run_id: key.run_id.clone(),
-                fork_event_version: 1,
-                ..Default::default()
-            }.into_attributes()),
+            attributes: Some(
+                WorkflowTaskFailedEventAttributes {
+                    started_event_id: 3,
+                    cause: WorkflowTaskFailedCause::ResetWorkflow as i32,
+                    base_run_id: base.run_id.clone(),
+                    new_run_id: key.run_id.clone(),
+                    fork_event_version: 1,
+                    ..Default::default()
+                }
+                .into_attributes(),
+            ),
             ..Default::default()
         };
         validate(&base, &key, &history, &failure, None).unwrap();

@@ -192,7 +192,13 @@ impl WorkflowApi {
         };
         let first = &batches[0][0];
         if let Some(base) = &task.base_execution_info {
-            reset::validate(base, &key, &history, first, batches.iter().flatten().nth(1).map(|e| &**e))?;
+            reset::validate(
+                base,
+                &key,
+                &history,
+                first,
+                batches.iter().flatten().nth(1).map(|e| &**e),
+            )?;
         }
         let settings = (self.settings)(&key.namespace_id);
         let mut lease = self
