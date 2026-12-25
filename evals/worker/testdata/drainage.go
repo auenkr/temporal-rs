@@ -3,10 +3,10 @@ package workerdeployment
 
 import (
 	"context"
-    computepb "go.temporal.io/api/compute/v1"
-    wciclient "go.temporal.io/auto-scaled-workers/wci/client"
-    wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
-    deploymentspb "go.temporal.io/server/api/deployment/v1"
+	computepb "go.temporal.io/api/compute/v1"
+	wciclient "go.temporal.io/auto-scaled-workers/wci/client"
+	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
+	deploymentspb "go.temporal.io/server/api/deployment/v1"
 
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
@@ -53,13 +53,17 @@ func ParentForEval(name, id string, history historyservice.HistoryServiceClient)
 
 // Use the server's Go conversion functions with the SDK to update the
 // controller created on the isolated queue by the Rust activity.
-func ControllerUpdateForEval(c client.Client)func(context.Context,*deploymentspb.UpdateWorkerControllerInstanceInput)(*computepb.ComputeConfigSummary,error){
-    return func(ctx context.Context,input *deploymentspb.UpdateWorkerControllerInstanceInput)(*computepb.ComputeConfigSummary,error){
-        req:=&wci.UpdateWorkerControllerInstanceRequest{Identity:input.Identity,UpsertScalingGroups:scalingGroupUpdatesToWCI(input.UpsertScalingGroups),RemoveScalingGroups:input.RemoveScalingGroups}
-        handle,err:=c.UpdateWorkflow(ctx,client.UpdateWorkflowOptions{WorkflowID:wciclient.GenerateWorkerControllerInstanceWorkflowID(input.Version),UpdateName:wci.UpdateWorkerControllerInstance,Args:[]any{req},WaitForStage:client.WorkflowUpdateStageCompleted})
-        if err!=nil{return nil,err}
-        var response wci.UpdateWorkerControllerInstanceResponse
-        if err:=handle.Get(ctx,&response);err!=nil{return nil,err}
-        return wciSpecToComputeConfigSummary(response.Spec),nil
-    }
+func ControllerUpdateForEval(c client.Client) func(context.Context, *deploymentspb.UpdateWorkerControllerInstanceInput) (*computepb.ComputeConfigSummary, error) {
+	return func(ctx context.Context, input *deploymentspb.UpdateWorkerControllerInstanceInput) (*computepb.ComputeConfigSummary, error) {
+		req := &wci.UpdateWorkerControllerInstanceRequest{Identity: input.Identity, UpsertScalingGroups: scalingGroupUpdatesToWCI(input.UpsertScalingGroups), RemoveScalingGroups: input.RemoveScalingGroups}
+		handle, err := c.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{WorkflowID: wciclient.GenerateWorkerControllerInstanceWorkflowID(input.Version), UpdateName: wci.UpdateWorkerControllerInstance, Args: []any{req}, WaitForStage: client.WorkflowUpdateStageCompleted})
+		if err != nil {
+			return nil, err
+		}
+		var response wci.UpdateWorkerControllerInstanceResponse
+		if err := handle.Get(ctx, &response); err != nil {
+			return nil, err
+		}
+		return wciSpecToComputeConfigSummary(response.Spec), nil
+	}
 }

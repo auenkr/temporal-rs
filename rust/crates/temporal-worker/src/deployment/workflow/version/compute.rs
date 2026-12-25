@@ -122,53 +122,90 @@ pub(crate) fn register_status(registry: &mut Registry, client: temporalio_client
 
 use temporal_proto::temporal::{
     api::compute::v1::ComputeConfigSummary,
-    server::api::deployment::v1::{UpdateComputeConfigArgs,UpdateComputeConfigResponse,UpdateWorkerControllerInstanceInput},
+    server::api::deployment::v1::{
+        UpdateComputeConfigArgs, UpdateComputeConfigResponse, UpdateWorkerControllerInstanceInput,
+    },
 };
 
-pub(in crate::deployment::workflow) async fn update(ctx:&Context,action:&str,input:UpdateWorkerControllerInstanceInput)->Result<Option<ComputeConfigSummary>,Error>{
-    let result=ctx.execute_activity(creation::activity_options(5),action,[value::message(&input)]).get().await.map_err(|error|{
-        if let Some(cause)=error.failure().cause.as_deref() && let Some(info)=error.application_info(){
-            return Error::application(cause.message.clone(),info.r#type.clone(),info.non_retryable);
-        }
-        error
-    })?;
-    let summary:ComputeConfigSummary=decode(result.as_ref()).map_err(|e|Error::application(e.to_string(),"Internal",true))?;
+pub(in crate::deployment::workflow) async fn update(
+    ctx: &Context,
+    action: &str,
+    input: UpdateWorkerControllerInstanceInput,
+) -> Result<Option<ComputeConfigSummary>, Error> {
+    let result = ctx
+        .execute_activity(
+            creation::activity_options(5),
+            action,
+            [value::message(&input)],
+        )
+        .get()
+        .await
+        .map_err(|error| {
+            if let Some(cause) = error.failure().cause.as_deref()
+                && let Some(info) = error.application_info()
+            {
+                return Error::application(
+                    cause.message.clone(),
+                    info.r#type.clone(),
+                    info.non_retryable,
+                );
+            }
+            error
+        })?;
+    let summary: ComputeConfigSummary =
+        decode(result.as_ref()).map_err(|e| Error::application(e.to_string(), "Internal", true))?;
     Ok((!summary.scaling_groups.is_empty()).then_some(summary))
 }
 
 pub(super) struct ComputeGuard(temporal_workflow::Lock);
-impl Drop for ComputeGuard{
-    fn drop(&mut self){self.0.unlock();}
+impl Drop for ComputeGuard {
+    fn drop(&mut self) {
+        self.0.unlock();
+    }
 }
-pub(super) async fn lock(ctx:&Context,handle:&Handle)->Result<ComputeGuard,Error>{
-    let lock=state(handle).compute_lock.clone();
+pub(super) async fn lock(ctx: &Context, handle: &Handle) -> Result<ComputeGuard, Error> {
+    let lock = state(handle).compute_lock.clone();
     lock.lock(ctx).await?;
     Ok(ComputeGuard(lock))
 }
 
-pub(super) async fn install(ctx:&Context,handle:&Handle){
-    let check=handle.clone();
-    let apply=handle.clone();
-    ctx.set_update_handler("update-version-compute-config",decode::<UpdateComputeConfigArgs>,move|_|lifecycle::live(&state(&check)),move|ctx,args|{
-        let handle=apply.clone();
-        async move{
-            check_history(&ctx)?;
-            let _guard=lock(&ctx,&handle).await?;
-            let version={
-                let v=state(&handle);
-                lifecycle::live(&v)?;
-                v.data.version.as_ref().map(temporal_worker_versioning::version::to_external)
-            };
-            let request=UpdateWorkerControllerInstanceInput{version,identity:args.identity.clone(),upsert_scaling_groups:args.upsert_scaling_groups,remove_scaling_groups:args.remove_scaling_groups};
-            let summary=update(&ctx,"UpdateWorkerControllerInstance",request).await?;
-            {
-                let mut v=state(&handle);
-                v.data.compute_config=summary;
-                v.data.last_modifier_identity=args.identity;
-                v.dirty=true;
+pub(super) async fn install(ctx: &Context, handle: &Handle) {
+    let check = handle.clone();
+    let apply = handle.clone();
+    ctx.set_update_handler(
+        "update-version-compute-config",
+        decode::<UpdateComputeConfigArgs>,
+        move |_| lifecycle::live(&state(&check)),
+        move |ctx, args| {
+            let handle = apply.clone();
+            async move {
+                check_history(&ctx)?;
+                let _guard = lock(&ctx, &handle).await?;
+                let version = {
+                    let v = state(&handle);
+                    lifecycle::live(&v)?;
+                    v.data
+                        .version
+                        .as_ref()
+                        .map(temporal_worker_versioning::version::to_external)
+                };
+                let request = UpdateWorkerControllerInstanceInput {
+                    version,
+                    identity: args.identity.clone(),
+                    upsert_scaling_groups: args.upsert_scaling_groups,
+                    remove_scaling_groups: args.remove_scaling_groups,
+                };
+                let summary = update(&ctx, "UpdateWorkerControllerInstance", request).await?;
+                {
+                    let mut v = state(&handle);
+                    v.data.compute_config = summary;
+                    v.data.last_modifier_identity = args.identity;
+                    v.dirty = true;
+                }
+                lifecycle::notify(&ctx, &handle).await;
+                Ok(Some(encode(&UpdateComputeConfigResponse {})))
             }
-            lifecycle::notify(&ctx,&handle).await;
-            Ok(Some(encode(&UpdateComputeConfigResponse{})))
-        }
-    }).await;
+        },
+    )
+    .await;
 }

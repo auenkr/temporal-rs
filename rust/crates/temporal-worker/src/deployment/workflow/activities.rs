@@ -24,7 +24,7 @@ use temporal_worker_versioning::WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX;
 use temporal_worker_versioning::version as versions;
 
 pub(super) const DELETE: &str = "DeleteWorkerDeploymentVersion";
-pub(super) const ROLLBACK:&str="DeleteWorkerControllerInstanceFromDeployment";
+pub(super) const ROLLBACK: &str = "DeleteWorkerControllerInstanceFromDeployment";
 const WCI: &str = "DeleteWorkerControllerInstance";
 pub(super) const REGISTER: &str = "RegisterWorkerInVersion";
 pub(super) const SYNC: &str = "SyncWorkerDeploymentVersion";
@@ -90,7 +90,7 @@ async fn execute(
                 ..Default::default()
             }),
         )
-    } else if matches!(action,WCI|ROLLBACK) {
+    } else if matches!(action, WCI | ROLLBACK) {
         let a: DeleteWorkerControllerInstanceInput = decode(args.as_ref()).map_err(invalid)?;
         identity = a.identity;
         let mut input = std::collections::BTreeMap::new();
@@ -118,7 +118,7 @@ async fn execute(
     versions::validate_field(versions::DEPLOYMENT_NAME_FIELD, &v.deployment_name, max)
         .map_err(invalid)?;
     versions::validate_field(versions::BUILD_ID_FIELD, &v.build_id, max).map_err(invalid)?;
-    let workflow_id = if matches!(action,WCI|ROLLBACK) {
+    let workflow_id = if matches!(action, WCI | ROLLBACK) {
         format!(
             "temporal-sys-worker-controller-instance:{}:{}",
             v.deployment_name, v.build_id
@@ -209,7 +209,10 @@ async fn execute(
         let result =
             tokio::select! {()=ctx.cancel.cancelled()=>return Err(Error::canceled(None)),r=rpc=>r};
         let response = match result {
-            Err(e) if matches!(action, DELETE | WCI | ROLLBACK) && e.code() == tonic::Code::NotFound => {
+            Err(e)
+                if matches!(action, DELETE | WCI | ROLLBACK)
+                    && e.code() == tonic::Code::NotFound =>
+            {
                 return Ok(None);
             }
             Err(e) => return Err(crate::service_error(&e.into())),
