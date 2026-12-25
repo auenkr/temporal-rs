@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
@@ -718,6 +720,30 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return handle.Get(ctx, out)
 		}
+		checkLimit := func(owner string, count int) {
+			t.Helper()
+			before := describe()
+			if len(before.TaskQueueFamilies) != count {
+				t.Fatalf("%s expected %d families, got %v", owner, count, before.TaskQueueFamilies)
+			}
+			args := &deploymentspb.RegisterWorkerInVersionArgs{
+				TaskQueueName: "over-limit", TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: int32(count), Version: key,
+			}
+			err := update(version, workerdeployment.RegisterWorkerInDeploymentVersion, args, nil)
+			var failure *temporal.ApplicationError
+			want := fmt.Sprintf("maximum number of task queues (%d) have been registered in deployment", count)
+			if !errors.As(err, &failure) || failure.Type() != "errMaxTaskQueuesInVersion" || failure.Message() != want || failure.NonRetryable() {
+				t.Fatalf("%s wrong registration limit failure: %v", owner, err)
+			}
+			var details deploymentspb.MaxTaskQueuesInVersionFailureDetails
+			if err := failure.Details(&details); err != nil || !proto.Equal(details.TaskQueueFamilySummary, workerdeployment.FamilySummaryForEval(before)) {
+				t.Fatalf("%s family summary mismatch: %v, %v", owner, &details, err)
+			}
+			if !proto.Equal(before, describe()) {
+				t.Fatalf("%s rejection changed version state", owner)
+			}
+			t.Logf("%s rejected registration with Go family summary %v", owner, &details)
+		}
 		var firstVersion, deletedID, deletedStart string
 		if automatic {
 			family := "automatic-registration-" + name
@@ -1050,6 +1076,7 @@ func TestScheduleTakeover(t *testing.T) {
 			if err := update(parent, workerdeployment.DeleteDeployment, nil, nil); err == nil || !strings.Contains(err.Error(), "deployment has versions") {
 				t.Fatalf("nonempty deletion: %v", err)
 			}
+			checkLimit("Rust", 0)
 			const applicationQueue = "deployment-routing-target"
 			register := &deploymentspb.RegisterWorkerInVersionArgs{
 				TaskQueueName: applicationQueue, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: key,
@@ -1060,6 +1087,7 @@ func TestScheduleTakeover(t *testing.T) {
 			if got := describe(); got.GetStatus() != enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_INACTIVE || len(got.TaskQueueFamilies) != 1 {
 				t.Fatalf("registration: %v", got)
 			}
+			checkLimit("Rust", 1)
 			checkRouting := func(status enumspb.WorkerDeploymentVersionStatus, percentage float32) {
 				t.Helper()
 				userData, err := matching.GetTaskQueueUserData(ctx, &matchingservice.GetTaskQueueUserDataRequest{
@@ -1092,6 +1120,7 @@ func TestScheduleTakeover(t *testing.T) {
 				!proto.Equal(got.Metadata, meta.Metadata) {
 				t.Fatalf("Go lost Rust ramp or metadata: %v", got)
 			}
+			checkLimit("Go", 1)
 			promoted := timestamppb.Now()
 			if err := update(version, workerdeployment.SyncVersionState, &deploymentspb.SyncVersionStateUpdateArgs{
 				RoutingUpdateTime: promoted, CurrentSinceTime: promoted,
@@ -1152,6 +1181,7 @@ func TestScheduleTakeover(t *testing.T) {
 				if i == 1 {
 					next(startGo)
 				}
+				checkLimit([]string{"Rust", "Go"}[i], 2)
 				changed := timestamppb.Now()
 				routing := &deploymentpb.RoutingConfig{
 					RevisionNumber: int64(11 + i), CurrentVersionChangedTime: changed,

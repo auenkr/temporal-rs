@@ -1,5 +1,6 @@
 //! Deployment version workflow and synchronous or revision-based propagation.
 pub(super) mod compute;
+mod family;
 mod lifecycle;
 mod routing;
 use temporal_proto::temporal::{
@@ -440,7 +441,7 @@ fn validate_registration(
             ));
         }
     } else if data.task_queue_families.len() as i64 >= i64::from(args.max_task_queues) {
-        return Err(unsupported("task queue limit failure summary"));
+        return Err(family::limit_error(data, args.max_task_queues));
     }
     Ok(())
 }
