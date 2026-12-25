@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       nexus_tls:
-        description: Require mutual TLS between cluster HTTP gateways during global restore
+        description: Compare native HTTPS and, during global restore, mutual TLS between gateways
         type: boolean
         default: false
       keep_go_frontend:
@@ -147,7 +147,7 @@ jobs:
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
-        if: inputs.global_restore
+        if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
       - name: Install separate active and standby databases
@@ -156,7 +156,7 @@ jobs:
           evals/scripts/setup-postgres.sh global_active visibility_active
           evals/scripts/setup-postgres.sh global_standby visibility_standby
       - name: Issue temporary certificates for the two Nexus gateways
-        if: inputs.global_restore && inputs.nexus_tls
+        if: inputs.nexus_tls
         run: |
           set -eu
           umask 077
@@ -179,7 +179,7 @@ jobs:
           ln -s initial live
           echo "NEXUS_TLS_DIR=$base/initial" >> "$GITHUB_ENV"
       - name: Compare native Frontend HTTPS listeners on the namespace database
-        if: inputs.global_restore && inputs.nexus_tls && matrix.peers == 'go'
+        if: inputs.nexus_tls && matrix.peers == 'go'
         working-directory: evals
         env:
           DBNAME: temporal_namespace

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -42,10 +43,12 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 		return err
 	}
 	cfg.Certificates = []tls.Certificate{pair}
-	client := func(config *tls.Config) *http.Client {
-		return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: true}}
+	client := func(config *tls.Config, proto string) *http.Client {
+		config = config.Clone()
+		config.NextProtos = []string{proto}
+		return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: proto == "h2"}}
 	}
-	fetch := func(ctx context.Context, c *http.Client) (*x509.Certificate, error) {
+	fetch := func(ctx context.Context, c *http.Client, proto string) (*x509.Certificate, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://127.0.0.1:7243/api/v1/namespaces/temporal-system", nil)
 		if err != nil {
 			return nil, err
@@ -58,53 +61,96 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			return nil, err
 		}
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("rotation probe: %s", resp.Status)
+		if resp.StatusCode != 200 || resp.TLS.NegotiatedProtocol != proto || (resp.ProtoMajor == 2) != (proto == "h2") {
+			return nil, fmt.Errorf("rotation probe: %s %s ALPN %q, want %s", resp.Status, resp.Proto, resp.TLS.NegotiatedProtocol, proto)
 		}
 		return resp.TLS.PeerCertificates[0], nil
 	}
-	old := client(initial.Clone())
-	defer old.CloseIdleConnections()
-	before, err := fetch(ctx, old)
-	if err != nil {
-		return err
+	protocols := []string{"http/1.1", "h2"}
+	old := make(map[string]*http.Client)
+	before := make(map[string]*x509.Certificate)
+	for _, proto := range protocols {
+		old[proto] = client(initial, proto)
+		defer old[proto].CloseIdleConnections()
+		before[proto], err = fetch(ctx, old[proto], proto)
+		if err != nil {
+			return err
+		}
 	}
 	if err := publishTLS(dir, "replacement"); err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, publishTLS(dir, "initial")) }()
-	fresh := client(cfg)
-	defer fresh.CloseIdleConnections()
-	if err := awaitRestore(ctx, impl+" accepted rotated server and client", func(ctx context.Context) error {
-		after, err := fetch(ctx, fresh)
-		if err != nil {
+	for _, proto := range protocols {
+		fresh := client(cfg, proto)
+		defer fresh.CloseIdleConnections()
+		if err := awaitRestore(ctx, impl+" "+proto+" accepted rotated server and client", func(ctx context.Context) error {
+			after, err := fetch(ctx, fresh, proto)
+			if err != nil {
+				return err
+			}
+			if after.Equal(before[proto]) {
+				return fmt.Errorf("server certificate unchanged")
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		if after.Equal(before) {
-			return fmt.Errorf("server certificate unchanged")
+		if cert, err := fetch(ctx, old[proto], proto); err != nil || !before[proto].Equal(cert) {
+			return fmt.Errorf("%s lost original %s session: %v", impl, proto, err)
 		}
-		return nil
-	}); err != nil {
+		old[proto].CloseIdleConnections()
+		_, staleErr := fetch(ctx, old[proto], proto)
+		var unknown x509.UnknownAuthorityError
+		if !errors.As(staleErr, &unknown) {
+			return fmt.Errorf("%s expected rejection by old server trust roots, got %v", impl, staleErr)
+		}
+		if err := rejectOldClient(ctx, cfg, &initial.Certificates[0], proto); err != nil {
+			return fmt.Errorf("%s %s old client certificate: %w", impl, proto, err)
+		}
+		fresh.CloseIdleConnections()
+		if _, err := fetch(ctx, fresh, proto); err != nil {
+			return fmt.Errorf("%s %s replacement reconnect: %w", impl, proto, err)
+		}
+		fmt.Printf("%s %s kept established session, rejected stale roots and client, and reconnected with replacement\n", impl, proto)
+	}
+	return nil
+}
+
+// TLS 1.3 can report handshake success to the client before the server
+// verifies its certificate. Read the alert before sending HTTP data, since
+// writing a request to a closing socket can hide the alert behind a reset.
+func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate, proto string) error {
+	stale := cfg.Clone()
+	stale.NextProtos = []string{proto}
+	presented := false
+	stale.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		presented = true
+		return old, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:7243")
+	if err != nil {
 		return err
 	}
-	if cert, err := fetch(ctx, old); err != nil || !before.Equal(cert) {
-		return fmt.Errorf("%s lost original live TLS session: %v", impl, err)
+	defer raw.Close()
+	deadline, _ := ctx.Deadline()
+	if err := raw.SetDeadline(deadline); err != nil {
+		return err
 	}
-	old.CloseIdleConnections()
-	_, err = fetch(ctx, old)
-	var unknown x509.UnknownAuthorityError
-	if !errors.As(err, &unknown) {
-		return fmt.Errorf("%s expected rejection by old server trust roots, got %v", impl, err)
+	conn := tls.Client(raw, stale)
+	err = conn.HandshakeContext(ctx)
+	if err == nil {
+		var b [1]byte
+		_, err = conn.Read(b[:])
 	}
-	stale := cfg.Clone()
-	// Force presentation even when the new CA list does not match.
-	stale.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &initial.Certificates[0], nil }
-	rejected := client(stale)
-	defer rejected.CloseIdleConnections()
-	if _, err := fetch(ctx, rejected); err == nil || !strings.Contains(err.Error(), "remote error: tls:") {
-		return fmt.Errorf("%s old client certificate rejection: %v", impl, err)
+	state := conn.ConnectionState()
+	var remote *net.OpError
+	if !presented || state.NegotiatedProtocol != proto || !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != "tls: unknown certificate authority" {
+		return fmt.Errorf("expected unknown CA alert, presented=%t ALPN=%q, got %v", presented, state.NegotiatedProtocol, err)
 	}
-	fmt.Printf("%s kept established session and rejected old trust and identity on reconnect\n", impl)
+	fmt.Printf("%s old client %s rejected: %v\n", proto, raw.LocalAddr(), err)
 	return nil
 }
 
