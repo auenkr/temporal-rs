@@ -69,6 +69,9 @@ func TestRustActiveSchedule(t *testing.T) {
   require.True(t,proto.Equal(x,read()))
  }
  write("state",initial)
+ write("unsolicited",&schedulespb.BufferedStart{RunId:"unexpected"})
+ invoke(at,true,"unsolicited")
+ require.True(t,proto.Equal(initial,read()))
  require.Empty(t,invoke(at.Add(-time.Second),false))
  request:=&workflowservice.StartWorkflowExecutionRequest{}
  require.NoError(t,proto.Unmarshal(invoke(at,false),request))

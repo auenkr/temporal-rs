@@ -35,8 +35,8 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
  if s.closed || s.sentinel || s.workflow_migration.is_some() || !state.backfillers.is_empty()
  || !inv.cancel_workflows.is_empty() || !inv.terminate_workflows.is_empty()
  || !info.running_workflows.is_empty() || info.buffer_size != 0
- || !schedule.state.as_ref().is_some_and(|v| !v.paused && !v.limited_actions)
- || !schedule.policies.as_ref().is_some_and(|p| p.overlap_policy==skip)
+ || schedule.state.as_ref().is_none_or(|v| v.paused || v.limited_actions)
+ || schedule.policies.as_ref().is_none_or(|p| p.overlap_policy!=skip)
  || period.seconds < 1 || period.nanos!=0 || interval.phase.unwrap_or_default()!=Default::default()
  || *spec != (ScheduleSpec{interval:spec.interval.clone(),..Default::default()})
  || state.last_completion_result.as_ref().is_some_and(|r|r.failure.is_some() || r.success.is_some())
@@ -45,10 +45,12 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
  if target.workflow_id.is_empty() || target.versioning_override.is_some() {return Err("unsupported target".into());}
  let g = state.generator_state.as_mut().ok_or("missing generator")?;
  let watermark = g.last_processed_time.ok_or("missing watermark")?;
+ let reply = std::env::args().nth(2);
  if inv.buffered_starts.is_empty() {
+ if reply.is_some() {return Err("no durable start for reply".into())}
  let fire = watermark.seconds.div_euclid(period.seconds).checked_add(1).and_then(|n|n.checked_mul(period.seconds)).ok_or("interval overflow")?;
  if fire > now {return Ok(())}
- if now-fire >= period.seconds {return Err("catchup not supported".into())}
+ if now.saturating_sub(fire) >= period.seconds {return Err("catchup not supported".into())}
  let at = chrono::DateTime::from_timestamp(fire,0).ok_or("bad fire time")?;
  let ms = at.timestamp_millis();
  let key = format!("{}-{}-{}-{ms}-{ms}",strconv::quote(&s.namespace_id),strconv::quote(&s.schedule_id),s.conflict_token);
@@ -60,7 +62,7 @@ fn main() -> Result<(),Box<dyn std::error::Error>> {
  }
  let [b] = inv.buffered_starts.as_mut_slice() else {return Err("multiple starts".into())};
  if b.manual || b.attempt!=1 || b.backoff_time.is_some() || b.overlap_policy!=skip || b.request_id.is_empty() || b.workflow_id.is_empty() || b.nominal_time.is_none() || b.nominal_time!=g.last_processed_time || b.actual_time!=b.nominal_time {return Err("unsupported start".into())}
- if let Some(path)=std::env::args().nth(2) {
+ if let Some(path)=reply {
  let result=BufferedStart::decode(fs::read(path)?.as_slice())?;
  if result.request_id!=b.request_id || result.workflow_id!=b.workflow_id || result.run_id.is_empty() || result.start_time.is_none() {return Err("mismatched start result".into())}
  if !b.run_id.is_empty() {
