@@ -1097,3 +1097,10 @@ This avoids publishing work while probing ownership.
 The transport currently opens a fresh TLS connection per request.
 The test covers outbound peer TLS through terminating proxies. It
 does not enable a local HTTPS listener or measure connection reuse.
+
+Verification at e7cda2a3 also passed all ten plaintext peer and
+replication configurations (51690355952), joint HTTP takeover
+(51690355779), standalone delivery (51690355777), official SDK
+(51690356583) and full CI (51690240484). These changes are separate
+from the HTTP completion candidate 67bb2ad9, whose exact-head SDK
+and CI results are 51681666242 and 51681666411.
