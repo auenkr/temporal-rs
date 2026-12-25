@@ -45,12 +45,18 @@ async fn main() -> anyhow::Result<()> {
     let mut registry = Registry::new();
     parent_close::register_workflow(&mut registry);
     let mode = env::var("PARENT_CLOSE_MODE")?;
-    if mode == "remote" {
-        // A loopback fixture returns real NamespaceNotActive gRPC details and injects
-        // remote Frontend failures. Keep the production client and timeout propagation.
-        let port = env::var("PARENT_CLOSE_PORT")?.parse::<u16>()?;
-        let address = format!("127.0.0.1:{port}");
-        let history = HistoryServiceClient::connect(format!("http://{address}")).await?;
+    let live = mode == "two-cluster";
+    let settings = temporal_dynamicconfig::MemoryClient::new();
+    let _slot = live.then(||settings.override_setting(&temporal_dynamicconfig::keys::NUM_PARENT_CLOSE_POLICY_SYSTEM_WORKFLOWS,1));
+    if mode == "remote" || live {
+        let (local, target,address,history_address) = if live {
+            ("standby","active","127.0.0.1:7233".to_owned(),"127.0.0.1:8234".to_owned())
+        } else {
+            let port = env::var("PARENT_CLOSE_PORT")?.parse::<u16>()?;
+            let addr=format!("127.0.0.1:{port}");
+            ("west","east",addr.clone(),addr)
+        };
+        let history=HistoryServiceClient::connect(format!("http://{history_address}")).await?;
         let connection = Connection::new(Target::Host(address), Options::default())
             .map_err(anyhow::Error::msg)?;
         let frontend = Arc::new(temporal_client::DirectClient::new(
@@ -58,10 +64,10 @@ async fn main() -> anyhow::Result<()> {
             temporal_client::Timeouts::FRONTEND,
         ));
         let remote = parent_close::Forwarding::new(
-            "west".into(),
-            temporal_dynamicconfig::Collection::noop(),
+            local.into(),
+            temporal_dynamicconfig::Collection::new(settings),
             move |cluster| {
-                if cluster != "east" {
+                if cluster != target {
                     return Err(temporal_common::error::ServiceError::invalid_argument(
                         "unknown remote cluster",
                     ));
@@ -77,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(
-        matches!(mode.as_str(), "workflow" | "full" | "remote"),
+        matches!(mode.as_str(), "workflow" | "full" | "remote" | "two-cluster"),
         "invalid mode"
     );
     if mode == "full" {
@@ -88,7 +94,8 @@ async fn main() -> anyhow::Result<()> {
             Handler::noop(),
         );
     }
-    let connection = Connection::new(Target::Host("127.0.0.1:7233".into()), Options::default())
+    let source=if live {"127.0.0.1:8233"}else{"127.0.0.1:7233"};
+    let connection = Connection::new(Target::Host(source.into()), Options::default())
         .map_err(anyhow::Error::msg)?;
     let frontend = worker::Frontend::new(connection);
     let config = worker::WorkerConfig::new(&ns, &queue, "rust-parent-close");

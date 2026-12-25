@@ -407,6 +407,9 @@ impl WorkflowApi {
             target.run_id.clear();
         }
         let shard = self.shard()?;
+        // Standby may not have received this run yet. The processor needs the active
+        // cluster even when the execution is absent locally.
+        Self::active_namespace(&shard, &target.namespace_id).await?;
         let mut lease = self.running(&shard, target, None).await?;
         let state = lease.state().expect("loaded");
         require_active(state, shard.as_ref())?;

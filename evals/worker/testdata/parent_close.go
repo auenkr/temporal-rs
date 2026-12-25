@@ -15,20 +15,29 @@ type evalBean struct {
 	client.Bean
 	history historyservice.HistoryServiceClient
 	remote  grpc.ClientConnInterface
+	target string
 }
 
 func (b evalBean) GetHistoryClient() historyservice.HistoryServiceClient { return b.history }
 
 func EvalActivity(history historyservice.HistoryServiceClient, remote grpc.ClientConnInterface) func(context.Context, Request) error {
-	p := &Processor{clientBean: evalBean{history: history, remote: remote}, currentCluster: "west", metricsHandler: metrics.NoopMetricsHandler,
-		cfg: Config{NumParentClosePolicySystemWorkflows: func() int { return 1000 }}}
+	return evalProcessor(history,remote,"west","east",1000)
+}
+
+func EvalLiveActivity(history historyservice.HistoryServiceClient,remote grpc.ClientConnInterface) func(context.Context,Request) error {
+ return evalProcessor(history,remote,"standby","active",1)
+}
+
+func evalProcessor(history historyservice.HistoryServiceClient, remote grpc.ClientConnInterface, origin,target string,slots int) func(context.Context, Request) error {
+	p := &Processor{clientBean: evalBean{history: history, remote: remote,target:target}, currentCluster: origin, metricsHandler: metrics.NoopMetricsHandler,
+		cfg: Config{NumParentClosePolicySystemWorkflows: func() int { return slots }}}
 	return func(ctx context.Context, r Request) error {
 		return ProcessorActivity(context.WithValue(ctx, processorContextKey, p), r)
 	}
 }
 
 func (b evalBean) GetRemoteFrontendClient(name string) (grpc.ClientConnInterface, workflowservice.WorkflowServiceClient, error) {
-	if b.remote == nil || name != "east" {
+	if b.remote == nil || name != b.target {
 		return nil, nil, fmt.Errorf("unexpected remote cluster %q", name)
 	}
 	return b.remote, workflowservice.NewWorkflowServiceClient(b.remote), nil
