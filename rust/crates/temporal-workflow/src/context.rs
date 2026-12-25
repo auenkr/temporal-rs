@@ -564,6 +564,8 @@ impl Context {
                     || options.task_queue == env.info.task_queue,
                 task_queue: queue(or(&options.task_queue, &env.info.task_queue)),
                 input,
+                // Go sends it even if nothing is in it.
+                header: Some(Default::default()),
                 schedule_to_close_timeout: Some(to_proto_duration(options.schedule_to_close)),
                 schedule_to_start_timeout: Some(to_proto_duration(options.schedule_to_start)),
                 start_to_close_timeout: Some(to_proto_duration(options.start_to_close)),

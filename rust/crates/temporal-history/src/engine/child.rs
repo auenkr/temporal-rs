@@ -59,12 +59,16 @@ pub enum ChildTransfer {
 }
 
 pub enum CloseTransfer {
+    Processor(WorkflowExecution, Vec<ChildExecutionInfo>),
     Notify(Box<api::RecordChildExecutionCompletedRequest>),
     Terminate(Box<api::TerminateWorkflowExecutionRequest>),
     Cancel(Box<api::RequestCancelWorkflowExecutionRequest>),
 }
 
-fn close_children(state: &MutableState) -> Result<Vec<CloseTransfer>> {
+fn close_children(
+    state: &MutableState,
+    config: &Arc<temporal_dynamicconfig::Collection>,
+) -> Result<Vec<CloseTransfer>> {
     use temporal_proto::temporal::api::workflowservice::v1 as public;
     let key = state.workflow_key();
     let parent = WorkflowExecution {
@@ -72,6 +76,26 @@ fn close_children(state: &MutableState) -> Result<Vec<CloseTransfer>> {
         run_id: key.run_id,
     };
     let mut actions = Vec::new();
+    use temporal_dynamicconfig::keys;
+    let children = state.pending().children().items();
+    // Go includes abandoned children when deciding whether to use the processor.
+    if !children.is_empty()
+        && keys::ENABLE_PARENT_CLOSE_POLICY_WORKER.get(config).get()
+        && children.len() as i64
+            >= keys::PARENT_CLOSE_POLICY_THRESHOLD
+                .get(config)
+                .value(state.namespace().name())
+    {
+        let batch: Vec<_> = children
+            .values()
+            .filter(|c| c.parent_close_policy() != ParentClosePolicy::Abandon)
+            .map(|c| (**c).clone())
+            .collect();
+        if !batch.is_empty() {
+            actions.push(CloseTransfer::Processor(parent, batch));
+        }
+        return Ok(actions);
+    }
     for child in state.pending().children().items().values() {
         if child.parent_close_policy() == ParentClosePolicy::Abandon {
             continue;
@@ -440,13 +464,29 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(Vec::new());
         }
-        let mut actions = close_children(state)?;
         let info = state.execution_info();
-        if !state.has_parent() || !info.new_execution_run_id.is_empty() {
+        let notify = state.has_parent() && info.new_execution_run_id.is_empty();
+        if !notify && state.pending().children().items().is_empty() {
+            lease.release()?;
+            return Ok(Vec::new());
+        }
+        let event = loader(shard.as_ref()).completion_event(state).await?;
+        // A later reset can race a normal close. Only a resetter termination is exempt.
+        let reset = matches!(event.attributes.as_ref(), Some(Attributes::WorkflowExecutionTerminatedEventAttributes(a)) if a.identity=="history-resetter");
+        let mut actions = if reset
+            && !info.reset_run_id.is_empty()
+            && temporal_dynamicconfig::keys::ALLOW_RESET_WITH_PENDING_CHILDREN
+                .get(&self.dynamic)
+                .value(state.namespace().name())
+        {
+            Vec::new()
+        } else {
+            close_children(state, &self.dynamic)?
+        };
+        if !notify || reset {
             lease.release()?;
             return Ok(actions);
         }
-        let event = loader(shard.as_ref()).completion_event(state).await?;
         let request = api::RecordChildExecutionCompletedRequest {
             namespace_id: info.parent_namespace_id.clone(),
             parent_execution: Some(WorkflowExecution {
@@ -464,7 +504,7 @@ impl WorkflowApi {
             completion_event: Some((*event).clone()),
         };
         lease.release()?;
-        actions.push(CloseTransfer::Notify(Box::new(request)));
+        actions.insert(0, CloseTransfer::Notify(Box::new(request)));
         Ok(actions)
     }
 

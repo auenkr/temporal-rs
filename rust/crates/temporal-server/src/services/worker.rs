@@ -38,6 +38,7 @@ use crate::startup::{Listener, Service, Shared};
 
 /// Turns on the batcher and the scheduler for one namespace.
 const BATCH_NAMESPACE: &str = "TEMPORAL_WORKER_BATCH_NAMESPACE";
+const GLOBAL_NAMESPACE: &str = "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE";
 /// Turns on namespace replication if it is `true`.
 const REPLICATION: &str = "TEMPORAL_WORKER_NAMESPACE_REPLICATION";
 
@@ -64,6 +65,7 @@ fn admin_batch_limiter(
 pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
     cfg!(feature = "worker-batch")
         && (env(BATCH_NAMESPACE).is_some_and(|name| !name.is_empty())
+            || env(GLOBAL_NAMESPACE).is_some_and(|name| !name.is_empty())
             || env(REPLICATION).is_some_and(|value| value == "true"))
 }
 
@@ -71,7 +73,12 @@ pub fn is_enabled(env: impl Fn(&str) -> Option<String>) -> bool {
 #[cfg(feature = "worker-batch")]
 pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let is_set = |name| std::env::var(name).is_ok_and(|value| !value.is_empty());
-    let manager = if is_set(BATCH_NAMESPACE) {
+    let manager = if is_set(GLOBAL_NAMESPACE) {
+        if std::env::var_os(BATCH_NAMESPACE).is_some() {
+            return Err("select either global eval or batch worker".into());
+        }
+        Some(build_global(shared)?)
+    } else if is_set(BATCH_NAMESPACE) {
         Some(build_batch(shared)?)
     } else {
         None
@@ -115,6 +122,47 @@ async fn build_replicator(shared: &Shared) -> Result<replicator::Dependencies, S
         executor: TaskExecutor::new(current_cluster, metadata, shared.metrics.clone()),
         metrics: shared.metrics.clone(),
     })
+}
+
+/// Dedicated eval queues share the namespace manager's ownership and drain logic.
+#[cfg(feature = "worker-batch")]
+fn build_global(shared: &Shared) -> Result<NamespaceManager, String> {
+    let namespace = std::env::var(GLOBAL_NAMESPACE).map_err(|e| e.to_string())?;
+    let clients = shared.clients.clone();
+    let dlq = temporal_worker::dlq::Dlq {
+        history: clients.history(),
+        admin: Arc::new(move |cluster| Ok(clients.admin(cluster)?)),
+    };
+    let clients = shared.clients.clone();
+    let forwarding = temporal_worker::parent_close::Forwarding::new(
+        shared.cluster.current_cluster_name().to_owned(),
+        shared.dynamic_config.clone(),
+        move |name| Ok(clients.remote_frontend(name)?.client),
+    );
+    let global = temporal_worker::global::Global::isolated(
+        namespace,
+        Frontend::new(shared.rpc.local_frontend()),
+        shared.dynamic_config.clone(),
+        shared.metrics.clone(),
+        Arc::new(dlq),
+        forwarding,
+    )?;
+    // The activity scans the entire SQL store, even from an eval namespace.
+    // Only opt in on a disposable database dedicated to this comparison.
+    let global = if std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1")
+        && shared.config.persistence.default_store_type() == "sql"
+        && temporal_worker::scanner::is_enabled(&shared.dynamic_config)
+    {
+        let tasks = shared
+            .persistence
+            .task_manager()
+            .map_err(|e| e.to_string())?;
+        global.with_scanner(tasks, shared.clients.frontend())
+    } else {
+        global
+    };
+    let hostname = format!("rust-global-{}", std::process::id());
+    namespace_manager(shared, hostname, Arc::new(global))
 }
 
 /// Opt in for one namespace. No wildcard registration is safe while other per-namespace components

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -19,8 +21,11 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/service/worker/batcher"
+	"go.temporal.io/server/service/worker/scanner"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -290,4 +295,202 @@ func runBatchCLI(t *testing.T, impl, frontend, history, matching string) []int {
 		}
 	}
 	return out
+}
+
+// A single real Rust server process must own the workflow, dedicated DLQ
+// activities and parent-close processor. Never target a production namespace.
+func TestGlobalWorkerCLI(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	ns := "evals-global-" + uuid.NewString()
+	env, err := serverEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+	scan := os.Getenv("GLOBAL_SCANNER_TEST") == "1"
+	if scan {
+		if os.Getenv("DBNAME") != "temporal_global_scanner_eval" {
+			t.Fatal("scanner requires its own disposable store")
+		}
+		env = append(env, "TEMPORAL_WORKER_SCANNER_EVAL=1")
+	}
+	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}, Env: env, LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Kill()
+	pid := workerProcess(t, c, binaries[cluster.Rust])
+	identity := fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, ns)
+	cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	svc := cli.WorkflowService()
+	_, err = svc.RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err = cli.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: ns}); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	verify := func(run client.WorkflowRun, queue string) *historypb.History {
+		history := &historypb.History{}
+		t.Helper()
+		events := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		workflows, activities := 0, 0
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			history.Events = append(history.Events, event)
+			if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+				t.Fatal(failed)
+			}
+			if a := event.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+				if a.Identity != identity {
+					t.Fatalf("workflow owner %q", a.Identity)
+				}
+				workflows++
+			}
+			if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+				if a.TaskQueue.Name != queue || a.Header == nil || len(a.Header.Fields) != 0 {
+					t.Fatalf("unexpected activity queue or header %v", a)
+				}
+			}
+			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
+				if a.Identity != identity || a.Attempt != 1 {
+					t.Fatalf("activity %v", a)
+				}
+				activities++
+			}
+		}
+		if workflows < 2 || activities != 1 {
+			t.Fatalf("missing tasks on %s workflows=%d activities=%d", queue, workflows, activities)
+		}
+		t.Logf("%s served %s workflow and %s activity", identity, run.GetID(), queue)
+		return history
+	}
+	const parentQueue = "temporal-sys-processor-parent-close-policy"
+	run, err := cli.SignalWithStartWorkflow(ctx, "eval-parent", "ParentClosePolicyProcessorChannelName", map[string]any{"Executions": []any{}}, client.StartWorkflowOptions{TaskQueue: parentQueue}, "temporal-sys-parent-close-policy-workflow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.Get(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	verify(run, parentQueue)
+	// An unknown category has a deterministic, terminal Go History response.
+	// This exercises the actual History routing without reading any real DLQ.
+	job, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-merge", TaskQueue: primitives.DefaultWorkerTaskQueue}, "temporal-sys-dlq-workflow", map[string]any{"WorkflowType": "merge", "MergeParams": map[string]any{"TaskCategoryID": -77, "SourceCluster": ns, "TargetCluster": ns, "BatchSize": 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job.Get(ctx, nil); err == nil || !strings.Contains(err.Error(), "Invalid task category id: -77") {
+		t.Fatalf("unexpected DLQ outcome %v", err)
+	}
+	verify(job, primitives.DLQActivityTQ)
+	const scannerQueue = "temporal-sys-tq-scanner-taskqueue-0"
+	if scan {
+		const scannerID = "temporal-sys-tq-scanner"
+		const scannerType = "temporal-sys-tq-scanner-workflow"
+		for {
+			state, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+			if err == nil {
+				event, err := cli.GetWorkflowHistory(ctx, scannerID, state.WorkflowExecutionInfo.Execution.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := event.GetWorkflowExecutionStartedEventAttributes()
+				if a.GetIdentity() != identity || a.GetCronSchedule() != "0 */12 * * *" || a.GetTaskQueue().GetName() != scannerQueue ||
+					a.GetWorkflowType().GetName() != scannerType || a.GetWorkflowRunTimeout().AsDuration() != 5*24*time.Hour {
+					t.Fatalf("unexpected server scanner start %v", a)
+				}
+				t.Logf("server scanner %s cron %s", identity, a.CronSchedule)
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		// Exercise the real cron timer without changing the server's twelve-hour schedule.
+		const probe = "eval-scanner-cron"
+		first, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: probe, TaskQueue: scannerQueue, CronSchedule: "@every 3s"}, scannerType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := first.GetRunID()
+		for i := 0; i < 2; i++ {
+			events := cli.GetWorkflowHistory(ctx, probe, id, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+			// Go History can rewrite a close-only response into ContinuedAsNew
+			// for clients without FollowsNextRunID. Verify the actual close in
+			// the unfiltered history, including the successful completion.
+			if _, err := events.Next(); err != nil {
+				t.Fatal(err)
+			}
+			history := verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
+			closeEvent := history.Events[len(history.Events)-1]
+			next := closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId()
+			if next == "" || next == id {
+				t.Fatalf("missing cron successor %v", closeEvent)
+			}
+			a := history.Events[0].GetWorkflowExecutionStartedEventAttributes()
+			if i == 1 && (a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetContinuedExecutionRunId() != first.GetRunID()) {
+				t.Fatalf("second run was not started by cron %v", a)
+			}
+			replayer := worker.NewWorkflowReplayer()
+			scanner.RegisterForEval(replayer)
+			if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
+				t.Fatalf("Go cron replay: %v", err)
+			}
+			encoded, err := proto.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(ctx, os.Getenv("SCANNER_WORKER"), "--replay")
+			cmd.Env = append(os.Environ(), "TEMPORAL_NAMESPACE="+ns)
+			cmd.Stdin = bytes.NewReader(encoded)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("Rust cron replay: %v %s", err, output)
+			}
+			t.Logf("scanner cron run %d %s successor %s", i+1, id, next)
+			id = next
+		}
+		if err := cli.TerminateWorkflow(ctx, probe, "", "cron comparison complete"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, queue := range []string{parentQueue, primitives.DefaultWorkerTaskQueue, primitives.DLQActivityTQ, scannerQueue} {
+		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			local, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 1
+			if (queue == primitives.DLQActivityTQ && kind == enumspb.TASK_QUEUE_TYPE_WORKFLOW) || (queue == scannerQueue && !scan) {
+				want = 0
+			}
+			if len(local.Pollers) != want || (want == 1 && local.Pollers[0].Identity != identity) {
+				t.Fatalf("queue %s %v expected %d owners with identity %q, got %v", queue, kind, want, identity, local.Pollers)
+			}
+			t.Logf("global queue %s %v owners=%d", queue, kind, want)
+			response, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: "temporal-system", TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(response.Pollers) != 0 {
+				t.Fatalf("unexpected system pollers %v", response.Pollers)
+			}
+		}
+	}
 }
