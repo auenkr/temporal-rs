@@ -822,3 +822,41 @@ request three times and observed one target execution and one callback.
 Worker components 51773061444 passed. After Actions formatting at
 67534393, default-build CI 51773149560 passed 176/176 comparisons
 with the eval-only registration feature disabled.
+
+### Direct Rust scheduler dispatch with paired Go control
+
+The scheduler_active trial now creates two distinct schedule IDs per
+service combination. Both use a paused cluster schedule and a private
+active snapshot. The Go control transports the emitted request via
+WorkflowService. With eval-scheduler-dispatch enabled, the Rust example
+opens an official temporalio_client connection and calls WorkflowService
+directly, using the persisted request ID, callback and workflow ID.
+Its stdout reports the request after dispatch. Go never relays it in
+the Rust arm. Dispatch requires the local eval Frontend, an evals-
+namespace and the sentinel-test queue. No shared poller is started.
+
+In --lose-reply mode Rust waits for a successful start with a nonempty
+run ID and exits without recording the response. The test discovers
+the current run separately through DescribeWorkflowExecution. It checks
+the private protobuf after each of the first two process exits for
+one pending start, no run ID or start time, no acknowledgment and zero
+actions. The target already has one standby callback, including the exact
+token header. After the same-owner History restart and Go takeover,
+--dispatch records the third response directly in Rust. Two additional
+processes must emit nothing. Count all target rows by prefix to detect
+both duplicate runs and accidentally regenerated workflow IDs.
+
+Use evals.yml with scenario=scheduler_active and iterations=1 for the
+paired matrix. The Rust SDK feature is opt-in on the example crate.
+The separate eval-scheduler-start History gate still covers registration
+only. This fixture tests recovery from an ambiguous success across
+process restarts. It does not inject a network outage inside the SDK retry loop.
+
+At ee9a5660, scheduler_active 51779702346 passed all 16 trials. Each
+of the four transport and History pairings appeared four times. CHASM
+interop 51779705753, Matching 51781077733, Persistence 51781073817 and
+default CI 51779653242 (176/176) passed. Worker 51779746344 passed
+on retry after deployment-parent timed out at takeover_test.go:852
+on the first run. No deadline change was needed. The initial manifest
+push preceded Actions lockfile generation. Use the post-lock results
+above for this branch.
