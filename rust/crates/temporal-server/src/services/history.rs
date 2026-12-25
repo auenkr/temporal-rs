@@ -216,6 +216,10 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
         matching,
         dynamic_config: shared.dynamic_config.clone(),
         controller: controller.clone(),
+        task_queues: shared
+            .persistence
+            .history_task_queue_manager()
+            .map_err(|e| e.to_string())?,
         current_host: shared.host.address().to_owned(),
         owner: Box::new(move |id| {
             resolver
