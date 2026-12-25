@@ -23,7 +23,7 @@ func ApplicationSubset() []Scenario {
 			selected = append(selected, s)
 		}
 	}
-	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout}, Scenario{Name: "cancellation", Run: applicationCancellation}, Scenario{Name: "heartbeat_cancel", Run: applicationHeartbeatCancel}, Scenario{Name:"heartbeat_retry",Run:applicationHeartbeatRetry})
+	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout}, Scenario{Name: "cancellation", Run: applicationCancellation}, Scenario{Name: "heartbeat_cancel", Run: applicationHeartbeatCancel}, Scenario{Name: "heartbeat_retry", Run: applicationHeartbeatRetry})
 }
 
 // SetupExternalApplication never constructs or starts a Go poller.

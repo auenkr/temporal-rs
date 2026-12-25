@@ -33,7 +33,8 @@ impl EchoActivities {
         let saved: Option<String> = ctx.heartbeat_details().deserialize()?;
         match (ctx.info().attempt, saved) {
             (1, None) => {
-                ctx.record_heartbeat(uuid::Uuid::new_v4().to_string()).await?;
+                ctx.record_heartbeat(uuid::Uuid::new_v4().to_string())
+                    .await?;
                 Err(ActivityError::WillCompleteAsync)
             }
             (2, Some(value)) => Ok(value),
@@ -163,10 +164,17 @@ pub struct HeartbeatRetry {}
 impl HeartbeatRetry {
     #[run(name = "heartbeatRetryWorkflow")]
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
-        let policy = temporalio_common::RetryPolicy::builder().initial_interval(Duration::from_millis(100)).maximum_attempts(2).build();
+        let policy = temporalio_common::RetryPolicy::builder()
+            .initial_interval(Duration::from_millis(100))
+            .maximum_attempts(2)
+            .build();
         let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
-            .heartbeat_timeout(Duration::from_secs(2)).retry_policy(policy).build();
-        Ok(ctx.execute_activity(EchoActivities::checkpoint, (), options).await?)
+            .heartbeat_timeout(Duration::from_secs(2))
+            .retry_policy(policy)
+            .build();
+        Ok(ctx
+            .execute_activity(EchoActivities::checkpoint, (), options)
+            .await?)
     }
 }
 
