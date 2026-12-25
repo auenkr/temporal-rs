@@ -99,6 +99,8 @@ jobs:
           grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/threshold-rust' "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/threshold-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-rust' "$RUNNER_TEMP/parent-close.log"
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:

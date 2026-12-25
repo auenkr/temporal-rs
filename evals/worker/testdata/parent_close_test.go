@@ -2,6 +2,16 @@ package main
 
 import (
 	"context"
+    "net"
+    "strconv"
+    "strings"
+    "sync"
+    "reflect"
+    "go.temporal.io/api/serviceerror"
+    "go.temporal.io/sdk/converter"
+    "google.golang.org/grpc"
+    "google.golang.org/grpc/status"
+    "google.golang.org/grpc/codes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -104,7 +114,7 @@ func TestParentCloseHandoff(t *testing.T) {
 					w := worker.New(cli, queue, worker.Options{Identity: "go-parent-close", LocalActivityWorkerOnly: mode != "full"})
 					w.RegisterWorkflowWithOptions(pcp.ProcessorWorkflow, workflow.RegisterOptions{Name: processor})
 					if mode == "full" {
-						w.RegisterActivityWithOptions(pcp.EvalActivity(historyservice.NewHistoryServiceClient(conn)), activity.RegisterOptions{Name: processActivity})
+						w.RegisterActivityWithOptions(pcp.EvalActivity(historyservice.NewHistoryServiceClient(conn),nil), activity.RegisterOptions{Name: processActivity})
 					}
 					if err := w.Start(); err != nil {
 						t.Fatal(err)
@@ -234,6 +244,7 @@ func TestParentCloseHandoff(t *testing.T) {
 			}
 		})
 	}
+    for _,lang:=range []string{"go","rust"}{ t.Run("remote-"+lang,func(t *testing.T){testRemote(t,ctx,cli,env.Namespace,lang)}) }
 	testThreshold(t,ctx,cli,c,childrenQueue)
 }
 
@@ -306,4 +317,92 @@ func testThreshold(t *testing.T,ctx context.Context,cli client.Client,c *cluster
             }
         })
     }
+}
+
+// Serve typed internode failures over gRPC. The live activity must group the
+// two affected children and retry delivery after each remote failure.
+type inactiveHistory struct{ historyservice.UnimplementedHistoryServiceServer }
+func (inactiveHistory) TerminateWorkflowExecution(context.Context,*historyservice.TerminateWorkflowExecutionRequest)(*historyservice.TerminateWorkflowExecutionResponse,error){
+    return nil,serviceerror.ToStatus(serviceerror.NewNamespaceNotActive("orders","west","east")).Err()
+}
+func (inactiveHistory) RequestCancelWorkflowExecution(context.Context,*historyservice.RequestCancelWorkflowExecutionRequest)(*historyservice.RequestCancelWorkflowExecutionResponse,error){
+    return nil,serviceerror.ToStatus(serviceerror.NewNamespaceNotActive("orders","west","east")).Err()
+}
+
+type remoteCapture struct{
+    workflowservice.UnimplementedWorkflowServiceServer
+    mu sync.Mutex
+    requests []*workflowservice.SignalWithStartWorkflowExecutionRequest
+    limits []time.Duration
+}
+func (s *remoteCapture) SignalWithStartWorkflowExecution(ctx context.Context,r *workflowservice.SignalWithStartWorkflowExecutionRequest)(*workflowservice.SignalWithStartWorkflowExecutionResponse,error){
+    deadline,_:=ctx.Deadline()
+    s.mu.Lock()
+    s.requests=append(s.requests,r)
+    s.limits=append(s.limits,time.Until(deadline))
+    n:=len(s.requests)
+    s.mu.Unlock()
+    switch n {
+    case 1:return nil,status.Error(codes.Unavailable,"injected remote outage")
+    case 2:
+        select{case <-ctx.Done():return nil,ctx.Err();case <-time.After(time.Second):return nil,status.Error(codes.Internal,"missing deadline")}
+    }
+    return &workflowservice.SignalWithStartWorkflowExecutionResponse{RunId:"accepted"},nil
+}
+
+func testRemote(t *testing.T,parent context.Context,cli client.Client,namespace,lang string){
+    ctx,cancel:=context.WithTimeout(parent,75*time.Second)
+    defer cancel()
+    listener,err:=net.Listen("tcp","127.0.0.1:0")
+    if err!=nil{t.Fatal(err)}
+    server:=grpc.NewServer()
+    capture:=&remoteCapture{}
+    workflowservice.RegisterWorkflowServiceServer(server,capture)
+    historyservice.RegisterHistoryServiceServer(server,&inactiveHistory{})
+    go func(){_ = server.Serve(listener)}()
+    defer server.Stop()
+    queue:="eval-parent-close-remote-"+lang
+    if lang=="go"{
+        conn,err:=rpc.Dial(listener.Addr().String(),nil,log.NewNoopLogger(),metrics.NoopMetricsHandler)
+        if err!=nil{t.Fatal(err)}
+        defer conn.Close()
+        w:=worker.New(cli,queue,worker.Options{Identity:"go-parent-close"})
+        w.RegisterWorkflowWithOptions(pcp.ProcessorWorkflow,workflow.RegisterOptions{Name:processor})
+        w.RegisterActivityWithOptions(pcp.EvalActivity(historyservice.NewHistoryServiceClient(conn),conn),activity.RegisterOptions{Name:processActivity})
+        if err:=w.Start();err!=nil{t.Fatal(err)}
+        defer w.Stop()
+    }else{
+        cmd:=exec.CommandContext(ctx,os.Getenv("PARENT_CLOSE_WORKER"))
+        cmd.Env=append(os.Environ(),"TEMPORAL_NAMESPACE="+namespace,"TASK_QUEUE="+queue,"PARENT_CLOSE_MODE=remote","PARENT_CLOSE_PORT="+strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+        cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
+        if err:=cmd.Start();err!=nil{t.Fatal(err)}
+        defer func(){_ = cmd.Process.Signal(os.Interrupt);if err:=cmd.Wait();err!=nil{t.Error(err)}}()
+    }
+    batch:=pcp.Request{ParentExecution:&commonpb.WorkflowExecution{WorkflowId:"parent",RunId:"parent-run"}}
+    for i,policy:=range []enumspb.ParentClosePolicy{enumspb.PARENT_CLOSE_POLICY_TERMINATE,enumspb.PARENT_CLOSE_POLICY_REQUEST_CANCEL,enumspb.PARENT_CLOSE_POLICY_ABANDON}{
+        batch.Executions=append(batch.Executions,pcp.RequestDetail{Namespace:"orders",NamespaceID:"orders-id",WorkflowID:fmt.Sprintf("child-%d",i),RunID:"first-run",Policy:policy})
+    }
+    run,err:=cli.SignalWithStartWorkflow(ctx,queue,"ParentClosePolicyProcessorChannelName",batch,client.StartWorkflowOptions{TaskQueue:queue},processor)
+    if err!=nil{t.Fatal(err)}
+    if err:=run.Get(ctx,nil);err!=nil{t.Fatal(err)}
+    it:=cli.GetWorkflowHistory(ctx,queue,run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+    var attempt int32
+    for it.HasNext(){
+        event,err:=it.Next()
+        if err!=nil{t.Fatal(err)}
+        if a:=event.GetActivityTaskStartedEventAttributes();a!=nil{attempt=a.Attempt}
+    }
+    capture.mu.Lock()
+    defer capture.mu.Unlock()
+    if attempt!=3 || len(capture.requests)!=3{t.Fatalf("activity attempt %d remote requests %d",attempt,len(capture.requests))}
+    seen:=map[string]bool{}
+    for i,r:=range capture.requests{
+        slot,err:=strconv.Atoi(strings.TrimPrefix(r.WorkflowId,"parent-close-policy-workflow-"))
+        if err!=nil || !strings.HasPrefix(r.WorkflowId,"parent-close-policy-workflow-") || slot<0 || slot>=1000 || r.Namespace!="temporal-system" || r.WorkflowType.GetName()!=processor || r.TaskQueue.GetName()!="temporal-sys-processor-parent-close-policy" || r.SignalName!="ParentClosePolicyProcessorChannelName" || r.Input!=nil || r.Identity!="west-worker-service" || r.WorkflowTaskTimeout.AsDuration()!=time.Minute || r.WorkflowIdReusePolicy!=enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE || r.RequestId=="" || seen[r.RequestId] || capture.limits[i]<=0 || capture.limits[i]>450*time.Millisecond{t.Fatalf("unexpected remote envelope %v timeout %v",r,capture.limits[i])}
+        seen[r.RequestId]=true
+        var got pcp.Request
+        if err:=converter.GetDefaultDataConverter().FromPayloads(r.SignalInput,&got);err!=nil{t.Fatal(err)}
+        if got.ParentExecution.GetWorkflowId()!="parent" || got.ParentExecution.GetRunId()!="parent-run" || !reflect.DeepEqual(got.Executions,batch.Executions[:2]){t.Fatalf("unexpected forwarded batch %+v",got)}
+    }
+    t.Logf("%s grouped terminate and cancel, skipped abandon, recovered from Unavailable and deadline on attempt %d",lang,attempt)
 }
