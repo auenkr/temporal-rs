@@ -522,3 +522,38 @@ rust-client-25338 for 70 starts and 20 signals and rust-sdk-25343 for
 123 workflow task starts and 40 activity task starts. The Rust driver's
 visibility median remained higher at 694.8 ms versus baseline 134.1 ms.
 No quota was raised. Keep the Go controls for comparison.
+
+### Official Rust SDK 1.4.0 across mixed services
+
+Use the `application_worker` scenario in `evals.yml` with ten iterations.
+The branch at fe38e3d0 integrates 5af354db and 5dc95fbf. The first three
+controls remain the Go baseline, Go application on four Rust services,
+and Go driver with Rust poller on four Rust services. Then the official
+Rust client and Rust application poller run together on fresh databases
+for each of 16 combinations. In `app_rust_driver_N.json`, the low bits
+1, 2, 4 and 8 select Rust Frontend, History, Matching and system Worker
+respectively. Mask 15 retains the existing `app_rust_driver.json` name.
+Mask 0 still uses both Rust application processes on the all-Go cluster.
+Each arm checks six distinct PIDs and executable paths. Only the Rust
+system Worker receives the isolated batch namespace. Production startup
+rejection and the separate restart/ownership controls remain in place.
+
+`application_driver.visibility` sums wall time across the visibility
+iterations. `sleep_us` measures explicit 200 ms polling sleeps including
+scheduler wake-up delay. `rpc_us` covers `calls` list and count awaits,
+including failed calls, transport and SDK retries. `throttles` counts
+resource exhaustion surfaced to the outer poll loop. The remaining
+scenario time includes three workflow executions and history checks per
+iteration. RPC time cannot isolate server CPU or database latency. The
+namespace readiness probe runs before these measurements.
+
+Actions 51794847441 passed all 800 samples across the 16 Rust SDK arms
+and all three controls passed separately. Each SDK arm checked 70 starts,
+20 signals and 40 activity starts. Across arms, histories also confirmed
+1,932 workflow task starts. In mask 0 the Rust client and poller had PIDs
+31832 and 31837. The 160 visibility samples totaled 161.444 seconds,
+including 140.773 seconds of explicit polling sleeps and 3.711 seconds
+across 2,456 list/count calls with 698 surfaced throttles. Poll sleeps
+accounted for about 87% of elapsed visibility time in this run. No quota
+or service endpoint changed. The five scenarios exclude restart and
+system queue ownership tests, which remain separate CI gates.
