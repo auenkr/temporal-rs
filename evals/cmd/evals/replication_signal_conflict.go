@@ -1,0 +1,128 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	serverenum "go.temporal.io/server/api/enums/v1"
+	historyspb "go.temporal.io/server/api/history/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// Fork a lower-clock sibling from a real v1 reset. After takeover and
+// failback, deliver a delayed v2 signal while the active owner runs at v11.
+type signalConflict struct {
+	relay *gapRelay
+	request *historyservice.ReplicateEventsV2Request
+	history *historypb.History
+}
+
+func (p *signalConflict) seed(ctx context.Context, client historyservice.HistoryServiceClient, replay *historyservice.ReplicateEventsV2Request, opened *historypb.History) error {
+	p.request = proto.Clone(replay).(*historyservice.ReplicateEventsV2Request)
+	p.request.WorkflowExecution.RunId = uuid.NewString()
+	p.history = proto.Clone(opened).(*historypb.History)
+	p.history.Events = p.history.Events[:5]
+	p.history.Events[3].GetWorkflowTaskFailedEventAttributes().NewRunId = p.request.WorkflowExecution.RunId
+	raw, err := proto.Marshal(&historypb.History{Events: p.history.Events[3:]})
+	if err != nil {
+		return err
+	}
+	p.request.Events.Data = raw
+	_, err = client.ReplicateEventsV2(ctx, p.request)
+	return err
+}
+
+func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluster, name string, winner *commonpb.WorkflowExecution) error {
+	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", peer.httpPort-9), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	client := historyservice.NewHistoryServiceClient(conn)
+	req := p.request
+	check := func() error {
+		s, err := client.GetMutableState(local, &historyservice.GetMutableStateRequest{NamespaceId: req.NamespaceId, Execution: req.WorkflowExecution})
+		if err != nil {
+			return err
+		}
+		if s.WorkflowState != serverenum.WORKFLOW_EXECUTION_STATE_ZOMBIE || s.NextEventId != int64(len(p.history.Events)+1) {
+			return fmt.Errorf("unexpected suppressed state %v", s)
+		}
+		got, err := fullLocalHistory(local, peer.workflow, name, req.WorkflowExecution)
+		if err != nil || !proto.Equal(got, p.history) {
+			return fmt.Errorf("wrong suppressed history %v: %v", got, err)
+		}
+		current, err := client.GetMutableState(local, &historyservice.GetMutableStateRequest{NamespaceId: req.NamespaceId, Execution: &commonpb.WorkflowExecution{WorkflowId: winner.WorkflowId}})
+		if err != nil || !proto.Equal(current.GetExecution(), winner) || current.GetNextEventId() != 8 {
+			return fmt.Errorf("passive current changed %v: %v", current, err)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	start := smokeStartRequest(name)
+	start.WorkflowId = winner.WorkflowId
+	p.relay.conflictID.Store(&start.WorkflowId)
+	started, err := active.workflow.StartWorkflowExecution(local, start)
+	if err != nil {
+		return fmt.Errorf("fresh active run: %w", err)
+	}
+	run := &commonpb.WorkflowExecution{WorkflowId: start.WorkflowId, RunId: started.RunId}
+	attr := &historypb.WorkflowExecutionSignaledEventAttributes{SignalName: "advance-sibling", Identity: "delayed-v2", RequestId: uuid.NewString()}
+	event := &historypb.HistoryEvent{EventId: 6, Version: 2, TaskId: 1, EventTime: p.history.Events[4].EventTime, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{WorkflowExecutionSignaledEventAttributes: attr}}
+	send := func(events ...*historypb.HistoryEvent) error {
+		raw, err := proto.Marshal(&historypb.History{Events: events})
+		if err != nil {
+			return err
+		}
+		req.Events.Data = raw
+		req.VersionHistoryItems = []*historyspb.VersionHistoryItem{{EventId: 5, Version: 1}, {EventId: events[len(events)-1].EventId, Version: 2}}
+		_, err = client.ReplicateEventsV2(local, req)
+		return err
+	}
+	mode := os.Getenv("RESTORE_RUST_PEERS")
+	if mode == "receiver" || mode == "sender-rust" {
+		if err := send(event, &historypb.HistoryEvent{EventId: 7, Version: 2, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED}); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 0 {
+			return fmt.Errorf("unsupported mixed batch: %v", err)
+		}
+	}
+	if err := send(event); status.Code(err) != codes.InvalidArgument || p.relay.reapplications.Load() != 1 {
+		return fmt.Errorf("expected lost reply, got %v calls=%d", err, p.relay.reapplications.Load())
+	}
+	if err := check(); err != nil {
+		return fmt.Errorf("passive progress on failure: %w", err)
+	}
+	first, err := fullLocalHistory(local, active.workflow, name, run)
+	if err != nil || len(first.GetEvents()) != 3 || first.Events[2].Version != 11 || !proto.Equal(first.Events[2].GetWorkflowExecutionSignaledEventAttributes(), attr) {
+		return fmt.Errorf("active signal missing %v: %v", first, err)
+	}
+	p.history.Events = append(p.history.Events, event)
+	for i := 0; i < 2; i++ {
+		if err := send(event); err != nil {
+			return fmt.Errorf("retry %d: %w", i, err)
+		}
+		if err := check(); err != nil {
+			return err
+		}
+		got, err := fullLocalHistory(local, active.workflow, name, run)
+		if err != nil || !proto.Equal(first, got) || p.relay.reapplications.Load() != 2 {
+			return fmt.Errorf("redelivery %d changed active history %v calls=%d: %v", i, got, p.relay.reapplications.Load(), err)
+		}
+	}
+	fmt.Println("verified suppressed signal v2 -> v11, lost response, retry and duplicate with two Admin calls and one active signal")
+	return nil
+}

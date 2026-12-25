@@ -34,6 +34,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	conflict *signalConflict
 	gateway               *nexusTLSGateway
 	relayAddress          string
 	name, address, config string
@@ -354,7 +355,8 @@ func globalRestore() (err error) {
 			return fmt.Errorf("missing raw reset recovery for the reset run")
 		}
 		fmt.Println("verified missing reset base recovered through reset run raw history (0,4)")
-		return nil
+		standby.conflict = &signalConflict{relay: relay}
+		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
 		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
@@ -735,6 +737,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				takeover = next
 			}
 		}
+	}
+	if standby.conflict != nil {
+		return standby.conflict.verify(ctx, active, standby, name, takeover)
 	}
 	if fork != nil {
 		return fork.observe(ctx, active, standby, name, takeover)

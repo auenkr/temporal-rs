@@ -95,7 +95,7 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 	}
 	defer conn.Close()
 	client := historyservice.NewHistoryServiceClient(conn)
-	if kind == "reset-closed" {
+	if kind == "reset-closed" && peer.conflict == nil {
 		if err := delayedReset(local, peer, client, req.Namespace, ns.NamespaceInfo.Id, closed, opened); err != nil {
 			return nil, fmt.Errorf("delayed reset: %w", err)
 		}
@@ -188,6 +188,11 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 		}
 		if err := check(local); err != nil {
 			return nil, err
+		}
+	}
+	if peer.conflict != nil {
+		if err := peer.conflict.seed(local, client, replay, opened); err != nil {
+			return nil, fmt.Errorf("seed suppressed reset: %w", err)
 		}
 	}
 	fmt.Printf("verified reset kind=%s %s -> %s branch %s after two duplicate deliveries\n", kind, old.RunId, next.RunId, installed)
