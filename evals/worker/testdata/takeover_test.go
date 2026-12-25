@@ -27,6 +27,7 @@ import (
 	wci "go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
@@ -190,16 +191,21 @@ func TestScheduleTakeover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	describe := func() *schedulespb.DescribeResponse {
+	queryAfterHandoff := func(ctx context.Context, id, name string) (converter.EncodedValue, error) {
 		t.Helper()
-		value, err := cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
+		value, err := cli.QueryWorkflow(ctx, id, "", name)
 		// A stopped sticky worker can consume the first query RPC deadline. Retry
 		// only that read, once, while the test context remains live.
 		if err != nil && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) ||
 			err.Error() == context.DeadlineExceeded.Error() || strings.Contains(err.Error(), "RST_STREAM with error code: CANCEL")) {
-			t.Logf("retrying schedule description after worker handoff: %v", err)
-			value, err = cli.QueryWorkflow(ctx, id, "", scheduler.QueryNameDescribe)
+			t.Logf("retrying query %s after worker handoff: %v", name, err)
+			value, err = cli.QueryWorkflow(ctx, id, "", name)
 		}
+		return value, err
+	}
+	describe := func() *schedulespb.DescribeResponse {
+		t.Helper()
+		value, err := queryAfterHandoff(ctx, id, scheduler.QueryNameDescribe)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -387,7 +393,7 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		query := func(name string, out any) {
 			t.Helper()
-			v, err := cli.QueryWorkflow(ctx, deploymentID, "", name)
+			v, err := queryAfterHandoff(ctx, deploymentID, name)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -570,7 +576,7 @@ func TestScheduleTakeover(t *testing.T) {
 		first := run.GetRunID()
 		query := func(id, name string, out any) {
 			t.Helper()
-			value, err := cli.QueryWorkflow(ctx, id, "", name)
+			value, err := queryAfterHandoff(ctx, id, name)
 			if err != nil {
 				t.Fatal(err)
 			}
