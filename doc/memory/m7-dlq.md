@@ -83,8 +83,7 @@ Two branches. CI does not start by itself on either: use `gh workflow run lock.y
 - Worker compatibility run 51720972166 (d26533de): passed. `TestDLQHistory`; `TestDLQTakeover` and
   `TestDLQJobs`, each with History in Go and in Rust; and the older schedule, drainage, batch and CLI
   comparisons.
-- CI run 51721144281 (d26533de): clippy, build and all unit tests passed. The general evals were still
-  running when this was written.
+- CI run 51721144281 (d26533de): passed, including the general evals. Only this file changed since then.
 
 Before History and Frontend, on `t3/claude-m7-worker-dlq-workflows`:
 
