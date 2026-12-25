@@ -26,6 +26,12 @@ type senderProbe struct {
 	before, pending, high, replay, marker, ack atomic.Int64
 }
 
+// Go Frontend maps a missing history to errHistoryNotFound in errors.go.
+func senderHistoryAbsent(err error) bool {
+	return status.Code(err) == codes.NotFound || (status.Code(err) == codes.InvalidArgument &&
+		status.Convert(err).Message() == "Requested workflow history not found, may have passed retention period.")
+}
+
 func (p *senderProbe) compare(ctx context.Context, active, standby *restoreCluster, name string) error {
 	desc, err := active.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
 	if err != nil {
@@ -85,7 +91,7 @@ func (p *senderProbe) compare(ctx context.Context, active, standby *restoreClust
 	if err != nil {
 		return err
 	}
-	if _, err := fullLocalHistory(local, standby.workflow, name, pending); status.Code(err) != codes.NotFound {
+	if _, err := fullLocalHistory(local, standby.workflow, name, pending); !senderHistoryAbsent(err) {
 		return fmt.Errorf("expected absent pending run: %v", err)
 	}
 	cursor, err := reader(ctx)
@@ -159,7 +165,7 @@ func (p *senderProbe) compare(ctx context.Context, active, standby *restoreClust
 		got, err := fullLocalHistory(local, standby.workflow, name, run)
 		fmt.Printf("sender cold=%t run=%s source=%d replica=%d status=%s pending=%d replay=%d marker=%d high=%d ack=%d persisted=%d\n", p.cold, run.WorkflowId, len(source.Events), len(got.GetEvents()), status.Code(err), p.pending.Load(), p.replay.Load(), p.marker.Load(), p.high.Load(), p.ack.Load(), cursor)
 		if run == pending && p.cold {
-			if status.Code(err) != codes.NotFound || p.replay.Load() != 0 {
+			if !senderHistoryAbsent(err) || p.replay.Load() != 0 {
 				return fmt.Errorf("unexpected cold replay")
 			}
 			continue
