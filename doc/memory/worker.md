@@ -481,3 +481,36 @@ No service endpoint changed.
 also passed on b63189fc, including the general service swaps and isolated
 Rust Worker comparison against all eight Go Worker controls in job
 160048226901. Those general runs retain the Go SDK application worker.
+
+### Official Rust SDK client and application worker
+
+On 5dc95fbf, dispatch evals.yml with scenario=application_worker and
+iterations=10. The three existing arms above are unchanged. A fourth
+arm, app_rust_driver, uses the same four Rust services on a fresh pair
+of databases. The Go harness supervises processes, probes cluster health
+and reads the evidence. This arm branches before Go SDK setup. It never
+starts a Go application client or worker. The Rust driver registers the
+namespace through the SDK workflow service, waits until it is usable,
+and tells the harness to launch a second process as the poller. Both
+executables and PIDs are checked. Registration uses the existing public
+endpoint. The default Worker guard runs before building worker-batch.
+
+The typed SDK drives workflow starts, results, signals and open and
+closed queries. History, visibility pagination and counts use the
+official SDK connection's workflow service. The driver checks exact
+start and signal identities and every workflow and activity task start.
+Query reads have no separate durable caller identity. The harness checks
+the reported identities against both child PIDs and the fresh namespace
+and validates counts and iteration coverage in app_rust_driver.json.
+
+The first attempt 51780072231 hit a namespace quota during visibility.
+Match the Go control's 30-second convergence window and retry throttled
+list and count reads only. Never replay the three workflow starts.
+Run 51784206420 passed all five scenarios ten times per arm. In namespace
+evals-35ff5a10-fde5-4f92-a188-b439e1f6d943, rust-client-24567 had 70
+starts and 20 signals, rust-sdk-24572 had 123 workflow and 40 activity
+task starts. The full identity is the prefix followed by @ and the
+namespace. Workflow task totals may vary with signal delivery timing.
+The visibility median was 898 ms versus 129.1 ms in baseline. Rust driver
+timings include extra per-run history validation. Treat these as end-to-end
+scenario measurements, not an isolated client throughput benchmark.
