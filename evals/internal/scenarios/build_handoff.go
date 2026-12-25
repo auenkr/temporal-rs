@@ -44,13 +44,13 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 		_, err := service.UpdateWorkerBuildIdCompatibility(ctx, req)
 		return err
 	}
-	poll := func(id string) (*wf.PollWorkflowTaskQueueResponse, error) {
+	poll := func(queue, id string) (*wf.PollWorkflowTaskQueueResponse, error) {
 		limited, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
 		return service.PollWorkflowTaskQueue(limited, &wf.PollWorkflowTaskQueueRequest{Namespace: e.Namespace, TaskQueue: &tq.TaskQueue{Name: queue, Kind: enums.TASK_QUEUE_KIND_NORMAL}, Identity: "compat-" + id, WorkerVersionCapabilities: &common.WorkerVersionCapabilities{BuildId: id, UseVersioning: true}})
 	}
-	deliver := func(id string, run client.WorkflowRun, finish bool) error {
-		task, err := poll(id)
+	deliver := func(queue, id string, run client.WorkflowRun, finish bool) error {
+		task, err := poll(queue, id)
 		if err != nil {
 			return fmt.Errorf("poll %s: %w", id, err)
 		}
@@ -69,17 +69,17 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 		}
 		return nil
 	}
-	start := func() (client.WorkflowRun, error) {
+	start := func(queue string) (client.WorkflowRun, error) {
 		return e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: queue, WorkflowExecutionTimeout: 5 * time.Minute}, "compat-fixture")
 	}
 	if err := update("a1", ""); err != nil {
 		return fmt.Errorf("create set: %w", err)
 	}
-	old, err := start()
+	old, err := start(queue)
 	if err != nil {
 		return err
 	}
-	if err := deliver("a1", old, false); err != nil {
+	if err := deliver(queue, "a1", old, false); err != nil {
 		return err
 	}
 	if err := update("a2", "a1"); err != nil {
@@ -91,7 +91,7 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	if err := e.Client.SignalWorkflow(ctx, old.GetID(), old.GetRunID(), "continue", nil); err != nil {
 		return err
 	}
-	fresh, err := start()
+	fresh, err := start(queue)
 	if err != nil {
 		return err
 	}
@@ -99,6 +99,11 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	if err := eventually(ctx, 30*time.Second, func() error { return e.wantBacklog(ctx, queue, 2) }); err != nil {
 		return fmt.Errorf("before restart: %w", err)
 	}
+	race, err := raceAssignment(ctx, e)
+	if err != nil { return err }
+	queued, err := start(race.queue)
+	if err != nil { return err }
+	if err := wantStoredTask(ctx, race.queue); err != nil { return fmt.Errorf("persist winner backlog: %w", err) }
 	if err := e.Cluster.SwapMatching(ctx, next); err != nil {
 		return err
 	}
@@ -110,17 +115,23 @@ func buildTakeover(ctx context.Context, e *Env, next string) error {
 	if len(got) != 2 || !slices.Equal(got[0].GetBuildIds(), []string{"a1", "a2"}) || !slices.Equal(got[1].GetBuildIds(), []string{"b1"}) {
 		return fmt.Errorf("lost sets: %v", got)
 	}
-	task, err := poll("a1")
+	task, err := poll(queue, "a1")
 	var stale *serviceerror.NewerBuildExists
 	if !errors.As(err, &stale) || !proto.Equal(serviceerror.ToStatus(stale).Proto(), serviceerror.ToStatus(serviceerror.NewNewerBuildExists("a2")).Proto()) || len(task.GetTaskToken()) != 0 {
 		return fmt.Errorf("superseded a1 expected NewerBuildExists(a2), got %v, task %v", err, task.GetWorkflowExecution())
 	}
-	if err := deliver("b1", fresh, true); err != nil {
+	if err := deliver(queue, "b1", fresh, true); err != nil {
 		return err
 	}
-	if err := deliver("a2", old, true); err != nil {
+	if err := deliver(queue, "a2", old, true); err != nil {
 		return err
 	}
+	if err := race.afterRestart(ctx,e); err != nil {return err}
+	updated,err:=start(race.queue)
+	if err!=nil{return err}
+	if err:=deliver(race.queue,race.loser,updated,true);err!=nil{return fmt.Errorf("fresh assignment: %w",err)}
+	if err:=deliver(race.queue,race.winner,queued,true);err!=nil{return fmt.Errorf("durable assignment: %w",err)}
+	fmt.Printf("%s durable winner=%s, stale writes rejected, fresh target=%s\n",next,race.winner,race.loser)
 	fmt.Printf("%s verified stale a1, compatible a2 and default b1 after restart\n", next)
 	return nil
 }
