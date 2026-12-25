@@ -30,6 +30,7 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+ sender *senderProbe
 	early             atomic.Pointer[replicationspb.ReplicationTask]
 	replayed          atomic.Bool
 	release           chan struct{}
@@ -114,7 +115,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		}
 		return down.SendMsg(resp)
 	}
-	up, err := adminservice.NewAdminServiceClient(r.source).StreamWorkflowReplicationMessages(ctx)
+	probe := r.sender
+    if strings.Join(md.Get("temporal-server-shard-id"), "") != "1" { probe = nil }
+    fresh := probe != nil && probe.restarted.Load()
+    up, err := adminservice.NewAdminServiceClient(r.source).StreamWorkflowReplicationMessages(ctx)
 	if err != nil {
 		return err
 	}
@@ -125,7 +129,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if down.RecvMsg(req) != nil {
 				return
 			}
-			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+			if probe != nil {
+                ack := req.GetSyncReplicationState().GetInclusiveLowWatermark()
+                if fresh { probe.ack.Store(ack) } else {
+                    probe.before.Store(ack)
+                    if probe.cold { continue }
+                }
+            }
+            if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 				state := req.GetSyncReplicationState()
 				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
 					if r.attempt.Load() < 3 {
@@ -150,7 +161,22 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 		if err != nil {
 			return err
 		}
-		if batch := resp.GetMessages(); batch != nil && r.release != nil {
+		if batch := resp.GetMessages(); batch != nil && probe != nil {
+            if fresh { probe.high.Store(batch.ExclusiveHighWatermark) }
+            for _, task := range batch.ReplicationTasks {
+                id := task.GetHistoryTaskAttributes().GetWorkflowId()
+                if strings.HasPrefix(id, "pending-") {
+                    if !fresh {
+                        probe.pending.Store(task.SourceTaskId)
+                        select { case <-probe.stopped: case <-ctx.Done(): }
+                        return status.Error(codes.Unavailable, "discard pre-restart stream")
+                    }
+                    probe.replay.Store(task.SourceTaskId)
+                }
+                if strings.HasPrefix(id,"marker-") { probe.marker.Store(task.SourceTaskId) }
+            }
+        }
+        if batch := resp.GetMessages(); batch != nil && r.release != nil {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
