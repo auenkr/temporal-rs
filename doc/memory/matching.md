@@ -606,3 +606,34 @@ replacements including both mixed directions. Run CI and the default
 scanner matrix on that same merge. The 35 scanner jobs include the two
 read-only execution comparisons and both independent SQL guard suites.
 The fixture cursor limitation is documented in m9-scanner.md.
+
+## Concurrent assignment rules across Matching replacement
+
+`wip/m4-rule-race` extends the existing `build_handoff` selector on
+b925725a. Keep the v2 assignment queue separate from the v1 compatibility
+sets. Only the isolated build-handoff config enables the rule API.
+Go pin 6f1263af4e13f70502187053004d4680d582e043 checks the caller's
+conflict token against the marshalled user-data clock inside UpdateUserData
+in service/matching/matching_engine.go. The failure includes both byte
+slices, so compare it to the actual seed and winning tokens for each queue.
+The winning build and wall clock can differ between baseline and candidate.
+
+On 65e1f053, Actions 51848449741 job 160295406479 passed five iterations
+per side. For each owner transition two concurrent RPCs replace
+one unconditional rule using the same seed token. Exactly one succeeds and
+the other returns FailedPrecondition. Read back the timestamped rule and
+token, start a workflow, and wait for its PostgreSQL task row. After the
+new PID and executable are verified, check the rule and token again, replay the
+stale write and require the same conflict without changing either field.
+Use the previous owner's winning token to assign new tasks to the losing
+build. Poll that build first for the new execution, then the winner for
+the original persisted execution. Both must complete on attempt one.
+
+All 15 Go controls and five each Rust→Rust, Rust→Go and Go→Rust passed.
+Both targets won (left 14, right 16). No Rust discrepancy was observed.
+The barrier synchronizes client calls and the graceful replacement follows
+the acknowledged commit. This does not establish crash recovery during an
+in-flight SQL transaction or multi-partition propagation. Matching run
+51848473457 passed the Rust tests, pinned reference and PostgreSQL, MySQL
+and SQLite backlog comparisons. Scanner behavior is unchanged.
+Full CI 51848366454 also passed on 65e1f053, including the service swaps and isolated Worker controls.
