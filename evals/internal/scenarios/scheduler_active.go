@@ -2,6 +2,7 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
@@ -84,6 +86,32 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 				first = proto.Clone(req).(*workflowservice.StartWorkflowExecutionRequest)
 			} else if !proto.Equal(first, req) {
 				return fmt.Errorf("changed start across restart: %v", req)
+			}
+			// Frontend can still have a disconnected History channel after
+			// membership converges. Only retry the read, never the start.
+			ready, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			for {
+				desc, probeErr := env.Client.DescribeWorkflowExecution(ready, req.WorkflowId, rid)
+				var missing *serviceerror.NotFound
+				if phase == 0 && errors.As(probeErr, &missing) {
+					break
+				}
+				if probeErr == nil {
+					if phase == 0 || desc.GetWorkflowExecutionInfo().GetExecution().GetRunId() != rid {
+						return fmt.Errorf("unexpected target before delivery %d: %v", phase, desc)
+					}
+					break
+				}
+				var unavailable *serviceerror.Unavailable
+				if !errors.As(probeErr, &unavailable) {
+					return fmt.Errorf("read target before delivery %d: %w", phase, probeErr)
+				}
+				select {
+				case <-ready.Done():
+					return ready.Err()
+				case <-time.After(100 * time.Millisecond):
+				}
 			}
 			resp, err := env.Client.WorkflowService().StartWorkflowExecution(ctx, req)
 			if err != nil {
