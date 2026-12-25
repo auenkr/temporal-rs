@@ -15,8 +15,8 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"google.golang.org/grpc"
-    "google.golang.org/grpc/credentials/insecure"
-    "google.golang.org/grpc/codes"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
@@ -59,10 +59,10 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		}
 		req := &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: target, VersionHistoryItems: []*historyspb.VersionHistoryItem{{Version: v, EventId: events[len(events)-1].EventId}}, Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: raw}}
 		if events[0].Version != v {
-            req.VersionHistoryItems = append(req.VersionHistoryItems, &historyspb.VersionHistoryItem{Version:events[0].Version,EventId:events[0].EventId})
-            req.VersionHistoryItems[0].EventId = events[0].EventId-1
-        }
-        if target != old && events[0].EventId > 3 {
+			req.VersionHistoryItems = append(req.VersionHistoryItems, &historyspb.VersionHistoryItem{Version: events[0].Version, EventId: events[0].EventId})
+			req.VersionHistoryItems[0].EventId = events[0].EventId - 1
+		}
+		if target != old && events[0].EventId > 3 {
 			req.BaseExecutionInfo = &workflowspb.BaseExecutionInfo{RunId: old.RunId, LowestCommonAncestorEventId: 3, LowestCommonAncestorEventVersion: v}
 		}
 		_, err = client.ReplicateEventsV2(ctx, req)
@@ -224,14 +224,16 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		winner, loser := c, trial.target
 		wantCurrent, wantZombie := hc, trial.h
 		trial.h.Events = append(trial.h.Events, advance)
-			if trial.offset > 0 {
-				winner, loser = trial.target, c
-				wantCurrent, wantZombie = trial.h, hc
-			}
+		if trial.offset > 0 {
+			winner, loser = trial.target, c
+			wantCurrent, wantZombie = trial.h, hc
+		}
 		for pass := 0; pass < 2; pass++ {
 			err := send(trial.target, []*historypb.HistoryEvent{advance})
-            if err != nil {return fmt.Errorf("sibling offset %d: %w", trial.offset, err)}
-            s, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wid}})
+			if err != nil {
+				return fmt.Errorf("sibling offset %d: %w", trial.offset, err)
+			}
+			s, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: wid}})
 			if err != nil {
 				return err
 			}
@@ -262,46 +264,90 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 			return fmt.Errorf("close promoted sibling: %w", err)
 		}
 	}
-    if v == 1 {
-        // Keep the incumbent scheduled through the real v2 failover. Only
-        // start these tasks after the original owner returns at v11.
-        incumbent, higher, lower := run(), run(), run()
-        hi, hh, hl := fork(incumbent, 500), fork(higher, 300), fork(lower, 350)
-        for _, pair := range []struct{run *commonpb.WorkflowExecution; h *historypb.History}{{incumbent,hi},{higher,hh},{lower,hl}} {
-            if err := send(pair.run,pair.h.Events[3:]); err != nil {return fmt.Errorf("stage epoch sibling: %w",err)}
-        }
-        peer.siblingCheck = func() error {
-            conn,err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d",peer.httpPort-9),grpc.WithTransportCredentials(insecure.NewCredentials()))
-            if err != nil {return err}; defer conn.Close()
-            client = historyservice.NewHistoryServiceClient(conn)
-            for _, trial := range []struct{run *commonpb.WorkflowExecution; h *historypb.History; version,delta int64}{{higher,hh,11,-1},{lower,hl,1,1}} {
-                e := proto.Clone(base.Events[2]).(*historypb.HistoryEvent)
-                e.EventId,e.Version,e.EventTime,e.TaskId = 6,trial.version,hi.Events[4].EventTime,hi.Events[4].TaskId+trial.delta
-                attr := e.GetWorkflowTaskStartedEventAttributes();attr.ScheduledEventId,attr.RequestId=5,uuid.NewString()
-                trial.h.Events=append(trial.h.Events,e)
-                for pass:=0;pass<2;pass++ {
-                    if err:=send(trial.run,trial.h.Events[5:]);err!=nil{return fmt.Errorf("advance v%d pass %d: %w",trial.version,pass,err)}
-                    if err:=zombie(incumbent,hi);err!=nil{return err}
-                    if err:=zombie(lower,hl);err!=nil{return err}
-                    if err:=checkSiblingWinner(ctx,peer,client,name,ns,higher,hh);err!=nil{return err}
-                }
-                fmt.Printf("verified sibling version=%d taskDelta=%d winner=v11 duplicate=true\n",trial.version,trial.delta)
-            }
-            // Go cohosts its peers. Rust History is the first separate process.
-            if err:=stopRestoreServer(peer.peers[0]);err!=nil{return err}
-            binary,services:=os.Getenv("GO_SERVER"),[]string{"worker","matching","history"}
-            if rust {binary,services=os.Getenv("RUST_SERVER"),[]string{"history"}}
-            restarted,err:=peer.launch(ctx,binary,"sibling-restart",services...);if err!=nil{return err};peer.peers[0]=restarted
-            if err:=awaitRestore(ctx,"sibling restored before replay",func(attempt context.Context)error{return checkSiblingWinner(attempt,peer,client,name,ns,higher,hh)});err!=nil{return err}
-            for _,pair:=range []struct{run *commonpb.WorkflowExecution; h *historypb.History}{{lower,hl},{higher,hh},{stale,hs},{tied,ht}} {
-                if err:=send(pair.run,pair.h.Events[5:]);err!=nil{return fmt.Errorf("restart replay %s: %w",pair.run.RunId,err)}
-                if pair.run!=higher {if err:=zombie(pair.run,pair.h);err!=nil{return err}}
-                if err:=checkSiblingWinner(ctx,peer,client,name,ns,higher,hh);err!=nil{return err}
-            }
-            fmt.Println("verified sibling histories, current and duplicate delivery after History restart")
-            return zombie(incumbent,hi)
-        }
-    }
+	if v == 1 {
+		// Keep the incumbent scheduled through the real v2 failover. Only
+		// start these tasks after the original owner returns at v11.
+		incumbent, higher, lower := run(), run(), run()
+		hi, hh, hl := fork(incumbent, 500), fork(higher, 300), fork(lower, 350)
+		for _, pair := range []struct {
+			run *commonpb.WorkflowExecution
+			h   *historypb.History
+		}{{incumbent, hi}, {higher, hh}, {lower, hl}} {
+			if err := send(pair.run, pair.h.Events[3:]); err != nil {
+				return fmt.Errorf("stage epoch sibling: %w", err)
+			}
+		}
+		peer.siblingCheck = func() error {
+			conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", peer.httpPort-9), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			client = historyservice.NewHistoryServiceClient(conn)
+			for _, trial := range []struct {
+				run            *commonpb.WorkflowExecution
+				h              *historypb.History
+				version, delta int64
+			}{{higher, hh, 11, -1}, {lower, hl, 1, 1}} {
+				e := proto.Clone(base.Events[2]).(*historypb.HistoryEvent)
+				e.EventId, e.Version, e.EventTime, e.TaskId = 6, trial.version, hi.Events[4].EventTime, hi.Events[4].TaskId+trial.delta
+				attr := e.GetWorkflowTaskStartedEventAttributes()
+				attr.ScheduledEventId, attr.RequestId = 5, uuid.NewString()
+				trial.h.Events = append(trial.h.Events, e)
+				for pass := 0; pass < 2; pass++ {
+					if err := send(trial.run, trial.h.Events[5:]); err != nil {
+						return fmt.Errorf("advance v%d pass %d: %w", trial.version, pass, err)
+					}
+					if err := zombie(incumbent, hi); err != nil {
+						return err
+					}
+					if err := zombie(lower, hl); err != nil {
+						return err
+					}
+					if err := checkSiblingWinner(ctx, peer, client, name, ns, higher, hh); err != nil {
+						return err
+					}
+				}
+				fmt.Printf("verified sibling version=%d taskDelta=%d winner=v11 duplicate=true\n", trial.version, trial.delta)
+			}
+			// Go cohosts its peers. Rust History is the first separate process.
+			if err := stopRestoreServer(peer.peers[0]); err != nil {
+				return err
+			}
+			binary, services := os.Getenv("GO_SERVER"), []string{"worker", "matching", "history"}
+			if rust {
+				binary, services = os.Getenv("RUST_SERVER"), []string{"history"}
+			}
+			restarted, err := peer.launch(ctx, binary, "sibling-restart", services...)
+			if err != nil {
+				return err
+			}
+			peer.peers[0] = restarted
+			if err := awaitRestore(ctx, "sibling restored before replay", func(attempt context.Context) error {
+				return checkSiblingWinner(attempt, peer, client, name, ns, higher, hh)
+			}); err != nil {
+				return err
+			}
+			for _, pair := range []struct {
+				run *commonpb.WorkflowExecution
+				h   *historypb.History
+			}{{lower, hl}, {higher, hh}, {stale, hs}, {tied, ht}} {
+				if err := send(pair.run, pair.h.Events[5:]); err != nil {
+					return fmt.Errorf("restart replay %s: %w", pair.run.RunId, err)
+				}
+				if pair.run != higher {
+					if err := zombie(pair.run, pair.h); err != nil {
+						return err
+					}
+				}
+				if err := checkSiblingWinner(ctx, peer, client, name, ns, higher, hh); err != nil {
+					return err
+				}
+			}
+			fmt.Println("verified sibling histories, current and duplicate delivery after History restart")
+			return zombie(incumbent, hi)
+		}
+	}
 	for target, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: base, a: ha, b: hb, stale: hs, c: hc} {
 		got, err := fullLocalHistory(ctx, peer.workflow, name, target)
 		if err != nil {
@@ -315,8 +361,20 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 	return nil
 }
 
-func checkSiblingWinner(ctx context.Context,peer *restoreCluster,client historyservice.HistoryServiceClient,name,ns string,winner *commonpb.WorkflowExecution,want *historypb.History) error {
-    state,err:=client.GetMutableState(ctx,&historyservice.GetMutableStateRequest{NamespaceId:ns,Execution:&commonpb.WorkflowExecution{WorkflowId:winner.WorkflowId}});if err!=nil{return err}
-    if !proto.Equal(state.Execution,winner)||state.WorkflowState!=serverenum.WORKFLOW_EXECUTION_STATE_RUNNING||state.WorkflowStatus!=enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING||state.NextEventId!=int64(len(want.Events)+1){return fmt.Errorf("wrong sibling winner %v",state)}
-    got,err:=fullLocalHistory(ctx,peer.workflow,name,winner);if err!=nil{return err};if !proto.Equal(got,want){return fmt.Errorf("wrong sibling history %v vs %v",got,want)};return nil
+func checkSiblingWinner(ctx context.Context, peer *restoreCluster, client historyservice.HistoryServiceClient, name, ns string, winner *commonpb.WorkflowExecution, want *historypb.History) error {
+	state, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: winner.WorkflowId}})
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(state.Execution, winner) || state.WorkflowState != serverenum.WORKFLOW_EXECUTION_STATE_RUNNING || state.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING || state.NextEventId != int64(len(want.Events)+1) {
+		return fmt.Errorf("wrong sibling winner %v", state)
+	}
+	got, err := fullLocalHistory(ctx, peer.workflow, name, winner)
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(got, want) {
+		return fmt.Errorf("wrong sibling history %v vs %v", got, want)
+	}
+	return nil
 }

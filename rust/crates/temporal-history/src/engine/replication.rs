@@ -223,7 +223,13 @@ impl WorkflowApi {
         let first = &batches[0][0];
         // A delayed task start can only advance a verified zombie below a newer
         // current epoch. All other past writes by this peer need duplicate proof.
-        let reset_start = task.base_execution_info.as_ref().is_some_and(|b| first.event_id > b.lowest_common_ancestor_event_id.saturating_add(1)) && batches.len() == 1 && batches[0].len() == 1 && first.event_type() == EventType::WorkflowTaskStarted && successor.history.is_empty();
+        let reset_start =
+            task.base_execution_info.as_ref().is_some_and(|b| {
+                first.event_id > b.lowest_common_ancestor_event_id.saturating_add(1)
+            }) && batches.len() == 1
+                && batches[0].len() == 1
+                && first.event_type() == EventType::WorkflowTaskStarted
+                && successor.history.is_empty();
         if former && ns.active_cluster_name() == source && !reset_start {
             // After A -> B -> A, restarting A may replay A's first epoch
             // from its persisted cursor. This path must never write history.
@@ -237,7 +243,11 @@ impl WorkflowApi {
             )
             .await;
         }
-        if former && (!successor.history.is_empty() || (task.base_execution_info.is_some() && (!reset_start || ns.active_cluster_name() != source))) {
+        if former
+            && (!successor.history.is_empty()
+                || (task.base_execution_info.is_some()
+                    && (!reset_start || ns.active_cluster_name() != source)))
+        {
             return Err(Error::NotPorted("former-owner reset or continuation"));
         }
         if let Some(base) = &task.base_execution_info {
@@ -261,7 +271,15 @@ impl WorkflowApi {
                 let next = state.next_event_id();
                 if reset_start && (former || first.event_id < next) {
                     if first.event_id < next {
-                        return backfill::verify_replay(shard.as_ref(), &key, &history, &batches, &successor, task.base_execution_info.as_ref()).await;
+                        return backfill::verify_replay(
+                            shard.as_ref(),
+                            &key,
+                            &history,
+                            &batches,
+                            &successor,
+                            task.base_execution_info.as_ref(),
+                        )
+                        .await;
                     }
                     if state.execution_state().state() != State::Zombie {
                         return Err(Error::unavailable("earlier epoch reset is not suppressed"));
@@ -413,7 +431,14 @@ impl WorkflowApi {
                 }
                 if stale_reset && reset_start {
                     lease.release()?;
-                    return self.advance_sibling(key, &history, task.base_execution_info.as_ref().expect("reset start"), batches).await;
+                    return self
+                        .advance_sibling(
+                            key,
+                            &history,
+                            task.base_execution_info.as_ref().expect("reset start"),
+                            batches,
+                        )
+                        .await;
                 }
                 if stale_reset {
                     return Err(Error::NotPorted("advancing a suppressed reset"));
