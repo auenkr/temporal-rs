@@ -17,11 +17,11 @@ impl WorkflowApi {
         &self,
         input: api::GetWorkflowExecutionHistoryRequest,
     ) -> Result<api::GetWorkflowExecutionHistoryResponse> {
-        let req = input
+        let mut req = input
             .request
             .ok_or_else(|| Error::invalid_argument("Missing history request"))?;
         let close = req.history_event_filter_type() == HistoryEventFilterType::CloseEvent;
-        let mut key = key(input.namespace_id, req.execution)?;
+        let mut key = key(input.namespace_id, req.execution.take())?;
         let mut token = HistoryContinuation::decode(&req.next_page_token[..])
             .map_err(|_| Error::invalid_argument("Invalid history token"))?;
         let continuation = !req.next_page_token.is_empty();
