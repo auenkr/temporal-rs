@@ -51,12 +51,21 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		return nil, fmt.Errorf("missing successor %v", closed.Events[4])
 	}
 	next := &commonpb.WorkflowExecution{WorkflowId: old.WorkflowId, RunId: id}
-	opened, err := fullLocalHistory(local, owner.workflow, req.Namespace, next)
-	if err != nil {
+	// A fast continuation can trigger Go's minimum interval. The first
+	// batch then contains just the start and a timer schedules the task.
+	var opened *historypb.History
+	if err := awaitRestore(local, "successor task scheduled", func(ctx context.Context) error {
+		h, err := fullLocalHistory(ctx, owner.workflow, req.Namespace, next)
+		if err != nil {
+			return err
+		}
+		if len(h.Events) != 2 || h.Events[1].EventType != enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
+			return fmt.Errorf("unexpected successor %v", h)
+		}
+		opened = h
+		return nil
+	}); err != nil {
 		return nil, err
-	}
-	if len(opened.Events) != 2 || opened.Events[1].EventType != enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED {
-		return nil, fmt.Errorf("unexpected successor %v", opened)
 	}
 	start := opened.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	if start.GetContinuedExecutionRunId() != old.RunId || start.GetOriginalExecutionRunId() != id || start.GetFirstExecutionRunId() != old.RunId || !proto.Equal(start.GetInput(), input) {
@@ -112,7 +121,11 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 	if err != nil {
 		return nil, err
 	}
-	first, err := proto.Marshal(opened)
+	initial := opened
+	if start.GetFirstWorkflowTaskBackoff().AsDuration() > 0 {
+		initial = &historypb.History{Events: opened.Events[:1]}
+	}
+	first, err := proto.Marshal(initial)
 	if err != nil {
 		return nil, err
 	}

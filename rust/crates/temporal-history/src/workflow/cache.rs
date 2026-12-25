@@ -309,7 +309,7 @@ impl Lease {
                     .await?
             }
             update => {
-                let (mode, mut next, next_events) = match update {
+                let (mode, next, next_events) = match update {
                     Write::Update(mode) => (mode, None, Vec::new()),
                     Write::ContinueAsNew(mut next) => {
                         let old = state.workflow_key();
@@ -329,40 +329,7 @@ impl Lease {
                     }
                     Write::Create { .. } => unreachable!(),
                 };
-                let (mut mutation, events) =
-                    state.close_transaction_as_mutation(policy, principal)?;
-                // A HistoryV2 continuation is one queue item. Sending the start
-                // independently races the close and loses the current-run CAS.
-                use crate::tasks::{Category, TaskKind};
-                if let Some(tasks) = next
-                    .as_mut()
-                    .and_then(|s| s.tasks.get_mut(&Category::REPLICATION))
-                    && let [start] = tasks.as_slice()
-                    && let TaskKind::HistoryReplication(first) = &start.kind
-                {
-                    let close = mutation
-                        .tasks
-                        .get_mut(&Category::REPLICATION)
-                        .and_then(|tasks| {
-                            tasks
-                                .iter_mut()
-                                .rev()
-                                .find_map(|task| match &mut task.kind {
-                                    TaskKind::HistoryReplication(h) => Some(h),
-                                    _ => None,
-                                })
-                        })
-                        .ok_or_else(|| Error::internal("missing continuation replication task"))?;
-                    if first.first_event_id != 1
-                        || first.version != close.version
-                        || next_events.len() != 1
-                    {
-                        return Err(Error::internal("invalid continuation replication range"));
-                    }
-                    close.new_run_id.clone_from(&start.workflow_key.run_id);
-                    close.new_run_branch_token = next_events[0].branch_token.clone().into();
-                    tasks.clear();
-                }
+                let (mutation, events) = state.close_transaction_as_mutation(policy, principal)?;
                 shard
                     .update_workflow_execution(UpdateWorkflowExecutionRequest {
                         shard_id,
