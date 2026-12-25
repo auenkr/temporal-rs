@@ -28,6 +28,19 @@ impl Complete {
 pub struct EchoActivities;
 #[activities]
 impl EchoActivities {
+    #[activity(name = "checkpointActivity")]
+    pub async fn checkpoint(ctx: ActivityContext) -> Result<String, ActivityError> {
+        let saved: Option<String> = ctx.heartbeat_details().deserialize()?;
+        match (ctx.info().attempt, saved) {
+            (1, None) => {
+                ctx.record_heartbeat(uuid::Uuid::new_v4().to_string()).await?;
+                Err(ActivityError::WillCompleteAsync)
+            }
+            (2, Some(value)) => Ok(value),
+            other => Err(anyhow::anyhow!("unexpected checkpoint attempt {other:?}").into()),
+        }
+    }
+
     #[activity(name = "heartbeatWork")]
     pub async fn heartbeat_work(
         ctx: ActivityContext,
@@ -142,6 +155,21 @@ impl HeartbeatCancel {
     }
 }
 
+#[workflow]
+#[derive(Default)]
+pub struct HeartbeatRetry {}
+
+#[workflow_methods]
+impl HeartbeatRetry {
+    #[run(name = "heartbeatRetryWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        let policy = temporalio_common::RetryPolicy::builder().initial_interval(Duration::from_millis(100)).maximum_attempts(2).build();
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .heartbeat_timeout(Duration::from_secs(2)).retry_policy(policy).build();
+        Ok(ctx.execute_activity(EchoActivities::checkpoint, (), options).await?)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let namespace = env::var("TEMPORAL_NAMESPACE")?;
@@ -164,6 +192,7 @@ async fn main() -> Result<()> {
         .register_workflow::<Wait>()?
         .register_workflow::<CancelWait>()?
         .register_workflow::<HeartbeatCancel>()?
+        .register_workflow::<HeartbeatRetry>()?
         .register_activities(EchoActivities)
         .build();
     let mut worker = Worker::new(&runtime, client, options)?;

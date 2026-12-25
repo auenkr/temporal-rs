@@ -23,7 +23,7 @@ func ApplicationSubset() []Scenario {
 			selected = append(selected, s)
 		}
 	}
-	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout}, Scenario{Name: "cancellation", Run: applicationCancellation}, Scenario{Name: "heartbeat_cancel", Run: applicationHeartbeatCancel})
+	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout}, Scenario{Name: "cancellation", Run: applicationCancellation}, Scenario{Name: "heartbeat_cancel", Run: applicationHeartbeatCancel}, Scenario{Name:"heartbeat_retry",Run:applicationHeartbeatRetry})
 }
 
 // SetupExternalApplication never constructs or starts a Go poller.
@@ -69,7 +69,7 @@ func (e *Env) VerifyApplication(ctx context.Context, identity string, iterations
 			return 0, 0, fmt.Errorf("no workflow worker evidence for %s", run.GetRunID())
 		}
 	}
-	if len(*e.observed) != 10*iterations || activities != 7*iterations || iterations < 1 {
+	if len(*e.observed) != 11*iterations || activities != 8*iterations || iterations < 1 {
 		return 0, 0, fmt.Errorf("incomplete application evidence: %d runs, %d activity starts for %d iterations", len(*e.observed), activities, iterations)
 	}
 	return workflows, activities, nil

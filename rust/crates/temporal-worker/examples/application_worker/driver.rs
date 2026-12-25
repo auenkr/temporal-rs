@@ -1,6 +1,6 @@
-//! Drive the same eight scenarios as the Go control through the official SDK.
+//! Drive the same nine scenarios as the Go control through the official SDK.
 //! The harness starts the poller only after namespace registration succeeds.
-use super::{CancelWait, Complete, HeartbeatCancel, Wait, WithActivity};
+use super::{CancelWait, Complete, HeartbeatCancel, HeartbeatRetry, Wait, WithActivity};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -17,7 +17,7 @@ use temporalio_client::{
 };
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution,
-    enums::v1::{EventType, PendingActivityState},
+    enums::v1::{EventType, PendingActivityState, TimeoutType}, failure::v1::failure::FailureInfo,
     history::v1::{HistoryEvent, history_event::Attributes},
     workflowservice::v1 as api,
 };
@@ -132,6 +132,7 @@ pub(super) async fn run(endpoint: Url, namespace: String) -> Result<()> {
         "execution_timeout",
         "cancellation",
         "heartbeat_cancel",
+        "heartbeat_retry",
     ] {
         for _ in 0..iterations {
             let start = Instant::now();
@@ -214,6 +215,50 @@ impl Driver {
         Ok(())
     }
 
+    async fn checkpoint(&self,id:&str,run:Option<&str>,activity:&str)->Result<Vec<u8>>{
+                let run_id = run.context("missing run ID")?.to_owned();
+                let mut service = self.client.connection().workflow_service();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let response = service
+                            .describe_workflow_execution(
+                                api::DescribeWorkflowExecutionRequest {
+                                    namespace: self.namespace.clone(),
+                                    execution: Some(WorkflowExecution {
+                                        workflow_id: id.to_owned(),
+                                        run_id: run_id.clone(),
+                                    }),
+                                    ..Default::default()
+                                }
+                                .into_request(),
+                            )
+                            .await?
+                            .into_inner();
+                        if let [a] = response.pending_activities.as_slice() {
+                            ensure!(a.attempt <= 1, "unexpected activity retry {a:?}");
+                            if a.state() == PendingActivityState::Started
+                                && a.attempt == 1
+                                && a.last_heartbeat_time.is_some()
+                                && a.activity_type
+                                    .as_ref()
+                                    .is_some_and(|ty| ty.name == activity)
+                                && let Some(details) = &a.heartbeat_details
+                                && let [payload] = details.payloads.as_slice()
+                            {
+                                ensure!(
+                                    a.last_worker_identity == self.evidence.worker,
+                                    "heartbeat worker mismatch"
+                                );
+                                return Ok::<_, anyhow::Error>(payload.data.to_vec());
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .context("no persisted readiness heartbeat")?
+    }
+
     async fn scenario(&mut self, name: &str) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let options =
@@ -234,54 +279,24 @@ impl Driver {
                 );
                 self.history(&id, handle.run_id(), name).await?;
             }
+            "heartbeat_retry" => {
+                let handle = self.client.start_workflow(HeartbeatRetry::run, (), options(&id)).await?;
+                let checkpoint: String = serde_json::from_slice(&self.checkpoint(&id,handle.run_id(),"checkpointActivity").await?)?;
+                Uuid::parse_str(&checkpoint)?;
+                let restored = handle.get_result(WorkflowGetResultOptions::default()).await?;
+                ensure!(restored == checkpoint, "wrong restored checkpoint {restored:?}");
+                let events = self.events(&id,handle.run_id()).await?;
+                let Some(Attributes::ActivityTaskCompletedEventAttributes(done)) = events.get(6).and_then(|event| event.attributes.as_ref()) else { anyhow::bail!("missing retry completion") };
+                let payloads = &done.result.as_ref().context("missing retry result")?.payloads;
+                ensure!(done.scheduled_event_id == 5 && done.started_event_id == 6 && payloads.len()==1 && serde_json::from_slice::<String>(&payloads[0].data)? == checkpoint,"wrong completed checkpoint");
+                self.history(&id,handle.run_id(),name).await?;
+            }
             "heartbeat_cancel" => {
                 let handle = self
                     .client
                     .start_workflow(HeartbeatCancel::run, (), options(&id))
                     .await?;
-                let run_id = handle.run_id().context("missing run ID")?.to_owned();
-                let mut service = self.client.connection().workflow_service();
-                tokio::time::timeout(Duration::from_secs(30), async {
-                    loop {
-                        let response = service
-                            .describe_workflow_execution(
-                                api::DescribeWorkflowExecutionRequest {
-                                    namespace: self.namespace.clone(),
-                                    execution: Some(WorkflowExecution {
-                                        workflow_id: id.clone(),
-                                        run_id: run_id.clone(),
-                                    }),
-                                    ..Default::default()
-                                }
-                                .into_request(),
-                            )
-                            .await?
-                            .into_inner();
-                        if let [a] = response.pending_activities.as_slice() {
-                            ensure!(a.attempt <= 1, "unexpected activity retry {a:?}");
-                            if a.state() == PendingActivityState::Started
-                                && a.attempt == 1
-                                && a.last_heartbeat_time.is_some()
-                                && a.activity_type
-                                    .as_ref()
-                                    .is_some_and(|ty| ty.name == "heartbeatWork")
-                                && a.heartbeat_details.as_ref().is_some_and(|d| {
-                                    d.payloads.len() == 1
-                                        && &d.payloads[0].data[..] == br#""ready""#
-                                })
-                            {
-                                ensure!(
-                                    a.last_worker_identity == self.evidence.worker,
-                                    "heartbeat worker mismatch"
-                                );
-                                return Ok::<(), anyhow::Error>(());
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                })
-                .await
-                .context("no persisted readiness heartbeat")??;
+                ensure!(self.checkpoint(&id,handle.run_id(),"heartbeatWork").await? == br#""ready""#, "wrong heartbeat marker");
                 handle.cancel(WorkflowCancelOptions::default()).await?;
                 let result = handle.get_result(WorkflowGetResultOptions::default()).await;
                 ensure!(
@@ -566,6 +581,9 @@ impl Driver {
                         "unexpected activity poller {:?}",
                         a.identity
                     );
+                    if name == "heartbeat_retry" {
+                        ensure!(a.attempt == 2 && a.scheduled_event_id == 5 && matches!(a.last_failure.as_ref().and_then(|f|f.failure_info.as_ref()), Some(FailureInfo::TimeoutFailureInfo(t)) if t.timeout_type() == TimeoutType::Heartbeat),"wrong retry start {a:?}");
+                    }
                     self.evidence.activities += 1;
                 }
                 _ => {}
@@ -586,6 +604,11 @@ impl Driver {
         );
         let count = |kind: EventType| types.iter().filter(|&&t| t == kind).count();
         match name {
+            "heartbeat_retry" => ensure!(types == [WorkflowExecutionStarted,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                ActivityTaskScheduled,ActivityTaskStarted,ActivityTaskCompleted,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                WorkflowExecutionCompleted],"wrong retry history {types:?}"),
             "heartbeat_cancel" => ensure!(
                 types
                     == [
