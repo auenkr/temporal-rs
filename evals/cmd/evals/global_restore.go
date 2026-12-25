@@ -325,6 +325,14 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("HISTORY_RESET") == "true" {
+		for _, kind := range []string{"reset-closed", "reset-running", "reset-scheduled"} {
+			if err := compareFailover(ctx, active, standby, nil, true, kind); err != nil {
+				return fmt.Errorf("%s: %w", kind, err)
+			}
+		}
+		return nil
+	}
 	if relay != nil {
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
@@ -333,6 +341,14 @@ func globalRestore() (err error) {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		if err := compareFailover(ctx, active, standby, nil, true, "reset-gap"); err != nil {
+			return err
+		}
+		request, run := relay.resetRequest.Load(), relay.resetRun.Load()
+		if !relay.resetDropped.Load() || request == nil || run == nil || *request != *run {
+			return fmt.Errorf("missing raw reset recovery for the reset run")
+		}
+		fmt.Println("verified missing reset base recovered through reset run raw history (0,4)")
 		return nil
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
@@ -595,13 +611,39 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				}); err != nil {
 					return fmt.Errorf("terminate original run after takeover: %w", err)
 				}
-				closed, err := target.workflow.GetWorkflowExecutionHistory(local, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover})
+				closed, err := fullLocalHistory(local, target.workflow, name, takeover)
 				if err != nil {
 					return err
 				}
-				events := closed.GetHistory().GetEvents()
-				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
+				events := closed.GetEvents()
+				length := 3
+				switch successor {
+				case "reset-closed", "reset-scheduled", "reset-gap":
+					length = 7
+				case "reset-running":
+					length = 8
+				}
+				if len(events) != length || events[length-1].Version != version || events[length-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
+				}
+				for _, event := range events[:length-1] {
+					if event.Version != versions[sourceIndex] {
+						return fmt.Errorf("wrong takeover prefix %v", event)
+					}
+				}
+				if strings.HasPrefix(successor, "reset-") {
+					if err := awaitRestore(local, "original owner observed termination of reset fork", func(ctx context.Context) error {
+						back, err := fullLocalHistory(ctx, previous.workflow, name, takeover)
+						if err != nil {
+							return err
+						}
+						if !proto.Equal(back, closed) {
+							return fmt.Errorf("reset termination differs after reverse replication: %v vs %v", back, closed)
+						}
+						return nil
+					}); err != nil {
+						return err
+					}
 				}
 				fmt.Printf("new owner terminated replicated run %s at version %d\n", takeover.RunId, version)
 			}
@@ -634,7 +676,9 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
 			configureSuccessor(request, successor)
-			if os.Getenv("HISTORY_BACKFILL") == "true" {
+			if successor == "reset-gap" {
+				request.WorkflowId = "reset-gap-" + request.WorkflowId
+			} else if os.Getenv("HISTORY_BACKFILL") == "true" {
 				request.WorkflowId = "gap-" + request.WorkflowId
 			}
 			if fork != nil {
@@ -651,6 +695,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 				return err
 			}
 			if err := awaitRestore(ctx, "standby has open run before promotion", func(ctx context.Context) error {
+				if successor == "reset-gap" {
+					// The relay withholds the predecessor through the reset.
+					return nil
+				}
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 				read := &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: takeover}
 				before, err := target.workflow.GetWorkflowExecutionHistory(local, read)
@@ -668,7 +716,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			}); err != nil {
 				return err
 			}
-			if successor != "" {
+			if strings.HasPrefix(successor, "reset-") {
+				next, err := resetReplica(ctx, target, replica, request, takeover, version, successor)
+				if err != nil {
+					return fmt.Errorf("reset replicated run: %w", err)
+				}
+				takeover = next
+			} else if successor != "" {
 				next, err := continueReplica(ctx, target, replica, request, takeover, version, successor)
 				if err != nil {
 					return fmt.Errorf("continue replicated run: %w", err)

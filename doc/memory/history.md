@@ -1303,6 +1303,45 @@ the original request ID and deadline. Timeout links have ID validation only.
 State-based tasks, missing predecessors, resets and competing linked branches
 remain outside this path.
 
+### HistoryV2 reset replication
+
+The sender includes BaseExecutionInfo on the reset suffix and later batches.
+Do not merge these tasks into the base close as a continuation. The incoming
+events start after a shared ancestor, not at event one. A running base must
+first receive its replicated termination. The passive side then checks that
+the closed base is still current, matches the version history through the
+ancestor, and forks its local branch at the next event ID. The current-row
+write compares the base ID and last write version.
+
+Replay shares the active reset prefix reader, legacy namespace resolution and
+task refresh. It uses the replication event time and restarts expiration tasks.
+Apply the incoming suffix passively. Generating another reset failure or
+reapplying inputs locally would duplicate events. Once the branch exists,
+validate its base identity and use ordinary contiguous delivery and replay.
+
+The reset-* global_restore cases run with event-based replication, equal shard
+counts and Go namespace Workers. They compare both complete histories through
+local reads with redirection disabled, check the standby's branch ancestry and
+current run, and require stream acknowledgement before duplicate RPC delivery.
+Promotion terminates the reset run by workflow ID and checks the result by run
+ID. Require the termination to replicate back to the original owner before
+planned failback. The independent immediate-failback cases remain unchanged.
+Run 51705359720 exercised completed and running bases in the Go control,
+both Go-to-Rust directions, Rust-to-Go and Rust-to-Rust. The expanded probe
+also forks before workflow task start and checks that a later signal survives
+two duplicate deliveries of the initial reset suffix.
+
+In 51706528073 both Go-to-Rust receivers stopped before acknowledging a
+synthetic task start. Go may send it in its own node. Validate the start,
+persist it, then check the failure against the stored base before accepting
+the next batch. The same checks apply when both arrive together.
+
+Limits include an absent or non-current base, a close that has not arrived,
+missing ancestor backfill, competing reset branches,
+a bundled successor on the first reset batch, and state-based replication.
+These paths must fail before acknowledgement. The fixture uses Go service
+RPCs in the existing interoperability harness and adds no Rust SDK clients.
+
 ### Delayed HistoryV2 predecessors and missing batches
 
 Go history_replicator.go returns Aborted with RetryReplicationFailure for an
@@ -1341,3 +1380,28 @@ because namespace-smoke cancels an earlier run on the same non-main ref.
 M2 owns replicated resets on a separate branch. During integration keep reset
 base execution metadata distinct from the delayed predecessor path and keep
 the reset exception to task pairing. Worker namespace replication is separate.
+
+### HistoryV2 reset recovery after delayed delivery
+
+The preceding reset limits describe the original fork-only implementation.
+Go NDC requests the reset ID when the base is absent. The first fork node
+requests the inherited prefix from zero, while a later suffix requests from
+the common ancestor. Both bounds are exclusive. Only attach base metadata to
+resent nodes after that ancestor. The first fork node may itself need the
+inherited prefix. Require the original run ID and the exact version history
+through the fork before binding a recovered prefix. Its tree can be independent
+of the original run's tree.
+
+For sibling forks, read the actual incumbent. Compare the incoming version
+and last event task ID against its version and LastRunningClock, in that order.
+A newer fork replaces a closed incumbent using its run ID and version for
+the current-row comparison. A losing fork bypasses current. The direct fixture
+checks two retry ranges, duplicate delayed predecessor and sibling delivery,
+current selection and all four histories. The gap relay separately withholds
+all predecessor tasks and checks the reset ID on the Admin request in addition
+to the existing continuation repair.
+
+Scope is same-version event replication. A newer reset that must suppress a
+still-running current, advancing an already suppressed fork, missing ancestors
+on another original run, state-based replication and cross-version raw reads
+still require reconciliation. Do not acknowledge these as successful repairs.
