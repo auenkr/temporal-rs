@@ -1018,3 +1018,32 @@ Attempt 2. All Rust recoveries in this run finished at Attempt 1.
 On the Actions-formatted head e710e9b1 the original forward scheduler_chain
 regression 51819888337 passed eight combinations and 36 completion phases.
 Default CI 51817652942 passed both jobs with 352 scenario pass lines.
+
+### Scheduler ownership change before Frontend acceptance
+
+`worker/m1-scheduler-predispatch` combines 62b27ac7 and 0e37fecd. At bc97a0b7,
+Actions `scheduler_predispatch` 51829062051 passed all eight combinations.
+Four pinned Go to Go controls, four Go to Rust transfers and four Rust to Go
+outbound handoffs each reached a process-specific barrier before calling
+Frontend. The Actions overlay stops Go after reading an eligible start. The
+opt-in Rust handler stops after releasing the scheduler lease. Each trial
+required DescribeWorkflowExecution NotFound, zero target rows, and a physical
+queue task matching the live Invoker side effect, including the run, component
+transition, task transition, offset and destination.
+
+The second owner made the first accepted start and lost its response. After
+restart it recorded the same run and request. All 12 trials confirmed one
+execution and all 36 completion, restart and Go reread phases retained the
+original result after a conflicting callback. The post-acceptance regressions
+also passed 8/8 each, with 36 phases in scheduler_chain 51829505731 and 24 in
+scheduler_reverse 51829058804.
+
+Earlier Go controls in 51826362586 and 51826294598 advanced Attempt to 2 and
+persisted BackoffTime during the ownership change. The comparison permits only
+an increased Go attempt with an advancing retry deadline, checking every other
+pending field by protobuf equality. The current process must still log the
+successful reply before dropping it. No production start path was enabled.
+Coverage remains limited to one automatic SKIP action in the isolated evals
+namespace, with real process replacement and no simultaneous History owners.
+
+Default CI 51829510053 passed both jobs on bc97a0b7 with 352 scenario pass lines.
