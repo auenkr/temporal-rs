@@ -22,3 +22,15 @@ failures or fix them by increasing the readiness timeout. The logs locate
 the failing phase, not an exact overflowing frame. Keep the base control
 51843199353 separate. It stopped on the former-owner conflict guard without
 entering the new divergent branch implementation.
+
+## Scoped commit follow-up
+
+0f0e9769 in 51847832494 moved the failure past commit. Jobs 160293426086,
+160293426372, 160293426410 and 160293426444 reached commit proof with the
+first acknowledgment withheld at 1048606. All four later stalled with both
+cursors at 1048606, before the second signal 1048608 and marker 1048613
+were acknowledged. Warm History worker threads 6322 and 6577 overflowed.
+Cold cases restarted successfully and the replacement processes 6868 and
+7414 logged worker stack overflows on threads 6872 and 7418 in
+active-receiver-after-commit.log. This is a later failure than 4082b3e0.
+Cursor position alone cannot identify the exact stack frame.
