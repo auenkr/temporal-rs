@@ -32,6 +32,8 @@ func main() {
 	switch command, args := os.Args[1], os.Args[2:]; command {
 	case "global-restore":
 		err = globalRestore()
+	case "namespace-replication":
+		err = namespaceReplication()
 	case "namespace-smoke":
 		err = namespaceSmoke()
 	case "run":
