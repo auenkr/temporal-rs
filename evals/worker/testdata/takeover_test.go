@@ -41,6 +41,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+    "google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -118,7 +119,8 @@ func TestScheduleTakeover(t *testing.T) {
 		w.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 		w.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
 		w.RegisterActivity(workerdeployment.ParentForEval(env.Namespace, namespaceID, historyservice.NewHistoryServiceClient(conn)).SyncWorkerDeploymentVersion)
-		w.RegisterActivity(versions.GetVersionDrainageStatus)
+		w.RegisterActivityWithOptions(workerdeployment.ControllerUpdateForEval(cli),activity.RegisterOptions{Name:"UpdateWorkerControllerInstance"})
+        w.RegisterActivity(versions.GetVersionDrainageStatus)
 		w.RegisterActivity(versions.CheckIfTaskQueuesHavePollers)
 		w.RegisterActivity(versions.SyncDeploymentVersionUserData)
 		w.RegisterActivity(versions.CheckWorkerDeploymentUserDataPropagation)
@@ -136,7 +138,8 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		return w.Stop
 	}
-	signalMode := false
+	provision:=false
+    signalMode := false
 	rustCommand := func(args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, os.Getenv("SCHEDULER_WORKER"), args...)
 		cmd.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "HISTORY_ADDRESS=http://127.0.0.1:7234",
@@ -554,6 +557,7 @@ func TestScheduleTakeover(t *testing.T) {
 			name = "poller"
 			if signalMode {
 				name = "signalpoller"
+                if provision{name="provisionpoller"}
 			}
 		}
 		key := name + "." + build
@@ -770,10 +774,30 @@ func TestScheduleTakeover(t *testing.T) {
 			unused := "deployment-unused-" + name
 			spareKey := name + "." + spare
 			deletedID = workerdeployment.GenerateVersionWorkflowID(name, spare)
-			var created deploymentspb.CreateWorkerDeploymentVersionResponse
-			if err := update(parent, workerdeployment.CreateWorkerDeploymentVersion, &deploymentspb.CreateWorkerDeploymentVersionArgs{Identity: "operator", Version: spareKey, RequestId: "cbcdf778-8ca4-4b70-a504-ec95a1cbcc44"}, &created); err != nil {
-				t.Fatal(err)
-			}
+            var controllerRun client.WorkflowRun
+            controllerID:=wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName:name,BuildId:spare})
+            create:=&deploymentspb.CreateWorkerDeploymentVersionArgs{Identity:"operator",Version:spareKey,RequestId:"cbcdf778-8ca4-4b70-a504-ec95a1cbcc44"}
+            testGroup:=func(kind enumspb.TaskQueueType)*computepb.ComputeConfigScalingGroup{
+                return &computepb.ComputeConfigScalingGroup{TaskQueueTypes:[]enumspb.TaskQueueType{kind},Provider:&computepb.ComputeProvider{Type:string(wci.ComputeProviderTypeTestInvoke)}}
+            }
+            if provision{
+                cw:=worker.New(cli,"eval-controller",worker.Options{})
+                cw.RegisterWorkflowWithOptions(evalController,workflow.RegisterOptions{Name:wci.WorkerControllerInstanceWorkflowType})
+                cw.RegisterActivityWithOptions(func(_ context.Context,req *controller.ValidateSpecRequest)error{return validateTestSpec(req.Spec)},activity.RegisterOptions{Name:"ValidateSpec"})
+                cw.RegisterActivityWithOptions(func(_ context.Context,req *controller.InvokeWorkersToRegisterTaskQueuesRequest)(*controller.InvokeWorkersToRegisterTaskQueuesResponse,error){
+                    if err:=validateTestSpec(&req.WorkerControllerInstanceSpec);err!=nil{return nil,err}
+                    return &controller.InvokeWorkersToRegisterTaskQueuesResponse{UpdatedScalingStatus:req.ScalingStatus},nil
+                },activity.RegisterOptions{Name:"InvokeWorkersToRegisterTaskQueues"})
+                if err:=cw.Start();err!=nil{t.Fatal(err)}
+                defer cw.Stop()
+                create.ComputeConfig=&computepb.ComputeConfig{ScalingGroups:map[string]*computepb.ComputeConfigScalingGroup{"primary":testGroup(enumspb.TASK_QUEUE_TYPE_WORKFLOW)}}
+            }
+            var created deploymentspb.CreateWorkerDeploymentVersionResponse
+            if err:=update(parent,workerdeployment.CreateWorkerDeploymentVersion,create,&created);err!=nil{t.Fatal(err)}
+            if provision{
+                controllerRun=cli.GetWorkflow(ctx,controllerID,"")
+                if err:=update(parent,workerdeployment.CreateWorkerDeploymentVersion,create,&created);err!=nil{t.Fatal(err)}
+            }
 			deletedStart = current(deletedID)
 			if err := update(deletedID, workerdeployment.RegisterWorkerInDeploymentVersion, &deploymentspb.RegisterWorkerInVersionArgs{TaskQueueName: unused, TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, MaxTaskQueues: 10, Version: spareKey, RoutingConfig: deployment().RoutingConfig}, nil); err != nil {
 				t.Fatal(err)
@@ -795,8 +819,44 @@ func TestScheduleTakeover(t *testing.T) {
 			if !present() {
 				t.Fatal("missing revisioned spare registration after continuation")
 			}
-			var controllerRun client.WorkflowRun
-			if signalMode {
+            if provision{
+                check:=func(identity string,n int,region string){
+                    t.Helper()
+                    for deadline:=time.Now().Add(15*time.Second);;{
+                        var v deploymentspb.QueryDescribeVersionResponse
+                        query(deletedID,workerdeployment.QueryDescribeVersion,&v)
+                        var live wci.QueryDescribeWorkerControllerInstanceResponse
+                        query(controllerID,wci.QueryDescribeWorkerControllerInstance,&live)
+                        summary:=deployment().Versions[spareKey]
+                        groups:=v.VersionState.GetComputeConfig().GetScalingGroups()
+                        primary:=groups["primary"]
+                        if len(groups)==n && len(live.Spec.ScalingGroupSpecs)==n && primary.GetProviderType()=="test-invoke" && strings.Join(primary.RegionIds,",")==region && strings.Join(live.Spec.ScalingGroupSpecs["primary"].RegionIds,",")==region && v.VersionState.LastModifierIdentity==identity && v.VersionState.GetComputeStatus().GetProviderValidation()!=nil && proto.Equal(v.VersionState.ComputeConfig,summary.GetComputeConfig()) && (n==1 || groups["extra"].GetProviderType()=="test-invoke"){return}
+                        if time.Now().After(deadline){t.Fatalf("controller divergence %v %v %+v",v.VersionState,summary,live)}
+                        time.Sleep(150*time.Millisecond)
+                    }
+                }
+                check("operator",1,"")
+                mutate:=func(args *deploymentspb.UpdateComputeConfigArgs)error{
+                    var response deploymentspb.UpdateComputeConfigResponse
+                    return update(deletedID,workerdeployment.UpdateVersionComputeConfig,args,&response)
+                }
+                invalid:=testGroup(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+                invalid.Provider.Type="external-disabled"
+                if err:=mutate(&deploymentspb.UpdateComputeConfigArgs{Identity:"invalid",UpsertScalingGroups:map[string]*computepb.ComputeConfigScalingGroupUpdate{"extra":{ScalingGroup:invalid}}});err==nil || !strings.Contains(err.Error(),"isolated test-invoke"){t.Fatalf("unexpected unsupported provider result %v",err)}
+                check("operator",1,"")
+                next(startGo)
+                if err:=mutate(&deploymentspb.UpdateComputeConfigArgs{Identity:"go",UpsertScalingGroups:map[string]*computepb.ComputeConfigScalingGroupUpdate{"extra":{ScalingGroup:testGroup(enumspb.TASK_QUEUE_TYPE_ACTIVITY)}}});err!=nil{t.Fatal(err)}
+                check("go",2,"")
+                next(rust)
+                check("go",2,"")
+                primary:=testGroup(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+                primary.RegionIds=[]string{"eval"}
+                if err:=mutate(&deploymentspb.UpdateComputeConfigArgs{Identity:"rust",RemoveScalingGroups:[]string{"extra"},UpsertScalingGroups:map[string]*computepb.ComputeConfigScalingGroupUpdate{"primary":{ScalingGroup:primary,UpdateMask:&fieldmaskpb.FieldMask{Paths:[]string{"region_ids"}}}}});err!=nil{t.Fatal(err)}
+                check("rust",1,"eval")
+                next(startGo)
+                check("rust",1,"eval")
+                next(rust)
+            }else if signalMode {
 				// Restore a version with an existing controller. The Go controller
 				// runs on a separate queue and serves its production query and delete update.
 				controllerQueue := "eval-controller"
@@ -806,7 +866,6 @@ func TestScheduleTakeover(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer cw.Stop()
-				controllerID := wciclient.GenerateWorkerControllerInstanceWorkflowID(&deploymentpb.WorkerDeploymentVersion{DeploymentName: name, BuildId: spare})
 				checked := time.Now().UTC().Truncate(time.Millisecond)
 				types := []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}
 				spec := &wci.WorkerControllerInstanceSpec{ScalingGroupSpecs: map[string]wci.ScalingGroupSpec{"primary": {TaskTypes: types, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}
@@ -1087,6 +1146,7 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		sawDemotion := false
 		sawDescribe := false
+        provisions,mutations:=0,0
 		for id, start := range chains {
 			last := current(id)
 			if id == deletedID {
@@ -1109,7 +1169,11 @@ func TestScheduleTakeover(t *testing.T) {
 					if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName() == "demote-version" {
 						sawDemotion = true
 					}
-					if event.GetActivityTaskScheduledEventAttributes().GetActivityType().GetName() == "DescribeWorkerControllerInstanceStatus" {
+                    switch event.GetActivityTaskScheduledEventAttributes().GetActivityType().GetName(){
+                    case "UpdateWorkerControllerInstanceFromDeployment": provisions++
+                    case "UpdateWorkerControllerInstance":mutations++
+                    }
+                    if event.GetActivityTaskScheduledEventAttributes().GetActivityType().GetName() == "DescribeWorkerControllerInstanceStatus" {
 						sawDescribe = true
 					}
 					if failed := event.GetWorkflowTaskFailedEventAttributes(); failed != nil {
@@ -1140,7 +1204,8 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
-		if sawDemotion != signalMode || sawDescribe != signalMode {
+        if provision && (provisions!=1 || mutations!=3){t.Fatalf("provision activities %d mutations %d",provisions,mutations)}
+        if sawDemotion != signalMode || sawDescribe != signalMode {
 			t.Fatalf("wrong history mode signal=%v describe=%v", sawDemotion, sawDescribe)
 		}
 
@@ -1148,6 +1213,7 @@ func TestScheduleTakeover(t *testing.T) {
 	t.Run("deployment-version", func(t *testing.T) { deploymentCase(t, false) })
 	t.Run("deployment-parent", func(t *testing.T) { deploymentCase(t, true) })
 	t.Run("deployment-controller", func(t *testing.T) { signalMode = true; deploymentCase(t, true) })
+    t.Run("deployment-provision",func(t *testing.T){signalMode=true;provision=true;deploymentCase(t,true)})
 }
 
 func evalDeploymentVersion(ctx workflow.Context, args *deploymentspb.WorkerDeploymentVersionWorkflowArgs) error {
@@ -1165,5 +1231,13 @@ func evalDeployment(ctx workflow.Context, args *deploymentspb.WorkerDeploymentWo
 func evalController(ctx workflow.Context, args *wci.WorkerControllerInstanceWorkflowArgs) error {
 	return controller.Workflow(ctx, func() controller.WorkerControllerInstanceWorkflowVersion {
 		return controller.CheckWorkerControllerEnabledVersion
-	}, func() bool { return false }, func() int { return 100 }, func() time.Duration { return time.Hour }, args, &controller.Activities{})
+	}, func() bool { return true }, func() int { return 100 }, func() time.Duration { return time.Hour }, args, &controller.Activities{})
+}
+
+func validateTestSpec(spec *wci.WorkerControllerInstanceSpec)error{
+    if err:=spec.Validate();err!=nil{return err}
+    for _,group:=range spec.ScalingGroupSpecs{
+        if group.Compute.ProviderType!=wci.ComputeProviderTypeTestInvoke || group.Compute.Config!=nil || group.Compute.NexusEndpoint!="" || group.Scaling!=nil{return errors.New("non-test provider config")}
+    }
+    return nil
 }

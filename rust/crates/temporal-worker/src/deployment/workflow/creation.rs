@@ -132,9 +132,9 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
         }
     }
     let limit = recorded(ctx, "getMaxVersions", || 100);
-    if read(state).data.versions.len() as i64 >= limit || args.compute_config.is_some() {
+    if read(state).data.versions.len() as i64 >= limit {
         return Err(Error::application(
-            "version eviction and compute controllers are not implemented",
+            "version eviction is not implemented",
             "Unimplemented",
             true,
         ));
@@ -148,18 +148,36 @@ async fn create(ctx: &Context, state: &Shared, name: &str, args: Create) -> Resu
             )
         })?
         .ok_or_else(|| Error::application("invalid version string", "InvalidArgument", false))?;
+    use temporal_proto::temporal::{api::compute::v1::ComputeConfigScalingGroupUpdate,server::api::deployment::v1::{UpdateWorkerControllerInstanceInput,DeleteWorkerControllerInstanceInput}};
+    let external=version::to_external(&version);
+    let provision=args.compute_config.is_some();
+    let compute_config=if let Some(config)=args.compute_config {
+        let input=UpdateWorkerControllerInstanceInput{
+            version:Some(external.clone()),identity:args.identity.clone(),
+            upsert_scaling_groups:config.scaling_groups.into_iter().map(|(name,group)|(name,ComputeConfigScalingGroupUpdate{scaling_group:Some(group),update_mask:None})).collect(),
+            ..Default::default()
+        };
+        super::version::compute::update(ctx,"UpdateWorkerControllerInstanceFromDeployment",input).await?
+    }else{None};
     let request = StartWorkerDeploymentVersionRequest {
+        compute_config:compute_config.clone(),
         deployment_name: version.deployment_name,
         build_id: version.build_id,
         identity: args.identity,
         request_id: args.request_id.clone(),
-        ..Default::default()
     };
     let options = activity_options(5);
-    ctx.execute_activity(options, START, [value::message(&request)])
-        .get()
-        .await?;
+    if let Err(error)=ctx.execute_activity(options, START, [value::message(&request)]).get().await{
+        if provision{
+            let input=DeleteWorkerControllerInstanceInput{version:Some(external),identity:request.identity};
+            if let Err(cleanup)=ctx.execute_activity(activity_options(5),activities::ROLLBACK,[value::message(&input)]).get().await{
+                tracing::warn!(?cleanup,"controller cleanup after failed version start");
+            }
+        }
+        return Err(error);
+    }
     let summary = Summary {
+        compute_config,
         version: args.version.clone(),
         create_time: Some(to_proto_timestamp(ctx.now())),
         status: Status::Created as i32,

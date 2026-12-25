@@ -105,6 +105,7 @@ jobs:
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-version' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-parent' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-controller' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/deployment-provision' "$RUNNER_TEMP/takeover.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -timeout 30m -run '^TestWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/worker-cli.log"
           for frontend in go rust; do
             for history in go rust; do

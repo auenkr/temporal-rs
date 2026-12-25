@@ -3,6 +3,8 @@
 
 use std::{sync::Arc, time::SystemTime};
 mod schedule;
+mod controller;
+pub use controller::register_test_controller;
 use temporal_common::quotas::SimpleRateLimiter;
 use temporal_proto::temporal::server::api::historyservice::v1::history_service_server::HistoryService;
 

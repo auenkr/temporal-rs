@@ -160,6 +160,7 @@ async fn delete(
 ) -> Result<Option<Payloads>, Error> {
     check_history(ctx)?;
     let _guard = enter(ctx, handle).await?;
+    let _compute=compute::lock(ctx,handle).await?;
     let data = {
         let v = state(handle);
         if v.deleted {

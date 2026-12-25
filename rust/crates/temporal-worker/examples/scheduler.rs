@@ -176,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
     let matching = Arc::new(EvalMatching(
         MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
     ));
+    temporal_worker::sdk::register_test_controller(&mut registry,sdk.clone(),activities.namespace_id.clone());
     temporal_worker::sdk::register_lifecycle(
         &mut registry,
         sdk,

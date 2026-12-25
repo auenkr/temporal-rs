@@ -23,6 +23,7 @@ struct Version {
     pending: usize,
     revisioned: bool,
     lock: temporal_workflow::Lock,
+    compute_lock: temporal_workflow::Lock,
     data: VersionLocalState,
     dirty: bool,
     deleted: bool,
@@ -172,6 +173,7 @@ async fn handlers(ctx: &Context, handle: &Handle) {
         },
     )
     .await;
+    compute::install(ctx,handle).await;
     lifecycle::install(ctx, handle).await;
     let apply = handle.clone();
     ctx.set_update_handler(
@@ -239,6 +241,7 @@ pub(super) async fn run(
         dirty: false,
         deleted: false,
         lock: Default::default(),
+        compute_lock:Default::default(),
     }));
     if lifecycle::draining(&state(&handle).data) {
         lifecycle::refresh(&ctx, &handle, settings);
