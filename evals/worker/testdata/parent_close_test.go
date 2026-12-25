@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"testing"
@@ -50,7 +51,7 @@ func leaveChildren(ctx workflow.Context) ([]workflow.Execution, error) {
 }
 
 func TestParentCloseHandoff(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Minute)
 	defer cancel()
 	settings, err := serverEnvironment()
 	if err != nil {
@@ -60,7 +61,7 @@ func TestParentCloseHandoff(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
-	c, err := cluster.Start(ctx, cluster.Config{Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")}, Impl: impl, Env: settings, LogDir: t.TempDir()})
+	c, err := cluster.Start(ctx, cluster.Config{Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"),cluster.Rust:os.Getenv("RUST_SERVER")}, Impl: impl, Env: settings, LogDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +84,7 @@ func TestParentCloseHandoff(t *testing.T) {
 	const childrenQueue = "eval-child-workflows"
 	app := worker.New(cli, childrenQueue, worker.Options{})
 	app.RegisterWorkflow(leaveChildren)
+	app.RegisterWorkflow(thresholdParent)
 	app.RegisterWorkflow(waitingChild)
 	if err := app.Start(); err != nil {
 		t.Fatal(err)
@@ -232,4 +234,76 @@ func TestParentCloseHandoff(t *testing.T) {
 			}
 		})
 	}
+	testThreshold(t,ctx,cli,c,childrenQueue)
+}
+
+// Start all children before swapping History. The parent closes on a signal after takeover.
+func thresholdParent(ctx workflow.Context,count int) ([]workflow.Execution,error) {
+    var children []workflow.Execution
+    if err:=workflow.SetQueryHandler(ctx,"ready",func()(int,error){return len(children),nil});err!=nil{return nil,err}
+    for i:=0;i<count;i++ {
+        policy:=enumspb.PARENT_CLOSE_POLICY_ABANDON
+        if i==0 {policy=enumspb.PARENT_CLOSE_POLICY_TERMINATE}
+        if i==1 {policy=enumspb.PARENT_CLOSE_POLICY_REQUEST_CANCEL}
+        opts:=workflow.ChildWorkflowOptions{WorkflowID:fmt.Sprintf("%s-%d",workflow.GetInfo(ctx).WorkflowExecution.ID,i),ParentClosePolicy:policy}
+        child:=workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx,opts),waitingChild)
+        var execution workflow.Execution
+        if err:=child.GetChildWorkflowExecution().Get(ctx,&execution);err!=nil{return nil,err}
+        children=append(children,execution)
+    }
+    var closeNow bool
+    workflow.GetSignalChannel(ctx,"close").Receive(ctx,&closeNow)
+    return children,nil
+}
+
+func testThreshold(t *testing.T,ctx context.Context,cli client.Client,c *cluster.Cluster,queue string){
+    for _,next:=range []string{cluster.Rust,cluster.Go}{
+        t.Run("threshold-"+next,func(t *testing.T){
+            ctx,cancel:=context.WithTimeout(ctx,100*time.Second)
+            defer cancel()
+            parents:=map[int]client.WorkflowRun{}
+            for _,n:=range []int{9,10}{
+                id:=fmt.Sprintf("eval-parent-close-threshold-%s-%d",next,n)
+                p,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:id,TaskQueue:queue},thresholdParent,n)
+                if err!=nil{t.Fatal(err)}
+                parents[n]=p
+                for {
+                    var ready int
+                    v,err:=cli.QueryWorkflow(ctx,id,p.GetRunID(),"ready")
+                    if err==nil && v.Get(&ready)==nil && ready==n {break}
+                    select {case <-ctx.Done():t.Fatalf("waiting for %s children %d: %v",id,ready,err);case <-time.After(200*time.Millisecond):}
+                }
+            }
+            if err:=c.SwapHistory(ctx,next);err!=nil{t.Fatal(err)}
+            for _,n:=range []int{9,10}{
+                p:=parents[n]
+                if err:=cli.SignalWorkflow(ctx,p.GetID(),p.GetRunID(),"close",true);err!=nil{t.Fatal(err)}
+                var children []workflow.Execution
+                if err:=p.Get(ctx,&children);err!=nil{t.Fatal(err)}
+                if len(children)!=n{t.Fatalf("missing children: %d",len(children))}
+                owner:="history-service"
+                if n==10 {owner=processor}
+                for i,ch:=range children {
+                    if i>=2 {
+                        if err:=cli.SignalWorkflow(ctx,ch.ID,ch.RunID,"finish",true);err!=nil{t.Fatal(err)}
+                        if err:=cli.GetWorkflow(ctx,ch.ID,ch.RunID).Get(ctx,nil);err!=nil{t.Fatal(err)}
+                        continue
+                    }
+                    it:=cli.GetWorkflowHistory(ctx,ch.ID,ch.RunID,true,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+                    var actual string
+                    var end enumspb.EventType
+                    for it.HasNext(){
+                        e,err:=it.Next()
+                        if err!=nil{t.Fatal(err)}
+                        end=e.EventType
+                        if a:=e.GetWorkflowExecutionTerminatedEventAttributes();a!=nil{actual=a.Identity}
+                        if a:=e.GetWorkflowExecutionCancelRequestedEventAttributes();a!=nil{actual=a.Identity}
+                    }
+                    want:=[]enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED}[i]
+                    if actual!=owner || end!=want {t.Fatalf("n=%d child %s owner %q end %v, want %q %v",n,ch.ID,actual,end,owner,want)}
+                }
+                t.Logf("History %s, %d pending children including %d abandon, handled by %s",next,n,n-2,owner)
+            }
+        })
+    }
 }
