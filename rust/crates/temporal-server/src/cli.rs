@@ -386,7 +386,9 @@ fn start(global: &Parsed, local: &Parsed, env: Env<'_>) -> Outcome {
         IMPLEMENTED.iter().any(|name| name.as_str() == service)
             || (cfg!(feature = "worker-batch")
                 && service == "worker"
-                && env("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some_and(|name| !name.is_empty()))
+                && (env("TEMPORAL_WORKER_BATCH_NAMESPACE").is_some_and(|name| !name.is_empty())
+                    || env("TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE")
+                        .is_some_and(|name| !name.is_empty())))
     };
     let missing: Vec<&str> = services
         .iter()
