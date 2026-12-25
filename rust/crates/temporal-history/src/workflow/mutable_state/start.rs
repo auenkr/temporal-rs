@@ -115,6 +115,7 @@ impl MutableState {
                 return Err(Error::NotPorted("legacy callback registration"));
             }
             self.start_callbacks = Some(super::chasm::StartCallbacks::new(
+                &self.execution_info.namespace_id,
                 request_id,
                 start_event.event_time,
                 &event.completion_callbacks,

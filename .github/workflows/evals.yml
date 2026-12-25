@@ -108,7 +108,12 @@ jobs:
           workspaces: rust
       - name: Build the Rust server
         working-directory: rust
-        run: cargo build --release -p temporal-server --locked
+        run: |
+          if [[ "$EVALS_SCENARIO" == scheduler_active ]]; then
+            cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-start
+          else
+            cargo build --release -p temporal-server --locked
+          fi
       - name: Build isolated scheduler invocation
         if: inputs.scenario == 'scheduler_active'
         working-directory: rust

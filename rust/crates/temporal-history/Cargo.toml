@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Isolated scheduler_active Actions build. Registration only, never delivery.
+eval-scheduler-start = []
+
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }
