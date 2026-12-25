@@ -3843,6 +3843,8 @@ dependencies = [
  "axum",
  "form_urlencoded",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "percent-encoding",
  "prost",
  "prost-reflect",

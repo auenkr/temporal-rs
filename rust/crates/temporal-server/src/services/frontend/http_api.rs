@@ -35,6 +35,7 @@ pub(super) struct Server {
 }
 
 struct Gateway {
+    forwarding: reqwest::Client,
     chain: Arc<temporal_frontend::chain::Chain>,
     pool: DescriptorPool,
     bindings: Vec<Binding>,
@@ -140,6 +141,12 @@ impl Server {
             .map_err(|e| format!("HTTP frontend bind: {e}"))?;
         let (pool, bindings) = bindings()?;
         let gateway = Arc::new(Gateway {
+            forwarding: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| e.to_string())?,
             chain,
             shared: shared.clone(),
             pool,
