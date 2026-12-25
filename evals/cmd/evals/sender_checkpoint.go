@@ -22,7 +22,7 @@ import (
 type senderProbe struct {
  cold bool
  stopped chan struct{}
- restarted atomic.Bool
+ paused, restarted atomic.Bool
  before, pending, high, replay, marker, ack atomic.Int64
 }
 
@@ -61,14 +61,21 @@ func (p *senderProbe) compare(ctx context.Context, active, standby *restoreClust
  cursor,err:=reader(ctx);if err!=nil{return err}
  fmt.Printf("sender cold=%t before wire=%d persisted=%d pending=%d run=%s events=%d\n",p.cold,p.before.Load(),cursor,p.pending.Load(),pending.RunId,len(want.Events))
  if len(want.Events)!=2 || (cursor<0)!=p.cold || cursor>p.pending.Load(){return fmt.Errorf("invalid pending checkpoint")}
+ p.paused.Store(true)
  if err:=stopRestoreServer(active.peers[0]);err!=nil{return err}
  active.peers[0]=nil
- cursor,err=reader(ctx);if err!=nil{return err}
- fmt.Printf("sender stopped persisted=%d\n",cursor)
- if (cursor<0)!=p.cold || cursor>p.pending.Load(){return fmt.Errorf("unexpected shutdown checkpoint")}
- p.restarted.Store(true);close(p.stopped)
+ close(p.stopped)
  binary:=os.Getenv("GO_SERVER");if os.Getenv("RESTORE_RUST_PEERS")=="sender"{binary=os.Getenv("RUST_SERVER")}
  active.peers[0],err=active.launch(ctx,binary,"history-restarted","history");if err!=nil{return err}
+ // Admin GetShard goes through History. Keep the relay closed until the
+ // replacement process has read the durable state before any new sync.
+ if err:=awaitRestore(ctx,"read checkpoint after restart",func(ctx context.Context)error{
+ cursor,err=reader(ctx);return err
+ });err!=nil{return err}
+ fmt.Printf("sender restarted persisted=%d\n",cursor)
+ if (cursor<0)!=p.cold || cursor>p.pending.Load(){return fmt.Errorf("unexpected shutdown checkpoint")}
+ p.restarted.Store(true)
+ p.paused.Store(false)
  if err:=awaitRestore(ctx,"fresh stream",func(context.Context)error{if p.high.Load()==0{return fmt.Errorf("no new watermark")};return nil});err!=nil{return err}
  marker,err:=start("marker-");if err!=nil{return err}
  if err:=awaitRestore(ctx,"same shard marker replicated and checkpointed",func(attempt context.Context)error{

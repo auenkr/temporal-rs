@@ -117,6 +117,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	probe := r.sender
     if strings.Join(md.Get("temporal-server-shard-id"), "") != "1" { probe = nil }
+    if probe != nil && probe.paused.Load() {return status.Error(codes.Unavailable,"checking persisted sender reader")}
     fresh := probe != nil && probe.restarted.Load()
     up, err := adminservice.NewAdminServiceClient(r.source).StreamWorkflowReplicationMessages(ctx)
 	if err != nil {
