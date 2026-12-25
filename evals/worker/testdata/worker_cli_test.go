@@ -432,23 +432,22 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		id := first.GetRunID()
 		for i := 0; i < 2; i++ {
 			events := cli.GetWorkflowHistory(ctx, probe, id, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
-			closeEvent, err := events.Next()
-			if err != nil {
+			// Go History can rewrite a close-only response into ContinuedAsNew
+			// for clients without FollowsNextRunID. Verify the actual close in
+			// the unfiltered history, including the successful completion.
+			if _, err := events.Next(); err != nil {
 				t.Fatal(err)
 			}
+			history := verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
+			closeEvent := history.Events[len(history.Events)-1]
 			next := closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId()
 			if next == "" || next == id {
 				t.Fatalf("missing cron successor %v", closeEvent)
 			}
-			start, err := cli.GetWorkflowHistory(ctx, probe, id, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
-			if err != nil {
-				t.Fatal(err)
-			}
-			a := start.GetWorkflowExecutionStartedEventAttributes()
+			a := history.Events[0].GetWorkflowExecutionStartedEventAttributes()
 			if i == 1 && (a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetContinuedExecutionRunId() != first.GetRunID()) {
 				t.Fatalf("second run was not started by cron %v", a)
 			}
-			history := verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
 			replayer := worker.NewWorkflowReplayer()
 			scanner.RegisterForEval(replayer)
 			if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
