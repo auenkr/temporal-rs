@@ -935,3 +935,33 @@ closure, restart and takeover checks retained the original result. Default
 CI 51797342479 passed both jobs with 352 scenario pass lines at 43fbafbf.
 The subsequent change at 2418e9b2 only shortens the root borrow in the
 feature-gated import so the opt-in build can look up the invoker mutably.
+
+### Persisted one-shot scheduler outbound polling
+
+`worker/m1-scheduler-poll` supersedes the acknowledgment bridge for
+`scheduler_chain`. Build temporal-server with `eval-scheduler-chain` only
+in this trial. The earlier `scheduler_active` example remains an independent
+control. The chain no longer builds that example, reads a snapshot, imports a
+result or interprets `x-evals-scheduler-run`.
+
+The Rust migration handler accepts an isolated evals namespace, a chain ID,
+a single hourly SKIP action on sentinel-test and one remaining action.
+The generator consumes the action and pauses in the transaction that writes
+the buffered request and scheduler.execute task. Rust routes this side effect
+through the existing outbound queue using the loopback Frontend destination.
+Go normally adds scheduler.execute without a destination on the transfer
+queue. The two trials hand the pending outbound task either to a fresh Rust
+process or to Go. This does not cover the opposite direction of recovering
+a pending Go transfer task in Rust.
+
+On dispatch History validates the CHASM task against its persisted transition
+and offset. It releases the lease before the official SDK call and reloads
+and revalidates the request before recording success. The first two Rust
+History processes discard successful replies. Each has a distinct process
+log. The harness matches the request, target and independently observed run
+in each log, checks the unacknowledged row and counts executions before
+restarting. The third process must record the same run without resubmission
+by the harness. The Go SDK workflow worker starts only after that check.
+
+No production activation, concurrent invocations, early workflow closure,
+backfills, general calendar support or terminal error handling are enabled.

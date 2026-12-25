@@ -76,10 +76,19 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		if name == "scheduler_chain" {
 			id := "chain-" + real
-			return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original == cluster.Rust)
+			if original == cluster.Go {
+				return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), "")
+			}
+			for _, recovery := range []string{cluster.Rust, cluster.Go} {
+				trial := id + "-" + recovery
+				if err := checkSchedulerDelivery(ctx, env, original, run, migrate(trial), describe(trial), recovery); err != nil {
+					return fmt.Errorf("recovery by %s: %w", recovery, err)
+				}
+			}
+			return nil
 		}
 		if name == "scheduler_delivery" {
-			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real), false)
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real), "")
 		}
 		if name == "scheduler_active" {
 			for _, transport := range []string{cluster.Go, cluster.Rust} {

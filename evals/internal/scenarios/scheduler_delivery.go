@@ -38,7 +38,8 @@ func SchedulerDelivery(original string) Scenario {
 
 // Both paths pause after one authorized action.
 // Rust recovers the pending invocation from History on each restart.
-func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, chain bool) error {
+func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, recovery string) error {
+	chain := recovery != ""
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	if !chain {
@@ -67,7 +68,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
 			env.Cluster.DropSchedulerReply = attempt < 2
-			err = run(original, func(c schedulerpb.SchedulerServiceClient) error {
+			owner := original
+			if attempt == 2 {
+				owner = recovery
+			}
+			err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
 				if attempt == 0 {
 					if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
 						return err
@@ -110,7 +115,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					if err := singleSchedulerTarget(ctx, ns, id); err != nil {
 						return err
 					}
-					fmt.Printf("scheduler outbound attempt=%d request=%s run=%s recorded=%t\n", attempt, b.RequestId, rid, b.HasCallback)
+					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t\n", owner, attempt, b.RequestId, rid, b.HasCallback)
 					return nil
 				})
 			})
