@@ -93,6 +93,20 @@ only a Rust test. MySQL, SQLite and Cassandra were not checked live.
   moves `min_message_id` past it (`GetDeleteRange`, `queue_v2_util.go:138`). M7 will test a refill.
 - Two merges at the same time, or a merge during a refill of an emptied queue, can still meet reused IDs. Not tested.
 
+## ID reuse investigation
+
+Branch `t3/claude-m8-dlq-id-reuse` (from `cd601ad6`), first run: Persistence 51713978462 on `d7f7bddf`, not finished yet.
+The expectations are in `evals/history/testdata/persistence/namespace_dlq_test.go`: every mix of Go and Rust writers,
+merges and purges on PostgreSQL, MySQL and SQLite, as is and with two protections that exist only in that fixture.
+
+- `high-water`: a trigger on `queue` that gives each dead letter a new ID, also those that Go writes. It is a schema
+  change that an operator would have to install.
+- `anchor`: a row kept at the ack level, and Rust merges that leave their last row there. No schema change.
+
+In the Rust code, a merge deletes a row only if its content is still what it applied, and
+`NamespaceReplicationQueue::get_hidden_messages_from_dlq` lists rows up to the ack level without changing anything.
+No service calls that listing.
+
 ## Deviations
 
 - Wide events (`system.emitNamespaceLifecycleEvents`, `system.taskQueueUserDataReplicationEvents`, both off by
@@ -107,8 +121,8 @@ only a Rust test. MySQL, SQLite and Cassandra were not checked live.
 ## Next steps
 
 1. Record CI run 51712742995.
-2. Decide whether Rust ignores the stored DLQ ack level in reads, merges and purges, and stores none in a purge. That
-   would show what Go hid, but Go frontends would still hide it.
+2. Coordinator's decision: the stored ack level stays respected and hidden rows are not purged. Defaults change only
+   after options and evidence are reported. Branch `t3/claude-m8-dlq-id-reuse` investigates ID reuse, see below.
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 4. Wide events, operator repair and the CHASM transport.
