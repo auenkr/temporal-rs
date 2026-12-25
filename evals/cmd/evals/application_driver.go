@@ -87,7 +87,7 @@ func runRustDriver(ctx context.Context, namespace string, result *report.Result,
 			return fmt.Errorf("incomplete visibility probe: %+v", probe)
 		}
 	}
-	if evidence.Visibility.Calls < 3*iterations || evidence.Visibility.RPCUS <= 0 || evidence.Identity != fmt.Sprintf("rust-client-%d@%s", driver.Process.Pid, namespace) || evidence.Worker != fmt.Sprintf("rust-sdk-%d@%s", worker.Process.Pid, namespace) || iterations < 1 || evidence.Runs != 7*iterations || evidence.Signals != 2*iterations || evidence.Workflows < evidence.Runs || evidence.Activities != 4*iterations {
+	if evidence.Visibility.Calls < 3*iterations || evidence.Visibility.RPCUS <= 0 || evidence.Identity != fmt.Sprintf("rust-client-%d@%s", driver.Process.Pid, namespace) || evidence.Worker != fmt.Sprintf("rust-sdk-%d@%s", worker.Process.Pid, namespace) || iterations < 1 || evidence.Runs != 11*iterations || evidence.Signals != 2*iterations || evidence.Workflows < evidence.Runs || evidence.Activities != 8*iterations {
 		return fmt.Errorf("invalid Rust SDK evidence: %+v", evidence)
 	}
 	result.Driver = &report.ApplicationDriver{Visibility: evidence.Visibility, PID: driver.Process.Pid, Executable: path, Identity: evidence.Identity, Runs: evidence.Runs, Signals: evidence.Signals}
