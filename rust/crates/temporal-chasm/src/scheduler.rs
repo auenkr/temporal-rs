@@ -14,6 +14,8 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
     Event, EventLog, SchedulerIdleTask, SchedulerState,
 };
 
+mod generator;
+
 pub fn archetype() -> u32 {
     generate_type_id("scheduler.scheduler")
 }
@@ -21,6 +23,9 @@ pub fn library() -> Library {
     Library::new("scheduler")
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
+        .component(ComponentType::new::<generator::Generator>("generator"))
+        .component(ComponentType::new::<generator::Invoker>("invoker"))
+        .task(crate::task::TaskType::pure("generate", generator::Generate))
         .task(crate::task::TaskType::pure("idle", Idle))
 }
 pub struct Scheduler;

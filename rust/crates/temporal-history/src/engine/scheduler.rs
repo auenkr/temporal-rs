@@ -143,7 +143,7 @@ impl WorkflowApi {
         pointer.release()
     }
 
-    pub(super) async fn expire_schedule_reservation(&self, task: &Task) -> Result<()> {
+    pub(super) async fn process_scheduler_timer(&self, task: &Task) -> Result<()> {
         let shard = self.shard()?;
         if task.workflow_key.run_id.is_empty() {
             return Err(Error::invalid_argument("scheduler timer requires a run ID"));
@@ -153,7 +153,7 @@ impl WorkflowApi {
             .await?;
         let state = lease.state().expect("loaded scheduler");
         super::child::require_active(state, shard.as_ref())?;
-        if !state.expire_schedule_reservation(task.visibility_time, &shard.services().metrics)? {
+        if !state.process_scheduler_timer(task.visibility_time, &shard.services().metrics)? {
             return lease.release();
         }
         lease

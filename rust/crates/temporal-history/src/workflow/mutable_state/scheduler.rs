@@ -1,4 +1,4 @@
-//! Only sentinel trees are writable. Read the root alone to classify a real schedule.
+//! Reserve schedule IDs and advance paused, empty generators owned by History.
 use super::chasm_backend::Backend;
 use super::*;
 use temporal_chasm::{
@@ -12,6 +12,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 
 fn registry() -> Result<Arc<Registry>> {
     let mut registry = Registry::default();
+    registry.register(temporal_chasm::visibility::library()).map_err(Error::internal)?;
     registry
         .register(scheduler::library())
         .map_err(Error::internal)?;
@@ -64,7 +65,7 @@ impl MutableState {
         Self::commit_tree(tree, &mut backend)
     }
 
-    pub(crate) fn expire_schedule_reservation(
+    pub(crate) fn process_scheduler_timer(
         &mut self,
         visibility: Time,
         metrics: &Handler,
@@ -72,26 +73,25 @@ impl MutableState {
         if !self.is_running() {
             return Ok(false);
         }
-        if !self.scheduler_sentinel()? {
-            return Err(Error::NotPorted("active scheduler tasks"));
+        let sentinel=self.scheduler_sentinel()?;
+        let (path,kind)=if sentinel {("","scheduler.idle")}else{("Generator","scheduler.generate")};
+        let mut due=None;
+        for (name,node) in &self.chasm_nodes {
+            if name.starts_with("Backfillers#"){return Err(Error::NotPorted("scheduler backfills"));}
+            let Some(Attributes::ComponentAttributes(component))=&node.metadata.attributes else{continue};
+            for task in &component.pure_tasks {
+                if name!=path || task.type_id!=temporal_chasm::type_id::generate_type_id(kind){return Err(Error::NotPorted("scheduler timer"));}
+                let at=time_value(task.scheduled_time.as_ref());
+                due=Some(due.map_or(at,|existing:Time| existing.min(at)));
+            }
         }
-        let Some(Attributes::ComponentAttributes(root)) = &self.chasm_nodes[""].metadata.attributes
-        else {
-            return Err(Error::internal("invalid scheduler root"));
-        };
-        let Some(task) = root.pure_tasks.first() else {
-            return Ok(false);
-        };
-        if task.type_id != temporal_chasm::type_id::generate_type_id("scheduler.idle") {
-            return Err(Error::NotPorted("scheduler timer"));
-        }
-        let due = time_value(task.scheduled_time.as_ref());
+        let Some(due)=due else{return Ok(false)};
         if due > visibility {
             return Ok(false);
         }
         let now = self.now();
         if due > now {
-            return Err(Error::unavailable("scheduler idle timer not due"));
+            return Err(Error::unavailable("scheduler timer not due"));
         }
         let nodes = self.chasm_nodes.clone();
         let mut backend = Backend {
@@ -104,6 +104,7 @@ impl MutableState {
             return Ok(false);
         }
         Self::commit_tree(tree, &mut backend)?;
+        if !sentinel {return Ok(true);}
         if self.execution_state.state() != State::Completed {
             return Err(Error::internal(
                 "scheduler idle timer did not close sentinel",
