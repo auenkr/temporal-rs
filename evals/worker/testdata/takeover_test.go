@@ -55,6 +55,15 @@ func takeoverTarget(ctx workflow.Context) (string, error) {
 // A schedule that never rests goes back and forth between Go and Rust workers, also in the middle
 // of runs and across continue-as-new. Then both sides replay every run.
 func TestScheduleTakeover(t *testing.T) {
+	scheduleTakeover(t, false)
+}
+
+// Keep the same signals and restart points with only Go processing live tasks.
+func TestScheduleGoControl(t *testing.T) {
+	scheduleTakeover(t, true)
+}
+
+func scheduleTakeover(t *testing.T, goOnly bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
 	serverEnv, err := serverEnvironment()
@@ -251,6 +260,9 @@ func TestScheduleTakeover(t *testing.T) {
 	}
 	rust := func() func() { return startRust(false) }
 	rustKilled := func() func() { return startRust(true) }
+	if goOnly {
+		rust, rustKilled = startGo, startGo
+	}
 
 	actions(2)
 	next(rustKilled)
@@ -341,6 +353,21 @@ func TestScheduleTakeover(t *testing.T) {
 				run = a.NewExecutionRunId
 			}
 		}
+		if goOnly && (len(tasks) != 1 || tasks[goScheduler] == 0) {
+			t.Errorf("run %d: expected only Go tasks, got %v", runs, tasks)
+		}
+		for i, event := range history.Events {
+			if event.GetWorkflowTaskFailedEventAttributes() == nil {
+				continue
+			}
+			for _, nearby := range history.Events[max(0, i-12):min(len(history.Events), i+13)] {
+				t.Logf("run %d event %d %s %v signal=%q fired=%q activity=%d", runs, nearby.EventId,
+					nearby.EventTime.AsTime().Format(time.RFC3339Nano), nearby.EventType,
+					nearby.GetWorkflowExecutionSignaledEventAttributes().GetSignalName(),
+					nearby.GetTimerFiredEventAttributes().GetTimerId(),
+					nearby.GetActivityTaskCompletedEventAttributes().GetScheduledEventId())
+			}
+		}
 		if len(tasks) > 1 {
 			mixed++
 		}
@@ -360,18 +387,26 @@ func TestScheduleTakeover(t *testing.T) {
 			t.Errorf("run %d: Rust cannot replay it: %v: %s", runs, err, output)
 		}
 	}
-	if runs != 3 || mixed != 3 {
+	if goOnly {
+		if runs != 3 || mixed != 0 {
+			t.Errorf("Go control expected three Go runs, got %d runs and %d mixed", runs, mixed)
+		}
+	} else if runs != 3 || mixed != 3 {
 		t.Errorf("%d of %d runs went from one side to the other, instead of all 3", mixed, runs)
 	}
 	// Only the killed worker may leave a watch behind.
 	if timeouts > 1 {
 		t.Errorf("%d activities timed out, because no worker ran them", timeouts)
 	}
-	if retries[goScheduler] == 0 || retries[rustScheduler] == 0 {
+	if retries[goScheduler] == 0 || (!goOnly && retries[rustScheduler] == 0) {
 		t.Errorf("local activities with several attempts: %v", retries)
 	}
 	if int64(len(started)) != last.Info.ActionCount {
 		t.Errorf("%d workflows were started, but the schedule counts %d", len(started), last.Info.ActionCount)
+	}
+
+	if goOnly {
+		return
 	}
 
 	t.Run("deployment-manager", func(t *testing.T) {
