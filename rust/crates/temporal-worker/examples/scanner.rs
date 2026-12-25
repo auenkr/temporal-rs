@@ -4,6 +4,8 @@
 
 #[path = "scanner/branches.rs"]
 mod branches;
+#[path = "scanner/executions.rs"]
+mod executions;
 use std::{env, io::Read, sync::Arc};
 use temporal_worker::scanner::history as branch_scan;
 
@@ -110,6 +112,9 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut registry = Registry::new();
     let mode = env::args().nth(1);
+    if mode.as_deref() == Some("--execution-read") {
+        return executions::read(database()?).await;
+    }
     let history_worker = matches!(
         mode.as_deref(),
         Some("--history-workflow" | "--history-activity" | "--history-store")
