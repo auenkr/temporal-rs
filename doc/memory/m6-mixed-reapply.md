@@ -63,3 +63,32 @@ source IDs in memory. The observed four signals after active restart versus
 two with a warm active owner match across implementations. Do not rely on
 exactly-once reapplication after an active restart. No runtime change was
 needed. The Go process also restarts Matching and Worker in this fixture.
+
+## Swapping the active History implementation
+
+At 411a5f09, combining 5b54d54b and ebb8d259, `global_restore=true` with
+`active_restart=true` now runs eight cases. Active Go History starts on its
+own so the active Worker and Matching processes stay up in every case.
+The harness waits for the original History process to exit, starts the new
+binary against the same database and ports, and reads the committed run
+through the existing Frontend before permitting the retry.
+
+Actions 51816573383 passed all eight. Each cell lists the job ID.
+
+| Active History | Go passive | Rust passive |
+| --- | --- | --- |
+| Go → Go | 160193574454 | 160193574521 |
+| Go → Rust | 160193574400 | 160193574366 |
+| Rust → Go | 160193574505 | 160193574375 |
+| Rust → Rust | 160193574146 | 160193574460 |
+
+Each replacement preserved four events including two committed signals.
+Retry appended exactly two duplicate signals, one per original request ID,
+for four signals in six events. After the next passive restart, replay added
+zero signals and made zero additional Admin calls. The total remained two
+Admin calls. The suppressed run retained all eight events including the
+workflow-task start. Both swap directions matched the pinned Go behavior.
+
+Default CI 51816570117 passed on 411a5f09738020f876074712b8f18b1b6932add4.
+Job 160197362599 logged 352 successful scenarios and eight replacement
+Workers. The optional SDK application matrix was skipped by default.
