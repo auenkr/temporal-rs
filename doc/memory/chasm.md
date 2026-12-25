@@ -1047,3 +1047,39 @@ Coverage remains limited to one automatic SKIP action in the isolated evals
 namespace, with real process replacement and no simultaneous History owners.
 
 Default CI 51829510053 passed both jobs on bc97a0b7 with 352 scenario pass lines.
+
+### Diagnostic for a lost scheduler reply followed by target closure
+
+Keep this case separate from the held successful response on 89afb0dc. The
+first Go trial 51838755731 persisted a completion with no run ID and still
+had Attempt 2 and BackoffTime at 35 seconds. It did not log the RPC status.
+On 513bd970, scheduler_closed 51843320230 logged real post-restart RPCs.
+All 60 samples in 12 trials retained one execution and matching result. One
+of four Go restarts received two Unavailable responses (connection refused
+on History 7234), and still had no recorded RunId after 16 seconds. The other
+three Go restarts and all eight Rust recoveries recorded the original run.
+
+On 1d44f688, Actions 51847061504 checked Frontend Describe for the closed run
+before sampling and again after backoff for unresolved starts. Each recovery
+had a 38 second budget. The harness checks a single execution by namespace
+and target prefix, one retained action, request ID, completion and payload.
+The diagnostic can pass with a pending acknowledgment. Recovery requires a
+successful retry for the actual run and persisted identity and start time.
+
+| Initial History | Replacement | Original run recorded | Still pending |
+| --- | --- | ---: | ---: |
+| Go | Go | 2/4 | 2 |
+| Rust | Go | 3/4 | 1 |
+| Go | Rust | 4/4 | 0 |
+| Rust | Rust | 4/4 | 0 |
+| Go | Go, injected Unavailable on attempt 1 after restart | 0/4 | 4 |
+
+All three natural misses received Unavailable while dialing History on 7234.
+In all seven pending cases LastProcessedTime remained behind BackoffTime even
+20.67 to 20.91 seconds after the deadline. Frontend could describe the original
+closed run and no duplicates were observed. Pinned Go Invoker.nextBackoffDeadline
+excludes completed starts, while getEligibleBufferedStarts compares backoff to
+LastProcessedTime. This explains why waiting for wall time alone need not make
+these entries eligible. The bounded checks cannot establish permanent failure.
+The Rust trial retries through the queue and does not implement all Go backoff
+semantics. Do not interpret these observations as general retry parity.
