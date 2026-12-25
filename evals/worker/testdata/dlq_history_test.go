@@ -143,9 +143,11 @@ func TestDLQHistory(t *testing.T) {
 		first := target(1, "")
 		second := target(1, first)
 		elsewhere := target(2, "")
+		archival := key(dlqType, source)
+		archival.Category = tasks.CategoryArchival
 		names := strings.NewReplacer(
 			key(dlqType, source).GetQueueName(), "QUEUE", key(dlqType, source+"-missing").GetQueueName(), "MISSING",
-			first, "FIRST", second, "SECOND", elsewhere, "ELSEWHERE", source, "SOURCE",
+			archival.GetQueueName(), "ARCHIVAL", first, "FIRST", second, "SECOND", elsewhere, "ELSEWHERE", source, "SOURCE",
 		)
 		var out []string
 		// A cut keeps the message of an error only up to and including that text, because the rest comes
@@ -195,8 +197,8 @@ func TestDLQHistory(t *testing.T) {
 		get("a queue that never had a message", codes.OK, own, 2, nil)
 		enqueue(key(dlqType, source), 0, 5)
 		get("unknown category", codes.InvalidArgument, dlqKey(99, source), 0, nil)
-		// A category that needs archival, which the cluster does not have.
-		get("archival", codes.InvalidArgument, dlqKey(int32(tasks.CategoryIDArchival), source), 1, nil)
+		// The category is known although the cluster has no archival.
+		get("archival", codes.Unavailable, dlqKey(int32(tasks.CategoryIDArchival), source), 1, nil)
 		get("no page size", codes.InvalidArgument, own, 0, nil)
 		get("negative page size", codes.InvalidArgument, own, -1, nil)
 		get("missing queue", codes.Unavailable, dlqKey(timer, source+"-missing"), 1, nil)
@@ -282,7 +284,7 @@ func TestDLQHistory(t *testing.T) {
 		add("unknown category", codes.InvalidArgument, 1, "", good, &historyservice.AddTasksRequest_Task{CategoryId: 99})
 		add("no blob", codes.InvalidArgument, 1, "", good, &historyservice.AddTasksRequest_Task{CategoryId: timer})
 		add("another shard's", codes.InvalidArgument, 1, "", good, task(newTimer(namespaceID, elsewhere, 1)))
-		add("garbage", codes.Unknown, 1, "error deserializing using Proto3 encoding", good, &historyservice.AddTasksRequest_Task{
+		add("garbage", codes.DataLoss, 1, "error deserializing using Proto3 encoding", good, &historyservice.AddTasksRequest_Task{
 			CategoryId: timer, Blob: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{0xff}},
 		})
 		add("unknown encoding", codes.Unknown, 1, "", good, &historyservice.AddTasksRequest_Task{
