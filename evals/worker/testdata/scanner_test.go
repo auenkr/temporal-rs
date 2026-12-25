@@ -27,6 +27,8 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -194,7 +196,7 @@ func TestScannerCrashWorker(t *testing.T) {
 }
 
 // The scanner on workers in Go and in Rust, against task queues that only this test uses, in the
-// database of a cluster that only this test uses. The scanner of the cluster itself is off.
+// database of a cluster that only this test uses. Only the server case enables the cluster scanner.
 func TestTaskQueueScanner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 28*time.Minute)
 	defer cancel()
@@ -221,15 +223,21 @@ func TestTaskQueueScanner(t *testing.T) {
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go
 	}
+	tasks := scannerTasks(t) // Check the isolated store before enabling any poller.
+	ns := "evals-global-" + uuid.NewString()
+	server := os.Getenv("SCENARIO") == "server"
+	if server {
+		impl["worker"] = cluster.Rust
+		serverEnv = append(serverEnv, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns, "TEMPORAL_WORKER_SCANNER_EVAL=1")
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
-		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER")},
+		Binaries: map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")},
 		Impl:     impl, Env: serverEnv, LogDir: t.TempDir(),
 	})
 	must(t, err)
 	defer c.Kill()
 
 	address := net.JoinHostPort(os.Getenv("SQL_HOST"), os.Getenv("SQL_PORT"))
-	tasks := scannerTasks(t)
 
 	const taskType = enumspb.TASK_QUEUE_TYPE_WORKFLOW
 	seed := func(t *testing.T, namespaceID string, f scannerQueueFixture) {
@@ -508,6 +516,101 @@ func TestTaskQueueScanner(t *testing.T) {
 			must(t, db.QueryRowContext(ctx, waits).Scan(&count))
 			return count > 0
 		})
+	}
+
+	if server {
+		t.Run("server", func(t *testing.T) {
+			cli, err := client.DialContext(ctx, client.Options{HostPort: cluster.FrontendAddress, Namespace: ns})
+			must(t, err)
+			defer cli.Close()
+			_, err = cli.WorkflowService().RegisterNamespace(ctx, &workflowservice.RegisterNamespaceRequest{Namespace: ns, WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour)})
+			must(t, err)
+			identity := func() string {
+				pid := c.PIDs()["worker"]
+				actual, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
+				must(t, err)
+				want, err := os.Stat(os.Getenv("RUST_SERVER"))
+				must(t, err)
+				if !os.SameFile(actual, want) {
+					t.Fatal("unexpected worker executable")
+				}
+				return fmt.Sprintf("temporal-system@rust-global-%d@%s", pid, ns)
+			}
+			var cron string
+			eventually(t, "scanner cron startup", 2*time.Minute, func() bool {
+				state, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+				if err != nil {
+					return false
+				}
+				cron = state.WorkflowExecutionInfo.Execution.RunId
+				return cron != ""
+			})
+			for _, mode := range []string{"shutdown", "crash"} {
+				owner := identity()
+				id := uuid.NewString()
+				seed(t, id, interrupted)
+				release := lock(t)
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "eval-scanner-" + mode, TaskQueue: scannerQueue}, scannerWorkflow)
+				must(t, err)
+				waitForDelete(t)
+				var first time.Time
+				eventually(t, "two scanner heartbeats during blocked delete", 8*time.Second, func() bool {
+					state, err := cli.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+					must(t, err)
+					for _, a := range state.PendingActivities {
+						if a.LastHeartbeatTime == nil || a.LastWorkerIdentity != owner || a.Attempt != 1 {
+							continue
+						}
+						now := a.LastHeartbeatTime.AsTime()
+						if first.IsZero() {
+							first = now
+						} else if now.After(first) {
+							t.Logf("%s %s heartbeat gap %s", mode, owner, now.Sub(first))
+							return true
+						}
+					}
+					return false
+				})
+				start := time.Now()
+				if mode == "crash" {
+					must(t, c.CrashService("worker"))
+				} else {
+					must(t, c.StopService("worker"))
+				}
+				t.Logf("%s stopped in %s", mode, time.Since(start))
+				release()
+				must(t, c.StartService(ctx, "worker"))
+				replacement := identity()
+				if replacement == owner {
+					t.Fatal("worker was not replaced")
+				}
+				finish(t, run)
+				check(t, id, []scannerQueueFixture{interrupted})
+				it := cli.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				recovered := false
+				for it.HasNext() {
+					e, err := it.Next()
+					must(t, err)
+					if a := e.GetActivityTaskScheduledEventAttributes(); a != nil && a.HeartbeatTimeout.AsDuration() != 5*time.Minute {
+						t.Fatalf("unexpected heartbeat timeout %v", a.HeartbeatTimeout)
+					}
+					if a := e.GetActivityTaskStartedEventAttributes(); a != nil {
+						t.Logf("%s attempt %d by %s after %s, last failure %v", mode, a.Attempt, a.Identity, time.Since(start), a.LastFailure)
+						recovered = a.Attempt == 2 && a.Identity == replacement && (mode != "crash" || a.LastFailure.GetTimeoutFailureInfo().GetTimeoutType() == enumspb.TIMEOUT_TYPE_HEARTBEAT)
+					}
+				}
+				if !recovered {
+					t.Fatalf("%s did not recover on the replacement worker", mode)
+				}
+				state, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+				must(t, err)
+				if state.WorkflowExecutionInfo.Execution.RunId != cron {
+					t.Fatal("worker restart replaced scanner cron")
+				}
+			}
+			must(t, c.StopService("worker"))
+		})
+		return
 	}
 
 	// A workflow can close before a blocked activity has observed cancellation.

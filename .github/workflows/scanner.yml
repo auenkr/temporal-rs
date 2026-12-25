@@ -59,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.cancellation_only && '["cancel"]' || '["server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -93,6 +93,7 @@ jobs:
       VISIBILITY_DBNAME: temporal_scanner_eval_visibility
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/scanner.yaml
     steps:
@@ -107,7 +108,12 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example scanner
+          if [[ "${{ matrix.scenario }}" == server ]]; then
+            cargo build -p temporal-server --locked --features worker-batch
+            echo "DYNAMIC_CONFIG=$GITHUB_WORKSPACE/evals/config/dynamicconfig.yaml" >> "$GITHUB_ENV"
+          else
+            cargo build -p temporal-worker --locked --features sdk --example scanner
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
