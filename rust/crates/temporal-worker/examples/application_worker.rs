@@ -7,7 +7,7 @@ use std::{env, process, time::Duration};
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext,
+    ActivityOptions, TimerResult, WorkflowCancellationToken, WorkflowTermination, Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext,
     WorkflowContextView, WorkflowResult,
     activities::{ActivityContext, ActivityError},
 };
@@ -75,6 +75,25 @@ impl Wait {
     }
 }
 
+#[workflow]
+#[derive(Default)]
+pub struct CancelWait {}
+
+#[workflow_methods]
+impl CancelWait {
+    #[run(name = "cancelWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let timer = ctx.timer(Duration::from_secs(3600)).await;
+        assert_eq!(timer, TimerResult::Cancelled);
+        // Mirror Go's disconnected cleanup after the parent token is cancelled.
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+            .cancellation_token(WorkflowCancellationToken::new()).build();
+        let value = ctx.execute_activity(EchoActivities::echo, "cleanup".to_string(), options).await?;
+        assert_eq!(value, "cleanup");
+        Err(WorkflowTermination::cancelled())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let namespace = env::var("TEMPORAL_NAMESPACE")?;
@@ -95,6 +114,7 @@ async fn main() -> Result<()> {
         .register_workflow::<Complete>()?
         .register_workflow::<WithActivity>()?
         .register_workflow::<Wait>()?
+        .register_workflow::<CancelWait>()?
         .register_activities(EchoActivities)
         .build();
     let mut worker = Worker::new(&runtime, client, options)?;
