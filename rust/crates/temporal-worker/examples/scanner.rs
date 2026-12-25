@@ -4,8 +4,8 @@
 
 #[path = "scanner/branches.rs"]
 mod branches;
-use temporal_worker::scanner::history as branch_scan;
 use std::{env, io::Read, sync::Arc};
+use temporal_worker::scanner::history as branch_scan;
 
 use anyhow::ensure;
 use prost::Message;
@@ -106,10 +106,17 @@ async fn main() -> anyhow::Result<()> {
     );
     let mut registry = Registry::new();
     let mode = env::args().nth(1);
-    let history_worker=matches!(mode.as_deref(),Some("--history-workflow"|"--history-activity"));
-    if mode.as_deref()!=Some("--history-activity") {
-        if history_worker || mode.as_deref()==Some("--replay") {branch_scan::register_workflow(&mut registry);}
-        if !history_worker {register_workflow(&mut registry);}
+    let history_worker = matches!(
+        mode.as_deref(),
+        Some("--history-workflow" | "--history-activity")
+    );
+    if mode.as_deref() != Some("--history-activity") {
+        if history_worker || mode.as_deref() == Some("--replay") {
+            branch_scan::register_workflow(&mut registry);
+        }
+        if !history_worker {
+            register_workflow(&mut registry);
+        }
     }
 
     if mode.as_deref() == Some("--replay") {
@@ -138,10 +145,21 @@ async fn main() -> anyhow::Result<()> {
 
     let metrics = Arc::new(Capture::default());
     if history_worker {
-        ensure!(env::var("DBNAME")?=="temporal_scanner_eval" && env::var("SQL_HOST")?=="127.0.0.1" && address.starts_with("127.0.0.1:"),"isolated fixture required");
-        if mode.as_deref()==Some("--history-activity") {
-            let inventory=branches::Inventory(serde_json::from_str(&env::var("HISTORY_FIXTURE")?)?);
-            branch_scan::register_activities(&mut registry,Arc::new(inventory),4.try_into()?,std::time::Duration::from_secs(48*3600));
+        ensure!(
+            env::var("DBNAME")? == "temporal_scanner_eval"
+                && env::var("SQL_HOST")? == "127.0.0.1"
+                && address.starts_with("127.0.0.1:"),
+            "isolated fixture required"
+        );
+        if mode.as_deref() == Some("--history-activity") {
+            let inventory =
+                branches::Inventory(serde_json::from_str(&env::var("HISTORY_FIXTURE")?)?);
+            branch_scan::register_activities(
+                &mut registry,
+                Arc::new(inventory),
+                4.try_into()?,
+                std::time::Duration::from_secs(48 * 3600),
+            );
         }
     } else {
         register_activities(&mut registry, tasks().await?, metrics.handler());
@@ -157,7 +175,9 @@ async fn main() -> anyhow::Result<()> {
     let connection = Connection::new(Target::Host(address), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
     let mut config = worker_config(&namespace, &identity, &Collection::new(MemoryClient::new()));
-    if history_worker {config.task_queue=branch_scan::TASK_QUEUE.into();}
+    if history_worker {
+        config.task_queue = branch_scan::TASK_QUEUE.into();
+    }
     worker::run(frontend, config, Arc::new(registry), stop).await?;
     Ok(())
 }
