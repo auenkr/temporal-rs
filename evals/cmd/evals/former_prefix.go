@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
@@ -75,10 +76,15 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	if err := switchOwner(a, b, 2); err != nil {
 		return err
 	}
+	var delayed *wf.StartWorkflowExecutionRequest
 	start := func(prefix string) (*commonpb.WorkflowExecution, error) {
 		req := smokeStartRequest(name)
 		req.WorkflowId = shardOnePrefixed(d.NamespaceInfo.Id, prefix)
 		req.WorkflowExecutionTimeout = durationpb.New(10 * time.Minute)
+		if mode == "stream" && prefix == "gap-" {
+			req.WorkflowTaskTimeout = durationpb.New(2 * time.Minute)
+			delayed = req
+		}
 		res, err := b.workflow.StartWorkflowExecution(ctx, req)
 		if err != nil {
 			return nil, err
@@ -114,13 +120,30 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 	if err != nil {
 		return err
 	}
-	if mode == "known" {
+	if mode == "known" || mode == "stream" {
 		if err := awaitRestore(ctx, "known prefix", func(ctx context.Context) error { return exact(ctx, first, 2) }); err != nil {
 			return err
 		}
 		r.gate.Store(true)
 	}
-	for _, run := range []*commonpb.WorkflowExecution{first, marker} {
+	runs := []*commonpb.WorkflowExecution{first, marker}
+	count := 3
+	if mode == "stream" {
+		local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+		for _, signal := range []string{"first-delayed", "second-delayed"} {
+			if _, err := b.workflow.SignalWorkflowExecution(local, &wf.SignalWorkflowExecutionRequest{Namespace: name, WorkflowExecution: first, SignalName: signal, RequestId: uuid.NewString()}); err != nil {
+				return err
+			}
+		}
+		poll, cancel := context.WithTimeout(local, 45*time.Second)
+		defer cancel()
+		task, err := b.workflow.PollWorkflowTaskQueue(poll, &wf.PollWorkflowTaskQueueRequest{Namespace: name, TaskQueue: delayed.TaskQueue, Identity: delayed.Identity})
+		if err != nil || !proto.Equal(task.GetWorkflowExecution(), first) || task.GetStartedEventId() != 5 {
+			return fmt.Errorf("wrong delayed task %v: %v", task.GetWorkflowExecution(), err)
+		}
+		runs, count = runs[1:], 5
+	}
+	for _, run := range runs {
 		if _, err := b.workflow.TerminateWorkflowExecution(ctx, &wf.TerminateWorkflowExecutionRequest{Namespace: name, WorkflowExecution: run, Reason: "replication takeover"}); err != nil {
 			return err
 		}
@@ -151,12 +174,15 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			return err
 		}
 		fmt.Printf("held=%d marker=%d persisted=%d wire=%d\n", r.firstID.Load(), r.resetID.Load(), n, r.cursor.Load())
-		x, y := exact(ctx, first, 3), exact(ctx, marker, 3)
+		x, y := exact(ctx, first, count), exact(ctx, marker, 3)
 		if x != nil {
 			return x
 		}
 		if y != nil {
 			return y
+		}
+		if mode == "stream" && (r.attempt.Load() < 2 || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
+			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
 		}
 		if formerNegative() && (r.unsafeAck.Load() || r.attempt.Load() < 4) {
 			return fmt.Errorf("unsafe former start ack after %d attempts", r.attempt.Load())

@@ -38,6 +38,7 @@ type gapRelay struct {
 	committed         chan struct{}
 	attempt           atomic.Int32
 	firstID           atomic.Int64
+	mixedLast         atomic.Int64
 	resetID           atomic.Int64
 	blockAck          atomic.Bool
 	unsafeAck         atomic.Bool
@@ -151,6 +152,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if formerNegative() && r.firstID.Load() > 0 && r.attempt.Load() < 4 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
 					r.unsafeAck.Store(true)
 				}
+				if os.Getenv("FORMER_PREFIX") == "stream" && r.firstID.Load() > 0 && r.attempt.Load() < 2 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
+					r.unsafeAck.Store(true)
+				}
 				r.cursor.Store(state.GetInclusiveLowWatermark())
 				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
@@ -189,6 +193,16 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					case <-ctx.Done():
 						return ctx.Err()
 					}
+				}
+				if os.Getenv("FORMER_PREFIX") == "stream" {
+					if task.SourceTaskId == r.firstID.Load() {
+						n := r.attempt.Add(1)
+						fmt.Printf("mixed stream delivery=%d id=%d\n", n, task.SourceTaskId)
+						if n == 1 {
+							return status.Error(codes.Unavailable, "disconnect before delayed signals")
+						}
+					}
+					r.mixedLast.Store(task.SourceTaskId)
 				}
 				if formerNegative() && task.SourceTaskId == r.firstID.Load() {
 					attempt := r.attempt.Add(1)
