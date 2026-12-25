@@ -473,7 +473,12 @@ impl WorkflowApi {
         let event = loader(shard.as_ref()).completion_event(state).await?;
         // A later reset can race a normal close. Only a resetter termination is exempt.
         let reset = matches!(event.attributes.as_ref(), Some(Attributes::WorkflowExecutionTerminatedEventAttributes(a)) if a.identity=="history-resetter");
-        let mut actions = if reset && !info.reset_run_id.is_empty() && temporal_dynamicconfig::keys::ALLOW_RESET_WITH_PENDING_CHILDREN.get(&self.dynamic).value(state.namespace().name()) {
+        let mut actions = if reset
+            && !info.reset_run_id.is_empty()
+            && temporal_dynamicconfig::keys::ALLOW_RESET_WITH_PENDING_CHILDREN
+                .get(&self.dynamic)
+                .value(state.namespace().name())
+        {
             Vec::new()
         } else {
             close_children(state, &self.dynamic)?

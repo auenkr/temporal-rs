@@ -256,10 +256,15 @@ fn register(
                     Err(e) => match e.kind() {
                         ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_) => {}
                         ErrorKind::NamespaceNotActive(info) if forwarding.is_some() => {
-                            remote.entry(info.active_cluster.clone()).or_default().push(detail);
+                            remote
+                                .entry(info.active_cluster.clone())
+                                .or_default()
+                                .push(detail);
                         }
                         _ => {
-                            PARENT_CLOSE_POLICY_PROCESSOR_FAILURES.with(&metrics).record(1);
+                            PARENT_CLOSE_POLICY_PROCESSOR_FAILURES
+                                .with(&metrics)
+                                .record(1);
                             return Err(crate::service_error(&e));
                         }
                     },
