@@ -438,3 +438,125 @@ Combined 2a69673e, bbb8cd8d and M4 40d355f4, including M7 fba0ed64. Keep all six
 [Global registration job 159907615067](https://github.com/auenkr/temporal-rs/actions/runs/51723922531/job/159907615067) on b3c89988 used one Rust PID 18435 for both jobs. Workflow/activity owner counts were 1/1 on parent-close and default, 0/1 on DLQ activity. The system namespace had none. CI 51723922534, Worker components 51723922531, client interop 51723922597 and formatting 51723922580 all passed. This is dedicated namespace evidence only.
 
 [Drainage probe job 159902472710](https://github.com/auenkr/temporal-rs/actions/runs/51723679601/job/159902472710) on 7c9cc831 showed the signal-mode parent LastChangedTime and LastCheckedTime initially both 1798174247.255279335, then 1798174247.265749890 and 1798174251.287636775 before either rejected delete. The parent can change independently of the delete. The original failing snapshot did not include its changed fields. Retain exact equality after both workflows see the first refreshed summary.
+
+### Official Rust SDK application worker on four Rust services
+
+Dispatch evals.yml with scenario=application_worker and iterations=10.
+The comparison uses a fresh PostgreSQL database pair and eval namespace
+for each arm. The original Go SDK client drives the same assertions
+throughout. The Go SDK worker runs on Go services in baseline and on
+Rust services in app_go. In app_rust the harness skips construction of
+the Go worker and starts the official temporalio-sdk 1.4.0 application
+example instead. Each candidate is compared to baseline and the two
+application workers are also compared directly.
+
+[Actions 51768111799](https://github.com/auenkr/temporal-rs/actions/runs/51768111799/job/160038790917)
+on b63189fc passed all three arms. Each ran workflow_complete,
+workflow_activity, signal, query and visibility_list ten times. They
+check the five-event completion history, echo result and activity event
+counts, signal payload, query before and after close, and paginated
+visibility over three completed workflows. The wait workflow consumes
+the existing finish signal and exposes the existing state query.
+
+The four server PIDs and executable paths are checked against the chosen
+binary. The application binary is verified through /proc before and after
+the scenarios. The worker derives its identity from its PID and namespace.
+All 70 workflow histories in app_rust had workflow task starts. All 120
+workflow task starts and 40 activity starts matched
+rust-sdk-29164@evals-934fdfa1-854c-444a-864b-6a8114d52039.
+The app_rust.json artifact records these counts and the executable.
+The query result is checked by the driver. Query tasks have no separate
+durable task-start identity in history.
+
+The production negative check ran before the worker-batch build and
+rejected the unconfigured Rust Worker as expected. Both Rust service
+arms opt into a dedicated batch namespace. This comparison checks the
+application worker, not system queue coverage or batch ownership across
+restarts. The full isolated-worker matrix retains that separate check.
+The driver remains Go and this subset excludes restart, cancellation,
+updates, timers, child workflows, continue-as-new and retry parity.
+No service endpoint changed.
+
+[Full CI 51768115337](https://github.com/auenkr/temporal-rs/actions/runs/51768115337)
+also passed on b63189fc, including the general service swaps and isolated
+Rust Worker comparison against all eight Go Worker controls in job
+160048226901. Those general runs retain the Go SDK application worker.
+
+### Official Rust SDK client and application worker
+
+On 5dc95fbf, dispatch evals.yml with scenario=application_worker and
+iterations=10. The three existing arms above are unchanged. A fourth
+arm, app_rust_driver, uses the same four Rust services on a fresh pair
+of databases. The Go harness supervises processes, probes cluster health
+and reads the evidence. This arm branches before Go SDK setup. It never
+starts a Go application client or worker. The Rust driver registers the
+namespace through the SDK workflow service, waits until it is usable,
+and tells the harness to launch a second process as the poller. Both
+executables and PIDs are checked. Registration uses the existing public
+endpoint. The default Worker guard runs before building worker-batch.
+
+The typed SDK drives workflow starts, results, signals and open and
+closed queries. History, visibility pagination and counts use the
+official SDK connection's workflow service. The driver checks exact
+start and signal identities and every workflow and activity task start.
+Query reads have no separate durable caller identity. The harness checks
+the reported identities against both child PIDs and the fresh namespace
+and validates counts and iteration coverage in app_rust_driver.json.
+
+The first attempt 51780072231 hit a namespace quota during visibility.
+Match the Go control's 30-second convergence window and retry throttled
+list and count reads only. Never replay the three workflow starts.
+Run 51784206420 passed all five scenarios ten times per arm. In namespace
+evals-35ff5a10-fde5-4f92-a188-b439e1f6d943, rust-client-24567 had 70
+starts and 20 signals, rust-sdk-24572 had 123 workflow and 40 activity
+task starts. The full identity is the prefix followed by @ and the
+namespace. Workflow task totals may vary with signal delivery timing.
+The visibility median was 898 ms versus 129.1 ms in baseline. Rust driver
+timings include extra per-run history validation. Treat these as end-to-end
+scenario measurements, not an isolated client throughput benchmark.
+
+The same 5dc95fbf passed the second ten-iteration comparison 51786228744
+and full CI 51783809337 including the isolated Worker controls. In the
+repeat, namespace evals-d336c2f1-caaa-480f-9b27-3b1dccc33edc recorded
+rust-client-25338 for 70 starts and 20 signals and rust-sdk-25343 for
+123 workflow task starts and 40 activity task starts. The Rust driver's
+visibility median remained higher at 694.8 ms versus baseline 134.1 ms.
+No quota was raised. Keep the Go controls for comparison.
+
+### Official Rust SDK 1.4.0 across mixed services
+
+Use the `application_worker` scenario in `evals.yml` with ten iterations.
+The branch at fe38e3d0 integrates 5af354db and 5dc95fbf. The first three
+controls remain the Go baseline, Go application on four Rust services,
+and Go driver with Rust poller on four Rust services. Then the official
+Rust client and Rust application poller run together on fresh databases
+for each of 16 combinations. In `app_rust_driver_N.json`, the low bits
+1, 2, 4 and 8 select Rust Frontend, History, Matching and system Worker
+respectively. Mask 15 retains the existing `app_rust_driver.json` name.
+Mask 0 still uses both Rust application processes on the all-Go cluster.
+Each arm checks six distinct PIDs and executable paths. Only the Rust
+system Worker receives the isolated batch namespace. Production startup
+rejection and the separate restart/ownership controls remain in place.
+
+`application_driver.visibility` sums wall time across the visibility
+iterations. `sleep_us` measures explicit 200 ms polling sleeps including
+scheduler wake-up delay. `rpc_us` covers `calls` list and count awaits,
+including failed calls, transport and SDK retries. `throttles` counts
+resource exhaustion surfaced to the outer poll loop. The remaining
+scenario time includes three workflow executions and history checks per
+iteration. RPC time cannot isolate server CPU or database latency. The
+namespace readiness probe runs before these measurements.
+
+Actions 51794847441 passed all 800 samples across the 16 Rust SDK arms
+and all three controls passed separately. Each SDK arm checked 70 starts,
+20 signals and 40 activity starts. Across arms, histories also confirmed
+1,932 workflow task starts. In mask 0 the Rust client and poller had PIDs
+31832 and 31837. The 160 visibility samples totaled 161.444 seconds,
+including 140.773 seconds of explicit polling sleeps and 3.711 seconds
+across 2,456 list/count calls with 698 surfaced throttles. Poll sleeps
+accounted for about 87% of elapsed visibility time in this run. No quota
+or service endpoint changed. The five scenarios exclude restart and
+system queue ownership tests, which remain separate CI gates.
+
+Full CI 51794744229 also passed on fe38e3d0, including the production
+rejection gate and isolated Rust Worker against all eight Go Worker controls.

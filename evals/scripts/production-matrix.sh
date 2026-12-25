@@ -67,7 +67,36 @@ if [[ ${1:-} == isolated-worker ]]; then
   exit 0
 fi
 
+if [[ ${1:-} == application-worker ]]; then
+  export APPLICATION_IMPL=go
+  run_candidate app_go frontend history matching worker
+  export APPLICATION_IMPL=rust
+  run_candidate app_rust frontend history matching worker
+  ../bin/evals compare "$RESULTS/app_go.json" "$RESULTS/app_rust.json" >> "$GITHUB_STEP_SUMMARY"
+  jq -er --arg exe "$(realpath "$RUST_APPLICATION")" '.application_worker | select(.pid > 0 and .executable == $exe and .workflow_tasks > 0 and .activity_tasks > 0) | "- Verified \(.identity) at \(.executable), \(.workflow_tasks) workflow tasks and \(.activity_tasks) activity tasks"' "$RESULTS/app_rust.json" >> "$GITHUB_STEP_SUMMARY"
+  export APPLICATION_DRIVER=rust
+  # One bit per service in the order declared above. Preserve the original all-Rust label.
+  for ((mask=15; mask>=0; mask--)); do
+    swaps=()
+    for i in "${!services[@]}"; do
+      if ((mask & (1 << i))); then swaps+=("${services[i]}"); fi
+    done
+    label=app_rust_driver_$mask
+    if ((mask == 15)); then label=app_rust_driver; fi
+    run_candidate "$label" "${swaps[@]}"
+    ../bin/evals compare "$RESULTS/app_rust.json" "$RESULTS/$label.json" >> "$GITHUB_STEP_SUMMARY"
+    jq -er --arg exe "$(realpath "$RUST_APPLICATION")" '
+      select(([.services[].pid, .application_driver.pid, .application_worker.pid] | unique | length) == 6)
+      | select(.application_driver.executable == $exe and .application_worker.executable == $exe)
+      | "- Verified \(.application_driver.identity) with \(.application_worker.identity), \(.application_driver.runs) workflow starts and \(.application_driver.signals) signals",
+        (.application_driver.visibility | "- Visibility totals in microseconds: \(.sleep_us) poll sleep, \(.rpc_us) across \(.calls) list/count calls, \(.throttles) throttles")
+    ' "$RESULTS/$label.json" >> "$GITHUB_STEP_SUMMARY"
+  done
+  exit 0
+fi
+
 verify_processes baseline
+if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
 if [[ ${EVALS_SCENARIO:-} == official_sdk ]]; then
   run_candidate rust_frontend frontend
   exit 0
