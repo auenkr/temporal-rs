@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, concurrency_slots, limiter_dispatch, official_sdk, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, concurrency_slots, limiter_dispatch, official_sdk, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -67,6 +67,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
       RUST_SDK_CLIENT: ${{ github.workspace }}/rust/target/release/examples/official_sdk
+      ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
       ITERATIONS: ${{ inputs.iterations || '10' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
@@ -108,6 +109,10 @@ jobs:
       - name: Build the Rust server
         working-directory: rust
         run: cargo build --release -p temporal-server --locked
+      - name: Build isolated scheduler invocation
+        if: inputs.scenario == 'scheduler_active'
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-chasm --example active_schedule
       - name: Build the official Rust SDK application
         if: inputs.scenario == 'official_sdk'
         working-directory: rust
