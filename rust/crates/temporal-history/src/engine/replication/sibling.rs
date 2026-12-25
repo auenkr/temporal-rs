@@ -49,10 +49,10 @@ impl WorkflowApi {
             || !info.transition_history.is_empty() || !old_info.transition_history.is_empty()
             || histories.histories.len() != 1 || old_info.version_histories.as_ref().is_none_or(|h| h.histories.len()!=1)
             || version_history::copy_until_lca(remote, &prefix)?.items != branch.items
-            || event.event_id != target.next_event_id() || event.version < prefix.version
+            || event.task_id <= 0 || event.event_id != target.next_event_id() || event.version < prefix.version
             || !target.has_pending_workflow_task() || target.has_started_workflow_task()
             || started.scheduled_event_id != info.workflow_task_scheduled_event_id
-            || owner == shard.current_cluster_name() || old.namespace().active_cluster_name() != owner
+            || target.namespace().failover_version() != old.namespace().failover_version() || owner == shard.current_cluster_name() || old.namespace().active_cluster_name() != owner
             || [prefix.version, event.version, old_version].into_iter().any(|v| shard.cluster_name_for_failover_version(true,v) != owner)
             || event.version > target.namespace().failover_version()
             || (event.version < target.namespace().failover_version() && event.version >= old_version)
@@ -66,6 +66,7 @@ impl WorkflowApi {
             return incumbent.release();
         }
         target.update_state_status(State::Running, Status::Running)?;
+        target.refresh_tasks(&super::super::updates::loader(shard.as_ref()), false).await?;
         old.update_state_status(State::Zombie, Status::Running)?;
         let (snapshot, events) = target.close_transaction_as_snapshot(policy, None)?;
         let (mutation, previous) = old.close_transaction_as_mutation(policy, None)?;

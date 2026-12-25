@@ -223,13 +223,11 @@ func competingResets(ctx context.Context, peer *restoreCluster, client historyse
 		started.ScheduledEventId, started.RequestId = 5, uuid.NewString()
 		winner, loser := c, trial.target
 		wantCurrent, wantZombie := hc, trial.h
-		{
-			trial.h.Events = append(trial.h.Events, advance)
+		trial.h.Events = append(trial.h.Events, advance)
 			if trial.offset > 0 {
 				winner, loser = trial.target, c
 				wantCurrent, wantZombie = trial.h, hc
 			}
-		}
 		for pass := 0; pass < 2; pass++ {
 			err := send(trial.target, []*historypb.HistoryEvent{advance})
             if err != nil {return fmt.Errorf("sibling offset %d: %w", trial.offset, err)}

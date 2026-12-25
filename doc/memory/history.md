@@ -1513,3 +1513,21 @@ cursor reached 1048592, but GetShard had no reader yet when the relay
 held the ack for task 1048596. Wait for the reader before initiating the
 first failover. This keeps the default shard flush intervals and leaves the
 post-commit cursor, restart, duplicate and exact history checks intact.
+
+### Passive sibling advancement and reactivation
+
+Based on 5af354db and Go 6f1263af, `service/history/ndc/workflow.go`
+orders runs by last write version first, then by last running task ID. A tie
+retains the incumbent. A winning remote run needs task refresh after revival.
+Use a passive conflict-resolution write for the existing winner and incumbent,
+not the insertion path for a new fork. A loser updates only its own record.
+
+The reset-closed fixture compares task offsets -1, 0 and +1 at one version,
+then uses a real 1 → 2 → 11 failover to oppose version and task order.
+It rechecks explicit histories and empty-run lookup before and after restart.
+Go restarts its cohosted peer process and Rust restarts History alone.
+Only one contiguous workflow-task start on matching passive reset branches
+is eligible. A former epoch may only extend a suppressed loser below a newer
+incumbent from that same peer. Signal reapplication, local termination,
+buffered histories, transitions, branch divergence and bundled successors
+remain outside this path. No sender checkpoints or endpoint changes.
