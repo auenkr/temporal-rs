@@ -201,5 +201,5 @@ func delayedPredecessor(ctx context.Context, peer *restoreCluster, client histor
 		}
 	}
 	fmt.Println("verified successor-first delivery, exclusive retry ranges (0,4) (2,4), predecessor backfill and duplicate replay")
-	return nil
+	return delayedAncestry(ctx, peer, client, name, ns, closed)
 }
