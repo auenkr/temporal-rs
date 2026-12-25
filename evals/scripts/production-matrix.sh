@@ -97,6 +97,10 @@ fi
 
 verify_processes baseline
 if [[ ${EVALS_SCENARIO:-} == application_worker ]]; then exit 0; fi
+if [[ ${EVALS_SCENARIO:-} == build_handoff ]]; then
+  run_candidate rust_matching matching
+  exit 0
+fi
 if [[ ${EVALS_SCENARIO:-} == official_sdk ]]; then
   run_candidate rust_frontend frontend
   exit 0
