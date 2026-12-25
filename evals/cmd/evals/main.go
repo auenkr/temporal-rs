@@ -127,9 +127,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return err
 	}
 	namespace := "evals-" + uuid.NewString()
-	application:=os.Getenv("EVALS_SCENARIO")=="application_worker"
-    if application {for _,service:=range cluster.Services {if impl[service]!=impl["worker"]{return errors.New("application comparison requires uniform service implementations")}}}
-    if isolated || (application && impl["worker"]==cluster.Rust) {
+	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
+	if application {
+		for _, service := range cluster.Services {
+			if impl[service] != impl["worker"] {
+				return errors.New("application comparison requires uniform service implementations")
+			}
+		}
+	}
+	if isolated || (application && impl["worker"] == cluster.Rust) {
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
@@ -161,10 +167,12 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		result.Services[service] = entry
 	}
 
-    if application && os.Getenv("APPLICATION_IMPL")=="rust"{
-        if impl["worker"]!=cluster.Rust{return errors.New("Rust application requires all Rust services")}
-        return runRustApplication(ctx,c,namespace,result,iterations)
-    }
+	if application && os.Getenv("APPLICATION_IMPL") == "rust" {
+		if impl["worker"] != cluster.Rust {
+			return errors.New("Rust application requires all Rust services")
+		}
+		return runRustApplication(ctx, c, namespace, result, iterations)
+	}
 	env, err := scenarios.SetupNamespace(ctx, c, namespace)
 	if err != nil {
 		return fmt.Errorf("set up scenarios: %w", err)
@@ -175,7 +183,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		env.BatchOwner = &batchOwner
 	}
 	selected := scenarios.All
-    if application {selected=scenarios.ApplicationSubset()}
+	if application {
+		selected = scenarios.ApplicationSubset()
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
@@ -455,10 +465,10 @@ func getenv(name, fallback string) string {
 
 // On Actions, verify the live process after readiness, before any restarts.
 func verifiedExecutable(pid int, impl string) (string, error) {
-    return verifyBinary(pid,os.Getenv(strings.ToUpper(impl)+"_SERVER"))
+	return verifyBinary(pid, os.Getenv(strings.ToUpper(impl)+"_SERVER"))
 }
 
-func verifyBinary(pid int,expected string)(string,error){
+func verifyBinary(pid int, expected string) (string, error) {
 	path := fmt.Sprintf("/proc/%d/exe", pid)
 	actual, err := os.Stat(path)
 	if err != nil {

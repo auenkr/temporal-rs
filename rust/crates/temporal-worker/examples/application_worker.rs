@@ -1,12 +1,13 @@
 //! Official SDK counterpart to the general Go application worker.
 //! Workflow names, signals, queries and JSON payloads are shared with the Go driver.
-use std::{env,process,time::Duration};
-use anyhow::{Result,ensure};
-use temporalio_client::{Client,ClientOptions,Connection,ConnectionOptions,Url};
-use temporalio_macros::{activities,workflow,workflow_methods};
+use anyhow::{Result, ensure};
+use std::{env, process, time::Duration};
+use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
+use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions,Runtime,SyncWorkflowContext,Worker,WorkerOptions,WorkflowContext,
-    WorkflowContextView,WorkflowResult,activities::{ActivityContext,ActivityError},
+    ActivityOptions, Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext,
+    WorkflowContextView, WorkflowResult,
+    activities::{ActivityContext, ActivityError},
 };
 
 #[workflow]
@@ -15,8 +16,8 @@ pub struct Complete {}
 
 #[workflow_methods]
 impl Complete {
-    #[run(name="completeWorkflow")]
-    pub async fn run(_ctx:&mut WorkflowContext<Self>, input:String)->WorkflowResult<String>{
+    #[run(name = "completeWorkflow")]
+    pub async fn run(_ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
         Ok(format!("completed:{input}"))
     }
 }
@@ -24,8 +25,8 @@ impl Complete {
 pub struct EchoActivities;
 #[activities]
 impl EchoActivities {
-    #[activity(name="echo")]
-    pub async fn echo(_ctx:ActivityContext, value:String)->Result<String,ActivityError>{
+    #[activity(name = "echo")]
+    pub async fn echo(_ctx: ActivityContext, value: String) -> Result<String, ActivityError> {
         Ok(value)
     }
 }
@@ -36,54 +37,62 @@ pub struct WithActivity {}
 
 #[workflow_methods]
 impl WithActivity {
-    #[run(name="activityWorkflow")]
-    pub async fn run(ctx:&mut WorkflowContext<Self>, input:String)->WorkflowResult<String>{
-        let options=ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10)).build();
-        Ok(ctx.execute_activity(EchoActivities::echo,input,options).await?)
+    #[run(name = "activityWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10)).build();
+        Ok(ctx
+            .execute_activity(EchoActivities::echo, input, options)
+            .await?)
     }
 }
 
 #[workflow]
 #[derive(Default)]
 pub struct Wait {
-    value:Option<String>,
+    value: Option<String>,
 }
 
 #[workflow_methods]
 impl Wait {
-    #[run(name="waitWorkflow")]
-    pub async fn run(ctx:&mut WorkflowContext<Self>)->WorkflowResult<String>{
-        ctx.wait_condition(|state|state.value.is_some()).await?;
-        Ok(ctx.state(|state|state.value.clone().expect("finish signal received")))
+    #[run(name = "waitWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<String> {
+        ctx.wait_condition(|state| state.value.is_some()).await?;
+        Ok(ctx.state(|state| state.value.clone().expect("finish signal received")))
     }
 
     #[signal]
-    pub fn finish(&mut self,_ctx:&mut SyncWorkflowContext<Self>,value:String){
-        self.value=Some(value);
+    pub fn finish(&mut self, _ctx: &mut SyncWorkflowContext<Self>, value: String) {
+        self.value = Some(value);
     }
 
     #[query]
-    pub fn state(&self,_ctx:&WorkflowContextView)->String{
-        self.value.as_ref().map_or_else(||"waiting".to_owned(),|value|format!("finished:{value}"))
+    pub fn state(&self, _ctx: &WorkflowContextView) -> String {
+        self.value
+            .as_ref()
+            .map_or_else(|| "waiting".to_owned(), |value| format!("finished:{value}"))
     }
 }
 
 #[tokio::main]
-async fn main()->Result<()>{
-    let namespace=env::var("TEMPORAL_NAMESPACE")?;
-    ensure!(namespace.starts_with("evals-"),"expected an isolated eval namespace");
-    let endpoint=Url::parse(&env::var("TEMPORAL_ADDRESS")?)?;
-    let runtime=Runtime::from_current_tokio(Default::default())?;
-    let identity=format!("rust-sdk-{}@{namespace}",process::id());
-    let connection=Connection::connect(ConnectionOptions::new(endpoint).identity(identity).build()).await?;
-    let client=Client::new(connection,ClientOptions::new(namespace).build())?;
-    let options=WorkerOptions::new(env::var("TASK_QUEUE")?)
+async fn main() -> Result<()> {
+    let namespace = env::var("TEMPORAL_NAMESPACE")?;
+    ensure!(
+        namespace.starts_with("evals-"),
+        "expected an isolated eval namespace"
+    );
+    let endpoint = Url::parse(&env::var("TEMPORAL_ADDRESS")?)?;
+    let runtime = Runtime::from_current_tokio(Default::default())?;
+    let identity = format!("rust-sdk-{}@{namespace}", process::id());
+    let connection =
+        Connection::connect(ConnectionOptions::new(endpoint).identity(identity).build()).await?;
+    let client = Client::new(connection, ClientOptions::new(namespace).build())?;
+    let options = WorkerOptions::new(env::var("TASK_QUEUE")?)
         .register_workflow::<Complete>()?
         .register_workflow::<WithActivity>()?
         .register_workflow::<Wait>()?
         .register_activities(EchoActivities)
         .build();
-    let mut worker=Worker::new(&runtime,client,options)?;
+    let mut worker = Worker::new(&runtime, client, options)?;
     worker.run().await?;
     Ok(())
 }
