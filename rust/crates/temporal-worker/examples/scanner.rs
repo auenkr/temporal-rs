@@ -161,7 +161,7 @@ async fn main() -> anyhow::Result<()> {
         );
         if mode.as_deref() == Some("--history-store") {
             ensure!(
-                env::var("SCENARIO")? == "history-store" && address == "127.0.0.1:7233",
+                matches!(env::var("SCENARIO")?.as_str(), "history-store"|"history-kill-go-rust"|"history-kill-rust-go") && address == "127.0.0.1:7233",
                 "isolated History scanner only"
             );
             let mut db = database()?;

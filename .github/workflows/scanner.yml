@@ -20,6 +20,10 @@ on:
       - rust/crates/temporal-workflow/**
   workflow_dispatch:
     inputs:
+      history_crash_only:
+        description: History branch worker crashes and reverse SQL checkpoint recovery
+        type: boolean
+        default: false
       history_store_only:
         description: Only exercise persisted History branches with live mutable-state checks
         type: boolean
@@ -68,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         store: [postgres12, mysql8]
-        scenario: ${{ fromJSON(inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
+        scenario: ${{ fromJSON(inputs.history_crash_only && '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go"]' || inputs.history_store_only && '["history-store"]' || inputs.history_only && '["history"]' || inputs.cancellation_only && '["cancel"]' || '["history-kill-go-go","history-kill-go-rust","history-kill-rust-go","history-store","history","server","scan","start","cancel","handoff-go-rust","handoff-rust-go","kill-go-rust","kill-rust-go"]') }}
     services:
       postgres:
         image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
@@ -148,7 +152,7 @@ jobs:
             ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           fi
       - name: Install separate history inventory schema
-        if: matrix.scenario == 'history-store'
+        if: matrix.scenario == 'history-store' || startsWith(matrix.scenario, 'history-kill-')
         working-directory: go
         run: |
           db=temporal_history_inventory_eval
