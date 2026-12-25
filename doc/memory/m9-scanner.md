@@ -205,3 +205,8 @@ transient and young. The failed delete, malformed metadata and unavailable
 lookup accounted for the three errors. Rust resumed the synthetic Go
 checkpoint in 10.25 seconds and 10.12 seconds respectively. Both replay
 engines passed. All previous task queue scanner comparisons also passed.
+
+CI 51753809363 passed including Go baseline and service swaps at
+`d77a1574`. The only subsequent code change in `472367b3` strengthened
+the Go retry fixture from one prior success to seven. The full scanner
+matrix above exercised that change.
