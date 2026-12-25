@@ -62,6 +62,10 @@ Port of `go/service/worker/scanner`. Branch `t3/claude-m9-system-scanner`.
 - The histories of `scan`, `cancel` and both handoffs replay in Go and in Rust.
 - 9 unit tests, also for a queue whose range ID changes after it was listed.
 
+[Worker compatibility](https://github.com/auenkr/temporal-rs/actions/runs/51732970962) is green on `d48d2bea`, which has
+the same Rust code. On `8ac73cbd` it failed with a query deadline in `TestScheduleTakeover/deployment-parent`, before the
+retry of such queries on main was merged.
+
 Not tested: a worker that is killed (the next attempt waits for the heartbeat timeout of 5 minutes), a run that the
 cron schedule itself starts, MySQL, and the real server, because nothing registers the scanner yet.
 
