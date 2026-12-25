@@ -1016,6 +1016,7 @@ standalone roots. For CHASM workflow tokens set nexus_chasm=true.
 Use keep_go_history=true to replace only Frontend, or keep_go_frontend=true
 to replace only History. The last row uses the harness-only change at
 7b822d9b. All rows have identical Rust code. Setup requires Go scheduling.
+
 ### Cross-cluster Nexus HTTP
 
 The joint base 68c4b787 combines Worker eee4d7a0, HTTP 2f91195a, M1
@@ -1033,7 +1034,7 @@ queue, preserving an escaped slash in the queue. The endpoint forwarding
 flag instead preserves the endpoint URL. With xdc-redirection=false an
 inactive cluster returns 503. Resolve the destination only from cluster
 metadata and disable HTTP redirects. Do not use plaintext for peers
-configured for remote TLS. TLS forwarding is still unsupported.
+configured for remote TLS. See the authenticated forwarding results below.
 
 Sending a Vec through Axum added application/octet-stream to empty 202
 cancellation responses in 51666050000 and 200 completions in 51666519144.
@@ -1066,3 +1067,33 @@ Full CI 51667730817 passed on 36627a23, including 154 paired
 Go/candidate rows in job 159718021546. The general matrix keeps Worker
 on Go. The separate Worker workflow above covers the SDK migration.
 Forwarding CI 51667611320 passed on d306ed8b.
+
+### Authenticated Nexus forwarding
+
+Integration e7cda2a3 includes M1 delivery a80f8b3e and the earlier
+forwarding changes. With global_restore=true, add nexus_tls=true to run
+the four authenticated configurations. Actions 51690355479 passed all
+four. The Actions runner issues a temporary CA, distinct server and client
+certificates and a second server certificate for the wrong DNS name.
+No certificate files are part of the repository or uploaded logs.
+
+Only the cluster HTTP addresses point at the fixture gateways. They
+require a verified client identity and the expected SNI. The active
+gateway requires HTTP/2 and the standby gateway HTTP/1.1. Rust uses
+the remote cluster TLS provider for trust and client certificates.
+Keep the metadata address as the TCP destination even when the TLS
+configuration overrides the name. Never retry a failed handshake over
+plaintext. In 51689488802 both clients rejected a trusted certificate
+with a mismatched name, but Rust included handler metadata in the 500.
+Go returns only {"message":"internal server error"}. Check the response
+and confirm that no HTTP call reached the gateway.
+
+The earlier signal probe alone missed stale Frontend ownership on
+failback in 51687124273. With redirection disabled send a truncated
+protobuf to both HTTP listeners before starting a workflow. The inactive
+cluster returns 503 before decoding and the active cluster returns 400.
+This avoids publishing work while probing ownership.
+
+The transport currently opens a fresh TLS connection per request.
+The test covers outbound peer TLS through terminating proxies. It
+does not enable a local HTTPS listener or measure connection reuse.
