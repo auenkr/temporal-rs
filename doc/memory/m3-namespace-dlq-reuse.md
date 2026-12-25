@@ -38,3 +38,41 @@ This test covers sequential swaps on PostgreSQL, not concurrent requests or
 other stores. No schema, production guard or runtime changes were needed.
 
 Worker components 51820680185 and CI 51820680101 also passed on 25dc6389.
+
+## PostgreSQL and MySQL restart comparison
+
+`worker/m3-dlq-mysql` combines 0e37fecd and 03777503. Actions 51831899562
+at 008b8524 passed all four bounded cases per store. The workflow provisions
+separate disposable active and standby stores and visibility databases with
+Go's unmodified schemas. The probe requires the Actions opt-in and loopback
+on 5432 for PostgreSQL or 33306 for MySQL before starting either cluster.
+
+| Store | Reused IDs | Retained ID | Ack after Go merge or either purge | Ack after Rust merge |
+| --- | --- | --- | --- | --- |
+| PostgreSQL 17.5 | 0, 1 | 2 | 1 | -1 |
+| MySQL 8.4 | 0, 5 | 6 | 5 | -1 |
+
+Each round compared the retained payload and encoding, drained it, replaced
+only the standby Worker with the opposite implementation, wrote one collision,
+restarted that replacement and wrote another. Both Frontends saw both refills
+after Rust merge. Both saw neither after Go merge or either purge, even after
+another merge attempt. SQL retained both hidden rows. Resetting metadata in
+the disposable fixture made them visible and a Rust merge applied both.
+That reset is test cleanup, not automatic restart recovery or an operational
+recommendation. The earlier purged replacements themselves remain lost.
+
+Run 51828950355 saw PostgreSQL rows 0,1,2 instead of 0,1 after an immediate
+restart. DLQ insertion precedes the source ack by a poll. Orderly swaps now
+check the active queue's persisted standby ack through the sampled source
+maximum. The separate crash test still deliberately restores the old cursor.
+Run 51830197219 confirmed the PostgreSQL fix and exposed MySQL's initial
+0,1,3 listing. In both Go's `sqlplugin/mysql/queue.go` and Rust's SQL
+`queue.rs`, the inner query filters by queue type but the outer MySQL MAX
+spans types. An empty DLQ starts at 0. After reverse user-data traffic the
+source high watermark was 4, so the next DLQ ID was 5. The test predicts
+that bound from the source and verifies a fresh Go listing before draining
+and reusing it. No source rows are removed to manufacture contiguous IDs.
+
+CI 51831899471 and Worker components 51831899476 passed on 008b8524.
+Scanner 51828950271 passed on 401bf476. Only the namespace DLQ probe
+changed between that checkpoint and 008b8524.
