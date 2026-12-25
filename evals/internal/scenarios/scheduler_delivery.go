@@ -61,41 +61,64 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	}
 	var start *schedulespb.BufferedStart
 	if chain {
-        s.Schedule.State=&schedulepb.ScheduleState{LimitedActions:true,RemainingActions:1}
-        seed.State.GeneratorState.LastProcessedTime=timestamppb.New(time.Now().UTC().Truncate(time.Hour).Add(-time.Hour))
-        var pending *schedulespb.BufferedStart
-        var rid string
-        for attempt:=0;attempt<3;attempt++ {
-            env.Cluster.DropSchedulerReply=attempt<2
-            err=run(original,func(c schedulerpb.SchedulerServiceClient) error {
-                if attempt==0 {
-                    if _,err:=c.CreateFromMigrationState(ctx,seed); err!=nil{return err}
-                }
-                return eventually(ctx, 35*time.Second,func()error{
-                    _,inv,_,err:=schedulerCallbackRows(ctx,ns,id)
-                    if err!=nil{return err}
-                    if len(inv.BufferedStarts)!=1{return fmt.Errorf("waiting for one durable start: %v",inv)}
-                    b:=inv.BufferedStarts[0]
-                    if !strings.HasPrefix(b.RequestId,"sched-auto-") || b.Completed!=nil || b.Manual || b.Attempt!=1 {return fmt.Errorf("unexpected pending start %v",b)}
-                    desc,err:=env.Client.DescribeWorkflowExecution(ctx,b.WorkflowId,"")
-                    if err!=nil{return err}
-                    current:=desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
-                    if current=="" || (rid!="" && current!=rid) {return fmt.Errorf("changed run %q to %q",rid,current)}
-                    if pending==nil {pending=proto.Clone(b).(*schedulespb.BufferedStart);rid=current}
-                    if attempt<2 {
-                        if !proto.Equal(pending,b) || b.RunId!="" || b.HasCallback || b.StartTime!=nil || !env.Cluster.SchedulerReplyDropped(b.RequestId,b.WorkflowId,rid) {return fmt.Errorf("waiting for lost reply %d on pending start %v",attempt,b)}
-                    } else {
-                        if b.RunId!=rid || !b.HasCallback || b.StartTime==nil || b.RequestId!=pending.RequestId || b.WorkflowId!=pending.WorkflowId {return fmt.Errorf("waiting for recovered invocation %v",b)}
-                        start=b
-                    }
-                    if err:=singleSchedulerTarget(ctx,ns,id);err!=nil{return err}
-                    fmt.Printf("scheduler outbound attempt=%d request=%s run=%s recorded=%t\n",attempt,b.RequestId,rid,b.HasCallback)
-                    return nil
-                })
-            })
-            env.Cluster.DropSchedulerReply=false
-            if err!=nil{return fmt.Errorf("persisted dispatch %d: %w",attempt,err)}
-        }
+		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
+		seed.State.GeneratorState.LastProcessedTime = timestamppb.New(time.Now().UTC().Truncate(time.Hour).Add(-time.Hour))
+		var pending *schedulespb.BufferedStart
+		var rid string
+		for attempt := 0; attempt < 3; attempt++ {
+			env.Cluster.DropSchedulerReply = attempt < 2
+			err = run(original, func(c schedulerpb.SchedulerServiceClient) error {
+				if attempt == 0 {
+					if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
+						return err
+					}
+				}
+				return eventually(ctx, 35*time.Second, func() error {
+					_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+					if err != nil {
+						return err
+					}
+					if len(inv.BufferedStarts) != 1 {
+						return fmt.Errorf("waiting for one durable start: %v", inv)
+					}
+					b := inv.BufferedStarts[0]
+					if !strings.HasPrefix(b.RequestId, "sched-auto-") || b.Completed != nil || b.Manual || b.Attempt != 1 {
+						return fmt.Errorf("unexpected pending start %v", b)
+					}
+					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
+					if err != nil {
+						return err
+					}
+					current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+					if current == "" || (rid != "" && current != rid) {
+						return fmt.Errorf("changed run %q to %q", rid, current)
+					}
+					if pending == nil {
+						pending = proto.Clone(b).(*schedulespb.BufferedStart)
+						rid = current
+					}
+					if attempt < 2 {
+						if !proto.Equal(pending, b) || b.RunId != "" || b.HasCallback || b.StartTime != nil || !env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, rid) {
+							return fmt.Errorf("waiting for lost reply %d on pending start %v", attempt, b)
+						}
+					} else {
+						if b.RunId != rid || !b.HasCallback || b.StartTime == nil || b.RequestId != pending.RequestId || b.WorkflowId != pending.WorkflowId {
+							return fmt.Errorf("waiting for recovered invocation %v", b)
+						}
+						start = b
+					}
+					if err := singleSchedulerTarget(ctx, ns, id); err != nil {
+						return err
+					}
+					fmt.Printf("scheduler outbound attempt=%d request=%s run=%s recorded=%t\n", attempt, b.RequestId, rid, b.HasCallback)
+					return nil
+				})
+			})
+			env.Cluster.DropSchedulerReply = false
+			if err != nil {
+				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
+			}
+		}
 	} else {
 		err = run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
 			if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {

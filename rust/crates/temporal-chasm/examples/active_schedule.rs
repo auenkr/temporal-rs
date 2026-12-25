@@ -157,7 +157,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(temporal_chasm::scheduler::dispatch(&std::env::var("TEMPORAL_ADDRESS")?, &request))?;
+            .block_on(temporal_chasm::scheduler::dispatch(
+                &std::env::var("TEMPORAL_ADDRESS")?,
+                &request,
+            ))?;
         if action == "--dispatch" {
             acknowledge(&mut state, result)?;
         }

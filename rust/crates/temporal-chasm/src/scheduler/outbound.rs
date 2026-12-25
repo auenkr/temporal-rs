@@ -1,72 +1,205 @@
 //! Opt-in one-shot scheduler. The buffered request and physical outbound task
 //! are committed together. Retries derive the same request from the live tree.
-use super::{*, generator::Generator, invoker::{INVOKER,Invoker}};
-use crate::{component_ref::ComponentRef,task::SideEffectTaskHandler};
+use super::{
+    generator::Generator,
+    invoker::{INVOKER, Invoker},
+    *,
+};
+use crate::{component_ref::ComponentRef, task::SideEffectTaskHandler};
 use temporal_common::go::strconv;
-use temporal_proto::temporal::{api::{enums::v1::ScheduleOverlapPolicy,schedule::v1::{ScheduleSpec,schedule_action::Action},workflowservice::v1::StartWorkflowExecutionRequest},server::{api::schedule::v1::BufferedStart,chasm::lib::scheduler::proto::v1::{InvokerExecuteTask,SchedulerMigrationState}}};
+use temporal_proto::temporal::{
+    api::{
+        enums::v1::ScheduleOverlapPolicy,
+        schedule::v1::{ScheduleSpec, schedule_action::Action},
+        workflowservice::v1::StartWorkflowExecutionRequest,
+    },
+    server::{
+        api::schedule::v1::BufferedStart,
+        chasm::lib::scheduler::proto::v1::{InvokerExecuteTask, SchedulerMigrationState},
+    },
+};
 use uuid::Uuid;
 
-pub const DESTINATION:&str="http://127.0.0.1:7233";
+pub const DESTINATION: &str = "http://127.0.0.1:7233";
 pub(super) struct Execute;
 impl TaskHandler for Execute {
-    type Component=Invoker;
-    type Task=InvokerExecuteTask;
+    type Component = Invoker;
+    type Task = InvokerExecuteTask;
 }
 impl SideEffectTaskHandler for Execute {
-    fn validate(&self,ctx:&Context<'_>,h:Handle<Invoker>,_:&TaskInvocation,_:&InvokerExecuteTask)->Result<bool,ServiceError>{
-        Ok(matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt==1 && b.run_id.is_empty() && b.completed.is_none()))
+    fn validate(
+        &self,
+        ctx: &Context<'_>,
+        h: Handle<Invoker>,
+        _: &TaskInvocation,
+        _: &InvokerExecuteTask,
+    ) -> Result<bool, ServiceError> {
+        Ok(
+            matches!(ctx.data(h)?.buffered_starts.as_slice(),[b] if b.attempt==1 && b.run_id.is_empty() && b.completed.is_none()),
+        )
     }
 }
 
-fn supported(s:&SchedulerState)->bool {
-    let Some(schedule)=&s.schedule else {return false};
-    let Some(spec)=&schedule.spec else {return false};
-    let Some(Action::StartWorkflow(target))=schedule.action.as_ref().and_then(|a|a.action.as_ref()) else {return false};
-    s.namespace.starts_with("evals-") && s.schedule_id.starts_with("chain-") && !s.closed && !s.sentinel && s.workflow_migration.is_none()
-        && target.workflow_id==format!("{}-target",s.schedule_id) && target.versioning_override.is_none()
-        && target.task_queue.as_ref().is_some_and(|q|q.name=="sentinel-test")
-        && target.workflow_type.as_ref().is_some_and(|t|t.name=="completeWorkflow")
-        && schedule.policies.as_ref().is_some_and(|p|p.overlap_policy==ScheduleOverlapPolicy::Skip as i32)
+fn supported(s: &SchedulerState) -> bool {
+    let Some(schedule) = &s.schedule else {
+        return false;
+    };
+    let Some(spec) = &schedule.spec else {
+        return false;
+    };
+    let Some(Action::StartWorkflow(target)) =
+        schedule.action.as_ref().and_then(|a| a.action.as_ref())
+    else {
+        return false;
+    };
+    s.namespace.starts_with("evals-")
+        && s.schedule_id.starts_with("chain-")
+        && !s.closed
+        && !s.sentinel
+        && s.workflow_migration.is_none()
+        && target.workflow_id == format!("{}-target", s.schedule_id)
+        && target.versioning_override.is_none()
+        && target
+            .task_queue
+            .as_ref()
+            .is_some_and(|q| q.name == "sentinel-test")
+        && target
+            .workflow_type
+            .as_ref()
+            .is_some_and(|t| t.name == "completeWorkflow")
+        && schedule
+            .policies
+            .as_ref()
+            .is_some_and(|p| p.overlap_policy == ScheduleOverlapPolicy::Skip as i32)
         && matches!(spec.interval.as_slice(),[i] if i.interval.is_some_and(|d|d.seconds==3600 && d.nanos==0) && i.phase.unwrap_or_default()==Default::default())
-        && *spec == (ScheduleSpec{interval:spec.interval.clone(),..Default::default()})
+        && *spec
+            == (ScheduleSpec {
+                interval: spec.interval.clone(),
+                ..Default::default()
+            })
 }
 
-pub fn can_start(input:&SchedulerMigrationState)->bool {
-    let mut paused=input.clone();
-    let Some(s)=paused.scheduler_state.as_mut() else {return false};
-    if !supported(s) || !s.info.as_ref().is_some_and(|i|i.action_count==0) || !input.invoker_state.as_ref().is_some_and(|i|i.buffered_starts.is_empty()) || input.last_completion_result.as_ref().is_some_and(|r|r.success.is_some() || r.failure.is_some()) {return false;}
-    let Some(state)=s.schedule.as_mut().and_then(|s|s.state.as_mut()) else {return false};
-    if state.paused || !state.limited_actions || state.remaining_actions!=1 {return false;}
-    state.paused=true;
+pub fn can_start(input: &SchedulerMigrationState) -> bool {
+    let mut paused = input.clone();
+    let Some(s) = paused.scheduler_state.as_mut() else {
+        return false;
+    };
+    if !supported(s)
+        || !s.info.as_ref().is_some_and(|i| i.action_count == 0)
+        || !input
+            .invoker_state
+            .as_ref()
+            .is_some_and(|i| i.buffered_starts.is_empty())
+        || input
+            .last_completion_result
+            .as_ref()
+            .is_some_and(|r| r.success.is_some() || r.failure.is_some())
+    {
+        return false;
+    }
+    let Some(state) = s.schedule.as_mut().and_then(|s| s.state.as_mut()) else {
+        return false;
+    };
+    if state.paused || !state.limited_actions || state.remaining_actions != 1 {
+        return false;
+    }
+    state.paused = true;
     can_migrate(&paused)
 }
 
-pub(super) fn generate(ctx:&mut MutableContext<'_>,root:Handle<Scheduler>,g:Handle<Generator>,inv:Handle<Invoker>)->Result<(),ServiceError>{
-    let invalid=||ServiceError::failed_precondition("unsupported one-shot scheduler");
-    let s=ctx.data(root)?;
-    if !supported(s) || !s.schedule.as_ref().and_then(|s|s.state.as_ref()).is_some_and(|v|!v.paused && v.limited_actions && v.remaining_actions==1) || !ctx.data(inv)?.buffered_starts.is_empty() {return Err(invalid());}
-    let mark=ctx.data(g)?.last_processed_time.ok_or_else(invalid)?;
-    let fire=chrono::DateTime::from_timestamp((mark.seconds.div_euclid(3600)+1)*3600,0).ok_or_else(invalid)?;
-    let now=ctx.now();
-    if fire>now || now.timestamp()-fire.timestamp()>=3600 {return Err(invalid());}
-    let ms=fire.timestamp_millis();
-    let key=format!("{}-{}-{}-{ms}-{ms}",strconv::quote(&s.namespace_id),strconv::quote(&s.schedule_id),s.conflict_token);
-    let at=Some(to_proto_timestamp(fire));
-    let start=BufferedStart{nominal_time:at,actual_time:at,desired_time:at,request_id:format!("sched-auto-{}",Uuid::new_v5(&Uuid::nil(),key.as_bytes())),workflow_id:format!("{}-target-{}",s.schedule_id,fire.format("%Y-%m-%dT%H:%M:%SZ")),overlap_policy:ScheduleOverlapPolicy::Skip as i32,attempt:1,..Default::default()};
-    let state=ctx.data_mut(root)?.schedule.as_mut().and_then(|s|s.state.as_mut()).ok_or_else(invalid)?;
-    state.paused=true;
-    state.remaining_actions=0;
-    ctx.data_mut(g)?.last_processed_time=at;
+pub(super) fn generate(
+    ctx: &mut MutableContext<'_>,
+    root: Handle<Scheduler>,
+    g: Handle<Generator>,
+    inv: Handle<Invoker>,
+) -> Result<(), ServiceError> {
+    let invalid = || ServiceError::failed_precondition("unsupported one-shot scheduler");
+    let s = ctx.data(root)?;
+    if !supported(s)
+        || !s
+            .schedule
+            .as_ref()
+            .and_then(|s| s.state.as_ref())
+            .is_some_and(|v| !v.paused && v.limited_actions && v.remaining_actions == 1)
+        || !ctx.data(inv)?.buffered_starts.is_empty()
+    {
+        return Err(invalid());
+    }
+    let mark = ctx.data(g)?.last_processed_time.ok_or_else(invalid)?;
+    let fire = chrono::DateTime::from_timestamp((mark.seconds.div_euclid(3600) + 1) * 3600, 0)
+        .ok_or_else(invalid)?;
+    let now = ctx.now();
+    if fire > now || now.timestamp() - fire.timestamp() >= 3600 {
+        return Err(invalid());
+    }
+    let ms = fire.timestamp_millis();
+    let key = format!(
+        "{}-{}-{}-{ms}-{ms}",
+        strconv::quote(&s.namespace_id),
+        strconv::quote(&s.schedule_id),
+        s.conflict_token
+    );
+    let at = Some(to_proto_timestamp(fire));
+    let start = BufferedStart {
+        nominal_time: at,
+        actual_time: at,
+        desired_time: at,
+        request_id: format!("sched-auto-{}", Uuid::new_v5(&Uuid::nil(), key.as_bytes())),
+        workflow_id: format!(
+            "{}-target-{}",
+            s.schedule_id,
+            fire.format("%Y-%m-%dT%H:%M:%SZ")
+        ),
+        overlap_policy: ScheduleOverlapPolicy::Skip as i32,
+        attempt: 1,
+        ..Default::default()
+    };
+    let state = ctx
+        .data_mut(root)?
+        .schedule
+        .as_mut()
+        .and_then(|s| s.state.as_mut())
+        .ok_or_else(invalid)?;
+    state.paused = true;
+    state.remaining_actions = 0;
+    ctx.data_mut(g)?.last_processed_time = at;
     ctx.data_mut(inv)?.buffered_starts.push(start);
-    ctx.add_task::<Execute>(inv,TaskAttributes::to(DESTINATION),InvokerExecuteTask::default())
+    ctx.add_task::<Execute>(
+        inv,
+        TaskAttributes::to(DESTINATION),
+        InvokerExecuteTask::default(),
+    )
 }
 
-pub fn request(ctx:&Context<'_>,root:Handle<Scheduler>)->Result<StartWorkflowExecutionRequest,ServiceError>{
-    let invalid=||ServiceError::failed_precondition("invalid pending scheduler request");
-    let s=ctx.data(root)?;
-    let inv=ctx.component(root,INVOKER)?.ok_or_else(invalid)?;
-    let [b]=ctx.data(inv)?.buffered_starts.as_slice() else {return Err(invalid());};
-    if !supported(s) || !b.request_id.starts_with("sched-auto-") || !b.run_id.is_empty() || b.completed.is_some() || b.manual || b.has_callback || b.attempt!=1 || b.backoff_time.is_some() || b.overlap_policy!=ScheduleOverlapPolicy::Skip as i32 || b.nominal_time.is_none() || b.actual_time!=b.nominal_time || !s.schedule.as_ref().and_then(|s|s.state.as_ref()).is_some_and(|v|v.paused && v.limited_actions && v.remaining_actions==0) {return Err(invalid());}
-    let reference=ComponentRef::root(ctx.execution_key().clone(),archetype());
-    start_request(s,b,reference.serialize()).map_err(|e|ServiceError::internal(e.to_string()))
+pub fn request(
+    ctx: &Context<'_>,
+    root: Handle<Scheduler>,
+) -> Result<StartWorkflowExecutionRequest, ServiceError> {
+    let invalid = || ServiceError::failed_precondition("invalid pending scheduler request");
+    let s = ctx.data(root)?;
+    let inv = ctx.component(root, INVOKER)?.ok_or_else(invalid)?;
+    let [b] = ctx.data(inv)?.buffered_starts.as_slice() else {
+        return Err(invalid());
+    };
+    if !supported(s)
+        || !b.request_id.starts_with("sched-auto-")
+        || !b.run_id.is_empty()
+        || b.completed.is_some()
+        || b.manual
+        || b.has_callback
+        || b.attempt != 1
+        || b.backoff_time.is_some()
+        || b.overlap_policy != ScheduleOverlapPolicy::Skip as i32
+        || b.nominal_time.is_none()
+        || b.actual_time != b.nominal_time
+        || !s
+            .schedule
+            .as_ref()
+            .and_then(|s| s.state.as_ref())
+            .is_some_and(|v| v.paused && v.limited_actions && v.remaining_actions == 0)
+    {
+        return Err(invalid());
+    }
+    let reference = ComponentRef::root(ctx.execution_key().clone(), archetype());
+    start_request(s, b, reference.serialize()).map_err(|e| ServiceError::internal(e.to_string()))
 }

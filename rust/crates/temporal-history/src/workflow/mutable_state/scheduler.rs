@@ -205,26 +205,73 @@ impl MutableState {
     }
 }
 
-#[cfg(feature="eval-scheduler-chain")]
+#[cfg(feature = "eval-scheduler-chain")]
 impl MutableState {
-    pub(crate) fn scheduler_request(&mut self, task:&crate::tasks::Chasm,metrics:&Handler)->Result<Option<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>> {
-        use temporal_chasm::{live::SideEffectTaskState,task::{TaskAttributes,TaskInvocation}};
-        if !self.is_running() {return Ok(None);}
-        if task.destination != scheduler::outbound::DESTINATION || task.info.type_id!=temporal_chasm::type_id::generate_type_id("scheduler.execute") || task.info.path!=["Invoker"] || task.info.task_versioned_transition.is_none() {return Err(Error::NotPorted("unsupported scheduler task"));}
-        let nodes=self.chasm_nodes.clone();
-        let backend=Backend{state:self,metrics,tasks:Vec::new()};
-        let tree=Tree::load(registry()?,&backend,nodes)?;
-        let invocation=TaskInvocation{attributes:TaskAttributes::to(&task.destination),..Default::default()};
-        if tree.check_side_effect_task(&backend,&task.info,&invocation)?!=SideEffectTaskState::Valid {return Ok(None);}
-        Ok(Some(tree.read(&backend,&ComponentRef::default(),scheduler::outbound::request)?))
+    pub(crate) fn scheduler_request(
+        &mut self,
+        task: &crate::tasks::Chasm,
+        metrics: &Handler,
+    ) -> Result<
+        Option<temporal_proto::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest>,
+    > {
+        use temporal_chasm::{
+            live::SideEffectTaskState,
+            task::{TaskAttributes, TaskInvocation},
+        };
+        if !self.is_running() {
+            return Ok(None);
+        }
+        if task.destination != scheduler::outbound::DESTINATION
+            || task.info.type_id != temporal_chasm::type_id::generate_type_id("scheduler.execute")
+            || task.info.path != ["Invoker"]
+            || task.info.task_versioned_transition.is_none()
+        {
+            return Err(Error::NotPorted("unsupported scheduler task"));
+        }
+        let nodes = self.chasm_nodes.clone();
+        let backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let tree = Tree::load(registry()?, &backend, nodes)?;
+        let invocation = TaskInvocation {
+            attributes: TaskAttributes::to(&task.destination),
+            ..Default::default()
+        };
+        if tree.check_side_effect_task(&backend, &task.info, &invocation)?
+            != SideEffectTaskState::Valid
+        {
+            return Ok(None);
+        }
+        Ok(Some(tree.read(
+            &backend,
+            &ComponentRef::default(),
+            scheduler::outbound::request,
+        )?))
     }
 
-    pub(crate) fn acknowledge_scheduler_start(&mut self,result:temporal_proto::temporal::server::api::schedule::v1::BufferedStart,metrics:&Handler)->Result<()> {
-        let nodes=self.chasm_nodes.clone();
-        let mut backend=Backend{state:self,metrics,tasks:Vec::new()};
-        let mut tree=Tree::load(registry()?,&backend,nodes)?;
-        let recorded=tree.update(&mut backend,&ComponentRef::default(),Intent::Progress,|ctx,root| scheduler::invoker::record_successes(ctx,root,&[result]))?;
-        if recorded.started!=1 {return Err(Error::unavailable("scheduler result no longer matches"));}
-        Self::commit_tree(tree,&mut backend)
+    pub(crate) fn acknowledge_scheduler_start(
+        &mut self,
+        result: temporal_proto::temporal::server::api::schedule::v1::BufferedStart,
+        metrics: &Handler,
+    ) -> Result<()> {
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let recorded = tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::invoker::record_successes(ctx, root, &[result]),
+        )?;
+        if recorded.started != 1 {
+            return Err(Error::unavailable("scheduler result no longer matches"));
+        }
+        Self::commit_tree(tree, &mut backend)
     }
 }

@@ -71,11 +71,11 @@ type process struct {
 }
 
 type Cluster struct {
-    // DropSchedulerReply only affects the next opt-in Rust History process.
-    DropSchedulerReply bool
-	cfg       Config
-	processes map[string]*process
-	starts    int
+	// DropSchedulerReply only affects the next opt-in Rust History process.
+	DropSchedulerReply bool
+	cfg                Config
+	processes          map[string]*process
+	starts             int
 }
 
 // Start starts every service and waits until all of them serve and have joined membership. On
@@ -144,9 +144,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
-    if service == "history" && impl == Rust && c.DropSchedulerReply {
-        cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
-    }
+	if service == "history" && impl == Rust && c.DropSchedulerReply {
+		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
+	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
@@ -435,6 +435,6 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 // SchedulerReplyDropped checks the current History process only. Each restart
 // gets a new log, so an earlier process cannot satisfy the next fault barrier.
 func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
-    data,err:=os.ReadFile(c.processes["history"].logPath)
-    return err==nil && strings.Contains(string(data),"scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
+	data, err := os.ReadFile(c.processes["history"].logPath)
+	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
 }

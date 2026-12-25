@@ -174,32 +174,60 @@ impl WorkflowApi {
     }
 }
 
-#[cfg(feature="eval-scheduler-chain")]
+#[cfg(feature = "eval-scheduler-chain")]
 impl WorkflowApi {
     /// Run the SDK call outside the scheduler lease. Both reads validate the
     /// logical task and rebuild the request from the exact persisted run.
-    pub async fn process_scheduler_outbound(&self,task:&Task)->Result<()> {
-        use temporal_chasm::scheduler::{dispatch,outbound::DESTINATION};
-        let crate::tasks::TaskKind::Chasm(c)=&task.kind else {return Err(Error::NotPorted("scheduler task"));};
-        if task.workflow_key.run_id.is_empty() || c.info.archetype_id!=archetype() {return Err(Error::invalid_argument("missing scheduler run"));}
-        let shard=self.shard()?;
-        let mut lease=self.any_run(&shard,&task.workflow_key,archetype()).await?;
-        let state=lease.state().expect("loaded scheduler");
-        super::child::require_active(state,shard.as_ref())?;
-        let pending=state.scheduler_request(c,&shard.services().metrics)?;
+    pub async fn process_scheduler_outbound(&self, task: &Task) -> Result<()> {
+        use temporal_chasm::scheduler::{dispatch, outbound::DESTINATION};
+        let crate::tasks::TaskKind::Chasm(c) = &task.kind else {
+            return Err(Error::NotPorted("scheduler task"));
+        };
+        if task.workflow_key.run_id.is_empty() || c.info.archetype_id != archetype() {
+            return Err(Error::invalid_argument("missing scheduler run"));
+        }
+        let shard = self.shard()?;
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        let pending = state.scheduler_request(c, &shard.services().metrics)?;
         lease.release()?;
-        let Some(request)=pending else {return Ok(());};
-        let result=dispatch(DESTINATION,&request).await.map_err(|err|Error::unavailable(err.to_string()))?;
-        if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref()==Ok("1") {
-            eprintln!("scheduler dropped reply {} {} {}",result.request_id,result.workflow_id,result.run_id);
+        let Some(request) = pending else {
+            return Ok(());
+        };
+        let result = dispatch(DESTINATION, &request)
+            .await
+            .map_err(|err| Error::unavailable(err.to_string()))?;
+        if std::env::var("EVALS_DROP_SCHEDULER_REPLY").as_deref() == Ok("1") {
+            eprintln!(
+                "scheduler dropped reply {} {} {}",
+                result.request_id, result.workflow_id, result.run_id
+            );
             return Err(Error::unavailable("injected lost scheduler reply"));
         }
-        let mut lease=self.any_run(&shard,&task.workflow_key,archetype()).await?;
-        let state=lease.state().expect("loaded scheduler");
-        super::child::require_active(state,shard.as_ref())?;
-        let Some(current)=state.scheduler_request(c,&shard.services().metrics)? else {return lease.release();};
-        if current!=request {return Err(Error::unavailable("scheduler request changed"));}
-        state.acknowledge_scheduler_start(result,&shard.services().metrics)?;
-        lease.persist(shard.as_ref(),Write::Update(UpdateWorkflowMode::UpdateCurrent),TransactionPolicy::Active,None,WriteEffects::default()).await?.release()
+        let mut lease = self
+            .any_run(&shard, &task.workflow_key, archetype())
+            .await?;
+        let state = lease.state().expect("loaded scheduler");
+        super::child::require_active(state, shard.as_ref())?;
+        let Some(current) = state.scheduler_request(c, &shard.services().metrics)? else {
+            return lease.release();
+        };
+        if current != request {
+            return Err(Error::unavailable("scheduler request changed"));
+        }
+        state.acknowledge_scheduler_start(result, &shard.services().metrics)?;
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                TransactionPolicy::Active,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 }

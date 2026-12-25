@@ -1,12 +1,30 @@
 //! Request shared by the isolated dispatcher and the opt-in History poller.
 use super::*;
-#[cfg(feature="eval-scheduler-dispatch")]
+#[cfg(feature = "eval-scheduler-dispatch")]
 use prost::Message;
-use temporal_proto::temporal::{api::{enums::v1::{IndexedValueType,WorkflowIdReusePolicy}, schedule::v1::schedule_action::Action, workflowservice::v1::StartWorkflowExecutionRequest},server::api::schedule::v1::BufferedStart};
-use temporal_searchattribute::{Value,encode_keyword,encode_value};
+use temporal_proto::temporal::{
+    api::{
+        enums::v1::{IndexedValueType, WorkflowIdReusePolicy},
+        schedule::v1::schedule_action::Action,
+        workflowservice::v1::StartWorkflowExecutionRequest,
+    },
+    server::api::schedule::v1::BufferedStart,
+};
+use temporal_searchattribute::{Value, encode_keyword, encode_value};
 
-pub fn start_request(s:&SchedulerState,b:&BufferedStart,reference:Vec<u8>) -> Result<StartWorkflowExecutionRequest,Box<dyn std::error::Error + Send + Sync>> {
-    let Some(Action::StartWorkflow(target)) = s.schedule.as_ref().and_then(|s| s.action.as_ref()).and_then(|a| a.action.as_ref()) else {return Err("missing target".into());};
+pub fn start_request(
+    s: &SchedulerState,
+    b: &BufferedStart,
+    reference: Vec<u8>,
+) -> Result<StartWorkflowExecutionRequest, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(Action::StartWorkflow(target)) = s
+        .schedule
+        .as_ref()
+        .and_then(|s| s.action.as_ref())
+        .and_then(|a| a.action.as_ref())
+    else {
+        return Err("missing target".into());
+    };
     let mut attrs = target.search_attributes.clone().unwrap_or_default();
     attrs.indexed_fields.insert(
         "TemporalScheduledById".into(),

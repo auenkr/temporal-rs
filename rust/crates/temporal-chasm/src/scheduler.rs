@@ -15,12 +15,12 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 };
 
 mod start;
-pub use start::start_request;
-#[cfg(feature="eval-scheduler-dispatch")]
+#[cfg(feature = "eval-scheduler-dispatch")]
 pub use start::dispatch;
-#[cfg(feature="eval-scheduler-chain")]
-pub mod outbound;
+pub use start::start_request;
 mod completion;
+#[cfg(feature = "eval-scheduler-chain")]
+pub mod outbound;
 pub use completion::handle_completion;
 mod generator;
 mod listing;
@@ -34,8 +34,11 @@ pub fn archetype() -> u32 {
 }
 pub fn library() -> Library {
     let library = Library::new("scheduler");
-    #[cfg(feature="eval-scheduler-chain")]
-    let library = library.task(crate::task::TaskType::side_effect("execute", outbound::Execute));
+    #[cfg(feature = "eval-scheduler-chain")]
+    let library = library.task(crate::task::TaskType::side_effect(
+        "execute",
+        outbound::Execute,
+    ));
     library
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
