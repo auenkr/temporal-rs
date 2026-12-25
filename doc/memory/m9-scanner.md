@@ -155,3 +155,53 @@ queue. The scanner unit test checks the ordinary WorkerConfig default of
 
 CI 51744179211 passed on the same revision, including the individual and
 combined Rust service comparisons against Go in job 159964283326.
+
+## History scanner, guarded orphan cleanup
+
+Branch `wip/m4-history-scanner` preserves `954813fe` and follows Go
+`6f1263af4e13f70502187053004d4680d582e043`, service/worker/scanner/workflow.go
+and history/scavenger.go. The dedicated queue is
+`temporal-sys-history-scanner-taskqueue-0`. M3 owns server registration.
+Keep this scanner unregistered in production. The Rust entry points are
+`scanner::history::register_workflow` and `register_activities`. They share
+the task queue scanner's activity timeouts and retry policy. Go's History
+start options omit the five-day workflow run timeout used by the task
+queue scanner. Do not reuse the task queue scanner start request unchanged.
+
+The activity scans pages of 100. Fork age is checked before parsing cleanup
+info. Split on the first and last colon because workflow IDs can contain
+colons. A successful lookup retains the branch. Only typed NotFound or
+NamespaceNotFound permits a delete using the encoded branch and the shard
+derived from namespace ID and workflow ID. A failed delete counts as an
+error. The success counter includes retained mutable states. It is not a
+count of deleted branches. The page loader returns accumulated progress
+on a listing error like Go. Heartbeat details carry PascalCase JSON fields
+and a base64 page token, with null for the final nil token.
+
+The Actions scanner workflow supports `history_only=true`. It uses the
+isolated loopback scanner database for the Temporal cluster. The actual
+branch inventories and mutable-state responses are process-local fixtures
+on both sides, with no access to persisted history through the scanner
+adapter. The pinned Go workflow runs with the Rust activity and the Rust
+workflow runs with the pinned Go activity. Explicit poller roles and
+history identities establish who did the work. Both replayers check each
+history. The retry case injects a Go SDK failure after recording a typed
+Go heartbeat with token bytes ff 01 and seven successes. Only three
+records remain. Rust must complete attempt two with nine successes on
+page two, so restarting at the beginning cannot pass.
+
+This slice uses serial inspection and an injected Branches interface.
+It does not cover the production persistence and History clients, the
+Go ten-worker pool and QPS limiter, live cron startup, or experimental
+retention verification through Admin. A page token identifies the next
+page before every item on the current page has finished, as in Go.
+The retry fixture exercises a completed page boundary only.
+
+Actions 51754302307 passed all 19 jobs at `472367b3`. PostgreSQL job
+159994216600 and MySQL job 159994216905 each matched on five successes,
+three errors and one skip across two pages. Delete attempts targeted
+shards 2 and 4. Both inventories retained blocked, closed, invalid, live,
+transient and young. The failed delete, malformed metadata and unavailable
+lookup accounted for the three errors. Rust resumed the synthetic Go
+checkpoint in 10.25 seconds and 10.12 seconds respectively. Both replay
+engines passed. All previous task queue scanner comparisons also passed.
