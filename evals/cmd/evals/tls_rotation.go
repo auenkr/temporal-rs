@@ -45,7 +45,7 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 	cfg.Certificates = []tls.Certificate{pair}
 	client := func(config *tls.Config, proto string) *http.Client {
 		config = config.Clone()
-		config.NextProtos = []string{proto}
+		config.NextProtos = rotationALPN(proto)
 		return &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: config, ForceAttemptHTTP2: proto == "h2"}}
 	}
 	fetch := func(ctx context.Context, c *http.Client, proto string) (*x509.Certificate, error) {
@@ -61,7 +61,7 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 			return nil, err
 		}
-		if resp.StatusCode != 200 || resp.TLS.NegotiatedProtocol != proto || (resp.ProtoMajor == 2) != (proto == "h2") {
+		if resp.StatusCode != 200 || !matchesRotationProtocol(proto, resp.TLS.NegotiatedProtocol) || (proto == "http/1.1" && resp.Proto != "HTTP/1.1") || (proto == "h2" && resp.ProtoMajor != 2) {
 			return nil, fmt.Errorf("rotation probe: %s %s ALPN %q, want %s", resp.Status, resp.Proto, resp.TLS.NegotiatedProtocol, proto)
 		}
 		return resp.TLS.PeerCertificates[0], nil
@@ -117,12 +117,25 @@ func rotateListener(ctx context.Context, impl string, initial *tls.Config, dir s
 	return nil
 }
 
+// Go advertises only h2. Exercise HTTP/1.1 without requiring an ALPN
+// selection and check the actual HTTP response version on both sides.
+func rotationALPN(proto string) []string {
+	if proto == "h2" {
+		return []string{"h2"}
+	}
+	return nil
+}
+
+func matchesRotationProtocol(proto, negotiated string) bool {
+	return negotiated == proto || (proto == "http/1.1" && negotiated == "")
+}
+
 // TLS 1.3 can report handshake success to the client before the server
 // verifies its certificate. Read the alert before sending HTTP data, since
 // writing a request to a closing socket can hide the alert behind a reset.
 func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate, proto string) error {
 	stale := cfg.Clone()
-	stale.NextProtos = []string{proto}
+	stale.NextProtos = rotationALPN(proto)
 	presented := false
 	stale.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		presented = true
@@ -147,7 +160,7 @@ func rejectOldClient(ctx context.Context, cfg *tls.Config, old *tls.Certificate,
 	}
 	state := conn.ConnectionState()
 	var remote *net.OpError
-	if !presented || state.NegotiatedProtocol != proto || !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != "tls: unknown certificate authority" {
+	if !presented || !matchesRotationProtocol(proto, state.NegotiatedProtocol) || !errors.As(err, &remote) || remote.Op != "remote error" || remote.Err.Error() != "tls: unknown certificate authority" {
 		return fmt.Errorf("expected unknown CA alert, presented=%t ALPN=%q, got %v", presented, state.NegotiatedProtocol, err)
 	}
 	fmt.Printf("%s old client %s rejected: %v\n", proto, raw.LocalAddr(), err)
