@@ -44,4 +44,4 @@ events that were written while the client read the pages before (`append_latest_
 
 - Worker compatibility, run 51734229092 on `f50f1d1b`: passed, all of `TestActivityCancel` and the DLQ,
   schedule, drainage and batch comparisons that were there before.
-- CI, run 51734225356 on `f50f1d1b`: format, clippy, build and unit tests passed.
+- CI, run 51734225356 on `f50f1d1b`: passed, with the general evals.
