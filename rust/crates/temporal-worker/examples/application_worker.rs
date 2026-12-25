@@ -7,9 +7,9 @@ use std::{env, process, time::Duration};
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityCancellationType, ActivityExecutionError, ActivityOptions, Runtime, SyncWorkflowContext, TimerResult, Worker, WorkerOptions,
-    WorkflowCancellationToken, WorkflowContext, WorkflowContextView, WorkflowResult,
-    WorkflowTermination,
+    ActivityCancellationType, ActivityExecutionError, ActivityOptions, Runtime,
+    SyncWorkflowContext, TimerResult, Worker, WorkerOptions, WorkflowCancellationToken,
+    WorkflowContext, WorkflowContextView, WorkflowResult, WorkflowTermination,
     activities::{ActivityContext, ActivityError},
 };
 
@@ -29,7 +29,10 @@ pub struct EchoActivities;
 #[activities]
 impl EchoActivities {
     #[activity(name = "heartbeatWork")]
-    pub async fn heartbeat_work(ctx: ActivityContext, marker: String) -> Result<String, ActivityError> {
+    pub async fn heartbeat_work(
+        ctx: ActivityContext,
+        marker: String,
+    ) -> Result<String, ActivityError> {
         loop {
             ctx.record_heartbeat(marker.clone()).await?;
             tokio::select! {
@@ -119,12 +122,21 @@ impl HeartbeatCancel {
     pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
         let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
             .heartbeat_timeout(Duration::from_secs(2))
-            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted).build();
-        let result = ctx.execute_activity(EchoActivities::heartbeat_work, "ready".to_string(), options).await;
-        assert!(matches!(result, Err(ActivityExecutionError::Cancelled(_))), "expected canceled activity, got {result:?}");
+            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+            .build();
+        let result = ctx
+            .execute_activity(EchoActivities::heartbeat_work, "ready".to_string(), options)
+            .await;
+        assert!(
+            matches!(result, Err(ActivityExecutionError::Cancelled(_))),
+            "expected canceled activity, got {result:?}"
+        );
         let cleanup = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
-            .cancellation_token(WorkflowCancellationToken::new()).build();
-        let value = ctx.execute_activity(EchoActivities::echo, "cleanup".to_string(), cleanup).await?;
+            .cancellation_token(WorkflowCancellationToken::new())
+            .build();
+        let value = ctx
+            .execute_activity(EchoActivities::echo, "cleanup".to_string(), cleanup)
+            .await?;
         assert_eq!(value, "cleanup");
         Err(WorkflowTermination::cancelled())
     }
