@@ -391,6 +391,10 @@ impl TaskExecutor {
 ///
 /// Go also advances the ack level. The IDs of an SQL queue start at 0 again when it is empty, so that
 /// would hide later tasks. Without it, the result is the same because the merged tasks are gone.
+///
+/// For the same reason, another task may have the ID of a merged one by the time that it is deleted:
+/// somebody else merged and refilled the queue. Go deletes that task, and also those before the page
+/// if there is a page token. This deletes only what it applied.
 pub async fn merge_dlq(
     executor: &TaskExecutor,
     queue: &NamespaceReplicationQueue,
@@ -399,26 +403,22 @@ pub async fn merge_dlq(
     page_token: &[u8],
 ) -> Result<Vec<u8>, ServiceError> {
     let ack_level = queue.get_dlq_ack_level().await?;
-    let (tasks, token) = queue
-        .get_messages_from_dlq(ack_level, last_message_id, page_size, page_token)
+    let (letters, token) = queue
+        .get_dead_letters(ack_level, last_message_id, page_size, page_token)
         .await?;
-    let (Some(first), Some(last)) = (tasks.first(), tasks.last()) else {
-        return Ok(token);
-    };
-    // Go deletes from the ack level. With a page token, that includes tasks that this page skipped.
-    let merged = (first.source_task_id - 1, last.source_task_id);
-    for task in &tasks {
-        let Some(Attributes::NamespaceTaskAttributes(task)) = &task.attributes else {
+    for letter in &letters {
+        let Some(Attributes::NamespaceTaskAttributes(task)) = &letter.task.attributes else {
             return Err(ServiceError::internal(
                 "Encounter non namespace replication task in namespace replication queue.",
             ));
         };
         executor.execute(task, None).await?;
     }
-    queue
-        .range_delete_messages_from_dlq(merged.0, merged.1)
-        .await
-        .inspect_err(|error| tracing::error!(%error, "Failed to delete merged namespace tasks."))?;
+    if !letters.is_empty() {
+        (queue.delete_dead_letters(&letters).await).inspect_err(
+            |error| tracing::error!(%error, "Failed to delete merged namespace tasks."),
+        )?;
+    }
     Ok(token)
 }
 

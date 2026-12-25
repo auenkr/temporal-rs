@@ -7,6 +7,7 @@ use std::sync::Arc;
 use prost::{Message, Name};
 use serde_json::{Map, Value, json};
 use temporal_common::metrics::Handler;
+use temporal_namespace_store::replication::{TaskExecutor, merge_dlq};
 use temporal_persistence::manager::cluster_metadata::VersionedClusterMetadata;
 use temporal_persistence::manager::execution::*;
 use temporal_persistence::manager::history::*;
@@ -30,7 +31,7 @@ use temporal_persistence::types::{
     ListTaskQueueUserDataEntriesRequest, RangeDeleteReplicationTaskFromDlqRequest,
     UpdateWorkflowMode,
 };
-use temporal_persistence::{DataBlob, Result, Stored};
+use temporal_persistence::{DataBlob, PersistenceError, Result, Stored};
 use temporal_proto::temporal::api::common::v1 as commonpb;
 use temporal_proto::temporal::server::api::persistence::v1 as pb;
 use temporal_proto::temporal::server::api::replication::v1::ReplicationTask;
@@ -873,6 +874,22 @@ impl Managers {
                 done(queue.range_delete_messages_from_dlq(first, last).await)
             }
             "DeleteMessageFromDLQ" => done(queue.delete_message_from_dlq(last).await),
+            "GetHiddenMessagesFromDLQ" => {
+                let (tasks, token) = queue
+                    .get_hidden_messages_from_dlq(a.i32("PageSize"), &a.bytes("PageToken"))
+                    .await?;
+                Ok(json!({ "Tasks": stored_list(&tasks)?, "NextPageToken": bytes(&token) }))
+            }
+            // What the admin service does for a namespace dead letter queue.
+            "MergeDLQ" => {
+                let metadata = self.metadata.clone();
+                let executor = TaskExecutor::new(a.str("ClusterName"), metadata, Handler::noop());
+                let (size, token) = (a.i32("PageSize"), a.bytes("PageToken"));
+                match merge_dlq(&executor, queue, last, size, &token).await {
+                    Ok(token) => Ok(json!({ "NextPageToken": bytes(&token) })),
+                    Err(e) => Err(PersistenceError::Internal(e.message().to_owned())),
+                }
+            }
             _ => panic!("unknown method {method}"),
         }
     }
