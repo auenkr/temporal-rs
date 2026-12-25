@@ -21,7 +21,10 @@ impl WorkflowApi {
         let state = lease.state().expect("loaded");
         let key = state.workflow_key();
         let info = state.execution_info();
-        let histories = info.version_histories.as_ref().ok_or_else(|| Error::internal("missing reset history"))?;
+        let histories = info
+            .version_histories
+            .as_ref()
+            .ok_or_else(|| Error::internal("missing reset history"))?;
         let branch = version_history::current(histories)?;
         let prefix = version_history::last_item(branch)?;
         if histories.histories.len() != 1
@@ -59,20 +62,44 @@ impl WorkflowApi {
             || incumbent.first_execution_run_id != info.first_execution_run_id
             || !incumbent.transition_history.is_empty()
             || current.has_buffered_events()
-            || (last.version, last.task_id) > (current.last_write_version()?, incumbent.last_running_clock)
+            || (last.version, last.task_id)
+                > (current.last_write_version()?, incumbent.last_running_clock)
         {
             return Err(Error::NotPorted("promoting a suppressed reset"));
         }
         let events = serialize_events(&batches.iter().flatten().cloned().collect::<Vec<_>>())?;
-        state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, NewRun::default())?;
-        let admin = self.replication_clients.as_ref().ok_or(Error::NotPorted("remote reapplication client"))?.admin(owner)?;
+        state.apply_events(
+            &uuid::Uuid::new_v4().to_string(),
+            batches,
+            NewRun::default(),
+        )?;
+        let admin = self
+            .replication_clients
+            .as_ref()
+            .ok_or(Error::NotPorted("remote reapplication client"))?
+            .admin(owner)?;
         // Go dispatches before the bypass-current write. A failed RPC must
         // leave the previous next-event ID available to a redelivery.
-        admin.reapply_events(tonic::Request::new(ReapplyEventsRequest {
-            namespace_id: key.namespace_id,
-            workflow_execution: Some(WorkflowExecution { workflow_id: key.workflow_id, run_id: key.run_id }),
-            events: Some(events.into()),
-        })).await.map_err(ServiceError::from)?;
-        lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::BypassCurrent), TransactionPolicy::Passive, None, WriteEffects::default()).await?.release()
+        admin
+            .reapply_events(tonic::Request::new(ReapplyEventsRequest {
+                namespace_id: key.namespace_id,
+                workflow_execution: Some(WorkflowExecution {
+                    workflow_id: key.workflow_id,
+                    run_id: key.run_id,
+                }),
+                events: Some(events.into()),
+            }))
+            .await
+            .map_err(ServiceError::from)?;
+        lease
+            .persist(
+                shard.as_ref(),
+                Write::Update(UpdateWorkflowMode::BypassCurrent),
+                TransactionPolicy::Passive,
+                None,
+                WriteEffects::default(),
+            )
+            .await?
+            .release()
     }
 }

@@ -1,6 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
-mod reset;
 mod reapply;
+mod reset;
 use super::*;
 mod backfill;
 use crate::history_builder::EventAttributes;
@@ -208,11 +208,19 @@ impl WorkflowApi {
             )?;
         }
         let historical = version != active_version;
-        if historical && (version >= active_version
-            || task.base_execution_info.is_none()
-            || !successor.history.is_empty()
-            || !ns.replication_config().failover_history.iter().any(|item| item.failover_version == version)
-            || batches.iter().flatten().any(|e| e.event_type() != EventType::WorkflowExecutionSignaled))
+        if historical
+            && (version >= active_version
+                || task.base_execution_info.is_none()
+                || !successor.history.is_empty()
+                || !ns
+                    .replication_config()
+                    .failover_history
+                    .iter()
+                    .any(|item| item.failover_version == version)
+                || batches
+                    .iter()
+                    .flatten()
+                    .any(|e| e.event_type() != EventType::WorkflowExecutionSignaled))
         {
             return Err(Error::invalid_argument("divergent replication version"));
         }
@@ -231,7 +239,9 @@ impl WorkflowApi {
                 || state.execution_state().state() != State::Zombie
                 || state.execution_info().base_execution_info != task.base_execution_info
             {
-                return Err(Error::NotPorted("historical signal outside suppressed reset"));
+                return Err(Error::NotPorted(
+                    "historical signal outside suppressed reset",
+                ));
             }
         }
         let write = match loaded {
@@ -370,7 +380,9 @@ impl WorkflowApi {
                     reset::validate_failure(base, &key, &batches[0][0])?;
                 }
                 if stale_reset {
-                    return self.reapply_suppressed(lease, source, history, batches).await;
+                    return self
+                        .reapply_suppressed(lease, source, history, batches)
+                        .await;
                 }
                 Write::Update(if late_for.is_some() {
                     UpdateWorkflowMode::BypassCurrent
