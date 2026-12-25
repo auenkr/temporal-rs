@@ -37,6 +37,7 @@ import (
 type restoreCluster struct {
 	siblingCheck          func() error
 	reverse               *gapRelay
+	conflict              *signalConflict
 	gateway               *nexusTLSGateway
 	relayAddress          string
 	name, address, config string
@@ -342,6 +343,11 @@ func globalRestore() (err error) {
 	}); err != nil {
 		return err
 	}
+	if relay != nil && standby.reverse == nil {
+		if err := compareReapplication(ctx, active, name); err != nil {
+			return fmt.Errorf("active reapplication: %w", err)
+		}
+	}
 	if _, err := active.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("soft delete: %w", err)
 	}
@@ -426,7 +432,11 @@ func globalRestore() (err error) {
 			return fmt.Errorf("missing raw reset recovery for the reset run")
 		}
 		fmt.Println("verified missing reset base recovered through reset run raw history (0,4)")
-		return nil
+		if standby.reverse != nil {
+			return nil
+		}
+		standby.conflict = &signalConflict{relay: relay}
+		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
 	}
 	if os.Getenv("HISTORY_CONTINUE") == "true" {
 		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
@@ -917,7 +927,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 	if standby.siblingCheck != nil {
 		check := standby.siblingCheck
 		standby.siblingCheck = nil
-		return check()
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	if standby.conflict != nil {
+		return standby.conflict.verify(ctx, active, standby, name, takeover)
 	}
 	if fork != nil {
 		return fork.observe(ctx, active, standby, name, takeover)

@@ -1,4 +1,5 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod reapply;
 mod reset;
 mod sibling;
 use super::*;
@@ -75,8 +76,9 @@ impl WorkflowApi {
                 "replication requires a passive namespace",
             ));
         }
-        self.apply_replication_history(
+        self.apply_history_delivery(
             ns.active_cluster_name(),
+            true,
             HistoryTaskAttributes {
                 namespace_id: request.namespace_id,
                 workflow_id: execution.workflow_id,
@@ -98,6 +100,15 @@ impl WorkflowApi {
     pub async fn apply_replication_history(
         &self,
         source: &str,
+        task: HistoryTaskAttributes,
+    ) -> Result<()> {
+        self.apply_history_delivery(source, false, task).await
+    }
+
+    async fn apply_history_delivery(
+        &self,
+        source: &str,
+        direct: bool,
         task: HistoryTaskAttributes,
     ) -> Result<()> {
         validate_namespace(&task.namespace_id)?;
@@ -161,12 +172,15 @@ impl WorkflowApi {
         // former epoch from its own peer, never a future or local epoch.
         let version = batch_version.ok_or_else(|| Error::invalid_argument("empty history"))?;
         let former = version < active_version;
+        // A direct redrive on the passive cluster can carry signals written
+        // here before failback. Never grant this exception to a stream peer.
+        let origin = services
+            .clusters
+            .cluster_name_for_failover_version(true, version);
+        let redrive = direct && former && ns.active_cluster_name() == source && origin == local;
         if version <= 0
             || version > active_version
-            || services
-                .clusters
-                .cluster_name_for_failover_version(true, version)
-                != source
+            || (!redrive && origin != source)
             || if former {
                 (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
                     || !ns
@@ -230,7 +244,7 @@ impl WorkflowApi {
                 && batches[0].len() == 1
                 && first.event_type() == EventType::WorkflowTaskStarted
                 && successor.history.is_empty();
-        if former && ns.active_cluster_name() == source && !reset_start {
+        if former && !redrive && ns.active_cluster_name() == source && !reset_start {
             // After A -> B -> A, restarting A may replay A's first epoch
             // from its persisted cursor. This path must never write history.
             return backfill::verify_replay(
@@ -244,6 +258,7 @@ impl WorkflowApi {
             .await;
         }
         if former
+            && !redrive
             && (!successor.history.is_empty()
                 || (task.base_execution_info.is_some()
                     && (!reset_start || ns.active_cluster_name() != source)))
@@ -259,13 +274,30 @@ impl WorkflowApi {
                 batches.iter().flatten().nth(1).map(|e| &**e),
             )?;
         }
+        if redrive
+            && (history.items.windows(2).any(|pair| {
+                pair[0].event_id >= pair[1].event_id || pair[0].version >= pair[1].version
+            }) || task.base_execution_info.is_none()
+                || !successor.history.is_empty()
+                || batches
+                    .iter()
+                    .flatten()
+                    .any(|e| e.event_type() != EventType::WorkflowExecutionSignaled))
+        {
+            return Err(Error::invalid_argument("divergent replication version"));
+        }
         let settings = (self.settings)(&key.namespace_id);
         let mut late_for = None;
         let mut lease = self
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
-        let write = match lease.load(shard.clone(), settings.clone()).await {
+        let loaded = lease.load(shard.clone(), settings.clone()).await;
+        if redrive && !matches!(loaded, Ok(Start::Ready)) {
+            loaded?;
+            return Err(Error::NotPorted("signal redrive during failover"));
+        }
+        let write = match loaded {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
                 let next = state.next_event_id();
@@ -289,9 +321,11 @@ impl WorkflowApi {
                     let info = state.execution_info();
                     if state.has_buffered_events()
                         || !info.transition_history.is_empty()
-                        || state.execution_state().state() == State::Zombie
+                        || (state.execution_state().state() == State::Zombie) != redrive
+                        || (redrive && info.base_execution_info != task.base_execution_info)
                         || state.namespace().failover_version() != active_version
-                        || state.namespace().active_cluster_name() != local
+                        || state.namespace().active_cluster_name()
+                            != if redrive { source } else { local }
                     {
                         return Err(Error::unavailable("unsafe former-owner update"));
                     }
@@ -429,6 +463,18 @@ impl WorkflowApi {
                     }
                     return lease.release();
                 }
+                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
+                if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
+                    return Err(Error::NotPorted(
+                        "replication backfill or partial batch overlap",
+                    ));
+                }
+                if let Some(base) = state.execution_info().base_execution_info.as_ref()
+                    && next - 2 == base.lowest_common_ancestor_event_id
+                    && state.has_started_workflow_task()
+                {
+                    reset::validate_failure(base, &key, &batches[0][0])?;
+                }
                 if stale_reset && reset_start {
                     lease.release()?;
                     return self
@@ -441,19 +487,9 @@ impl WorkflowApi {
                         .await;
                 }
                 if stale_reset {
-                    return Err(Error::NotPorted("advancing a suppressed reset"));
-                }
-                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
-                if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
-                    return Err(Error::NotPorted(
-                        "replication backfill or partial batch overlap",
-                    ));
-                }
-                if let Some(base) = state.execution_info().base_execution_info.as_ref()
-                    && next - 2 == base.lowest_common_ancestor_event_id
-                    && state.has_started_workflow_task()
-                {
-                    reset::validate_failure(base, &key, &batches[0][0])?;
+                    return self
+                        .reapply_suppressed(lease, source, history, batches)
+                        .await;
                 }
                 Write::Update(if late_for.is_some() {
                     UpdateWorkflowMode::BypassCurrent
