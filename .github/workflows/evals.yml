@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, concurrency_slots, limiter_dispatch, official_sdk, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, concurrency_slots, limiter_dispatch, official_sdk, application_worker, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -67,6 +67,7 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
       RUST_SDK_CLIENT: ${{ github.workspace }}/rust/target/release/examples/official_sdk
+      RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
       ITERATIONS: ${{ inputs.iterations || '10' }}
       EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
       # Focused queue runs retain the production checkpoint cadence.
@@ -112,6 +113,10 @@ jobs:
         if: inputs.scenario == 'official_sdk'
         working-directory: rust
         run: cargo build --release --locked -p temporal-worker --features sdk --example official_sdk
+      - name: Build the official SDK application worker
+        if: inputs.scenario == 'application_worker'
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-worker --features sdk --example application_worker
       - name: Compare rendered configurations
         run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
       - name: Install the schema
@@ -148,6 +153,12 @@ jobs:
           VISIBILITY_DBNAME: temporal_visibility_negative
           UNPORTED: ${{ steps.selection.outputs.unported }}
         run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
+      - name: Compare application workers on four Rust services
+        if: success() && inputs.scenario == 'application_worker'
+        working-directory: evals
+        run: |
+          (cd ../rust && cargo build --release --locked -p temporal-server --features worker-batch)
+          bash scripts/production-matrix.sh application-worker
       - name: Build the isolated namespace Worker after checking production guards
         if: ${{ success() && (inputs.scenario == 'all' || !inputs.scenario) }}
         working-directory: rust

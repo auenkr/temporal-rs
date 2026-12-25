@@ -17,6 +17,7 @@ const (
 )
 
 type Result struct {
+	Application   *ApplicationWorker `json:"application_worker,omitempty"`
 	SchemaVersion int                `json:"schema_version"`
 	Label         string             `json:"label"`
 	Commit        string             `json:"commit,omitempty"`
@@ -27,6 +28,14 @@ type Result struct {
 	// Error is set if the cluster itself failed to start, stay up or stop cleanly.
 	Error     string     `json:"error,omitempty"`
 	Scenarios []Scenario `json:"scenarios"`
+}
+
+type ApplicationWorker struct {
+	PID           int    `json:"pid"`
+	Executable    string `json:"executable"`
+	Identity      string `json:"identity"`
+	WorkflowTasks int    `json:"workflow_tasks"`
+	ActivityTasks int    `json:"activity_tasks"`
 }
 
 type Service struct {
