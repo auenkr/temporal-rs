@@ -24,6 +24,7 @@ type nexusTLSGateway struct {
 	*httptest.Server
 	settings, address string
 	calls             atomic.Int64
+	requests          atomic.Int64
 	connections       sync.Map
 	wrongName         atomic.Bool
 	rejections        atomic.Int64
@@ -56,6 +57,7 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 	g := &nexusTLSGateway{}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.requests.Add(1)
 		if r.ProtoMajor != 1 && !g.EnableHTTP2 || r.ProtoMajor != 2 && g.EnableHTTP2 {
 			http.Error(w, "unexpected HTTP protocol", http.StatusBadGateway)
 			return
@@ -103,10 +105,9 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 // Present a trusted server certificate for another name. A secure Frontend
 // must fail the handshake before sending the callback data to this peer.
 func (g *nexusTLSGateway) rejectWrongName(ctx context.Context, port int, ns string) (nexusHTTPResult, error) {
-	g.CloseClientConnections()
 	g.wrongName.Store(true)
 	defer g.wrongName.Store(false)
-	before, handshakes := g.calls.Load(), g.rejections.Load()
+	before, handshakes := g.requests.Load(), g.rejections.Load()
 	path := fmt.Sprintf("http://127.0.0.1:%d/namespaces/%s/task-queues/probe/nexus-services/svc/echo", port, url.PathEscape(ns))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader("null"))
 	if err != nil {
@@ -119,10 +120,10 @@ func (g *nexusTLSGateway) rejectWrongName(ctx context.Context, port int, ns stri
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != http.StatusInternalServerError || g.calls.Load() != before || g.rejections.Load() == handshakes {
-		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v, invalid certificates presented %d, requests received %d", resp.StatusCode, body, err, g.rejections.Load()-handshakes, g.calls.Load()-before)
+	if err != nil || resp.StatusCode != http.StatusInternalServerError || string(body) != `{"message":"internal server error"}` || g.requests.Load() != before || g.rejections.Load() == handshakes {
+		return nexusHTTPResult{}, fmt.Errorf("wrong server identity: HTTP %d %q, %v, invalid certificates presented %d, requests received %d", resp.StatusCode, body, err, g.rejections.Load()-handshakes, g.requests.Load()-before)
 	}
-	fmt.Printf("rejected wrong Nexus server name: HTTP %d %q\n", resp.StatusCode, body)
+	fmt.Printf("rejected wrong Nexus server name: HTTP %d %q, invalid certificates presented %d, requests received %d\n", resp.StatusCode, body, g.rejections.Load()-handshakes, g.requests.Load()-before)
 	return recordNexusHTTP(resp, body), nil
 }
 

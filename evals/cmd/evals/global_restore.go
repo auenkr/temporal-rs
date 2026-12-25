@@ -533,16 +533,6 @@ func globalRestore() (err error) {
 	if err != nil {
 		return err
 	}
-	if len(pending) > 0 {
-		got, err := completeHTTPAt(ctx, active.workflow, callbackNS, pending, 1, standby.httpPort)
-		if err != nil {
-			return fmt.Errorf("Rust forwarded callbacks: %w", err)
-		}
-		if !slices.Equal(goCallbacks, got) {
-			return fmt.Errorf("standby callbacks: Go %+v, Rust %+v", goCallbacks, got)
-		}
-		fmt.Printf("matched %d forwarded callback responses with terminal histories\n", len(got))
-	}
 	if err := compareAnswers("restore rejections", 0, baseline, candidate); err != nil {
 		return err
 	}
@@ -592,6 +582,18 @@ func globalRestore() (err error) {
 	}
 	if err := checkNexusTLS("Rust", active, standby); err != nil {
 		return err
+	}
+	// As in the Go phase, finish both wrong-name probes before any
+	// callbacks can populate the standby Frontend's HTTP/2 pool.
+	if len(pending) > 0 {
+		got, err := completeHTTPAt(ctx, active.workflow, callbackNS, pending, 1, standby.httpPort)
+		if err != nil {
+			return fmt.Errorf("Rust forwarded callbacks: %w", err)
+		}
+		if !slices.Equal(goCallbacks, got) {
+			return fmt.Errorf("standby callbacks: Go %+v, Rust %+v", goCallbacks, got)
+		}
+		fmt.Printf("matched %d forwarded callback responses with terminal histories\n", len(got))
 	}
 	for _, c := range []*restoreCluster{active, standby} {
 		if err := c.swap(ctx, os.Getenv("GO_SERVER"), "go-return"); err != nil {
