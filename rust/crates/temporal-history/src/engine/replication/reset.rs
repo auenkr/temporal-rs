@@ -4,7 +4,9 @@ use super::*;
 use crate::engine::reset::ReplayPrefix;
 use crate::engine::updates::loader;
 use temporal_proto::temporal::api::enums::v1::WorkflowTaskFailedCause;
-use temporal_proto::temporal::api::history::v1::{WorkflowTaskFailedEventAttributes, WorkflowTaskStartedEventAttributes};
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowTaskFailedEventAttributes, WorkflowTaskStartedEventAttributes,
+};
 use temporal_proto::temporal::server::api::history::v1::VersionHistoryItem;
 use temporal_proto::temporal::server::api::workflow::v1::BaseExecutionInfo;
 
@@ -37,7 +39,10 @@ pub(super) fn validate(
     // Go may publish the synthetic start and failure as separate history nodes.
     if first.event_type() == EventType::WorkflowTaskStarted {
         let start = WorkflowTaskStartedEventAttributes::of(first)?;
-        if start.scheduled_event_id <= 0 || start.scheduled_event_id > last.event_id || start.identity != "history-service" {
+        if start.scheduled_event_id <= 0
+            || start.scheduled_event_id > last.event_id
+            || start.identity != "history-service"
+        {
             return Err(Error::invalid_argument("invalid synthetic reset start"));
         }
         if let Some(failure) = second {
@@ -48,7 +53,11 @@ pub(super) fn validate(
     validate_failure(base, key, first)
 }
 
-pub(super) fn validate_failure(base: &BaseExecutionInfo, key: &WorkflowKey, failure: &HistoryEvent) -> Result<()> {
+pub(super) fn validate_failure(
+    base: &BaseExecutionInfo,
+    key: &WorkflowKey,
+    failure: &HistoryEvent,
+) -> Result<()> {
     let failed = WorkflowTaskFailedEventAttributes::of(failure)?;
     if failure.event_type() != EventType::WorkflowTaskFailed
         || failed.cause() != WorkflowTaskFailedCause::ResetWorkflow
@@ -57,7 +66,9 @@ pub(super) fn validate_failure(base: &BaseExecutionInfo, key: &WorkflowKey, fail
         || failed.fork_event_version != base.lowest_common_ancestor_event_version
         || failed.started_event_id != failure.event_id - 1
     {
-        return Err(Error::invalid_argument("replicated reset failure does not match fork"));
+        return Err(Error::invalid_argument(
+            "replicated reset failure does not match fork",
+        ));
     }
     Ok(())
 }
@@ -196,11 +207,14 @@ mod tests {
             ..Default::default()
         };
         assert!(validate(&base, &key, &history, &start, None).is_err());
-        start.attributes = Some(WorkflowTaskStartedEventAttributes {
-            scheduled_event_id: 2,
-            identity: "history-service".into(),
-            ..Default::default()
-        }.into_attributes());
+        start.attributes = Some(
+            WorkflowTaskStartedEventAttributes {
+                scheduled_event_id: 2,
+                identity: "history-service".into(),
+                ..Default::default()
+            }
+            .into_attributes(),
+        );
         validate(&base, &key, &history, &start, None).unwrap();
         validate_failure(&base, &key, &failure).unwrap();
         assert!(validate_failure(&base, &other, &failure).is_err());
