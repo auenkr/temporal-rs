@@ -5,7 +5,10 @@ Branch `t3/claude-m7-worker-dlq-workflows`, based on a80f8b3e. CI does not start
 
 ## Status
 
-- The port and the live comparison are written. See Checks for what has passed.
+- The workflow and its activities are ported and compared live with Go. Nothing is left to do in them.
+- Next, in the areas of other workers: the server parts listed under "Missing in the Rust server".
+  After that, let the comparison also run with Rust History and Frontend, and start the workflow
+  through `MergeDLQTasks` instead of directly.
 
 ## Files
 
@@ -49,6 +52,8 @@ Found by reading the code. Without these the workflow only works next to Go serv
 
 ## Checks
 
-- Worker compatibility run 51706554602 (7c911ad9): 54 unit tests passed. `TestDLQTakeover` passed 13 of
-  14 comparisons and both takeovers. `merge-retries` failed because of the random order above, which
-  the test had not allowed for. It now uses one message; the rerun is pending.
+- Worker compatibility run 51707557790 (9ce2b186): passed, with all 14 comparisons and both takeovers
+  of `TestDLQTakeover`, and the older schedule, deployment, batch and CLI comparisons.
+- CI run 51706478155 (7c911ad9): build, lints and unit tests passed, general evals still running.
+  Since then only the eval, `worker-compat.yml` and this file changed.
+- An earlier run failed in `merge-retries`, because the test had not allowed for the random order above.
