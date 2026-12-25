@@ -1089,3 +1089,9 @@ This does not make an external RPC atomic with a shard change. Retries still
 need the original request ID. The rotation runs inside one History process and
 checks persisted effects. It does not require the old handler to survive shard
 shutdown, or establish behavior under simultaneous independent cluster owners.
+
+Default CI 51847832941 passed both jobs on 4a03215f with 352 scenario pass
+lines. Each regression passed eight combinations on the same code. Early
+completion 51851340556 covered 48 phases, pre-dispatch 51851343583 and chain
+51851346692 covered 36 each, and reverse 51851349837 covered 24. The separate
+closed-response diagnostics and their RPC instrumentation are excluded.
