@@ -757,7 +757,7 @@ func TestScheduleTakeover(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			expected, err := sdk.PreferProtoDataConverter.ToPayloads(&deploymentspb.MaxTaskQueuesInVersionFailureDetails{
+			expected, err := converter.GetDefaultDataConverter().ToPayloads(&deploymentspb.MaxTaskQueuesInVersionFailureDetails{
 				TaskQueueFamilySummary: workerdeployment.FamilySummaryForEval(before),
 			})
 			if err != nil {
