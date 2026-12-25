@@ -296,7 +296,7 @@ func globalRestore() (err error) {
 		return fmt.Errorf("restore: %w", err)
 	}
 	if os.Getenv("HISTORY_RESET") == "true" {
-		for _, kind := range []string{"reset-closed", "reset-running"} {
+		for _, kind := range []string{"reset-closed", "reset-running", "reset-scheduled"} {
 			if err := compareFailover(ctx, active, standby, kind); err != nil {
 				return fmt.Errorf("%s: %w", kind, err)
 			}
@@ -523,10 +523,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 				events := closed.GetEvents()
 				length := 3
 				switch successor {
-				case "reset-closed":
-					length = 6
-				case "reset-running":
+				case "reset-closed", "reset-scheduled":
 					length = 7
+				case "reset-running":
+					length = 8
 				}
 				if len(events) != length || events[length-1].Version != version || events[length-1].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
@@ -575,7 +575,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, succe
 				return err
 			}
 			if strings.HasPrefix(successor, "reset-") {
-				next, err := resetReplica(ctx, target, replica, request, takeover, version, successor == "reset-running")
+				next, err := resetReplica(ctx, target, replica, request, takeover, version, successor)
 				if err != nil {
 					return fmt.Errorf("reset replicated run: %w", err)
 				}

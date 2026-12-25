@@ -22,7 +22,12 @@ import (
 )
 
 // First require stream delivery, including the shared prefix, without any repair RPC.
-func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.StartWorkflowExecutionRequest, old *commonpb.WorkflowExecution, version int64, running bool) (*commonpb.WorkflowExecution, error) {
+func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.StartWorkflowExecutionRequest, old *commonpb.WorkflowExecution, version int64, kind string) (*commonpb.WorkflowExecution, error) {
+	running := kind == "reset-running"
+	fork := int64(4)
+	if kind == "reset-scheduled" {
+		fork = 3
+	}
 	local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
 	poll, cancel := context.WithTimeout(local, 45*time.Second)
 	defer cancel()
@@ -46,7 +51,7 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 		}
 	}
 	epoch := time.Now()
-	resp, err := owner.workflow.ResetWorkflowExecution(local, &wf.ResetWorkflowExecutionRequest{Namespace: req.Namespace, WorkflowExecution: old, WorkflowTaskFinishEventId: 4, RequestId: uuid.NewString(), Reason: "replication reset"})
+	resp, err := owner.workflow.ResetWorkflowExecution(local, &wf.ResetWorkflowExecutionRequest{Namespace: req.Namespace, WorkflowExecution: old, WorkflowTaskFinishEventId: fork, RequestId: uuid.NewString(), Reason: "replication reset"})
 	if err != nil {
 		return nil, fmt.Errorf("source reset: %w", err)
 	}
@@ -68,7 +73,7 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 	if len(opened.Events) != n || len(closed.Events) < 5 || closed.Events[3].GetWorkflowTaskCompletedEventAttributes() == nil || opened.Events[n-1].GetWorkflowTaskScheduledEventAttributes() == nil {
 		return nil, fmt.Errorf("unexpected source reset histories %v %v", closed, opened)
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < int(fork)-1; i++ {
 		if !proto.Equal(closed.Events[i], opened.Events[i]) {
 			return nil, fmt.Errorf("reset prefix differs at %d", i+1)
 		}
@@ -127,7 +132,7 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 				base.BranchId = branch.BranchId
 				continue
 			}
-			if branch.TreeId == "" || branch.TreeId != base.TreeId || branch.BranchId == base.BranchId || len(branch.Ancestors) != 1 || branch.Ancestors[0].BranchId != base.BranchId || branch.Ancestors[0].EndNodeId != 4 {
+			if branch.TreeId == "" || branch.TreeId != base.TreeId || branch.BranchId == base.BranchId || len(branch.Ancestors) != 1 || branch.Ancestors[0].BranchId != base.BranchId || branch.Ancestors[0].EndNodeId != fork {
 				return fmt.Errorf("wrong fork %v from %v", &branch, &base)
 			}
 			if installed != "" && installed != branch.BranchId {
@@ -143,11 +148,32 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 	if err := waitForReplicationAcks(ctx, peer.name, time.Time{}, epoch); err != nil {
 		return nil, err
 	}
-	data, err := proto.Marshal(&historypb.History{Events: opened.Events[3:]})
+	data, err := proto.Marshal(&historypb.History{Events: opened.Events[fork-1:]})
 	if err != nil {
 		return nil, err
 	}
-	replay := &historyservice.ReplicateEventsV2Request{NamespaceId: ns.NamespaceInfo.Id, WorkflowExecution: next, BaseExecutionInfo: &workflowspb.BaseExecutionInfo{RunId: old.RunId, LowestCommonAncestorEventId: 3, LowestCommonAncestorEventVersion: version}, VersionHistoryItems: []*historyspb.VersionHistoryItem{{EventId: int64(n), Version: version}}, Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: data}}
+	replay := &historyservice.ReplicateEventsV2Request{NamespaceId: ns.NamespaceInfo.Id, WorkflowExecution: next, BaseExecutionInfo: &workflowspb.BaseExecutionInfo{RunId: old.RunId, LowestCommonAncestorEventId: fork - 1, LowestCommonAncestorEventVersion: version}, VersionHistoryItems: []*historyspb.VersionHistoryItem{{EventId: int64(n), Version: version}}, Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: data}}
+	// A later task still carries the base metadata. It must extend the
+	// installed fork, and replay of the original suffix must not truncate it.
+	epoch = time.Now()
+	if _, err := owner.workflow.SignalWorkflowExecution(local, &wf.SignalWorkflowExecutionRequest{
+		Namespace: req.Namespace, WorkflowExecution: next, SignalName: "after-reset", RequestId: uuid.NewString(),
+	}); err != nil {
+		return nil, err
+	}
+	opened, err = fullLocalHistory(local, owner.workflow, req.Namespace, next)
+	if err != nil {
+		return nil, err
+	}
+	if len(opened.Events) != n+1 || opened.Events[n].GetWorkflowExecutionSignaledEventAttributes().GetSignalName() != "after-reset" {
+		return nil, fmt.Errorf("unexpected history after reset signal %v", opened)
+	}
+	if err := awaitRestore(local, "signal appended to the installed fork", check); err != nil {
+		return nil, err
+	}
+	if err := waitForReplicationAcks(ctx, peer.name, time.Time{}, epoch); err != nil {
+		return nil, err
+	}
 	for i := 0; i < 2; i++ {
 		if _, err := client.ReplicateEventsV2(local, replay); err != nil {
 			return nil, fmt.Errorf("reset replay %d: %w", i, err)
@@ -156,6 +182,6 @@ func resetReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.Star
 			return nil, err
 		}
 	}
-	fmt.Printf("verified reset running=%t %s -> %s branch %s after two duplicate deliveries\n", running, old.RunId, next.RunId, installed)
+	fmt.Printf("verified reset kind=%s %s -> %s branch %s after two duplicate deliveries\n", kind, old.RunId, next.RunId, installed)
 	return next, nil
 }
