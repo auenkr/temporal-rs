@@ -498,16 +498,27 @@ func (c *Cluster) ReplaceHeldHistory(ctx context.Context, impl, request, workflo
 	if !c.HoldSchedulerReply || !c.SchedulerReplyHeld(request, workflow, run) {
 		return errors.New("missing original held reply")
 	}
-    release:=old.logPath+".release"
-    if c.cfg.Impl["history"]==Go {
-        if err:=os.WriteFile(release,[]byte(request+" "+run),0600);err!=nil{return err}
-        parked,cancel:=context.WithTimeout(ctx,8*time.Second);defer cancel()
-        if err:=c.waitFor(parked,func(context.Context)error{
-            data,err:=os.ReadFile(old.logPath);if err!=nil{return err}
-            if !strings.Contains(string(data),"scheduler parked write "+request+" "){return errors.New("waiting for pending Go acknowledgment write")};return nil
-        });err!=nil{return err}
-        release+=".resume"
-    }
+	release := old.logPath + ".release"
+	if c.cfg.Impl["history"] == Go {
+		if err := os.WriteFile(release, []byte(request+" "+run), 0600); err != nil {
+			return err
+		}
+		parked, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		if err := c.waitFor(parked, func(context.Context) error {
+			data, err := os.ReadFile(old.logPath)
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(string(data), "scheduler parked write "+request+" ") {
+				return errors.New("waiting for pending Go acknowledgment write")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		release += ".resume"
+	}
 	if err := old.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
 		return err
 	}
@@ -549,8 +560,8 @@ func (c *Cluster) ReplaceHeldHistory(ctx context.Context, impl, request, workflo
 				continue
 			}
 			reason := strings.ToLower(line)
-			if !strings.Contains(reason,"previous range id:") || !strings.Contains(reason,"new range id:") {
-                return fmt.Errorf("unexpected stale rejection %s", line)
+			if !strings.Contains(reason, "previous range id:") || !strings.Contains(reason, "new range id:") {
+				return fmt.Errorf("unexpected stale rejection %s", line)
 			}
 			if err := verify(); err != nil {
 				return err
