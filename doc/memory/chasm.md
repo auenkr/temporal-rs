@@ -1047,3 +1047,45 @@ Coverage remains limited to one automatic SKIP action in the isolated evals
 namespace, with real process replacement and no simultaneous History owners.
 
 Default CI 51829510053 passed both jobs on bc97a0b7 with 352 scenario pass lines.
+
+### Completion before scheduler start acknowledgment
+
+At 89afb0dc, Actions scheduler_early 51841968665 passed 8/8 combinations.
+The pinned Go overlay and opt-in Rust History handler hold the original successful
+Frontend reply outside the lease. Only then does the worker complete the target.
+The harness reads the success payload and completed status with a close time,
+HasCallback set, and no RunId or StartTime in the Invoker. It checks the queued
+physical and logical task before releasing the reply. A tracked completion does
+not invalidate the pending acknowledgment. Rust now permits the matching pair
+of Completed and HasCallback on a pending one-shot SKIP action. The stored
+result and close time survive the late acknowledgment and conflicting redelivery.
+
+All 16 trials observed one target execution and the same run ID. Each pairing
+of Go and Rust owners ran four times. Ownership changed after acknowledgment,
+with 48 restart, duplicate callback and final Go read phases. Regressions passed
+in scheduler_chain 51842016830, scheduler_reverse 51842020665 and
+scheduler_predispatch 51842024252. Production starts remain disabled.
+
+Keep dropped responses separate. Earlier Go baseline 51838755731 dropped the
+original response, persisted the real completion and still had no recorded run
+at the 35 second deadline, with Attempt 2 and BackoffTime. That run did not
+capture the RPC status. See the separate scheduler_closed diagnostic for
+observations with instrumented retries.
+
+### Scheduler ownership while a start response is in flight
+
+At 4a03215f, scheduler_ownership 51847856682 passed all eight combinations.
+Each trial held a successful reply outside the scheduler lease, closed the shard
+through History, and observed a persisted range change from 2 to 3 with exactly
+one target execution and the original pending BufferedStart unchanged. The Rust
+trial also required a held reply for the same request in the replacement range.
+Releasing the barrier allowed the current owner to record the run. All 24
+completion, restart and final Go read phases retained the original result.
+
+The opt-in Rust handler now asserts storage ownership before dispatch and after
+the RPC, before reacquiring the workflow lease. The exact logical task and
+request are revalidated and the range-conditional write remains the final guard.
+This does not make an external RPC atomic with a shard change. Retries still
+need the original request ID. The rotation runs inside one History process and
+checks persisted effects. It does not require the old handler to survive shard
+shutdown, or establish behavior under simultaneous independent cluster owners.
