@@ -1174,3 +1174,35 @@ connection and idle expiry were not exercised.
 Full CI 51710583817 passed on the same commit, including the Go baseline
 and combined service swaps in job 159855742078. The dedicated Worker
 compatibility workflow on main is independent of these results.
+
+### Idle expiry and live mTLS rotation
+
+At c89f0c8a Actions 51716499651 passed all eight global_restore jobs
+with nexus_tls enabled. The runner creates two independent temporary
+CAs with distinct subjects and issues both server and client identities
+under each. Only test files under RUNNER_TEMP are switched. The live
+symlink changes via rename and refreshInterval is 500ms. Do not upload
+the certificate directories with diagnostic artifacts.
+
+In the go job 159872727155 the production Go and Rust listeners each
+accepted a fresh connection using the replacement server certificate
+and client CA while the established session remained usable. Reopening
+with the old roots failed with UnknownAuthority. With new roots, forcing
+the old client certificate still produced a remote TLS rejection.
+Forcing presentation matters because a client may otherwise silently
+omit its certificate when the server's advertised issuers change.
+
+The go job exercises HTTP/2 forwarding to active. The both job
+159872727305 exercises HTTP/1.1 to standby. Each runs first with Go
+Frontend and then Rust. The gateway trusts both client issuers and
+reports the peer address and authenticated client serial for a dedicated
+probe. Both implementations kept the connection and original serial
+after 3s, then changed peer and presented the replacement serial after
+96s idle without closing gateway connections. No production fix was
+needed for these comparisons.
+
+This brackets the configured 90s idle timeout. It does not measure
+precise socket retirement time. The forwarding gateway server CA stays
+fixed. The trust change is on the native listener and its probe client.
+The tests do not establish live replacement of outbound remote server
+trust roots, forced session revocation, or recovery from partial writes.
