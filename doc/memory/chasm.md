@@ -627,3 +627,40 @@ reconciliation, visibility updates, retry and deferred-start handling.
 Actions at 99440305 passed CHASM interop 51733896063, scheduler_invoker
 51734602460 (eight combinations, 24 persisted invoker comparisons),
 Worker components 51733896040 and CI 51733896079 (176 comparisons).
+
+## Scheduler completion callbacks
+
+CompleteNexusOperationChasm now accepts scheduler root references on the
+existing History endpoint. Keep the scheduler's run ID when relaxing
+reference consistency. Only workflow operations may fall back to another
+run after reset. A callback belongs to a buffered start by request ID.
+An unknown request (including an evicted start) succeeds without changing
+the invoker. A duplicate logs the ignored callback and preserves the
+original close time, status, action count and last result.
+
+The original start's overlap policy decides whether to track completion.
+For ALLOW_ALL a callback before the start response is ignored. A tracked
+completion can arrive first. Persist it, then allow the start response to
+fill in the run ID and start time exactly once. The CHASM overlay compares
+both cases with Go before and after the response, with a Rust tree reload
+between each step. A retained start-only run moves to recent actions
+without changing the last result. Tracked completions retain the ten
+newest by close time and rearm the generator. Failures preserve the last
+successful payload. A success clears the failure, and a zero-size success
+also clears the prior payload.
+
+The scheduler_completion scenario seeds already-attached starts on Go
+and constructs a root reference from the persisted run and archetype.
+It calls the internal History RPC, reads Invoker and LastCompletionResult
+from PostgreSQL after each delivery, restarts History and returns to Go
+for a final DescribeSchedule. It covers success, failure, cancellation,
+timeout, termination, empty success, conflicting duplicates and unknown
+request IDs. It does not dispatch outbound starts or attach callbacks to
+existing workflows. Fresh migration, backfills, pending/deferred work and
+active scheduling remain guarded. The live scenario uses paused schedules
+and does not establish visibility or pause-on-failure parity.
+
+Actions at 700a0dc1 passed scheduler_completion 51739976362 (8/8,
+including four Rust restarts and eight Go rereads), CHASM interop
+51739946897 (early callback and duplicate replay), nexus_chasm
+51741392419 (8/8) and CI 51739902751 (176/176).
