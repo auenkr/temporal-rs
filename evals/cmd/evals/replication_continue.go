@@ -28,7 +28,7 @@ func configureSuccessor(req *wf.StartWorkflowExecutionRequest, kind string) {
 	switch kind {
 	case "retry":
 		req.Input = successorInput()
-		req.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(2*time.Second), BackoffCoefficient: 2, MaximumAttempts: 2}
+		req.RetryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(2 * time.Second), BackoffCoefficient: 2, MaximumAttempts: 2}
 	case "cron", "cron-failure":
 		req.Input = successorInput()
 		req.CronSchedule = "@every 3s"
@@ -49,8 +49,8 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		return nil, fmt.Errorf("unexpected continuation task %v", task.WorkflowExecution)
 	}
 	input := successorInput()
-	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata:map[string][]byte{"encoding":[]byte("json/plain")},Data:[]byte("73")}}}
-	failure := &failurepb.Failure{Message:"retryable replication failure",FailureInfo:&failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo:&failurepb.ApplicationFailureInfo{Type:"ReplicationProbe"}}}
+	result := &commonpb.Payloads{Payloads: []*commonpb.Payload{{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte("73")}}}
+	failure := &failurepb.Failure{Message: "retryable replication failure", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "ReplicationProbe"}}}
 	closedStatus := enumspb.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW
 	cmd := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION, Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
 		ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{WorkflowType: req.WorkflowType, TaskQueue: req.TaskQueue, Input: input, WorkflowTaskTimeout: req.WorkflowTaskTimeout},
@@ -82,13 +82,15 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 	switch kind {
 	case "retry", "cron-failure":
 		ended := closed.Events[4].GetWorkflowExecutionFailedEventAttributes()
-		if !proto.Equal(ended.GetFailure(), failure) || (kind=="retry" && ended.GetRetryState()!=enumspb.RETRY_STATE_IN_PROGRESS) {
-			return nil,fmt.Errorf("unexpected failure close %v",ended)
+		if !proto.Equal(ended.GetFailure(), failure) || (kind == "retry" && ended.GetRetryState() != enumspb.RETRY_STATE_IN_PROGRESS) {
+			return nil, fmt.Errorf("unexpected failure close %v", ended)
 		}
 		id = ended.GetNewExecutionRunId()
 	case "cron":
 		ended := closed.Events[4].GetWorkflowExecutionCompletedEventAttributes()
-		if !proto.Equal(ended.GetResult(),result) { return nil,fmt.Errorf("unexpected cron close %v",ended) }
+		if !proto.Equal(ended.GetResult(), result) {
+			return nil, fmt.Errorf("unexpected cron close %v", ended)
+		}
 		id = ended.GetNewExecutionRunId()
 	}
 	if id == "" || id == old.RunId {
@@ -114,13 +116,13 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 	start := opened.Events[0].GetWorkflowExecutionStartedEventAttributes()
 	switch kind {
 	case "retry":
-		if start.GetInitiator()!=enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || start.GetAttempt()!=2 || !proto.Equal(start.GetContinuedFailure(),failure) || start.GetFirstWorkflowTaskBackoff().AsDuration()!=2*time.Second {
-			return nil,fmt.Errorf("invalid retry start %v",start)
+		if start.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY || start.GetAttempt() != 2 || !proto.Equal(start.GetContinuedFailure(), failure) || start.GetFirstWorkflowTaskBackoff().AsDuration() != 2*time.Second {
+			return nil, fmt.Errorf("invalid retry start %v", start)
 		}
-	case "cron","cron-failure":
-		if start.GetInitiator()!=enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.GetAttempt()!=1 || start.GetCronSchedule()!=req.CronSchedule || start.GetFirstWorkflowTaskBackoff().AsDuration()<=0 ||
-			(kind=="cron" && !proto.Equal(start.GetLastCompletionResult(),result)) || (kind=="cron-failure" && !proto.Equal(start.GetContinuedFailure(),failure)) {
-			return nil,fmt.Errorf("invalid cron start %v",start)
+	case "cron", "cron-failure":
+		if start.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || start.GetAttempt() != 1 || start.GetCronSchedule() != req.CronSchedule || start.GetFirstWorkflowTaskBackoff().AsDuration() <= 0 ||
+			(kind == "cron" && !proto.Equal(start.GetLastCompletionResult(), result)) || (kind == "cron-failure" && !proto.Equal(start.GetContinuedFailure(), failure)) {
+			return nil, fmt.Errorf("invalid cron start %v", start)
 		}
 	}
 	if start.GetContinuedExecutionRunId() != old.RunId || start.GetOriginalExecutionRunId() != id || start.GetFirstExecutionRunId() != old.RunId || !proto.Equal(start.GetInput(), input) {
