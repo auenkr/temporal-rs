@@ -34,3 +34,26 @@ Cold cases restarted successfully and the replacement processes 6868 and
 7414 logged worker stack overflows on threads 6872 and 7418 in
 active-receiver-after-commit.log. This is a later failure than 4082b3e0.
 Cursor position alone cannot identify the exact stack frame.
+
+## Replay repair and publication boundary
+
+All 13 Actions workflows on `6df7d39d3422955dbf68fb5a07ddb4eb71a316cb`
+passed on attempt one. Normal divergent reset 51848838476 passed all eight
+warm and cold cases after the ordinary replay frame change. CI 51848841669
+logged 352 scenario passes and eight Rust Worker replacements. Other runs
+were global restore 51849808485, stream commit 51849811803, mixed stream
+51849815041, active restart 51849818403, mixed reapply 51849821937,
+backfill 51849825131, former prefix 51849828622, History 51849831966,
+CHASM 51849835110, scanner 51849838191 and SDK 51849842242.
+
+The normal replay cases do not prove atomicity across an interruption during
+publication. M2 reported a duplicate first signal in Rust to Go and Go to Go
+in the separate cut probe 51858553110. Keep that comparison distinct from
+the stack overflow above.
+
+On descendant `5cba9a7f901d4c97c0433f6d1d4f4c7e19715d53`, normal divergent
+reset 51861002095 passed 8/8 and History compatibility 51861004804 passed.
+The isolated namespace ref prevented cancellation of M2's reset_atomic
+51860920536, which passed 6/6. The earlier 13-workflow result belongs only
+to the earlier commit. Track CI 51860905946 and persistence 51861023408
+separately for the atomic change.
