@@ -11,7 +11,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 form_urlencoded = "1"
 httpdate = "1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio","service","server-auto","client-legacy"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1","http2"] }
 percent-encoding = "2"
 prost = { workspace = true }
 prost-reflect = { version = "0.16", features = ["serde"] }

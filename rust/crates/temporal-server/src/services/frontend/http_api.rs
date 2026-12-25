@@ -1,4 +1,6 @@
 //! In-process HTTP bindings for public protobuf methods. All requests pass through the gRPC chain.
+mod https;
+use temporal_frontend::chain::ClientCertificate;
 mod nexus;
 mod payloads;
 use crate::startup::Shared;
@@ -35,6 +37,7 @@ pub(super) struct Server {
 }
 
 struct Gateway {
+    tls_pool: nexus::TlsPool,
     forwarding: reqwest::Client,
     chain: Arc<temporal_frontend::chain::Chain>,
     pool: DescriptorPool,
@@ -130,10 +133,7 @@ impl Server {
         if shared.name != ServiceName::Frontend || rpc.http_port == 0 {
             return Ok(());
         }
-        if shared.tls.frontend_server()?.is_some() {
-            tracing::warn!("HTTP listener disabled because frontend TLS is configured");
-            return Ok(());
-        }
+        let tls = shared.tls.frontend_server()?;
         let port = u16::try_from(rpc.http_port).map_err(|e| e.to_string())?;
         let address = temporal_rpc::server::listen_ip(rpc)?;
         let listener = TcpListener::bind((address, port))
@@ -141,6 +141,7 @@ impl Server {
             .map_err(|e| format!("HTTP frontend bind: {e}"))?;
         let (pool, bindings) = bindings()?;
         let gateway = Arc::new(Gateway {
+            tls_pool: Default::default(),
             forwarding: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -159,6 +160,9 @@ impl Server {
             .with_state(gateway);
         let stop = self.stop.clone();
         *self.task.lock().await = Some(tokio::spawn(async move {
+            if let Some(tls) = tls {
+                return https::serve(listener, router, tls.for_http(), stop).await;
+            }
             if let Err(error) = axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
@@ -266,6 +270,7 @@ fn parameter(
 }
 
 async fn invoke(
+    certificate: Option<ClientCertificate>,
     gateway: &Gateway,
     method: Method,
     uri: &Uri,
@@ -309,6 +314,9 @@ async fn invoke(
     let message = DynamicMessage::deserialize(descriptor, body)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
     let mut request = tonic::Request::new(message);
+    if let Some(cert) = certificate {
+        request.extensions_mut().insert(cert);
+    }
     let metadata = request.metadata_mut();
     metadata.insert(
         headers::CLIENT_NAME,
@@ -362,15 +370,18 @@ async fn invoke(
 
 async fn handle(
     State(gateway): State<Arc<Gateway>>,
+    certificate: Option<axum::Extension<ClientCertificate>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
     use tonic::Code;
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
+    let certificate = certificate.map(|c| c.0);
+    let host = uri
+        .authority()
+        .map(|a| a.as_str())
+        .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
         .unwrap_or_default();
     let result = if !keys::FRONTEND_HTTP_ALLOWED_HOSTS
         .get(&gateway.shared.dynamic_config)
@@ -378,10 +389,19 @@ async fn handle(
         .is_match(host)
     {
         Err(Status::permission_denied("Host not allowed"))
-    } else if let Some(response) = nexus::handle(&gateway, &method, &uri, &headers, &bytes).await {
+    } else if let Some(response) = nexus::handle(
+        certificate.as_ref(),
+        &gateway,
+        &method,
+        &uri,
+        &headers,
+        &bytes,
+    )
+    .await
+    {
         return response;
     } else {
-        invoke(&gateway, method, &uri, &headers, &bytes).await
+        invoke(certificate, &gateway, method, &uri, &headers, &bytes).await
     };
     let (status, json) = match result {
         Ok(json) => (StatusCode::OK, json),

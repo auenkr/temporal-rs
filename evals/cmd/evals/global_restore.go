@@ -150,7 +150,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
 	}
 	if c.gateway != nil {
-		c.env = append(c.env, "CLUSTER_HTTP_ADDRESS="+c.gateway.address)
+		c.env = append(c.env, "TEMPORAL_TLS_REFRESH_INTERVAL=500ms", "CLUSTER_HTTP_ADDRESS="+c.gateway.address)
 	}
 	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", c.httpPort))
 	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
@@ -664,6 +664,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
 				}
 				answers = append(answers, dispatches...)
+				if target.gateway != nil && ((mode == "go" && i == 2) || (mode == "both" && i == 1)) {
+					if err := rotateForwarding(ctx, previous.httpPort, name); err != nil {
+						return fmt.Errorf("rotation at version %d: %w", version, err)
+					}
+				}
 				if baseline {
 					goHTTP[version] = answers
 				} else if !slices.Equal(goHTTP[version], answers) {

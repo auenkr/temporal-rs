@@ -1104,3 +1104,109 @@ replication configurations (51690355952), joint HTTP takeover
 (51690356583) and full CI (51690240484). These changes are separate
 from the HTTP completion candidate 67bb2ad9, whose exact-head SDK
 and CI results are 51681666242 and 51681666411.
+
+### Forwarding on controlled handoffs and replication continuation
+
+Candidate f54eea8d on wip/m5-forward-handoffs merges the forwarding work
+with cd1b3d89. M6's combined base contains Worker drainage d4ba712e,
+controlled handoffs 02e681b4 and linked replication d0c0ead5. It excludes
+the later provisioning controller and retry/cron branches.
+
+Actions 51703098277 passed all 15 global_restore configurations. Eight
+swap Frontend and compare HTTP dispatch in both directions. The other
+seven exercise two History fork and five continuation topologies without
+a Frontend swap. Keep the reverse receiver's open-run setup after the
+first promotion. Skipping that iteration would bypass successor replay.
+Actions 51703098385 passed the eight Frontend swaps with nexus_tls=true,
+including mutual authentication, HTTP/2, HTTP/1.1 and rejection of the
+wrong server identity. The standalone delivery paths use separate
+fixtures. Forwarded workflow callbacks still require Go History to
+schedule the original operations.
+
+Test invalid certificates before the first valid dispatch to a peer.
+In 51702135704 closing an existing pooled Go HTTP/2 connection returned
+500 without a fresh handshake. Require an actual wrong certificate to
+be presented and zero HTTP requests to reach that peer during rejection.
+A separate receiver job on that first attempt stopped on a canceled
+workflow poll. The new 15 and 8 case runs passed without reruns or
+relaxed status checks. Official SDK 51703098258 matched the duplicate
+run ID, NotFound, query 3, result 7 and replay using unchanged endpoints.
+
+At f54eea8d, Worker compatibility 51703098270 passed the controller
+takeover, live schedule handoff and payload comparisons. CI 51703098186
+passed with 176 successful scenario runs in job 159832060215 including
+the Go baseline. The general service matrix uses Go Worker. The dedicated
+Worker checks exercise the Rust SDK paths. These results cover outbound
+TLS using test gateways, not a local HTTPS listener or connection pooling.
+
+### Native HTTPS and pooled Nexus forwarding
+
+The Frontend HTTP port serves TLS when frontend server credentials are
+configured. The gRPC and HTTP listeners share certificate resolvers and
+per-host client authentication policies. HTTP advertises h2 and HTTP/1.1
+on its own cloned configs. A verified peer certificate travels through
+request extensions for protobuf routes and directly into Nexus admission.
+Plaintext still uses the existing Axum listener when TLS is absent.
+
+Forwarding pools are keyed by owner and replaced when the advertised
+HTTP authority changes. The verification name controls SNI only. Keep
+the cluster metadata destination and preserve the remote trust roots
+and client certificate resolver. Idle connections expire after 90s.
+A live connection keeps its original handshake identity until closed.
+
+Dispatch namespace-smoke with global_restore and nexus_tls. The go matrix
+entry also launches the production Frontends sequentially on the same
+database and port after the plaintext swap. The gateway probes count
+distinct TCP peers separately for each implementation and direction.
+
+Actions 51710605947 passed all eight TLS jobs on 10fea72a. In job
+159853652642 both production listeners returned the same temporal-system
+namespace ID and reused connections over HTTP/1.1 and HTTP/2. Both clients
+rejected a wrong server name. Both listeners required a client certificate
+and rejected a trusted certificate restricted to server authentication.
+For that last case Go sent the TLS alert "bad certificate" and rustls sent
+"unsupported certificate". The probe requires a TLS rejection and records
+the alert. Protocol versions were observed in the native logs. The remote
+gateways additionally enforce the negotiated protocol and one connection
+per ten dispatches in each direction. Rotation during an established
+connection and idle expiry were not exercised.
+
+Full CI 51710583817 passed on the same commit, including the Go baseline
+and combined service swaps in job 159855742078. The dedicated Worker
+compatibility workflow on main is independent of these results.
+
+### Idle expiry and live mTLS rotation
+
+At c89f0c8a Actions 51716499651 passed all eight global_restore jobs
+with nexus_tls enabled. The runner creates two independent temporary
+CAs with distinct subjects and issues both server and client identities
+under each. Only test files under RUNNER_TEMP are switched. The live
+symlink changes via rename and refreshInterval is 500ms. Do not upload
+the certificate directories with diagnostic artifacts.
+
+In the go job 159872727155 the production Go and Rust listeners each
+accepted a fresh connection using the replacement server certificate
+and client CA while the established session remained usable. Reopening
+with the old roots failed with UnknownAuthority. With new roots, forcing
+the old client certificate still produced a remote TLS rejection.
+Forcing presentation matters because a client may otherwise silently
+omit its certificate when the server's advertised issuers change.
+
+The go job exercises HTTP/2 forwarding to active. The both job
+159872727305 exercises HTTP/1.1 to standby. Each runs first with Go
+Frontend and then Rust. The gateway trusts both client issuers and
+reports the peer address and authenticated client serial for a dedicated
+probe. Both implementations kept the connection and original serial
+after 3s, then changed peer and presented the replacement serial after
+96s idle without closing gateway connections. No production fix was
+needed for these comparisons.
+
+This brackets the configured 90s idle timeout. It does not measure
+precise socket retirement time. The forwarding gateway server CA stays
+fixed. The trust change is on the native listener and its probe client.
+The tests do not establish live replacement of outbound remote server
+trust roots, forced session revocation, or recovery from partial writes.
+
+Full CI 51716451356 passed at c89f0c8a, including the Go comparison
+matrix in job 159878039011. This follow-up stays separate from the
+Worker recovery integration.

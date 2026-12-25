@@ -162,15 +162,31 @@ jobs:
           umask 077
           mkdir "$RUNNER_TEMP/nexus-tls"
           cd "$RUNNER_TEMP/nexus-tls"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=TestCA -keyout ca.key -out ca.pem
-          for role in server client wrong; do
-            usage=serverAuth
-            if [[ "$role" == client ]]; then usage=clientAuth; fi
-            openssl req -newkey rsa:2048 -nodes -subj "/CN=$role.nexus.test" -keyout "$role.key" -out "$role.csr"
-            printf 'subjectAltName=DNS:%s.nexus.test\nextendedKeyUsage=%s\n' "$role" "$usage" > extensions
-            openssl x509 -req -days 1 -in "$role.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -extfile extensions -out "$role.pem"
+          base=$PWD
+          for generation in initial replacement; do
+            mkdir "$base/$generation"
+            cd "$base/$generation"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=TestCA-$generation" -keyout ca.key -out ca.pem
+            for role in server client wrong; do
+              usage=serverAuth
+              if [[ "$role" == client ]]; then usage=clientAuth; fi
+              openssl req -newkey rsa:2048 -nodes -subj "/CN=$role.nexus.test" -keyout "$role.key" -out "$role.csr"
+              printf 'subjectAltName=DNS:%s.nexus.test\nextendedKeyUsage=%s\n' "$role" "$usage" > extensions
+              openssl x509 -req -days 1 -in "$role.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -extfile extensions -out "$role.pem"
+            done
           done
-          echo "NEXUS_TLS_DIR=$PWD" >> "$GITHUB_ENV"
+          cd "$base"
+          ln -s initial live
+          echo "NEXUS_TLS_DIR=$base/initial" >> "$GITHUB_ENV"
+      - name: Compare native Frontend HTTPS listeners on the namespace database
+        if: inputs.global_restore && inputs.nexus_tls && matrix.peers == 'go'
+        working-directory: evals
+        env:
+          DBNAME: temporal_namespace
+          VISIBILITY_DBNAME: temporal_visibility_namespace
+          NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
+          NATIVE_HTTPS: "true"
+        run: ../bin/evals namespace-smoke
       - name: Compare global namespace restore through Go and Rust frontends
         if: inputs.global_restore
         working-directory: evals

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -23,6 +24,7 @@ type nexusTLSGateway struct {
 	*httptest.Server
 	settings, address string
 	calls             atomic.Int64
+	connections       sync.Map
 	wrongName         atomic.Bool
 	rejections        atomic.Int64
 }
@@ -44,6 +46,13 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("bad Nexus test CA")
 	}
+	other, err := os.ReadFile(filepath.Join(dir, "..", "replacement", "ca.pem"))
+	if err != nil {
+		return nil, err
+	}
+	if !roots.AppendCertsFromPEM(other) {
+		return nil, fmt.Errorf("bad replacement CA")
+	}
 	g := &nexusTLSGateway{}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)})
 	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +64,12 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
 			http.Error(w, "unexpected gateway identity", http.StatusForbidden)
 			return
 		}
+		if strings.HasSuffix(r.URL.Path, "/nexus-services/svc/rotation") {
+			fmt.Fprintf(w, "%s %x", r.RemoteAddr, r.TLS.PeerCertificates[0].SerialNumber)
+			return
+		}
 		if strings.Contains(r.URL.Path, "/nexus-services/") {
+			g.connections.Store(r.RemoteAddr, true)
 			g.calls.Add(1)
 		}
 		proxy.ServeHTTP(w, r)
@@ -79,10 +93,10 @@ func startNexusTLS(dir string, port int) (*nexusTLSGateway, error) {
                     rootCaFiles: ["%[1]s/ca.pem"]
                 server:
                     requireClientAuth: true
-                    certFile: "%[1]s/client.pem"
-                    keyFile: "%[1]s/client.key"
+                    certFile: "%[2]s/client.pem"
+                    keyFile: "%[2]s/client.key"
                     clientCaFiles: ["%[1]s/ca.pem"]
-`, dir)
+`, dir, filepath.Join(dir, "..", "live"))
 	return g, nil
 }
 
@@ -120,7 +134,13 @@ func checkNexusTLS(impl string, clusters ...*restoreCluster) error {
 		if n := c.gateway.calls.Load(); n != 10 {
 			return fmt.Errorf("%s forwarded %d authenticated requests to %s, want 10", impl, n, c.name)
 		}
-		fmt.Printf("%s forwarded 10 dispatches to %s with mutual TLS\n", impl, c.name)
+		count := 0
+		c.gateway.connections.Range(func(_, _ any) bool { count++; return true })
+		c.gateway.connections.Clear()
+		if count != 1 {
+			return fmt.Errorf("%s used %d connections for 10 dispatches to %s", impl, count, c.name)
+		}
+		fmt.Printf("%s forwarded 10 dispatches to %s over one mutual TLS connection\n", impl, c.name)
 	}
 	return nil
 }
