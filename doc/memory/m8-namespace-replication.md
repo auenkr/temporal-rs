@@ -9,14 +9,22 @@ Rolling handoff. Codex M5 inherits this work if M8 stops.
 
 | Part | State |
 | --- | --- |
-| Go behaviour and Rust interfaces read | done |
-| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | written, not compiled yet |
-| Consumer, `temporal-worker/src/replicator.rs` | written, not compiled yet |
-| Opt-in wiring, `temporal-server/src/services/worker.rs` | written, not compiled yet |
-| Admin `MergeDLQMessages`, Namespace type | written, not compiled yet |
-| Go/Rust comparison and live two-cluster eval | not started |
+| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | compiles; 10 of 11 tests passed in 51706875827, the DLQ test and code changed since |
+| Consumer, `temporal-worker/src/replicator.rs` | compiles; tests not reached yet |
+| Opt-in wiring, `temporal-server/src/services/worker.rs` | compiles; not run yet |
+| Admin `MergeDLQMessages`, Namespace type | compiles; not run yet |
+| Live two-cluster eval, `evals/cmd/evals/namespace_replication.go` | written; no passing run yet |
 
-No Actions runs yet.
+Actions runs:
+
+- 51706875827 (CI): build passed, clippy and one DLQ test failed. Both causes are fixed in the next commit.
+- 51706876747 (live eval): the harness stopped a Go process before it handled signals; no worker was compared.
+- 51707644739 (CI) and 51707645576 (live eval) on `a9cffc90`: started, result not recorded yet.
+
+The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
+stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
+failover to versions 2 and 11, and compares the records with those of the first stage. At the end a Go and a Rust
+frontend merge the DLQ. Pushes to the listed paths start `namespace-replication.yml` on this branch.
 
 ## Boundaries
 
@@ -40,7 +48,7 @@ No Actions runs yet.
 - The owner of a source cluster is looked up in the Worker ring by the cluster's name.
 - A task of unknown type cannot enter the DLQ and blocks the batch.
 
-## Planned deviations
+## Deviations
 
 - Wide events (`system.emitNamespaceLifecycleEvents`, `system.taskQueueUserDataReplicationEvents`, both off by
   default) are not emitted; a warning is logged if one is enabled.
@@ -56,7 +64,7 @@ No Actions runs yet.
 
 ## Next steps
 
-1. Executor and DLQ merge with SQLite tests.
-2. Consumer with cluster changes and cleanup.
-3. Server wiring behind an explicit environment variable; default Worker startup stays rejected.
-4. `evals/cmd/evals/namespace_replication.go` and `.github/workflows/namespace-replication.yml`.
+1. Get both runs green and record them here.
+2. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
+   the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
+3. Wide events, operator repair and the CHASM transport.
