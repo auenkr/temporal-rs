@@ -634,3 +634,33 @@ not cover a worker restart during expiry. Production settings are unchanged.
 
 Full CI 51829453163 passed on 86c7997b, including all eight isolated
 Worker comparisons and the unconfigured production Worker rejection.
+
+### Official SDK workflow cancellation with cleanup
+
+Commit 71e4704d combines b823593b and bb33a306 and adds `cancellation`
+to `application_worker`. The Go control reuses the pinned cancelWorkflow
+and its existing assertions. Wait for the hour-long timer to start before
+canceling the specific run. Both workers cancel the timer and run the
+`echo` cleanup activity outside the canceled scope. Rust uses a fresh
+workflow cancellation token for cleanup, checks the returned payload,
+then returns `WorkflowTermination::cancelled()`. Go requires a typed
+`temporal.CanceledError` and Rust requires `WorkflowGetResultError::Cancelled`.
+
+Both drivers verify 17 contiguous event IDs and the exact event order.
+The initial workflow task starts the timer. The cancel request causes a
+second workflow task, timer cancellation and a single completed activity.
+The third workflow task closes the execution as canceled. A fired timer,
+missing cleanup, additional workflow task or normal completion fails this
+check. The five-event execution timeout remains a separate case.
+
+Actions 51837492536 passed 1,120 samples on 16 combinations at ten
+iterations of seven scenarios. The 160 cancellations took 90.49–118.56 ms
+including the timer readiness check. All 160 timeouts passed. Artifacts
+also recorded 1,440 workflow starts and 800 activity starts. The all-Go
+baseline, Go application on Rust services and Go driver with Rust poller
+each passed another ten cancellations and ten timeouts. These checks cover
+cancellation after timer creation. They exclude pre-start cancellation,
+concurrent retries and worker replacement during cleanup.
+
+Full CI 51837427074 passed on 71e4704d including production rejection
+and isolated Rust Worker comparisons against all eight Go Worker controls.
