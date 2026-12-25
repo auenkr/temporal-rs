@@ -637,3 +637,40 @@ in-flight SQL transaction or multi-partition propagation. Matching run
 51848473457 passed the Rust tests, pinned reference and PostgreSQL, MySQL
 and SQLite backlog comparisons. Scanner behavior is unchanged.
 Full CI 51848366454 also passed on 65e1f053, including the service swaps and isolated Worker controls.
+
+## Matching loss inside an assignment transaction
+
+`wip/m4-rule-crash` combines 6df7d39d and ad92400a. Run Evals with
+`scenario=build_crash` and `iterations=5`. Code 9a3fda77 keeps the
+regular `build_handoff` graceful and uses the same concurrent writers,
+v1 compatibility sets and v2 assignment queues. No production hook is
+needed. Both Go and Rust issue the user-data update inside an explicit
+transaction before updating the reverse index.
+
+The crash comparison requires GitHub Actions, the fixture queue prefix,
+loopback PostgreSQL on 5432 as temporal and the exact temporal_baseline
+or temporal_rust_matching database. An AFTER UPDATE row trigger matches
+only that queue and a one-step version increment. A separate psql session
+holds advisory lock (4198,771). Require one granted lock, start the
+replacement using the winner's token, then require a waiting transaction
+on the same key and an outstanding RPC. Kill and reap only Matching,
+cancel the client request to prevent transparent retries, release the
+holder and remove the trigger and function. The DDL waits for the writer
+transaction to finish. Check the version, encoding, full data bytes and
+sorted build mappings against the snapshot taken before this write.
+The RPC error only establishes lack of acknowledgement. The SQL snapshot
+and the replacement owner's rule and token establish rollback.
+
+Actions 51856514725 job 160321339497 verified 30 SIGKILL rollbacks at
+version 2. Five iterations per side covered 15 Go controls and five each
+of Rust→Rust, Rust→Go and Go→Rust. The older seed token still failed.
+The interrupted update's token worked once, advanced SQL to version 3
+and then failed on replay. New tasks reached the retry target while the
+persisted workflow stayed assigned to the original winner. Both possible
+winners occurred. This covers PostgreSQL before commit, leaving commit
+acknowledgement loss and other SQL backends untested. No runtime change
+was needed and scanner defaults are unchanged.
+
+Also green on 9a3fda77 were graceful build_handoff 51858243750 (three
+iterations per side), Matching 51856517679 (6/6) and full CI 51856201345,
+including all 16 SDK combinations and eight isolated Worker comparisons.
