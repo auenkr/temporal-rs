@@ -28,7 +28,6 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -46,6 +45,7 @@ import (
 	"go.temporal.io/server/service/worker/scanner"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
