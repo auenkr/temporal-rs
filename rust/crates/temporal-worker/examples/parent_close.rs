@@ -45,21 +45,41 @@ async fn main() -> anyhow::Result<()> {
     let mut registry = Registry::new();
     parent_close::register_workflow(&mut registry);
     let mode = env::var("PARENT_CLOSE_MODE")?;
-    if mode=="remote" {
+    if mode == "remote" {
         // A loopback fixture returns real NamespaceNotActive gRPC details and injects
         // remote Frontend failures. Keep the production client and timeout propagation.
-        let port=env::var("PARENT_CLOSE_PORT")?.parse::<u16>()?;
-        let address=format!("127.0.0.1:{port}");
-        let history=HistoryServiceClient::connect(format!("http://{address}")).await?;
-        let connection=Connection::new(Target::Host(address),Options::default()).map_err(anyhow::Error::msg)?;
-        let frontend=Arc::new(temporal_client::DirectClient::new(connection,temporal_client::Timeouts::FRONTEND));
-        let remote=parent_close::Forwarding::new("west".into(),temporal_dynamicconfig::Collection::noop(),move |cluster|{
-            if cluster!="east" {return Err(temporal_common::error::ServiceError::invalid_argument("unknown remote cluster"));}
-            Ok(frontend.clone())
-        });
-        parent_close::register_activity_with_forwarding(&mut registry,Arc::new(LiveHistory(history)),Handler::noop(),remote);
+        let port = env::var("PARENT_CLOSE_PORT")?.parse::<u16>()?;
+        let address = format!("127.0.0.1:{port}");
+        let history = HistoryServiceClient::connect(format!("http://{address}")).await?;
+        let connection = Connection::new(Target::Host(address), Options::default())
+            .map_err(anyhow::Error::msg)?;
+        let frontend = Arc::new(temporal_client::DirectClient::new(
+            connection,
+            temporal_client::Timeouts::FRONTEND,
+        ));
+        let remote = parent_close::Forwarding::new(
+            "west".into(),
+            temporal_dynamicconfig::Collection::noop(),
+            move |cluster| {
+                if cluster != "east" {
+                    return Err(temporal_common::error::ServiceError::invalid_argument(
+                        "unknown remote cluster",
+                    ));
+                }
+                Ok(frontend.clone())
+            },
+        );
+        parent_close::register_activity_with_forwarding(
+            &mut registry,
+            Arc::new(LiveHistory(history)),
+            Handler::noop(),
+            remote,
+        );
     }
-    anyhow::ensure!(matches!(mode.as_str(), "workflow" | "full" | "remote"), "invalid mode");
+    anyhow::ensure!(
+        matches!(mode.as_str(), "workflow" | "full" | "remote"),
+        "invalid mode"
+    );
     if mode == "full" {
         let history = HistoryServiceClient::connect("http://127.0.0.1:7234").await?;
         parent_close::register_activity(
