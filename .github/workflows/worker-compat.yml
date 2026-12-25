@@ -54,6 +54,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
+      PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -67,7 +68,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -84,6 +85,18 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Hand off live parent-close batches between Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/parent_close_test.go" "$PWD/worker/testdata/parent_close_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/parentclosepolicy/eval_parent_close.go" "$PWD/worker/testdata/parent_close.go" > "$RUNNER_TEMP/parent-close.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/parent-close.json" -v -count=1 -run '^TestParentCloseHandoff$' ./cmd/evals | tee "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/go-to-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:
