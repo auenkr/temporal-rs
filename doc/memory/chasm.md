@@ -982,3 +982,35 @@ Each retained exactly one target execution and the original payload after
 conflicting duplicates. Default CI 51808161609 on 16e62f03 passed both jobs
 with 352 scenario pass lines. Later changes affect the focused Go harness
 and documentation only.
+
+### Reverse scheduler handoff from a pending Go transfer
+
+`worker/m1-scheduler-reverse` adds `scheduler_reverse` to Actions. The Go
+server is built with an eval-only overlay of invoker_tasks.go. It returns
+Unavailable after a real successful start and before UpdateComponent can
+record the result. The overlay is only active for an explicitly faulted
+History process. No scheduler state, task or workflow is inserted by SQL.
+The harness pauses the one-action schedule and decodes transfer_tasks and
+the persisted Invoker metadata, matching the scheduler run, execute type,
+component creation transition, task transition and offset. A physical row
+alone may simply be waiting for queue checkpoint cleanup.
+
+The opt-in Rust transfer handler accepts a destination-free scheduler.execute
+on the Invoker of an isolated chain-reverse schedule. It checks a single
+five-second SKIP action, the remaining action count, the paused root and
+Go's backoff eligibility against Invoker.LastProcessedTime. It reuses the
+SDK dispatch and lease revalidation from the outbound trial. Go controls
+repeat the same fault on a fresh Go process. Rust candidates lose another
+reply under Rust, restart, and must record the same run before the isolated
+workflow worker starts. Compare one target execution, successful callback,
+original payload, restart and final Go describe after conflicting duplicates.
+
+This covers a start already accepted by Frontend. It does not establish
+pre-dispatch failover, concurrent execution, generic schedule policies,
+workflow failure or early callback reconciliation. Production remains off.
+
+Reverse run 51817566622 at 356a6742 passed all eight combinations. Logs
+showed 16 matching physical and logical pending transfers, 16 dropped
+reply checks, four Rust recoveries, four Go controls and 24 successful
+closure, restart and final Go handoff checks. Two Go controls finished at
+Attempt 2. All Rust recoveries in this run finished at Attempt 1.
