@@ -34,6 +34,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	reverse               *gapRelay
 	gateway               *nexusTLSGateway
 	relayAddress          string
 	name, address, config string
@@ -264,6 +265,22 @@ func globalRestore() (err error) {
 	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
+	}
+	if os.Getenv("GAP_ORDER") != "" {
+		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
+		address, stop, err := standby.reverse.listen()
+		if err != nil {
+			return err
+		}
+		defer stop()
+		standby.address = address
+		defer func() {
+			for _, check := range standby.reverse.checks {
+				if e := check(); e != nil {
+					err = errors.Join(err, e)
+				}
+			}
+		}()
 	}
 	for _, pair := range [][2]*restoreCluster{{active, standby}, {standby, active}} {
 		_, err := pair[0].operator.AddOrUpdateRemoteCluster(ctx, &op.AddOrUpdateRemoteClusterRequest{
@@ -594,6 +611,10 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			if err := checkFailoverRouting(ctx, name, previous, target, version, fork); err != nil {
 				return fmt.Errorf("routing at version %d: %w", version, err)
 			}
+			if i == 2 && standby.reverse != nil && successor == "retry" {
+				fmt.Println("reverse release after retry failback v11")
+				close(standby.reverse.release)
+			}
 			if fork != nil && i == 1 {
 				if err := fork.terminate(ctx, name, takeover); err != nil {
 					return err
@@ -616,6 +637,48 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 					return err
 				}
 				events := closed.GetEvents()
+				if standby.reverse != nil {
+					run := proto.Clone(takeover).(*commonpb.WorkflowExecution)
+					check := func() error {
+						readCtx, cancel := context.WithTimeout(local, 5*time.Second)
+						defer cancel()
+						source, err := fullLocalHistory(readCtx, target.workflow, name, run)
+						if err != nil {
+							return err
+						}
+						if !proto.Equal(source, closed) {
+							return fmt.Errorf("source history changed for %s", run.RunId)
+						}
+						shard, err := adminservice.NewAdminServiceClient(target.conn).GetShard(readCtx, &adminservice.GetShardRequest{ShardId: 1})
+						if err != nil {
+							return err
+						}
+						reader := shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1]
+						if len(reader.GetScopes()) == 0 {
+							return fmt.Errorf("no persisted replication reader on shard 1")
+						}
+						cursor := reader.Scopes[0].GetRange().GetInclusiveMin().GetTaskId()
+						fmt.Printf("reverse persisted shard=1 exclusive=%d run=%s source=%d intact=true\n", cursor, run.RunId, len(source.Events))
+						got, err := fullLocalHistory(readCtx, previous.workflow, name, run)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse history %s run=%s events=%d want=%d equal=%v\n", name, run.RunId, len(got.Events), len(closed.Events), proto.Equal(got, closed))
+						if !proto.Equal(got, closed) {
+							return fmt.Errorf("reverse history missing for %s", run.RunId)
+						}
+						return nil
+					}
+					standby.reverse.checks = append(standby.reverse.checks, check)
+					if os.Getenv("GAP_ORDER") == "catchup" {
+						if err := waitForReplicationAcks(ctx, previous.name, time.Time{}, time.Time{}); err != nil {
+							return err
+						}
+						if err := awaitRestore(ctx, "exact reverse history before failback", func(context.Context) error { return check() }); err != nil {
+							return err
+						}
+					}
+				}
 				length := 3
 				switch successor {
 				case "reset-closed", "reset-scheduled", "reset-gap":
@@ -683,6 +746,18 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			}
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
+			}
+			if standby.reverse != nil {
+				desc, err := target.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
+				if err != nil {
+					return err
+				}
+				prefix := "gap-"
+				if successor == "reset-gap" {
+					prefix = "reset-gap-"
+				}
+				request.WorkflowId = shardOnePrefixed(desc.NamespaceInfo.Id, prefix)
+				fmt.Printf("reverse case=%s order=%s namespace=%s workflow=%s shard=1\n", successor, os.Getenv("GAP_ORDER"), desc.NamespaceInfo.Id, request.WorkflowId)
 			}
 			if err := awaitRestore(ctx, "start open run on original owner", func(ctx context.Context) error {
 				started, err := target.workflow.StartWorkflowExecution(ctx, request)
