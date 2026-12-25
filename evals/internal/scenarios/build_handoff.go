@@ -112,8 +112,10 @@ func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
 	}
 	var version int64
 	if crash {
-		version,err=race.crashUpdate(ctx,e,next)
-		if err!=nil{return err}
+		version, err = race.crashUpdate(ctx, e, next)
+		if err != nil {
+			return err
+		}
 	} else if err := e.Cluster.SwapMatching(ctx, next); err != nil {
 		return err
 	}
@@ -140,7 +142,9 @@ func buildTakeover(ctx context.Context, e *Env, next string, crash bool) error {
 		return err
 	}
 	if crash {
-		if err:=race.checkRetry(ctx,e,version); err!=nil{return err}
+		if err := race.checkRetry(ctx, e, version); err != nil {
+			return err
+		}
 	}
 	updated, err := start(race.queue)
 	if err != nil {

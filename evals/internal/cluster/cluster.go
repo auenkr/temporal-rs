@@ -433,11 +433,11 @@ func (c *Cluster) SwapMatching(ctx context.Context, impl string) error {
 	if err := c.StopService("matching"); err != nil {
 		return err
 	}
-	return c.StartMatchingReplacement(ctx,impl,previous)
+	return c.StartMatchingReplacement(ctx, impl, previous)
 }
 
 // StartMatchingReplacement checks the executable after a graceful stop or a crash.
-func (c *Cluster) StartMatchingReplacement(ctx context.Context,impl string,previous int) error {
+func (c *Cluster) StartMatchingReplacement(ctx context.Context, impl string, previous int) error {
 	c.cfg.Impl["matching"] = impl
 	if err := c.StartService(ctx, "matching"); err != nil {
 		return err

@@ -18,7 +18,7 @@ import (
 type assignmentRace struct {
 	queue, winner, loser string
 	stale                []byte
-	retryToken []byte
+	retryToken           []byte
 	committed            *wf.UpdateWorkerVersioningRulesResponse
 }
 
