@@ -28,9 +28,11 @@ Actions runs:
 - On `t3/claude-m8-dlq-id-reuse`: 51714777322 (CI) on `2de54cde` and 51717437281 (Persistence) on `79fdc1ca` passed.
   51713978462 (Persistence) failed because the test harness could not decode the answer of a Rust merge.
 - This branch with that one merged: live eval 51720600082 on `7ca9e4c4` passed, with the guarded delete. CI 51720956884
-  on `0e1211cb` (the same code, formatted): running.
+  on `0e1211cb` (the same code, formatted) passed, the check job and all evals.
 - 51721021958 (Persistence) on `0e1211cb` failed in the new test of identical content on all three databases. The test
   was wrong: it expected Go and Rust to write the same bytes for a task. The other DLQ tests passed.
+- 51724059928 (Persistence) on `56621dac`, which corrects that test and changes no other code: passed on PostgreSQL,
+  MySQL and SQLite, each with the 132 outcomes and all 40 cases of an interrupted Rust merge.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -140,8 +142,9 @@ row, of the skipped ones). `lost` means deleted without being applied. The write
 
 Limits of the evidence:
 
-- In run 51717437281, interrupted Rust merges repeated the steps of `merge_dlq`. Since the merge into this branch, the
-  test interrupts the real one in the Rust process, after it reads or before it deletes. Rust purges use Go's handler on the Rust queue, not the Rust admin service.
+- `TestRustNamespaceDLQInterruptedMerge` interrupts the real `merge_dlq` in the Rust process, after it reads or before
+  it deletes. The scenarios of the table repeat its steps instead.
+- Rust purges use Go's handler on the Rust queue, not the Rust admin service.
 - A test with real races lost nothing with Rust merges only (`current`), or with Go and Rust merges (`high-water`). It
   is weak for Rust: most Rust mergers finished one merge while the writers ran. It skips SQLite.
 - Cassandra was not looked at.
@@ -171,7 +174,7 @@ Risks that remain by decision:
 
 ## Next steps
 
-1. Check the runs of the merged branch, see "Actions runs".
+1. Nothing is running. Main is held; merging this branch is up to the coordinator.
 2. Coordinator's decision: keep the defaults, the guarded delete and a listing that is only a library function. No
    schema, endpoint or purge changes. The risks that remain are listed in "ID reuse investigation".
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
