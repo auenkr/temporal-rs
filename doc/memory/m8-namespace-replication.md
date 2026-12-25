@@ -180,3 +180,27 @@ Risks that remain by decision:
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 4. Wide events, operator repair and the CHASM transport.
+
+## M5 integration with History reset suppression
+
+The clean merge 05937457581575b2f3cb2580a60209918f8f5e10 has parents
+2ec0b9dc and 91e5e2b0. It preserves the namespace merge guard and
+library-only listing, without changing the schema, purge or API.
+Run namespace-replication.yml without inputs to build and lint the
+worker-batch feature. The fixture enables the consumer independently
+with TEMPORAL_WORKER_NAMESPACE_REPLICATION=true. The History controls
+retain Go namespace Workers. These two comparisons exercise different
+handoffs and do not demonstrate a simultaneous swap of both consumers.
+
+Actions 51748470004 passed the PostgreSQL two-cluster Go to Rust to Go
+handoff and DLQ checks. At ack 1, only ID 2 of rows 0, 1, 2 was visible.
+After the fixture reset the ack to -1, Rust merged all three. An empty
+Rust merge left -1 unchanged. An empty Go merge set 0 and hid the next
+row. Both unbounded purges set the maximum signed 64-bit ack and hid
+the refill. The ID reuse risks above still apply. Persistence 51748469327
+passed the MySQL, PostgreSQL and SQLite suites.
+
+Full CI 51748469344 passed. Global restore 51748469319 passed all 28
+jobs, including the five reset controls and the merged and gap cases.
+The existing split modes, transition-history settings and backfill-only
+relay remain unchanged. These runs used the exact merge above.
