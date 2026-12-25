@@ -1131,3 +1131,10 @@ A separate receiver job on that first attempt stopped on a canceled
 workflow poll. The new 15 and 8 case runs passed without reruns or
 relaxed status checks. Official SDK 51703098258 matched the duplicate
 run ID, NotFound, query 3, result 7 and replay using unchanged endpoints.
+
+At f54eea8d, Worker compatibility 51703098270 passed the controller
+takeover, live schedule handoff and payload comparisons. CI 51703098186
+passed with 176 successful scenario runs in job 159832060215 including
+the Go baseline. The general service matrix uses Go Worker. The dedicated
+Worker checks exercise the Rust SDK paths. These results cover outbound
+TLS using test gateways, not a local HTTPS listener or connection pooling.
