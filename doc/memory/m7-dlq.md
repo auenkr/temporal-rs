@@ -63,6 +63,11 @@ Two branches. CI does not start by itself on either: use `gh workflow run lock.y
   working merge vary the target cluster instead.
 - The ID of a job names its queue. Starting another job on it returns the token of the one that runs,
   without an error, whatever that one does.
+- `ServiceErrorInterceptor` in Go turns codec errors into `DataLoss` at the edge of every service. Rust does
+  it in `From<PersistenceError> for ServiceError`. An unknown encoding stays `Unknown`. The history queues
+  must see the original error, whose type sends the task to the DLQ at once (`queues/error.rs`).
+- History refuses tasks of a workflow on another shard, so seed queues with the shard of the workflow ID.
+- The Go SDK sends zero timeouts and an empty header, and the started event keeps them.
 - `queue_messages` keeps the last message for its ID, so IDs are not used twice after a queue was emptied.
 - Go enqueues the shards of a batch in the random order of a map, Rust in the order of their numbers.
   Compare calls sorted, and inject errors into `AddTasks` only when a batch has one shard.
