@@ -1437,3 +1437,35 @@ current run's inherited start and base metadata both identify the delayed
 run. Never walk through a reset as a continuation bridge. For continuations
 the returned child ID remains mandatory on close. Keep delayedAncestry in
 the four gap jobs alongside both independent raw resend observations.
+
+### Passive suppression of an open incumbent during reset replication
+
+Go NDC WorkflowImpl.SuppressBy uses the incumbent's last write cluster.
+For remote writes the losing run becomes Zombie with Running status, without
+a termination event. Local writes require active termination. The experimental
+suppression branch implements only the remote path. Recheck the strict task
+clock ordering, failover version, remote ownership, chain ID, buffered events
+and transition history under the incumbent lease. The existing passive
+two-run write atomically updates the incumbent and installs the incoming
+snapshot under the current-row and record version checks. It does not append
+a continuation link or change the old history.
+
+Actions 51740143142 on 2173c373 passed 28/28. The all-Go job 159948909552
+and Rust receiver job 159948909337 both checked the explicit old run's
+Zombie state, Running status, next event ID and exact history. One trial
+delivers a newer sibling while its predecessor reset is open, then replays
+the winning and losing siblings. Another forks an open base, delivers the
+original close late and repeats it. Empty-run lookup must keep returning
+the winner. These are direct History RPC comparisons on rekeyed source
+events, separate from the stream gap checks.
+
+Keep the local termination path, buffered or state-based incumbents,
+cross-version suppression and advancing a suppressed sibling guarded.
+A delayed close on the direct original base uses the independently verified
+reset ancestry path. This experiment is separate from controller integration
+7624b6ac, which retains the earlier rejection of an open incumbent.
+
+Suppression CI 51740016367 passed all 154 Go/Rust comparisons and History
+51740146314 passed. The separate controller merge passed CI 51740578072
+with the same 154 comparisons, History 51740581906 and live 51740585875
+with all 28 jobs. Neither head includes the other follow-up.
