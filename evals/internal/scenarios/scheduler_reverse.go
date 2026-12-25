@@ -18,12 +18,33 @@ func SchedulerReverse(original string) Scenario {
 	return schedulerScenario(original, "scheduler_reverse")
 }
 
+func SchedulerPredispatch(original string) Scenario {
+    return schedulerScenario(original, "scheduler_predispatch")
+}
+
+type schedulerTask interface {
+    proto.Message
+    GetChasmTaskInfo() *persistencepb.ChasmTaskInfo
+    GetTaskType() enumsspb.TaskType
+    GetNamespaceId() string
+    GetWorkflowId() string
+    GetRunId() string
+    GetTaskId() int64
+}
+
 // Queue rows may outlive completed tasks. Require the matching live logical
-// task as well as the physical Go transfer, including its transition offset.
-func pendingSchedulerTransfer(ctx context.Context, ns, id string) error {
+// task as well as the physical task, including its transition offset.
+func pendingSchedulerTask(ctx context.Context, ns, id string, transfer bool) error {
 	cmd := exec.CommandContext(ctx, "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"), "-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", os.Getenv("DBNAME"), "-v", "ns="+ns, "-v", "wid="+id)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
-	cmd.Stdin = strings.NewReader(`SELECT encode(t.data,'hex'),encode(c.metadata,'hex'),encode(c.run_id,'hex') FROM transfer_tasks t JOIN chasm_node_maps c USING(shard_id) WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.chasm_path=convert_to('Invoker','UTF8') AND position(convert_to(:'wid','UTF8') IN t.data)>0;`)
+	query := `SELECT encode(t.data,'hex'),encode(c.metadata,'hex'),encode(c.run_id,'hex') FROM transfer_tasks t JOIN chasm_node_maps c USING(shard_id) WHERE c.namespace_id=uuid_send(:'ns'::uuid) AND c.workflow_id=:'wid' AND c.chasm_path=convert_to('Invoker','UTF8') AND position(convert_to(:'wid','UTF8') IN t.data)>0;`
+    destination := ""
+    if !transfer {
+        query = strings.Replace(query, "transfer_tasks", "history_immediate_tasks", 1)
+        query = strings.Replace(query, "WHERE", "WHERE t.category_id=7 AND", 1)
+        destination = "http://127.0.0.1:7233"
+    }
+    cmd.Stdin = strings.NewReader(query)
 	data, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("transfer inspection: %w %s", err, data)
@@ -33,9 +54,10 @@ func pendingSchedulerTransfer(ctx context.Context, ns, id string) error {
 		if len(fields) != 3 {
 			continue
 		}
-		var task persistencepb.TransferTaskInfo
+		var task schedulerTask = &persistencepb.TransferTaskInfo{}
+        if !transfer { task = &persistencepb.OutboundTaskInfo{} }
 		var node persistencepb.ChasmNodeMetadata
-		for n, m := range []proto.Message{&task, &node} {
+		for n, m := range []proto.Message{task, &node} {
 			raw, err := hex.DecodeString(fields[n])
 			if err != nil {
 				return err
@@ -44,16 +66,17 @@ func pendingSchedulerTransfer(ctx context.Context, ns, id string) error {
 				return err
 			}
 		}
-		info := task.GetChasmTaskInfo()
-		if task.TaskType != enumsspb.TASK_TYPE_CHASM || task.NamespaceId != ns || task.WorkflowId != id || strings.ReplaceAll(task.RunId, "-", "") != fields[2] || info.GetTypeId() != chasm.GenerateTypeID("scheduler.execute") || info.ArchetypeId != chasm.GenerateTypeID("scheduler.scheduler") || len(info.Path) != 1 || info.Path[0] != "Invoker" || info.TaskVersionedTransition == nil || !proto.Equal(info.ComponentInitialVersionedTransition, node.InitialVersionedTransition) {
+		if outbound, ok := task.(*persistencepb.OutboundTaskInfo); ok && outbound.Destination != destination { continue }
+        info := task.GetChasmTaskInfo()
+		if task.GetTaskType() != enumsspb.TASK_TYPE_CHASM || task.GetNamespaceId() != ns || task.GetWorkflowId() != id || strings.ReplaceAll(task.GetRunId(), "-", "") != fields[2] || info.GetTypeId() != chasm.GenerateTypeID("scheduler.execute") || info.ArchetypeId != chasm.GenerateTypeID("scheduler.scheduler") || len(info.Path) != 1 || info.Path[0] != "Invoker" || info.TaskVersionedTransition == nil || !proto.Equal(info.ComponentInitialVersionedTransition, node.InitialVersionedTransition) {
 			continue
 		}
 		for _, logical := range node.GetComponentAttributes().GetSideEffectTasks() {
-			if logical.TypeId == info.TypeId && logical.Destination == "" && proto.Equal(logical.VersionedTransition, info.TaskVersionedTransition) && logical.VersionedTransitionOffset == info.TaskVersionedTransitionOffset {
-				fmt.Printf("verified pending Go scheduler transfer task=%d schedule=%s run=%s\n", task.TaskId, id, task.RunId)
+			if logical.TypeId == info.TypeId && logical.Destination == destination && proto.Equal(logical.VersionedTransition, info.TaskVersionedTransition) && logical.VersionedTransitionOffset == info.TaskVersionedTransitionOffset {
+				fmt.Printf("verified pending scheduler task=%d destination=%q schedule=%s run=%s\n", task.GetTaskId(), destination, id, task.GetRunId())
 				return nil
 			}
 		}
 	}
-	return fmt.Errorf("no matching pending scheduler.execute transfer for %s", id)
+	return fmt.Errorf("no matching pending scheduler.execute task for %s", id)
 }

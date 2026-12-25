@@ -403,6 +403,7 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    reapply_events ReapplyEventsRequest ReapplyEventsResponse request.workflow_execution,
     replicate_events_v2 ReplicateEventsV2Request ReplicateEventsV2Response workflow_execution,
     get_workflow_execution_raw_history_v2 GetWorkflowExecutionRawHistoryV2Request GetWorkflowExecutionRawHistoryV2Response request.execution,
     delete_workflow_execution DeleteWorkflowExecutionRequest DeleteWorkflowExecutionResponse workflow_execution,

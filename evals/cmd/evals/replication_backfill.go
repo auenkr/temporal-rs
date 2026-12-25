@@ -30,6 +30,8 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+	gate              atomic.Bool
+	cursor            atomic.Int64
 	early             atomic.Pointer[replicationspb.ReplicationTask]
 	replayed          atomic.Bool
 	release           chan struct{}
@@ -40,6 +42,8 @@ type gapRelay struct {
 	blockAck          atomic.Bool
 	unsafeAck         atomic.Bool
 	checks            []func() error
+	conflictID        atomic.Pointer[string]
+	reapplications    atomic.Int32
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -67,6 +71,22 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
+	if method == adminservice.AdminService_ReapplyEvents_FullMethodName {
+		req := new(adminservice.ReapplyEventsRequest)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).ReapplyEvents(ctx, req)
+		if err != nil {
+			return err
+		}
+		if id := r.conflictID.Load(); id != nil && req.GetWorkflowExecution().GetWorkflowId() == *id && r.reapplications.Add(1) == 1 {
+			// Lose the reply after the active owner has committed. Use a
+			// non-retryable status to expose the failure to the test caller.
+			return status.Error(codes.InvalidArgument, "injected lost reapply response")
+		}
+		return down.SendMsg(resp)
+	}
 	if method == adminservice.AdminService_GetWorkflowExecutionRawHistoryV2_FullMethodName {
 		req := new(adminservice.GetWorkflowExecutionRawHistoryV2Request)
 		if err := down.RecvMsg(req); err != nil {
@@ -120,6 +140,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					<-ctx.Done()
 					return
 				}
+				if formerNegative() && r.firstID.Load() > 0 && r.attempt.Load() < 4 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
+					r.unsafeAck.Store(true)
+				}
+				r.cursor.Store(state.GetInclusiveLowWatermark())
 				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
 			if up.Send(req) != nil {
@@ -136,6 +160,14 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
+				if os.Getenv("FORMER_PREFIX") != "" {
+					if strings.HasPrefix(a.GetWorkflowId(), "marker-") {
+						r.resetID.Store(task.SourceTaskId)
+					}
+					if !r.gate.Load() {
+						continue
+					}
+				}
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					r.resetID.Store(task.SourceTaskId)
 				}
@@ -149,6 +181,33 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					case <-ctx.Done():
 						return ctx.Err()
 					}
+				}
+				if formerNegative() && task.SourceTaskId == r.firstID.Load() {
+					attempt := r.attempt.Add(1)
+					if attempt <= 3 {
+						blob := a.Events
+						if blob == nil && len(a.EventsBatches) > 0 {
+							blob = a.EventsBatches[0]
+						}
+						h := new(historypb.History)
+						if proto.Unmarshal(blob.GetData(), h) != nil || len(h.Events) == 0 || h.Events[0].GetWorkflowExecutionStartedEventAttributes() == nil {
+							return fmt.Errorf("expected a delayed start")
+						}
+						start := h.Events[0].GetWorkflowExecutionStartedEventAttributes()
+						switch attempt {
+						case 1:
+							start.WorkflowId = uuid.NewString()
+						case 2:
+							start.FirstExecutionRunId = uuid.NewString()
+						case 3:
+							start.ContinuedExecutionRunId = uuid.NewString()
+						}
+						blob.Data, err = proto.Marshal(h)
+						if err != nil {
+							return err
+						}
+					}
+					fmt.Printf("former start delivery=%d id=%d\n", attempt, task.SourceTaskId)
 				}
 				if os.Getenv("GAP_ORDER") == "restart" {
 					attempt := r.attempt.Add(1)
@@ -202,6 +261,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
+				if id := r.conflictID.Load(); id != nil && a.GetWorkflowId() == *id {
+					// Keep the new active execution isolated from the old sibling.
+					continue
+				}
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					if a.GetBaseExecutionInfo() == nil {
 						r.resetDropped.Store(true)

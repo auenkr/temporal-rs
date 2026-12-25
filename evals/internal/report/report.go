@@ -17,6 +17,8 @@ const (
 )
 
 type Result struct {
+	Driver        *ApplicationDriver `json:"application_driver,omitempty"`
+	Application   *ApplicationWorker `json:"application_worker,omitempty"`
 	SchemaVersion int                `json:"schema_version"`
 	Label         string             `json:"label"`
 	Commit        string             `json:"commit,omitempty"`
@@ -27,6 +29,42 @@ type Result struct {
 	// Error is set if the cluster itself failed to start, stay up or stop cleanly.
 	Error     string     `json:"error,omitempty"`
 	Scenarios []Scenario `json:"scenarios"`
+}
+
+type VisibilityProbe struct {
+	Pattern   string `json:"pattern"`
+	Outcomes  string `json:"outcomes"`
+	ElapsedUS int64  `json:"elapsed_us"`
+}
+
+type VisibilityTiming struct {
+	ListCalls      int               `json:"list_calls"`
+	ListThrottles  int               `json:"list_throttles"`
+	CountCalls     int               `json:"count_calls"`
+	CountThrottles int               `json:"count_throttles"`
+	Polls          int               `json:"polls"`
+	Probes         []VisibilityProbe `json:"probes"`
+	SleepUS        int64             `json:"sleep_us"`
+	RPCUS          int64             `json:"rpc_us"`
+	Calls          int               `json:"calls"`
+	Throttles      int               `json:"throttles"`
+}
+
+type ApplicationDriver struct {
+	Visibility VisibilityTiming `json:"visibility"`
+	PID        int              `json:"pid"`
+	Executable string           `json:"executable"`
+	Identity   string           `json:"identity"`
+	Runs       int              `json:"runs"`
+	Signals    int              `json:"signals"`
+}
+
+type ApplicationWorker struct {
+	PID           int    `json:"pid"`
+	Executable    string `json:"executable"`
+	Identity      string `json:"identity"`
+	WorkflowTasks int    `json:"workflow_tasks"`
+	ActivityTasks int    `json:"activity_tasks"`
 }
 
 type Service struct {

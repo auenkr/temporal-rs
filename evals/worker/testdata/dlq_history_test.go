@@ -33,9 +33,58 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Timer rows contain generated workflow IDs. Match the entire field before
+// serialization so a prefix cannot rename another workflow or alter other fields.
+func dlqWrittenTimer(info *persistencespb.TimerTaskInfo, first, second string) (string, error) {
+	switch info.WorkflowId {
+	case first:
+		info.WorkflowId = "FIRST"
+	case second:
+		info.WorkflowId = "SECOND"
+	default:
+		return "", fmt.Errorf("unexpected persisted timer workflow %q", info.WorkflowId)
+	}
+	info.TaskId = 0
+	return "written: " + dlqText(info), nil
+}
+
+func testDLQTimerIdentity(t *testing.T) {
+	const short, long = "source-target-1", "source-target-11"
+	// Reproduce the old answer 46 discrepancy without relying on random shard keys.
+	if got := strings.NewReplacer(short, "FIRST", long, "SECOND").Replace(long); got != "FIRST1" {
+		t.Fatalf("expected the prefix collision, got %q", got)
+	}
+	for _, ids := range [][2]string{{short, long}, {long, short}} {
+		render := func(id string, event int64) string {
+			t.Helper()
+			row := &persistencespb.TimerTaskInfo{WorkflowId: id, EventId: event, TaskId: 123, RunId: long, NamespaceId: short}
+			got, err := dlqWrittenTimer(row, ids[0], ids[1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		for i, role := range []string{"FIRST", "SECOND"} {
+			want := &persistencespb.TimerTaskInfo{WorkflowId: role, EventId: 2, RunId: long, NamespaceId: short}
+			if got := render(ids[i], 2); got != "written: "+dlqText(want) {
+				t.Fatalf("wrong timer for %q: %s", ids[i], got)
+			}
+		}
+		if render(ids[0], 2) == render(ids[1], 2) || render(ids[0], 2) == render(ids[0], 3) {
+			t.Fatal("workflow or event mismatch was hidden")
+		}
+		for _, unknown := range []string{"", long + "1", "FIRST"} {
+			if _, err := dlqWrittenTimer(&persistencespb.TimerTaskInfo{WorkflowId: unknown}, ids[0], ids[1]); err == nil {
+				t.Fatalf("accepted unknown workflow %q", unknown)
+			}
+		}
+	}
+}
+
 // The DLQ calls of History in Go and in Rust, against queues that only this test uses. The timers in
 // them belong to workflows that do not exist, and are not due before the test is over.
 func TestDLQHistory(t *testing.T) {
+	t.Run("timer-identity", testDLQTimerIdentity)
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	must := func(err error) {
@@ -147,7 +196,7 @@ func TestDLQHistory(t *testing.T) {
 		archival.Category = tasks.CategoryArchival
 		names := strings.NewReplacer(
 			key(dlqType, source).GetQueueName(), "QUEUE", key(dlqType, source+"-missing").GetQueueName(), "MISSING",
-			archival.GetQueueName(), "ARCHIVAL", first, "FIRST", second, "SECOND", elsewhere, "ELSEWHERE", source, "SOURCE",
+			archival.GetQueueName(), "ARCHIVAL", source, "SOURCE",
 		)
 		var out []string
 		// A cut keeps the message of an error only up to and including that text, because the rest comes
@@ -297,6 +346,7 @@ func TestDLQHistory(t *testing.T) {
 			t.Errorf("%s added %d tasks of refused requests", side, len(timers))
 		}
 		add("two workflows'", codes.OK, 1, "", good, task(newTimer(namespaceID, second, 2)), task(newTimer(namespaceID, first, 3)))
+		t.Logf("%s timer targets first=%q second=%q", side, first, second)
 		var written []string
 		for _, row := range dlqTimers(ctx, t, source) {
 			data, err := hex.DecodeString(row)
@@ -307,8 +357,9 @@ func TestDLQHistory(t *testing.T) {
 			if info.TaskId < 1<<20 {
 				t.Errorf("%s kept the task ID %d", side, info.TaskId)
 			}
-			info.TaskId = 0
-			written = append(written, names.Replace("written: "+dlqText(info)))
+			line, err := dlqWrittenTimer(info, first, second)
+			must(err)
+			written = append(written, line)
 		}
 		if len(written) != 3 {
 			t.Errorf("%s wrote %d tasks, not 3", side, len(written))

@@ -197,6 +197,13 @@ impl WorkflowApi {
         let Some(request) = pending else {
             return Ok(());
         };
+        if std::env::var("EVALS_BLOCK_SCHEDULER_DISPATCH").as_deref() == Ok("1") {
+            eprintln!(
+                "scheduler blocked dispatch {} {}",
+                request.request_id, request.workflow_id
+            );
+            return Err(Error::unavailable("injected scheduler dispatch barrier"));
+        }
         let result = dispatch(DESTINATION, &request)
             .await
             .map_err(|err| Error::unavailable(err.to_string()))?;

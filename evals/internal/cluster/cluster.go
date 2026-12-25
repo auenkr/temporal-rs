@@ -73,6 +73,7 @@ type process struct {
 type Cluster struct {
 	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply bool
+    BlockSchedulerDispatch bool
 	cfg                Config
 	processes          map[string]*process
 	starts             int
@@ -144,6 +145,9 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+    if service == "history" && c.BlockSchedulerDispatch {
+        cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
+    }
 	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
@@ -437,4 +441,9 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 func (c *Cluster) SchedulerReplyDropped(request, workflow, run string) bool {
 	data, err := os.ReadFile(c.processes["history"].logPath)
 	return err == nil && strings.Contains(string(data), "scheduler dropped reply "+request+" "+workflow+" "+run+"\n")
+}
+
+func (c *Cluster) SchedulerDispatchBlocked(request, workflow string) bool {
+    data, err := os.ReadFile(c.processes["history"].logPath)
+    return err == nil && strings.Contains(string(data), "scheduler blocked dispatch "+request+" "+workflow+"\n")
 }

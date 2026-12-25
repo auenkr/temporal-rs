@@ -22,6 +22,10 @@ on:
         description: Compare Go and Rust HTTP completions across a History takeover
         type: boolean
         default: false
+      former_prefix:
+        description: Delay same-shard reverse histories through ownership return
+        type: boolean
+        default: false
       history_backfill:
         description: Limit global restore to delayed predecessor and stream gap comparisons
         type: boolean
@@ -62,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["immediate-gap-go","immediate-gap-sender-rust","catchup-gap-go","catchup-gap-sender-rust","immediate-gap-receiver","immediate-gap-sender","catchup-gap-receiver","catchup-gap-sender","restart-gap-sender","restart-gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && inputs.former_prefix && '["absent-go","known-go","absent-sender","known-sender","absent-sender-rust","known-sender-rust","absent-receiver","known-receiver"]' || inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["immediate-gap-go","immediate-gap-sender-rust","catchup-gap-go","catchup-gap-sender-rust","immediate-gap-receiver","immediate-gap-sender","catchup-gap-receiver","catchup-gap-sender","restart-gap-sender","restart-gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -195,6 +199,13 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: |
+          if [[ "$RESTORE_RUST_PEERS" == absent-* || "$RESTORE_RUST_PEERS" == known-* ]]; then
+            export FORMER_PREFIX="${RESTORE_RUST_PEERS%%-*}"
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#*-}"
+            export GAP_ORDER=prefix
+            # Observe the second durable write within the bounded live trial.
+            printf "\nhistory.shardUpdateMinInterval:\n  - value: 2s\nhistory.shardFirstUpdateInterval:\n  - value: 1s\n" >> "$DYNAMIC_CONFIG"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == reset-* ]]; then
             export HISTORY_RESET=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#reset-}"
@@ -220,7 +231,7 @@ jobs:
             export HISTORY_FORK=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#fork-}"
           fi
-          if [[ "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
+          if [[ -n "$FORMER_PREFIX" || "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore

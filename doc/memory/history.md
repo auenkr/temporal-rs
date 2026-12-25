@@ -1507,9 +1507,101 @@ metadata persistence is throttled, so the durable cursor can trail the wire
 ack. In 51763654644 both sender variants passed with IDs 1048600 and
 1048643. Never advance a checkpoint to skip an unresolved earlier task.
 
+### Active signal reapplication
+
+The standby sibling probe at 6a81c19f used a synthetic workflow ID absent on the active cluster. Go returned NotFound before filtering same-cluster events. The active History ReapplyEvents receiver must load the current run by workflow ID, using the supplied run only for the in-memory (run, event ID, version) duplicate key. Go loses that set on cache eviction. A remote signal on a closed workflow can fork a reset, but a run without a workflow task stays closed. Non-signal remote batches remain guarded in Rust. This does not implement passive stale-branch dispatch or state-based replication.
+
+Run namespace-smoke with global_restore and history_backfill enabled. The gap cases call the active Admin endpoint with a distinct source run, local and remote versions, duplicate delivery, an absent workflow, a terminated workflow and a terminated delayed start. Rust also checks rejection of a mixed signal/cancellation batch before mutation.
+
+### Passive signal dispatch for suppressed resets
+
+Branch wip/m6-passive-reapply, runtime and eval head cfdc898f, extends 5b651828. Actions 51761408439 passed all four gap pairings. Each logged two Admin calls and one active signal. Run namespace-smoke.yml with global_restore=true and history_backfill=true.
+
+The live probe forks a losing sibling from a real version-1 reset. The winning reset is terminated at version 2, then ownership returns at version 11. The relay isolates a fresh active execution under that workflow ID so its start cannot overwrite the passive fixture. A direct History ReplicateEventsV2 call delivers the delayed version-2 signal to the suppressed sibling. The real passive service invokes the active Admin ReapplyEvents endpoint. The relay returns InvalidArgument after the first successful remote commit to expose the lost response without automatic transport retries. The failed delivery leaves both passive histories unchanged. Redelivery advances only the zombie, while the active cached run deduplicates the source event. A third delivery issues no RPC. This is a controlled delivery test, not a network outage or cache eviction test.
+
+Only signal-only extensions of an existing losing reset are supported. The history prefix must match, and historical versions must appear in the namespace failover history with matching reset metadata. Winning clocks, mixed batches, buffered or transition-history states and unrelated chains remain guarded. This does not add general historical replication, automatic promotion of suppressed siblings, or durable cross-eviction deduplication. Namespace ownership checks still precede event handling. M2 owns reverse ownership recovery separately.
+
+### Signal recovery with the failback receiver
+
+The 5805c36a and e27ea0e0 integration keeps stream origin checks separate from direct ReplicateEventsV2 delivery. A passive cluster can receive a direct signal redrive for its own recorded former epoch only on an existing suppressed reset with matching base and prefix. The stream never receives that exception. The live Rust receiver probes wrong-origin and future versions and mixed batches before the lost-response retry.
+
+Use namespace-smoke.yml with global_restore=true for all 28 cases including the four signal pairings. With history_backfill=true the ten reverse-stream controls run in isolation, including immediate failback, catch-up and restart. Use separate refs at the same commit for concurrent runs because the workflow cancels older runs on one ref. The reverse relay reserves the first gap task ID for its restart assertion, so it must not see the extra signal fixture.
+
+### Persisted reader before fault injection
+
 The isolated restart trial needs an existing persisted reader before it
 withholds a wire acknowledgement. In job 160030538425 the shard 1 wire
 cursor reached 1048592, but GetShard had no reader yet when the relay
 held the ack for task 1048596. Wait for the reader before initiating the
 first failover. This keeps the default shard flush intervals and leaves the
 post-commit cursor, restart, duplicate and exact history checks intact.
+
+The combined ca4049ee case also hit this precondition in job 160039214142 after rejecting versions 11 and 12 on task 1048625. The follow-up integrates a3d2ff8d and keeps the cursor and exact replay assertions unchanged.
+
+### Read-only replay and signal recovery
+
+On 56d4ecbc, Actions 51774690504 job 160060029268 (artifact 17846345079) persisted reader 1048576, rejected versions 11 and 12, then applied and replayed task 1048612. Both histories matched before and after restart. The subsequent forward reset timed out with missing history. The run was retained without retry.
+
+The bd19278b integration routes earlier events from the current owner through verify_replay, including direct RPCs. It checks persisted bytes and cannot write. Only direct former-local signals on the passive side can enter the suppressed-reset path. The focused restart case injects a previous-epoch delivery before the reset and checks rejection of changed payloads. The full live matrix separately verifies the lost signal reply.
+
+### Passive sibling advancement and reactivation
+
+Based on 5af354db and Go 6f1263af, `service/history/ndc/workflow.go`
+orders runs by last write version first, then by last running task ID. A tie
+retains the incumbent. A winning remote run needs task refresh after revival.
+Use a passive conflict-resolution write for the existing winner and incumbent,
+not the insertion path for a new fork. A loser updates only its own record.
+
+The reset-closed fixture compares task offsets -1, 0 and +1 at one version,
+then uses a real 1 → 2 → 11 failover to oppose version and task order.
+It rechecks explicit histories and empty-run lookup before and after restart.
+Go restarts its cohosted peer process and Rust restarts History alone.
+Only one contiguous workflow-task start on matching passive reset branches
+is eligible. A former epoch may only extend a suppressed loser below a newer
+incumbent from that same peer. Signal reapplication, local termination,
+buffered histories, transitions, branch divergence and bundled successors
+remain outside this path. No sender checkpoints or endpoint changes.
+
+### Combining passive reset starts with signal recovery
+
+The f85859c6 receiver, f0397d55 sibling clock and afa80308 signal recovery
+share the passive HistoryV2 entry point. Keep the local-origin exception
+restricted to direct signal redrive. A contiguous reset task start from a
+remote owner uses the sibling clock path, including its exact duplicate
+proof. Other suppressed batches go through the signal-only validator before
+any Admin RPC. Ordinary former-owner roots still require complete identity,
+a single version history item and no conflicting current run.
+
+Run `global_restore` on three distinct refs of the same commit because the
+workflow concurrency group uses the ref. Default reset jobs cover the
+sibling restart and gap jobs cover lost signal responses. `history_backfill`
+checks restart and cursor safety. `former_prefix` checks absent and known
+prefixes through failback. Neither signal redrive nor sibling promotion may
+consume a task meant for the delayed-root recovery path.
+
+#### Integrated evidence for e3085c9e
+
+All times below are UTC on 2026-12-25. History 51802869162 and all 46
+live jobs passed on attempt 1. The tested head includes f85859c6, f0397d55
+and afa80308. Results are on a separate notes branch to preserve that head.
+
+* In 51802873418 (28/28), reset-go 160149918909 at 15:07:20 and
+  reset-sender-rust 160149918912 at 15:07:25 both confirmed exact current
+  and sibling histories after restart. The version 11 task with a lower ID
+  won and the delayed version 1 task with a higher ID stayed suppressed.
+  Signal jobs 160149919050, 160149918980, 160149919132 and 160149919008
+  matched across Go, both mixed directions and Rust. Losing the committed
+  response, retrying and duplicating produced two Admin RPCs and one active
+  signal. The Rust controls also reject unsupported mixed batches.
+* In 51802876958 (10/10), job 160149930399 rejected the changed payload at
+  15:03:53 and replayed epoch 1 task 1048635 before reset task 2097180.
+  With acknowledgments withheld, the persisted cursor remained 1048576 and
+  the two histories matched all 3 and 7 source events at 15:04:01.
+* In 51802880369 (8/8), job 160149941419 delayed root task 1048589 and
+  marker 1048602. At 14:58:59 both persisted and wire cursors reached
+  1048604 and both three-event histories matched. This checks an absent
+  receiver prefix with a complete root. A sender without a durable reader
+  is a different failure mode and remains outside this comparison.
+* Expanded CI 51802865789 passed on attempt 1. Job 160154161566 logged
+  330 successful comparison rows across 15 Rust configurations against 22
+  Go controls, including the isolated Worker comparisons.

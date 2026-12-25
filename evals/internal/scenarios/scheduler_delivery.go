@@ -2,6 +2,8 @@ package scenarios
 
 import (
 	"context"
+    "errors"
+    "go.temporal.io/api/serviceerror"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,7 +45,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
-	if !chain {
+	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
+    if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
 	target := s.Schedule.Action.GetStartWorkflow()
@@ -70,11 +73,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		var pending *schedulespb.BufferedStart
 		var rid string
 		for attempt := 0; attempt < 3; attempt++ {
-			env.Cluster.DropSchedulerReply = attempt < 2
+			env.Cluster.BlockSchedulerDispatch = pre && attempt == 0
+            env.Cluster.DropSchedulerReply = attempt < 2 && !env.Cluster.BlockSchedulerDispatch
 			owner := original
 			if reverse && attempt == 0 {
 				owner = cluster.Go
-			} else if attempt == 2 {
+			} else if attempt == 2 || pre && attempt == 1 {
 				owner = recovery
 			}
 			err = run(owner, func(c schedulerpb.SchedulerServiceClient) error {
@@ -96,14 +100,19 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return fmt.Errorf("unexpected pending start %v", b)
 					}
 					desc, err := env.Client.DescribeWorkflowExecution(ctx, b.WorkflowId, "")
-					if err != nil {
-						return err
-					}
-					current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+					if pre && attempt == 0 {
+                        var missing *serviceerror.NotFound
+                        if !errors.As(err, &missing) || !env.Cluster.SchedulerDispatchBlocked(b.RequestId,b.WorkflowId) || b.RunId != "" || b.HasCallback || b.StartTime != nil { return fmt.Errorf("waiting for blocked dispatch %v describe=%v", b, err) }
+                        pending = proto.Clone(b).(*schedulespb.BufferedStart)
+                        return nil
+                    }
+                    if err != nil {return err}
+                    current := desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 					if current == "" || (rid != "" && current != rid) {
 						return fmt.Errorf("changed run %q to %q", rid, current)
 					}
-					if pending == nil && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
+					if pre && attempt == 1 && env.Cluster.SchedulerReplyDropped(b.RequestId,b.WorkflowId,current) { rid = current }
+                    if pending == nil && env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current) {
 						pending = proto.Clone(b).(*schedulespb.BufferedStart)
 						rid = current
 					}
@@ -123,17 +132,23 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					fmt.Printf("scheduler outbound owner=%s attempt=%d request=%s run=%s recorded=%t invokerAttempt=%d\n", owner, attempt, b.RequestId, rid, b.HasCallback, b.Attempt)
 					return nil
 				})
-				if err != nil || !reverse || attempt == 2 {
+				if err != nil || attempt == 2 || !reverse && !(pre && attempt == 0) {
 					return err
 				}
-				if attempt == 0 {
+				if reverse && attempt == 0 {
 					if _, err := c.PatchSchedule(ctx, &schedulerpb.PatchScheduleRequest{NamespaceId: ns, FrontendRequest: &workflowservice.PatchScheduleRequest{Namespace: env.Namespace, ScheduleId: id, RequestId: uuid.NewString(), Patch: &schedulepb.SchedulePatch{Pause: "pending transfer handoff"}}}); err != nil {
 						return err
 					}
 				}
-				return pendingSchedulerTransfer(ctx, ns, id)
+				if err := pendingSchedulerTask(ctx, ns, id, reverse); err != nil {return err}
+                if pre && attempt == 0 {
+                    if err := schedulerTargetCount(ctx, ns, id, 0); err != nil {return err}
+                    fmt.Printf("scheduler blocked before acceptance owner=%s recovery=%s request=%s zero executions\n", owner,recovery,pending.RequestId)
+                }
+                return nil
 			})
-			env.Cluster.DropSchedulerReply = false
+			env.Cluster.BlockSchedulerDispatch = false
+            env.Cluster.DropSchedulerReply = false
 			if err != nil {
 				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
 			}
