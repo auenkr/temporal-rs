@@ -119,6 +119,14 @@ impl Runs {
     }
 }
 
+pub(super) struct ReplayPrefix<'a> {
+    pub workflow: &'a WorkflowKey,
+    pub token: &'a [u8],
+    pub last: VersionHistoryItem,
+    pub request_id: &'a str,
+    pub time: crate::time::Time,
+}
+
 struct Reset {
     point: ResetPoint,
     base: Branch,
@@ -381,7 +389,13 @@ impl WorkflowApi {
             }
         }
 
-        let mut run = self.replay(shard, namespace, &reset).await?;
+        let mut run = self.replay(shard, namespace, ReplayPrefix {
+            workflow: &reset.workflow,
+            token: &reset.base.token,
+            last: reset.point.last,
+            request_id: &reset.request_id,
+            time: shard.now(),
+        }).await?;
         run.prepare_reset(&reset.point, &loader(shard.as_ref()))
             .await?;
         let last_visited = self
@@ -403,17 +417,17 @@ impl WorkflowApi {
     }
 
     /// `replayResetWorkflow`: a new run with the events up to the reset point.
-    async fn replay(
+    pub(super) async fn replay(
         &self,
         shard: &Arc<dyn ShardContext>,
         namespace: &Arc<Namespace>,
-        reset: &Reset,
+        prefix: ReplayPrefix<'_>,
     ) -> Result<MutableState> {
-        let workflow = &reset.workflow;
-        let last = reset.point.last;
+        let workflow = prefix.workflow;
+        let last = prefix.last;
         let fork = ForkHistoryBranchRequest {
             shard_id: shard.shard_id(),
-            fork_branch_token: reset.base.token.clone(),
+            fork_branch_token: prefix.token.to_vec(),
             fork_node_id: last.event_id + 1,
             info: build_garbage_cleanup_info(
                 &workflow.namespace_id,
@@ -432,12 +446,12 @@ impl WorkflowApi {
             namespace.clone(),
             &workflow.workflow_id,
             &workflow.run_id,
-            shard.now(),
+            prefix.time,
         );
         let mut size = 0;
         let mut payloads = ExternalPayloads::default();
         let mut transaction_id = 0;
-        let mut pages = Pages::new(shard.as_ref(), &reset.base.token, 1..last.event_id + 1);
+        let mut pages = Pages::new(shard.as_ref(), prefix.token, 1..last.event_id + 1);
         while let Some(page) = pages.next().await? {
             size += page.size as i64;
             for batch in page.history {
@@ -449,7 +463,7 @@ impl WorkflowApi {
                 run.load_reset_namespaces(&shard.services().namespaces, &batch.events)
                     .await?;
                 let events = batch.events.into_iter().map(Stored::new).collect();
-                run.apply_events(&reset.request_id, vec![events], NewRun::default())?;
+                run.apply_events(prefix.request_id, vec![events], NewRun::default())?;
             }
             transaction_id = page
                 .transaction_ids

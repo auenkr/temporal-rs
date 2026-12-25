@@ -1,4 +1,5 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod reset;
 use super::*;
 use crate::history_builder::EventAttributes;
 use crate::workflow::cache::Start;
@@ -100,9 +101,6 @@ impl WorkflowApi {
         if task.workflow_id.is_empty() || uuid::Uuid::parse_str(&task.run_id).is_err() {
             return Err(Error::invalid_argument("invalid replicated workflow key"));
         }
-        if task.base_execution_info.is_some() {
-            return Err(Error::NotPorted("replicated resets"));
-        }
         let key = WorkflowKey::new(task.namespace_id, task.workflow_id, task.run_id);
         let shard = self.shard()?;
         let services = shard.services();
@@ -193,6 +191,9 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
+        if let Some(base) = &task.base_execution_info {
+            reset::validate(base, &key, &history, first)?;
+        }
         let settings = (self.settings)(&key.namespace_id);
         let mut lease = self
             .cache
@@ -201,6 +202,11 @@ impl WorkflowApi {
         let write = match lease.load(shard.clone(), settings.clone()).await {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
+                if let Some(base) = &task.base_execution_info
+                    && state.execution_info().base_execution_info.as_ref() != Some(base)
+                {
+                    return Err(Error::invalid_argument("conflicting replicated reset base"));
+                }
                 let next = state.next_event_id();
                 if let Some(event) = successor.history.first() {
                     let start = WorkflowExecutionStartedEventAttributes::of(event)?;
@@ -251,6 +257,16 @@ impl WorkflowApi {
             }
             Ok(Start::FlushBeforeUse) => {
                 return Err(Error::NotPorted("replication during failover"));
+            }
+            Err(error) if is_not_found(&error) && task.base_execution_info.is_some() => {
+                if !successor.history.is_empty() {
+                    return Err(Error::NotPorted("reset with bundled successor"));
+                }
+                let base = task.base_execution_info.expect("checked above");
+                let time = batches.iter().flatten().map(|event| crate::time::time_value(event.event_time.as_ref())).max().expect("nonempty");
+                let (rebuilt, write) = self.replicated_reset(&key, &history, base, first.event_id, time).await?;
+                lease.install(rebuilt)?;
+                write
             }
             Err(error) if is_not_found(&error) => {
                 if !successor.history.is_empty() {
