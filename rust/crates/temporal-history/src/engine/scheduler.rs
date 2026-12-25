@@ -238,7 +238,7 @@ impl WorkflowApi {
         }
         if let Err(err) = shard.assert_ownership().await {
             if std::env::var_os("EVALS_HOLD_SCHEDULER_REPLY").is_some() {
-                eprintln!("scheduler stale rejection {} {}",request.request_id,err);
+                eprintln!("scheduler stale rejection {} {}", request.request_id, err);
             }
             return Err(err);
         }
