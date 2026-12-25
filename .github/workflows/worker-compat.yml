@@ -132,6 +132,11 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-worker.log"
           grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-worker.log"
+          scripts/setup-postgres.sh temporal_global_scanner_eval temporal_global_scanner_visibility
+          GLOBAL_SCANNER_TEST=1 DBNAME=temporal_global_scanner_eval VISIBILITY_DBNAME=temporal_global_scanner_visibility \
+            go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- 'scanner cron run 2 ' "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-scanner.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"

@@ -6,6 +6,7 @@ use crate::{
     parent_close,
     per_namespace::WorkerPlan,
     runtime::{NamespaceRuntime, RuntimeError},
+    scanner,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -16,6 +17,8 @@ use temporal_common::{
 };
 use temporal_dynamicconfig::{Collection, keys};
 use temporal_namespace::Namespace;
+use temporal_persistence::manager::TaskManager;
+use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService;
 use temporal_workflow::{
     Registry,
     worker::{self, Frontend, WorkerConfig},
@@ -30,6 +33,7 @@ pub struct Global {
     metrics: Handler,
     dlq: Arc<Dlq>,
     forwarding: parent_close::Forwarding,
+    scanner: Option<(TaskManager, Arc<dyn WorkflowService>)>,
 }
 
 fn check_namespace(name: &str) -> Result<(), String> {
@@ -56,7 +60,13 @@ impl Global {
             metrics,
             dlq,
             forwarding,
+            scanner: None,
         })
+    }
+
+    pub fn with_scanner(mut self, tasks: TaskManager, client: Arc<dyn WorkflowService>) -> Self {
+        self.scanner = Some((tasks, client));
+        self
     }
 
     fn queues(&self, parent_enabled: bool) -> Vec<(&'static str, Registry)> {
@@ -71,6 +81,13 @@ impl Global {
             (DEFAULT_WORKER_TASK_QUEUE, default),
             (DLQ_ACTIVITY_TASK_QUEUE, activities),
         ];
+        if let Some((tasks, _)) = &self.scanner {
+            let mut scan = Registry::new();
+            scanner::register_workflow(&mut scan);
+            scanner::register_activities(&mut scan, tasks.clone(), self.metrics.clone());
+            scan.run_activities_as(scanner::activity_caller());
+            result.push((scanner::TASK_QUEUE, scan));
+        }
         if parent_enabled {
             let mut parent = Registry::new();
             parent_close::register_workflow(&mut parent);
@@ -86,7 +103,11 @@ impl Global {
     }
 
     fn options(&self, queue: &str, identity: &str) -> WorkerConfig {
-        let mut options = WorkerConfig::new(&self.namespace, queue, identity);
+        let mut options = if queue == scanner::TASK_QUEUE {
+            scanner::worker_config(&self.namespace, identity, &self.config)
+        } else {
+            WorkerConfig::new(&self.namespace, queue, identity)
+        };
         options.client_name = client_name::SERVER;
         options.client_version = SERVER_VERSION;
         if queue == parent_close::TASK_QUEUE {
@@ -141,7 +162,18 @@ impl NamespaceRuntime for Global {
         let signal = wake.clone();
         let (_, _subscription) = enabled.subscribe((), move |_| signal.notify_one());
         while !stop.is_cancelled() {
-            let group = stop.child_token();
+            // Drain the startup RPC before winding down the queue workers.
+            let group = CancellationToken::new();
+            let startup = stop.child_token();
+            let starter = self.scanner.as_ref().map(|(_, client)| {
+                let client = client.clone();
+                let namespace = self.namespace.clone();
+                let identity = plan.options.identity.clone();
+                let token = startup.clone();
+                tokio::spawn(async move {
+                    scanner::start_with_retry(client.as_ref(), &namespace, &identity, &token).await;
+                })
+            });
             let mut tasks = JoinSet::new();
             for (queue, registry) in self.queues(enabled.get()) {
                 tasks.spawn(worker::run(
@@ -157,11 +189,17 @@ impl NamespaceRuntime for Global {
                 ()=wake.notified()=>None,
                 done=tasks.join_next()=>done,
             };
+            startup.cancel();
+            let started = match starter {
+                Some(task) => task.await,
+                None => Ok(()),
+            };
             group.cancel();
             let mut results = completed.into_iter().collect::<Vec<_>>();
             while let Some(result) = tasks.join_next().await {
                 results.push(result);
             }
+            started.map_err(|e| RuntimeError::Start(e.to_string()))?;
             for result in results {
                 result
                     .map_err(|e| RuntimeError::Start(e.to_string()))?

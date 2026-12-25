@@ -77,6 +77,17 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
             Arc::new(dlq),
             forwarding,
         )?;
+        // The activity scans the entire SQL store, even from an eval namespace.
+        // Only opt in on a disposable database dedicated to this comparison.
+        let global = if std::env::var("TEMPORAL_WORKER_SCANNER_EVAL").as_deref() == Ok("1")
+            && shared.config.persistence.default_store_type() == "sql"
+            && temporal_worker::scanner::is_enabled(&shared.dynamic_config)
+        {
+            let tasks = shared.persistence.task_manager().map_err(|e| e.to_string())?;
+            global.with_scanner(tasks, shared.clients.frontend())
+        } else {
+            global
+        };
         return namespace_service(
             shared,
             format!("rust-global-{}", std::process::id()),

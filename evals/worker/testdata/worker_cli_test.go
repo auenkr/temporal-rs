@@ -303,6 +303,13 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	env = append(env, "TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE="+ns)
+	scan := os.Getenv("GLOBAL_SCANNER_TEST") == "1"
+	if scan {
+		if os.Getenv("DBNAME") != "temporal_global_scanner_eval" {
+			t.Fatal("scanner requires its own disposable store")
+		}
+		env = append(env, "TEMPORAL_WORKER_SCANNER_EVAL=1")
+	}
 	binaries := map[string]string{cluster.Go: os.Getenv("GO_SERVER"), cluster.Rust: os.Getenv("RUST_SERVER")}
 	c, err := cluster.Start(ctx, cluster.Config{Binaries: binaries, Impl: map[string]string{"frontend": cluster.Go, "history": cluster.Go, "matching": cluster.Go, "worker": cluster.Rust}, Env: env, LogDir: t.TempDir()})
 	if err != nil {
@@ -348,8 +355,10 @@ func TestGlobalWorkerCLI(t *testing.T) {
 				}
 				workflows++
 			}
-			if a := event.GetActivityTaskScheduledEventAttributes(); a != nil && a.TaskQueue.Name != queue {
-				t.Fatalf("activity queue %v", a.TaskQueue)
+			if a := event.GetActivityTaskScheduledEventAttributes(); a != nil {
+				if a.TaskQueue.Name != queue || a.Header == nil || len(a.Header.Fields) != 0 {
+					t.Fatalf("unexpected activity queue or header %v", a)
+				}
 			}
 			if a := event.GetActivityTaskStartedEventAttributes(); a != nil {
 				if a.Identity != identity || a.Attempt != 1 {
@@ -382,14 +391,71 @@ func TestGlobalWorkerCLI(t *testing.T) {
 		t.Fatalf("unexpected DLQ outcome %v", err)
 	}
 	verify(job, primitives.DLQActivityTQ)
-	for _, queue := range []string{parentQueue, primitives.DefaultWorkerTaskQueue, primitives.DLQActivityTQ} {
+	const scannerQueue = "temporal-sys-tq-scanner-taskqueue-0"
+	if scan {
+		const scannerID = "temporal-sys-tq-scanner"
+		const scannerType = "temporal-sys-tq-scanner-workflow"
+		for {
+			state, err := cli.DescribeWorkflowExecution(ctx, scannerID, "")
+			if err == nil {
+				event, err := cli.GetWorkflowHistory(ctx, scannerID, state.WorkflowExecutionInfo.Execution.RunId, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+				if err != nil {
+					t.Fatal(err)
+				}
+				a := event.GetWorkflowExecutionStartedEventAttributes()
+				if a.GetIdentity() != identity || a.GetCronSchedule() != "0 */12 * * *" || a.GetTaskQueue().GetName() != scannerQueue ||
+					a.GetWorkflowType().GetName() != scannerType || a.GetWorkflowRunTimeout().AsDuration() != 5*24*time.Hour {
+					t.Fatalf("unexpected server scanner start %v", a)
+				}
+				t.Logf("server scanner %s cron %s", identity, a.CronSchedule)
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		// Exercise the real cron timer without changing the server's twelve-hour schedule.
+		const probe = "eval-scanner-cron"
+		first, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: probe, TaskQueue: scannerQueue, CronSchedule: "@every 3s"}, scannerType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := first.GetRunID()
+		for i := 0; i < 2; i++ {
+			events := cli.GetWorkflowHistory(ctx, probe, id, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+			closeEvent, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := closeEvent.GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId()
+			if next == "" || next == id {
+				t.Fatalf("missing cron successor %v", closeEvent)
+			}
+			start, err := cli.GetWorkflowHistory(ctx, probe, id, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT).Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := start.GetWorkflowExecutionStartedEventAttributes()
+			if i == 1 && (a.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE || a.GetContinuedExecutionRunId() != first.GetRunID()) {
+				t.Fatalf("second run was not started by cron %v", a)
+			}
+			verify(cli.GetWorkflow(ctx, probe, id), scannerQueue)
+			t.Logf("scanner cron run %d %s successor %s", i+1, id, next)
+			id = next
+		}
+		if err := cli.TerminateWorkflow(ctx, probe, "", "cron comparison complete"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, queue := range []string{parentQueue, primitives.DefaultWorkerTaskQueue, primitives.DLQActivityTQ, scannerQueue} {
 		for _, kind := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 			local, err := svc.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{Namespace: ns, TaskQueue: &taskqueuepb.TaskQueue{Name: queue}, TaskQueueType: kind})
 			if err != nil {
 				t.Fatal(err)
 			}
 			want := 1
-			if queue == primitives.DLQActivityTQ && kind == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+			if (queue == primitives.DLQActivityTQ && kind == enumspb.TASK_QUEUE_TYPE_WORKFLOW) || (queue == scannerQueue && !scan) {
 				want = 0
 			}
 			if len(local.Pollers) != want || (want == 1 && local.Pollers[0].Identity != identity) {
