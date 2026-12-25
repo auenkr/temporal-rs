@@ -193,7 +193,7 @@ func continueReplica(ctx context.Context, owner, peer *restoreCluster, req *wf.S
 		deliveries = append(deliveries, &historyservice.ReplicateEventsV2Request{
 			NamespaceId: ns.NamespaceInfo.Id, WorkflowExecution: next,
 			VersionHistoryItems: []*historyspb.VersionHistoryItem{{EventId: int64(len(initial.Events)), Version: version}},
-			Events: replay.NewRunEvents,
+			Events:              replay.NewRunEvents,
 		})
 		replay.NewRunEvents, replay.NewRunId = nil, ""
 	}

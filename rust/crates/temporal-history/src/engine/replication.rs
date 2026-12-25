@@ -155,8 +155,10 @@ impl WorkflowApi {
             batches.push(batch);
         }
         let last = batches.last().unwrap().last().unwrap();
-        let run_id = if task.new_run_id.is_empty() && task.new_run_events.is_none()
-            && last.event_type() != EventType::WorkflowExecutionContinuedAsNew {
+        let run_id = if task.new_run_id.is_empty()
+            && task.new_run_events.is_none()
+            && last.event_type() != EventType::WorkflowExecutionContinuedAsNew
+        {
             String::new()
         } else {
             successor_id(last, task.new_run_id)?
@@ -261,26 +263,60 @@ impl WorkflowApi {
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
                 let previous_run_id = start.continued_execution_run_id.clone();
                 let time = crate::time::time_value(first.event_time.as_ref());
-                let (state,mode,previous_last_write_version) = if previous_run_id.is_empty() {
-                    (MutableState::new(shard.clone(),settings,ns,&key.workflow_id,&key.run_id,time),CreateWorkflowMode::BrandNew,0)
+                let (state, mode, previous_last_write_version) = if previous_run_id.is_empty() {
+                    (
+                        MutableState::new(
+                            shard.clone(),
+                            settings,
+                            ns,
+                            &key.workflow_id,
+                            &key.run_id,
+                            time,
+                        ),
+                        CreateWorkflowMode::BrandNew,
+                        0,
+                    )
                 } else {
                     // Do not acquire a second run lock. The current-row CAS
                     // fences a concurrent promotion or replacement after this read.
-                    if uuid::Uuid::parse_str(&previous_run_id).is_err() || previous_run_id == key.run_id || start.original_execution_run_id != key.run_id {
+                    if uuid::Uuid::parse_str(&previous_run_id).is_err()
+                        || previous_run_id == key.run_id
+                        || start.original_execution_run_id != key.run_id
+                    {
                         return Err(Error::invalid_argument("invalid successor predecessor"));
                     }
-                    let prior = shard.get_workflow_execution(WorkflowKeyRequest{
-                        shard_id:shard.shard_id(), namespace_id:key.namespace_id.clone(),workflow_id:key.workflow_id.clone(),
-                        run_id:previous_run_id.clone(),archetype_id:workflow_archetype_id(),
-                    }).await?;
-                    let predecessor = MutableState::from_record(shard.clone(),settings,ns,prior.state,prior.db_record_version)?;
+                    let prior = shard
+                        .get_workflow_execution(WorkflowKeyRequest {
+                            shard_id: shard.shard_id(),
+                            namespace_id: key.namespace_id.clone(),
+                            workflow_id: key.workflow_id.clone(),
+                            run_id: previous_run_id.clone(),
+                            archetype_id: workflow_archetype_id(),
+                        })
+                        .await?;
+                    let predecessor = MutableState::from_record(
+                        shard.clone(),
+                        settings,
+                        ns,
+                        prior.state,
+                        prior.db_record_version,
+                    )?;
                     let info = predecessor.execution_info();
                     let previous_version = predecessor.last_write_version()?;
-                    if predecessor.is_running() || info.new_execution_run_id != key.run_id ||
-                        info.first_execution_run_id != start.first_execution_run_id || previous_version != version {
-                        return Err(Error::unavailable("replicated successor does not match predecessor"));
+                    if predecessor.is_running()
+                        || info.new_execution_run_id != key.run_id
+                        || info.first_execution_run_id != start.first_execution_run_id
+                        || previous_version != version
+                    {
+                        return Err(Error::unavailable(
+                            "replicated successor does not match predecessor",
+                        ));
                     }
-                    (predecessor.next_run_in_chain(&key.run_id,time),CreateWorkflowMode::UpdateCurrent,previous_version)
+                    (
+                        predecessor.next_run_in_chain(&key.run_id, time),
+                        CreateWorkflowMode::UpdateCurrent,
+                        previous_version,
+                    )
                 };
                 lease.install(state)?;
                 Write::Create {
