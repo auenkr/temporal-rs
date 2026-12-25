@@ -67,7 +67,143 @@ jobs:
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
       RUST_SDK_CLIENT: ${{ github.workspace }}/rust/target/release/examples/official_sdk
-<<<<<<< HEAD
       ACTIVE_SCHEDULE: ${{ github.workspace }}/rust/target/release/examples/active_schedule
-=======
       RUST_APPLICATION: ${{ github.workspace }}/rust/target/release/examples/application_worker
+      ITERATIONS: ${{ inputs.iterations || '10' }}
+      EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      # Focused queue runs retain the production checkpoint cadence.
+      DYNAMIC_CONFIG: ${{ inputs.scenario == 'queue_executors' && 'config/dynamicconfig.yaml' || 'config/matrix.yaml' }}
+      EVALS_LOG_LEVEL: ${{ inputs.log_level || 'info' }}
+      RESULTS: ${{ github.workspace }}/results
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Inventory public frontend dispatch
+        run: |
+          mkdir -p "$RESULTS"
+          python3 evals/scripts/frontend-inventory.py | tee "$RESULTS/frontend-rpcs.tsv"
+        shell: bash
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - name: Build the Go server and schema tool
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          overlay=()
+          if [[ "$EVALS_SCENARIO" == scheduler_reverse || "$EVALS_SCENARIO" == scheduler_predispatch ]]; then
+            python3 ../evals/scripts/scheduler-reverse-overlay.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/scheduler-overlay.json")
+          fi
+          go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - name: Build the harness
+        working-directory: evals
+        run: go build -o ../bin/evals ./cmd/evals
+      - name: Install the Rust toolchain
+        working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+      - name: Build the Rust server
+        working-directory: rust
+        run: |
+          if [[ "$EVALS_SCENARIO" == scheduler_chain || "$EVALS_SCENARIO" == scheduler_reverse || "$EVALS_SCENARIO" == scheduler_predispatch ]]; then
+            cargo build --release -p temporal-server --locked --features eval-scheduler-chain
+          elif [[ "$EVALS_SCENARIO" == scheduler_delivery ]]; then
+            cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-delivery
+          elif [[ "$EVALS_SCENARIO" == scheduler_active ]]; then
+            cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-start
+          else
+            cargo build --release -p temporal-server --locked
+          fi
+      - name: Build isolated scheduler invocation
+        if: inputs.scenario == 'scheduler_active'
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-chasm --features eval-scheduler-dispatch --example active_schedule
+      - name: Build the official Rust SDK application
+        if: inputs.scenario == 'official_sdk'
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-worker --features sdk --example official_sdk
+      - name: Build the official SDK application worker
+        if: inputs.scenario == 'application_worker'
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-worker --features sdk --example application_worker
+      - name: Compare rendered configurations
+        run: evals/scripts/compare-render-config.sh "$RESULTS/render-config"
+      - name: Install the schema
+        run: |
+          mkdir -p "$RESULTS"
+          for run in baseline negative; do
+            evals/scripts/setup-postgres.sh "temporal_$run" "temporal_visibility_$run"
+          done
+      - name: Baseline (all services in Go)
+        working-directory: evals
+        env:
+          DBNAME: temporal_baseline
+          VISIBILITY_DBNAME: temporal_visibility_baseline
+        run: >-
+          ../bin/evals run -label baseline -iterations "$ITERATIONS"
+          -out "$RESULTS/baseline.json" -logs "$RESULTS/baseline-logs"
+      - name: Read production service registry
+        working-directory: rust
+        run: cargo run --quiet --release --locked -p temporal-server --example implemented_services > "$RESULTS/registered.txt"
+      - name: Compare individual and combined Rust swaps with the Go baseline
+        id: selection
+        working-directory: evals
+        env:
+          frontend: ${{ inputs.frontend || 'auto' }}
+          history: ${{ inputs.history || 'auto' }}
+          matching: ${{ inputs.matching || 'auto' }}
+          worker: ${{ inputs.worker || 'auto' }}
+        run: bash scripts/production-matrix.sh
+      - name: Unported Rust services must fail the run
+        if: ${{ !cancelled() && steps.selection.outputs.unported != '' }}
+        working-directory: evals
+        env:
+          DBNAME: temporal_negative
+          VISIBILITY_DBNAME: temporal_visibility_negative
+          UNPORTED: ${{ steps.selection.outputs.unported }}
+        run: ../bin/evals negative -services "$UNPORTED" -out-dir "$RESULTS/negative"
+      - name: Compare official Rust SDK client and poller across all 16 service combinations
+        if: success() && inputs.scenario == 'application_worker'
+        working-directory: evals
+        run: |
+          (cd ../rust && cargo build --release --locked -p temporal-server --features worker-batch)
+          bash scripts/production-matrix.sh application-worker
+      - name: Build the isolated namespace Worker after checking production guards
+        if: ${{ success() && (inputs.scenario == 'all' || !inputs.scenario) }}
+        working-directory: rust
+        run: cargo build --release --locked -p temporal-server --features worker-batch
+      - name: Compare isolated Rust Worker against all eight Go Worker controls
+        if: ${{ success() && (inputs.scenario == 'all' || !inputs.scenario) }}
+        working-directory: evals
+        shell: bash
+        run: |
+          failed=0
+          for control in baseline rust_frontend rust_history rust_matching rust_frontend_history rust_frontend_matching rust_history_matching rust_together; do
+            peers=()
+            case "$control" in
+              baseline) ;;
+              rust_together) peers=(frontend history matching) ;;
+              *) IFS=_ read -ra peers <<< "${control#rust_}" ;;
+            esac
+            if ! bash scripts/production-matrix.sh isolated-worker "$control" "${peers[@]}"; then
+              echo "::error::Isolated Worker failed for $control. See worker_$control.json and server logs."
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evals
+          path: results
+          if-no-files-found: error
