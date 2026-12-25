@@ -71,6 +71,13 @@ jobs:
           cargo test -p temporal-worker --locked --lib scanner:: | tee "$RUNNER_TEMP/unit.log"
           grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/unit.log"
 
+      - name: Check server inventory target guards without opening SQL
+        working-directory: rust
+        run: |
+          set -o pipefail
+          cargo test -p temporal-server --locked --features worker-batch --lib history_inventory_tests | tee "$RUNNER_TEMP/inventory.log"
+          grep -F 'rejects_target_overrides_before_opening_inventory ... ok' "$RUNNER_TEMP/inventory.log"
+
   compare:
     name: ${{ matrix.store }} / ${{ matrix.scenario }}
     runs-on: ubuntu-24.04

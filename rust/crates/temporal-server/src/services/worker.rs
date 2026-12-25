@@ -271,12 +271,7 @@ async fn with_history_inventory(
         .get(&persistence.default_store)
         .and_then(|s| s.sql.clone())
         .ok_or("history scanner eval requires SQL")?;
-    if sql.database_name != "temporal_scanner_eval"
-        || !sql
-            .connect_addr
-            .parse::<std::net::SocketAddr>()
-            .is_ok_and(|address| address.ip().is_loopback())
-        || !matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
+    if !isolated_history_sql(&sql)
         || keys::HISTORY_SCANNER_VERIFY_RETENTION
             .get(&shared.dynamic_config)
             .get()
@@ -308,4 +303,53 @@ async fn with_history_inventory(
         shards,
         shared.clients.frontend(),
     ))
+}
+
+// The PostgreSQL connector applies trimmed host and port attributes after
+// parsing connect_addr. This fixture needs no connection overrides.
+#[cfg(feature = "worker-batch")]
+fn isolated_history_sql(sql: &temporal_config::Sql) -> bool {
+    sql.database_name == "temporal_scanner_eval"
+        && sql.connect_protocol == "tcp"
+        && sql.connect_attributes.is_empty()
+        && matches!(sql.plugin_name.as_str(), "postgres12" | "mysql8")
+        && sql
+            .connect_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback() && address.port() != 0)
+}
+
+#[cfg(all(test, feature = "worker-batch"))]
+mod history_inventory_tests {
+    use super::isolated_history_sql;
+    use temporal_config::Sql;
+
+    #[test]
+    fn rejects_target_overrides_before_opening_inventory() {
+        let mut sql = Sql {
+            database_name: "temporal_scanner_eval".into(),
+            plugin_name: "postgres12".into(),
+            connect_protocol: "tcp".into(),
+            connect_addr: "127.0.0.1:5432".into(),
+            ..Sql::default()
+        };
+        assert!(isolated_history_sql(&sql));
+        for key in ["host", " host ", "port", "dbname", "options"] {
+            sql.connect_attributes.insert(key.into(), "override".into());
+            assert!(!isolated_history_sql(&sql));
+            sql.connect_attributes.clear();
+        }
+        sql.plugin_name = "mysql8".into();
+        assert!(isolated_history_sql(&sql));
+        sql.connect_protocol = "unix".into();
+        assert!(!isolated_history_sql(&sql));
+        sql.connect_protocol = "tcp".into();
+        for addr in ["192.0.2.1:3306", "localhost:3306", "127.0.0.1:0"] {
+            sql.connect_addr = addr.into();
+            assert!(!isolated_history_sql(&sql));
+        }
+        sql.connect_addr = "127.0.0.1:3306".into();
+        sql.database_name = "temporal".into();
+        assert!(!isolated_history_sql(&sql));
+    }
 }
