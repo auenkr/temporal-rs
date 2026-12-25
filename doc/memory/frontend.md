@@ -1104,3 +1104,14 @@ replication configurations (51690355952), joint HTTP takeover
 (51690356583) and full CI (51690240484). These changes are separate
 from the HTTP completion candidate 67bb2ad9, whose exact-head SDK
 and CI results are 51681666242 and 51681666411.
+
+### Forwarding after controller snapshot
+
+6019c68e passed CI 51721995102, Worker 51721995159, SDK 51721995164,
+plaintext 51721995053 and mTLS 51721994966. Integrating that head with
+5bd55ff8 gave 919987de. All five workflows passed on that exact merge.
+CI 51730600644 includes individual and combined service swaps, Worker
+51730600914 exercises takeover, and 51730600602 runs the official SDK.
+Plaintext 51730600579 passed 15 jobs and mTLS 51730600781 passed eight.
+This verifies outbound gateway forwarding. Native HTTPS, rotation and
+the namespace Worker handoff remain on separate branches.
