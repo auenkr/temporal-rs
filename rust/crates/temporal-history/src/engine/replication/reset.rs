@@ -79,14 +79,13 @@ impl WorkflowApi {
         key: &WorkflowKey,
         remote: &VersionHistory,
         base: BaseExecutionInfo,
-        first_id: i64,
+        first: &HistoryEvent,
+        clock: (i64,i64),
         time: crate::time::Time,
     ) -> Result<(MutableState, Write)> {
         let last = ancestor(&base);
-        if first_id != last.event_id + 1 {
-            return Err(Error::unavailable(
-                "replicated reset is missing its first batch",
-            ));
+        if first.event_id != last.event_id + 1 {
+            return Err(backfill::retry(key,last.event_id,last.version,first,"Resend events due to missing mutable state"));
         }
         let shard = self.shard()?;
         let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
@@ -97,11 +96,11 @@ impl WorkflowApi {
             run_id: base.run_id.clone(),
             archetype_id: workflow_archetype_id(),
         };
-        let current = shard.get_current_execution(lookup.clone()).await?;
-        if current.run_id != base.run_id {
-            return Err(Error::NotPorted("replicated reset of a non-current base"));
-        }
-        let record = shard.get_workflow_execution(lookup).await?;
+        let missing = || backfill::retry(key,0,0,first,"Resend events due to reset workflow");
+        let record = match shard.get_workflow_execution(lookup.clone()).await {
+            Err(err) if is_not_found(&err) => return Err(missing()),
+            result => result?,
+        };
         let old = MutableState::from_record(
             shard.clone(),
             (self.settings)(&key.namespace_id),
@@ -133,7 +132,24 @@ impl WorkflowApi {
                     && version_history::copy_until_lca(branch, &last)
                         .is_ok_and(|local| local.items == prefix.items)
             })
-            .ok_or_else(|| Error::unavailable("replicated reset missing matching base branch"))?;
+            .ok_or_else(missing)?;
+        let current = shard.get_current_execution(lookup.clone()).await?;
+        let other;
+        let incumbent = if current.run_id == base.run_id {
+            &old
+        } else {
+            let record = shard.get_workflow_execution(WorkflowKeyRequest{run_id:current.run_id.clone(),..lookup}).await?;
+            other = MutableState::from_record(shard.clone(),(self.settings)(&key.namespace_id),namespace.clone(),record.state,record.db_record_version)?;
+            if other.execution_info().first_execution_run_id != old.execution_info().first_execution_run_id || !other.execution_info().transition_history.is_empty() {
+                return Err(Error::NotPorted("reset across unrelated histories"));
+            }
+            &other
+        };
+        let version = if incumbent.is_running() {incumbent.last_write_version()?} else {incumbent.close_version()?};
+        let wins = clock > (version,incumbent.execution_info().last_running_clock);
+        if wins && incumbent.is_running() {
+            return Err(Error::NotPorted("reset needs current termination"));
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut rebuilt = self
             .replay(
@@ -150,9 +166,9 @@ impl WorkflowApi {
             .await?;
         rebuilt.restart_timeouts(&loader(shard.as_ref())).await?;
         let write = Write::Create {
-            mode: CreateWorkflowMode::UpdateCurrent,
-            previous_run_id: base.run_id.clone(),
-            previous_last_write_version: old.last_write_version()?,
+            mode: if wins {CreateWorkflowMode::UpdateCurrent} else {CreateWorkflowMode::BypassCurrent},
+            previous_run_id: if wins {current.run_id} else {String::new()},
+            previous_last_write_version: if wins {version} else {0},
             check_run_already_exists: true,
         };
         rebuilt.set_base_run(base);

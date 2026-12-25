@@ -1,0 +1,85 @@
+package main
+
+import (
+"context"
+"fmt"
+
+"github.com/google/uuid"
+commonpb "go.temporal.io/api/common/v1"
+enumspb "go.temporal.io/api/enums/v1"
+historypb "go.temporal.io/api/history/v1"
+details "go.temporal.io/server/api/errordetails/v1"
+historyspb "go.temporal.io/server/api/history/v1"
+"go.temporal.io/server/api/historyservice/v1"
+workflowspb "go.temporal.io/server/api/workflow/v1"
+"google.golang.org/grpc/codes"
+"google.golang.org/grpc/status"
+"google.golang.org/protobuf/proto"
+)
+
+// Fresh keys keep the live stream from repairing the intentionally omitted base.
+func delayedReset(ctx context.Context,peer *restoreCluster,client historyservice.HistoryServiceClient,name,ns string,closed,opened *historypb.History) error {
+wid:=uuid.NewString()
+run:=func()*commonpb.WorkflowExecution{return &commonpb.WorkflowExecution{WorkflowId:wid,RunId:uuid.NewString()}}
+old,a,b,stale:=run(),run(),run(),run()
+base:=proto.Clone(closed).(*historypb.History)
+start:=base.Events[0].GetWorkflowExecutionStartedEventAttributes()
+start.WorkflowId,start.FirstExecutionRunId,start.OriginalExecutionRunId=wid,old.RunId,old.RunId
+v:=base.Events[0].Version
+fork:=func(target *commonpb.WorkflowExecution,delta int64)*historypb.History{
+h:=proto.Clone(opened).(*historypb.History)
+copy(h.Events[:3],base.Events[:3])
+f:=h.Events[3].GetWorkflowTaskFailedEventAttributes()
+f.BaseRunId,f.NewRunId=old.RunId,target.RunId
+for _,e:=range h.Events[3:] {e.TaskId+=delta}
+return h
+}
+ha,hb,hs:=fork(a,0),fork(b,100),fork(stale,50)
+send:=func(target *commonpb.WorkflowExecution,events []*historypb.HistoryEvent)error{
+raw,err:=proto.Marshal(&historypb.History{Events:events})
+if err!=nil{return err}
+req:=&historyservice.ReplicateEventsV2Request{NamespaceId:ns,WorkflowExecution:target,VersionHistoryItems:[]*historyspb.VersionHistoryItem{{Version:v,EventId:events[len(events)-1].EventId}},Events:&commonpb.DataBlob{EncodingType:enumspb.ENCODING_TYPE_PROTO3,Data:raw}}
+if target!=old && events[0].EventId>3 {req.BaseExecutionInfo=&workflowspb.BaseExecutionInfo{RunId:old.RunId,LowestCommonAncestorEventId:3,LowestCommonAncestorEventVersion:v}}
+_,err=client.ReplicateEventsV2(ctx,req)
+return err
+}
+current:=func(want *commonpb.WorkflowExecution)error{
+s,err:=client.GetMutableState(ctx,&historyservice.GetMutableStateRequest{NamespaceId:ns,Execution:&commonpb.WorkflowExecution{WorkflowId:wid}})
+if err!=nil{return err}
+if !proto.Equal(s.Execution,want)||s.NextEventId!=6||s.WorkflowStatus!=enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING{return fmt.Errorf("want current %v got %v",want,s)}
+return nil
+}
+for _,bounds:=range [][3]int64{{3,v,5},{0,0,4}}{
+st:=status.Convert(send(a,ha.Events[bounds[2]-1:]))
+if st.Code()!=codes.Aborted||len(st.Details())!=1{return fmt.Errorf("missing retry for %v: %v",bounds,st)}
+r,ok:=st.Details()[0].(*details.RetryReplicationFailure)
+if !ok||r.NamespaceId!=ns||r.WorkflowId!=wid||r.RunId!=a.RunId||r.StartEventId!=bounds[0]||r.StartEventVersion!=bounds[1]||r.EndEventId!=bounds[2]||r.EndEventVersion!=v{return fmt.Errorf("wrong retry %v",st.Details())}
+}
+for _,events:=range [][]*historypb.HistoryEvent{ha.Events[:2],ha.Events[2:3],ha.Events[3:]}{
+if err:=send(a,events);err!=nil{return fmt.Errorf("repair %d: %w",events[0].EventId,err)}
+}
+for i:=0;i<2;i++{
+for _,events:=range [][]*historypb.HistoryEvent{base.Events[:2],base.Events[2:3],base.Events[3:]}{
+if err:=send(old,events);err!=nil{return fmt.Errorf("late base %d: %w",events[0].EventId,err)}
+if err:=current(a);err!=nil{return err}
+}
+if err:=send(a,ha.Events[3:]);err!=nil{return err}
+}
+last:=ha.Events[4]
+end:=&historypb.HistoryEvent{EventId:6,Version:v,TaskId:last.TaskId+1,EventTime:last.EventTime,EventType:enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,Attributes:&historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{WorkflowExecutionTerminatedEventAttributes:&historypb.WorkflowExecutionTerminatedEventAttributes{Reason:"second reset"}}}
+ha.Events=append(ha.Events,end)
+if err:=send(a,ha.Events[5:]);err!=nil{return fmt.Errorf("close first reset: %w",err)}
+for i:=0;i<2;i++{
+for _,entry:=range []struct{target *commonpb.WorkflowExecution; h *historypb.History}{{b,hb},{stale,hs}}{
+if err:=send(entry.target,entry.h.Events[3:]);err!=nil{return fmt.Errorf("sibling reset %s: %w",entry.target.RunId,err)}
+if err:=current(b);err!=nil{return err}
+}
+}
+for target,want:=range map[*commonpb.WorkflowExecution]*historypb.History{old:base,a:ha,b:hb,stale:hs}{
+got,err:=fullLocalHistory(ctx,peer.workflow,name,target)
+if err!=nil{return err}
+if !proto.Equal(got,want){return fmt.Errorf("reset history differs %v vs %v",got,want)}
+}
+fmt.Println("verified reset retry ranges (3,5) (0,4), delayed base, duplicate delivery, newer and stale sibling resets")
+return nil
+}

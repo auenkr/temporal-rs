@@ -12,6 +12,10 @@ pub(super) fn gap(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent
     } else {
         "Resend events due to out of order delivery"
     };
+    retry(key,id,version,first,message)
+}
+
+pub(super) fn retry(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent, message: &'static str) -> Error {
     ServiceError::new(
         ErrorKind::RetryReplication(RetryReplicationFailure {
             namespace_id: key.namespace_id.clone(),
@@ -27,6 +31,11 @@ pub(super) fn gap(key: &WorkflowKey, id: i64, version: i64, first: &HistoryEvent
     .into()
 }
 
+pub(super) enum Late {
+    Continuation(String),
+    Reset,
+}
+
 // A matching chain ID alone is insufficient: verify the current run's
 // immutable start names this exact predecessor before bypassing current.
 pub(super) async fn current_successor(
@@ -34,7 +43,7 @@ pub(super) async fn current_successor(
     key: &WorkflowKey,
     chain: &str,
     version: i64,
-) -> Result<Option<String>> {
+) -> Result<Option<Late>> {
     let mut req = WorkflowKeyRequest {
         shard_id: shard.shard_id(),
         namespace_id: key.namespace_id.clone(),
@@ -78,11 +87,15 @@ pub(super) async fn current_successor(
         .first()
         .ok_or_else(|| Error::unavailable("missing current start"))?;
     let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+    if first.event_id == 1 && first.version == version && start.original_execution_run_id == key.run_id &&
+        info.base_execution_info.as_ref().is_some_and(|b| b.run_id == key.run_id) {
+        return Ok(Some(Late::Reset));
+    }
     Ok((first.event_id == 1
         && first.version == version
         && start.continued_execution_run_id == key.run_id
         && start.original_execution_run_id == current.run_id)
-        .then_some(current.run_id))
+        .then_some(Late::Continuation(current.run_id)))
 }
 
 impl WorkflowApi {
@@ -142,6 +155,7 @@ impl WorkflowApi {
                     }
                     expected += 1;
                 }
+                let base_execution_info = task.base_execution_info.clone().filter(|b| events[0].event_id > b.lowest_common_ancestor_event_id);
                 self.apply_replication_history(
                     source,
                     HistoryTaskAttributes {
@@ -150,6 +164,7 @@ impl WorkflowApi {
                         run_id: gap.run_id.clone(),
                         version_history_items: branch.items.clone(),
                         events: Some(blob),
+                        base_execution_info,
                         ..Default::default()
                     },
                 )
