@@ -27,6 +27,8 @@ Actions runs:
 - 51712742995 (CI) on `2f6aab93`: passed, the check job and all evals.
 - On `t3/claude-m8-dlq-id-reuse`: 51714777322 (CI) on `2de54cde` and 51717437281 (Persistence) on `79fdc1ca` passed.
   51713978462 (Persistence) failed because the test harness could not decode the answer of a Rust merge.
+- This branch with that one merged: live eval 51720600082 on `7ca9e4c4`, CI 51720956884 and Persistence 51721021958 on
+  `0e1211cb` (the same code, formatted): running.
 
 The live eval runs Go, Rust and Go Workers in turn on two clusters with Go frontends, History and Matching. Each
 stage covers catch-up after a stop, create, update, a name collision into the DLQ, user data in both directions and
@@ -87,8 +89,8 @@ no live check. MySQL, SQLite and Cassandra were not checked live.
 - Rows are deleted before the ack level is written, so every row that is left is unmerged. Resetting the ack level
   recovers hidden messages, see above. Set `version` to 0 too, or Go cannot update it again.
 - With a page token, Go deletes from the ack level to the end of the page, so also rows that the page skipped. Rust
-  deletes only rows that it applied and whose content is unchanged (on `t3/claude-m8-dlq-id-reuse`; before, the IDs
-  from the first to the last message of the page).
+  deletes only rows that it applied and whose content is unchanged (before the merge of
+  `t3/claude-m8-dlq-id-reuse`, the IDs from the first to the last message of the page).
 - Workers deliver at least once: a stop between the DLQ write and the next poll makes the next Worker write the task
   again. Versions make a repeated task a no-op.
 - Queue v2 (History's DLQ) does not have this problem by its source: a delete keeps the row with the highest ID and
@@ -97,7 +99,7 @@ no live check. MySQL, SQLite and Cassandra were not checked live.
 
 ## ID reuse investigation
 
-Branch `t3/claude-m8-dlq-id-reuse` (from `cd601ad6`). The expectations are in
+Done on `t3/claude-m8-dlq-id-reuse` (from `cd601ad6`, head `c02dcb73`), then merged into this branch. The expectations are in
 `evals/history/testdata/persistence/namespace_dlq_test.go`. Run 51717437281 had the same 132 outcomes on PostgreSQL,
 MySQL and SQLite: 22 scenarios, Go or Rust as the first writer, and three setups:
 
@@ -136,11 +138,21 @@ row, of the skipped ones). `lost` means deleted without being applied. The write
 
 Limits of the evidence:
 
-- Interrupted Rust merges in the Go test repeat the steps of `merge_dlq`; the tests of `temporal-namespace-store`
-  interrupt the real one, on SQLite. Rust purges use Go's handler on the Rust queue, not the Rust admin service.
+- In run 51717437281, interrupted Rust merges repeated the steps of `merge_dlq`. Since the merge into this branch, the
+  test interrupts the real one in the Rust process, after it reads or before it deletes. Rust purges use Go's handler on the Rust queue, not the Rust admin service.
 - A test with real races lost nothing with Rust merges only (`current`), or with Go and Rust merges (`high-water`). It
   is weak for Rust: most Rust mergers finished one merge while the writers ran. It skips SQLite.
-- Cassandra was not looked at. No live two-cluster run has the new delete.
+- Cassandra was not looked at.
+
+Risks that remain by decision:
+
+- Go merges can delete unapplied tasks, and Go or Rust purges to an old ID can too. Merge or purge from one place at a
+  time, and list again before a purge with an ID.
+- A purge without an end hides all later tasks. Give the ID of the last listed message instead.
+- The guarded delete compares content. Sources deliver at least once, so a repeated task can have the same bytes and
+  the ID of the one that was merged, and is then deleted as well. That is harmless while the namespace still has what
+  the task sets, as versions make the repetition a no-op. If the namespace was deleted between applying and deleting,
+  the repetition would have created it again, and now does not. Without a unique ID the rows cannot be told apart.
 
 ## Deviations
 
@@ -155,9 +167,9 @@ Limits of the evidence:
 
 ## Next steps
 
-1. Wait for the coordinator's choice between the options in "ID reuse investigation".
-2. Coordinator's decision: the stored ack level stays respected and hidden rows are not purged. Defaults change only
-   after options and evidence are reported. Branch `t3/claude-m8-dlq-id-reuse` investigates ID reuse, see below.
+1. Check the runs of the merged branch, see "Actions runs".
+2. Coordinator's decision: keep the defaults, the guarded delete and a listing that is only a library function. No
+   schema, endpoint or purge changes. The risks that remain are listed in "ID reuse investigation".
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 4. Wide events, operator repair and the CHASM transport.
