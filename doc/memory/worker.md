@@ -216,7 +216,7 @@ recovery eval. The CLI identity contains the PID of the actual Rust server.
   batches. Admin batches run only in `temporal-system`, so the service does not reach them yet; only
   tests in the crate do.
 - The namespace scheduler injects `HistoryMigrationTarget` using the existing History client.
-  Go History serves the scheduler RPC. Rust History still needs the scheduler service.
+  Go History creates real schedules. Rust History handles reservations and migration conflicts.
 - All workers of the process share one sticky cache, one spec builder and one limit for admin batches.
 - The limit for starts of a scheduler follows the dynamic configuration while the worker runs. It is
   the share of this host: rate * local / total.

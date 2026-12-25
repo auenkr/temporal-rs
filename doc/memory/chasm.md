@@ -508,7 +508,7 @@ business ID with different notes to check that the first write survives.
 The direct Go test client must restore service errors from gRPC status so
 the production activity can distinguish AlreadyExists from Unavailable.
 
-Rust History still lacks SchedulerService and scheduler task execution.
+See the History reservation slice below for SchedulerService coverage.
 The live handoff uses Go History, with dedicated worker queues. It does
 not establish general shared polling, reverse migration or takeover with
 running workflows.
@@ -522,3 +522,37 @@ LegacyToCreateFromMigrationStateRequest to reach the collision and check
 the retryable serviceerror.Unavailable result. The three-host routing
 test also passed in job 159853580348. It checks 30 nested schedule IDs,
 which the single-host handoff cannot distinguish.
+
+## History scheduler reservations
+
+Rust History registers SchedulerService on the existing History endpoint.
+CreateSentinel reserves the schedule ID under the scheduler archetype.
+The current-run lock protects the decision and the run lock protects
+the tree. Record the prefixed request ID, schedule info, EventLog child
+and scheduler.idle task together. A duplicate reservation must not move
+the deadline. The idle task is due 15 minutes after creation. On expiry,
+close the sentinel, persist the event log and schedule retention. A new
+reservation after closure uses a conditional current-run replacement.
+
+CreateFromMigrationState distinguishes a running sentinel (Unavailable,
+the V1 workflow must keep running) from a running real schedule
+(AlreadyExists, the migration activity already succeeded). A mismatch
+between the outer and nested namespace IDs is InvalidArgument.
+DescribeSchedule hides sentinels behind the scheduler NotFound response.
+The scheduler_sentinel eval creates the real schedule and one reservation
+on Go, reserves another ID on the selected History owner, then restarts
+Go History for conflict checks and a read of the original real schedule.
+
+A fresh migration still returns Unimplemented. Do not acknowledge it
+before generator and invoker state, pending starts, callbacks, visibility
+and task execution are supported. Rust does not describe or mutate real
+schedules, create them through CreateSchedule or migrate them back to V1.
+The expiry test advances the CHASM test clock across the deadline. The
+live comparison does not wait 15 minutes or verify retention deletion.
+Shared worker polling remains guarded.
+
+At 612fe982, Actions 51720463755 passed all eight scheduler_sentinel
+comparisons, including four Rust History handoffs back to Go. CI
+51720428153 passed all 176 comparisons and the idle deadline reload
+test. Nexus delivery 51721787746 passed all eight comparisons after
+extracting the shared History CHASM persistence backend.
