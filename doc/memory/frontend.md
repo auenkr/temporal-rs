@@ -1210,3 +1210,25 @@ trust roots, forced session revocation, or recovery from partial writes.
 Full CI 51716451356 passed at c89f0c8a, including the Go comparison
 matrix in job 159878039011. This follow-up stays separate from the
 Worker recovery integration.
+
+### Paused scheduler handoff with HTTPS
+
+28dfcdf4990f63fa4b2f9865cac52546c4b7446e combines 49210989 and 4102e341
+with M1's 03f303b7. The latter reads the exact V1 run through Frontend
+after swapping History, before sending the migration signal. The Worker
+workflow retains the paused comparison before the focused exit and runs
+the global CLI and scanner assertions in the full suite. Keep shared
+polling, active and pending migrations and outbound starts guarded.
+The paused test uses isolated SDK queues.
+
+All six Actions workflows passed on this commit. Full CI 51761749721,
+Worker 51761749858, official SDK 51761749923 and the eight mTLS cases
+51761749867 passed. Focused Worker 51761749877 passed all four Go and
+Rust History and Worker pairs. Scheduler visibility 51761749810 compared
+ten iterations per configuration against Go.
+
+These checks do not cover the immediate failback issue inherited from
+the History receiver. M2's diagnostic 51761283736 on the earlier base
+reproduced missing termination events with both immediate Rust receivers.
+The immediate Go receivers and all four catch-up controls passed. Keep
+that issue separate from the scheduler result. No receiver fix is included.
