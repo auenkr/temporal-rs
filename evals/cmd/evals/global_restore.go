@@ -355,6 +355,24 @@ func globalRestore() (err error) {
 		return nil
 	}
 	if relay != nil {
+		if standby.reverse != nil {
+			// The wire watermark can advance before the first throttled shard
+			// write. Establish the durable baseline before withholding an ack.
+			if err := awaitRestore(ctx, "reverse shard 1 reader persisted before failover", func(ctx context.Context) error {
+				shard, err := adminservice.NewAdminServiceClient(standby.conn).GetShard(ctx, &adminservice.GetShardRequest{ShardId: 1})
+				if err != nil {
+					return err
+				}
+				reader := shard.GetShardInfo().GetQueueStates()[3].GetReaderStates()[1<<32|1]
+				if len(reader.GetScopes()) == 0 {
+					return fmt.Errorf("waiting for first reverse checkpoint")
+				}
+				fmt.Printf("reverse initial persisted shard=1 exclusive=%d\n", reader.Scopes[0].GetRange().GetInclusiveMin().GetTaskId())
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
 		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
 			return err
 		}
