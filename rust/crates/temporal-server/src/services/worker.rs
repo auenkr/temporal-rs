@@ -83,7 +83,10 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
             && shared.config.persistence.default_store_type() == "sql"
             && temporal_worker::scanner::is_enabled(&shared.dynamic_config)
         {
-            let tasks = shared.persistence.task_manager().map_err(|e| e.to_string())?;
+            let tasks = shared
+                .persistence
+                .task_manager()
+                .map_err(|e| e.to_string())?;
             global.with_scanner(tasks, shared.clients.frontend())
         } else {
             global
