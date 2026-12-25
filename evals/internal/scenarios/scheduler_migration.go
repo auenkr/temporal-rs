@@ -189,22 +189,42 @@ func migrationList(ctx context.Context, env *Env, id string) error {
 
 // VerifyWorkerMigration checks persisted state independently of the worker.
 // The target ID starts with id, whereas the legacy scheduler workflow does not.
-func VerifyWorkerMigration(ctx context.Context,env *Env,ns,id string)(string,error){
-    mark,err:=generatorRow(ctx,ns,id,5*time.Second)
-    if err!=nil{return "",err}
-    deadline:=time.Now().Add(30*time.Second)
-    for{
-        current,err:=generatorRow(ctx,ns,id,5*time.Second)
-        if err!=nil{return "",err}
-        if current.After(mark){break}
-        if time.Now().After(deadline){return "",fmt.Errorf("no tick after %v",mark)}
-        select{case <-ctx.Done():return "",ctx.Err();case <-time.After(500*time.Millisecond):}
-    }
-    run,s,err:=migrationRows(ctx,ns,id)
-    if err!=nil{return "",err}
-    if run==""||s.GetNamespace()!=env.Namespace||s.GetScheduleId()!=id||!s.GetSchedule().GetState().GetPaused()||s.GetInfo().GetActionCount()!=0||s.GetSchedule().GetAction().GetStartWorkflow().GetWorkflowId()!=id+"-target"{return "",fmt.Errorf("unexpected migrated scheduler %v",s)}
-    _,inv,_,err:=schedulerCallbackRows(ctx,ns,id)
-    if err!=nil{return "",err}
-    if len(inv.BufferedStarts)+len(inv.CancelWorkflows)+len(inv.TerminateWorkflows)!=0{return "",fmt.Errorf("unexpected pending work: %v",inv)}
-    return run,migrationList(ctx,env,id)
+func VerifyWorkerMigration(ctx context.Context, env *Env, ns, id string) (string, error) {
+	mark, err := generatorRow(ctx, ns, id, 5*time.Second)
+	if err != nil {
+		return "", err
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		current, err := generatorRow(ctx, ns, id, 5*time.Second)
+		if err != nil {
+			return "", err
+		}
+		if current.After(mark) {
+			break
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("no tick after %v", mark)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	run, s, err := migrationRows(ctx, ns, id)
+	if err != nil {
+		return "", err
+	}
+	if run == "" || s.GetNamespace() != env.Namespace || s.GetScheduleId() != id || !s.GetSchedule().GetState().GetPaused() || s.GetInfo().GetActionCount() != 0 || s.GetSchedule().GetAction().GetStartWorkflow().GetWorkflowId() != id+"-target" {
+		return "", fmt.Errorf("unexpected migrated scheduler %v", s)
+	}
+	_, inv, _, err := schedulerCallbackRows(ctx, ns, id)
+	if err != nil {
+		return "", err
+	}
+	if len(inv.BufferedStarts)+len(inv.CancelWorkflows)+len(inv.TerminateWorkflows) != 0 {
+		return "", fmt.Errorf("unexpected pending work: %v", inv)
+	}
+	return run, migrationList(ctx, env, id)
 }

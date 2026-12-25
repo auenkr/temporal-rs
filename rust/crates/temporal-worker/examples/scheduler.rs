@@ -204,7 +204,10 @@ async fn main() -> anyhow::Result<()> {
             client: history,
             fail: AtomicBool::new(true),
         }),
-        migration: eval_scheduler::target(env::var("EVAL_MIGRATION_ADDRESS").or_else(|_|env::var("HISTORY_ADDRESS"))?).await?,
+        migration: eval_scheduler::target(
+            env::var("EVAL_MIGRATION_ADDRESS").or_else(|_| env::var("HISTORY_ADDRESS"))?,
+        )
+        .await?,
     };
     let matching = Arc::new(EvalMatching(
         MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
