@@ -24,6 +24,7 @@ pub(crate) mod query_deadline;
 mod replication;
 mod reset;
 pub mod reset_versions;
+pub(crate) mod scheduler;
 mod session;
 mod signal;
 mod signal_with_start;

@@ -3,6 +3,7 @@
 pub mod concurrency;
 mod nexus;
 mod replication;
+mod scheduler;
 use std::sync::Arc;
 
 use async_trait::async_trait;

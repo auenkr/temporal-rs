@@ -8,6 +8,8 @@ mod activities;
 pub mod callbacks;
 mod chain;
 mod chasm;
+mod chasm_backend;
+mod scheduler;
 mod children;
 mod close;
 mod external;
