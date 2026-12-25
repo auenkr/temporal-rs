@@ -120,6 +120,8 @@ jobs:
           grep -F -- '--- PASS: TestRustFrontendBatchReplay' "$RUNNER_TEMP/frontend-batch.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestDeploymentDrainage$' ./cmd/evals | tee "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/migration-errors-eval-go-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/migration-errors-eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/visibility' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/schedule-live-handoff' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/schedule-state-eval-go-drainage' "$RUNNER_TEMP/drainage.log"

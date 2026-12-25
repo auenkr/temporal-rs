@@ -109,7 +109,7 @@ func TestScheduleTakeover(t *testing.T) {
 	matching := matchingservice.NewMatchingServiceClient(matchingConn)
 	versions, _ := workerdeployment.DrainageForEval(env.Namespace, namespaceID, cli, matching)
 	activities := scheduler.ActivitiesForEval(env.Namespace, namespaceID, cli.WorkflowService(), historyservice.NewHistoryServiceClient(conn))
-    chasmScheduler:=schedulerpb.NewSchedulerServiceClient(conn)
+    chasmScheduler:=scheduler.SchedulerForEval(conn)
     activities.SchedulerClient=chasmScheduler
 	startGo := func() func() {
 		w := worker.New(cli, queue, worker.Options{Identity: goScheduler})
