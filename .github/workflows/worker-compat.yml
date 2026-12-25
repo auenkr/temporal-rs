@@ -101,6 +101,8 @@ jobs:
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/chasm-migration/go-scheduler' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/chasm-migration/rust-scheduler' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-version' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-parent' "$RUNNER_TEMP/takeover.log"

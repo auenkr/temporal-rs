@@ -2,6 +2,8 @@ use temporal_proto::temporal::server::api::historyservice::v1::{
     self as history, history_service_client::HistoryServiceClient,
     history_service_server::HistoryService,
 };
+#[path = "support/scheduler.rs"]
+mod eval_scheduler;
 #[path = "support/matching.rs"]
 mod eval_matching;
 use eval_matching::EvalMatching;
@@ -92,6 +94,8 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => return Err(e.into()),
     };
     let matching = temporal_worker::sdk::NamespaceMatching {
+        migration: eval_scheduler::target("http://127.0.0.1:7234".into()).await?,
+        scheduler_settings: temporal_worker::scheduler::Settings::new(temporal_dynamicconfig::Collection::noop(),namespace.clone()),
         max_id_length: 1000,
         history: std::sync::Arc::new(EvalHistory(
             HistoryServiceClient::connect("http://127.0.0.1:7234").await?,

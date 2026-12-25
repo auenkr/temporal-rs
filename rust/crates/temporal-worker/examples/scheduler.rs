@@ -10,6 +10,8 @@ use std::{
     },
 };
 
+#[path = "support/scheduler.rs"]
+mod eval_scheduler;
 #[path = "support/matching.rs"]
 mod eval_matching;
 use eval_matching::EvalMatching;
@@ -119,10 +121,9 @@ impl HistoryService for FlakyHistory {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let namespace = env::var("TEMPORAL_NAMESPACE")?;
-    let settings = Settings::new(
-        temporal_dynamicconfig::Collection::noop(),
-        namespace.clone(),
-    );
+    let config=temporal_dynamicconfig::MemoryClient::new();
+    let _migration=env::var_os("EVAL_SCHEDULE_MIGRATION").map(|_|config.override_setting(&temporal_dynamicconfig::keys::ENABLE_CHASM_SCHEDULER_MIGRATION,true));
+    let settings=Settings::new(temporal_dynamicconfig::Collection::new(config),namespace.clone());
     let specs = Arc::new(SpecBuilder::new(|| DEFAULT_WARN_ITERATIONS, || 0));
     let mut registry = Registry::new();
     use temporal_worker::deployment::workflow::{DrainageSettings, register_with_drainage};
@@ -153,8 +154,21 @@ async fn main() -> anyhow::Result<()> {
         temporalio_client::ConnectionOptions::new(temporalio_client::Url::parse(&address)?)
             .identity(env::var("TEMPORAL_IDENTITY")?)
             .build();
+    let sdk_connection=temporalio_client::Connection::connect(options).await?;
+    if env::args().nth(1).as_deref()==Some("--migrate") {
+        let signal=temporal_proto::temporal::api::workflowservice::v1::SignalWorkflowExecutionRequest {
+            namespace,
+            workflow_execution: Some(WorkflowExecution{workflow_id:env::args().nth(2).ok_or_else(||anyhow::anyhow!("missing schedule workflow ID"))?,run_id:env::args().nth(3).unwrap_or_default()}),
+            signal_name:"migrate-to-chasm".into(),
+            identity:env::var("TEMPORAL_IDENTITY")?,
+            request_id:uuid::Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        sdk_connection.workflow_service().signal_workflow_execution(Request::new(Message::decode(signal.encode_to_vec().as_slice())?)).await?;
+        return Ok(())
+    }
     let sdk = temporalio_client::Client::new(
-        temporalio_client::Connection::connect(options).await?,
+        sdk_connection,
         temporalio_client::ClientOptions::new(namespace.clone()).build(),
     )?;
     let address = address.trim_start_matches("http://").to_owned();
@@ -170,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
             client: history,
             fail: AtomicBool::new(true),
         }),
-        migration: None,
+        migration: eval_scheduler::target(env::var("HISTORY_ADDRESS")?).await?,
     };
     let matching = Arc::new(EvalMatching(
         MatchingServiceClient::connect("http://127.0.0.1:7235").await?,
