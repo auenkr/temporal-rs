@@ -183,3 +183,18 @@ Full Evals runs keep the all-Go baseline, seven production swaps and the negativ
 Only the explicit -isolated-worker flag passes TEMPORAL_WORKER_BATCH_NAMESPACE to the cluster. It requires WORKER_IMPL=rust and the full scenario set. The harness checks executable paths and PIDs, requires a new Rust PID after restart_worker and checks every started batch workflow task and activity against its exact namespace-qualified identity. The SDK worker on the application queue remains separate. Missing or mixed ownership fails the comparison.
 
 This covers the dedicated namespace runtime only. Unrestricted shared production polling, arbitrary namespaces, global system queues, scanners and namespace replication are outside this mode. Those opt-ins are not inherited. Focused scenarios keep their existing selectors. Selecting a general Rust Worker without the isolated mode remains unsupported.
+
+[CI job 160007757180](https://github.com/auenkr/temporal-rs/actions/runs/51757482480/job/160007757180) on 1b4ade827a932014e3cb4a6d8f161742d593165d passed 352 scenario results across sixteen disposable clusters. Each Go Worker control and each isolated Rust Worker candidate ran all 22 scenarios. No combinations were skipped. The unsupported production selection failed as expected. Worker components 51757482553 also passed.
+
+| Rust peer services with Rust Worker | Initial PID | Replacement PID owning workflow and activity |
+| --- | ---: | ---: |
+| None | 36537 | 38506 |
+| Frontend | 38808 | 40638 |
+| History | 40926 | 42892 |
+| Matching | 43187 | 45243 |
+| Frontend and History | 45525 | 47316 |
+| Frontend and Matching | 47611 | 49516 |
+| History and Matching | 49799 | 51675 |
+| Frontend, History and Matching | 51959 | 53907 |
+
+These results establish service ownership for the restart batch. The application workflow scenarios still use their own Go SDK worker. This matrix does not establish unrestricted production system queue support.
