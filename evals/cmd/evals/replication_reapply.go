@@ -29,7 +29,7 @@ func compareReapplication(ctx context.Context, active *restoreCluster, name stri
 	source := uuid.NewString()
 	attr := &historypb.WorkflowExecutionSignaledEventAttributes{
 		SignalName: "advance-sibling", Identity: "remote", RequestId: uuid.NewString(),
-		Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("remote input")}}},
+		Input:  &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("remote input")}}},
 		Header: &commonpb.Header{Fields: map[string]*commonpb.Payload{"trace": {Data: []byte("header")}}},
 	}
 	signal := func(id, version int64) *historypb.HistoryEvent {
@@ -44,9 +44,9 @@ func compareReapplication(ctx context.Context, active *restoreCluster, name stri
 			return err
 		}
 		_, err = admin.ReapplyEvents(ctx, &adminservice.ReapplyEventsRequest{
-			NamespaceId: ns.NamespaceInfo.Id,
+			NamespaceId:       ns.NamespaceInfo.Id,
 			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: source},
-			Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: data},
+			Events:            &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: data},
 		})
 		return err
 	}

@@ -36,7 +36,9 @@ impl WorkflowApi {
         let mut ids = BTreeSet::new();
         for event in events {
             if !namespace.is_global() && event.version != 0 {
-                return Err(Error::invalid_argument("nonlocal version in local namespace"));
+                return Err(Error::invalid_argument(
+                    "nonlocal version in local namespace",
+                ));
             }
             if shard.cluster_name_for_failover_version(namespace.is_global(), event.version)
                 == shard.current_cluster_name()
@@ -64,7 +66,9 @@ impl WorkflowApi {
             Self::persist_request(shard.as_ref(), lease, schedule).await?;
         } else {
             let base = Branch::of(state)?;
-            let mut last = state.execution_info().last_completed_workflow_task_started_event_id;
+            let mut last = state
+                .execution_info()
+                .last_completed_workflow_task_started_event_id;
             if last == 0 {
                 let mut pages = Pages::new(shard.as_ref(), &base.token, 1..base.next_event_id);
                 while let Some(page) = pages.next().await? {
