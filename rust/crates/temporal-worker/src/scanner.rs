@@ -4,6 +4,7 @@
 //! The workflow must have [`TASK_QUEUE`] for itself: a worker of that queue without the activity would
 //! take tasks away from one that has it.
 
+pub mod history;
 pub mod taskqueue;
 
 pub use taskqueue::register_activities;
@@ -86,7 +87,11 @@ pub fn worker_config(namespace: &str, identity: &str, config: &Arc<Collection>) 
 }
 
 pub fn register_workflow(registry: &mut Registry) {
-    registry.workflow(WORKFLOW_TYPE, |context, _| async move {
+    register_scan(registry, WORKFLOW_TYPE, ACTIVITY);
+}
+
+fn register_scan(registry: &mut Registry, workflow: &'static str, activity: &'static str) {
+    registry.workflow(workflow, move |context, _| async move {
         let options = ActivityOptions {
             schedule_to_start: Duration::from_secs(5 * 60),
             start_to_close: FOREVER,
@@ -100,7 +105,7 @@ pub fn register_workflow(registry: &mut Registry) {
             ..Default::default()
         };
         context
-            .execute_activity(options, ACTIVITY, [])
+            .execute_activity(options, activity, [])
             .get()
             .await?;
         Ok(None)

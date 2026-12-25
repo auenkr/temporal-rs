@@ -1,0 +1,90 @@
+//! History branch scavenging with retention verification disabled. No server startup
+//! path registers this queue. Only explicit missing-state responses permit deletion.
+use std::sync::Arc;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use prost::Message;
+use serde::{Deserialize, Serialize};
+use temporal_common::{error::{ErrorKind,ServiceError},shard::workflow_shard,timestamp::from_proto_timestamp};
+use temporal_persistence::manager::history::{DeleteHistoryBranchRequest,GetAllHistoryTreeBranchesResponse,HistoryBranchDetail};
+use temporal_proto::temporal::api::common::v1::Payloads;
+use temporal_workflow::{ActivityContext,Error,Registry,value};
+
+pub const WORKFLOW_ID: &str = "temporal-sys-history-scanner";
+pub const WORKFLOW_TYPE: &str = "temporal-sys-history-scanner-workflow";
+pub const TASK_QUEUE: &str = "temporal-sys-history-scanner-taskqueue-0";
+pub const ACTIVITY: &str = "temporal-sys-history-scanner-scvg-activity";
+
+pub fn register_workflow(registry: &mut Registry) {
+    super::register_scan(registry, WORKFLOW_TYPE, ACTIVITY);
+}
+
+/// Use the store's opaque page tokens and the History service's typed errors.
+#[async_trait::async_trait]
+pub trait Branches: Send + Sync {
+    async fn page(&self, size: i32, token: Vec<u8>) -> Result<GetAllHistoryTreeBranchesResponse, ServiceError>;
+    async fn describe(&self, namespace: &str, workflow: &str, run: &str) -> Result<(), ServiceError>;
+    async fn delete(&self, request: DeleteHistoryBranchRequest) -> Result<(), ServiceError>;
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all="PascalCase", default)]
+struct Progress {
+    success_count: i64,
+    error_count: i64,
+    skip_count: i64,
+    current_page: i64,
+    // Go encodes []byte as base64 and nil as null.
+    next_page_token: Option<String>,
+}
+
+pub fn register_activities(registry: &mut Registry, branches: Arc<dyn Branches>, shards: std::num::NonZeroU32, min_age: std::time::Duration) {
+    let shards = i32::try_from(shards.get()).expect("history shard count fits i32");
+    let min_age = chrono::Duration::from_std(min_age).expect("valid history minimum age");
+    registry.activity(ACTIVITY,move |context,_| scan(context,branches.clone(),shards,min_age));
+}
+
+async fn scan(context: ActivityContext, branches: Arc<dyn Branches>, shards: i32, min_age: chrono::Duration) -> Result<Option<Payloads>, Error> {
+    let mut progress: Progress = value::from_json(value::first(context.info.heartbeat_details.as_ref())).unwrap_or_default();
+    let mut token = progress.next_page_token.as_ref().and_then(|s| STANDARD.decode(s).ok()).unwrap_or_default();
+    loop {
+        let page = tokio::select! {
+            () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+            result = branches.page(100,token) => match result {
+                Ok(page) => page,
+                // Go's loader closes the task channel and returns accumulated counts.
+                Err(err) => {tracing::warn!(%err,"history scanner listing failed"); break;}
+            }
+        };
+        progress.current_page += 1;
+        token = page.next_page_token;
+        progress.next_page_token = (!token.is_empty()).then(||STANDARD.encode(&token));
+        for branch in page.branches {
+            context.heartbeat(Some(value::single(value::json(&progress))));
+            if Utc::now().signed_duration_since(from_proto_timestamp(branch.fork_time.as_ref())) < min_age {
+                progress.skip_count+=1;
+                continue;
+            }
+            tokio::select! {
+                () = context.cancel.cancelled() => return Err(Error::canceled(None)),
+                ok = inspect(branches.as_ref(),branch,shards) => if ok {progress.success_count+=1;} else {progress.error_count+=1;}
+            }
+        }
+        if token.is_empty(){break;}
+    }
+    Ok(Some(value::single(value::json(&progress))))
+}
+
+async fn inspect(branches:&dyn Branches, branch:HistoryBranchDetail, shards:i32)->bool {
+    let Some((namespace,rest))=branch.info.split_once(':') else {return false;};
+    let Some((workflow,run))=rest.rsplit_once(':') else {return false;};
+    let Some(info)=branch.branch_info else {return false;};
+    match branches.describe(namespace,workflow,run).await {
+        Ok(())=>true,
+        Err(e) if matches!(e.kind(),ErrorKind::NotFound(_)|ErrorKind::NamespaceNotFound(_))=>{
+            branches.delete(DeleteHistoryBranchRequest{shard_id:workflow_shard(namespace,workflow,shards),branch_token:info.encode_to_vec()}).await.is_ok()
+        }
+        Err(_)=>false,
+    }
+}
