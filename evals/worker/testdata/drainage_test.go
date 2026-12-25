@@ -34,6 +34,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/scheduler/migration"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
@@ -44,6 +45,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -134,10 +136,29 @@ func TestRustFrontendBatchReplay(t *testing.T) {
 // Exercise the SDK activity registration independently of the workflow's local marker path.
 func migrationErrors(ctx workflow.Context, queue, namespaceID, scheduleID string) error {
 	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 25 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
-	req := &schedulerpb.CreateFromMigrationStateRequest{
-		NamespaceId: "wrong-namespace",
-		State:       &schedulerpb.SchedulerMigrationState{SchedulerState: &schedulerpb.SchedulerState{NamespaceId: namespaceID, ScheduleId: scheduleID}},
-	}
+	// History constructs the new scheduler before resolving a sentinel conflict.
+	// Give both workers a complete V1 conversion, including invoker and generator.
+	now := workflow.Now(ctx)
+	req := migration.LegacyToCreateFromMigrationStateRequest(
+		&schedulepb.Schedule{
+			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP},
+			State:    &schedulepb.ScheduleState{Paused: true},
+			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+					WorkflowId: scheduleID + "-target", WorkflowType: &commonpb.WorkflowType{Name: "waiting"},
+					TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
+				},
+			}},
+		},
+		&schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)},
+		&schedulespb.InternalState{
+			Namespace: workflow.GetInfo(ctx).Namespace, NamespaceId: namespaceID, ScheduleId: scheduleID,
+			LastProcessedTime: timestamppb.New(now),
+		},
+		nil, nil, now,
+	)
+	req.NamespaceId = "wrong-namespace"
 	check := func(want string, permanent bool, reason string) error {
 		err := workflow.ExecuteActivity(act, "MigrateScheduleToChasm", req).Get(ctx, nil)
 		var failure *temporal.ApplicationError
