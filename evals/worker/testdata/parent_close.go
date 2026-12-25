@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/client"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"google.golang.org/grpc"
 )
@@ -29,7 +30,7 @@ func EvalLiveActivity(history historyservice.HistoryServiceClient, remote grpc.C
 }
 
 func evalProcessor(history historyservice.HistoryServiceClient, remote grpc.ClientConnInterface, origin, target string, slots int) func(context.Context, Request) error {
-	p := &Processor{clientBean: evalBean{history: history, remote: remote, target: target}, currentCluster: origin, metricsHandler: metrics.NoopMetricsHandler,
+	p := &Processor{logger: log.NewNoopLogger(), clientBean: evalBean{history: history, remote: remote, target: target}, currentCluster: origin, metricsHandler: metrics.NoopMetricsHandler,
 		cfg: Config{NumParentClosePolicySystemWorkflows: func() int { return slots }}}
 	return func(ctx context.Context, r Request) error {
 		return ProcessorActivity(context.WithValue(ctx, processorContextKey, p), r)

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,6 +126,8 @@ func TestParentCloseLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Stop()
+	// A replacement Frontend must survive the subtest which restarted it.
+	clusterCtx := ctx
 	for _, lang := range []string{"go", "rust"} {
 		if !t.Run(lang, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
@@ -182,6 +185,10 @@ func TestParentCloseLive(t *testing.T) {
 				}
 				for _, a := range r.PendingActivities {
 					if a.LastFailure != nil {
+						msg := strings.ToLower(a.LastFailure.Message)
+						if !strings.Contains(msg, "connect") && !strings.Contains(msg, "unavailable") && !strings.Contains(msg, "deadline") && !strings.Contains(msg, "transport") {
+							t.Fatalf("unexpected failure while Frontend was down: %v", a.LastFailure)
+						}
 						t.Logf("outage failure %s", a.LastFailure.Message)
 						return nil
 					}
@@ -190,7 +197,7 @@ func TestParentCloseLive(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := active.swap(ctx, os.Getenv("GO_SERVER"), "restored-"+lang); err != nil {
+			if err := active.swap(clusterCtx, os.Getenv("GO_SERVER"), "restored-"+lang); err != nil {
 				t.Fatal(err)
 			}
 			if err := run.Get(ctx, nil); err != nil {
