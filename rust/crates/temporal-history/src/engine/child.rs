@@ -65,7 +65,10 @@ pub enum CloseTransfer {
     Cancel(Box<api::RequestCancelWorkflowExecutionRequest>),
 }
 
-fn close_children(state: &MutableState, config: &Arc<temporal_dynamicconfig::Collection>) -> Result<Vec<CloseTransfer>> {
+fn close_children(
+    state: &MutableState,
+    config: &Arc<temporal_dynamicconfig::Collection>,
+) -> Result<Vec<CloseTransfer>> {
     use temporal_proto::temporal::api::workflowservice::v1 as public;
     let key = state.workflow_key();
     let parent = WorkflowExecution {
@@ -74,12 +77,23 @@ fn close_children(state: &MutableState, config: &Arc<temporal_dynamicconfig::Col
     };
     let mut actions = Vec::new();
     use temporal_dynamicconfig::keys;
-    let children=state.pending().children().items();
+    let children = state.pending().children().items();
     // Go includes abandoned children when deciding whether to use the processor.
-    if !children.is_empty() && keys::ENABLE_PARENT_CLOSE_POLICY_WORKER.get(config).get()
-        && children.len() as i64 >= keys::PARENT_CLOSE_POLICY_THRESHOLD.get(config).value(state.namespace().name()) {
-        let batch:Vec<_>=children.values().filter(|c|c.parent_close_policy()!=ParentClosePolicy::Abandon).map(|c|(**c).clone()).collect();
-        if !batch.is_empty(){actions.push(CloseTransfer::Processor(parent,batch));}
+    if !children.is_empty()
+        && keys::ENABLE_PARENT_CLOSE_POLICY_WORKER.get(config).get()
+        && children.len() as i64
+            >= keys::PARENT_CLOSE_POLICY_THRESHOLD
+                .get(config)
+                .value(state.namespace().name())
+    {
+        let batch: Vec<_> = children
+            .values()
+            .filter(|c| c.parent_close_policy() != ParentClosePolicy::Abandon)
+            .map(|c| (**c).clone())
+            .collect();
+        if !batch.is_empty() {
+            actions.push(CloseTransfer::Processor(parent, batch));
+        }
         return Ok(actions);
     }
     for child in state.pending().children().items().values() {
@@ -450,7 +464,7 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(Vec::new());
         }
-        let mut actions = close_children(state,&self.dynamic)?;
+        let mut actions = close_children(state, &self.dynamic)?;
         let info = state.execution_info();
         if !state.has_parent() || !info.new_execution_run_id.is_empty() {
             lease.release()?;

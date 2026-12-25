@@ -13,6 +13,12 @@ use temporal_common::{
     },
     timestamp::to_proto_duration,
 };
+use temporal_dynamicconfig::{Collection, keys};
+use temporal_proto::temporal::api::{
+    common::v1::WorkflowType, enums::v1::WorkflowIdReusePolicy, taskqueue::v1::TaskQueue,
+    workflowservice::v1::workflow_service_server::WorkflowService,
+};
+use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use temporal_proto::temporal::{
     api::{
         common::v1::{RetryPolicy, WorkflowExecution},
@@ -23,15 +29,9 @@ use temporal_proto::temporal::{
 };
 use temporal_workflow::{ActivityOptions, Error, Registry, value};
 use tonic::Request;
-use temporal_dynamicconfig::{Collection,keys};
-use temporal_proto::temporal::api::{
-    common::v1::WorkflowType,enums::v1::WorkflowIdReusePolicy,taskqueue::v1::TaskQueue,
-    workflowservice::v1::workflow_service_server::WorkflowService,
-};
-use temporal_proto::temporal::server::api::persistence::v1::ChildExecutionInfo;
 use uuid::Uuid;
 
-type Resolve = dyn Fn(&str) -> Result<Arc<dyn WorkflowService>,ServiceError> + Send + Sync;
+type Resolve = dyn Fn(&str) -> Result<Arc<dyn WorkflowService>, ServiceError> + Send + Sync;
 
 #[derive(Clone)]
 pub struct Forwarding {
@@ -41,55 +41,113 @@ pub struct Forwarding {
 }
 
 impl Forwarding {
-    pub fn new(current_cluster: String,config: Arc<Collection>,resolve: impl Fn(&str)-> Result<Arc<dyn WorkflowService>,ServiceError> + Send + Sync + 'static) -> Self {
-        Self { current_cluster,config,resolve:Arc::new(resolve) }
+    pub fn new(
+        current_cluster: String,
+        config: Arc<Collection>,
+        resolve: impl Fn(&str) -> Result<Arc<dyn WorkflowService>, ServiceError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            current_cluster,
+            config,
+            resolve: Arc::new(resolve),
+        }
     }
 }
 
 impl From<WorkflowExecution> for Parent {
-    fn from(p:WorkflowExecution)-> Self { Self{workflow_id:p.workflow_id,run_id:p.run_id} }
+    fn from(p: WorkflowExecution) -> Self {
+        Self {
+            workflow_id: p.workflow_id,
+            run_id: p.run_id,
+        }
+    }
 }
 
 /// History has released the parent lease before issuing this RPC.
-pub async fn dispatch(frontend:&dyn WorkflowService,config:&Arc<Collection>,parent:WorkflowExecution,children:Vec<ChildExecutionInfo>) -> Result<(),ServiceError>{
-    let executions=children.into_iter().map(|c| Detail{
-        namespace:c.namespace,namespace_id:c.namespace_id,workflow_id:c.started_workflow_id,
-        run_id:c.started_run_id,policy:c.parent_close_policy,
-    }).collect();
-    send(frontend, config,Some(parent),executions,None).await
+pub async fn dispatch(
+    frontend: &dyn WorkflowService,
+    config: &Arc<Collection>,
+    parent: WorkflowExecution,
+    children: Vec<ChildExecutionInfo>,
+) -> Result<(), ServiceError> {
+    let executions = children
+        .into_iter()
+        .map(|c| Detail {
+            namespace: c.namespace,
+            namespace_id: c.namespace_id,
+            workflow_id: c.started_workflow_id,
+            run_id: c.started_run_id,
+            policy: c.parent_close_policy,
+        })
+        .collect();
+    send(frontend, config, Some(parent), executions, None).await
 }
 
-async fn send(frontend:&dyn WorkflowService,config:&Arc<Collection>,parent:Option<WorkflowExecution>,executions:Vec<Detail>,remote_from:Option<&str>) -> Result<(),ServiceError>{
-    let count = keys::NUM_PARENT_CLOSE_POLICY_SYSTEM_WORKFLOWS.get(config).get();
-    if count<=0 {return Err(ServiceError::invalid_argument("parent close policy workflow count must be positive"));}
-    let slot=Uuid::new_v4().as_u128() % count as u128;
-    let batch=Batch{parent_execution:parent.map(Parent::from),executions:Some(executions)};
-    let request=public::SignalWithStartWorkflowExecutionRequest{
-        namespace:temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.into(),
-        workflow_id:format!("parent-close-policy-workflow-{slot}"),
-        workflow_type:Some(WorkflowType{name:WORKFLOW.into()}),
-        task_queue:Some(TaskQueue{name:TASK_QUEUE.into(),..Default::default()}),
+async fn send(
+    frontend: &dyn WorkflowService,
+    config: &Arc<Collection>,
+    parent: Option<WorkflowExecution>,
+    executions: Vec<Detail>,
+    remote_from: Option<&str>,
+) -> Result<(), ServiceError> {
+    let count = keys::NUM_PARENT_CLOSE_POLICY_SYSTEM_WORKFLOWS
+        .get(config)
+        .get();
+    if count <= 0 {
+        return Err(ServiceError::invalid_argument(
+            "parent close policy workflow count must be positive",
+        ));
+    }
+    let slot = Uuid::new_v4().as_u128() % count as u128;
+    let batch = Batch {
+        parent_execution: parent.map(Parent::from),
+        executions: Some(executions),
+    };
+    let request = public::SignalWithStartWorkflowExecutionRequest {
+        namespace: temporal_common::primitives::SYSTEM_LOCAL_NAMESPACE.into(),
+        workflow_id: format!("parent-close-policy-workflow-{slot}"),
+        workflow_type: Some(WorkflowType {
+            name: WORKFLOW.into(),
+        }),
+        task_queue: Some(TaskQueue {
+            name: TASK_QUEUE.into(),
+            ..Default::default()
+        }),
         // The local Go SDK call has a single nil argument. Remote delivery has no arguments.
-        input:remote_from.is_none().then(||value::single(temporal_common::payload::nil())),
-        workflow_task_timeout:Some(to_proto_duration(Duration::from_secs(60))),
-        workflow_id_reuse_policy:WorkflowIdReusePolicy::AllowDuplicate as i32,
-        identity:remote_from.map_or_else(||"history-service".to_owned(),|cluster|format!("{cluster}-worker-service")),
-        request_id:Uuid::new_v4().to_string(),
-        signal_name:SIGNAL.into(),signal_input:Some(value::single(value::json(&batch))),
+        input: remote_from
+            .is_none()
+            .then(|| value::single(temporal_common::payload::nil())),
+        workflow_task_timeout: Some(to_proto_duration(Duration::from_secs(60))),
+        workflow_id_reuse_policy: WorkflowIdReusePolicy::AllowDuplicate as i32,
+        identity: remote_from.map_or_else(
+            || "history-service".to_owned(),
+            |cluster| format!("{cluster}-worker-service"),
+        ),
+        request_id: Uuid::new_v4().to_string(),
+        signal_name: SIGNAL.into(),
+        signal_input: Some(value::single(value::json(&batch))),
         ..Default::default()
     };
-    let timeout=std::time::Duration::from_millis(400);
-    let mut request=Request::new(request);
+    let timeout = std::time::Duration::from_millis(400);
+    let mut request = Request::new(request);
     request.set_timeout(timeout);
-    tokio::time::timeout(timeout,frontend.signal_with_start_workflow_execution(request)).await
-        .map_err(|_|ServiceError::deadline_exceeded("parent close policy signal deadline"))??;
+    tokio::time::timeout(
+        timeout,
+        frontend.signal_with_start_workflow_execution(request),
+    )
+    .await
+    .map_err(|_| ServiceError::deadline_exceeded("parent close policy signal deadline"))??;
     Ok(())
 }
 
-pub fn register_activity_with_forwarding(registry:&mut Registry,history:Arc<dyn HistoryService>,metrics:Handler,forwarding:Forwarding){
-    register(registry,history,metrics,Some(forwarding));
+pub fn register_activity_with_forwarding(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    metrics: Handler,
+    forwarding: Forwarding,
+) {
+    register(registry, history, metrics, Some(forwarding));
 }
-
 
 pub const TASK_QUEUE: &str = "temporal-sys-processor-parent-close-policy";
 pub const WORKFLOW: &str = "temporal-sys-parent-close-policy-workflow";
@@ -155,20 +213,25 @@ pub fn register_activity(
     history: Arc<dyn HistoryService>,
     metrics: Handler,
 ) {
-    register(registry,history,metrics,None);
+    register(registry, history, metrics, None);
 }
 
-fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,metrics:Handler,forwarding:Option<Forwarding>){
+fn register(
+    registry: &mut Registry,
+    history: Arc<dyn HistoryService>,
+    metrics: Handler,
+    forwarding: Option<Forwarding>,
+) {
     registry.run_activities_as(CallerInfo::system(caller_type::BACKGROUND_HIGH));
     let metrics = metrics.with_tags(&[tags::operation(PARENT_CLOSE_POLICY_PROCESSOR_SCOPE)]);
     registry.activity(ACTIVITY, move |_, input| {
         let history = history.clone();
         let metrics = metrics.clone();
-        let forwarding=forwarding.clone();
+        let forwarding = forwarding.clone();
         async move {
             let batch: Batch = value::from_json(value::first(input.as_ref()))
                 .map_err(|e| Error::application(e.to_string(), "", false))?;
-            let mut remote=std::collections::BTreeMap::<String,Vec<Detail>>::new();
+            let mut remote = std::collections::BTreeMap::<String, Vec<Detail>>::new();
             let parent = batch.parent_execution.map(|p| WorkflowExecution {
                 workflow_id: p.workflow_id,
                 run_id: p.run_id,
@@ -195,10 +258,17 @@ fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,metrics:Handl
                             e.kind(),
                             ErrorKind::NotFound(_) | ErrorKind::NamespaceNotFound(_)
                         ) => {}
-                    Err(e) if matches!(e.kind(),ErrorKind::NamespaceNotActive(_)) => {
-                        let ErrorKind::NamespaceNotActive(info)=e.kind() else {unreachable!()};
-                        if forwarding.is_none(){return Err(crate::service_error(&e));}
-                        remote.entry(info.active_cluster.clone()).or_default().push(detail);
+                    Err(e) if matches!(e.kind(), ErrorKind::NamespaceNotActive(_)) => {
+                        let ErrorKind::NamespaceNotActive(info) = e.kind() else {
+                            unreachable!()
+                        };
+                        if forwarding.is_none() {
+                            return Err(crate::service_error(&e));
+                        }
+                        remote
+                            .entry(info.active_cluster.clone())
+                            .or_default()
+                            .push(detail);
                     }
                     Err(e) => {
                         PARENT_CLOSE_POLICY_PROCESSOR_FAILURES
@@ -208,10 +278,19 @@ fn register(registry:&mut Registry,history:Arc<dyn HistoryService>,metrics:Handl
                     }
                 }
             }
-            if let Some(forwarding)=forwarding {
-                for (cluster,executions) in remote {
-                    let frontend=(forwarding.resolve)(&cluster).map_err(|e|crate::service_error(&e))?;
-                    send(frontend.as_ref(),&forwarding.config,parent.clone(),executions,Some(&forwarding.current_cluster)).await.map_err(|e|crate::service_error(&e))?;
+            if let Some(forwarding) = forwarding {
+                for (cluster, executions) in remote {
+                    let frontend =
+                        (forwarding.resolve)(&cluster).map_err(|e| crate::service_error(&e))?;
+                    send(
+                        frontend.as_ref(),
+                        &forwarding.config,
+                        parent.clone(),
+                        executions,
+                        Some(&forwarding.current_cluster),
+                    )
+                    .await
+                    .map_err(|e| crate::service_error(&e))?;
                 }
             }
             Ok(None)
