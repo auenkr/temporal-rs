@@ -89,9 +89,20 @@ pub async fn dispatch(
         .start_workflow_execution(tonic::Request::new(Message::decode(
             request.encode_to_vec().as_slice(),
         )?))
-        .await.inspect_err(|err| eprintln!("scheduler rpc {} status={:?} err={}",request.request_id,err.code(),err.message()))?
+        .await
+        .inspect_err(|err| {
+            eprintln!(
+                "scheduler rpc {} status={:?} err={}",
+                request.request_id,
+                err.code(),
+                err.message()
+            )
+        })?
         .into_inner();
-    eprintln!("scheduler rpc {} status=OK run={}",request.request_id,response.run_id);
+    eprintln!(
+        "scheduler rpc {} status=OK run={}",
+        request.request_id, response.run_id
+    );
     if response.run_id.is_empty() {
         return Err("empty start run".into());
     }

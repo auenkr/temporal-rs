@@ -41,7 +41,9 @@ func samePendingAction(previous, current *schedulespb.BufferedStart, owner strin
 	return proto.Equal(previous, current)
 }
 
-func SchedulerClosed(original string) Scenario {return schedulerScenario(original,"scheduler_closed")}
+func SchedulerClosed(original string) Scenario {
+	return schedulerScenario(original, "scheduler_closed")
+}
 
 func SchedulerEarly(original string) Scenario {
 	return schedulerScenario(original, "scheduler_early")
@@ -63,8 +65,8 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	ns, id := seed.NamespaceId, s.ScheduleId
 	reverse := strings.HasPrefix(id, "chain-reverse-")
 	early := strings.HasPrefix(id, "chain-reverse-early-") || strings.HasPrefix(id, "chain-early-")
-	closedTrial:=early && strings.Contains(id,"-early-closed-")
-    pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
+	closedTrial := early && strings.Contains(id, "-early-closed-")
+	pre := strings.HasPrefix(id, "chain-reverse-pre-") || strings.HasPrefix(id, "chain-pre-")
 	if !chain {
 		s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
 	}
@@ -146,9 +148,11 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 						return fmt.Errorf("changed run %q to %q", rid, current)
 					}
 					if early {
-						seen:=env.Cluster.SchedulerReplyHeld(b.RequestId,b.WorkflowId,current)
-                        if closedTrial {seen=env.Cluster.SchedulerReplyDropped(b.RequestId,b.WorkflowId,current)}
-                        if !seen || b.RunId != "" || b.StartTime != nil || b.HasCallback {
+						seen := env.Cluster.SchedulerReplyHeld(b.RequestId, b.WorkflowId, current)
+						if closedTrial {
+							seen = env.Cluster.SchedulerReplyDropped(b.RequestId, b.WorkflowId, current)
+						}
+						if !seen || b.RunId != "" || b.StartTime != nil || b.HasCallback {
 							return fmt.Errorf("waiting for held reply %v", b)
 						}
 						pending = proto.Clone(b).(*schedulespb.BufferedStart)
@@ -214,12 +218,12 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 					return err
 				}
 				if closedTrial {
-                    rows,err:=env.Cluster.SchedulerRPCs(pending.RequestId)
-                    fmt.Printf("scheduler before restart owner=%s rpc=%q state=%v executions=1\n",owner,rows,pending)
-                    return err
-                }
-                if early {
-                    if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
+					rows, err := env.Cluster.SchedulerRPCs(pending.RequestId)
+					fmt.Printf("scheduler before restart owner=%s rpc=%q state=%v executions=1\n", owner, rows, pending)
+					return err
+				}
+				if early {
+					if err := env.Cluster.ReleaseSchedulerReply(); err != nil {
 						return err
 					}
 					return eventually(ctx, 35*time.Second, func() error {
@@ -254,25 +258,43 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 				return fmt.Errorf("persisted dispatch %d: %w", attempt, err)
 			}
 			if closedTrial {
-                return run(recovery,func(_ schedulerpb.SchedulerServiceClient)error{
-                    observed,cancel:=context.WithTimeout(ctx,25*time.Second)
-                    defer cancel()
-                    for sample:=0;sample<=4;sample++ {
-                        if sample>0 { select {case <-observed.Done():return observed.Err();case <-time.After(4*time.Second):} }
-                        _,inv,last,err:=schedulerCallbackRows(observed,ns,id)
-                        if err!=nil{return err}
-                        rows,err:=env.Cluster.SchedulerRPCs(pending.RequestId)
-                        if err!=nil{return err}
-                        if err:=singleSchedulerTarget(observed,ns,id);err!=nil{return err}
-                        fmt.Printf("scheduler closed retry from=%s owner=%s sample=%d rpc=%q state=%v payloadMatch=%t executions=1 run=%s\n",owner,recovery,sample,rows,inv.BufferedStarts,proto.Equal(last.Success,want),rid)
-                        if !proto.Equal(last.Success,want)||last.Failure!=nil{return fmt.Errorf("lost persisted callback %v",last)}
-                        for _,b:=range inv.BufferedStarts {if b.RequestId!=pending.RequestId||b.WorkflowId!=pending.WorkflowId||!proto.Equal(b.Completed,pending.Completed)||b.RunId!="" && b.RunId!=rid{return fmt.Errorf("changed action %v",b)}}
-                    }
-                    return nil
-                })
-            }
-            if early {
-                break
+				return run(recovery, func(_ schedulerpb.SchedulerServiceClient) error {
+					observed, cancel := context.WithTimeout(ctx, 25*time.Second)
+					defer cancel()
+					for sample := 0; sample <= 4; sample++ {
+						if sample > 0 {
+							select {
+							case <-observed.Done():
+								return observed.Err()
+							case <-time.After(4 * time.Second):
+							}
+						}
+						_, inv, last, err := schedulerCallbackRows(observed, ns, id)
+						if err != nil {
+							return err
+						}
+						rows, err := env.Cluster.SchedulerRPCs(pending.RequestId)
+						if err != nil {
+							return err
+						}
+						if err := singleSchedulerTarget(observed, ns, id); err != nil {
+							return err
+						}
+						fmt.Printf("scheduler closed retry from=%s owner=%s sample=%d rpc=%q state=%v payloadMatch=%t executions=1 run=%s\n", owner, recovery, sample, rows, inv.BufferedStarts, proto.Equal(last.Success, want), rid)
+						if !proto.Equal(last.Success, want) || last.Failure != nil {
+							return fmt.Errorf("lost persisted callback %v", last)
+						}
+						for _, b := range inv.BufferedStarts {
+							if b.RequestId != pending.RequestId || b.WorkflowId != pending.WorkflowId || !proto.Equal(b.Completed, pending.Completed) || b.RunId != "" && b.RunId != rid {
+								return fmt.Errorf("changed action %v", b)
+							}
+						}
+					}
+					return nil
+				})
+			}
+			if early {
+				break
 			}
 		}
 	} else {
