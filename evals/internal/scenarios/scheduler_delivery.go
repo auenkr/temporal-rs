@@ -1,0 +1,132 @@
+package scenarios
+
+import (
+ "context"
+ "fmt"
+ "os"
+ "os/exec"
+ "strings"
+ "time"
+
+ "github.com/auenkr/temporal-rs/evals/internal/cluster"
+ "github.com/google/uuid"
+ commonpb "go.temporal.io/api/common/v1"
+ enumspb "go.temporal.io/api/enums/v1"
+ schedulepb "go.temporal.io/api/schedule/v1"
+ "go.temporal.io/api/workflowservice/v1"
+ "go.temporal.io/sdk/converter"
+ "go.temporal.io/sdk/worker"
+ "go.temporal.io/server/api/historyservice/v1"
+ persistencepb "go.temporal.io/server/api/persistence/v1"
+ schedulespb "go.temporal.io/server/api/schedule/v1"
+ tokenpb "go.temporal.io/server/api/token/v1"
+ "go.temporal.io/server/chasm"
+ schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+ "google.golang.org/grpc"
+ "google.golang.org/grpc/credentials/insecure"
+ "google.golang.org/protobuf/proto"
+ "google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func SchedulerDelivery(original string) Scenario {
+ return schedulerScenario(original,"scheduler_delivery")
+}
+
+// Go issues exactly one automatic interval start. Pause before handing off
+// the workflow and its scheduler so only callback processing can finish it.
+func checkSchedulerDelivery(ctx context.Context,env *Env,original string,run func(string,func(schedulerpb.SchedulerServiceClient)error)error,seed *schedulerpb.CreateFromMigrationStateRequest,describe *schedulerpb.DescribeScheduleRequest) error {
+ s:=seed.State.SchedulerState
+ ns,id:=seed.NamespaceId,s.ScheduleId
+ s.Schedule.State=&schedulepb.ScheduleState{LimitedActions:true,RemainingActions:1}
+ target:=s.Schedule.Action.GetStartWorkflow()
+ target.TaskQueue.Name="delivery-"+id
+ target.WorkflowType.Name="completeWorkflow"
+ dc:=converter.GetDefaultDataConverter()
+ input,err:=dc.ToPayloads(id)
+ if err!=nil{return err}
+ target.Input=input
+ want,err:=dc.ToPayload("completed:"+id)
+ if err!=nil{return err}
+ var start *schedulespb.BufferedStart
+ err=run(cluster.Go,func(c schedulerpb.SchedulerServiceClient)error{
+  if _,err:=c.CreateFromMigrationState(ctx,seed);err!=nil{return err}
+  if err:=eventually(ctx,45*time.Second,func()error{
+   _,inv,_,err:=schedulerCallbackRows(ctx,ns,id)
+   if err!=nil{return err}
+   if len(inv.BufferedStarts)!=1 || !inv.BufferedStarts[0].HasCallback || inv.BufferedStarts[0].RunId=="" {return fmt.Errorf("waiting for automatic start: %v",inv)}
+   start=inv.BufferedStarts[0]
+   if !strings.HasPrefix(start.RequestId,"sched-auto-") || start.Completed!=nil || start.Manual {return fmt.Errorf("invalid automatic start: %v",start)}
+   return nil
+  });err!=nil{return err}
+  _,err:=c.PatchSchedule(ctx,&schedulerpb.PatchScheduleRequest{NamespaceId:ns,FrontendRequest:&workflowservice.PatchScheduleRequest{Namespace:env.Namespace,ScheduleId:id,RequestId:uuid.NewString(),Patch:&schedulepb.SchedulePatch{Pause:"handoff"}}})
+  return err
+ })
+ if err!=nil{return fmt.Errorf("seed automatic action: %w",err)}
+ ref,_,_,err:=schedulerCallbackRows(ctx,ns,id)
+ if err!=nil{return err}
+ root:=&persistencepb.ChasmComponentRef{}
+ if err:=proto.Unmarshal(ref,root);err!=nil{return err}
+ // Inspect the actual source callback independently of the receiver.
+ var token *tokenpb.NexusOperationCompletion
+ source:=func(closed bool)error{
+  cmd:=exec.CommandContext(ctx,"psql","-XAt","-v","ON_ERROR_STOP=1","-h",os.Getenv("SQL_HOST"),"-p",os.Getenv("SQL_PORT"),"-U",os.Getenv("SQL_USER"),"-d",os.Getenv("DBNAME"),"-v","ns="+ns,"-v","wid="+start.WorkflowId,"-v","rid="+start.RunId)
+  cmd.Env=append(os.Environ(),"PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+  cmd.Stdin=strings.NewReader("SELECT encode(data,'hex') FROM chasm_node_maps WHERE namespace_id=uuid_send(:'ns'::uuid) AND workflow_id=:'wid' AND run_id=uuid_send(:'rid'::uuid) AND starts_with(convert_from(chasm_path,'UTF8'),'Callbacks#');")
+  data,err:=cmd.CombinedOutput()
+  if err!=nil{return fmt.Errorf("source row: %w %s",err,data)}
+  cb,err:=decodeCallback(strings.TrimSpace(string(data)))
+  if err!=nil{return err}
+  nexus:=cb.GetCallback().GetNexus()
+  raw,key,err:=chasm.UnpackNexusCallbackToken(nexus.GetHeader()["temporal-callback-token"])
+  actual:=&persistencepb.ChasmComponentRef{}
+  if err!=nil || proto.Unmarshal(raw,actual)!=nil || actual.NamespaceId!=ns || actual.BusinessId!=id || actual.RunId=="" || actual.RunId!=root.RunId || actual.ArchetypeId!=root.ArchetypeId || len(actual.ComponentPath)!=0 || key!=start.RequestId || cb.RequestId!=key || nexus.GetUrl()!=chasm.NexusCompletionHandlerURL {return fmt.Errorf("invalid source callback %v ref %v",cb,actual)}
+  if !closed {
+   token=&tokenpb.NexusOperationCompletion{ComponentRef:raw,RequestId:key}
+   return nil
+  }
+  if string(raw)!=string(token.ComponentRef){return fmt.Errorf("changed callback reference")}
+  return verifySuccess(cb,1)
+ }
+ if err:=source(false);err!=nil{return err}
+ var finished *schedulespb.BufferedStart
+ check:=func()error{
+  if err:=source(true);err!=nil{return err}
+  _,inv,last,err:=schedulerCallbackRows(ctx,ns,id)
+  if err!=nil{return err}
+  if len(inv.BufferedStarts)!=1 || !proto.Equal(last.Success,want) || last.Failure!=nil{return fmt.Errorf("unexpected receiver %v result %v",inv,last)}
+  b:=inv.BufferedStarts[0]
+  if b.GetCompleted().GetStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED || b.Completed.CloseTime==nil || b.RunId!=start.RunId || b.RequestId!=start.RequestId || !b.HasCallback {return fmt.Errorf("unexpected completion %v",b)}
+  if finished==nil {finished=b} else if !proto.Equal(finished,b){return fmt.Errorf("completion changed %v -> %v",finished,b)}
+  return nil
+ }
+ for phase,owner:=range []string{original,original,cluster.Go}{
+  err:=run(owner,func(c schedulerpb.SchedulerServiceClient)error{
+   if phase==0{
+    w:=worker.New(env.Client,target.TaskQueue.Name,worker.Options{})
+    w.RegisterWorkflow(completeWorkflow)
+    if err:=w.Start();err!=nil{return err}
+    defer w.Stop()
+    if err:=wantResult(ctx,env.Client.GetWorkflow(ctx,start.WorkflowId,start.RunId),"completed:"+id);err!=nil{return err}
+    if err:=eventually(ctx,40*time.Second,check);err!=nil{return err}
+   }
+   if err:=check();err!=nil{return err}
+   // A conflicting late result must not replace the real workflow output.
+   conn,err:=grpc.NewClient("127.0.0.1:7234",grpc.WithTransportCredentials(insecure.NewCredentials()))
+   if err!=nil{return err}
+   defer conn.Close()
+   _,err=historyservice.NewHistoryServiceClient(conn).CompleteNexusOperationChasm(ctx,&historyservice.CompleteNexusOperationChasmRequest{Completion:token,CloseTime:timestamppb.Now(),Outcome:&historyservice.CompleteNexusOperationChasmRequest_Success{Success:&commonpb.Payload{Data:[]byte("late")}}})
+   if err!=nil{return err}
+   if err:=check();err!=nil{return err}
+   if phase==2 {
+    d,err:=c.DescribeSchedule(ctx,describe)
+    if err!=nil{return err}
+    info:=d.GetFrontendResponse().GetInfo()
+    if !d.GetFrontendResponse().GetSchedule().GetState().GetPaused() || info.GetActionCount()!=1 || len(info.GetRunningWorkflows())!=0 || len(info.GetRecentActions())!=1 || info.RecentActions[0].GetStartWorkflowResult().GetRunId()!=start.RunId || info.RecentActions[0].GetStartWorkflowStatus()!=enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED{return fmt.Errorf("Go takeover: %v",d)}
+   }
+   fmt.Printf("scheduler delivery owner=%s phase=%d workflow=%s scheduler=%s completed once with original payload\n",owner,phase,start.RunId,root.RunId)
+   return nil
+  })
+  if err!=nil{return fmt.Errorf("delivery %s phase %d: %w",owner,phase,err)}
+ }
+ return nil
+}

@@ -36,7 +36,7 @@ func SchedulerGenerator(original string) Scenario {
 func schedulerScenario(original, name string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		interval := time.Hour
-		if name == "scheduler_generator" || name == "scheduler_invoker" || name == "scheduler_migration" {
+		if name == "scheduler_delivery" || name == "scheduler_generator" || name == "scheduler_invoker" || name == "scheduler_migration" {
 			interval = 5 * time.Second
 		}
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
@@ -73,6 +73,9 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
+		}
+		if name == "scheduler_delivery" {
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real))
 		}
 		if name == "scheduler_active" {
 			for _, transport := range []string{cluster.Go, cluster.Rust} {
