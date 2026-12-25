@@ -326,7 +326,9 @@ impl ServerSide {
             Arc::make_mut(config).alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         };
         configure(&mut self.config);
-        for (_, config) in Arc::make_mut(&mut self.hosts).values_mut() { configure(config); }
+        for (_, config) in Arc::make_mut(&mut self.hosts).values_mut() {
+            configure(config);
+        }
         self
     }
 

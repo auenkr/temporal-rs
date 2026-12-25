@@ -117,7 +117,14 @@ impl Call<'_> {
             return Ok(
                 match tokio::time::timeout(
                     Duration::from_secs(60),
-                    self.gateway.tls_pool.forward(owner, tls, &authority, &path, headers, self.body.clone()),
+                    self.gateway.tls_pool.forward(
+                        owner,
+                        tls,
+                        &authority,
+                        &path,
+                        headers,
+                        self.body.clone(),
+                    ),
                 )
                 .await
                 {
@@ -154,26 +161,46 @@ impl Call<'_> {
     }
 }
 
-use axum::{body::{Body,to_bytes},http::uri::Authority};
-use hyper_util::{client::legacy::{Client, connect::HttpConnector},rt::{TokioExecutor,TokioTimer}};
+use axum::{
+    body::{Body, to_bytes},
+    http::uri::Authority,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioTimer},
+};
 type TlsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>;
 
 #[derive(Default)]
-pub(in crate::services::frontend::http_api) struct TlsPool(std::sync::Mutex<std::collections::BTreeMap<String,(Authority,TlsClient)>>);
+pub(in crate::services::frontend::http_api) struct TlsPool(
+    std::sync::Mutex<std::collections::BTreeMap<String, (Authority, TlsClient)>>,
+);
 
 impl TlsPool {
     // Replace the cluster pool on address changes. The SNI override never
     // changes the destination, and no lock is held during network operations.
-    fn client(&self, owner: &str, authority: &Authority, tls: temporal_rpc::tls::ClientSide) -> Result<TlsClient> {
-        let mut pools = self.0.lock().map_err(|_|forwarding_failed())?;
-        if let Some((address,client)) = pools.get(owner) && address == authority {
+    fn client(
+        &self,
+        owner: &str,
+        authority: &Authority,
+        tls: temporal_rpc::tls::ClientSide,
+    ) -> Result<TlsClient> {
+        let mut pools = self.0.lock().map_err(|_| forwarding_failed())?;
+        if let Some((address, client)) = pools.get(owner)
+            && address == authority
+        {
             return Ok(client.clone());
         }
         let mut config = Arc::unwrap_or_clone(tls.config);
         config.alpn_protocols.clear();
-        let mut connector = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config).https_only();
+        let mut connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(config)
+            .https_only();
         if let Some(name) = tls.server_name {
-            connector = connector.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(name.try_into().map_err(|_|forwarding_failed())?));
+            connector =
+                connector.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(
+                    name.try_into().map_err(|_| forwarding_failed())?,
+                ));
         }
         let client = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
@@ -183,18 +210,33 @@ impl TlsPool {
             .http2_keep_alive_interval(Duration::from_secs(15))
             .http2_keep_alive_timeout(Duration::from_secs(5))
             .build(connector.enable_http1().enable_http2().build());
-        pools.insert(owner.to_owned(),(authority.clone(),client.clone()));
+        pools.insert(owner.to_owned(), (authority.clone(), client.clone()));
         Ok(client)
     }
 
-    async fn forward(&self, owner: &str,tls: temporal_rpc::tls::ClientSide, authority: &Authority,path: &str,headers: HeaderMap, body: Bytes) -> Result<Response> {
-        let client = self.client(owner,authority,tls)?;
+    async fn forward(
+        &self,
+        owner: &str,
+        tls: temporal_rpc::tls::ClientSide,
+        authority: &Authority,
+        path: &str,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Result<Response> {
+        let client = self.client(owner, authority, tls)?;
         let mut request = axum::http::Request::post(format!("https://{authority}{path}"))
-            .body(Body::from(body)).map_err(|_|forwarding_failed())?;
+            .body(Body::from(body))
+            .map_err(|_| forwarding_failed())?;
         *request.headers_mut() = headers;
-        let (mut parts, body) = client.request(request).await.map_err(|_| forwarding_failed())?.into_parts();
+        let (mut parts, body) = client
+            .request(request)
+            .await
+            .map_err(|_| forwarding_failed())?
+            .into_parts();
         strip_transport_headers(&mut parts.headers);
-        let bytes = to_bytes(Body::new(body), 4 * 1024 * 1024).await.map_err(|_|forwarding_failed())?;
-        Ok(Response::from_parts(parts,Body::from(bytes)))
+        let bytes = to_bytes(Body::new(body), 4 * 1024 * 1024)
+            .await
+            .map_err(|_| forwarding_failed())?;
+        Ok(Response::from_parts(parts, Body::from(bytes)))
     }
 }

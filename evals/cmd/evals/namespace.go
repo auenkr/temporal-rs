@@ -35,7 +35,9 @@ func namespaceSmoke() (err error) {
 	if err != nil {
 		return err
 	}
-    if os.Getenv("NATIVE_HTTPS") == "true" {return nativeHTTPS(ctx,env)}
+	if os.Getenv("NATIVE_HTTPS") == "true" {
+		return nativeHTTPS(ctx, env)
+	}
 	impl := map[string]string{}
 	for _, service := range cluster.Services {
 		impl[service] = cluster.Go

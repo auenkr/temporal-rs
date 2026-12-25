@@ -3844,6 +3844,7 @@ dependencies = [
  "form_urlencoded",
  "httpdate",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "percent-encoding",
  "prost",

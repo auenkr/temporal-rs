@@ -160,7 +160,9 @@ impl Server {
             .with_state(gateway);
         let stop = self.stop.clone();
         *self.task.lock().await = Some(tokio::spawn(async move {
-            if let Some(tls) = tls { return https::serve(listener, router, tls.for_http(), stop).await; }
+            if let Some(tls) = tls {
+                return https::serve(listener, router, tls.for_http(), stop).await;
+            }
             if let Err(error) = axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
@@ -312,7 +314,9 @@ async fn invoke(
     let message = DynamicMessage::deserialize(descriptor, body)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
     let mut request = tonic::Request::new(message);
-    if let Some(cert) = certificate { request.extensions_mut().insert(cert); }
+    if let Some(cert) = certificate {
+        request.extensions_mut().insert(cert);
+    }
     let metadata = request.metadata_mut();
     metadata.insert(
         headers::CLIENT_NAME,
@@ -374,14 +378,27 @@ async fn handle(
 ) -> Response {
     use tonic::Code;
     let certificate = certificate.map(|c| c.0);
-    let host = uri.authority().map(|a| a.as_str()).or_else(|| headers.get("host").and_then(|v| v.to_str().ok())).unwrap_or_default();
+    let host = uri
+        .authority()
+        .map(|a| a.as_str())
+        .or_else(|| headers.get("host").and_then(|v| v.to_str().ok()))
+        .unwrap_or_default();
     let result = if !keys::FRONTEND_HTTP_ALLOWED_HOSTS
         .get(&gateway.shared.dynamic_config)
         .get()
         .is_match(host)
     {
         Err(Status::permission_denied("Host not allowed"))
-    } else if let Some(response) = nexus::handle(certificate.as_ref(), &gateway, &method, &uri, &headers, &bytes).await {
+    } else if let Some(response) = nexus::handle(
+        certificate.as_ref(),
+        &gateway,
+        &method,
+        &uri,
+        &headers,
+        &bytes,
+    )
+    .await
+    {
         return response;
     } else {
         invoke(certificate, &gateway, method, &uri, &headers, &bytes).await
