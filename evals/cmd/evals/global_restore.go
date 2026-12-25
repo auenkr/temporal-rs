@@ -148,6 +148,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	if err != nil {
 		return err
 	}
+	if os.Getenv("RESET_CUT") == "true" && os.Getenv("SQL_PLUGIN") == "mysql8" {
+		c.env = append(c.env, "DB=mysql8", "MYSQL_SEEDS="+os.Getenv("SQL_HOST"), "MYSQL_USER="+os.Getenv("SQL_USER"), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	}
 	c.env = append(c.env, "DBNAME=global_"+c.name, "VISIBILITY_DBNAME=visibility_"+c.name, "GOMAXPROCS=2",
 		"SQL_MAX_CONNS=6", "SQL_MAX_IDLE_CONNS=2", "SQL_VIS_MAX_CONNS=3", "SQL_VIS_MAX_IDLE_CONNS=1")
 	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {

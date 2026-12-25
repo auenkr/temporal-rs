@@ -5,6 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/google/uuid"
@@ -12,6 +15,27 @@ import (
 	persistencepb "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/protobuf/proto"
 )
+
+type resetDatabase struct {
+	*workerCluster
+}
+
+func (db resetDatabase) mysql() bool {
+	return os.Getenv("SQL_PLUGIN") == "mysql8"
+}
+
+func (db resetDatabase) sql(ctx context.Context, query string) (string, error) {
+	if !db.mysql() {
+		return db.workerCluster.sql(ctx, query)
+	}
+	query = strings.NewReplacer("encode(data,'hex')", "HEX(data)", "decode('", "UNHEX('", "','hex')", "')").Replace(query)
+	cmd := exec.CommandContext(ctx, "mysql", "--batch", "--skip-column-names", "--host=127.0.0.1", "--port="+os.Getenv("SQL_PORT"), "--user="+os.Getenv("SQL_USER"), "global_active")
+	cmd.Stdin = strings.NewReader(query + "\n")
+	cmd.Env = append(os.Environ(), "MYSQL_PWD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
 
 // Only in the isolated active database. An advisory lock identifies the exact
 // backend inside the trigger. The old execution must remain unchanged on disk.
@@ -21,7 +45,23 @@ func installResetCut(ctx context.Context, a *restoreCluster, base, winner string
 		return fmt.Errorf("reset cut requires disposable Actions database")
 	}
 	winnerID := uuid.MustParse(winner)
-	db := &workerCluster{restoreCluster: a}
+	db := resetDatabase{&workerCluster{restoreCluster: a}}
+	if db.mysql() {
+		_, err = db.sql(ctx, fmt.Sprintf(`DELIMITER //
+CREATE TRIGGER pause_reset_base BEFORE UPDATE ON executions FOR EACH ROW
+BEGIN
+  IF NEW.shard_id=1 AND NEW.run_id=UNHEX('%x') THEN
+    IF NOT EXISTS (SELECT 1 FROM executions WHERE shard_id=1 AND run_id=UNHEX('%x') AND next_event_id=7) THEN
+      SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='winner mutation missing';
+    END IF;
+    DO GET_LOCK('reset_cut_active',0);
+    DO SLEEP(120);
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='reset cut was not interrupted';
+  END IF;
+END//
+DELIMITER ;`, id[:], winnerID[:]))
+		return err
+	}
 	_, err = db.sql(ctx, fmt.Sprintf(`CREATE FUNCTION pause_reset_base() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM executions WHERE shard_id=1 AND run_id=decode('%x','hex') AND next_event_id=7) THEN
@@ -37,13 +77,16 @@ FOR EACH ROW WHEN (NEW.shard_id = 1 AND NEW.run_id = decode('%x','hex')) EXECUTE
 }
 
 func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, winner string, prefix, committed *historypb.History, cursor func(context.Context) (int64, error)) (*historypb.History, error) {
-	db := &workerCluster{restoreCluster: a}
+	db := resetDatabase{&workerCluster{restoreCluster: a}}
 	id, err := uuid.Parse(winner)
 	if err != nil {
 		return nil, err
 	}
 	baseID := uuid.MustParse(base)
 	lock := `SELECT pid FROM pg_locks WHERE locktype='advisory' AND classid=92107 AND objid=4401 AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`
+	if db.mysql() {
+		lock = `SELECT IS_USED_LOCK('reset_cut_active') AS pid WHERE IS_USED_LOCK('reset_cut_active') IS NOT NULL`
+	}
 	atomic := resetProbes() != 0
 	next := 7
 	if atomic {
@@ -67,11 +110,31 @@ func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, w
 	if cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		return nil, fmt.Errorf("unexpected History exit %v", cmd.ProcessState)
 	}
-	if _, err := db.sql(ctx, `SELECT pg_terminate_backend(pid) FROM (`+lock+`) AS blocked`); err != nil {
-		return nil, err
-	}
-	if _, err := db.sql(ctx, `DROP TRIGGER pause_reset_base ON executions; DROP FUNCTION pause_reset_base()`); err != nil {
-		return nil, err
+	if db.mysql() {
+		// A disconnected session can already have released its named lock.
+		pid, err := db.sql(ctx, lock)
+		if err != nil {
+			return nil, err
+		}
+		if pid != "" {
+			connection, err := strconv.ParseUint(pid, 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := db.sql(ctx, fmt.Sprintf("KILL CONNECTION %d", connection)); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := db.sql(ctx, "DROP TRIGGER pause_reset_base"); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := db.sql(ctx, `SELECT pg_terminate_backend(pid) FROM (`+lock+`) AS blocked`); err != nil {
+			return nil, err
+		}
+		if _, err := db.sql(ctx, `DROP TRIGGER pause_reset_base ON executions; DROP FUNCTION pause_reset_base()`); err != nil {
+			return nil, err
+		}
 	}
 	n, err := cursor(ctx)
 	fmt.Printf("cut pid=%d first=%d persisted=%d wire=%d withheld=%d attempt=%d\n", cmd.Process.Pid, r.firstID.Load(), n, r.cursor.Load(), r.heldAck.Load(), r.attempt.Load())
@@ -128,7 +191,11 @@ func interruptReset(ctx context.Context, a *restoreCluster, r *gapRelay, base, w
 		return nil, fmt.Errorf("unexpected durable request %q or winner signal count %d", request, current.SignalCount)
 	}
 	for _, run := range []uuid.UUID{baseID, id} {
-		rows, err := db.sql(ctx, fmt.Sprintf(`SELECT count(*), count(*) FILTER (WHERE signal_id=convert_from(decode('%x','hex'),'UTF8')) FROM signals_requested_sets WHERE shard_id=1 AND run_id=decode('%x','hex')`, []byte(request), run[:]))
+		query := `SELECT count(*), count(*) FILTER (WHERE signal_id=convert_from(decode('%x','hex'),'UTF8')) FROM signals_requested_sets WHERE shard_id=1 AND run_id=decode('%x','hex')`
+		if db.mysql() {
+			query = `SELECT count(*), count(CASE WHEN signal_id=UNHEX('%x') THEN 1 END) FROM signals_requested_sets WHERE shard_id=1 AND run_id=UNHEX('%x')`
+		}
+		rows, err := db.sql(ctx, fmt.Sprintf(query, []byte(request), run[:]))
 		if err != nil {
 			return nil, err
 		}
