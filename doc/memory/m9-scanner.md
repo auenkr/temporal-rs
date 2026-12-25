@@ -393,3 +393,23 @@ compatibility predate only the guard changes and offline guard test.
 
 CI 51787513615 passed on the hardened revision, including the Go baseline
 and service swap comparisons in job 160109461036.
+
+### Combined global Worker startup on 5af354db
+
+Integration 5e7f0461 on wip/m4-scanner-combined merges 1af75e43
+(including 9f7a26a3) into 5af354db. Keep the async inventory setup in
+build_global so batch startup and namespace replication remain independent.
+Neither scanner registers without its own eval opt-in and dynamic switch.
+Both require postgres12 or mysql8 over TCP at 127.0.0.1 with a nonzero
+port and no connection attributes. Task queues accept temporal_scanner_eval
+and temporal_global_scanner_eval. History explicitly rejects the latter,
+requires temporal_scanner_eval and opens temporal_history_inventory_eval
+separately. Retention verification must be off and QPS positive.
+
+Actions 51795300062 passed 33/33 on that merge. Job 160125820492 ran all
+four task queue guard tests and the History guard test including the new
+cross-check of temporal_global_scanner_eval. Both PostgreSQL and MySQL
+passed disabled and enabled History startup, shutdown, SQL crash recovery,
+Go/Rust handoffs, cancellation and task queue server comparisons. Worker
+compatibility 51795303606 and CI 51795306635 passed on the same commit.
+These results cover disposable fixtures only. Production activation stays off.
