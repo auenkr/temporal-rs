@@ -169,3 +169,29 @@ This tests replay of an already committed history prefix. Direct Admin
 ReapplyEvents uses in-memory source IDs and the earlier active restart
 comparison observed two additional signals after losing the response.
 Do not infer exactly-once Admin delivery from stream replay.
+
+## Integration evidence and divergent reset baseline
+
+b823593b8b2fa1b539aafe28c8914f36ff6a16d2 is 0 behind and 18 ahead of
+b925725a22c801a13145fdbd6c3491f43a060edd. Eight files changed, 539 insertions
+and 20 deletions. Only replication.rs and replication/reapply.rs change the
+runtime. The other six files are the workflow, four Go fixtures and notes.
+
+All 12 candidate workflows passed. CI 51836737165 recorded 352 scenarios
+and eight Worker replacements. SDK 51836754467, History 51836741549,
+CHASM 51836746134, scanner 51836750136 (35 jobs) and global restore
+51836758656 (28 jobs) passed. Focused runs covered stream commit 51835972874,
+stream mixed 51836766778, active restart 51836774622, passive mixed 51836782355,
+backfill 51836789664 and former prefix 51836797206 (46 jobs together).
+
+The separate divergent reset probe in 83ecb9af exposed a pre-existing gap.
+Run 51837696410 had four Rust winner failures before cancellation. Control
+2b2ae121 used the exact Rust tree of b925725a (f6e54b60) and exact evals tree
+of 83ecb9af and 4082b3e0 (f1609565). In 51843199353 all four Go winners
+passed. All four Rust winners failed before disconnect on shard 1 with
+`former-owner branch conflict` (jobs 160278510593, 160278510606,
+160278510658 and 160278510691). The receiver stalls before acknowledgment.
+The guard is unchanged and runs before the candidate's duplicate checks.
+The earlier mixed redrive condition requires a direct call and does not
+apply to this stream. Keep the divergent reset repair separate from the
+same-branch and direct reapplication evidence above.
