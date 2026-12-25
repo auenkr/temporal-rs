@@ -11,9 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_client::{
- errors::WorkflowGetResultError,
     Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowGetResultOptions,
     WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    errors::WorkflowGetResultError,
 };
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution, enums::v1::EventType, history::v1::history_event::Attributes,
@@ -232,10 +232,14 @@ impl Driver {
             }
             "execution_timeout" => {
                 let start = WorkflowStartOptions::new(self.queue.clone(), id.clone())
-                    .execution_timeout(Duration::from_secs(3)).build();
+                    .execution_timeout(Duration::from_secs(3))
+                    .build();
                 let handle = self.client.start_workflow(Wait::run, (), start).await?;
                 let result = handle.get_result(WorkflowGetResultOptions::default()).await;
-                ensure!(matches!(result, Err(WorkflowGetResultError::TimedOut)), "expected execution timeout, got {result:?}");
+                ensure!(
+                    matches!(result, Err(WorkflowGetResultError::TimedOut)),
+                    "expected execution timeout, got {result:?}"
+                );
                 self.history(&id, handle.run_id(), name).await?;
             }
             "signal" | "query" => {
@@ -476,7 +480,11 @@ impl Driver {
                 _ => {}
             }
         }
-        let terminal = if name == "execution_timeout" { WorkflowExecutionTimedOut } else { WorkflowExecutionCompleted };
+        let terminal = if name == "execution_timeout" {
+            WorkflowExecutionTimedOut
+        } else {
+            WorkflowExecutionCompleted
+        };
         ensure!(
             client_starts == 1
                 && self.evidence.workflows > before

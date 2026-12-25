@@ -2,16 +2,16 @@ package scenarios
 
 import (
 	"context"
+	"errors"
 	"fmt"
- "errors"
- "slices"
+	"slices"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
+	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
- "go.temporal.io/sdk/temporal"
- "github.com/google/uuid"
+	"go.temporal.io/sdk/temporal"
 )
 
 // ApplicationSubset runs the same scenario functions under both SDK workers.
@@ -23,7 +23,7 @@ func ApplicationSubset() []Scenario {
 			selected = append(selected, s)
 		}
 	}
-	return append(selected, Scenario{Name:"execution_timeout",Run: applicationExecutionTimeout})
+	return append(selected, Scenario{Name: "execution_timeout", Run: applicationExecutionTimeout})
 }
 
 // SetupExternalApplication never constructs or starts a Go poller.
@@ -77,19 +77,32 @@ func (e *Env) VerifyApplication(ctx context.Context, identity string, iterations
 
 // Leave the normal signal waiter idle after the SDK poller completes its first task.
 func applicationExecutionTimeout(ctx context.Context, e *Env) error {
- run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:taskQueue,WorkflowExecutionTimeout:3*time.Second},waitWorkflow)
- if err != nil { return err }
- if e.observed != nil { *e.observed = append(*e.observed,run) }
- var timeout *temporal.TimeoutError
- if err := run.Get(ctx,nil); !errors.As(err,&timeout) {return fmt.Errorf("expected workflow timeout, got %v",err)}
- events := e.Client.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- var got []enumspb.EventType
- for events.HasNext() {
- event,err := events.Next(); if err != nil {return err}
- if event.EventId != int64(len(got)+1) {return fmt.Errorf("timeout history gap at %d",event.EventId)}
- got=append(got,event.EventType)
- }
- want:=[]enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT}
- if !slices.Equal(got,want) {return fmt.Errorf("wrong timeout history %v",got)}
- return nil
+	run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: uuid.NewString(), TaskQueue: taskQueue, WorkflowExecutionTimeout: 3 * time.Second}, waitWorkflow)
+	if err != nil {
+		return err
+	}
+	if e.observed != nil {
+		*e.observed = append(*e.observed, run)
+	}
+	var timeout *temporal.TimeoutError
+	if err := run.Get(ctx, nil); !errors.As(err, &timeout) {
+		return fmt.Errorf("expected workflow timeout, got %v", err)
+	}
+	events := e.Client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	var got []enumspb.EventType
+	for events.HasNext() {
+		event, err := events.Next()
+		if err != nil {
+			return err
+		}
+		if event.EventId != int64(len(got)+1) {
+			return fmt.Errorf("timeout history gap at %d", event.EventId)
+		}
+		got = append(got, event.EventType)
+	}
+	want := []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT}
+	if !slices.Equal(got, want) {
+		return fmt.Errorf("wrong timeout history %v", got)
+	}
+	return nil
 }
