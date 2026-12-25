@@ -1506,3 +1506,10 @@ History and require the same task ID and exact histories again. Shard
 metadata persistence is throttled, so the durable cursor can trail the wire
 ack. In 51763654644 both sender variants passed with IDs 1048600 and
 1048643. Never advance a checkpoint to skip an unresolved earlier task.
+
+The isolated restart trial needs an existing persisted reader before it
+withholds a wire acknowledgement. In job 160030538425 the shard 1 wire
+cursor reached 1048592, but GetShard had no reader yet when the relay
+held the ack for task 1048596. Wait for the reader before initiating the
+first failover. This keeps the default shard flush intervals and leaves the
+post-commit cursor, restart, duplicate and exact history checks intact.
