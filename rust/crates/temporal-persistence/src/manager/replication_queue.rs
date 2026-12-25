@@ -191,8 +191,7 @@ impl NamespaceReplicationQueue {
         page_size: i32,
         page_token: &[u8],
     ) -> Result<(Vec<QueueMessage>, Vec<u8>)> {
-        self
-            .calls
+        self.calls
             .run(Call::new("ReadMessagesFromDLQ"), || {
                 self.queue.read_messages_from_dlq(
                     first_message_id,

@@ -522,7 +522,10 @@ impl Queue for Interrupted {
             .range_delete_messages_from_dlq(first, last)
             .await
     }
-    async fn delete_unchanged_messages_from_dlq(&self, messages: &[QueueMessage]) -> StoreResult<i64> {
+    async fn delete_unchanged_messages_from_dlq(
+        &self,
+        messages: &[QueueMessage],
+    ) -> StoreResult<i64> {
         (self.queue)
             .delete_unchanged_messages_from_dlq(messages)
             .await

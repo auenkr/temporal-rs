@@ -883,8 +883,7 @@ impl Managers {
             // What the admin service does for a namespace dead letter queue.
             "MergeDLQ" => {
                 let metadata = self.metadata.clone();
-                let executor =
-                    TaskExecutor::new(a.str("ClusterName"), metadata, Handler::noop());
+                let executor = TaskExecutor::new(a.str("ClusterName"), metadata, Handler::noop());
                 let (size, token) = (a.i32("PageSize"), a.bytes("PageToken"));
                 match merge_dlq(&executor, queue, last, size, &token).await {
                     Ok(token) => Ok(json!({ "NextPageToken": bytes(&token) })),
