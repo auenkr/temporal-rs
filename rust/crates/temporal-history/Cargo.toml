@@ -11,6 +11,7 @@ publish.workspace = true
 eval-scheduler-start = []
 # Successful workflow closure to an exact scheduler root in scheduler_delivery only.
 eval-scheduler-delivery = ["eval-scheduler-start"]
+eval-scheduler-chain = ["eval-scheduler-delivery", "temporal-chasm/eval-scheduler-chain"]
 
 [dependencies]
 async-trait = { workspace = true }

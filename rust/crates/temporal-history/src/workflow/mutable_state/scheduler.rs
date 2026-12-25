@@ -201,3 +201,18 @@ impl MutableState {
         Self::commit_tree(tree, &mut backend)
     }
 }
+
+#[cfg(feature = "eval-scheduler-chain")]
+impl MutableState {
+    pub(crate) fn import_scheduler_start(&mut self, input: &temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::SchedulerMigrationState, metrics: &Handler) -> Result<bool> {
+        let Some([result]) = input.invoker_state.as_ref().map(|i| i.buffered_starts.as_slice()) else {
+            return Err(Error::invalid_argument("one scheduler start required"));
+        };
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {state:self, metrics, tasks:Vec::new()};
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let changed = tree.update(&mut backend, &ComponentRef::default(), Intent::Progress, |ctx, root| scheduler::invoker::import_start(ctx, root, result))?;
+        if changed { Self::commit_tree(tree, &mut backend)?; }
+        Ok(changed)
+    }
+}

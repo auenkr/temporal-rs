@@ -26,7 +26,7 @@ func SchedulerActive(original string) Scenario {
 
 // The persisted schedule stays paused. Only its isolated snapshot advances,
 // so a production poller can never race this test's deliberately lost reply.
-func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, transport string) error {
+func checkActive(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, transport string, acknowledged **schedulespb.BufferedStart) error {
 	id, ns := seed.State.SchedulerState.ScheduleId, seed.NamespaceId
 	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
@@ -48,7 +48,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 		return err
 	}
 	at := time.Now().UTC().Truncate(time.Hour)
-	state := seed.State
+	state := proto.Clone(seed.State).(*schedulerpb.SchedulerMigrationState)
 	state.SchedulerState.Schedule.State.Paused = false
 	state.GeneratorState.LastProcessedTime = timestamppb.New(at.Add(-time.Hour))
 	if err := write("state", state); err != nil {
@@ -66,7 +66,9 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	}
 	var first *workflowservice.StartWorkflowExecutionRequest
 	var rid string
-	for phase, owner := range []string{original, original, cluster.Go} {
+	lastOwner := cluster.Go
+    if acknowledged != nil { lastOwner = original }
+    for phase, owner := range []string{original, original, lastOwner} {
 		err := run(owner, func(_ schedulerpb.SchedulerServiceClient) error {
 			target := id + "-target-" + at.Format(time.RFC3339)
 			// Frontend can still have a disconnected History channel after
@@ -211,6 +213,7 @@ func checkActive(ctx context.Context, env *Env, original string, run func(string
 	if err != nil || strings.TrimSpace(string(out)) != "1" {
 		return fmt.Errorf("target executions %s %v", out, err)
 	}
-	fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and Go takeover\n", transport, original, rid)
+	if acknowledged != nil { *acknowledged = starts[0] }
+    fmt.Printf("active scheduler transport=%s history=%s retained one run %s and callback after lost replies, restart and final owner=%s\n", transport, original, rid, lastOwner)
 	return nil
 }

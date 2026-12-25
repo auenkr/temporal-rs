@@ -23,23 +23,28 @@ import (
 	"go.temporal.io/server/chasm"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"google.golang.org/grpc"
+    "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func SchedulerChain(original string) Scenario {
+    return schedulerScenario(original, "scheduler_chain")
+}
+
 func SchedulerDelivery(original string) Scenario {
 	return schedulerScenario(original, "scheduler_delivery")
 }
 
-// Go issues exactly one automatic interval start. Pause before handing off
-// the workflow and its scheduler so only callback processing can finish it.
-func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest) error {
+// Both paths keep the live scheduler paused during workflow execution.
+// The Go control pauses after its sole action. Rust dispatches an isolated snapshot.
+func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run func(string, func(schedulerpb.SchedulerServiceClient) error) error, seed *schedulerpb.CreateFromMigrationStateRequest, describe *schedulerpb.DescribeScheduleRequest, chain bool) error {
 	s := seed.State.SchedulerState
 	ns, id := seed.NamespaceId, s.ScheduleId
-	s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}
+	if !chain {s.Schedule.State = &schedulepb.ScheduleState{LimitedActions: true, RemainingActions: 1}}
 	target := s.Schedule.Action.GetStartWorkflow()
-	target.TaskQueue.Name = "delivery-" + id
+	if !chain {target.TaskQueue.Name = "delivery-" + id}
 	target.WorkflowType.Name = "completeWorkflow"
 	dc := converter.GetDefaultDataConverter()
 	input, err := dc.ToPayloads(id)
@@ -52,7 +57,28 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 		return err
 	}
 	var start *schedulespb.BufferedStart
-	err = run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
+	if chain {
+        if err := run(original, func(c schedulerpb.SchedulerServiceClient) error {
+            _, err := c.CreateFromMigrationState(ctx, seed)
+            return err
+        }); err != nil {return fmt.Errorf("create paused root: %w",err)}
+        if err := checkActive(ctx,env,original,run,seed,cluster.Rust,&start); err != nil {return err}
+        ref,_,_,err := schedulerCallbackRows(ctx,ns,id)
+        if err != nil {return err}
+        root := &persistencepb.ChasmComponentRef{}
+        if err := proto.Unmarshal(ref,root); err != nil {return err}
+        seed.State.InvokerState.BufferedStarts = []*schedulespb.BufferedStart{start}
+        // Relay only the acknowledged result, never a WorkflowService start.
+        for range 2 {
+            if err := run(original,func(c schedulerpb.SchedulerServiceClient) error {
+                _,err := c.CreateFromMigrationState(metadata.AppendToOutgoingContext(ctx,"x-evals-scheduler-run",root.RunId),seed)
+                return err
+            }); err != nil {return fmt.Errorf("persist acknowledged start: %w",err)}
+        }
+        _,inv,_,err := schedulerCallbackRows(ctx,ns,id)
+        if err != nil || len(inv.BufferedStarts)!=1 || !proto.Equal(inv.BufferedStarts[0],start) {return fmt.Errorf("acknowledged invoker mismatch %v %v",inv,err)}
+    } else {
+    err = run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
 		if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
 			return err
 		}
@@ -78,6 +104,7 @@ func checkSchedulerDelivery(ctx context.Context, env *Env, original string, run 
 	if err != nil {
 		return fmt.Errorf("seed automatic action: %w", err)
 	}
+    }
 	ref, _, _, err := schedulerCallbackRows(ctx, ns, id)
 	if err != nil {
 		return err

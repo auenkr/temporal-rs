@@ -13,6 +13,8 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
+    #[cfg(feature = "eval-scheduler-chain")]
+    Import(&'a str, &'a SchedulerMigrationState),
     Describe,
 }
 
@@ -37,6 +39,17 @@ impl WorkflowApi {
                 ns.active_cluster_name(),
             )
             .into());
+        }
+        #[cfg(feature = "eval-scheduler-chain")]
+        if let Operation::Import(run, input) = op {
+            if run.is_empty() || !ns.name().starts_with("evals-") {return Err(Error::invalid_argument("isolated scheduler run required"));}
+            let key = WorkflowKey::new(namespace, id, run);
+            let mut lease = self.any_run(&shard, &key, archetype()).await?;
+            let state = lease.state().expect("loaded scheduler");
+            super::child::require_active(state, shard.as_ref())?;
+            if !state.is_running() || state.scheduler_sentinel()? {return Err(Error::not_found("scheduler not found"));}
+            if !state.import_scheduler_start(input, &shard.services().metrics)? {return lease.release();}
+            return lease.persist(shard.as_ref(), Write::Update(UpdateWorkflowMode::UpdateCurrent), TransactionPolicy::Active, None, WriteEffects::default()).await?.release();
         }
         let pointer = self
             .cache
@@ -112,6 +125,8 @@ impl WorkflowApi {
             Operation::Migrate(input) => {
                 state.migrate_paused_schedule(input, &shard.services().metrics)?
             }
+            #[cfg(feature = "eval-scheduler-chain")]
+            Operation::Import(..) => unreachable!(),
             Operation::Describe => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"

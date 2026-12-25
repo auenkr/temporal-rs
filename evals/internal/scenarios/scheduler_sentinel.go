@@ -36,7 +36,7 @@ func SchedulerGenerator(original string) Scenario {
 func schedulerScenario(original, name string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		interval := time.Hour
-		if name == "scheduler_delivery" || name == "scheduler_generator" || name == "scheduler_invoker" || name == "scheduler_migration" {
+		if name == "scheduler_chain" && original == cluster.Go || name == "scheduler_delivery" || name == "scheduler_generator" || name == "scheduler_invoker" || name == "scheduler_migration" {
 			interval = 5 * time.Second
 		}
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
@@ -74,8 +74,12 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_delivery" {
-			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real))
+		if name == "scheduler_chain" {
+            id := "chain-" + real
+            return checkSchedulerDelivery(ctx, env, original, run, migrate(id), describe(id), original == cluster.Rust)
+        }
+        if name == "scheduler_delivery" {
+			return checkSchedulerDelivery(ctx, env, original, run, migrate(real), describe(real), false)
 		}
 		if name == "scheduler_active" {
 			for _, transport := range []string{cluster.Go, cluster.Rust} {
@@ -86,7 +90,7 @@ func schedulerScenario(original, name string) Scenario {
 				}); err != nil {
 					return err
 				}
-				if err := checkActive(ctx, env, original, run, req, transport); err != nil {
+				if err := checkActive(ctx, env, original, run, req, transport, nil); err != nil {
 					return fmt.Errorf("%s scheduler dispatch: %w", transport, err)
 				}
 			}
