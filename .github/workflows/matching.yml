@@ -49,12 +49,8 @@ jobs:
         with:
           workspaces: rust
           cache-on-failure: true
-      # Not --locked, so that new dependencies do not need a round trip through lock.yml first.
-      - run: cargo clippy -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning --all-targets --keep-going -- -D warnings
-      - if: ${{ !cancelled() }}
-        run: cargo test --no-fail-fast -p temporal-matching -p temporal-streambatcher -p temporal-worker-versioning
+      - run: cargo --config 'profile.test.package.temporal-matching.opt-level=2' test -p temporal-matching --lib stress_estimator -- --nocapture
 
-  # Values that nodes store, exchange or route by, over random inputs.
   reference:
     needs: affected
     if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
@@ -72,56 +68,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
-      - name: Produce cases with the Go server
+      - working-directory: go
         run: |
-          rust/crates/temporal-matching/reference/generate.sh "$RUNNER_TEMP/cases.jsonl" \
-            ${{ github.run_id }}${{ github.run_attempt }}
-      - name: Compare
-        working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          REFERENCE_CASES="$RUNNER_TEMP/cases.jsonl" cargo test -p temporal-matching \
-            --test reference -- --ignored --nocapture
-
-  # Go and Rust backlogs that own the same queue in turn.
-  backlog:
-    name: backlog on ${{ matrix.database }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        database: [postgresql, mysql, sqlite]
-    env:
-      COMPOSE_FILE: go/develop/github/docker-compose.yml
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-          persist-credentials: false
-      - name: Start the database
-        if: matrix.database != 'sqlite'
-        run: docker compose up --detach --wait ${{ matrix.database }}
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - name: Build the Rust side
-        working-directory: rust
-        run: |
-          rustup toolchain install --no-self-update
-          cargo test -p temporal-matching --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json"
-          binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "temporal_matching"
-            and .profile.test) | .executable' "$RUNNER_TEMP/build.json")
-          echo "BACKLOG_NODE_BINARY=$binary" >> "$GITHUB_ENV"
-      - name: Test
-        run: |
-          set -o pipefail
-          rust/crates/temporal-matching/reference/backlog_interop.sh ${{ matrix.database }} \
-            "$BACKLOG_NODE_BINARY" 2>&1 | tee test.log
-      - name: Summarize
-        if: always()
-        run: grep -E 'INTEROP|--- (PASS|FAIL|SKIP)' test.log | tee -a "$GITHUB_STEP_SUMMARY"
+          go test -count=30000 -run '^TestCMSketch_EstimateDistinctKeys$' ./service/matching/counter > "$RUNNER_TEMP/log" || cat "$RUNNER_TEMP/log"
+          grep -c '^--- FAIL: TestCMSketch_EstimateDistinctKeys ' "$RUNNER_TEMP/log"

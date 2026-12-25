@@ -421,6 +421,13 @@ mod tests {
     }
 
     #[test]
+    fn stress_estimator() {
+        let failures = (0..30000).filter(|_| std::panic::catch_unwind(estimates_distinct_keys).is_err()).count();
+        println!("Rust failures {failures}/30000");
+        assert!(failures > 0);
+    }
+
+    #[test]
     fn estimates_distinct_keys() {
         for n in [0, 10, 100, 1000, 5000] {
             let mut s = sketch(1000, 5);
