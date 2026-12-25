@@ -21,6 +21,8 @@ struct Transfer {
     shard: Weak<dyn ShardContext>,
     matching: Arc<dyn MatchingClient>,
     history: Arc<dyn HistoryClient>,
+    frontend:Arc<dyn temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowService>,
+    config:Arc<temporal_dynamicconfig::Collection>,
 }
 
 impl Transfer {
@@ -122,6 +124,23 @@ impl Transfer {
         {
             for action in api.prepare_parent_notification(task).await? {
                 let result = match action {
+                    CloseTransfer::Processor(parent,children) => {
+                        let mut batch=Vec::with_capacity(children.len());
+                        for mut child in children {
+                            if child.namespace_id.is_empty(){
+                                match shard.services().namespaces.by_name(&child.namespace).await {
+                                    Ok(ns)=>child.namespace_id=ns.id().to_owned(),
+                                    Err(e) if matches!(e.kind(),temporal_common::error::ErrorKind::NamespaceNotFound(_))=>continue,
+                                    Err(e)=>return Err(e.into()),
+                                }
+                            }
+                            batch.push(child);
+                        }
+                        if !batch.is_empty(){
+                            temporal_worker::parent_close::dispatch(self.frontend.as_ref(),&self.config,parent,batch).await?;
+                        }
+                        continue;
+                    }
                     CloseTransfer::Notify(req) => self
                         .history
                         .record_child_execution_completed(tonic::Request::new(*req))
@@ -181,6 +200,8 @@ pub fn build(
     let matching = shared.matching().map_err(|e| e.to_string())?;
     let callbacks = Arc::new(super::callback::Delivery::new(shared)?);
     let history = shared.clients.history();
+    let frontend=shared.clients.frontend();
+    let config=shared.dynamic_config.clone();
     let host = Host::new(shared)?;
     let schedulers = host.schedulers.clone();
     let factory = QueueEngineFactory(move |shard: &Arc<dyn ShardContext>| {
@@ -188,6 +209,8 @@ pub fn build(
             shard: Arc::downgrade(shard),
             matching: matching.clone(),
             history: history.clone(),
+            frontend:frontend.clone(),
+            config:config.clone(),
         });
         super::background::queues(
             &host,
