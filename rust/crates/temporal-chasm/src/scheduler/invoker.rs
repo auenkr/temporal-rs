@@ -107,7 +107,6 @@ pub fn record_successes(
                     run_id: result.run_id.clone(),
                 }),
                 start_workflow_status: WorkflowExecutionStatus::Running as i32,
-                ..Default::default()
             });
         } else {
             b.run_id.clone_from(&result.run_id);
