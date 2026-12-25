@@ -180,3 +180,15 @@ Risks that remain by decision:
 3. Not covered live: queue cleanup (every 5 minutes, only SQLite tests), Rust frontends, History or Matching next to
    the Rust Worker, more than one Worker in a ring, and other databases than PostgreSQL.
 4. Wide events, operator repair and the CHASM transport.
+
+## M5 handoff verification
+
+91e5e2b0 merges cbff3658, including c02dcb73, with the then-current
+main 7c9cc831. CI 51730600892, persistence 51730600903 on PostgreSQL,
+SQLite and MySQL, and live two-cluster comparison 51730600766 passed.
+The Go to Rust to Go Worker handoff reproduced all three collisions.
+The Rust Frontend also merged recovered rows. Namespace replication
+remains opt-in and M3 confirmed no registration overlap. This merge
+retains the ID reuse risks above, library-only hidden message listing,
+unchanged purge semantics, schema and API. It excludes the later
+HistoryV2 and forwarding integrations.
