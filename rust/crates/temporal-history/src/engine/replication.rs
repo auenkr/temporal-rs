@@ -483,7 +483,9 @@ impl WorkflowApi {
                         || start.first_execution_run_id != key.run_id
                         || !start.continued_execution_run_id.is_empty())
                 {
-                    return Err(Error::invalid_argument("invalid former-owner root identity"));
+                    return Err(Error::invalid_argument(
+                        "invalid former-owner root identity",
+                    ));
                 }
                 let mut previous_run_id = start.continued_execution_run_id.clone();
                 if !previous_run_id.is_empty()
@@ -504,7 +506,9 @@ impl WorkflowApi {
                 )
                 .await?;
                 if former && late_for.is_some() {
-                    return Err(Error::NotPorted("former-owner start with a current successor"));
+                    return Err(Error::NotPorted(
+                        "former-owner start with a current successor",
+                    ));
                 }
                 let prior = if previous_run_id.is_empty() || late_for.is_some() {
                     if late_for.is_some()
