@@ -11,6 +11,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [common.md](common.md): configuration and common libraries, what is compared with Go, request headers
 - [persistence.md](persistence.md): store status by entity, differences from Go, how the stores are tested
 - [namespace.md](namespace.md): namespace registry and cluster metadata, for all services
+- [m8-namespace-replication.md](m8-namespace-replication.md): consumer and executor of namespace replication tasks, DLQ, differences from Go
 - [searchattribute.md](searchattribute.md): names, types and values of search attributes, mappers, validator
 - [client.md](client.md): clients of the services: how to use them, routing, differences from Go
 - [chasm.md](chasm.md): CHASM persisted format, Rust design of the component tree, steps of the port
@@ -20,6 +21,7 @@ Read this directory before starting work; update it before finishing. One topic 
 - [schedule.md](schedule.md): schedule specs and time zones, for the scheduler workflow, CHASM and the frontend
 - [workflow-runtime.md](workflow-runtime.md): the runtime for system workflows that Go and Rust workers can take over from each other, and the scheduler workflow on it
 - [history.md](history.md): history service architecture, invariants, stages of the port, gaps
+- [m9-scanner.md](m9-scanner.md): the scanner that deletes expired tasks and old task queues, how to register it
 
 Rules: record facts verified from Go source or a CI run (cite path or run URL). Mark guesses as guesses.
 Delete statements that turn out to be wrong.

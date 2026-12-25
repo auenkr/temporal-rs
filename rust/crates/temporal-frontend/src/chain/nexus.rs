@@ -22,13 +22,14 @@ impl Chain {
         namespace: &str,
         endpoint: &str,
         mut metadata: MetadataMap,
+        certificate: Option<&[u8]>,
     ) -> Result<NexusAdmission, Status> {
         let mut request = NexusRequest(namespace.to_owned());
         self.namespaces.fill_in(&mut request).await?;
         self.gate
             .check(
                 &mut metadata,
-                None,
+                certificate,
                 &CallTarget {
                     api: method,
                     namespace,

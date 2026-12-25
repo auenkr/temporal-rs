@@ -13,6 +13,7 @@ use temporal_frontend::{
 use temporal_membership::ServiceName;
 use temporal_nexus::endpoint_registry::EndpointRegistry;
 use temporal_namespace::{Lookup, archival::ArchivalMetadata};
+use temporal_namespace_store::replication::TaskExecutor;
 use temporal_proto::temporal::server::chasm::lib::namespacereplication::proto::v1::namespace_replication_service_server::NamespaceReplicationService;
 use temporal_proto::temporal::api::workflowservice::v1::workflow_service_server::WorkflowServiceServer;
 use temporal_frontend::operator::Operator;
@@ -54,9 +55,16 @@ pub async fn workflow_service(
     let stores = workflow.stores().clone();
     let endpoints = workflow.endpoint_registry().cloned();
     let polls = workflow.poll_tasks().clone();
+    let metadata = shared.persistence.metadata_manager();
+    let executor = TaskExecutor::new(
+        shared.cluster.current_cluster_name(),
+        metadata.map_err(|e| e.to_string())?,
+        shared.metrics.clone(),
+    );
     let admin = Arc::new(
         admin::handler(shared, stores.clone())?
             .with_namespace_queue(queue)
+            .with_namespace_executor(executor)
             .with_replication_streams(shared.clients.history())
             .with_namespaces(namespaces),
     );

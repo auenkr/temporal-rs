@@ -20,6 +20,7 @@ temporal-client = { path = "../temporal-client" }
 temporal-common = { path = "../temporal-common" }
 temporal-dynamicconfig = { path = "../temporal-dynamicconfig" }
 temporal-namespace = { path = "../temporal-namespace" }
+temporal-namespace-store = { path = "../temporal-namespace-store" }
 temporal-nexus = { path = "../temporal-nexus" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-persistence-visibility = { path = "../temporal-persistence-visibility" }

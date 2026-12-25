@@ -118,9 +118,13 @@ func prepareHTTPCompletions(ctx context.Context, ns string) ([]httpCompletion, e
 }
 
 func completeHTTPBatch(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, pending []httpCompletion, offset int) ([]nexusHTTPResult, error) {
+	return completeHTTPAt(ctx, wf, ns, pending, offset, 7243)
+}
+
+func completeHTTPAt(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, pending []httpCompletion, offset, port int) ([]nexusHTTPResult, error) {
 	var all []nexusHTTPResult
 	for i := offset; i < len(pending); i += 2 {
-		results, err := pending[i].complete(ctx, wf, ns, (pending[i].state == "failed") == (offset == 1))
+		results, err := pending[i].complete(ctx, wf, ns, (pending[i].state == "failed") == (offset == 1), port)
 		if err != nil {
 			return nil, fmt.Errorf("%s callback: %w", pending[i].state, err)
 		}
@@ -129,7 +133,7 @@ func completeHTTPBatch(ctx context.Context, wf workflowservice.WorkflowServiceCl
 	return all, nil
 }
 
-func (c httpCompletion) complete(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, scoped bool) ([]nexusHTTPResult, error) {
+func (c httpCompletion) complete(ctx context.Context, wf workflowservice.WorkflowServiceClient, ns string, scoped bool, port int) ([]nexusHTTPResult, error) {
 	path := "/nexus/callback"
 	if scoped {
 		path = "/namespaces/" + ns + path
@@ -147,7 +151,7 @@ func (c httpCompletion) complete(ctx context.Context, wf workflowservice.Workflo
 		{path, "application/json", result},
 		{path, "application/json", result},
 	} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:7243"+trial.path, strings.NewReader(trial.body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d%s", port, trial.path), strings.NewReader(trial.body))
 		if err != nil {
 			return nil, err
 		}

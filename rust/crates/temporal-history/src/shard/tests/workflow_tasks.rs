@@ -1,5 +1,6 @@
 //! How workflow tasks and activities end, through the API of the engine and a real shard.
 
+use temporal_common::headers::{self, client_name};
 use temporal_proto::temporal::api::command::v1::command::Attributes;
 use temporal_proto::temporal::api::command::v1::{
     Command, FailWorkflowExecutionCommandAttributes, RecordMarkerCommandAttributes,
@@ -18,6 +19,7 @@ use temporal_proto::temporal::api::workflowservice::v1 as frontend;
 use temporal_proto::temporal::server::api::historyservice::v1 as api;
 use temporal_proto::temporal::server::api::token::v1::Task as Token;
 use tonic::Code;
+use tonic::metadata::MetadataMap;
 
 use super::*;
 use crate::engine::WorkflowApi;
@@ -274,12 +276,32 @@ impl Run {
         .map(|_| ())
     }
 
+    /// The events that are written, which is all that the CLI gets.
     pub(super) async fn history(&self) -> Vec<HistoryEvent> {
+        self.history_for(client_name::CLI, 100).await
+    }
+
+    async fn history_for(&self, client: &str, page_size: i32) -> Vec<HistoryEvent> {
+        let mut metadata = MetadataMap::new();
+        headers::set(&mut metadata, headers::CLIENT_NAME, client);
+        headers::scope::scope(metadata, self.all_pages(page_size)).await
+    }
+
+    /// The types of the events after the first four, which must have the next IDs.
+    async fn unwritten(&self, client: &str, page_size: i32) -> Vec<EventType> {
+        let events = self.history_for(client, page_size).await;
+        for (id, event) in (1..).zip(&events) {
+            assert_eq!(event.event_id, id);
+        }
+        events[4..].iter().map(HistoryEvent::event_type).collect()
+    }
+
+    async fn all_pages(&self, page_size: i32) -> Vec<HistoryEvent> {
         let mut request = api::GetWorkflowExecutionHistoryRequest {
             namespace_id: LOCAL_NS.into(),
             request: Some(frontend::GetWorkflowExecutionHistoryRequest {
                 execution: Some(self.execution.clone()),
-                maximum_page_size: 100,
+                maximum_page_size: page_size,
                 ..Default::default()
             }),
         };
@@ -324,8 +346,17 @@ async fn invalid_commands_fail_the_workflow_task() {
     assert_eq!(failed.cause(), Cause::BadStartTimerAttributes);
     assert_eq!(failed.failure.as_ref().unwrap().message, error);
 
-    // The next attempt is not in the history until it succeeds.
+    // The next attempt is not in the history until it succeeds, but SDKs get its events.
+    let scheduled = EventType::WorkflowTaskScheduled;
+    let started = EventType::WorkflowTaskStarted;
+    assert_eq!(run.unwritten(client_name::GO_SDK, 100).await, [scheduled]);
+    assert!(run.unwritten(client_name::UI, 100).await.is_empty());
     let (task, retry) = run.poll().await;
+    assert_eq!(
+        run.unwritten(client_name::GO_SDK, 1).await,
+        [scheduled, started]
+    );
+    assert!(run.unwritten(client_name::CLI, 1).await.is_empty());
     assert_eq!(task.attempt, 2);
     assert_eq!(task.history.unwrap().events.len(), 6);
     let error = run.commands(&token, Vec::new()).await.unwrap_err();

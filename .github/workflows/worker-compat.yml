@@ -34,7 +34,7 @@ jobs:
     needs: affected
     if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:17.5
@@ -59,6 +59,10 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
+      PARENT_CLOSE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/parent_close
+      SCANNER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scanner
+      DLQ_WORKER: ${{ github.workspace }}/rust/target/debug/examples/dlq
+      CANCEL_WORKER: ${{ github.workspace }}/rust/target/debug/examples/activity_cancel
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -72,7 +76,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example parent_close --example dlq --example scanner --example activity_cancel
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -89,13 +93,62 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Hand off live parent-close batches between Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/parent_close_test.go" "$PWD/worker/testdata/parent_close_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/parentclosepolicy/eval_parent_close.go" "$PWD/worker/testdata/parent_close.go" > "$RUNNER_TEMP/parent-close.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/parent-close.json" -v -count=1 -run '^TestParentCloseHandoff$' ./cmd/evals | tee "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/go-to-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-rust' "$RUNNER_TEMP/parent-close.log"
+      - name: Compare the cancellation of running activities on History in Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/activity_cancel_test.go" "$PWD/worker/testdata/activity_cancel_test.go" > "$RUNNER_TEMP/cancel.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/cancel.json" -v -count=1 -timeout 15m -run '^TestActivityCancel$' ./cmd/evals | tee "$RUNNER_TEMP/cancel.log"
+          for name in history-go swap-go-rust history-rust swap-rust-go history-{go,rust}/pagination/{running,closed} history-{go,rust}/{go,rust}-worker; do
+            grep -F -- "--- PASS: TestActivityCancel/$name (" "$RUNNER_TEMP/cancel.log"
+          done
+      - name: Compare the DLQ calls of History and Frontend, and purge and merge with workers that replace each other
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
+            "$PWD/cmd/evals/dlq_history_test.go" "$PWD/worker/testdata/dlq_history_test.go" \
+            "$PWD/cmd/evals/dlq_jobs_test.go" "$PWD/worker/testdata/dlq_jobs_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQHistory$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-history.log"
+          grep -F -- '--- PASS: TestDLQHistory (' "$RUNNER_TEMP/dlq-history.log"
+          for history in go rust; do
+            DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
+            for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go cancel-command; do
+              grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
+            done
+            DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQJobs$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-jobs.log"
+            grep -F -- '--- PASS: TestDLQJobs (' "$RUNNER_TEMP/dlq-jobs.log"
+          done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:
           CGO_ENABLED: "0"
         run: |
           set -o pipefail
-          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$GITHUB_WORKSPACE/go/service/worker/scanner/eval_scanner.go" "$PWD/worker/testdata/scanner.go" \
             "$PWD/cmd/evals/worker_schedule_test.go" "$PWD/worker/testdata/worker_schedule_test.go" \
             "$PWD/cmd/evals/takeover_test.go" "$PWD/worker/testdata/takeover_test.go" \
             "$GITHUB_WORKSPACE/go/service/worker/scheduler/eval_scheduler.go" "$PWD/worker/testdata/scheduler.go" \
@@ -112,6 +165,13 @@ jobs:
             done
           done
           if [[ "${{ inputs.migration_only }}" == "true" ]]; then exit 0; fi
+          go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-worker.log"
+          grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-worker.log"
+          scripts/setup-postgres.sh temporal_global_scanner_eval temporal_global_scanner_visibility
+          GLOBAL_SCANNER_TEST=1 DBNAME=temporal_global_scanner_eval VISIBILITY_DBNAME=temporal_global_scanner_visibility \
+            go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- 'scanner cron run 2 ' "$RUNNER_TEMP/global-scanner.log"
+          grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-scanner.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/chasm-migration/go-scheduler' "$RUNNER_TEMP/takeover.log"

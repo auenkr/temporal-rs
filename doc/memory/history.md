@@ -892,7 +892,6 @@ the task times out, as in Go. Differences from Go, all intended to be closed lat
 - `retry_activity` writes the ActivityRetry timer, but `process_timer` still returns
   NotPorted for it and for activity timeouts. **A failed activity is not dispatched
   again until M2's timer queue handles them.**
-- Canceling an activity whose worker has a control queue is UNIMPLEMENTED.
 
 ### Starts on a workflow ID in use
 
@@ -1259,3 +1258,258 @@ the original termination and unrelated same-shard work, check both reader
 positions and read the retained five-event completion directly from PostgreSQL.
 A fork may return an ancestor alone on the first page even for a short run.
 The ordinary receiver case still fails back immediately without a drain barrier.
+
+### HistoryV2 continue-as-new
+
+Go merges the successor's first replication task into the predecessor's last
+history task. The successor blob is a whole first history node, including the
+initial workflow task when scheduled. The branch token fields on the task are
+deprecated. Resolve the linked run by ID and read node 1 from its current branch.
+The passive receiver validates both directions of the link, the first execution
+ID, contiguous event IDs and version, then uses the same two-run current-row
+update as active continuation. A replay of a committed close must never recreate
+the new run or rewind current. ReplicateEventsV2 uses the same passive path.
+
+The continue-* global_restore cases keep the stream and RPC tests separate.
+They require exact histories, chain state, current lookup and acknowledgements
+before replaying the close twice. Promotion terminates by workflow ID and reads
+the successor by run ID. The original immediate failback and fork trials remain
+separate. This covers ordinary same-version continuations with a stored
+predecessor. Retry and cron successors, a continuation on a competing branch,
+missing predecessor backfill, state-based replication and reset are still open.
+The two-cluster tests keep Go namespace Workers and equal shard counts.
+
+### HistoryV2 retry and cron successors
+
+A failed or completed run stays Failed or Completed when followed by another
+run. Go defaults history.ReplicationEnableUpdateWithNewTaskMerge to false
+for retry and cron. In 51698530375 both Go-to-Rust directions stopped after
+event 3 because the receiver expected a merged task. With separate tasks the
+close persists its announced successor. The start verifies the closed run,
+chain ID, forward and backward links and version, then advances current
+conditionally on the predecessor run ID and last write version. With merging
+enabled the envelope must carry the explicit matching successor ID and the
+passive update installs both histories together. A delayed first workflow task
+arrives in its own batch, so duplicate replay supplies only the initial node.
+
+The continue-* (default) and merged-* comparisons use separate promoted namespaces for ordinary
+continuation, retry, successful cron and failed cron. They verify the attempt,
+initiator, input and carried failure or result, both histories, current run,
+two duplicate deliveries and termination by workflow ID on the promoted owner.
+A stale forwarded start can follow a successful signal probe. Only the typed
+old-to-new NamespaceNotActive rejection for this namespace is retried, with
+the original request ID and deadline. Timeout links have ID validation only.
+State-based tasks, missing predecessors, resets and competing linked branches
+remain outside this path.
+
+### HistoryV2 reset replication
+
+The sender includes BaseExecutionInfo on the reset suffix and later batches.
+Do not merge these tasks into the base close as a continuation. The incoming
+events start after a shared ancestor, not at event one. A running base must
+first receive its replicated termination. The passive side then checks that
+the closed base is still current, matches the version history through the
+ancestor, and forks its local branch at the next event ID. The current-row
+write compares the base ID and last write version.
+
+Replay shares the active reset prefix reader, legacy namespace resolution and
+task refresh. It uses the replication event time and restarts expiration tasks.
+Apply the incoming suffix passively. Generating another reset failure or
+reapplying inputs locally would duplicate events. Once the branch exists,
+validate its base identity and use ordinary contiguous delivery and replay.
+
+The reset-* global_restore cases run with event-based replication, equal shard
+counts and Go namespace Workers. They compare both complete histories through
+local reads with redirection disabled, check the standby's branch ancestry and
+current run, and require stream acknowledgement before duplicate RPC delivery.
+Promotion terminates the reset run by workflow ID and checks the result by run
+ID. Require the termination to replicate back to the original owner before
+planned failback. The independent immediate-failback cases remain unchanged.
+Run 51705359720 exercised completed and running bases in the Go control,
+both Go-to-Rust directions, Rust-to-Go and Rust-to-Rust. The expanded probe
+also forks before workflow task start and checks that a later signal survives
+two duplicate deliveries of the initial reset suffix.
+
+In 51706528073 both Go-to-Rust receivers stopped before acknowledging a
+synthetic task start. Go may send it in its own node. Validate the start,
+persist it, then check the failure against the stored base before accepting
+the next batch. The same checks apply when both arrive together.
+
+Limits include an absent or non-current base, a close that has not arrived,
+missing ancestor backfill, competing reset branches,
+a bundled successor on the first reset batch, and state-based replication.
+These paths must fail before acknowledgement. The fixture uses Go service
+RPCs in the existing interoperability harness and adds no Rust SDK clients.
+
+### Delayed HistoryV2 predecessors and missing batches
+
+Go history_replicator.go returns Aborted with RetryReplicationFailure for an
+unknown non-start run. branch_manager.go uses the last committed event as the
+lower bound when only a prefix is present. Both endpoints are exclusive. A
+direct ReplicateEventsV2 caller owns resend. The Rust stream instead reads
+GetWorkflowExecutionRawHistoryV2 from the source after releasing the lease,
+requires contiguous nodes of the expected version, persists each node, and
+retries the blocked task before acknowledging the watermark.
+
+A split successor arriving first can create current only if the pointer is
+absent. For a late direct predecessor, check the current start's backward link,
+same chain and version. Create and update that predecessor bypassing current,
+using Zombie while open and checking the close's forward link. This is limited
+to the directly linked, same-version predecessor and current history branch.
+It does not resolve competing chains, reset bases, state-based tasks, missing
+multi-hop ancestry or inputs needing reapplication.
+
+The gap-* fixture uses an eval-only relay for the standby connection, hiding
+event 3 of a retry predecessor. It requires an actual raw read for (2,4),
+exact histories, acknowledgements, duplicate delivery and promoted takeover.
+A separate direct RPC probe rekeys the captured pair, sends the successor
+first, checks both retry bounds and replays the delayed predecessor twice.
+
+### Integrating retry, cron and backfill with Nexus forwarding
+
+The integration combines f54eea8d and 40764a2a, with cd1b3d89 as the common
+base. Keep both the optional TLS gateway and the gap relay in restoreCluster.
+The relay changes only the advertised gRPC route in gap cases. The eight
+ordinary global_restore modes compare Go and Rust HTTP forwarding at both
+failovers. The other fifteen cover forks, default and merged successors, and
+dropped nodes. Keep the HTTP owner probe and the bounded typed retry of the
+same forwarded start. Run the eight nexus_tls modes separately after plaintext
+because namespace-smoke cancels an earlier run on the same non-main ref.
+
+M2 owns replicated resets on a separate branch. During integration keep reset
+base execution metadata distinct from the delayed predecessor path and keep
+the reset exception to task pairing. Worker namespace replication is separate.
+
+### HistoryV2 reset recovery after delayed delivery
+
+The preceding reset limits describe the original fork-only implementation.
+Go NDC requests the reset ID when the base is absent. The first fork node
+requests the inherited prefix from zero, while a later suffix requests from
+the common ancestor. Both bounds are exclusive. Only attach base metadata to
+resent nodes after that ancestor. The first fork node may itself need the
+inherited prefix. Require the original run ID and the exact version history
+through the fork before binding a recovered prefix. Its tree can be independent
+of the original run's tree.
+
+For sibling forks, read the actual incumbent. Compare the incoming version
+and last event task ID against its version and LastRunningClock, in that order.
+A newer fork replaces a closed incumbent using its run ID and version for
+the current-row comparison. A losing fork bypasses current. The direct fixture
+checks two retry ranges, duplicate delayed predecessor and sibling delivery,
+current selection and all four histories. The gap relay separately withholds
+all predecessor tasks and checks the reset ID on the Admin request in addition
+to the existing continuation repair.
+
+Scope is same-version event replication. A newer reset that must suppress a
+still-running current, advancing an already suppressed fork, missing ancestors
+on another original run, state-based replication and cross-version raw reads
+still require reconciliation. Do not acknowledge these as successful repairs.
+
+### Multi-hop continuation ancestry
+
+For A → B → C → D with D current, an A close must name B. Walking from D
+through immutable starts finds that immediate child. Check every intermediate
+run is completed and links forward to the run just visited. Require one
+branch, a single failover version, the same chain ID and matching original
+run IDs. Detect cycles and refuse absent or incomplete intermediates. If a
+bridge is missing, redeliver after that run has arrived. There is no search
+for missing ancestors on other clusters. Use bypass-current writes throughout
+the delayed prefix. Validating only the last event version on replay can hide
+a different start or close link, so check the IDs as well.
+
+The four gap-* cases in Actions 51719951502 passed on 4298ca87. The direct
+RPC comparison rekeys live workflow-task batches into four runs with ordered
+task clocks and continue-as-new closes. It delivers D C B A, then B C A
+again, verifying exact history on each run and current D. This is separate
+from the live dropped-node stream probe. The Rust negative cases require
+rejection of missing bridges and skipped successors. Further checks cover
+a changed start replay and an absent intermediate backward link. These are
+Rust safety assertions, not claims about Go rejection of malformed inputs.
+Cross-version and competing ancestry, resets and state-based histories are
+out of scope. M2's reset integration has a separate Late::Reset branch.
+
+### Combined reset and continuation ancestry
+
+The reset-only integration 59993a1e passed History 51723737325 and CI
+51723734107. The combined path retains the direct reset exception when the
+current run's inherited start and base metadata both identify the delayed
+run. Never walk through a reset as a continuation bridge. For continuations
+the returned child ID remains mandatory on close. Keep delayedAncestry in
+the four gap jobs alongside both independent raw resend observations.
+
+### Passive suppression of an open incumbent during reset replication
+
+Go NDC WorkflowImpl.SuppressBy uses the incumbent's last write cluster.
+For remote writes the losing run becomes Zombie with Running status, without
+a termination event. Local writes require active termination. The experimental
+suppression branch implements only the remote path. Recheck the strict task
+clock ordering, failover version, remote ownership, chain ID, buffered events
+and transition history under the incumbent lease. The existing passive
+two-run write atomically updates the incumbent and installs the incoming
+snapshot under the current-row and record version checks. It does not append
+a continuation link or change the old history.
+
+Actions 51740143142 on 2173c373 passed 28/28. The all-Go job 159948909552
+and Rust receiver job 159948909337 both checked the explicit old run's
+Zombie state, Running status, next event ID and exact history. One trial
+delivers a newer sibling while its predecessor reset is open, then replays
+the winning and losing siblings. Another forks an open base, delivers the
+original close late and repeats it. Empty-run lookup must keep returning
+the winner. These are direct History RPC comparisons on rekeyed source
+events, separate from the stream gap checks.
+
+Keep the local termination path, buffered or state-based incumbents,
+cross-version suppression and advancing a suppressed sibling guarded.
+A delayed close on the direct original base uses the independently verified
+reset ancestry path. This experiment is separate from controller integration
+7624b6ac, which retains the earlier rejection of an open incumbent.
+
+Suppression CI 51740016367 passed all 154 Go/Rust comparisons and History
+51740146314 passed. The separate controller merge passed CI 51740578072
+with the same 154 comparisons, History 51740581906 and live 51740585875
+with all 28 jobs. Neither head includes the other follow-up.
+
+### Late HistoryV2 ownership after failback
+
+A replication stream is shared by namespaces on the same shard. In Actions
+51754890751, job 159996164173, the first namespace's standby termination
+finished at 09:01:58.452 UTC. Version 11 was observed at 09:01:58.460.
+The first standby-source rejections were at 09:01:58.564 and 09:01:58.626
+on shards 4 and 3. The reset namespace only appeared at 09:02:00.666.
+The warning on its own does not identify the blocked namespace.
+
+Use global_restore=true and history_backfill=true in namespace-smoke.
+The reverse relay holds the retry namespace's version 2 termination through
+version 11, then starts the reset trial in another namespace on shard 1.
+Catch-up controls wait for reverse writes before failback. On 2ec0b9dc
+with evals only, 51761283736, and on 7624b6ac with evals only, 51762311885,
+both immediate Rust receivers stalled. All four catch-up controls and
+both immediate Go receivers passed on the suppression baseline. In main
+job 160020152156, task 1048616 repeated while the last wire cursor stayed
+at 1048611 and the persisted reader stayed at 1048598. Both original
+histories were intact. The receiver had 2/3 and 6/7 events. The defect was
+blocked delivery, with no observed acknowledgement past the missing writes.
+
+Go NDC derives the source from the event version in replication_task.go.
+For a delayed previous owner require both clusters in the namespace, a
+matching cluster version mapping, a retained failover record, current local
+ownership and a matching local branch prefix. Reject future or local-origin
+writes, branch conflicts, missing prefixes, zombies, buffered and state-based
+writes, bundled successors and reset metadata on the former-owner path.
+The direct ReplicateEventsV2 passive namespace guard remains. This does not
+implement arbitrary cross-version gap filling or conflicting-branch recovery.
+
+The restart fixtures inject wrong-owner version 11 and future version 12
+before releasing the real version 2 event. Drop the first valid ack after
+commit, check the source history and persisted reader, restart receiving
+History and require the same task ID and exact histories again. Shard
+metadata persistence is throttled, so the durable cursor can trail the wire
+ack. In 51763654644 both sender variants passed with IDs 1048600 and
+1048643. Never advance a checkpoint to skip an unresolved earlier task.
+
+The isolated restart trial needs an existing persisted reader before it
+withholds a wire acknowledgement. In job 160030538425 the shard 1 wire
+cursor reached 1048592, but GetShard had no reader yet when the relay
+held the ack for task 1048596. Wait for the reader before initiating the
+first failover. This keeps the default shard flush intervals and leaves the
+post-commit cursor, restart, duplicate and exact history checks intact.

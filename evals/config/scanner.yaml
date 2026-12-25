@@ -1,0 +1,3 @@
+# The scanner deletes the fixtures of scanner_test.go, so only the workers of the test may run it.
+worker.taskQueueScannerEnabled:
+  - value: false

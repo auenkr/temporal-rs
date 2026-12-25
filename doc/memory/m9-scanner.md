@@ -1,0 +1,157 @@
+# Scanner of the system worker (M9)
+
+Port of `go/service/worker/scanner`. Initial branch `t3/claude-m9-system-scanner`. The M4 follow-up is on `wip/m4-scanner-recovery` from `04aa85f7`.
+
+## Status
+
+| Part of the Go scanner | Rust |
+|---|---|
+| Task queues (`temporal-sys-tq-scanner`), only with an SQL store | done, see "Evidence" |
+| History, executions (not for SQL), build IDs, schedule invariants | missing |
+| Start by the worker service | missing, see "Registration" |
+
+## Files
+
+- `rust/crates/temporal-worker/src/scanner.rs`: workflow, start request with retries, worker limits
+- `rust/crates/temporal-worker/src/scanner/taskqueue.rs`: the activity
+- `rust/crates/temporal-worker/examples/scanner.rs`: worker, `--start`, `--replay` for the eval. It only accepts
+  namespaces that start with `evals-`. The start goes through the client of the official SDK.
+- `evals/worker/testdata/scanner{,_taskqueue,_test}.go`, `evals/config/scanner.yaml`, `.github/workflows/scanner.yml`
+
+## What a scan does (from the Go source)
+
+- It lists all queues of the classic tables in pages of 32, not those for fairness, and works on 32 at a time.
+- It reads batches of 16 tasks of the main subqueue. One task in a batch that has not expired keeps the whole batch.
+  A task without an expiry time never expires.
+- After 256 tasks a queue waits until the others had their turn.
+- A queue without tasks is deleted if its metadata is 48 hours old, it has no `exclusive_worker_assignment`, and its
+  name does not start with `temporal-sys-tl-scanner`. The delete has the range ID from the list as its condition, so a
+  queue that matching took over since then stays.
+- Go does not look at the other subqueues: tasks there stay in the table when their queue is deleted. Rust does the same.
+- List, read and task deletes are repeated for ever. The delete of a queue is only repeated for `ResourceExhausted`;
+  otherwise the next scan does it.
+
+## Differences from Go
+
+- The activity ends as soon as the scan does. Go looks every 10 seconds, and for the rest of the queues every minute.
+- When cancelled, Go's driver cancels the statement in the database. In Rust the call is dropped, and the database may
+  still finish a statement that it has begun. That is safe: every delete is right by itself, whoever waits for it.
+- Rust learns of cancellation through heartbeat responses. The dedicated scanner worker now caps throttling at one second. The shared runtime still lacks Go's worker control queue.
+
+## Registration (for M3)
+
+- Own queue `temporal-sys-tq-scanner-taskqueue-0` in `temporal-system`; never on a shared queue. Go registers the
+  history and executions scanners on this queue too, but starts only the task queue scanner there.
+- Conditions: the default store is SQL, and `scanner::is_enabled` (`worker.taskQueueScannerEnabled`).
+- `register_workflow`, `register_activities` with the classic `TaskManager`,
+  `run_activities_as(scanner::activity_caller())`, `scanner::worker_config` with identity `temporal-system@<host>`.
+- Run `scanner::start_with_retry` in the background with the frontend; the token ends it when the server stops.
+- Until then nothing in the server uses this module.
+
+## Evidence
+
+[Scanner run](https://github.com/auenkr/temporal-rs/actions/runs/51727812702) and
+[CI](https://github.com/auenkr/temporal-rs/actions/runs/51727811435) on `8ac73cbd`, all jobs green:
+
+- `scan`: Go and Rust each delete 648 tasks and 74 queues, and keep the same live tasks, range IDs and queues (in use,
+  not expired, assigned, reserved name). 84 fixtures: three pages and two queues over 256 tasks. Same history.
+- `start`: the same started event, and each side accepts the workflow that the other one started.
+- `cancel`: same history. Go left 48 of 48 tasks and Rust 32, the one batch that the database had begun.
+- `handoff-go-rust`, `handoff-rust-go`: a worker stops during a delete, the other side finishes with attempt 2.
+- The histories of `scan`, `cancel` and both handoffs replay in Go and in Rust.
+- 9 unit tests, also for a queue whose range ID changes after it was listed.
+
+[Worker compatibility](https://github.com/auenkr/temporal-rs/actions/runs/51732970962) is green on `d48d2bea`, which has
+the same Rust code. On `8ac73cbd` it failed with a query deadline in `TestScheduleTakeover/deployment-parent`, before the
+retry of such queries on main was merged.
+
+Global startup and cron-triggered execution are owned by M3 and tested separately from the isolated scanner.
+
+## Learned
+
+- A Go `config.SQL` made by hand needs `TaskScanPartitions: 1`. With 0, `ListTaskQueue` returns empty pages for ever.
+- Go sends an empty `header` with the start request and with every activity. `temporal-workflow` now does so for all
+  activities. Child workflows, signals and continue-as-new are not compared yet.
+- Postgres has 100 connections. Pools of 40 per side made Rust wait 30 seconds for one.
+
+## Next
+
+Registration by M3, then history scanner, build ID scavenger, schedule invariants and executions scanner.
+
+## Integration
+
+M3 owns `global.rs` and `services/worker.rs`. When merging `worker/m3-global-registration`, keep its DLQ, parent-close
+and `TestGlobalWorkerCLI` steps in `worker-compat.yml`; the scanner has its own workflow file.
+
+## Cancellation and SQL recovery follow-up
+
+[Instrumented baseline](https://github.com/auenkr/temporal-rs/actions/runs/51736745300) on
+`0833bf9d` measured workflow close separately from the stopped metric while a delete was blocked.
+Go closed in 19 ms and stopped in 220 ms. Rust closed in 15 ms but took 59.85 s to stop.
+The scanner called heartbeat every ten seconds. The runtime throttled those calls to the
+smaller of 80% of the five-minute heartbeat timeout and 60 seconds.
+
+The dedicated scanner now records and sends a heartbeat once a second while work is pending.
+Other worker configurations keep the SDK default cap of 60 seconds. The scheduled heartbeat
+timeout remains five minutes for compatibility and crash detection. Shorter cancellation latency
+costs up to one RPC per second per running scanner activity. There is no polling while idle.
+
+[Scanner comparisons](https://github.com/auenkr/temporal-rs/actions/runs/51738000162) on
+`93b2f461` measured the following single trials. Metrics are sampled every 100 ms.
+The Go eval shortens its scanner driver sleep to 200 ms, so these are fixture timings.
+
+| Store | Go stop | Rust stop | Go tasks left | Rust tasks left |
+|---|---:|---:|---:|---:|
+| PostgreSQL 17.5 | 217 ms | 886 ms | 48 | 32 |
+| MySQL 8.4 | 217 ms | 1.02 s | 32 | 32 |
+
+The lock holds the first of three batches. Either 48 or 32 remaining tasks is safe because
+the database may finish the one delete already in flight. No further batch may start.
+Each Actions job uses a disposable loopback database named `temporal_scanner_eval`.
+Keep the `evals-` namespace guard. MySQL runs the cluster, task store and visibility store
+on MySQL. A read-committed locking read and Performance Schema lock waits replace the
+PostgreSQL row lock and pg_stat_activity probe.
+
+All 15 jobs passed, including 10 unit tests and seven comparisons per SQL store.
+Both stores matched on 648 task and 74 queue deletions, start, cancellation,
+graceful handoffs and hard crashes. The crash cases use a separate Go test process
+or Rust worker and require SIGKILL while the database reports a blocked delete.
+In all four cases the replacement worker finished after 5m11s. History identified
+the replacement on attempt two and recorded TIMEOUT_TYPE_HEARTBEAT for the first
+attempt. Both SDK replayers accepted each completed history. The timeout and retry
+delay use the production values. No global registration or cron code changed.
+
+## Server integration and restart recovery
+
+Recovery head `93b2f461` also passed CI 51737512276 and Worker 51739856496.
+Branch `wip/m4-scanner-integration` combines its documented tip `976da0dc`
+with M3 registration `165f4008`. Scanner 51744357002 passed all 17 jobs on
+`524482a3db46cfed57e9890fde735ba256fc6e1b`. The two server jobs run the
+real Rust Worker with Go Frontend, Matching and History. Before starting it,
+the test checks the disposable database name and loopback address. The test
+uses one-shot workflows on the server scanner queue while the automatic
+12-hour cron retains its own ID. It blocks a delete, observes two distinct
+pending activity heartbeat timestamps from the expected PID, interrupts the
+worker and checks the replacement executable, identity and persisted result.
+
+| Store and job | Heartbeat gaps (TERM / KILL) | SIGTERM exit | Recovery after TERM / KILL |
+| --- | --- | --- | --- |
+| PostgreSQL 159962424531 | 1.006 / 1.005 s | 30 ms | 10.40 s / 310.32 s |
+| MySQL 159962424732 | 1.004 / 1.006 s | 16 ms | 10.11 s / 310.09 s |
+
+Both stores removed all 48 stale tasks and the queue on attempt two in
+each case. SIGTERM reported a retryable activity cancellation. SIGKILL
+left the production five-minute heartbeat timeout to expire before retry.
+The original cron run survived both restarts. The one-second setting
+controls heartbeat delivery and cancellation latency, not crash detection.
+
+Worker 51744360572 job 159963323712 verified zero scanner workflow/activity
+owners when disabled and one of each when enabled. PID 26036 started the
+12-hour schedule. A separate three-second cron ran twice with linked
+successors and Go and Rust replay. DLQ and parent-close checks passed.
+GlobalWorker::options selects scanner::worker_config only for the scanner
+queue. The scanner unit test checks the ordinary WorkerConfig default of
+60 seconds. The live timing probe measures only scanner activities.
+
+CI 51744179211 passed on the same revision, including the individual and
+combined Rust service comparisons against Go in job 159964283326.

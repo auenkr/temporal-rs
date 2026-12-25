@@ -1,0 +1,317 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"sync/atomic"
+
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	details "go.temporal.io/server/api/errordetails/v1"
+	historyspb "go.temporal.io/server/api/history/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	replicationspb "go.temporal.io/server/api/replication/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+// The forward relay drops nodes. The optional reverse relay gates delivery
+// until failback and traces acknowledgements without inventing watermarks.
+// Hide the workflow-task-started node, without changing reader watermarks.
+// Recovery must use the source Admin RPC, not redelivery after reconnect.
+type gapRelay struct {
+	early             atomic.Pointer[replicationspb.ReplicationTask]
+	replayed          atomic.Bool
+	release           chan struct{}
+	committed         chan struct{}
+	attempt           atomic.Int32
+	firstID           atomic.Int64
+	resetID           atomic.Int64
+	blockAck          atomic.Bool
+	unsafeAck         atomic.Bool
+	checks            []func() error
+	source            *grpc.ClientConn
+	dropped, repaired atomic.Bool
+	resetDropped      atomic.Bool
+	resetRequest      atomic.Pointer[string]
+	resetRun          atomic.Pointer[string]
+}
+
+func (r *gapRelay) listen() (string, func(), error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	s := grpc.NewServer(grpc.UnknownServiceHandler(r.forward))
+	go func() { _ = s.Serve(l) }()
+	return l.Addr().String(), s.Stop, nil
+}
+
+func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
+	method, _ := grpc.MethodFromServerStream(down)
+	md, _ := metadata.FromIncomingContext(down.Context())
+	for k := range md {
+		if strings.HasPrefix(k, ":") || strings.HasPrefix(k, "grpc-") || k == "content-type" || k == "user-agent" {
+			delete(md, k)
+		}
+	}
+	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
+	defer cancel()
+	if method == adminservice.AdminService_GetWorkflowExecutionRawHistoryV2_FullMethodName {
+		req := new(adminservice.GetWorkflowExecutionRawHistoryV2Request)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		page, err := adminservice.NewAdminServiceClient(r.source).GetWorkflowExecutionRawHistoryV2(ctx, req)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "gap-") && req.StartEventId == 2 && req.EndEventId == 4 && len(page.HistoryBatches) == 1 {
+			r.repaired.Store(true)
+		}
+		if strings.HasPrefix(req.GetExecution().GetWorkflowId(), "reset-gap-") && req.StartEventId == 0 && req.EndEventId == 4 && len(page.HistoryBatches) > 0 {
+			id := req.Execution.RunId
+			r.resetRequest.Store(&id)
+		}
+		return down.SendMsg(page)
+	}
+	if method != adminservice.AdminService_StreamWorkflowReplicationMessages_FullMethodName {
+		// Empty retains unknown fields so unrelated unary calls pass through.
+		req, resp := new(emptypb.Empty), new(emptypb.Empty)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		if err := r.source.Invoke(ctx, method, req, resp); err != nil {
+			return err
+		}
+		return down.SendMsg(resp)
+	}
+	up, err := adminservice.NewAdminServiceClient(r.source).StreamWorkflowReplicationMessages(ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		defer cancel()
+		for {
+			req := new(adminservice.StreamWorkflowReplicationMessagesRequest)
+			if down.RecvMsg(req) != nil {
+				return
+			}
+			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+				state := req.GetSyncReplicationState()
+				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
+					if r.attempt.Load() < 3 {
+						r.unsafeAck.Store(true)
+					}
+					select {
+					case r.committed <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					return
+				}
+				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
+			}
+			if up.Send(req) != nil {
+				return
+			}
+		}
+	}()
+	for {
+		resp, err := up.Recv()
+		if err != nil {
+			return err
+		}
+		if batch := resp.GetMessages(); batch != nil && r.release != nil {
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
+				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
+					r.resetID.Store(task.SourceTaskId)
+				}
+				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+					continue
+				}
+				r.firstID.CompareAndSwap(0, task.SourceTaskId)
+				if os.Getenv("GAP_ORDER") != "catchup" {
+					select {
+					case <-r.release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				if os.Getenv("GAP_ORDER") == "restart" {
+					attempt := r.attempt.Add(1)
+					fmt.Printf("reverse restart delivery=%d id=%d\n", attempt, task.SourceTaskId)
+					if task.SourceTaskId != r.firstID.Load() {
+						return fmt.Errorf("changed redelivery ID")
+					}
+					if attempt <= 2 {
+						// Keep the branch and event internally consistent. The first
+						// forged version belongs to the local cluster, the second is
+						// a future version of the remote cluster.
+						v := []int64{11, 12}[attempt-1]
+						blob := a.Events
+						if blob == nil && len(a.EventsBatches) == 1 {
+							blob = a.EventsBatches[0]
+						}
+						h := new(historypb.History)
+						if proto.Unmarshal(blob.GetData(), h) != nil || len(h.Events) != 1 || h.Events[0].Version != 2 || len(a.VersionHistoryItems) == 0 {
+							return fmt.Errorf("unexpected reverse event")
+						}
+						h.Events[0].Version = v
+						a.VersionHistoryItems[len(a.VersionHistoryItems)-1].Version = v
+						blob.Data, err = proto.Marshal(h)
+						if err != nil {
+							return err
+						}
+						fmt.Printf("reverse negative version=%d id=%d\n", v, task.SourceTaskId)
+					}
+				}
+			}
+		} else if batch != nil {
+			if os.Getenv("GAP_ORDER") == "restart" {
+				for _, task := range batch.ReplicationTasks {
+					a := task.GetHistoryTaskAttributes()
+					if strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+						r.early.CompareAndSwap(nil, proto.Clone(task).(*replicationspb.ReplicationTask))
+						fmt.Printf("forward retry delivery id=%d run=%s versions=%v\n", task.SourceTaskId, a.RunId, a.VersionHistoryItems)
+					}
+					if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") && a.GetBaseExecutionInfo() != nil && !r.replayed.Load() {
+						early := r.early.Load()
+						if early == nil || early.SourceTaskId >= batch.ExclusiveHighWatermark {
+							return fmt.Errorf("missing old forward task")
+						}
+						batch.ReplicationTasks = append([]*replicationspb.ReplicationTask{proto.Clone(early).(*replicationspb.ReplicationTask)}, batch.ReplicationTasks...)
+						fmt.Printf("replaying forward epoch 1 id=%d before reset id=%d\n", early.SourceTaskId, task.SourceTaskId)
+						r.replayed.Store(true)
+						break
+					}
+				}
+			}
+			keep := batch.ReplicationTasks[:0]
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
+					if a.GetBaseExecutionInfo() == nil {
+						r.resetDropped.Store(true)
+						continue
+					}
+					id := a.RunId
+					r.resetRun.Store(&id)
+				}
+				if strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+					blob := a.GetEvents()
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					h := new(historypb.History)
+					if proto.Unmarshal(blob.GetData(), h) == nil && len(h.Events) == 1 && h.Events[0].EventId == 3 {
+						r.dropped.Store(true)
+						continue
+					}
+				}
+				keep = append(keep, task)
+			}
+			batch.ReplicationTasks = keep
+		}
+		if err := down.SendMsg(resp); err != nil {
+			return err
+		}
+	}
+}
+
+// Replay the same history under fresh keys so no live sender can fill the
+// holes for the direct RPC. Deliver the successor first and the old close
+// before its prefix. At each step the current pointer must stay on the new run.
+func delayedPredecessor(ctx context.Context, peer *restoreCluster, client historyservice.HistoryServiceClient, name, ns string, closed, opened *historypb.History) error {
+	old := &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+	next := &commonpb.WorkflowExecution{WorkflowId: old.WorkflowId, RunId: uuid.NewString()}
+	oldHistory := proto.Clone(closed).(*historypb.History)
+	newHistory := proto.Clone(opened).(*historypb.History)
+	first := oldHistory.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	first.WorkflowId, first.FirstExecutionRunId, first.OriginalExecutionRunId = old.WorkflowId, old.RunId, old.RunId
+	oldHistory.Events[4].GetWorkflowExecutionFailedEventAttributes().NewExecutionRunId = next.RunId
+	start := newHistory.Events[0].GetWorkflowExecutionStartedEventAttributes()
+	start.WorkflowId, start.ContinuedExecutionRunId, start.FirstExecutionRunId, start.OriginalExecutionRunId = old.WorkflowId, old.RunId, old.RunId, next.RunId
+	for _, point := range start.GetPrevAutoResetPoints().GetPoints() {
+		point.RunId = old.RunId
+	}
+	v := oldHistory.Events[0].Version
+	deliver := func(run *commonpb.WorkflowExecution, events []*historypb.HistoryEvent) error {
+		raw, err := proto.Marshal(&historypb.History{Events: events})
+		if err != nil {
+			return err
+		}
+		_, err = client.ReplicateEventsV2(ctx, &historyservice.ReplicateEventsV2Request{NamespaceId: ns, WorkflowExecution: run, VersionHistoryItems: []*historyspb.VersionHistoryItem{{Version: v, EventId: events[len(events)-1].EventId}}, Events: &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: raw}})
+		return err
+	}
+	current := func() error {
+		s, err := client.GetMutableState(ctx, &historyservice.GetMutableStateRequest{NamespaceId: ns, Execution: &commonpb.WorkflowExecution{WorkflowId: next.WorkflowId}})
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(s.Execution, next) || s.NextEventId != 3 || s.FirstExecutionRunId != old.RunId || s.WorkflowStatus != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			return fmt.Errorf("current changed during backfill %v", s)
+		}
+		return nil
+	}
+	for _, events := range [][]*historypb.HistoryEvent{newHistory.Events[:1], newHistory.Events[1:]} {
+		if err := deliver(next, events); err != nil {
+			return fmt.Errorf("deliver successor first: %w", err)
+		}
+	}
+	if err := current(); err != nil {
+		return err
+	}
+	for _, id := range []int64{0, 2} {
+		if id == 2 {
+			if err := deliver(old, oldHistory.Events[:2]); err != nil {
+				return fmt.Errorf("late start: %w", err)
+			}
+		}
+		err := deliver(old, oldHistory.Events[3:])
+		st := status.Convert(err)
+		if st.Code() != codes.Aborted || len(st.Details()) != 1 {
+			return fmt.Errorf("missing retry detail after %d: %v", id, err)
+		}
+		retry, ok := st.Details()[0].(*details.RetryReplicationFailure)
+		if !ok || retry.NamespaceId != ns || retry.WorkflowId != old.WorkflowId || retry.RunId != old.RunId || retry.StartEventId != id || retry.EndEventId != 4 || retry.EndEventVersion != v || (id == 0 && retry.StartEventVersion != 0) || (id == 2 && retry.StartEventVersion != v) {
+			return fmt.Errorf("wrong retry range %v", st.Details())
+		}
+		if err := current(); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < 2; i++ {
+		for _, events := range [][]*historypb.HistoryEvent{oldHistory.Events[:2], oldHistory.Events[2:3], oldHistory.Events[3:]} {
+			if err := deliver(old, events); err != nil {
+				return fmt.Errorf("predecessor event %d pass %d: %w", events[0].EventId, i, err)
+			}
+			if err := current(); err != nil {
+				return err
+			}
+		}
+		for run, want := range map[*commonpb.WorkflowExecution]*historypb.History{old: oldHistory, next: newHistory} {
+			got, err := fullLocalHistory(ctx, peer.workflow, name, run)
+			if err != nil {
+				return err
+			}
+			if !proto.Equal(got, want) {
+				return fmt.Errorf("backfilled run %s differs: %v vs %v", run.RunId, got, want)
+			}
+		}
+	}
+	fmt.Println("verified successor-first delivery, exclusive retry ranges (0,4) (2,4), predecessor backfill and duplicate replay")
+	return delayedAncestry(ctx, peer, client, name, ns, closed)
+}

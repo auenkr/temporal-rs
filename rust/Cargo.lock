@@ -3503,6 +3503,7 @@ dependencies = [
  "temporal-common",
  "temporal-dynamicconfig",
  "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-nexus",
  "temporal-persistence",
  "temporal-persistence-visibility",
@@ -3639,6 +3640,7 @@ name = "temporal-namespace-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "prost-types",
  "temporal-common",
  "temporal-config",
  "temporal-namespace",
@@ -3646,6 +3648,7 @@ dependencies = [
  "temporal-proto",
  "temporal-searchattribute",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3848,6 +3851,9 @@ dependencies = [
  "axum",
  "form_urlencoded",
  "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "percent-encoding",
  "prost",
  "prost-reflect",
@@ -3955,10 +3961,13 @@ dependencies = [
  "prost-types",
  "serde",
  "serde_json",
+ "temporal-client",
  "temporal-common",
+ "temporal-config",
  "temporal-dynamicconfig",
  "temporal-membership",
  "temporal-namespace",
+ "temporal-namespace-store",
  "temporal-persistence",
  "temporal-proto",
  "temporal-rpc",

@@ -218,6 +218,9 @@ pub trait Queue: Send + Sync {
         first_message_id: i64,
         last_message_id: i64,
     ) -> Result<()>;
+    /// Deletes the messages whose ID still has the same content, and returns how many. Not in Go: the
+    /// IDs of an empty queue start again, so an ID alone may meanwhile name another message.
+    async fn delete_unchanged_messages_from_dlq(&self, messages: &[QueueMessage]) -> Result<i64>;
     async fn update_dlq_ack_level(&self, metadata: &QueueMetadata) -> Result<()>;
     async fn get_dlq_ack_levels(&self) -> Result<QueueMetadata>;
 }

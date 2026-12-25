@@ -179,7 +179,7 @@ fn count(value: i64) -> usize {
     usize::try_from(value.clamp(1, i64::from(i32::MAX))).unwrap_or(1)
 }
 
-fn runtime_error(error: &ServiceError) -> RuntimeError {
+pub(crate) fn runtime_error(error: &ServiceError) -> RuntimeError {
     let message = error.to_string();
     match error.kind() {
         ErrorKind::NamespaceNotFound(_) => RuntimeError::NamespaceNotFound(message),

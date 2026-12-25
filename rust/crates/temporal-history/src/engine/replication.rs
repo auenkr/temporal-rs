@@ -1,5 +1,8 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod reset;
 use super::*;
+mod backfill;
+use crate::history_builder::EventAttributes;
 use crate::workflow::cache::Start;
 use crate::workflow::event_loader::is_not_found;
 use crate::workflow::mutable_state::{NewRun, Stored};
@@ -8,14 +11,87 @@ use temporal_persistence::manager::history::{ForkHistoryBranchRequest, ReadHisto
 use temporal_persistence::manager::history_branch::build_garbage_cleanup_info;
 use temporal_persistence::serialization::deserialize_stored_events;
 use temporal_persistence::types::ConflictResolveWorkflowMode;
-use temporal_persistence::types::CreateWorkflowMode;
+use temporal_persistence::types::{CreateWorkflowMode, WorkflowKeyRequest};
 use temporal_persistence::version_history;
 use temporal_proto::temporal::api::enums::v1::EventType;
 use temporal_proto::temporal::api::history::v1::HistoryEvent;
+use temporal_proto::temporal::api::history::v1::{
+    WorkflowExecutionCompletedEventAttributes, WorkflowExecutionContinuedAsNewEventAttributes,
+    WorkflowExecutionFailedEventAttributes, WorkflowExecutionStartedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes,
+};
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
 use temporal_proto::temporal::server::api::replication::v1::HistoryTaskAttributes;
 
+// Only legacy ContinueAsNew may omit the ID from a bundled task. With
+// merging disabled, Go sends a retry/cron start as a separate queue item.
+fn successor_id(last: &HistoryEvent, announced: String) -> Result<String> {
+    let linked = match last.event_type() {
+        EventType::WorkflowExecutionContinuedAsNew => {
+            let id =
+                &WorkflowExecutionContinuedAsNewEventAttributes::of(last)?.new_execution_run_id;
+            if id.is_empty() {
+                return Err(Error::invalid_argument("missing continued run ID"));
+            }
+            if announced.is_empty() {
+                return Ok(id.clone());
+            }
+            id.as_str()
+        }
+        EventType::WorkflowExecutionCompleted => {
+            WorkflowExecutionCompletedEventAttributes::of(last)?
+                .new_execution_run_id
+                .as_str()
+        }
+        EventType::WorkflowExecutionFailed => WorkflowExecutionFailedEventAttributes::of(last)?
+            .new_execution_run_id
+            .as_str(),
+        EventType::WorkflowExecutionTimedOut => WorkflowExecutionTimedOutEventAttributes::of(last)?
+            .new_execution_run_id
+            .as_str(),
+        _ => "",
+    };
+    if linked != announced {
+        return Err(Error::invalid_argument("replication successor ID mismatch"));
+    }
+    Ok(announced)
+}
+
 impl WorkflowApi {
+    pub async fn replicate_events_v2(
+        &self,
+        request: api::ReplicateEventsV2Request,
+    ) -> Result<api::ReplicateEventsV2Response> {
+        let execution = request
+            .workflow_execution
+            .ok_or_else(|| Error::invalid_argument("missing workflow execution"))?;
+        let shard = self.shard()?;
+        let services = shard.services();
+        let ns = services.namespaces.by_id(&request.namespace_id).await?;
+        if ns.active_cluster_name() == services.clusters.current_cluster_name() {
+            return Err(Error::unavailable(
+                "replication requires a passive namespace",
+            ));
+        }
+        self.apply_replication_history(
+            ns.active_cluster_name(),
+            HistoryTaskAttributes {
+                namespace_id: request.namespace_id,
+                workflow_id: execution.workflow_id,
+                run_id: execution.run_id,
+                version_history_items: request.version_history_items,
+                events: request.events,
+                new_run_events: request.new_run_events,
+                new_run_id: request.new_run_id,
+                base_execution_info: request.base_execution_info,
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(api::ReplicateEventsV2Response::default())
+    }
+
     /// An acknowledged task must be durable. A reconnect can replay a committed
     /// prefix, but a gap or a competing branch requires NDC reconciliation.
     pub async fn apply_replication_history(
@@ -27,28 +103,21 @@ impl WorkflowApi {
         if task.workflow_id.is_empty() || uuid::Uuid::parse_str(&task.run_id).is_err() {
             return Err(Error::invalid_argument("invalid replicated workflow key"));
         }
-        if task.new_run_events.is_some()
-            || !task.new_run_id.is_empty()
-            || task.base_execution_info.is_some()
-        {
-            return Err(Error::NotPorted("replicated new runs and resets"));
-        }
         let key = WorkflowKey::new(task.namespace_id, task.workflow_id, task.run_id);
         let shard = self.shard()?;
         let services = shard.services();
         let ns = services.namespaces.by_id(&key.namespace_id).await?;
+        let local = services.clusters.current_cluster_name();
         if !ns.is_global()
-            || ns.active_cluster_name() != source
-            || !ns
-                .cluster_names()
-                .iter()
-                .any(|name| name == services.clusters.current_cluster_name())
+            || source == local
+            || !ns.cluster_names().iter().any(|name| name == source)
+            || !ns.cluster_names().iter().any(|name| name == local)
         {
             return Err(Error::unavailable(
-                "replication source is not the active namespace owner",
+                "replication requires two namespace members",
             ));
         }
-        let version = ns.failover_version();
+        let active_version = ns.failover_version();
         let history = VersionHistory {
             items: task.version_history_items,
             ..Default::default()
@@ -64,12 +133,14 @@ impl WorkflowApi {
         };
         let mut batches = Vec::new();
         let mut expected = None;
+        let mut batch_version = None;
         for blob in blobs {
             let batch = deserialize_stored_events(&blob.try_into()?)?;
             if batch.is_empty() {
                 return Err(Error::invalid_argument("empty replicated event batch"));
             }
             for event in &batch {
+                let version = *batch_version.get_or_insert(event.version);
                 if event.event_id <= 0
                     || event.event_id == i64::MAX
                     || expected.is_some_and(|id| id != event.event_id)
@@ -84,8 +155,98 @@ impl WorkflowApi {
             }
             batches.push(batch);
         }
+        // Go NDC derives the origin from the event version. A task can still
+        // be queued when ownership returns to us. Only accept a recorded
+        // former epoch from its own peer, never a future or local epoch.
+        let version = batch_version.ok_or_else(|| Error::invalid_argument("empty history"))?;
+        let former = version < active_version;
+        if version <= 0
+            || version > active_version
+            || services
+                .clusters
+                .cluster_name_for_failover_version(true, version)
+                != source
+            || if former {
+                (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
+                    || !ns
+                        .replication_config()
+                        .failover_history
+                        .iter()
+                        .any(|entry| entry.failover_version == version)
+            } else {
+                ns.active_cluster_name() != source
+            }
+        {
+            return Err(Error::unavailable(
+                "replication source does not own event version",
+            ));
+        }
+        let last = batches.last().unwrap().last().unwrap();
+        let run_id = if task.new_run_id.is_empty()
+            && task.new_run_events.is_none()
+            && last.event_type() != EventType::WorkflowExecutionContinuedAsNew
+        {
+            String::new()
+        } else {
+            successor_id(last, task.new_run_id)?
+        };
+        let successor = if !run_id.is_empty() {
+            if uuid::Uuid::parse_str(&run_id).is_err() || run_id == key.run_id {
+                return Err(Error::invalid_argument("invalid continuation run ID"));
+            }
+            let blob = task
+                .new_run_events
+                .ok_or_else(|| Error::invalid_argument("missing continuation start"))?;
+            let history = deserialize_stored_events(&blob.try_into()?)?;
+            let first = history
+                .first()
+                .ok_or_else(|| Error::invalid_argument("empty continuation start"))?;
+            let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+            if first.event_type() != EventType::WorkflowExecutionStarted
+                || start.continued_execution_run_id != key.run_id
+                || start.original_execution_run_id != run_id
+                || history
+                    .iter()
+                    .enumerate()
+                    .any(|(i, e)| e.event_id != i as i64 + 1 || e.version != version)
+            {
+                return Err(Error::invalid_argument("invalid continuation start batch"));
+            }
+            NewRun { run_id, history }
+        } else {
+            if task.new_run_events.is_some() {
+                return Err(Error::invalid_argument("unexpected successor events"));
+            }
+            NewRun::default()
+        };
         let first = &batches[0][0];
+        if former && ns.active_cluster_name() == source {
+            // After A -> B -> A, restarting A may replay A's first epoch
+            // from its persisted cursor. This path must never write history.
+            return backfill::verify_replay(
+                shard.as_ref(),
+                &key,
+                &history,
+                &batches,
+                &successor,
+                task.base_execution_info.as_ref(),
+            )
+            .await;
+        }
+        if former && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
+            return Err(Error::NotPorted("former-owner reset or continuation"));
+        }
+        if let Some(base) = &task.base_execution_info {
+            reset::validate(
+                base,
+                &key,
+                &history,
+                first,
+                batches.iter().flatten().nth(1).map(|e| &**e),
+            )?;
+        }
         let settings = (self.settings)(&key.namespace_id);
+        let mut late_for = None;
         let mut lease = self
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
@@ -94,7 +255,103 @@ impl WorkflowApi {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
                 let next = state.next_event_id();
+                if former {
+                    let info = state.execution_info();
+                    if state.has_buffered_events()
+                        || !info.transition_history.is_empty()
+                        || state.execution_state().state() == State::Zombie
+                        || state.namespace().failover_version() != active_version
+                        || state.namespace().active_cluster_name() != local
+                    {
+                        return Err(Error::unavailable("unsafe former-owner update"));
+                    }
+                    let local_branch = version_history::current(
+                        info.version_histories
+                            .as_ref()
+                            .ok_or_else(|| Error::internal("missing version history"))?,
+                    )?;
+                    let overlap = (next - 1).min(last.event_id);
+                    let lca = version_history::item(overlap, state.event_version(overlap)?);
+                    if !version_history::contains_item(&history, &lca)
+                        || version_history::copy_until_lca(local_branch, &lca)?.items
+                            != version_history::copy_until_lca(&history, &lca)?.items
+                        || (last.event_id >= next && state.last_write_version()? > version)
+                    {
+                        return Err(Error::NotPorted("former-owner branch conflict"));
+                    }
+                }
+                if let Some(base) = &task.base_execution_info
+                    && state.execution_info().base_execution_info.as_ref() != Some(base)
+                {
+                    // Admin resend reconstructs the inherited prefix under the
+                    // reset ID. Bind it only at the verified fork boundary.
+                    if state.execution_info().base_execution_info.is_some()
+                        || !state.is_reset_run()
+                        || state.execution_info().original_execution_run_id != base.run_id
+                        || next > base.lowest_common_ancestor_event_id + 1
+                    {
+                        return Err(Error::invalid_argument("conflicting replicated reset base"));
+                    }
+                    if first.event_id == next {
+                        let branch = version_history::current(
+                            state
+                                .execution_info()
+                                .version_histories
+                                .as_ref()
+                                .ok_or_else(|| Error::internal("missing prefix history"))?,
+                        )?;
+                        let ancestor = version_history::item(
+                            next - 1,
+                            base.lowest_common_ancestor_event_version,
+                        );
+                        if version_history::copy_until_lca(&history, &ancestor)?.items
+                            != branch.items
+                        {
+                            return Err(Error::invalid_argument("conflicting reset prefix"));
+                        }
+                        state.set_base_run(base.clone());
+                    }
+                }
+                if first.event_id > next {
+                    return Err(backfill::gap(
+                        &key,
+                        next - 1,
+                        state.event_version(next - 1)?,
+                        first,
+                    ));
+                }
+                let stale_reset = state.execution_state().state() == State::Zombie
+                    && state.execution_info().base_execution_info.is_some();
+                if stale_reset {
+                    late_for = Some(backfill::Late::Reset);
+                } else if state.execution_state().state() == State::Zombie {
+                    late_for = Some(
+                        backfill::current_successor(
+                            shard.as_ref(),
+                            &key,
+                            &state.execution_info().first_execution_run_id,
+                            version,
+                            None,
+                        )
+                        .await?
+                        .ok_or(Error::NotPorted("unrelated non-current replication"))?,
+                    );
+                }
+                if let Some(event) = successor.history.first() {
+                    let start = WorkflowExecutionStartedEventAttributes::of(event)?;
+                    if start.first_execution_run_id != state.execution_info().first_execution_run_id
+                    {
+                        return Err(Error::invalid_argument("continuation chain mismatch"));
+                    }
+                    if first.event_id < next && state.event_version(first.event_id)? != version {
+                        return Err(Error::NotPorted("continuation on competing branch"));
+                    }
+                }
                 if first.event_id < next && state.event_version(first.event_id)? != version {
+                    if late_for.is_some() || !state.execution_info().new_execution_run_id.is_empty()
+                    {
+                        return Err(Error::NotPorted("non-current replication fork"));
+                    }
                     return self.resolve_replication_fork(lease, history, batches).await;
                 }
                 if next > 1
@@ -113,49 +370,239 @@ impl WorkflowApi {
                         return Err(Error::NotPorted("replication branch conflict"));
                     }
                 }
-                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
-                if batches.is_empty() {
+                if first.event_id == 1 {
+                    let incoming = WorkflowExecutionStartedEventAttributes::of(first)?;
+                    let stored = super::updates::loader(shard.as_ref())
+                        .start_event(state)
+                        .await?;
+                    let original = WorkflowExecutionStartedEventAttributes::of(&stored)?;
+                    if incoming.first_execution_run_id != original.first_execution_run_id
+                        || incoming.original_execution_run_id != original.original_execution_run_id
+                        || incoming.continued_execution_run_id
+                            != original.continued_execution_run_id
+                    {
+                        return Err(Error::invalid_argument(
+                            "conflicting continuation start replay",
+                        ));
+                    }
+                }
+                if last.event_id < next {
+                    // The original atomic write installed both runs. Never move
+                    // current back to this successor on a delayed redelivery.
+                    let linked = &state.execution_info().new_execution_run_id;
+                    if (!successor.history.is_empty() && *linked != successor.run_id)
+                        || (last.event_id == next - 1
+                            && !linked.is_empty()
+                            && successor_id(last, linked.clone()).is_err())
+                    {
+                        return Err(Error::invalid_argument("conflicting continuation replay"));
+                    }
                     return lease.release();
                 }
-                if batches[0][0].event_id != next || !state.is_running() {
+                if stale_reset {
+                    return Err(Error::NotPorted("advancing a suppressed reset"));
+                }
+                batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
+                if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
                     return Err(Error::NotPorted(
                         "replication backfill or partial batch overlap",
                     ));
                 }
-                Write::Update(UpdateWorkflowMode::UpdateCurrent)
+                if let Some(base) = state.execution_info().base_execution_info.as_ref()
+                    && next - 2 == base.lowest_common_ancestor_event_id
+                    && state.has_started_workflow_task()
+                {
+                    reset::validate_failure(base, &key, &batches[0][0])?;
+                }
+                Write::Update(if late_for.is_some() {
+                    UpdateWorkflowMode::BypassCurrent
+                } else {
+                    UpdateWorkflowMode::UpdateCurrent
+                })
             }
             Ok(Start::FlushBeforeUse) => {
                 return Err(Error::NotPorted("replication during failover"));
             }
+            Err(error) if is_not_found(&error) && task.base_execution_info.is_some() => {
+                if !successor.history.is_empty() {
+                    return Err(Error::NotPorted("reset with bundled successor"));
+                }
+                let base = task.base_execution_info.expect("checked above");
+                let time = batches
+                    .iter()
+                    .flatten()
+                    .map(|event| crate::time::time_value(event.event_time.as_ref()))
+                    .max()
+                    .expect("nonempty");
+                let (mut rebuilt, placement) = self
+                    .replicated_reset(&key, &history, base, first, (version, last.task_id), time)
+                    .await?;
+                let write = match placement {
+                    reset::Placement::Create(write) => write,
+                    reset::Placement::Suppress(incumbent) => {
+                        rebuilt.apply_events(
+                            &uuid::Uuid::new_v4().to_string(),
+                            batches,
+                            NewRun::default(),
+                        )?;
+                        return self.suppress_for_reset(incumbent, rebuilt).await;
+                    }
+                };
+                if matches!(
+                    write,
+                    Write::Create {
+                        mode: CreateWorkflowMode::BypassCurrent,
+                        ..
+                    }
+                ) {
+                    late_for = Some(backfill::Late::Reset);
+                }
+                lease.install(rebuilt)?;
+                write
+            }
             Err(error) if is_not_found(&error) => {
-                if first.event_id != 1 || first.event_type() != EventType::WorkflowExecutionStarted
-                {
+                if former {
+                    return Err(Error::NotPorted(
+                        "former-owner history without a local prefix",
+                    ));
+                }
+                if first.event_id != 1 {
+                    return Err(backfill::gap(&key, 0, 0, first));
+                }
+                if !successor.history.is_empty() {
+                    return Err(Error::NotPorted("continuation missing predecessor"));
+                }
+                if first.event_type() != EventType::WorkflowExecutionStarted {
                     return Err(Error::NotPorted("replication missing start event"));
                 }
-                let state = MutableState::new(
-                    shard.clone(),
-                    settings,
-                    ns,
-                    &key.workflow_id,
-                    &key.run_id,
-                    crate::time::time_value(first.event_time.as_ref()),
-                );
+                let start = WorkflowExecutionStartedEventAttributes::of(first)?;
+                let mut previous_run_id = start.continued_execution_run_id.clone();
+                if !previous_run_id.is_empty()
+                    && (uuid::Uuid::parse_str(&previous_run_id).is_err()
+                        || previous_run_id == key.run_id
+                        || start.original_execution_run_id != key.run_id
+                        || start.first_execution_run_id == key.run_id)
+                {
+                    return Err(Error::invalid_argument("invalid successor predecessor"));
+                }
+                let time = crate::time::time_value(first.event_time.as_ref());
+                late_for = backfill::current_successor(
+                    shard.as_ref(),
+                    &key,
+                    &start.first_execution_run_id,
+                    version,
+                    Some(&previous_run_id),
+                )
+                .await?;
+                let prior = if previous_run_id.is_empty() || late_for.is_some() {
+                    if late_for.is_some()
+                        && (start.original_execution_run_id != key.run_id
+                            || (previous_run_id.is_empty()
+                                && start.first_execution_run_id != key.run_id))
+                    {
+                        return Err(Error::invalid_argument("incomplete delayed run identity"));
+                    }
+                    None
+                } else {
+                    match shard
+                        .get_workflow_execution(WorkflowKeyRequest {
+                            shard_id: shard.shard_id(),
+                            namespace_id: key.namespace_id.clone(),
+                            workflow_id: key.workflow_id.clone(),
+                            run_id: previous_run_id.clone(),
+                            archetype_id: workflow_archetype_id(),
+                        })
+                        .await
+                    {
+                        Ok(record) => Some(record),
+                        Err(err) if is_not_found(&err) => None,
+                        Err(err) => return Err(err),
+                    }
+                };
+                let (state, mode, previous_last_write_version) = if let Some(prior) = prior {
+                    let predecessor = MutableState::from_record(
+                        shard.clone(),
+                        settings,
+                        ns,
+                        prior.state,
+                        prior.db_record_version,
+                    )?;
+                    let info = predecessor.execution_info();
+                    let previous_version = predecessor.last_write_version()?;
+                    if predecessor.is_running()
+                        || info.new_execution_run_id != key.run_id
+                        || info.first_execution_run_id != start.first_execution_run_id
+                        || previous_version != version
+                    {
+                        return Err(Error::unavailable(
+                            "replicated successor does not match predecessor",
+                        ));
+                    }
+                    (
+                        predecessor.next_run_in_chain(&key.run_id, time),
+                        CreateWorkflowMode::UpdateCurrent,
+                        previous_version,
+                    )
+                } else {
+                    previous_run_id.clear();
+                    (
+                        MutableState::new(
+                            shard.clone(),
+                            settings,
+                            ns,
+                            &key.workflow_id,
+                            &key.run_id,
+                            time,
+                        ),
+                        if late_for.is_some() {
+                            CreateWorkflowMode::BypassCurrent
+                        } else {
+                            CreateWorkflowMode::BrandNew
+                        },
+                        0,
+                    )
+                };
                 lease.install(state)?;
                 Write::Create {
-                    mode: CreateWorkflowMode::BrandNew,
-                    previous_run_id: String::new(),
-                    previous_last_write_version: 0,
+                    mode,
+                    previous_run_id,
+                    previous_last_write_version,
                     check_run_already_exists: true,
                 }
             }
             Err(error) => return Err(error),
         };
         let state = lease.state().expect("installed");
-        state.apply_events(
-            &uuid::Uuid::new_v4().to_string(),
-            batches,
-            NewRun::default(),
-        )?;
+        let successor = if let Some(current) = &late_for {
+            if !successor.run_id.is_empty()
+                && !matches!(current,backfill::Late::Continuation(id) if id == &successor.run_id)
+            {
+                return Err(Error::invalid_argument("backfill successor changed"));
+            }
+            NewRun::default()
+        } else {
+            successor
+        };
+        let next = state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, successor)?;
+        if let Some(current) = late_for {
+            if state.execution_state().state() == State::Completed {
+                if matches!(current,backfill::Late::Continuation(id) if state.execution_info().new_execution_run_id != id)
+                {
+                    return Err(Error::invalid_argument(
+                        "backfill close does not link to immediate successor",
+                    ));
+                }
+            } else {
+                state.update_state_status(
+                    State::Zombie,
+                    temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running,
+                )?;
+            }
+        }
+        let write = match next {
+            Some(next) => Write::ContinueAsNew(Box::new(next)),
+            None => write,
+        };
         lease
             .persist(
                 shard.as_ref(),
@@ -336,5 +783,48 @@ impl WorkflowApi {
         lease.install(rebuilt)?;
         lease.notify();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close<A: EventAttributes>(attrs: A) -> HistoryEvent {
+        HistoryEvent {
+            event_type: A::TYPE as i32,
+            attributes: Some(attrs.into_attributes()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_continue_as_new_can_infer_a_missing_task_run_id() {
+        let legacy = close(WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: "next".into(),
+            ..Default::default()
+        });
+        assert_eq!(successor_id(&legacy, String::new()).unwrap(), "next");
+        for event in [
+            close(WorkflowExecutionCompletedEventAttributes {
+                new_execution_run_id: "next".into(),
+                ..Default::default()
+            }),
+            close(WorkflowExecutionFailedEventAttributes {
+                new_execution_run_id: "next".into(),
+                ..Default::default()
+            }),
+            close(WorkflowExecutionTimedOutEventAttributes {
+                new_execution_run_id: "next".into(),
+                ..Default::default()
+            }),
+        ] {
+            assert!(successor_id(&event, String::new()).is_err());
+            assert!(successor_id(&event, "other".into()).is_err());
+            assert_eq!(successor_id(&event, "next".into()).unwrap(), "next");
+        }
+        let terminal = close(WorkflowExecutionCompletedEventAttributes::default());
+        assert!(successor_id(&terminal, "unexpected".into()).is_err());
+        assert!(successor_id(&terminal, String::new()).unwrap().is_empty());
     }
 }

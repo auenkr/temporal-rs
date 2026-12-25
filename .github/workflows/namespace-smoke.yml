@@ -2,6 +2,10 @@ name: Frontend namespace and workflow interoperability
 on:
   workflow_dispatch:
     inputs:
+      nexus_tls:
+        description: Compare native HTTPS and, during global restore, mutual TLS between gateways
+        type: boolean
+        default: false
       keep_go_frontend:
         description: Swap only History in the Nexus takeover comparison
         type: boolean
@@ -16,6 +20,10 @@ on:
         default: false
       nexus_history:
         description: Compare Go and Rust HTTP completions across a History takeover
+        type: boolean
+        default: false
+      history_backfill:
+        description: Limit global restore to delayed predecessor and stream gap comparisons
         type: boolean
         default: false
       global_restore:
@@ -54,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver"]' || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && inputs.nexus_tls && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust"]' || inputs.global_restore && (inputs.history_backfill && '["immediate-gap-go","immediate-gap-sender-rust","catchup-gap-go","catchup-gap-sender-rust","immediate-gap-receiver","immediate-gap-sender","catchup-gap-receiver","catchup-gap-sender","restart-gap-sender","restart-gap-sender-rust"]' || '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","reset-go","reset-receiver","reset-receiver-reverse","reset-sender","reset-sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust","merged-go","merged-receiver","merged-sender","merged-sender-rust","gap-go","gap-receiver","gap-sender","gap-sender-rust"]') || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -139,7 +147,7 @@ jobs:
           DYNAMIC_CONFIG: ${{ inputs.nexus_chasm && 'config/nexus-chasm.yaml' || 'config/dynamicconfig.yaml' }}
         run: ../bin/evals namespace-smoke
       - name: Build production frontend for multi-cluster verification
-        if: inputs.global_restore
+        if: inputs.global_restore || inputs.nexus_tls
         working-directory: rust
         run: cargo build --locked -p temporal-server --bin temporal-server
       - name: Install separate active and standby databases
@@ -147,6 +155,38 @@ jobs:
         run: |
           evals/scripts/setup-postgres.sh global_active visibility_active
           evals/scripts/setup-postgres.sh global_standby visibility_standby
+      - name: Issue temporary certificates for the two Nexus gateways
+        if: inputs.nexus_tls
+        run: |
+          set -eu
+          umask 077
+          mkdir "$RUNNER_TEMP/nexus-tls"
+          cd "$RUNNER_TEMP/nexus-tls"
+          base=$PWD
+          for generation in initial replacement; do
+            mkdir "$base/$generation"
+            cd "$base/$generation"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=TestCA-$generation" -keyout ca.key -out ca.pem
+            for role in server client wrong; do
+              usage=serverAuth
+              if [[ "$role" == client ]]; then usage=clientAuth; fi
+              openssl req -newkey rsa:2048 -nodes -subj "/CN=$role.nexus.test" -keyout "$role.key" -out "$role.csr"
+              printf 'subjectAltName=DNS:%s.nexus.test\nextendedKeyUsage=%s\n' "$role" "$usage" > extensions
+              openssl x509 -req -days 1 -in "$role.csr" -CA ca.pem -CAkey ca.key -CAcreateserial -extfile extensions -out "$role.pem"
+            done
+          done
+          cd "$base"
+          ln -s initial live
+          echo "NEXUS_TLS_DIR=$base/initial" >> "$GITHUB_ENV"
+      - name: Compare native Frontend HTTPS listeners on the namespace database
+        if: inputs.nexus_tls && matrix.peers == 'go'
+        working-directory: evals
+        env:
+          DBNAME: temporal_namespace
+          VISIBILITY_DBNAME: temporal_visibility_namespace
+          NAMESPACE_FRONTEND: ${{ github.workspace }}/rust/target/debug/temporal-server
+          NATIVE_HTTPS: "true"
+        run: ../bin/evals namespace-smoke
       - name: Compare global namespace restore through Go and Rust frontends
         if: inputs.global_restore
         working-directory: evals
@@ -155,11 +195,32 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: |
+          if [[ "$RESTORE_RUST_PEERS" == reset-* ]]; then
+            export HISTORY_RESET=true
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#reset-}"
+          fi
+          if [[ "$RESTORE_RUST_PEERS" == immediate-* || "$RESTORE_RUST_PEERS" == catchup-* || "$RESTORE_RUST_PEERS" == restart-* ]]; then
+            export GAP_ORDER="${RESTORE_RUST_PEERS%%-*}"
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#*-}"
+          fi
+          if [[ "$RESTORE_RUST_PEERS" == gap-* ]]; then
+            export HISTORY_BACKFILL=true
+            export RESTORE_RUST_PEERS="continue-${RESTORE_RUST_PEERS#gap-}"
+          fi
+          if [[ "$RESTORE_RUST_PEERS" == merged-* ]]; then
+            export HISTORY_MERGE=true
+            export RESTORE_RUST_PEERS="continue-${RESTORE_RUST_PEERS#merged-}"
+            printf "\nhistory.ReplicationEnableUpdateWithNewTaskMerge:\n  - value: true\n" >> "$DYNAMIC_CONFIG"
+          fi
+          if [[ "$RESTORE_RUST_PEERS" == continue-* ]]; then
+            export HISTORY_CONTINUE=true
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#continue-}"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == fork-* ]]; then
             export HISTORY_FORK=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#fork-}"
           fi
-          if [[ "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
+          if [[ "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore

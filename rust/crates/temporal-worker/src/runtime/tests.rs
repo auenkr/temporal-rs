@@ -230,7 +230,12 @@ async fn namespace_worker_follows_ownership_and_drains_on_shutdown() {
         assert!(events.try_recv().is_err());
         ring.assign("local").await;
         assert_eq!(events.recv().await, Some("start"));
-        ring.assign("local").await;
+        // Matching coalesces pollers by identity. Count runtime starts here
+        // so duplicate workers with the same identity cannot hide there.
+        for _ in 0..3 {
+            ring.assign("local").await;
+            assert!(events.try_recv().is_err());
+        }
         ring.assign("other").await;
         assert_eq!(events.recv().await, Some("stop"));
         ring.assign("local").await;

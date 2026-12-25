@@ -52,12 +52,8 @@ pub(super) fn request_cancel(
         return Ok((event.event_id, false));
     };
     if ai.started_event_id != EMPTY_EVENT_ID {
-        // Workers without a control queue learn of the request from their next heartbeat.
-        if !ai.worker_control_task_queue.is_empty() && ai.started_clock.is_some() {
-            return Err(Error::NotPorted(
-                "cancel command for a worker control queue",
-            ));
-        }
+        // Workers without a control queue learn of the request from their next heartbeat. The
+        // caller sends a command to the others.
         return Ok((event.event_id, false));
     }
     let details = temporal_common::payload::encode(NOT_STARTED)

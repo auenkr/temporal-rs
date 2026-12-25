@@ -3,6 +3,7 @@
 use temporal_chasm::hsm;
 use temporal_chasm::transition_history::StalenessError;
 use temporal_common::error::{ErrorKind, ServiceError};
+use temporal_persistence::PersistenceError;
 use temporal_proto::temporal::api::enums::v1::{ResourceExhaustedCause, ResourceExhaustedScope};
 use temporal_proto::temporal::api::errordetails::v1::ResourceExhaustedFailure;
 use thiserror::Error;
@@ -46,7 +47,17 @@ pub enum TaskError {
 
 impl From<Error> for TaskError {
     fn from(error: Error) -> Self {
-        if let Error::Persistence(ref cause) = error {
+        // Go turns the errors of its codecs into service errors only at the edge of the service. Here
+        // their type matters: a task that cannot be decoded is hopeless.
+        let is_codec = matches!(
+            error,
+            Error::Persistence(
+                PersistenceError::Deserialization(_) | PersistenceError::Serialization(_)
+            )
+        );
+        if let Error::Persistence(ref cause) = error
+            && !is_codec
+        {
             let service = ServiceError::from(cause.clone());
             if !matches!(service.kind(), ErrorKind::Unknown) {
                 return service.into();
@@ -112,6 +123,7 @@ impl TaskError {
             | Self::History(
                 Error::Stale(StalenessError::StaleState(_))
                 | Error::Deserialization(_)
+                | Error::Persistence(PersistenceError::Deserialization(_))
                 | Error::Machine(hsm::Error::NotRegistered(_))
                 | Error::NotPorted(_),
             ) => true,
@@ -171,7 +183,7 @@ impl TaskError {
         if matches!(
             self,
             Self::History(Error::Persistence(
-                temporal_persistence::PersistenceError::ShardOwnershipLost { .. }
+                PersistenceError::ShardOwnershipLost { .. }
             ))
         ) {
             return true;
@@ -240,6 +252,13 @@ mod tests {
         assert!(lost.is_terminal() && !lost.has_terminal_type() && !lost.is_internal());
         let stale: TaskError = Error::from(StalenessError::StaleState("x".into())).into();
         assert!(stale.is_terminal());
+        let garbage = "error deserializing using Proto3 encoding: x";
+        let garbage = PersistenceError::Deserialization(garbage.into());
+        let garbage: TaskError = Error::from(garbage).into();
+        assert!(garbage.is_terminal() && garbage.has_terminal_type());
+        assert_eq!(garbage.go_type_name(), "serialization.DeserializationError");
+        let unwritable = PersistenceError::Serialization("x".into());
+        assert!(!TaskError::from(Error::from(unwritable)).is_terminal());
         let missing: TaskError = Error::NotPorted("x").into();
         assert!(missing.is_terminal() && missing.has_terminal_type() && missing.is_not_ported());
         assert!(!stale.is_not_ported());

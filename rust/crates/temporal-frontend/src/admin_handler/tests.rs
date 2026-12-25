@@ -7,6 +7,7 @@ use temporal_proto::temporal::{
     api::{
         common::v1::{DataBlob, WorkflowExecution},
         enums::v1::TaskQueueType,
+        workflowservice::v1 as workflow,
     },
     server::api::{
         history::v1::TaskRange,
@@ -169,6 +170,19 @@ peers! {
     };
 }
 
+peers! {
+    WorkflowService, workflow;
+    start_workflow_execution: StartWorkflowExecutionRequest => StartWorkflowExecutionResponse {
+        run_id: "started".into(),
+        ..Default::default()
+    };
+    describe_workflow_execution: DescribeWorkflowExecutionRequest
+        => DescribeWorkflowExecutionResponse { ..Default::default() };
+    query_workflow: QueryWorkflowRequest => QueryWorkflowResponse { ..Default::default() };
+    terminate_workflow_execution: TerminateWorkflowExecutionRequest
+        => TerminateWorkflowExecutionResponse {};
+}
+
 impl Hosts for Peers {
     fn membership(&self) -> Result<MembershipInfo, ServiceError> {
         Ok(MembershipInfo {
@@ -285,6 +299,7 @@ fn handler_of(
         matching: peers.clone(),
         scheduler: peers.clone(),
         operator: peers.clone(),
+        frontend: peers.clone(),
         stores: visibility::stores_with(visibility),
         hosts: peers.clone(),
         database: peers.clone(),
@@ -321,6 +336,7 @@ fn assert_invalid<T: std::fmt::Debug>(result: Result<Response<T>, Status>, messa
 }
 
 mod batch;
+mod dlq;
 mod migration;
 
 #[test]

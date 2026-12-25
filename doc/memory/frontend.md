@@ -346,10 +346,10 @@ visibility and the metadata of the cluster through `workflow_handler::Stores`. W
 | GetRemoteClusterNamespace | no |
 | ApplyRemoteClusterNamespaceRepair | no |
 | GetDLQTasks | yes |
-| PurgeDLQTasks | no |
-| MergeDLQTasks | no |
-| DescribeDLQJob | no |
-| CancelDLQJob | no |
+| PurgeDLQTasks | yes |
+| MergeDLQTasks | yes |
+| DescribeDLQJob | yes |
+| CancelDLQJob | yes |
 | AddTasks | yes |
 | ListQueues | yes |
 | DeepHealthCheck | no |
@@ -712,8 +712,8 @@ GetNamespaceReplicationMessages reads 100 entries and falls back to the
 cluster acknowledgement for last_retrieved_message_id = -1. Use -1 for
 last_processed_message_id to avoid advancing it in read comparisons.
 GetDLQMessages defaults to 1000, MergeDLQMessages does not. Replication
-merges return the input token in this pin. Namespace DLQ merge still needs
-the namespace replication task executor. Never purge or merge valid tasks
+merges return the input token in this pin, Namespace merges the token of the
+next page ([m8-namespace-replication.md](m8-namespace-replication.md)). Never purge or merge valid tasks
 as part of a read comparison.
 
 Admin and Operator RemoveRemoteCluster both check references from replicated
@@ -762,7 +762,7 @@ available while namespace replication writes are throttled and that rejected
 aliases are absent. HTTP namespace swaps check a typed NamespaceNotFoundFailure
 alongside the successful aliases. Unknown Any types are skipped in the gateway.
 Other remaining gaps include HTTP shorthand, TLS, Nexus, OpenAPI, remote
-namespace restore, replication streams and namespace DLQ execution.
+namespace restore and replication streams.
 
 Run 51597880163 verified Rust deployment creation and Go replay including
 the conflict token and typed HTTP error. In 51598608624 both the version
@@ -1016,3 +1016,197 @@ standalone roots. For CHASM workflow tokens set nexus_chasm=true.
 Use keep_go_history=true to replace only Frontend, or keep_go_frontend=true
 to replace only History. The last row uses the harness-only change at
 7b822d9b. All rows have identical Rust code. Setup requires Go scheduling.
+
+### Cross-cluster Nexus HTTP
+
+The joint base 68c4b787 combines Worker eee4d7a0, HTTP 2f91195a, M1
+History completion c06edbb7 and the official SDK example 3d10e1f8. Keep
+the Worker's unconditional futures dependency and include temporalio-workflow
+in the sdk feature. Actions 51665602901 passed the Frontend swap,
+51665606809 passed the History takeover, and 51665614517 passed the
+direct completion baseline and all seven candidate combinations.
+
+Dispatch namespace-smoke.yml with global_restore=true on the forwarding
+branch. Send requests to the previous owner after failover versions 2 and
+11 and poll the new owner. Endpoints are local to a cluster. By default
+the receiver resolves the worker target and forwards by namespace and
+queue, preserving an escaped slash in the queue. The endpoint forwarding
+flag instead preserves the endpoint URL. With xdc-redirection=false an
+inactive cluster returns 503. Resolve the destination only from cluster
+metadata and disable HTTP redirects. Do not use plaintext for peers
+configured for remote TLS. See the authenticated forwarding results below.
+
+Sending a Vec through Axum added application/octet-stream to empty 202
+cancellation responses in 51666050000 and 200 completions in 51666519144.
+Use an explicit Body and copy the upstream headers. The Go baseline also
+occasionally returned NamespaceNotActive on failback after both History
+servers had converged. Probe forwarding through the previous Frontend
+with a missing execution before starting the workflow.
+
+The callback comparison uses a dedicated replicated namespace so the
+restore job's exact visibility counts stay unchanged. Only configurations
+with Go History can schedule the initial workflow operation on this base.
+Compare terminal histories on the active cluster after posting to standby.
+
+Actions 51667605945 on d306ed8b passed all four combinations of Go and
+Rust History and Matching. All compared 11 HTTP responses per direction.
+With Go History, both Matching configurations also matched all 12 standby
+callback responses and terminal histories. The earlier 51666914349
+passed three configurations and failed in the Go baseline before the
+Frontend probe was added.
+
+The separate joint candidate 36627a23 merges 68c4b787 with M3's
+7d42dd1b on eee4d7a0. On that exact head, official SDK 51667731255,
+HTTP 51667731089, joint takeover 51667730358, direct completion
+51667731413 and Worker compatibility 51667731349 passed. The SDK
+reported the same AlreadyStarted run ID and NotFound behavior, query
+value 3, result 7 and successful replay. The forwarding and CHASM
+follow-ups remain separate from this candidate.
+
+Full CI 51667730817 passed on 36627a23, including 154 paired
+Go/candidate rows in job 159718021546. The general matrix keeps Worker
+on Go. The separate Worker workflow above covers the SDK migration.
+Forwarding CI 51667611320 passed on d306ed8b.
+
+### Authenticated Nexus forwarding
+
+Integration e7cda2a3 includes M1 delivery a80f8b3e and the earlier
+forwarding changes. With global_restore=true, add nexus_tls=true to run
+the four authenticated configurations. Actions 51690355479 passed all
+four. The Actions runner issues a temporary CA, distinct server and client
+certificates and a second server certificate for the wrong DNS name.
+No certificate files are part of the repository or uploaded logs.
+
+Only the cluster HTTP addresses point at the fixture gateways. They
+require a verified client identity and the expected SNI. The active
+gateway requires HTTP/2 and the standby gateway HTTP/1.1. Rust uses
+the remote cluster TLS provider for trust and client certificates.
+Keep the metadata address as the TCP destination even when the TLS
+configuration overrides the name. Never retry a failed handshake over
+plaintext. In 51689488802 both clients rejected a trusted certificate
+with a mismatched name, but Rust included handler metadata in the 500.
+Go returns only {"message":"internal server error"}. Check the response
+and confirm that no HTTP call reached the gateway.
+
+The earlier signal probe alone missed stale Frontend ownership on
+failback in 51687124273. With redirection disabled send a truncated
+protobuf to both HTTP listeners before starting a workflow. The inactive
+cluster returns 503 before decoding and the active cluster returns 400.
+This avoids publishing work while probing ownership.
+
+The transport currently opens a fresh TLS connection per request.
+The test covers outbound peer TLS through terminating proxies. It
+does not enable a local HTTPS listener or measure connection reuse.
+
+Verification at e7cda2a3 also passed all ten plaintext peer and
+replication configurations (51690355952), joint HTTP takeover
+(51690355779), standalone delivery (51690355777), official SDK
+(51690356583) and full CI (51690240484). These changes are separate
+from the HTTP completion candidate 67bb2ad9, whose exact-head SDK
+and CI results are 51681666242 and 51681666411.
+
+### Forwarding on controlled handoffs and replication continuation
+
+Candidate f54eea8d on wip/m5-forward-handoffs merges the forwarding work
+with cd1b3d89. M6's combined base contains Worker drainage d4ba712e,
+controlled handoffs 02e681b4 and linked replication d0c0ead5. It excludes
+the later provisioning controller and retry/cron branches.
+
+Actions 51703098277 passed all 15 global_restore configurations. Eight
+swap Frontend and compare HTTP dispatch in both directions. The other
+seven exercise two History fork and five continuation topologies without
+a Frontend swap. Keep the reverse receiver's open-run setup after the
+first promotion. Skipping that iteration would bypass successor replay.
+Actions 51703098385 passed the eight Frontend swaps with nexus_tls=true,
+including mutual authentication, HTTP/2, HTTP/1.1 and rejection of the
+wrong server identity. The standalone delivery paths use separate
+fixtures. Forwarded workflow callbacks still require Go History to
+schedule the original operations.
+
+Test invalid certificates before the first valid dispatch to a peer.
+In 51702135704 closing an existing pooled Go HTTP/2 connection returned
+500 without a fresh handshake. Require an actual wrong certificate to
+be presented and zero HTTP requests to reach that peer during rejection.
+A separate receiver job on that first attempt stopped on a canceled
+workflow poll. The new 15 and 8 case runs passed without reruns or
+relaxed status checks. Official SDK 51703098258 matched the duplicate
+run ID, NotFound, query 3, result 7 and replay using unchanged endpoints.
+
+At f54eea8d, Worker compatibility 51703098270 passed the controller
+takeover, live schedule handoff and payload comparisons. CI 51703098186
+passed with 176 successful scenario runs in job 159832060215 including
+the Go baseline. The general service matrix uses Go Worker. The dedicated
+Worker checks exercise the Rust SDK paths. These results cover outbound
+TLS using test gateways, not a local HTTPS listener or connection pooling.
+
+### Native HTTPS and pooled Nexus forwarding
+
+The Frontend HTTP port serves TLS when frontend server credentials are
+configured. The gRPC and HTTP listeners share certificate resolvers and
+per-host client authentication policies. HTTP advertises h2 and HTTP/1.1
+on its own cloned configs. A verified peer certificate travels through
+request extensions for protobuf routes and directly into Nexus admission.
+Plaintext still uses the existing Axum listener when TLS is absent.
+
+Forwarding pools are keyed by owner and replaced when the advertised
+HTTP authority changes. The verification name controls SNI only. Keep
+the cluster metadata destination and preserve the remote trust roots
+and client certificate resolver. Idle connections expire after 90s.
+A live connection keeps its original handshake identity until closed.
+
+Dispatch namespace-smoke with global_restore and nexus_tls. The go matrix
+entry also launches the production Frontends sequentially on the same
+database and port after the plaintext swap. The gateway probes count
+distinct TCP peers separately for each implementation and direction.
+
+Actions 51710605947 passed all eight TLS jobs on 10fea72a. In job
+159853652642 both production listeners returned the same temporal-system
+namespace ID and reused connections over HTTP/1.1 and HTTP/2. Both clients
+rejected a wrong server name. Both listeners required a client certificate
+and rejected a trusted certificate restricted to server authentication.
+For that last case Go sent the TLS alert "bad certificate" and rustls sent
+"unsupported certificate". The probe requires a TLS rejection and records
+the alert. Protocol versions were observed in the native logs. The remote
+gateways additionally enforce the negotiated protocol and one connection
+per ten dispatches in each direction. Rotation during an established
+connection and idle expiry were not exercised.
+
+Full CI 51710583817 passed on the same commit, including the Go baseline
+and combined service swaps in job 159855742078. The dedicated Worker
+compatibility workflow on main is independent of these results.
+
+### Idle expiry and live mTLS rotation
+
+At c89f0c8a Actions 51716499651 passed all eight global_restore jobs
+with nexus_tls enabled. The runner creates two independent temporary
+CAs with distinct subjects and issues both server and client identities
+under each. Only test files under RUNNER_TEMP are switched. The live
+symlink changes via rename and refreshInterval is 500ms. Do not upload
+the certificate directories with diagnostic artifacts.
+
+In the go job 159872727155 the production Go and Rust listeners each
+accepted a fresh connection using the replacement server certificate
+and client CA while the established session remained usable. Reopening
+with the old roots failed with UnknownAuthority. With new roots, forcing
+the old client certificate still produced a remote TLS rejection.
+Forcing presentation matters because a client may otherwise silently
+omit its certificate when the server's advertised issuers change.
+
+The go job exercises HTTP/2 forwarding to active. The both job
+159872727305 exercises HTTP/1.1 to standby. Each runs first with Go
+Frontend and then Rust. The gateway trusts both client issuers and
+reports the peer address and authenticated client serial for a dedicated
+probe. Both implementations kept the connection and original serial
+after 3s, then changed peer and presented the replacement serial after
+96s idle without closing gateway connections. No production fix was
+needed for these comparisons.
+
+This brackets the configured 90s idle timeout. It does not measure
+precise socket retirement time. The forwarding gateway server CA stays
+fixed. The trust change is on the native listener and its probe client.
+The tests do not establish live replacement of outbound remote server
+trust roots, forced session revocation, or recovery from partial writes.
+
+Full CI 51716451356 passed at c89f0c8a, including the Go comparison
+matrix in job 159878039011. This follow-up stays separate from the
+Worker recovery integration.

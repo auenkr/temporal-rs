@@ -183,7 +183,8 @@ impl From<uuid::Error> for PersistenceError {
 
 /// Go's service errors keep their type. The types of the persistence package have none, so they
 /// become `Unknown`, as in a Go service that returns them from a handler. The history service
-/// converts some of them first (`convertError` in `service/history/handler.go`).
+/// converts some of them first (`convertError` in `service/history/handler.go`). Go's
+/// `ServiceErrorInterceptor` turns the errors of its codecs into `DataLoss`.
 impl From<PersistenceError> for ServiceError {
     fn from(error: PersistenceError) -> Self {
         use PersistenceError as E;
@@ -203,7 +204,12 @@ impl From<PersistenceError> for ServiceError {
             E::ResourceExhausted { cause, scope, .. } => {
                 Self::resource_exhausted(cause, scope, msg)
             }
-            E::DataLoss(_) => Self::data_loss(msg),
+            E::DataLoss(_) | E::Serialization(_) => Self::data_loss(msg),
+            // The variant also has errors that are of other types in Go, such as that for an unknown
+            // encoding. Only the text tells them apart. Go looks into wrapped errors too.
+            E::Deserialization(_) if msg.contains("error deserializing using ") => {
+                Self::data_loss(msg)
+            }
             E::DeadlineExceeded(_) => Self::deadline_exceeded(msg),
             E::InvalidPersistenceRequest(_)
             | E::AppendHistoryTimeout(_)
@@ -217,7 +223,6 @@ impl From<PersistenceError> for ServiceError {
             | E::TransactionSizeLimit(_)
             | E::QueueAlreadyExists(_)
             | E::Deserialization(_)
-            | E::Serialization(_)
             | E::Other(_) => Self::unknown(msg),
         }
     }
@@ -247,6 +252,17 @@ mod tests {
         assert_eq!(
             (conflict.kind(), conflict.message()),
             (&ErrorKind::Unknown, "lost")
+        );
+
+        let kind = |text: &str| {
+            let error = ServiceError::from(PersistenceError::Deserialization(text.into()));
+            error.kind().clone()
+        };
+        let garbage = "error deserializing using Proto3 encoding: bad";
+        assert_eq!(kind(garbage), ErrorKind::DataLoss);
+        assert_eq!(
+            kind("unknown or unsupported encoding type"),
+            ErrorKind::Unknown
         );
     }
 }

@@ -38,6 +38,6 @@ pub use history_task_queue::HistoryTaskQueueManager;
 pub use limits::{LimitOptions, PersistenceLimits};
 pub use metadata::MetadataManager;
 pub use nexus_endpoint::NexusEndpointManager;
-pub use replication_queue::NamespaceReplicationQueue;
+pub use replication_queue::{DeadLetter, NamespaceReplicationQueue};
 pub use shard::ShardManager;
 pub use task::TaskManager;
