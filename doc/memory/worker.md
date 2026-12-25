@@ -606,3 +606,6 @@ retries are outside the outer counters. Compare Frontends with the same
 driver and fixed probes. Neither absolute elapsed time nor the different
 number of poll attempts demonstrates a server latency difference.
 No mutation, quota, service endpoint or scenario assertion changed.
+
+Full CI 51803539896 passed on ebb8d259, including the independent service
+swaps, production rejection check and all eight isolated Worker controls.
