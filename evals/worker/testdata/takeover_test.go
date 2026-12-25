@@ -149,7 +149,7 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 		return cmd
 	}
-	startProcess := func(kill bool,cmd *exec.Cmd) func() {
+	startProcess := func(kill bool, cmd *exec.Cmd) func() {
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
@@ -169,8 +169,8 @@ func TestScheduleTakeover(t *testing.T) {
 		}
 	}
 
-    startRust:=func(kill bool)func(){return startProcess(kill,rustCommand())}
-    schedule := func(interval time.Duration, notes string) *schedulepb.Schedule {
+	startRust := func(kill bool) func() { return startProcess(kill, rustCommand()) }
+	schedule := func(interval time.Duration, notes string) *schedulepb.Schedule {
 		return &schedulepb.Schedule{
 			Spec: &schedulepb.ScheduleSpec{
 				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(interval)}},
@@ -618,7 +618,7 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return handle.Get(ctx, out)
 		}
-		var firstVersion, deletedID, deletedStart,controllerChain,controllerStart string
+		var firstVersion, deletedID, deletedStart, controllerChain, controllerStart string
 		if automatic {
 			family := "automatic-registration-" + name
 			before := deployment()
@@ -782,32 +782,40 @@ func TestScheduleTakeover(t *testing.T) {
 			testGroup := func(kind enumspb.TaskQueueType) *computepb.ComputeConfigScalingGroup {
 				return &computepb.ComputeConfigScalingGroup{TaskQueueTypes: []enumspb.TaskQueueType{kind}, Provider: &computepb.ComputeProvider{Type: string(wci.ComputeProviderTypeTestInvoke)}}
 			}
-            stopController:=func(){}
-            defer func(){stopController()}()
-            goController:=func(){
-                stopController()
-                cw:=worker.New(cli,"eval-controller",worker.Options{Identity:"go-controller"})
-                cw.RegisterWorkflowWithOptions(evalController,workflow.RegisterOptions{Name:wci.WorkerControllerInstanceWorkflowType})
-                cw.RegisterActivityWithOptions(func(_ context.Context,req *controller.ValidateSpecRequest)error{
-                    if _,fail:=req.Spec.ScalingGroupSpecs["fail-validation"];fail{return errors.New("in-memory validation failed")}
-                    return validateTestSpec(req.Spec)
-                },activity.RegisterOptions{Name:"ValidateSpec"})
-                cw.RegisterActivityWithOptions(func(_ context.Context,req *controller.InvokeWorkersToRegisterTaskQueuesRequest)(*controller.InvokeWorkersToRegisterTaskQueuesResponse,error){
-                    if err:=validateTestSpec(&req.WorkerControllerInstanceSpec);err!=nil{return nil,err}
-                    if _,fail:=req.ScalingGroupSpecs["fail-registration"];fail{return nil,errors.New("in-memory registration failed")}
-                    return &controller.InvokeWorkersToRegisterTaskQueuesResponse{UpdatedScalingStatus:req.ScalingStatus},nil
-                },activity.RegisterOptions{Name:"InvokeWorkersToRegisterTaskQueues"})
-                if err:=cw.Start();err!=nil{t.Fatal(err)}
-                stopController=cw.Stop
-            }
-            rustController:=func(){
-                stopController()
-                cmd:=rustCommand()
-                cmd.Env=append(cmd.Env,"TASK_QUEUE=eval-controller","TEMPORAL_IDENTITY=rust-controller")
-                stopController=startProcess(false,cmd)
-            }
-            if provision{
-                goController()
+			stopController := func() {}
+			defer func() { stopController() }()
+			goController := func() {
+				stopController()
+				cw := worker.New(cli, "eval-controller", worker.Options{Identity: "go-controller"})
+				cw.RegisterWorkflowWithOptions(evalController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
+				cw.RegisterActivityWithOptions(func(_ context.Context, req *controller.ValidateSpecRequest) error {
+					if _, fail := req.Spec.ScalingGroupSpecs["fail-validation"]; fail {
+						return errors.New("in-memory validation failed")
+					}
+					return validateTestSpec(req.Spec)
+				}, activity.RegisterOptions{Name: "ValidateSpec"})
+				cw.RegisterActivityWithOptions(func(_ context.Context, req *controller.InvokeWorkersToRegisterTaskQueuesRequest) (*controller.InvokeWorkersToRegisterTaskQueuesResponse, error) {
+					if err := validateTestSpec(&req.WorkerControllerInstanceSpec); err != nil {
+						return nil, err
+					}
+					if _, fail := req.ScalingGroupSpecs["fail-registration"]; fail {
+						return nil, errors.New("in-memory registration failed")
+					}
+					return &controller.InvokeWorkersToRegisterTaskQueuesResponse{UpdatedScalingStatus: req.ScalingStatus}, nil
+				}, activity.RegisterOptions{Name: "InvokeWorkersToRegisterTaskQueues"})
+				if err := cw.Start(); err != nil {
+					t.Fatal(err)
+				}
+				stopController = cw.Stop
+			}
+			rustController := func() {
+				stopController()
+				cmd := rustCommand()
+				cmd.Env = append(cmd.Env, "TASK_QUEUE=eval-controller", "TEMPORAL_IDENTITY=rust-controller")
+				stopController = startProcess(false, cmd)
+			}
+			if provision {
+				goController()
 				create.ComputeConfig = &computepb.ComputeConfig{ScalingGroups: map[string]*computepb.ComputeConfigScalingGroup{"primary": testGroup(enumspb.TASK_QUEUE_TYPE_WORKFLOW)}}
 			}
 			var created deploymentspb.CreateWorkerDeploymentVersionResponse
@@ -816,11 +824,15 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			if provision {
 				controllerRun = cli.GetWorkflow(ctx, controllerID, "")
-                d,err:=cli.DescribeWorkflowExecution(ctx,controllerID,"")
-                if err!=nil{t.Fatal(err)}
-                controllerChain=controllerID
-                controllerStart=d.WorkflowExecutionInfo.FirstRunId
-                if controllerStart==""{t.Fatal("missing controller first run")}
+				d, err := cli.DescribeWorkflowExecution(ctx, controllerID, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				controllerChain = controllerID
+				controllerStart = d.WorkflowExecutionInfo.FirstRunId
+				if controllerStart == "" {
+					t.Fatal("missing controller first run")
+				}
 				if err := update(parent, workerdeployment.CreateWorkerDeploymentVersion, create, &created); err != nil {
 					t.Fatal(err)
 				}
@@ -877,29 +889,35 @@ func TestScheduleTakeover(t *testing.T) {
 					t.Fatalf("unexpected unsupported provider result %v", err)
 				}
 				check("operator", 1, "")
-                failures:=func(){
-                    t.Helper()
-                    for _,phase:=range []string{"validation","registration"}{
-                        prior:=current(controllerID)
-                        request:=&wci.UpdateWorkerControllerInstanceRequest{Identity:"test",UpsertScalingGroups:map[string]wci.ScalingGroupSpecUpdate{"fail-"+phase:{Spec:wci.ScalingGroupSpec{TaskTypes:[]enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},Compute:wci.ComputeProviderSpec{ProviderType:wci.ComputeProviderTypeTestInvoke}}}}}
-                        if err:=update(controllerID,wci.UpdateWorkerControllerInstance,request,nil);err==nil || !strings.Contains(err.Error(),"in-memory "+phase+" failed"){t.Fatalf("controller %s failure: %v",phase,err)}
-                        for current(controllerID)==prior{time.Sleep(100*time.Millisecond)}
-                        check("operator",1,"")
-                    }
-                }
-                failures()
-                rustController()
-                check("operator",1,"")
-                failures()
-                if err:=update(controllerID,wci.UpdateWorkerControllerInstance,&wci.UpdateWorkerControllerInstanceRequest{ConflictToken:[]byte("stale"),RemoveScalingGroups:[]string{"primary"}},nil);err==nil || !strings.Contains(err.Error(),"conflict token mismatch"){t.Fatalf("stale controller token: %v",err)}
+				failures := func() {
+					t.Helper()
+					for _, phase := range []string{"validation", "registration"} {
+						prior := current(controllerID)
+						request := &wci.UpdateWorkerControllerInstanceRequest{Identity: "test", UpsertScalingGroups: map[string]wci.ScalingGroupSpecUpdate{"fail-" + phase: {Spec: wci.ScalingGroupSpec{TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY}, Compute: wci.ComputeProviderSpec{ProviderType: wci.ComputeProviderTypeTestInvoke}}}}}
+						if err := update(controllerID, wci.UpdateWorkerControllerInstance, request, nil); err == nil || !strings.Contains(err.Error(), "in-memory "+phase+" failed") {
+							t.Fatalf("controller %s failure: %v", phase, err)
+						}
+						for current(controllerID) == prior {
+							time.Sleep(100 * time.Millisecond)
+						}
+						check("operator", 1, "")
+					}
+				}
+				failures()
+				rustController()
+				check("operator", 1, "")
+				failures()
+				if err := update(controllerID, wci.UpdateWorkerControllerInstance, &wci.UpdateWorkerControllerInstanceRequest{ConflictToken: []byte("stale"), RemoveScalingGroups: []string{"primary"}}, nil); err == nil || !strings.Contains(err.Error(), "conflict token mismatch") {
+					t.Fatalf("stale controller token: %v", err)
+				}
 				next(startGo)
 				if err := mutate(&deploymentspb.UpdateComputeConfigArgs{Identity: "go", UpsertScalingGroups: map[string]*computepb.ComputeConfigScalingGroupUpdate{"extra": {ScalingGroup: testGroup(enumspb.TASK_QUEUE_TYPE_ACTIVITY)}}}); err != nil {
 					t.Fatal(err)
 				}
-                check("go",2,"")
-                goController()
-                check("go",2,"")
-                next(rust)
+				check("go", 2, "")
+				goController()
+				check("go", 2, "")
+				next(rust)
 				check("go", 2, "")
 				// The region-only mask must preserve the original workflow task type.
 				primary := testGroup(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
@@ -909,10 +927,10 @@ func TestScheduleTakeover(t *testing.T) {
 				}
 				check("rust", 1, "eval")
 				next(startGo)
-                check("rust",1,"eval")
-                rustController()
-                check("rust",1,"eval")
-                next(rust)
+				check("rust", 1, "eval")
+				rustController()
+				check("rust", 1, "eval")
+				next(rust)
 			} else if signalMode {
 				// Restore a version with an existing controller. The Go controller
 				// runs on a separate queue and serves its production query and delete update.
@@ -1201,16 +1219,18 @@ func TestScheduleTakeover(t *testing.T) {
 		if deletedID != "" {
 			chains[deletedID] = deletedStart
 		}
-        if controllerChain!=""{chains[controllerChain]=controllerStart}
-        controllerWorkers:=map[string]int{}
-        controllerFailures:=map[string]int{}
-        cancelledTimers:=0
-        sawDemotion := false
+		if controllerChain != "" {
+			chains[controllerChain] = controllerStart
+		}
+		controllerWorkers := map[string]int{}
+		controllerFailures := map[string]int{}
+		cancelledTimers := 0
+		sawDemotion := false
 		sawDescribe := false
 		provisions, mutations := 0, 0
 		for id, start := range chains {
 			last := current(id)
-			if id == deletedID || id==controllerChain {
+			if id == deletedID || id == controllerChain {
 				last = ""
 			}
 			seen := make(map[string]bool)
@@ -1229,11 +1249,17 @@ func TestScheduleTakeover(t *testing.T) {
 						t.Fatal(err)
 					}
 					history.Events = append(history.Events, event)
-                    if id==controllerChain{
-                        if completed:=event.GetWorkflowTaskCompletedEventAttributes();completed!=nil{controllerWorkers[completed.Identity]++}
-                        if failed:=event.GetActivityTaskFailedEventAttributes();failed!=nil{controllerFailures[failed.Identity]++}
-                        if event.GetTimerCanceledEventAttributes()!=nil{cancelledTimers++}
-                    }
+					if id == controllerChain {
+						if completed := event.GetWorkflowTaskCompletedEventAttributes(); completed != nil {
+							controllerWorkers[completed.Identity]++
+						}
+						if failed := event.GetActivityTaskFailedEventAttributes(); failed != nil {
+							controllerFailures[failed.Identity]++
+						}
+						if event.GetTimerCanceledEventAttributes() != nil {
+							cancelledTimers++
+						}
+					}
 					if event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes().GetSignalName() == "demote-version" {
 						sawDemotion = true
 					}
@@ -1254,7 +1280,7 @@ func TestScheduleTakeover(t *testing.T) {
 					}
 				}
 				replayer := worker.NewWorkflowReplayer()
-                replayer.RegisterWorkflowWithOptions(evalController,workflow.RegisterOptions{Name:wci.WorkerControllerInstanceWorkflowType})
+				replayer.RegisterWorkflowWithOptions(evalController, workflow.RegisterOptions{Name: wci.WorkerControllerInstanceWorkflowType})
 				replayer.RegisterWorkflowWithOptions(evalDeployment, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentWorkflowType})
 				replayer.RegisterWorkflowWithOptions(evalDeploymentVersion, workflow.RegisterOptions{Name: workerdeployment.WorkerDeploymentVersionWorkflowType})
 				if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), history); err != nil {
@@ -1276,14 +1302,18 @@ func TestScheduleTakeover(t *testing.T) {
 				t.Fatalf("unexpected closed runs for %s: %d", id, count)
 			}
 		}
-        if provision{
-            for _,identity:=range []string{"go-controller","rust-controller"}{
-                if controllerWorkers[identity]==0 || controllerFailures[identity]!=2{t.Fatalf("controller tasks %v failures %v",controllerWorkers,controllerFailures)}
-            }
-            if cancelledTimers!=2{t.Fatalf("expected two cancelled controller timers on delete, got %d",cancelledTimers)}
-            t.Logf("controller workers %v failures %v cancelled timers %d",controllerWorkers,controllerFailures,cancelledTimers)
-        }
-        if provision && (provisions != 1 || mutations != 3) {
+		if provision {
+			for _, identity := range []string{"go-controller", "rust-controller"} {
+				if controllerWorkers[identity] == 0 || controllerFailures[identity] != 2 {
+					t.Fatalf("controller tasks %v failures %v", controllerWorkers, controllerFailures)
+				}
+			}
+			if cancelledTimers != 2 {
+				t.Fatalf("expected two cancelled controller timers on delete, got %d", cancelledTimers)
+			}
+			t.Logf("controller workers %v failures %v cancelled timers %d", controllerWorkers, controllerFailures, cancelledTimers)
+		}
+		if provision && (provisions != 1 || mutations != 3) {
 			t.Fatalf("provision activities %d mutations %d", provisions, mutations)
 		}
 		if sawDemotion != signalMode || sawDescribe != signalMode {

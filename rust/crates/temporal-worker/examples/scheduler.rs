@@ -137,8 +137,8 @@ async fn main() -> anyhow::Result<()> {
     );
     register_workflow(&mut registry, settings.clone(), specs, &Handler::noop());
 
-    let replaying=env::args().nth(1).as_deref()==Some("--replay");
-    let controller=env::var("TASK_QUEUE").as_deref()==Ok("eval-controller");
+    let replaying = env::args().nth(1).as_deref() == Some("--replay");
+    let controller = env::var("TASK_QUEUE").as_deref() == Ok("eval-controller");
     if controller || replaying {
         temporal_worker::deployment::workflow::controller::register_isolated(&mut registry);
     }
