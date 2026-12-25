@@ -34,3 +34,11 @@ Actions 51805532479 passed all four pairings at 8afda008. Jobs 160158349785
 filtered signal calls for da76f76a-32b2-425a-b9ae-2a2cec52278c occurred at
 15:22:47 and 15:22:51 UTC, with the final post-restart duplicate verified
 at 15:22:55 UTC on December 25, 2026.
+
+On the same runtime commit 8afda008fed5eabdb71d148c8dbe1e953d38f878,
+Actions 51806960207 passed all ten backfill controls (four immediate, four
+catch-up and two sender restart cases). Expanded CI 51805502613 passed.
+Job 160163838356 recorded 352 successful scenario runs across 16 service
+configurations, passed the production guard and verified eight replacement
+Workers took ownership of both batch workflows and activities. The final
+replacement changed PID 52620 to 54487.
