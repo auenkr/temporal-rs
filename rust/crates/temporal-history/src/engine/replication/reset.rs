@@ -20,6 +20,7 @@ pub(super) fn validate(
     key: &WorkflowKey,
     remote: &VersionHistory,
     first: &HistoryEvent,
+    second: Option<&HistoryEvent>,
 ) -> Result<()> {
     let last = ancestor(base);
     if uuid::Uuid::parse_str(&base.run_id).is_err()
@@ -31,26 +32,24 @@ pub(super) fn validate(
         return Err(Error::invalid_argument("invalid replicated reset ancestor"));
     }
     if first.event_id == last.event_id + 1 {
-        match first.event_type() {
-            EventType::WorkflowTaskFailed => {
-                let failed = WorkflowTaskFailedEventAttributes::of(first)?;
-                if failed.cause() != WorkflowTaskFailedCause::ResetWorkflow
-                    || failed.base_run_id != base.run_id
-                    || failed.new_run_id != key.run_id
-                    || failed.fork_event_version != last.version
-                {
-                    return Err(Error::invalid_argument(
-                        "replicated reset failure does not match fork",
-                    ));
-                }
-            }
-            // Reset before the start of a scheduled task writes a synthetic start first.
-            EventType::WorkflowTaskStarted => {}
-            _ => {
-                return Err(Error::invalid_argument(
-                    "unexpected first replicated reset event",
-                ));
-            }
+        // A reset before task start writes a synthetic start immediately before
+        // the failure. Never install a new branch for a lone start event.
+        let failure = if first.event_type() == EventType::WorkflowTaskStarted {
+            second.ok_or(Error::NotPorted("split synthetic reset start"))?
+        } else {
+            first
+        };
+        let failed = WorkflowTaskFailedEventAttributes::of(failure)?;
+        if failure.event_type() != EventType::WorkflowTaskFailed
+            || failed.cause() != WorkflowTaskFailedCause::ResetWorkflow
+            || failed.base_run_id != base.run_id
+            || failed.new_run_id != key.run_id
+            || failed.fork_event_version != last.version
+            || failed.started_event_id != failure.event_id - 1
+        {
+            return Err(Error::invalid_argument(
+                "replicated reset failure does not match fork",
+            ));
         }
     }
     Ok(())
@@ -73,15 +72,18 @@ impl WorkflowApi {
         }
         let shard = self.shard()?;
         let namespace = shard.services().namespaces.by_id(&key.namespace_id).await?;
-        let record = shard
-            .get_workflow_execution(WorkflowKeyRequest {
+        let lookup = WorkflowKeyRequest {
                 shard_id: shard.shard_id(),
                 namespace_id: key.namespace_id.clone(),
                 workflow_id: key.workflow_id.clone(),
                 run_id: base.run_id.clone(),
                 archetype_id: workflow_archetype_id(),
-            })
-            .await?;
+        };
+        let current = shard.get_current_execution(lookup.clone()).await?;
+        if current.run_id != base.run_id {
+            return Err(Error::NotPorted("replicated reset of a non-current base"));
+        }
+        let record = shard.get_workflow_execution(lookup).await?;
         let old = MutableState::from_record(
             shard.clone(),
             (self.settings)(&key.namespace_id),
@@ -137,5 +139,54 @@ impl WorkflowApi {
         };
         rebuilt.set_base_run(base);
         Ok((rebuilt, write))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_suffix_must_identify_both_runs_and_the_exact_ancestor() {
+        let key = WorkflowKey::new("ns", "workflow", uuid::Uuid::new_v4().to_string());
+        let mut base = BaseExecutionInfo {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            lowest_common_ancestor_event_id: 3,
+            lowest_common_ancestor_event_version: 1,
+        };
+        let history = version_history::new_history(Vec::new(), vec![
+            version_history::item(3, 1), version_history::item(5, 2)
+        ]);
+        let failure = HistoryEvent {
+            event_id: 4,
+            event_type: EventType::WorkflowTaskFailed as i32,
+            version: 2,
+            attributes: Some(WorkflowTaskFailedEventAttributes {
+                started_event_id: 3,
+                cause: WorkflowTaskFailedCause::ResetWorkflow as i32,
+                base_run_id: base.run_id.clone(),
+                new_run_id: key.run_id.clone(),
+                fork_event_version: 1,
+                ..Default::default()
+            }.into_attributes()),
+            ..Default::default()
+        };
+        validate(&base, &key, &history, &failure, None).unwrap();
+        let mut other = key.clone();
+        other.run_id = uuid::Uuid::new_v4().to_string();
+        assert!(validate(&base, &other, &history, &failure, None).is_err());
+        base.lowest_common_ancestor_event_version = 2;
+        assert!(validate(&base, &key, &history, &failure, None).is_err());
+        base.lowest_common_ancestor_event_version = 1;
+        base.lowest_common_ancestor_event_id = 2;
+        let start = HistoryEvent {
+            event_id: 3,
+            event_type: EventType::WorkflowTaskStarted as i32,
+            ..Default::default()
+        };
+        assert!(validate(&base, &key, &history, &start, None).is_err());
+        validate(&base, &key, &history, &start, Some(&failure)).unwrap();
+        base.run_id.clone_from(&key.run_id);
+        assert!(validate(&base, &key, &history, &start, Some(&failure)).is_err());
     }
 }
