@@ -319,3 +319,77 @@ orphans and retained all other rows in both tables. Each replacement
 finished on attempt two after about 311 seconds. Both SDK replayers
 accepted all six histories. No pinned Go or production registration
 changes were made. Experimental retention deletion remains off.
+
+## Guarded History server registration
+
+Branch `wip/m4-history-server` preserves `7991c044`. Tested revision
+`2abddcc0d568c28b12bdd172a545a8177000bfc7` adds a dedicated History
+queue to the isolated global Worker. M3 confirmed the registration scope.
+The production system namespace remains excluded. Server startup needs
+the worker-batch feature, TEMPORAL_WORKER_GLOBAL_EVAL_NAMESPACE naming
+an evals- namespace, TEMPORAL_WORKER_HISTORY_SCANNER_EVAL=1 and
+worker.historyScannerEnabled. Ordinary startup has no History scanner.
+
+With the opt-in, the server requires the loopback PostgreSQL or MySQL
+cluster database temporal_scanner_eval, a positive scanner QPS and
+worker.historyScannerVerifyRetention=false. It constructs a separate
+SQL execution store for temporal_history_inventory_eval. The activity
+calls the cluster's History client. No Admin deletion path is registered.
+Use evals/config/history-scanner.yaml only for the disposable tests.
+The task queue scanner opt-in is independent. Both startup loops are
+cancelled and joined before the global queue workers drain.
+
+History uses its own Go workflow ID, type, task queue and 12-hour cron
+with zero workflow run timeout. A separate one-shot workflow exercises
+the same registry immediately without waiting for a scheduled tick.
+The tests verify the automatic cron's identity and start attributes and
+that its run ID survives shutdown. They do not wait for a 12-hour tick.
+
+The scanner samples worker.scannerPersistenceMaxQPS at activity start.
+DynamicRateLimiter::outgoing supplies the same one-second burst as Go.
+One token is spent per branch before age or metadata filtering. Waiting
+is cancellable. Inspection remains serial. This bound is per attempt,
+not a cluster-wide limit, and counts branches rather than SQL statements.
+
+Actions 51781346304 passed all seven focused jobs on this revision.
+Select history_server_only=true to repeat. With the default opt-in
+absent, an active global worker had no scanner cron and zero workflow
+and activity poller identities. With opt-in, DescribeTaskQueue showed
+one PID-bound identity for each kind before and after the scan, and no
+owners in temporal-system. This checks one process and queue topology,
+not multi-host leader election.
+
+| Store | Disabled job | Startup job | SIGTERM handoff job |
+| --- | --- | --- | --- |
+| PostgreSQL | 160081308342 | 160081308074 | 160081308371 |
+| MySQL | 160081308396 | 160081308376 | 160081308361 |
+
+At 20 QPS, 107 rows require 87 additional tokens after the initial burst,
+or 4.35 seconds. Rust took 4.36–4.37 seconds. In separate handoffs,
+SIGTERM interrupted an active Rust scan in 16–22 ms. The pinned Go
+workflow and activity worker took over after shutdown. Attempt two took
+4.36 seconds of activity time after the retry delay. Both paths returned
+four successes, two errors, 101 skips and two pages, retained the exact
+105 expected tree and node rows and passed both history replayers.
+
+Full scanner 51784587388 (33 jobs), Worker compatibility 51782274562
+and CI 51781033607 passed on `2abddcc0`. Use the hardened descendant
+`9f7a26a3500228cf92aa16bc41e3165ccbe853ed` for integration. M3 owns
+the separate task queue scanner guard. History allows only the narrower
+temporal_scanner_eval cluster database, TCP on exactly 127.0.0.1 and
+a nonzero port, with no connection attributes. The PostgreSQL connector
+trims keys and applies host and port attributes after parsing connectAddr.
+Rejecting all overrides before opening the inventory avoids bypassing
+the loopback check. The configured inventory name cannot be supplied
+by environment or by a scanner workflow.
+
+Focused 51791676420 passed all seven jobs on the hardened revision.
+Unit job 160114256181 verified rejection of target overrides, Unix
+sockets, alternate addresses, zero port and the normal temporal database.
+Both SQL clusters repeated the disabled, startup and shutdown checks.
+Rust scanned in 4.36–4.37 seconds, SIGTERM took 19–22 ms and the Go
+replacement scanned in 4.36 seconds. The full 33-job run and Worker
+compatibility predate only the guard changes and offline guard test.
+
+CI 51787513615 passed on the hardened revision, including the Go baseline
+and service swap comparisons in job 160109461036.
