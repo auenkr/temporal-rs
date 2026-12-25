@@ -36,6 +36,11 @@ type gapRelay struct {
 	replayed          atomic.Bool
 	release           chan struct{}
 	committed         chan struct{}
+	disconnect        chan struct{}
+	heldAck           atomic.Int64
+	streams           atomic.Int32
+	originalStream    atomic.Int32
+	markerStream      atomic.Int32
 	attempt           atomic.Int32
 	firstID           atomic.Int64
 	mixedLast         atomic.Int64
@@ -129,6 +134,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	if err != nil {
 		return err
 	}
+	var stream int32
+	if r.disconnect != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
+		stream = r.streams.Add(1)
+		fmt.Printf("commit stream opened %d\n", stream)
+	}
 	go func() {
 		defer cancel()
 		for {
@@ -139,6 +149,15 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			if r.release != nil && strings.Join(md.Get("temporal-server-shard-id"), "") == "1" {
 				state := req.GetSyncReplicationState()
 				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
+					if r.disconnect != nil {
+						r.heldAck.Store(state.GetInclusiveLowWatermark())
+						fmt.Printf("blocked ack stream=%d exclusive=%d first=%d\n", stream, r.heldAck.Load(), id)
+						select {
+						case <-ctx.Done():
+						case <-r.disconnect:
+						}
+						return
+					}
 					if r.attempt.Load() < 3 {
 						r.unsafeAck.Store(true)
 					}
@@ -177,6 +196,13 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
 				if os.Getenv("FORMER_PREFIX") != "" {
 					if strings.HasPrefix(a.GetWorkflowId(), "marker-") {
+						if r.disconnect != nil && r.gate.Load() {
+							if stream == r.originalStream.Load() {
+								<-ctx.Done()
+								return ctx.Err()
+							}
+							r.markerStream.Store(stream)
+						}
 						r.resetID.Store(task.SourceTaskId)
 					}
 					if !r.gate.Load() {
@@ -201,7 +227,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if task.SourceTaskId == r.firstID.Load() {
 						n := r.attempt.Add(1)
 						fmt.Printf("mixed stream delivery=%d id=%d\n", n, task.SourceTaskId)
-						if n == 1 {
+						if n == 1 && r.disconnect != nil {
+							r.originalStream.Store(stream)
+						} else if n == 1 {
 							return status.Error(codes.Unavailable, "disconnect before delayed signals")
 						}
 					}

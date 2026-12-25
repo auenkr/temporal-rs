@@ -185,7 +185,7 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 		return fmt.Errorf("unknown RESTORE_RUST_PEERS: %q", mode)
 	}
 	// Keep Matching and Worker alive across both directions of the active History swap.
-	isolateHistory := offset == 0 && os.Getenv("ACTIVE_REAPPLY_RESTART") == "true"
+	isolateHistory := offset == 0 && (os.Getenv("ACTIVE_REAPPLY_RESTART") == "true" || os.Getenv("STREAM_COMMIT") != "")
 	goServices := []string{"worker"}
 	for _, service := range []string{"matching", "history"} {
 		if isolateHistory && service == "history" && mode == "go" {
@@ -281,6 +281,10 @@ func globalRestore() (err error) {
 	}
 	if os.Getenv("GAP_ORDER") != "" {
 		standby.reverse = &gapRelay{source: standby.conn, release: make(chan struct{})}
+		if os.Getenv("STREAM_COMMIT") != "" {
+			standby.reverse.disconnect = make(chan struct{})
+			standby.reverse.blockAck.Store(true)
+		}
 		if os.Getenv("GAP_ORDER") == "restart" {
 			standby.reverse.committed = make(chan struct{}, 1)
 			standby.reverse.blockAck.Store(true)

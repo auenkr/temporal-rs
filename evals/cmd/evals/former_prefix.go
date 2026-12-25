@@ -186,6 +186,42 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		return fmt.Errorf("unsafe pre-release cursor")
 	}
 	close(r.release)
+	if r.disconnect != nil {
+		if err := awaitRestore(ctx, "committed before disconnect", func(ctx context.Context) error {
+			if err := exact(ctx, first, count); err != nil {
+				return err
+			}
+			n, err := cursor(ctx)
+			fmt.Printf("commit proof stream=%d first=%d last=%d withheld=%d persisted=%d wire=%d\n", r.originalStream.Load(), r.firstID.Load(), r.mixedLast.Load(), r.heldAck.Load(), n, r.cursor.Load())
+			if err != nil || n < 0 || n > r.firstID.Load() || r.cursor.Load() > r.firstID.Load() || r.heldAck.Load() <= r.firstID.Load() || r.attempt.Load() != 1 || r.resetID.Load() != markerStart {
+				return fmt.Errorf("missing commit window: %v", err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		cold := os.Getenv("STREAM_COMMIT") == "cold"
+		if cold {
+			if err := stopRestoreServer(a.peers[0]); err != nil {
+				return err
+			}
+			a.peers[0] = nil
+		}
+		close(r.disconnect)
+		r.blockAck.Store(false)
+		if cold {
+			binary := os.Getenv("GO_SERVER")
+			if mode := os.Getenv("RESTORE_RUST_PEERS"); mode == "sender" || mode == "sender-rust" {
+				binary = os.Getenv("RUST_SERVER")
+			}
+			restarted, err := a.launch(ctx, binary, "receiver-after-commit", "history")
+			if err != nil {
+				return err
+			}
+			a.peers[0] = restarted
+			fmt.Printf("receiver restarted pid=%d\n", restarted.Process.Pid)
+		}
+	}
 	return awaitRestore(ctx, "both histories and marker checkpoint", func(ctx context.Context) error {
 		n, err := cursor(ctx)
 		if err != nil {
@@ -198,6 +234,9 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 		}
 		if y != nil {
 			return y
+		}
+		if r.disconnect != nil && r.markerStream.Load() <= r.originalStream.Load() {
+			return fmt.Errorf("marker did not cross a replacement stream")
 		}
 		if mode == "stream" && (r.attempt.Load() < 2 || r.unsafeAck.Load() || r.mixedLast.Load() <= r.firstID.Load() || r.resetID.Load() <= r.mixedLast.Load()) {
 			return fmt.Errorf("missing ordered retry attempts=%d last=%d unsafe=%t", r.attempt.Load(), r.mixedLast.Load(), r.unsafeAck.Load())
