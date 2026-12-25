@@ -464,13 +464,29 @@ impl WorkflowApi {
             lease.release()?;
             return Ok(Vec::new());
         }
-        let mut actions = close_children(state, &self.dynamic)?;
         let info = state.execution_info();
-        if !state.has_parent() || !info.new_execution_run_id.is_empty() {
+        let notify = state.has_parent() && info.new_execution_run_id.is_empty();
+        if !notify && state.pending().children().items().is_empty() {
+            lease.release()?;
+            return Ok(Vec::new());
+        }
+        let event = loader(shard.as_ref()).completion_event(state).await?;
+        // A later reset can race a normal close. Only a resetter termination is exempt.
+        let reset = matches!(event.attributes.as_ref(), Some(Attributes::WorkflowExecutionTerminatedEventAttributes(a)) if a.identity=="history-resetter");
+        let mut actions = if reset
+            && !info.reset_run_id.is_empty()
+            && temporal_dynamicconfig::keys::ALLOW_RESET_WITH_PENDING_CHILDREN
+                .get(&self.dynamic)
+                .value(state.namespace().name())
+        {
+            Vec::new()
+        } else {
+            close_children(state, &self.dynamic)?
+        };
+        if !notify || reset {
             lease.release()?;
             return Ok(actions);
         }
-        let event = loader(shard.as_ref()).completion_event(state).await?;
         let request = api::RecordChildExecutionCompletedRequest {
             namespace_id: info.parent_namespace_id.clone(),
             parent_execution: Some(WorkflowExecution {
@@ -488,7 +504,7 @@ impl WorkflowApi {
             completion_event: Some((*event).clone()),
         };
         lease.release()?;
-        actions.push(CloseTransfer::Notify(Box::new(request)));
+        actions.insert(0, CloseTransfer::Notify(Box::new(request)));
         Ok(actions)
     }
 

@@ -98,6 +98,10 @@ jobs:
           go test -mod=mod -overlay "$RUNNER_TEMP/parent-close.json" -v -count=1 -run '^TestParentCloseHandoff$' ./cmd/evals | tee "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/go-to-rust' "$RUNNER_TEMP/parent-close.log"
           grep -F -- '--- PASS: TestParentCloseHandoff/rust-to-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-rust' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/threshold-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-go' "$RUNNER_TEMP/parent-close.log"
+          grep -F -- '--- PASS: TestParentCloseHandoff/remote-rust' "$RUNNER_TEMP/parent-close.log"
       - name: Purge and merge dead letter queues with Go and Rust workers that replace each other
         working-directory: evals
         env:

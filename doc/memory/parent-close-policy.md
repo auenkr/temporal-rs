@@ -38,9 +38,45 @@ The Rust example accepts only an eval namespace and isolated queue. Its Frontend
 polling is internal worker transport and its History calls are private server RPCs.
 The Go SDK supplies the application and controller. No Rust application client or
 endpoint changed. Production global polling and shared queue eligibility remain
-guarded. History threshold routing, global worker startup, and forwarding requests
-to a different active cluster on NamespaceNotActive remain open. The local activity
-currently returns that error for retry.
+guarded. Global startup is integrated separately by the Worker owner.
 
 The [Worker compatibility handoff step](https://github.com/auenkr/temporal-rs/actions/runs/51706688895)
 passed both directions on `3c530677` with two scheduled and completed activities per run.
+
+## History dispatch and remote delivery
+
+The active transfer queue uses `system.enableParentClosePolicyWorker` and the parent
+namespace's `history.parentClosePolicyThreshold`. The default is ten pending children,
+including children with abandon policy. Filter abandon only after that decision and
+avoid empty batches. Below the threshold History applies the actions directly. At
+the threshold History releases the lease, resolves legacy missing namespace IDs,
+skips deleted namespaces and sends one batch to the system queue. A resetter
+termination with a reset run ID and pending-child reset enabled must keep the children
+for reconnection. A normal close that races a later reset still processes its children.
+
+The server supplies `Forwarding::new` with the current cluster, dynamic config and
+a remote Frontend resolver. Register with `register_activity_with_forwarding` to group
+NamespaceNotActive details by active cluster. The original registration entry point
+still returns the error when no resolver was provided. Each destination gets one
+SignalWithStart RPC with the original parent, the affected children, a fresh request
+ID and a 400 ms deadline. The workflow slot is chosen from
+`history.numParentClosePolicySystemWorkflows`. The local call includes the nil
+argument passed by the Go SDK. Remote delivery omits input and sets the sending
+cluster's worker service identity. Resolution and delivery errors fail the activity
+so its retry policy applies.
+
+The threshold comparison swaps the History process after all children start and
+checks child event identities. Nine and ten children each include one terminate
+and one cancel. The rest are abandoned and must still accept a completion signal.
+The remote comparison drives real processor activities against loopback gRPC
+fixtures for inactive History and a remote Frontend. It checks grouped payloads,
+request IDs, caller identity, deadlines and the activity attempt after an outage
+and a timeout. This exercises the forwarding protocol without running two
+replicated clusters.
+
+[Worker compatibility](https://github.com/auenkr/temporal-rs/actions/runs/51713700903)
+and [CI including the eight-way matrix](https://github.com/auenkr/temporal-rs/actions/runs/51713340986)
+passed on `13dfa91f`. Both History implementations used `history-service` at nine
+children and `temporal-sys-parent-close-policy-workflow` at ten. Both processors
+forwarded terminate and cancel together, omitted abandon and completed on attempt
+three after Unavailable and deadline expiry. Both live Worker handoffs passed.

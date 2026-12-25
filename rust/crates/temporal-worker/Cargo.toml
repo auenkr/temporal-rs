@@ -42,6 +42,7 @@ tracing.workspace = true
 tonic.workspace = true
 
 [dev-dependencies]
+temporal-client = { path = "../temporal-client" }
 flate2 = "1"
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-rpc = { path = "../temporal-rpc" }
