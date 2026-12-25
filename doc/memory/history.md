@@ -1503,3 +1503,26 @@ Jobs 160030538425 and 160044824682 on 03cf5404 stopped at the absent
 checkpoint before actually restarting History. Do not count those as
 evidence of losing a committed event or change the sender fallback to make
 the test pass.
+
+### Sender restart after ownership returns to the original cluster
+
+On dff52b15 the reverse task committed and replayed, but the newly
+restarted receiver was also the forward sender. Job 160044846036 then
+blocked shard 1 on the next namespace. Its persisted reader could lag far
+enough to resend the original version 1 after A → B → A at version 11.
+
+On 686ea592, job 160065077147 in Actions 51776280867 observed real forward
+redelivery of 1048581, 1048588, 1048596, 1048600 and 1048605 after restart.
+The forward relay separately replayed 1048581 before reset task 2097180.
+The altered event was rejected. Reverse task 1048596 on the other cluster
+failed with wrong-owner version 11 and future version 12, committed at
+version 2 and replayed after receiver restart. Both histories remained
+exact at 3 and 7 events. Task IDs are scoped to the source shard.
+
+The earlier epoch of a peer that owns the namespace again can only be
+acknowledged as a duplicate. Require membership, version ownership, recorded
+failover version, matching branch prefix, matching base metadata, exact
+stored events and any bundled successor's linked start history. Never create
+a run, advance history or move current on this path. Missing or mismatched
+evidence leaves the task pending. This differs from a delayed peer close
+when local ownership has resumed, which may append to a proven prefix.
