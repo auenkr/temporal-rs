@@ -1,4 +1,4 @@
-//! Drive the same five scenarios as the Go control through the official SDK.
+//! Drive the same six scenarios as the Go control through the official SDK.
 //! The harness starts the poller only after namespace registration succeeds.
 use super::{Complete, Wait, WithActivity};
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,7 @@ use std::{
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, Url, WorkflowGetResultOptions,
     WorkflowQueryOptions, WorkflowSignalOptions, WorkflowStartOptions,
+    errors::WorkflowGetResultError,
 };
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution, enums::v1::EventType, history::v1::history_event::Attributes,
@@ -126,6 +127,7 @@ pub(super) async fn run(endpoint: Url, namespace: String) -> Result<()> {
         "signal",
         "query",
         "visibility_list",
+        "execution_timeout",
     ] {
         for _ in 0..iterations {
             let start = Instant::now();
@@ -225,6 +227,18 @@ impl Driver {
                         .await?
                         == format!("completed:{input}"),
                     "completion mismatch"
+                );
+                self.history(&id, handle.run_id(), name).await?;
+            }
+            "execution_timeout" => {
+                let start = WorkflowStartOptions::new(self.queue.clone(), id.clone())
+                    .execution_timeout(Duration::from_secs(3))
+                    .build();
+                let handle = self.client.start_workflow(Wait::run, (), start).await?;
+                let result = handle.get_result(WorkflowGetResultOptions::default()).await;
+                ensure!(
+                    matches!(result, Err(WorkflowGetResultError::TimedOut)),
+                    "expected execution timeout, got {result:?}"
                 );
                 self.history(&id, handle.run_id(), name).await?;
             }
@@ -466,22 +480,27 @@ impl Driver {
                 _ => {}
             }
         }
+        let terminal = if name == "execution_timeout" {
+            WorkflowExecutionTimedOut
+        } else {
+            WorkflowExecutionCompleted
+        };
         ensure!(
             client_starts == 1
                 && self.evidence.workflows > before
-                && types.last() == Some(&WorkflowExecutionCompleted),
+                && types.last() == Some(&terminal),
             "missing start, poller or completion for {id}"
         );
         let count = |kind: EventType| types.iter().filter(|&&t| t == kind).count();
         match name {
-            "workflow_complete" => ensure!(
+            "workflow_complete" | "execution_timeout" => ensure!(
                 types
                     == [
                         WorkflowExecutionStarted,
                         WorkflowTaskScheduled,
                         WorkflowTaskStarted,
                         WorkflowTaskCompleted,
-                        WorkflowExecutionCompleted
+                        terminal
                     ],
                 "wrong completion history {types:?}"
             ),
