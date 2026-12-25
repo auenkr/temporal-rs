@@ -223,7 +223,15 @@ impl WorkflowApi {
         if former && ns.active_cluster_name() == source {
             // After A -> B -> A, restarting A may replay A's first epoch
             // from its persisted cursor. This path must never write history.
-            return backfill::verify_replay(shard.as_ref(), &key, &history, &batches, &successor, task.base_execution_info.as_ref()).await;
+            return backfill::verify_replay(
+                shard.as_ref(),
+                &key,
+                &history,
+                &batches,
+                &successor,
+                task.base_execution_info.as_ref(),
+            )
+            .await;
         }
         if former && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
             return Err(Error::NotPorted("former-owner reset or continuation"));

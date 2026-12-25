@@ -30,8 +30,8 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
-	early atomic.Pointer[replicationspb.ReplicationTask]
-	replayed atomic.Bool
+	early             atomic.Pointer[replicationspb.ReplicationTask]
+	replayed          atomic.Bool
 	release           chan struct{}
 	committed         chan struct{}
 	attempt           atomic.Int32
@@ -181,17 +181,19 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			}
 		} else if batch != nil {
 			if os.Getenv("GAP_ORDER") == "restart" {
-				for _,task:=range batch.ReplicationTasks {
-					a:=task.GetHistoryTaskAttributes()
-					if strings.HasPrefix(a.GetWorkflowId(),"gap-") {
-						r.early.CompareAndSwap(nil,proto.Clone(task).(*replicationspb.ReplicationTask))
-						fmt.Printf("forward retry delivery id=%d run=%s versions=%v\n",task.SourceTaskId,a.RunId,a.VersionHistoryItems)
+				for _, task := range batch.ReplicationTasks {
+					a := task.GetHistoryTaskAttributes()
+					if strings.HasPrefix(a.GetWorkflowId(), "gap-") {
+						r.early.CompareAndSwap(nil, proto.Clone(task).(*replicationspb.ReplicationTask))
+						fmt.Printf("forward retry delivery id=%d run=%s versions=%v\n", task.SourceTaskId, a.RunId, a.VersionHistoryItems)
 					}
-					if strings.HasPrefix(a.GetWorkflowId(),"reset-gap-") && a.GetBaseExecutionInfo()!=nil && !r.replayed.Load(){
-						early:=r.early.Load()
-						if early==nil || early.SourceTaskId>=batch.ExclusiveHighWatermark {return fmt.Errorf("missing old forward task")}
-						batch.ReplicationTasks=append([]*replicationspb.ReplicationTask{proto.Clone(early).(*replicationspb.ReplicationTask)},batch.ReplicationTasks...)
-						fmt.Printf("replaying forward epoch 1 id=%d before reset id=%d\n",early.SourceTaskId,task.SourceTaskId)
+					if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") && a.GetBaseExecutionInfo() != nil && !r.replayed.Load() {
+						early := r.early.Load()
+						if early == nil || early.SourceTaskId >= batch.ExclusiveHighWatermark {
+							return fmt.Errorf("missing old forward task")
+						}
+						batch.ReplicationTasks = append([]*replicationspb.ReplicationTask{proto.Clone(early).(*replicationspb.ReplicationTask)}, batch.ReplicationTasks...)
+						fmt.Printf("replaying forward epoch 1 id=%d before reset id=%d\n", early.SourceTaskId, task.SourceTaskId)
 						r.replayed.Store(true)
 						break
 					}
