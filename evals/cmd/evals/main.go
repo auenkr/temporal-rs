@@ -128,14 +128,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	namespace := "evals-" + uuid.NewString()
 	application := os.Getenv("EVALS_SCENARIO") == "application_worker"
-	if application {
+	applicationCandidate := application && os.Getenv("APPLICATION_IMPL") != ""
+	if applicationCandidate {
 		for _, service := range cluster.Services {
 			if impl[service] != impl["worker"] {
 				return errors.New("application comparison requires uniform service implementations")
 			}
 		}
 	}
-	if isolated || (application && impl["worker"] == cluster.Rust) {
+	if isolated || (applicationCandidate && impl["worker"] == cluster.Rust) {
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
