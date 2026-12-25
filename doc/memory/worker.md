@@ -431,3 +431,7 @@ Global registration job 159862495293 passed TestGlobalWorkerCLI with one rust-gl
 ### Global startup after Worker recovery
 
 Combined 2a69673e, bbb8cd8d and M4 40d355f4, including M7 fba0ed64. Keep all six parent-close comparisons and the DLQ handoffs. DescribeTaskQueue must show one Rust identity on both task types for parent-close and default-worker-tq and only the activity type on the dedicated DLQ queue. No system namespace polling. Matching coalesces pollers by identity, so the manager test separately checks repeated same-owner notifications do not start another runtime before ownership loss and drain.
+
+[Global registration job 159907615067](https://github.com/auenkr/temporal-rs/actions/runs/51723922531/job/159907615067) on b3c89988 used one Rust PID 18435 for both jobs. Workflow/activity owner counts were 1/1 on parent-close and default, 0/1 on DLQ activity. The system namespace had none. CI 51723922534, Worker components 51723922531, client interop 51723922597 and formatting 51723922580 all passed. This is dedicated namespace evidence only.
+
+[Drainage probe job 159902472710](https://github.com/auenkr/temporal-rs/actions/runs/51723679601/job/159902472710) on 7c9cc831 showed the signal-mode parent LastChangedTime and LastCheckedTime initially both 1798174247.255279335, then 1798174247.265749890 and 1798174251.287636775 before either rejected delete. The parent can change independently of the delete. The original failing snapshot did not include its changed fields. Retain exact equality after both workflows see the first refreshed summary.
