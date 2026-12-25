@@ -64,3 +64,7 @@ required-features = ["sdk"]
 [[example]]
 name = "official_sdk"
 required-features = ["sdk"]
+
+[[example]]
+name = "parent_close"
+required-features = ["sdk"]

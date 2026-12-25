@@ -6,6 +6,7 @@ pub mod batcher;
 pub mod components;
 pub mod deployment;
 pub mod dummy;
+pub mod parent_close;
 pub mod per_namespace;
 #[cfg(feature = "sdk")]
 pub mod reservation;
