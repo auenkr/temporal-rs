@@ -1,4 +1,5 @@
 //! Disposable, process-local branch inventory. Never opens a persistence store.
+use std::{collections::BTreeSet,sync::Mutex};
 use chrono::Utc;
 use prost::Message;
 use temporal_common::{error::ServiceError, timestamp::to_proto_timestamp};
@@ -8,7 +9,23 @@ use temporal_persistence::manager::history::{
 use temporal_proto::temporal::server::api::persistence::v1::HistoryBranch;
 use temporal_worker::scanner::history::Branches;
 
-pub struct Inventory(pub Vec<Vec<String>>);
+pub struct Inventory {
+    pages: Vec<Vec<String>>,
+    remaining: Mutex<BTreeSet<String>>,
+}
+
+impl Inventory {
+    pub fn new(pages: Vec<Vec<String>>) -> Self {
+        let remaining=Mutex::new(pages.iter().flatten().cloned().collect());
+        Self{pages,remaining}
+    }
+
+    pub fn report(&self) {
+        for id in self.remaining.lock().unwrap().iter(){
+            println!("retained {id}");
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl Branches for Inventory {
@@ -23,7 +40,7 @@ impl Branches for Inventory {
             [0xff, 1] => 1,
             _ => panic!("invalid page token"),
         };
-        let branches = self.0[index]
+        let branches = self.pages[index]
             .iter()
             .map(|id| HistoryBranchDetail {
                 branch_info: Some(HistoryBranch {
@@ -58,7 +75,7 @@ impl Branches for Inventory {
             "live" | "closed" => Ok(()),
             "namespace" => Err(ServiceError::namespace_not_found("ns")),
             "transient" => Err(ServiceError::namespace_unavailable("ns")),
-            "orphan:with:colon" | "blocked" => Err(ServiceError::not_found("gone")),
+            id if id.starts_with("orphan:") || id=="blocked" => Err(ServiceError::not_found("gone")),
             _ => panic!("unexpected lookup {workflow}"),
         }
     }
@@ -70,6 +87,7 @@ impl Branches for Inventory {
         if branch.branch_id == "blocked" {
             return Err(ServiceError::unknown("blocked"));
         }
+        assert!(self.remaining.lock().unwrap().remove(&branch.branch_id));
         Ok(())
     }
 }

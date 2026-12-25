@@ -144,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let metrics = Arc::new(Capture::default());
+    let mut inventory = None;
     if history_worker {
         ensure!(
             env::var("DBNAME")? == "temporal_scanner_eval"
@@ -152,14 +153,14 @@ async fn main() -> anyhow::Result<()> {
             "isolated fixture required"
         );
         if mode.as_deref() == Some("--history-activity") {
-            let inventory =
-                branches::Inventory(serde_json::from_str(&env::var("HISTORY_FIXTURE")?)?);
+            let fixture = Arc::new(branches::Inventory::new(serde_json::from_str(&env::var("HISTORY_FIXTURE")?)?));
             branch_scan::register_activities(
                 &mut registry,
-                Arc::new(inventory),
+                fixture.clone(),
                 4.try_into()?,
                 std::time::Duration::from_secs(48 * 3600),
             );
+            inventory=Some(fixture);
         }
     } else {
         register_activities(&mut registry, tasks().await?, metrics.handler());
@@ -179,5 +180,6 @@ async fn main() -> anyhow::Result<()> {
         config.task_queue = branch_scan::TASK_QUEUE.into();
     }
     worker::run(frontend, config, Arc::new(registry), stop).await?;
+    if let Some(fixture)=inventory {fixture.report();}
     Ok(())
 }

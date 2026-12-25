@@ -33,6 +33,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+    "go.temporal.io/sdk/activity"
+    scannerhistory "go.temporal.io/server/service/worker/scanner/history"
 	"go.temporal.io/sdk/worker"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/config"
@@ -439,7 +441,10 @@ func TestTaskQueueScanner(t *testing.T) {
 			for _, side := range sides {
 				t.Run(side, func(t *testing.T) {
 					cli, ns := setup(t)
-					fixture := &branchInventory{pages: [][]string{{"live", "orphan:with:colon", "young", "invalid"}, {"closed", "namespace", "transient", "blocked"}}}
+					extra:="orphan:other"
+                    for common.WorkflowIDToHistoryShard("ns",extra,4)==common.WorkflowIDToHistoryShard("ns","namespace",4) {extra+="x"}
+                    fixture := &branchInventory{remaining:map[string]bool{},pages: [][]string{{"live", "orphan:with:colon", "young", "invalid"}, {"closed", "namespace", "transient", "blocked",extra}}}
+                    for _,page:=range fixture.pages {for _,id:=range page {fixture.remaining[id]=true}}
 					activityGo := side == cluster.Go
 					w := scanner.HistoryWorkerForEval(cli, fixture, &branchLookup{}, activityGo)
 					must(t, w.Start())
@@ -467,17 +472,25 @@ func TestTaskQueueScanner(t *testing.T) {
 					if !owners[cluster.Go] || !owners[cluster.Rust] {
 						t.Fatalf("missing handoff %v", owners)
 					}
-					deletes := fixture.deletes
+					fixture.mu.Lock()
+                    deletes := fixture.deletes
+                    var kept []string
+                    if activityGo {for id:=range fixture.remaining {kept=append(kept,id)}}
+                    fixture.mu.Unlock()
 					if !activityGo {
 						for _, line := range strings.Split(output.String(), "\n") {
-							if strings.HasPrefix(line, "delete ") {
+							if id,ok:=strings.CutPrefix(line,"retained ");ok {kept=append(kept,id)}
+                            if strings.HasPrefix(line, "delete ") {
 								deletes = append(deletes, line)
 							}
 						}
 					}
-					sort.Strings(deletes)
+					sort.Strings(kept)
+                    if !reflect.DeepEqual(kept,[]string{"blocked","closed","invalid","live","transient","young"}) {t.Fatalf("unexpected survivors %v",kept)}
+                    t.Logf("retained %v",kept)
+                    sort.Strings(deletes)
 					var want []string
-					for _, id := range []string{"orphan:with:colon", "namespace", "blocked"} {
+					for _, id := range []string{"orphan:with:colon", "namespace", "blocked",extra} {
 						want = append(want, fmt.Sprintf("delete %d %s", common.WorkflowIDToHistoryShard("ns", id, 4), id))
 					}
 					sort.Strings(want)
@@ -497,7 +510,7 @@ func TestTaskQueueScanner(t *testing.T) {
 								NextPageToken                                    []byte
 							}
 							must(t, json.Unmarshal(a.Result.Payloads[0].Data, &counts))
-							if counts.SuccessCount != 4 || counts.ErrorCount != 3 || counts.SkipCount != 1 || counts.CurrentPage != 2 || len(counts.NextPageToken) != 0 {
+							if counts.SuccessCount != 5 || counts.ErrorCount != 3 || counts.SkipCount != 1 || counts.CurrentPage != 2 || len(counts.NextPageToken) != 0 {
 								t.Fatalf("unexpected progress %+v", counts)
 							}
 							t.Logf("%s progress %+v delete attempts %v", side, counts, deletes)
@@ -506,9 +519,59 @@ func TestTaskQueueScanner(t *testing.T) {
 					outcomes[side] = events
 				})
 			}
-			same(t, outcomes)
-		})
-		return
+            same(t,outcomes)
+            t.Run("resume",func(t *testing.T){
+                cli,ns:=setup(t)
+                workflow:=scanner.HistoryWorkerForEval(cli,nil,nil,false)
+                must(t,workflow.Start())
+                defer workflow.Stop()
+                const queue="temporal-sys-history-scanner-taskqueue-0"
+                first:=worker.New(cli,queue,worker.Options{Identity:"go-checkpoint",DisableWorkflowWorker:true})
+                first.RegisterActivityWithOptions(func(ctx context.Context)error{
+                    activity.RecordHeartbeat(ctx,scannerhistory.ScavengerHeartbeatDetails{SuccessCount:1,CurrentPage:1,NextPageToken:[]byte{255,1}})
+                    return errors.New("fixture handoff")
+                },activity.RegisterOptions{Name:"temporal-sys-history-scanner-scvg-activity"})
+                must(t,first.Start())
+                var stopFirst sync.Once
+                defer stopFirst.Do(first.Stop)
+                run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:"temporal-sys-history-scanner",TaskQueue:queue},"temporal-sys-history-scanner-workflow")
+                must(t,err)
+                eventually(t,"persisted Go checkpoint",30*time.Second,func()bool{
+                    state,err:=cli.DescribeWorkflowExecution(ctx,run.GetID(),run.GetRunID())
+                    must(t,err)
+                    for _,a:=range state.PendingActivities {
+                        if a.Attempt==2 && a.HeartbeatDetails!=nil {return true}
+                    }
+                    return false
+                })
+                stopFirst.Do(first.Stop)
+                cmd:=rustCommand(ns,"--history-activity")
+                cmd.Env=append(cmd.Env,`HISTORY_FIXTURE=[["live"],["orphan:with:colon","closed"]]`)
+                var output bytes.Buffer
+                cmd.Stdout=&output
+                must(t,cmd.Start())
+                defer cmd.Process.Kill()
+                bounded,stop:=context.WithTimeout(ctx,60*time.Second)
+                defer stop()
+                must(t,run.Get(bounded,nil))
+                must(t,cmd.Process.Signal(os.Interrupt))
+                must(t,cmd.Wait())
+                events,owners:=history(t,cli,ns)
+                if !owners[cluster.Rust] || !strings.Contains(strings.Join(events,"\n"),"ActivityTaskStarted attempt 2") {t.Fatalf("no Rust retry %v",events)}
+                it:=cli.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+                var counts scannerhistory.ScavengerHeartbeatDetails
+                for it.HasNext(){
+                    event,err:=it.Next()
+                    must(t,err)
+                    if a:=event.GetActivityTaskCompletedEventAttributes();a!=nil {
+                        must(t,json.Unmarshal(a.Result.Payloads[0].Data,&counts))
+                    }
+                }
+                if counts.CurrentPage!=2 || counts.SuccessCount!=3 || counts.ErrorCount!=0 || counts.SkipCount!=0 || len(counts.NextPageToken)!=0 || !strings.Contains(output.String(),"retained live") || !strings.Contains(output.String(),"retained closed") || strings.Contains(output.String(),"retained orphan:") {t.Fatalf("bad resume %+v %s",counts,output.String())}
+                t.Logf("Rust resumed Go checkpoint %+v %s",counts,output.String())
+            })
+        })
+        return
 	}
 
 	t.Run("scan", func(t *testing.T) {
@@ -819,7 +882,8 @@ func orEmpty(p *commonpb.Payloads) *commonpb.Payloads {
 // Only these three methods are reachable. Neither worker can open a real history store.
 type branchInventory struct {
 	persistence.ExecutionManager
-	pages   [][]string
+	remaining map[string]bool
+    pages   [][]string
 	mu      sync.Mutex
 	deletes []string
 }
@@ -866,10 +930,11 @@ func (b *branchLookup) DescribeMutableState(_ context.Context, r *historyservice
 		return nil, serviceerror.NewNamespaceNotFound("ns")
 	case "transient":
 		return nil, serviceerror.NewUnavailable("transient")
-	case "orphan:with:colon", "blocked":
+	case "blocked":
 		return nil, serviceerror.NewNotFound("gone")
 	default:
-		panic("unexpected lookup")
+		if strings.HasPrefix(r.Execution.WorkflowId,"orphan:"){return nil,serviceerror.NewNotFound("gone")}
+        panic("unexpected lookup")
 	}
 }
 func (b *branchInventory) DeleteHistoryBranch(_ context.Context, r *persistence.DeleteHistoryBranchRequest) error {
@@ -883,5 +948,6 @@ func (b *branchInventory) DeleteHistoryBranch(_ context.Context, r *persistence.
 	if branch.BranchId == "blocked" {
 		return errors.New("blocked")
 	}
+    delete(b.remaining,branch.BranchId)
 	return nil
 }
