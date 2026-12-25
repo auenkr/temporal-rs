@@ -1526,3 +1526,14 @@ Only signal-only extensions of an existing losing reset are supported. The histo
 The 5805c36a and e27ea0e0 integration keeps stream origin checks separate from direct ReplicateEventsV2 delivery. A passive cluster can receive a direct signal redrive for its own recorded former epoch only on an existing suppressed reset with matching base and prefix. The stream never receives that exception. The live Rust receiver probes wrong-origin and future versions and mixed batches before the lost-response retry.
 
 Use namespace-smoke.yml with global_restore=true for all 28 cases including the four signal pairings. With history_backfill=true the ten reverse-stream controls run in isolation, including immediate failback, catch-up and restart. Use separate refs at the same commit for concurrent runs because the workflow cancels older runs on one ref. The reverse relay reserves the first gap task ID for its restart assertion, so it must not see the extra signal fixture.
+
+### Persisted reader before fault injection
+
+The isolated restart trial needs an existing persisted reader before it
+withholds a wire acknowledgement. In job 160030538425 the shard 1 wire
+cursor reached 1048592, but GetShard had no reader yet when the relay
+held the ack for task 1048596. Wait for the reader before initiating the
+first failover. This keeps the default shard flush intervals and leaves the
+post-commit cursor, restart, duplicate and exact history checks intact.
+
+The combined ca4049ee case also hit this precondition in job 160039214142 after rejecting versions 11 and 12 on task 1048625. The follow-up integrates a3d2ff8d and keeps the cursor and exact replay assertions unchanged.
