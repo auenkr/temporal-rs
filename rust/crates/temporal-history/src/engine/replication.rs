@@ -1,6 +1,7 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
 mod reset;
 use super::*;
+mod backfill;
 use crate::history_builder::EventAttributes;
 use crate::workflow::cache::Start;
 use crate::workflow::event_loader::is_not_found;
@@ -19,6 +20,7 @@ use temporal_proto::temporal::api::history::v1::{
     WorkflowExecutionFailedEventAttributes, WorkflowExecutionStartedEventAttributes,
     WorkflowExecutionTimedOutEventAttributes,
 };
+use temporal_proto::temporal::server::api::enums::v1::WorkflowExecutionState as State;
 use temporal_proto::temporal::server::api::history::v1::VersionHistory;
 use temporal_proto::temporal::server::api::replication::v1::HistoryTaskAttributes;
 
@@ -201,6 +203,7 @@ impl WorkflowApi {
             )?;
         }
         let settings = (self.settings)(&key.namespace_id);
+        let mut late_for = None;
         let mut lease = self
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
@@ -214,6 +217,26 @@ impl WorkflowApi {
                     return Err(Error::invalid_argument("conflicting replicated reset base"));
                 }
                 let next = state.next_event_id();
+                if first.event_id > next {
+                    return Err(backfill::gap(
+                        &key,
+                        next - 1,
+                        state.event_version(next - 1)?,
+                        first,
+                    ));
+                }
+                if state.execution_state().state() == State::Zombie {
+                    late_for = Some(
+                        backfill::current_successor(
+                            shard.as_ref(),
+                            &key,
+                            &state.execution_info().first_execution_run_id,
+                            version,
+                        )
+                        .await?
+                        .ok_or(Error::NotPorted("unrelated non-current replication"))?,
+                    );
+                }
                 if let Some(event) = successor.history.first() {
                     let start = WorkflowExecutionStartedEventAttributes::of(event)?;
                     if start.first_execution_run_id != state.execution_info().first_execution_run_id
@@ -225,6 +248,9 @@ impl WorkflowApi {
                     }
                 }
                 if first.event_id < next && state.event_version(first.event_id)? != version {
+                    if late_for.is_some() {
+                        return Err(Error::NotPorted("non-current replication fork"));
+                    }
                     return self.resolve_replication_fork(lease, history, batches).await;
                 }
                 if next > 1
@@ -254,7 +280,7 @@ impl WorkflowApi {
                     }
                     return lease.release();
                 }
-                if batches[0][0].event_id != next || !state.is_running() {
+                if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
                     return Err(Error::NotPorted(
                         "replication backfill or partial batch overlap",
                     ));
@@ -265,7 +291,11 @@ impl WorkflowApi {
                 {
                     reset::validate_failure(base, &key, &batches[0][0])?;
                 }
-                Write::Update(UpdateWorkflowMode::UpdateCurrent)
+                Write::Update(if late_for.is_some() {
+                    UpdateWorkflowMode::BypassCurrent
+                } else {
+                    UpdateWorkflowMode::UpdateCurrent
+                })
             }
             Ok(Start::FlushBeforeUse) => {
                 return Err(Error::NotPorted("replication during failover"));
@@ -288,6 +318,9 @@ impl WorkflowApi {
                 write
             }
             Err(error) if is_not_found(&error) => {
+                if first.event_id != 1 {
+                    return Err(backfill::gap(&key, 0, 0, first));
+                }
                 if !successor.history.is_empty() {
                     return Err(Error::NotPorted("continuation missing predecessor"));
                 }
@@ -296,31 +329,25 @@ impl WorkflowApi {
                     return Err(Error::NotPorted("replication missing start event"));
                 }
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
-                let previous_run_id = start.continued_execution_run_id.clone();
+                let mut previous_run_id = start.continued_execution_run_id.clone();
                 let time = crate::time::time_value(first.event_time.as_ref());
-                let (state, mode, previous_last_write_version) = if previous_run_id.is_empty() {
-                    (
-                        MutableState::new(
-                            shard.clone(),
-                            settings,
-                            ns,
-                            &key.workflow_id,
-                            &key.run_id,
-                            time,
-                        ),
-                        CreateWorkflowMode::BrandNew,
-                        0,
-                    )
+                late_for = backfill::current_successor(
+                    shard.as_ref(),
+                    &key,
+                    &start.first_execution_run_id,
+                    version,
+                )
+                .await?;
+                let prior = if previous_run_id.is_empty() || late_for.is_some() {
+                    None
                 } else {
-                    // Do not acquire a second run lock. The current-row CAS
-                    // fences a concurrent promotion or replacement after this read.
                     if uuid::Uuid::parse_str(&previous_run_id).is_err()
                         || previous_run_id == key.run_id
                         || start.original_execution_run_id != key.run_id
                     {
                         return Err(Error::invalid_argument("invalid successor predecessor"));
                     }
-                    let prior = shard
+                    match shard
                         .get_workflow_execution(WorkflowKeyRequest {
                             shard_id: shard.shard_id(),
                             namespace_id: key.namespace_id.clone(),
@@ -328,7 +355,14 @@ impl WorkflowApi {
                             run_id: previous_run_id.clone(),
                             archetype_id: workflow_archetype_id(),
                         })
-                        .await?;
+                        .await
+                    {
+                        Ok(record) => Some(record),
+                        Err(err) if is_not_found(&err) => None,
+                        Err(err) => return Err(err),
+                    }
+                };
+                let (state, mode, previous_last_write_version) = if let Some(prior) = prior {
                     let predecessor = MutableState::from_record(
                         shard.clone(),
                         settings,
@@ -352,6 +386,24 @@ impl WorkflowApi {
                         CreateWorkflowMode::UpdateCurrent,
                         previous_version,
                     )
+                } else {
+                    previous_run_id.clear();
+                    (
+                        MutableState::new(
+                            shard.clone(),
+                            settings,
+                            ns,
+                            &key.workflow_id,
+                            &key.run_id,
+                            time,
+                        ),
+                        if late_for.is_some() {
+                            CreateWorkflowMode::BypassCurrent
+                        } else {
+                            CreateWorkflowMode::BrandNew
+                        },
+                        0,
+                    )
                 };
                 lease.install(state)?;
                 Write::Create {
@@ -364,7 +416,29 @@ impl WorkflowApi {
             Err(error) => return Err(error),
         };
         let state = lease.state().expect("installed");
+        let successor = if let Some(current) = &late_for {
+            if !successor.run_id.is_empty() && successor.run_id != *current {
+                return Err(Error::invalid_argument("backfill successor changed"));
+            }
+            NewRun::default()
+        } else {
+            successor
+        };
         let next = state.apply_events(&uuid::Uuid::new_v4().to_string(), batches, successor)?;
+        if let Some(current) = late_for {
+            if state.execution_state().state() == State::Completed {
+                if state.execution_info().new_execution_run_id != current {
+                    return Err(Error::invalid_argument(
+                        "backfill close does not link to current",
+                    ));
+                }
+            } else {
+                state.update_state_status(
+                    State::Zombie,
+                    temporal_proto::temporal::api::enums::v1::WorkflowExecutionStatus::Running,
+                )?;
+            }
+        }
         let write = match next {
             Some(next) => Write::ContinueAsNew(Box::new(next)),
             None => write,

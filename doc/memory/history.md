@@ -1341,3 +1341,42 @@ missing ancestor backfill, competing reset branches,
 a bundled successor on the first reset batch, and state-based replication.
 These paths must fail before acknowledgement. The fixture uses Go service
 RPCs in the existing interoperability harness and adds no Rust SDK clients.
+
+### Delayed HistoryV2 predecessors and missing batches
+
+Go history_replicator.go returns Aborted with RetryReplicationFailure for an
+unknown non-start run. branch_manager.go uses the last committed event as the
+lower bound when only a prefix is present. Both endpoints are exclusive. A
+direct ReplicateEventsV2 caller owns resend. The Rust stream instead reads
+GetWorkflowExecutionRawHistoryV2 from the source after releasing the lease,
+requires contiguous nodes of the expected version, persists each node, and
+retries the blocked task before acknowledging the watermark.
+
+A split successor arriving first can create current only if the pointer is
+absent. For a late direct predecessor, check the current start's backward link,
+same chain and version. Create and update that predecessor bypassing current,
+using Zombie while open and checking the close's forward link. This is limited
+to the directly linked, same-version predecessor and current history branch.
+It does not resolve competing chains, reset bases, state-based tasks, missing
+multi-hop ancestry or inputs needing reapplication.
+
+The gap-* fixture uses an eval-only relay for the standby connection, hiding
+event 3 of a retry predecessor. It requires an actual raw read for (2,4),
+exact histories, acknowledgements, duplicate delivery and promoted takeover.
+A separate direct RPC probe rekeys the captured pair, sends the successor
+first, checks both retry bounds and replays the delayed predecessor twice.
+
+### Integrating retry, cron and backfill with Nexus forwarding
+
+The integration combines f54eea8d and 40764a2a, with cd1b3d89 as the common
+base. Keep both the optional TLS gateway and the gap relay in restoreCluster.
+The relay changes only the advertised gRPC route in gap cases. The eight
+ordinary global_restore modes compare Go and Rust HTTP forwarding at both
+failovers. The other fifteen cover forks, default and merged successors, and
+dropped nodes. Keep the HTTP owner probe and the bounded typed retry of the
+same forwarded start. Run the eight nexus_tls modes separately after plaintext
+because namespace-smoke cancels an earlier run on the same non-main ref.
+
+M2 owns replicated resets on a separate branch. During integration keep reset
+base execution metadata distinct from the delayed predecessor path and keep
+the reset exception to task pairing. Worker namespace replication is separate.
