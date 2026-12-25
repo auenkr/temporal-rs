@@ -698,3 +698,26 @@ Go-driver control passed ten additional heartbeat cancellations. The SDK
 artifacts recorded 1,600 workflow starts and 1,120 activity starts. The
 same combined commit passed all eight divergent reset cases in 51850339516
 and full CI 51850332974 including isolated Worker comparisons.
+
+### Official SDK heartbeat timeout and retry
+
+`f3063cd0` adds `heartbeat_retry` as the ninth application scenario. Both
+SDK activities generate a UUID on attempt one with no checkpoint input,
+record one heartbeat and leave completion pending. Describe must observe
+that run's started first attempt with a timestamp and one UUID before the
+two-second heartbeat timeout. The sixty-second start-to-close timeout and
+maximum of two attempts distinguish this case from ordinary expiry.
+Attempt two reads the heartbeat details and returns the recovered string.
+The driver compares the observed UUID with the activity payload and typed
+workflow result. The exact eleven-event history records a single durable
+activity start at event 6 for attempt two with a preceding HEARTBEAT timeout
+failure. Completion points to events 5 and 6. The first transient start does
+not add another durable activity start. Each iteration therefore counts
+11 workflow starts and 8 durable activity starts across all nine scenarios.
+
+Actions 51861732642 passed the single-iteration grid on `f3063cd0`.
+The 16 Rust SDK driver artifacts contain 144 samples, 176 workflow starts
+and 128 durable activity starts. All 16 retries passed, as did the baseline,
+app_go and app_rust controls. This covers server timeout and redelivery
+within a running cluster. It does not exercise a process restart between
+heartbeats or a late completion by the original pending activity.
