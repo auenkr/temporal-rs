@@ -1138,3 +1138,23 @@ passed with 176 successful scenario runs in job 159832060215 including
 the Go baseline. The general service matrix uses Go Worker. The dedicated
 Worker checks exercise the Rust SDK paths. These results cover outbound
 TLS using test gateways, not a local HTTPS listener or connection pooling.
+
+### Native HTTPS and pooled Nexus forwarding
+
+The Frontend HTTP port serves TLS when frontend server credentials are
+configured. The gRPC and HTTP listeners share certificate resolvers and
+per-host client authentication policies. HTTP advertises h2 and HTTP/1.1
+on its own cloned configs. A verified peer certificate travels through
+request extensions for protobuf routes and directly into Nexus admission.
+Plaintext still uses the existing Axum listener when TLS is absent.
+
+Forwarding pools are keyed by owner and replaced when the advertised
+HTTP authority changes. The verification name controls SNI only. Keep
+the cluster metadata destination and preserve the remote trust roots
+and client certificate resolver. Idle connections expire after 90s.
+A live connection keeps its original handshake identity until closed.
+
+Dispatch namespace-smoke with global_restore and nexus_tls. The go matrix
+entry also launches the production Frontends sequentially on the same
+database and port after the plaintext swap. The gateway probes count
+distinct TCP peers separately for each implementation and direction.
