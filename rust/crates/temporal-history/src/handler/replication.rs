@@ -275,9 +275,6 @@ impl Sender {
         if !history.target_clusters.is_empty() && !history.target_clusters.contains(&self.remote) {
             return Ok(None);
         }
-        if !history.new_run_id.is_empty() {
-            return Err(Error::NotPorted("outbound replication new run"));
-        }
         let shard_id = self.shard.shard_id();
         let state = self
             .shard
@@ -346,7 +343,53 @@ impl Sender {
         if expected != history.next_event_id {
             return Err(Error::unavailable("missing replication events"));
         }
+        let new_run_events = if history.new_run_id.is_empty() {
+            None
+        } else {
+            // Go's branch-token fields are deprecated. Resolve the successor
+            // by run ID even when the task originated on a Go shard owner.
+            let successor = self
+                .shard
+                .get_workflow_execution(WorkflowKeyRequest {
+                    shard_id,
+                    namespace_id: key.namespace_id.clone(),
+                    workflow_id: key.workflow_id.clone(),
+                    run_id: history.new_run_id.clone(),
+                    archetype_id: workflow_archetype_id(),
+                })
+                .await?
+                .state;
+            let versions = successor
+                .execution_info
+                .version_histories
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing successor version histories"))?;
+            let start = version_history::current(versions)?;
+            if info.new_execution_run_id != history.new_run_id
+                || version_history::event_version(start, 1)? != history.version
+            {
+                return Err(Error::unavailable("divergent replication successor"));
+            }
+            let mut page = services
+                .execution_manager
+                .read_raw_history_branch(&ReadHistoryBranchRequest {
+                    shard_id,
+                    branch_token: start.branch_token.to_vec(),
+                    min_event_id: 1,
+                    max_event_id: 2,
+                    page_size: 1,
+                    next_page_token: Vec::new(),
+                })
+                .await?;
+            let blob = page
+                .history_event_blobs
+                .pop()
+                .ok_or_else(|| Error::unavailable("missing successor start batch"))?;
+            Some(blob.into())
+        };
         let attributes = HistoryTaskAttributes {
+            new_run_events,
+            new_run_id: history.new_run_id,
             namespace_id: key.namespace_id,
             workflow_id: key.workflow_id,
             run_id: key.run_id,

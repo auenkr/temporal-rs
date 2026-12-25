@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver"]' || '["go"]') }}
+        peers: ${{ fromJSON(inputs.global_restore && '["go","history","matching","both","receiver","receiver-reverse","sender","sender-rust","fork-go","fork-receiver","continue-go","continue-receiver","continue-receiver-reverse","continue-sender","continue-sender-rust"]' || '["go"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
@@ -155,11 +155,15 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
         run: |
+          if [[ "$RESTORE_RUST_PEERS" == continue-* ]]; then
+            export HISTORY_CONTINUE=true
+            export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#continue-}"
+          fi
           if [[ "$RESTORE_RUST_PEERS" == fork-* ]]; then
             export HISTORY_FORK=true
             export RESTORE_RUST_PEERS="${RESTORE_RUST_PEERS#fork-}"
           fi
-          if [[ "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
+          if [[ "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
