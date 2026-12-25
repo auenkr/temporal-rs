@@ -18,6 +18,28 @@ use temporal_proto::temporal::server::api::history::v1::VersionHistory;
 use temporal_proto::temporal::server::api::replication::v1::HistoryTaskAttributes;
 
 impl WorkflowApi {
+    pub async fn replicate_events_v2(&self, request: api::ReplicateEventsV2Request) -> Result<api::ReplicateEventsV2Response> {
+        let execution = request.workflow_execution.ok_or_else(|| Error::invalid_argument("missing workflow execution"))?;
+        let shard = self.shard()?;
+        let services = shard.services();
+        let ns = services.namespaces.by_id(&request.namespace_id).await?;
+        if ns.active_cluster_name() == services.clusters.current_cluster_name() {
+            return Err(Error::unavailable("replication requires a passive namespace"));
+        }
+        self.apply_replication_history(ns.active_cluster_name(), HistoryTaskAttributes {
+            namespace_id: request.namespace_id,
+            workflow_id: execution.workflow_id,
+            run_id: execution.run_id,
+            version_history_items: request.version_history_items,
+            events: request.events,
+            new_run_events: request.new_run_events,
+            new_run_id: request.new_run_id,
+            base_execution_info: request.base_execution_info,
+            ..Default::default()
+        }).await?;
+        Ok(api::ReplicateEventsV2Response::default())
+    }
+
     /// An acknowledged task must be durable. A reconnect can replay a committed
     /// prefix, but a gap or a competing branch requires NDC reconciliation.
     pub async fn apply_replication_history(

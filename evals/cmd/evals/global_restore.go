@@ -295,6 +295,9 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if os.Getenv("HISTORY_CONTINUE") == "true" {
+		return compareFailover(ctx, active, standby)
+	}
 	if os.Getenv("HISTORY_FORK") == "true" {
 		for i := 0; i < 3; i++ {
 			if err := compareFailover(ctx, active, standby); err != nil {
@@ -491,8 +494,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+                terminate := takeover
+                if os.Getenv("HISTORY_CONTINUE") == "true" {
+                    terminate = &commonpb.WorkflowExecution{WorkflowId: takeover.WorkflowId}
+                }
 				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
-					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
+					Namespace: name, WorkflowExecution: terminate, Reason: "replication takeover",
 				}); err != nil {
 					return fmt.Errorf("terminate original run after takeover: %w", err)
 				}
@@ -504,7 +511,7 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
 				}
-				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+				fmt.Printf("new owner terminated replicated run %s at version %d\n", takeover.RunId, version)
 			}
 		}
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
@@ -541,6 +548,11 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}); err != nil {
 				return err
 			}
+            if os.Getenv("HISTORY_CONTINUE") == "true" {
+                next,err:=continueReplica(ctx,target,replica,request,takeover,version)
+                if err!=nil{return fmt.Errorf("continue replicated run: %w",err)}
+                takeover=next
+            }
 		}
 	}
 	if fork != nil {

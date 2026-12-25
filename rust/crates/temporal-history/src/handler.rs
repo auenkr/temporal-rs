@@ -377,6 +377,7 @@ macro_rules! workflow_methods {
 }
 
 workflow_methods! {
+    replicate_events_v2 ReplicateEventsV2Request ReplicateEventsV2Response workflow_execution,
     delete_workflow_execution DeleteWorkflowExecutionRequest DeleteWorkflowExecutionResponse workflow_execution,
     terminate_workflow_execution TerminateWorkflowExecutionRequest TerminateWorkflowExecutionResponse terminate_request.workflow_execution,
     poll_workflow_execution_update PollWorkflowExecutionUpdateRequest PollWorkflowExecutionUpdateResponse request.update_ref.workflow_execution,

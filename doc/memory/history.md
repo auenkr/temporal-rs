@@ -1259,3 +1259,23 @@ the original termination and unrelated same-shard work, check both reader
 positions and read the retained five-event completion directly from PostgreSQL.
 A fork may return an ancestor alone on the first page even for a short run.
 The ordinary receiver case still fails back immediately without a drain barrier.
+
+### HistoryV2 continue-as-new
+
+Go merges the successor's first replication task into the predecessor's last
+history task. The successor blob is a whole first history node, including the
+initial workflow task when scheduled. The branch token fields on the task are
+deprecated. Resolve the linked run by ID and read node 1 from its current branch.
+The passive receiver validates both directions of the link, the first execution
+ID, contiguous event IDs and version, then uses the same two-run current-row
+update as active continuation. A replay of a committed close must never recreate
+the new run or rewind current. ReplicateEventsV2 uses the same passive path.
+
+The continue-* global_restore cases keep the stream and RPC tests separate.
+They require exact histories, chain state, current lookup and acknowledgements
+before replaying the close twice. Promotion terminates by workflow ID and reads
+the successor by run ID. The original immediate failback and fork trials remain
+separate. This covers ordinary same-version continuations with a stored
+predecessor. Retry and cron successors, a continuation on a competing branch,
+missing predecessor backfill, state-based replication and reset are still open.
+The two-cluster tests keep Go namespace Workers and equal shard counts.
