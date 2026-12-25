@@ -1,4 +1,5 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
+mod divergent;
 mod reapply;
 mod reset;
 mod sibling;
@@ -102,7 +103,7 @@ impl WorkflowApi {
         source: &str,
         task: HistoryTaskAttributes,
     ) -> Result<()> {
-        self.apply_history_delivery(source, false, task).await
+        Box::pin(self.apply_history_delivery(source, false, task)).await
     }
 
     async fn apply_history_delivery(
@@ -338,6 +339,13 @@ impl WorkflowApi {
                             != version_history::copy_until_lca(&history, &lca)?.items
                         || (last.event_id >= next && state.last_write_version()? > version)
                     {
+                        if !direct
+                            && !info.reset_run_id.is_empty()
+                            && task.base_execution_info.is_none()
+                        {
+                            return Box::pin(self.delayed_reset_signal(lease, history, batches))
+                                .await;
+                        }
                         return Err(Error::NotPorted("former-owner branch conflict"));
                     }
                 }
@@ -713,16 +721,15 @@ impl WorkflowApi {
             Some(next) => Write::ContinueAsNew(Box::new(next)),
             None => write,
         };
-        lease
-            .persist(
-                shard.as_ref(),
-                write,
-                TransactionPolicy::Passive,
-                None,
-                WriteEffects::default(),
-            )
-            .await?
-            .release()
+        Box::pin(lease.persist(
+            shard.as_ref(),
+            write,
+            TransactionPolicy::Passive,
+            None,
+            WriteEffects::default(),
+        ))
+        .await?
+        .release()
     }
 }
 

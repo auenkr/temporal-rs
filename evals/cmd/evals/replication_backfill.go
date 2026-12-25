@@ -151,6 +151,9 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				state := req.GetSyncReplicationState()
 				if id := r.firstID.Load(); id > 0 && state.GetInclusiveLowWatermark() > id && r.blockAck.Load() {
 					if r.disconnect != nil {
+						if r.attempt.Load() <= resetProbes() {
+							r.unsafeAck.Store(true)
+						}
 						r.heldAck.Store(state.GetInclusiveLowWatermark())
 						fmt.Printf("blocked ack stream=%d exclusive=%d first=%d\n", stream, r.heldAck.Load(), id)
 						select {
@@ -172,7 +175,7 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				if formerNegative() && r.firstID.Load() > 0 && r.attempt.Load() < 4 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
 					r.unsafeAck.Store(true)
 				}
-				if os.Getenv("FORMER_PREFIX") == "stream" && r.firstID.Load() > 0 && r.attempt.Load() < 2 && state.GetInclusiveLowWatermark() > r.firstID.Load() {
+				if os.Getenv("FORMER_PREFIX") == "stream" && r.firstID.Load() > 0 && r.attempt.Load() < 2+resetProbes() && state.GetInclusiveLowWatermark() > r.firstID.Load() {
 					r.unsafeAck.Store(true)
 				}
 				r.cursor.Store(state.GetInclusiveLowWatermark())
@@ -228,6 +231,37 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					if task.SourceTaskId == r.firstID.Load() {
 						n := r.attempt.Add(1)
 						fmt.Printf("mixed stream delivery=%d id=%d stream=%d\n", n, task.SourceTaskId, stream)
+						if n <= resetProbes() {
+							// A local-origin event and an unrelated prefix both require
+							// redelivery of this exact task on a replacement stream.
+							r.originalStream.Store(stream)
+							if len(a.VersionHistoryItems) != 1 || a.VersionHistoryItems[0].Version != 2 {
+								return fmt.Errorf("unexpected delayed signal branch")
+							}
+							if n == 1 {
+								blob := a.Events
+								if blob == nil && len(a.EventsBatches) == 1 {
+									blob = a.EventsBatches[0]
+								}
+								var h historypb.History
+								if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) != 2 {
+									return fmt.Errorf("invalid delayed signal batch")
+								}
+								for _, e := range h.Events {
+									e.Version = 11
+								}
+								a.VersionHistoryItems[0].Version = 11
+								blob.Data, err = proto.Marshal(&h)
+								if err != nil {
+									return err
+								}
+							} else {
+								a.VersionHistoryItems = append([]*historyspb.VersionHistoryItem{{EventId: 3, Version: 1}}, a.VersionHistoryItems...)
+							}
+							fmt.Printf("reset rejection probe=%d id=%d stream=%d\n", n, task.SourceTaskId, stream)
+							continue
+						}
+						n -= resetProbes()
 						if n == 2 {
 							r.retryStream.Store(stream)
 						}
