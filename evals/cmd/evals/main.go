@@ -20,6 +20,7 @@ import (
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	"github.com/auenkr/temporal-rs/evals/internal/report"
 	"github.com/auenkr/temporal-rs/evals/internal/scenarios"
+	"github.com/google/uuid"
 )
 
 const scenarioTimeout = 3 * time.Minute
@@ -60,6 +61,7 @@ func runCommand(args []string) error {
 	out := flags.String("out", "result.json", "result file")
 	logs := flags.String("logs", "logs", "directory for server logs")
 	label := flags.String("label", "run", "name of this run in comparisons")
+	isolated := flags.Bool("isolated-worker", false, "give the Rust Worker a dedicated eval namespace")
 	iterations := flags.Int("iterations", 10, "iterations of each repeatable scenario")
 	_ = flags.Parse(args)
 
@@ -73,7 +75,10 @@ func runCommand(args []string) error {
 			return fmt.Errorf("%s must be go or rust, not %q", name, value)
 		}
 	}
-	result, err := run(*label, impl, *logs, *iterations)
+	if *isolated && (impl["worker"] != cluster.Rust || getenv("EVALS_SCENARIO", "all") != "all") {
+		return errors.New("-isolated-worker requires a Rust Worker and the full scenario set")
+	}
+	result, err := run(*label, impl, *logs, *iterations, *isolated)
 	if writeErr := result.Write(*out); writeErr != nil {
 		return errors.Join(err, writeErr)
 	}
@@ -81,7 +86,7 @@ func runCommand(args []string) error {
 }
 
 // run always returns a result, and an error unless every scenario passed.
-func run(label string, impl map[string]string, logs string, iterations int) (*report.Result, error) {
+func run(label string, impl map[string]string, logs string, iterations int, isolated bool) (*report.Result, error) {
 	started := time.Now()
 	result := &report.Result{
 		SchemaVersion: 1,
@@ -95,7 +100,7 @@ func run(label string, impl map[string]string, logs string, iterations int) (*re
 	for service, name := range impl {
 		result.Services[service] = report.Service{Impl: name}
 	}
-	err := runScenarios(result, impl, logs, iterations)
+	err := runScenarios(result, impl, logs, iterations, isolated)
 	result.DurationMS = report.Milliseconds(time.Since(started))
 	if err != nil {
 		result.Error = err.Error()
@@ -115,11 +120,15 @@ func run(label string, impl map[string]string, logs string, iterations int) (*re
 	return result, nil
 }
 
-func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int) (err error) {
+func runScenarios(result *report.Result, impl map[string]string, logs string, iterations int, isolated bool) (err error) {
 	ctx := context.Background()
 	serverEnv, err := serverEnvironment()
 	if err != nil {
 		return err
+	}
+	namespace := "evals-" + uuid.NewString()
+	if isolated {
+		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace)
 	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{
@@ -150,11 +159,15 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		result.Services[service] = entry
 	}
 
-	env, err := scenarios.Setup(ctx, c)
+	env, err := scenarios.SetupNamespace(ctx, c, namespace)
 	if err != nil {
 		return fmt.Errorf("set up scenarios: %w", err)
 	}
 	defer env.Close()
+	var batchOwner string
+	if isolated {
+		env.BatchOwner = &batchOwner
+	}
 	selected := scenarios.All
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
@@ -263,6 +276,24 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		fmt.Printf("%-24s %-6s iterations=%d p50=%.1fms p95=%.1fms %s\n", s.Name, s.Status, len(s.LatenciesMS), s.P50MS, s.P95MS, s.Error)
 		result.Scenarios = append(result.Scenarios, s)
 	}
+	if isolated {
+		service := result.Services["worker"]
+		pid := c.PIDs()["worker"]
+		if pid <= 0 || pid == service.PID {
+			return fmt.Errorf("expected a replacement Rust Worker, initial PID %d, current PID %d", service.PID, pid)
+		}
+		if _, err := verifiedExecutable(pid, cluster.Rust); err != nil {
+			return fmt.Errorf("replacement Rust Worker: %w", err)
+		}
+		want := fmt.Sprintf("temporal-system@rust-worker-%d@%s", pid, namespace)
+		if batchOwner != want {
+			return fmt.Errorf("restart batch owner %q, expected %q", batchOwner, want)
+		}
+		service.ReplacementPID = pid
+		service.BatchOwner = batchOwner
+		result.Services["worker"] = service
+		fmt.Printf("Rust Worker PID %d replaced by %d, batch workflow and activity owner %s\n", service.PID, pid, batchOwner)
+	}
 	return nil
 }
 
@@ -363,7 +394,7 @@ func negativeCommand(args []string) error {
 		}
 		impl[service] = cluster.Rust
 		dir := filepath.Join(*outDir, service)
-		result, err := run("rust-"+service, impl, filepath.Join(dir, "logs"), 1)
+		result, err := run("rust-"+service, impl, filepath.Join(dir, "logs"), 1, false)
 		if writeErr := result.Write(filepath.Join(dir, "result.json")); writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
