@@ -71,6 +71,8 @@ Read from the Go source (`sql/queue.go`, `namespace_replication_queue.go`, `dlq_
   deletes only the IDs from the first to the last message of the page.
 - Workers deliver at least once: a stop between the DLQ write and the next poll makes the next Worker write the task
   again. Versions make a repeated task a no-op.
+- Queue v2 (History's DLQ) does not have this problem by its source: a delete keeps the row with the highest ID and
+  moves `min_message_id` past it (`GetDeleteRange`, `queue_v2_util.go:138`). M7 will test a refill.
 - Two merges at the same time, or a merge during a refill of an emptied queue, can still meet reused IDs. Not tested.
 
 ## Deviations
