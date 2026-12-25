@@ -30,6 +30,8 @@ import (
 // Hide the workflow-task-started node, without changing reader watermarks.
 // Recovery must use the source Admin RPC, not redelivery after reconnect.
 type gapRelay struct {
+ gate atomic.Bool
+ cursor atomic.Int64
 	early             atomic.Pointer[replicationspb.ReplicationTask]
 	replayed          atomic.Bool
 	release           chan struct{}
@@ -120,7 +122,8 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 					<-ctx.Done()
 					return
 				}
-				fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
+				r.cursor.Store(state.GetInclusiveLowWatermark())
+                fmt.Printf("reverse ack shard=1 exclusive=%d high=%d low=%d\n", state.GetInclusiveLowWatermark(), state.GetHighPriorityState().GetInclusiveLowWatermark(), state.GetLowPriorityState().GetInclusiveLowWatermark())
 			}
 			if up.Send(req) != nil {
 				return
@@ -136,7 +139,11 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
 				fmt.Printf("reverse task shard=%v namespace=%s workflow=%s run=%s id=%d exclusive=%d priority=%v\n", md.Get("temporal-server-shard-id"), a.GetNamespaceId(), a.GetWorkflowId(), a.GetRunId(), task.SourceTaskId, batch.ExclusiveHighWatermark, batch.Priority)
-				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
+				if os.Getenv("FORMER_PREFIX")!="" {
+                    if strings.HasPrefix(a.GetWorkflowId(),"marker-"){ r.resetID.Store(task.SourceTaskId) }
+                    if !r.gate.Load(){continue}
+                }
+                if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					r.resetID.Store(task.SourceTaskId)
 				}
 				if !strings.HasPrefix(a.GetWorkflowId(), "gap-") {

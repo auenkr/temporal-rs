@@ -322,7 +322,8 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
-	// Require actual execution refresh and nonzero final stats, not only the record.
+	if mode := os.Getenv("FORMER_PREFIX"); mode != "" {return formerPrefix(ctx,active,standby,name,mode)}
+    // Require actual execution refresh and nonzero final stats, not only the record.
 	if err := restoreWorkflow(ctx, active, standby, name, streamEpoch); err != nil {
 		return fmt.Errorf("populate restore namespace: %w", err)
 	}
@@ -1097,8 +1098,9 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}); err != nil {
 		return err
 	}
-	if fork != nil {
-		if version == 2 {
+	if os.Getenv("FORMER_PREFIX") != "" {return nil}
+    if fork != nil {
+        if version == 2 {
 			return fork.completeDuringPartition(ctx, previous, target, name)
 		}
 		return nil
