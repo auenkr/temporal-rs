@@ -3,11 +3,15 @@ package scenarios
 import (
 	"context"
 	"fmt"
+ "errors"
+ "slices"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+ "go.temporal.io/sdk/temporal"
+ "github.com/google/uuid"
 )
 
 // ApplicationSubset runs the same scenario functions under both SDK workers.
@@ -19,7 +23,7 @@ func ApplicationSubset() []Scenario {
 			selected = append(selected, s)
 		}
 	}
-	return selected
+	return append(selected, Scenario{Name:"execution_timeout",Run: applicationExecutionTimeout})
 }
 
 // SetupExternalApplication never constructs or starts a Go poller.
@@ -65,8 +69,27 @@ func (e *Env) VerifyApplication(ctx context.Context, identity string, iterations
 			return 0, 0, fmt.Errorf("no workflow worker evidence for %s", run.GetRunID())
 		}
 	}
-	if len(*e.observed) != 7*iterations || activities != 4*iterations || iterations < 1 {
+	if len(*e.observed) != 8*iterations || activities != 4*iterations || iterations < 1 {
 		return 0, 0, fmt.Errorf("incomplete application evidence: %d runs, %d activity starts for %d iterations", len(*e.observed), activities, iterations)
 	}
 	return workflows, activities, nil
+}
+
+// Leave the normal signal waiter idle after the SDK poller completes its first task.
+func applicationExecutionTimeout(ctx context.Context, e *Env) error {
+ run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:taskQueue,WorkflowExecutionTimeout:3*time.Second},waitWorkflow)
+ if err != nil { return err }
+ if e.observed != nil { *e.observed = append(*e.observed,run) }
+ var timeout *temporal.TimeoutError
+ if err := run.Get(ctx,nil); !errors.As(err,&timeout) {return fmt.Errorf("expected workflow timeout, got %v",err)}
+ events := e.Client.GetWorkflowHistory(ctx,run.GetID(),run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+ var got []enumspb.EventType
+ for events.HasNext() {
+ event,err := events.Next(); if err != nil {return err}
+ if event.EventId != int64(len(got)+1) {return fmt.Errorf("timeout history gap at %d",event.EventId)}
+ got=append(got,event.EventType)
+ }
+ want:=[]enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT}
+ if !slices.Equal(got,want) {return fmt.Errorf("wrong timeout history %v",got)}
+ return nil
 }
