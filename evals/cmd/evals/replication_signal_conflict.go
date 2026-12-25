@@ -114,6 +114,8 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 	}
 	events := []*historypb.HistoryEvent{event}
 	mixed := os.Getenv("MIXED_REAPPLY") == "true"
+    activeEvents:=3
+    rustPeer:=mode=="receiver" || mode=="sender-rust"
 	if mixed {
 		second := proto.Clone(event).(*historypb.HistoryEvent)
 		second.EventId = 7
@@ -123,7 +125,14 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 		task.EventId, task.Version, task.TaskId, task.EventTime = 8, 2, 1, event.EventTime
 		task.GetWorkflowTaskStartedEventAttributes().ScheduledEventId = 5
 		task.GetWorkflowTaskStartedEventAttributes().RequestId = uuid.NewString()
-		events = append(events, second, task)
+		activeEvents=4
+        if rustPeer {
+            invalid:=proto.Clone(task).(*historypb.HistoryEvent)
+            invalid.GetWorkflowTaskStartedEventAttributes().ScheduledEventId=2
+            if err:=send(event,second,invalid);status.Code(err)!=codes.InvalidArgument || p.relay.reapplications.Load()!=0{return fmt.Errorf("unrelated task schedule accepted: %v",err)}
+            if err:=check();err!=nil{return err}
+        }
+        events = append(events, second, task)
 		p.relay.expectedSignals.Store(&historypb.History{Events: events[:2]})
 	}
 	restart := func(label string) error {
@@ -154,7 +163,7 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 		}
 	}
 	first, err := fullLocalHistory(local, active.workflow, name, run)
-	if err != nil || len(first.GetEvents()) != 2+len(events)/2+1 || first.Events[2].Version != 11 || !proto.Equal(first.Events[2].GetWorkflowExecutionSignaledEventAttributes(), attr) {
+	if err != nil || len(first.GetEvents()) != activeEvents || first.Events[2].Version != 11 || !proto.Equal(first.Events[2].GetWorkflowExecutionSignaledEventAttributes(), attr) {
 		return fmt.Errorf("active signal missing %v: %v", first, err)
 	}
 	if mixed && (first.Events[3].Version != 11 || !proto.Equal(first.Events[3].GetWorkflowExecutionSignaledEventAttributes(), events[1].GetWorkflowExecutionSignaledEventAttributes())) {
@@ -167,7 +176,12 @@ func (p *signalConflict) verify(ctx context.Context, active, peer *restoreCluste
 				return err
 			}
 		}
-		if err := send(events...); err != nil {
+        if mixed && rustPeer && i==1 {
+            changed:=proto.Clone(event).(*historypb.HistoryEvent)
+            changed.GetWorkflowExecutionSignaledEventAttributes().SignalName="changed"
+            if err:=send(changed,events[1],events[2]);err==nil || p.relay.reapplications.Load()!=2{return fmt.Errorf("changed duplicate accepted: %v",err)}
+        }
+        if err := send(events...); err != nil {
 			return fmt.Errorf("retry %d: %w", i, err)
 		}
 		if err := check(); err != nil {

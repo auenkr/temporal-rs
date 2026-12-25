@@ -1,8 +1,23 @@
 //! A losing reset may acquire remote signals after it was suppressed.
 use super::*;
 use temporal_persistence::serialization::serialize_events;
-use temporal_proto::temporal::api::history::v1::WorkflowExecutionSignaledEventAttributes;
+use temporal_proto::temporal::api::history::v1::{WorkflowExecutionSignaledEventAttributes, WorkflowTaskStartedEventAttributes};
 use temporal_proto::temporal::server::api::adminservice::v1::ReapplyEventsRequest;
+
+// Only the direct passive redrive may carry a trailing task start. A
+// task-only update belongs to the separately guarded sibling clock path.
+pub(super) fn supported_redrive(batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
+    let mut events = batches.iter().flatten().peekable();
+    let mut signal = false;
+    while let Some(event) = events.next() {
+        match event.event_type() {
+            EventType::WorkflowExecutionSignaled => signal = true,
+            EventType::WorkflowTaskStarted => return signal && batches.len() == 1 && events.peek().is_none(),
+            _ => return false,
+        }
+    }
+    signal
+}
 
 impl WorkflowApi {
     pub fn with_replication_clients(mut self, clients: Arc<dyn temporal_client::Bean>) -> Self {
@@ -34,11 +49,22 @@ impl WorkflowApi {
         {
             return Err(Error::NotPorted("divergent suppressed reset"));
         }
+        if !supported_redrive(&batches) {
+            return Err(Error::NotPorted("advancing a suppressed reset"));
+        }
+        let mut signals = Vec::new();
         for event in batches.iter().flatten() {
-            if event.event_type() != EventType::WorkflowExecutionSignaled {
-                return Err(Error::NotPorted("advancing a suppressed reset"));
+            if event.event_type() == EventType::WorkflowTaskStarted {
+                let started = WorkflowTaskStartedEventAttributes::of(event)?;
+                if !state.has_pending_workflow_task() || state.has_started_workflow_task()
+                    || started.scheduled_event_id != info.workflow_task_scheduled_event_id
+                    || event.task_id <= 0 {
+                    return Err(Error::invalid_argument("invalid suppressed workflow task start"));
+                }
+            } else {
+                WorkflowExecutionSignaledEventAttributes::of(event)?;
+                signals.push(event.clone());
             }
-            WorkflowExecutionSignaledEventAttributes::of(event)?;
         }
         let last = batches.last().unwrap().last().unwrap();
         let mut lookup = WorkflowKeyRequest {
@@ -67,7 +93,9 @@ impl WorkflowApi {
         {
             return Err(Error::NotPorted("promoting a suppressed reset"));
         }
-        let events = serialize_events(&batches.iter().flatten().cloned().collect::<Vec<_>>())?;
+        // Go ShouldReapplyEvent excludes the task start. Persist the complete
+        // batch on the losing branch only after the remote call succeeds.
+        let events = serialize_events(&signals)?;
         state.apply_events(
             &uuid::Uuid::new_v4().to_string(),
             batches,
