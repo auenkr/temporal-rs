@@ -16,8 +16,37 @@ impl WorkflowApi {
     ) -> Result<()> {
         let shard = self.shard()?;
         let state = base.state().expect("loaded");
-        let info = state.execution_info();
         let key = state.workflow_key();
+        let winner = WorkflowKey::new(
+            &key.namespace_id,
+            &key.workflow_id,
+            &state.execution_info().reset_run_id,
+        );
+        let epoch = state.namespace().failover_version();
+        if key == winner {
+            return Err(Error::unavailable("invalid reset pointer"));
+        }
+        // Match the sibling promotion lock order and recheck the current pointer.
+        base.release()?;
+        let acquire = |id| self.request_lease(&shard, id);
+        let (mut base, mut current) = if key < winner {
+            (acquire(key.clone()).await?, acquire(winner.clone()).await?)
+        } else {
+            let current = acquire(winner.clone()).await?;
+            (acquire(key.clone()).await?, current)
+        };
+        let lookup = WorkflowKeyRequest {
+            shard_id: shard.shard_id(),
+            namespace_id: key.namespace_id.clone(),
+            workflow_id: key.workflow_id.clone(),
+            run_id: String::new(),
+            archetype_id: workflow_archetype_id(),
+        };
+        if shard.get_current_execution(lookup).await?.run_id != winner.run_id {
+            return Err(Error::unavailable("reset pointer changed"));
+        }
+        let state = base.state().expect("loaded");
+        let info = state.execution_info();
         let histories = info
             .version_histories
             .as_ref()
@@ -25,10 +54,12 @@ impl WorkflowApi {
         let local = version_history::current(histories)?;
         let first = &batches[0][0];
         let last = batches[0].last().unwrap();
-        let epoch = state.namespace().failover_version();
         if state.execution_state().status() != WorkflowExecutionStatus::Terminated
             || info.base_execution_info.is_some()
-            || info.reset_run_id == key.run_id
+            || info.reset_run_id != winner.run_id
+            || state.namespace().failover_version() != epoch
+            || state.has_buffered_events()
+            || !info.transition_history.is_empty()
             || state.last_write_version()? != epoch
             || histories.histories.len() > 2
             || remote.items.len() != 1
@@ -117,8 +148,6 @@ impl WorkflowApi {
         }
         // Commit the winner first. If the branch write fails, the durable request
         // ID and exact attributes on the winner distinguish retry from collision.
-        let winner = WorkflowKey::new(&key.namespace_id, &key.workflow_id, &info.reset_run_id);
-        let mut current = self.request_lease(&shard, winner).await?;
         let run = current.state().expect("loaded");
         let current_info = run.execution_info();
         if !run.is_running()
