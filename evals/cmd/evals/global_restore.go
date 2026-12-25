@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -33,6 +34,8 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	gateway               *nexusTLSGateway
+	relayAddress          string
 	name, address, config string
 	httpPort              int
 	env                   []string
@@ -74,6 +77,9 @@ func stopRestoreServer(cmd *exec.Cmd) error {
 }
 
 func (c *restoreCluster) close() error {
+	if c.gateway != nil {
+		defer c.gateway.Close()
+	}
 	if c.conn != nil {
 		c.conn.Close()
 	}
@@ -118,6 +124,17 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
             enabled: true
             initialFailoverVersion: 1
             rpcAddress: "127.0.0.1:7233"`, 1)
+		if c.relayAddress != "" {
+			config = strings.ReplaceAll(config, "127.0.0.1:7233", c.relayAddress)
+		}
+	}
+	c.httpPort = 7243 + offset
+	if dir := os.Getenv("NEXUS_TLS_DIR"); dir != "" {
+		c.gateway, err = startNexusTLS(dir, c.httpPort)
+		if err != nil {
+			return err
+		}
+		config = strings.Replace(config, "    tls:\n        refreshInterval:", "    tls:\n"+c.gateway.settings+"        refreshInterval:", 1)
 	}
 	c.config = filepath.Join(os.Getenv("RESULTS"), c.name+".yaml")
 	if err := os.WriteFile(c.config, []byte(config), 0600); err != nil {
@@ -132,7 +149,9 @@ func (c *restoreCluster) start(ctx context.Context, offset int) error {
 	for name, port := range map[string]int{"FRONTEND": 7233, "HISTORY": 7234, "MATCHING": 7235, "WORKER": 7239} {
 		c.env = append(c.env, fmt.Sprintf("%s_GRPC_PORT=%d", name, port+offset), fmt.Sprintf("%s_MEMBERSHIP_PORT=%d", name, port+offset-300))
 	}
-	c.httpPort = 7243 + offset
+	if c.gateway != nil {
+		c.env = append(c.env, "CLUSTER_HTTP_ADDRESS="+c.gateway.address)
+	}
 	c.env = append(c.env, fmt.Sprintf("FRONTEND_HTTP_PORT=%d", c.httpPort))
 	c.address = fmt.Sprintf("127.0.0.1:%d", 7233+offset)
 	c.conn, err = grpc.NewClient(c.address, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -232,6 +251,17 @@ func globalRestore() (err error) {
 	if err := active.start(ctx, 0); err != nil {
 		return err
 	}
+	var relay *gapRelay
+	if os.Getenv("HISTORY_BACKFILL") == "true" {
+		relay = &gapRelay{source: active.conn}
+		address, stop, e := relay.listen()
+		if e != nil {
+			return e
+		}
+		defer stop()
+		standby.relayAddress = address
+		active.address = address
+	}
 	if err := standby.start(ctx, 1000); err != nil {
 		return err
 	}
@@ -295,16 +325,38 @@ func globalRestore() (err error) {
 	if _, err := active.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
+	if relay != nil {
+		if err := compareFailover(ctx, active, standby, nil, true, "retry"); err != nil {
+			return err
+		}
+		if !relay.dropped.Load() || !relay.repaired.Load() {
+			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
+		}
+		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		return nil
+	}
+	if os.Getenv("HISTORY_CONTINUE") == "true" {
+		for _, successor := range []string{"continue", "retry", "cron", "cron-failure"} {
+			if err := compareFailover(ctx, active, standby, nil, true, successor); err != nil {
+				return fmt.Errorf("%s successor: %w", successor, err)
+			}
+		}
+		return nil
+	}
 	if os.Getenv("HISTORY_FORK") == "true" {
 		for i := 0; i < 3; i++ {
-			if err := compareFailover(ctx, active, standby); err != nil {
+			if err := compareFailover(ctx, active, standby, nil, true, ""); err != nil {
 				return fmt.Errorf("fork trial %d: %w", i+1, err)
 			}
 		}
 		return nil
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	goHTTP := make(map[int64][]nexusHTTPResult)
+	if err := compareFailover(ctx, active, standby, goHTTP, true, ""); err != nil {
 		return fmt.Errorf("Go failover: %w", err)
+	}
+	if err := checkNexusTLS("Go", active, standby); err != nil {
+		return err
 	}
 	var want *op.DescribeNamespaceRestoreResponse
 	var previousRun string
@@ -341,6 +393,36 @@ func globalRestore() (err error) {
 	if err != nil {
 		return err
 	}
+	// Go History schedules the operations. Keep them outside the restore
+	// namespace so the exact refresh counts remain independent of callbacks.
+	callbackNS := "callbacks-" + uuid.NewString()
+	var pending []httpCompletion
+	var goCallbacks []nexusHTTPResult
+	if mode := os.Getenv("RESTORE_RUST_PEERS"); mode == "go" || mode == "matching" {
+		_, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+			Namespace: callbackNS, IsGlobalNamespace: true, ActiveClusterName: active.name,
+			Clusters:                         []*replicationpb.ClusterReplicationConfig{{ClusterName: active.name}, {ClusterName: standby.name}},
+			WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+		})
+		if err != nil {
+			return err
+		}
+		if err := standby.waitState(ctx, callbackNS, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
+			return err
+		}
+		pending, err = prepareHTTPCompletions(ctx, callbackNS)
+		if err != nil {
+			return fmt.Errorf("prepare global callbacks: %w", err)
+		}
+		goCallbacks, err = completeHTTPAt(ctx, active.workflow, callbackNS, pending, 0, standby.httpPort)
+		if err != nil {
+			return fmt.Errorf("Go forwarded callbacks: %w", err)
+		}
+	}
+	if standby.gateway != nil {
+		standby.gateway.calls.Store(0)
+		active.gateway.calls.Store(0)
+	}
 	if err := standby.swap(ctx, os.Getenv("RUST_SERVER"), "rust"); err != nil {
 		return err
 	}
@@ -361,6 +443,16 @@ func globalRestore() (err error) {
 	candidate, err := restoreRejections(ctx, active, standby, name, want)
 	if err != nil {
 		return err
+	}
+	if len(pending) > 0 {
+		got, err := completeHTTPAt(ctx, active.workflow, callbackNS, pending, 1, standby.httpPort)
+		if err != nil {
+			return fmt.Errorf("Rust forwarded callbacks: %w", err)
+		}
+		if !slices.Equal(goCallbacks, got) {
+			return fmt.Errorf("standby callbacks: Go %+v, Rust %+v", goCallbacks, got)
+		}
+		fmt.Printf("matched %d forwarded callback responses with terminal histories\n", len(got))
 	}
 	if err := compareAnswers("restore rejections", 0, baseline, candidate); err != nil {
 		return err
@@ -406,7 +498,10 @@ func globalRestore() (err error) {
 	if err := check(standby); err != nil {
 		return err
 	}
-	if err := compareFailover(ctx, active, standby); err != nil {
+	if err := compareFailover(ctx, active, standby, goHTTP, false, ""); err != nil {
+		return err
+	}
+	if err := checkNexusTLS("Rust", active, standby); err != nil {
 		return err
 	}
 	for _, c := range []*restoreCluster{active, standby} {
@@ -422,7 +517,7 @@ func globalRestore() (err error) {
 
 // Promotion starts in the active cell at version 1. Failover to the peer
 // advances to 2 and switching back uses the next increment (11).
-func compareFailover(ctx context.Context, active, standby *restoreCluster) error {
+func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTTP map[int64][]nexusHTTPResult, baseline bool, successor string) error {
 	name := "promote-" + uuid.NewString()
 	if _, err := active.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
 		Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
@@ -491,8 +586,12 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 			}
 			if i == sourceIndex+1 && takeover != nil {
 				local := metadata.AppendToOutgoingContext(ctx, "xdc-redirection", "false")
+				terminate := takeover
+				if successor != "" {
+					terminate = &commonpb.WorkflowExecution{WorkflowId: takeover.WorkflowId}
+				}
 				if _, err := target.workflow.TerminateWorkflowExecution(local, &wf.TerminateWorkflowExecutionRequest{
-					Namespace: name, WorkflowExecution: takeover, Reason: "replication takeover",
+					Namespace: name, WorkflowExecution: terminate, Reason: "replication takeover",
 				}); err != nil {
 					return fmt.Errorf("terminate original run after takeover: %w", err)
 				}
@@ -504,12 +603,40 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				if len(events) != 3 || events[0].Version != versions[sourceIndex] || events[1].Version != versions[sourceIndex] || events[2].Version != version || events[2].EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED {
 					return fmt.Errorf("unexpected takeover events %v", events)
 				}
-				fmt.Printf("new owner terminated original replicated run at version %d\n", version)
+				fmt.Printf("new owner terminated replicated run %s at version %d\n", takeover.RunId, version)
+			}
+			// Fork and continuation runs exercise History without a Frontend swap.
+			if goHTTP != nil {
+				// Reject the wrong certificate before successful dispatches can
+				// populate the Go HTTP/2 connection pool for this destination.
+				var answers []nexusHTTPResult
+				if target.gateway != nil {
+					rejection, err := target.gateway.rejectWrongName(ctx, previous.httpPort, name)
+					if err != nil {
+						return err
+					}
+					answers = append(answers, rejection)
+				}
+				dispatches, err := dispatchAt(ctx, target.workflow, previous.operator, name, previous.httpPort, true)
+				if err != nil {
+					return fmt.Errorf("Nexus forwarding at version %d: %w", version, err)
+				}
+				answers = append(answers, dispatches...)
+				if baseline {
+					goHTTP[version] = answers
+				} else if !slices.Equal(goHTTP[version], answers) {
+					return fmt.Errorf("Nexus forwarding at version %d: Go %+v, Rust %+v", version, goHTTP[version], answers)
+				}
+				fmt.Printf("Nexus forwarding to %s at version %d, %d responses\n", target.name, version, len(answers))
 			}
 		}
 		if i == sourceIndex && (mode == "receiver" || mode == "receiver-reverse" || mode == "go" || strings.HasPrefix(mode, "sender")) {
 			replica := []*restoreCluster{standby, active}[i]
 			request := smokeStartRequest(name)
+			configureSuccessor(request, successor)
+			if os.Getenv("HISTORY_BACKFILL") == "true" {
+				request.WorkflowId = "gap-" + request.WorkflowId
+			}
 			if fork != nil {
 				request.WorkflowId = shardOneWorkflow(fork.ns)
 			}
@@ -540,6 +667,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster) error
 				return nil
 			}); err != nil {
 				return err
+			}
+			if successor != "" {
+				next, err := continueReplica(ctx, target, replica, request, takeover, version, successor)
+				if err != nil {
+					return fmt.Errorf("continue replicated run: %w", err)
+				}
+				takeover = next
 			}
 		}
 	}
@@ -736,7 +870,13 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 		}
 		return nil
 	}
-	_, history, err := workflowSmokeFrom(ctx, previous.workflow, target.workflow, name, target.httpPort)
+	if err := awaitRestore(ctx, "Both HTTP gateways observed failover to "+target.name, func(ctx context.Context) error {
+		return probeNexusOwners(ctx, name, previous.httpPort, target.httpPort)
+	}); err != nil {
+		return err
+	}
+	starter := failoverStarter{previous.workflow, previous.name, target.name}
+	_, history, err := workflowSmokeFrom(ctx, starter, target.workflow, name, target.httpPort)
 	if err != nil {
 		return err
 	}
@@ -747,4 +887,37 @@ func checkFailoverRouting(ctx context.Context, name string, previous, target *re
 	}
 	fmt.Printf("forwarded start to %s and completed five events at version %d\n", target.name, version)
 	return nil
+}
+
+// A forwarded signal can converge before Start. Retry only the exact old
+// owner rejection, through the same Frontend, with the same request ID and
+// within workflowSmokeFrom's original start deadline.
+type failoverStarter struct {
+	wf.WorkflowServiceClient
+	previous, target string
+}
+
+func (s failoverStarter) StartWorkflowExecution(ctx context.Context, req *wf.StartWorkflowExecutionRequest, opts ...grpc.CallOption) (*wf.StartWorkflowExecutionResponse, error) {
+	for {
+		resp, err := s.WorkflowServiceClient.StartWorkflowExecution(ctx, req, opts...)
+		if status.Code(err) != codes.FailedPrecondition {
+			return resp, err
+		}
+		stale := false
+		for _, detail := range status.Convert(err).Details() {
+			if d, ok := detail.(*errorpb.NamespaceNotActiveFailure); ok && d.Namespace == req.Namespace && d.CurrentCluster == s.previous && d.ActiveCluster == s.target {
+				stale = true
+				break
+			}
+		}
+		if !stale {
+			return nil, err
+		}
+		fmt.Printf("waiting for %s to forward the same start to %s\n", s.previous, s.target)
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
 }
