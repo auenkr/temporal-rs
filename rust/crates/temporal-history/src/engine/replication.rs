@@ -167,7 +167,7 @@ impl WorkflowApi {
                 .cluster_name_for_failover_version(true, version)
                 != source
             || if former {
-                ns.active_cluster_name() != local
+                (ns.active_cluster_name() != local && ns.active_cluster_name() != source)
                     || !ns
                         .replication_config()
                         .failover_history
@@ -220,6 +220,11 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
+        if former && ns.active_cluster_name() == source {
+            // After A -> B -> A, restarting A may replay A's first epoch
+            // from its persisted cursor. This path must never write history.
+            return backfill::verify_replay(shard.as_ref(), &key, &history, &batches, &successor, task.base_execution_info.as_ref()).await;
+        }
         if former && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
             return Err(Error::NotPorted("former-owner reset or continuation"));
         }

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	errorpb "go.temporal.io/api/errordetails/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	op "go.temporal.io/api/operatorservice/v1"
@@ -380,10 +381,29 @@ func globalRestore() (err error) {
 			return fmt.Errorf("stream repair not observed: dropped=%v fetched=%v", relay.dropped.Load(), relay.repaired.Load())
 		}
 		fmt.Println("verified missing stream event 3 recovered through raw history (2,4)")
+		if os.Getenv("GAP_ORDER")=="restart" && os.Getenv("RESTORE_RUST_PEERS")=="sender-rust" {
+			early:=relay.early.Load()
+			if early==nil{return fmt.Errorf("no forward retry start captured")}
+			a:=early.GetHistoryTaskAttributes()
+			data:=a.Events
+			if data==nil && len(a.EventsBatches)==1 {data=a.EventsBatches[0]}
+			h:=new(historypb.History)
+			if err:=proto.Unmarshal(data.GetData(),h);err!=nil || len(h.Events)==0{return fmt.Errorf("invalid replay fixture")}
+			h.Events[0].TaskId++
+			raw,err:=proto.Marshal(h)
+			if err!=nil{return err}
+			conn,err:=grpc.NewClient("127.0.0.1:8234",grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err!=nil{return err}
+			defer conn.Close()
+			_,err=historyservice.NewHistoryServiceClient(conn).ReplicateEventsV2(ctx,&historyservice.ReplicateEventsV2Request{NamespaceId:a.NamespaceId,WorkflowExecution:&commonpb.WorkflowExecution{WorkflowId:a.WorkflowId,RunId:a.RunId},VersionHistoryItems:a.VersionHistoryItems,Events:&commonpb.DataBlob{EncodingType:enumspb.ENCODING_TYPE_PROTO3,Data:raw}})
+			if err==nil || !strings.Contains(err.Error(),"earlier epoch event mismatch"){return fmt.Errorf("changed earlier epoch replay returned %v",err)}
+			fmt.Println("verified changed earlier epoch payload rejected")
+		}
 		if err := compareFailover(ctx, active, standby, nil, true, "reset-gap"); err != nil {
 			return err
 		}
 		request, run := relay.resetRequest.Load(), relay.resetRun.Load()
+		if os.Getenv("GAP_ORDER")=="restart" && !relay.replayed.Load(){return fmt.Errorf("earlier epoch replay not exercised")}
 		if !relay.resetDropped.Load() || request == nil || run == nil || *request != *run {
 			return fmt.Errorf("missing raw reset recovery for the reset run")
 		}
