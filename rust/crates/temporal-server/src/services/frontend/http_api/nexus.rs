@@ -1,5 +1,6 @@
 //! Incoming Nexus HTTP calls have their own protocol and failure envelope.
 //! Decode each path component only after splitting, so escaped slashes stay in IDs.
+mod forward;
 mod response;
 use super::*;
 use response::dispatch_response;
@@ -230,11 +231,13 @@ impl Call<'_> {
             .authorize(COMPLETE_NEXUS_OPERATION, ns.name(), "")
             .await?;
         if !ns.is_active_in(shared.cluster.current_cluster_name()) {
-            return Err(Error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cluster inactive".into(),
-                None,
-            ));
+            let path = format!(
+                "/namespaces/{}/nexus/callback",
+                temporal_nexus::url::escape_segment(ns.name())
+            );
+            return self
+                .forward(ns.name(), ns.is_global(), ns.active_cluster_name(), path)
+                .await;
         }
         let token = self.header("nexus-operation-token");
         let limit = keys::hsm_nexus_operation::MAX_OPERATION_TOKEN_LENGTH
@@ -400,11 +403,24 @@ impl Call<'_> {
             .map_err(|err| lookup(err, format!("namespace not found: {name:?}")))?;
         let admission = self.authorize(api, &name, &endpoint_name).await?;
         if !ns.is_active_in(shared.cluster.current_cluster_name()) {
-            return Err(Error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "cluster inactive".into(),
-                None,
-            ));
+            use temporal_nexus::url::escape_segment;
+            let route = if endpoint.is_some()
+                && !keys::FRONTEND_NEXUS_FORWARD_REQUEST_USE_ENDPOINT_DISPATCH
+                    .get(&shared.dynamic_config)
+                    .get()
+            {
+                format!(
+                    "/namespaces/{}/task-queues/{}/nexus-services/{}",
+                    escape_segment(&name),
+                    escape_segment(&queue),
+                    path.join("/")
+                )
+            } else {
+                self.uri.path().to_owned()
+            };
+            return self
+                .forward(&name, ns.is_global(), ns.active_cluster_name(), route)
+                .await;
         }
         let blacklist = keys::FRONTEND_NEXUS_REQUEST_HEADERS_BLACKLIST
             .get(&shared.dynamic_config)
