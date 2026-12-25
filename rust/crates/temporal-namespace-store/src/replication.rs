@@ -402,9 +402,11 @@ pub async fn merge_dlq(
     let (tasks, token) = queue
         .get_messages_from_dlq(ack_level, last_message_id, page_size, page_token)
         .await?;
-    let Some(merged) = tasks.last().map(|task| task.source_task_id) else {
+    let (Some(first), Some(last)) = (tasks.first(), tasks.last()) else {
         return Ok(token);
     };
+    // Go deletes from the ack level. With a page token, that includes tasks that this page skipped.
+    let merged = (first.source_task_id - 1, last.source_task_id);
     for task in &tasks {
         let Some(Attributes::NamespaceTaskAttributes(task)) = &task.attributes else {
             return Err(ServiceError::internal(
@@ -414,7 +416,7 @@ pub async fn merge_dlq(
         executor.execute(task, None).await?;
     }
     queue
-        .range_delete_messages_from_dlq(ack_level, merged)
+        .range_delete_messages_from_dlq(merged.0, merged.1)
         .await
         .inspect_err(|error| tracing::error!(%error, "Failed to delete merged namespace tasks."))?;
     Ok(token)

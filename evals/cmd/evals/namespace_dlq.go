@@ -1,0 +1,330 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+
+	op "go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+)
+
+// The queue_type of the namespace replication queue. Its DLQ has the negative one.
+const (
+	sourceQueue = "1"
+	deadQueue   = "-1"
+)
+
+// noAck is the ack level of a DLQ that Go has never merged or purged.
+const noAck = int64(-1)
+
+// purgedAck is what a purge without an end stores.
+const purgedAck = int64(1<<63 - 1)
+
+func (c *workerCluster) sql(ctx context.Context, query string) (string, error) {
+	cmd := exec.CommandContext(ctx, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", os.Getenv("SQL_HOST"),
+		"-p", os.Getenv("SQL_PORT"), "-U", os.Getenv("SQL_USER"), "-d", "global_"+c.name, "-c", query)
+	cmd.Env = append(os.Environ(), "PGPASSWORD="+os.Getenv("SQL_PASSWORD"))
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", query, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (c *workerCluster) saveAcks(ctx context.Context, queue string) (string, error) {
+	return c.sql(ctx, "SELECT encode(data, 'hex') FROM queue_metadata WHERE queue_type = "+queue)
+}
+
+// restoreAcks also resets the version of a DLQ, because Go updates its ack level only at version 0.
+func (c *workerCluster) restoreAcks(ctx context.Context, queue, saved string) error {
+	version := "version + 1"
+	if queue == deadQueue {
+		version = "0"
+	}
+	_, err := c.sql(ctx, "UPDATE queue_metadata SET data = decode('"+saved+"', 'hex'), version = "+version+" WHERE queue_type = "+queue)
+	return err
+}
+
+// stored returns the IDs and the ack level of the DLQ in the database.
+func (c *workerCluster) stored(ctx context.Context) (string, int64, error) {
+	ids, err := c.sql(ctx, "SELECT coalesce(string_agg(message_id::text, ',' ORDER BY message_id), '') FROM queue WHERE queue_type = "+deadQueue)
+	if err != nil {
+		return "", 0, err
+	}
+	data, err := c.sql(ctx, "SELECT convert_from(data, 'UTF8') FROM queue_metadata WHERE queue_type = "+deadQueue)
+	if err != nil {
+		return "", 0, err
+	}
+	var metadata persistencespb.QueueMetadata
+	if err := protojson.Unmarshal([]byte(data), &metadata); err != nil {
+		return "", 0, fmt.Errorf("ack level %s: %w", data, err)
+	}
+	for _, ack := range metadata.ClusterAckLevels {
+		return ids, ack, nil
+	}
+	return ids, noAck, nil
+}
+
+// deadLetterProbe has a Go and a Rust frontend on the standby cluster at the same time.
+type deadLetterProbe struct {
+	replicationPair
+	frontends map[string]*grpc.ClientConn
+}
+
+// expect waits for the rows of the DLQ, then compares its ack level and what both frontends show.
+func (p deadLetterProbe) expect(ctx context.Context, step, ids string, ack int64, visible ...string) error {
+	return awaitRestore(ctx, fmt.Sprintf("%s: rows [%s], ack %d, %d visible", step, ids, ack, len(visible)), func(ctx context.Context) error {
+		gotIDs, gotAck, err := p.standby.stored(ctx)
+		if err != nil {
+			return err
+		}
+		if gotIDs != ids || gotAck != ack {
+			return fmt.Errorf("rows [%s], ack %d", gotIDs, gotAck)
+		}
+		for version, conn := range p.frontends {
+			tasks, err := deadLetters(ctx, conn)
+			if err != nil {
+				return fmt.Errorf("%s: %w", version, err)
+			}
+			var names []string
+			for _, task := range tasks {
+				names = append(names, task.GetNamespaceTaskAttributes().GetInfo().GetName())
+			}
+			if !slices.Equal(names, visible) {
+				return fmt.Errorf("%s shows %v instead of %v", version, names, visible)
+			}
+		}
+		return nil
+	})
+}
+
+func (p deadLetterProbe) worker(ctx context.Context, version, label string) error {
+	if err := p.standby.stopWorker(); err != nil {
+		return err
+	}
+	var err error
+	p.standby.worker, err = p.standby.launch(ctx, os.Getenv(version+"_SERVER"), "worker-dlq-"+label, "worker")
+	return err
+}
+
+// free removes local namespaces, so that their tasks can be applied. Without the deletion workflow,
+// because that needs a Go Worker.
+func (p deadLetterProbe) free(ctx context.Context, names ...string) error {
+	for _, name := range names {
+		if _, err := p.standby.sql(ctx, "DELETE FROM namespaces WHERE name = '"+name+"'"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p deadLetterProbe) merge(ctx context.Context, version string) error {
+	// Go stores only the ack level of the first page.
+	pageSize := map[string]int32{"GO": 10, "RUST": 1}[version]
+	if err := mergeDeadLetters(ctx, p.frontends[version], pageSize); err != nil {
+		return fmt.Errorf("merge through %s: %w", version, err)
+	}
+	return nil
+}
+
+func (p deadLetterProbe) applied(ctx context.Context, names ...string) error {
+	for _, name := range names {
+		if _, err := p.same(ctx, name, "applied "+name, 1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p deadLetterProbe) missing(ctx context.Context, name string) error {
+	if _, err := p.standby.describe(ctx, name); status.Code(err) != codes.NotFound {
+		return fmt.Errorf("%s was applied although it was hidden: %v", name, err)
+	}
+	return nil
+}
+
+// redeliver makes the source forget that the standby read the task of a collision, as if the Worker
+// had crashed after its write to the DLQ, and lets another Worker take over.
+func (p deadLetterProbe) redeliver(ctx context.Context, next, label, first string, ack int64) (string, error) {
+	// The Worker acknowledges earlier tasks with its next poll, about a second later.
+	time.Sleep(5 * time.Second)
+	acks, err := p.active.saveAcks(ctx, sourceQueue)
+	if err != nil {
+		return "", err
+	}
+	name, _, err := p.collide(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := awaitRestore(ctx, label+": first delivery", func(ctx context.Context) error {
+		ids, got, err := p.standby.stored(ctx)
+		if err != nil || ids != first || got != ack {
+			return fmt.Errorf("rows [%s], ack %d, %v", ids, got, err)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	if err := p.standby.stopWorker(); err != nil {
+		return "", err
+	}
+	if err := p.active.restoreAcks(ctx, sourceQueue, acks); err != nil {
+		return "", err
+	}
+	return name, p.worker(ctx, next, label)
+}
+
+// deadLetterTakeover merges, empties and refills the DLQ with Go and Rust in both orders. SQL
+// queues number messages from the highest stored ID, so the IDs start again when the DLQ is empty,
+// while the ack level that Go stores remains.
+func (r replicationPair) deadLetterTakeover(ctx context.Context, clashes []string) error {
+	extra := *r.standby.restoreCluster
+	extra.env = append(slices.Clone(extra.env), "FRONTEND_GRPC_PORT=9233", "FRONTEND_MEMBERSHIP_PORT=9933", "FRONTEND_HTTP_PORT=9243")
+	rust, err := extra.launch(ctx, os.Getenv("RUST_SERVER"), "frontend-rust", "frontend")
+	if err != nil {
+		return err
+	}
+	r.standby.peers = append(r.standby.peers, rust)
+	conn, err := grpc.NewClient("127.0.0.1:9233", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	p := deadLetterProbe{r, map[string]*grpc.ClientConn{"GO": r.standby.conn, "RUST": conn}}
+
+	unacked, err := p.standby.saveAcks(ctx, deadQueue)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "messages of Go, Rust and Go Workers", "0,1,2", noAck, clashes...); err != nil {
+		return err
+	}
+	for _, name := range clashes {
+		wait, cancel := context.WithTimeout(ctx, time.Minute)
+		_, err := p.standby.operator.DeleteNamespace(wait, &op.DeleteNamespaceRequest{Namespace: name})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("delete %s: %w", name, err)
+		}
+	}
+	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, clashes...), p.expect(ctx, "Rust emptied the DLQ", "", noAck)); err != nil {
+		return err
+	}
+
+	// Rust Worker, crash, Go Worker, Go merge.
+	if err := p.worker(ctx, "RUST", "rust"); err != nil {
+		return err
+	}
+	a, err := p.redeliver(ctx, "GO", "rust-to-go", "0", noAck)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "refill after a Rust merge, delivered twice", "0,1", noAck, a, a); err != nil {
+		return err
+	}
+	if err := errors.Join(p.free(ctx, a), p.merge(ctx, "GO"), p.applied(ctx, a), p.expect(ctx, "Go emptied the DLQ", "", 1)); err != nil {
+		return err
+	}
+
+	// The ack level of Go hides the next messages from both. Go Worker, crash, Rust Worker, Rust merge.
+	b, _, err := p.collide(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "refill after a Go merge is hidden", "0", 1); err != nil {
+		return err
+	}
+	c, err := p.redeliver(ctx, "RUST", "go-to-rust", "0,1", 1)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "delivered twice, first one hidden", "0,1,2", 1, c); err != nil {
+		return err
+	}
+	if err := errors.Join(p.free(ctx, b, c), p.merge(ctx, "RUST"), p.applied(ctx, c)); err != nil {
+		return err
+	}
+	for _, version := range []string{"GO", "RUST"} {
+		if err := errors.Join(p.merge(ctx, version), p.missing(ctx, b), p.expect(ctx, "hidden messages stay after a merge", "0,1", 1)); err != nil {
+			return err
+		}
+	}
+	d, _, err := p.collide(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "the first ID above the ack level", "0,1,2", 1, d); err != nil {
+		return err
+	}
+	if err := errors.Join(p.free(ctx, d), p.merge(ctx, "GO"), p.applied(ctx, d), p.expect(ctx, "Go cannot store a second ack level", "0,1", 1)); err != nil {
+		return err
+	}
+	e, _, err := p.collide(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "messages above the first ack level stay visible", "0,1,2", 1, e); err != nil {
+		return err
+	}
+
+	// All stored messages are unmerged, so a lower ack level recovers them.
+	if err := errors.Join(p.standby.restoreAcks(ctx, deadQueue, unacked), p.free(ctx, e)); err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "ack level reset", "0,1,2", noAck, b, c, e); err != nil {
+		return err
+	}
+	if err := errors.Join(p.merge(ctx, "RUST"), p.applied(ctx, a, b, c, d, e), p.expect(ctx, "Rust merged the recovered messages", "", noAck)); err != nil {
+		return err
+	}
+
+	// A merge of an empty DLQ.
+	if err := errors.Join(p.merge(ctx, "RUST"), p.expect(ctx, "empty Rust merge", "", noAck)); err != nil {
+		return err
+	}
+	if err := errors.Join(p.merge(ctx, "GO"), p.expect(ctx, "empty Go merge", "", 0)); err != nil {
+		return err
+	}
+	last, _, err := p.collide(ctx)
+	if err != nil {
+		return err
+	}
+	if err := p.expect(ctx, "refill after an empty Go merge is hidden", "0", 0); err != nil {
+		return err
+	}
+	for _, version := range []string{"GO", "RUST"} {
+		if err := errors.Join(p.standby.restoreAcks(ctx, deadQueue, unacked), p.expect(ctx, "before a purge", "0", noAck, last)); err != nil {
+			return err
+		}
+		if _, err := adminservice.NewAdminServiceClient(p.frontends[version]).PurgeDLQMessages(ctx, &adminservice.PurgeDLQMessagesRequest{
+			Type: enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE,
+		}); err != nil {
+			return fmt.Errorf("purge through %s: %w", version, err)
+		}
+		if err := p.expect(ctx, version+" purge", "", purgedAck); err != nil {
+			return err
+		}
+		if last, _, err = p.collide(ctx); err != nil {
+			return err
+		}
+		if err := p.expect(ctx, "refill after a "+version+" purge is hidden", "0", purgedAck); err != nil {
+			return err
+		}
+	}
+	return nil
+}

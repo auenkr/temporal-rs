@@ -5,6 +5,7 @@ on:
     branches: [main, "worker/**", t3/claude-m8-namespace-replication-worker]
     paths:
       - .github/workflows/namespace-replication.yml
+      - evals/cmd/evals/namespace_dlq.go
       - evals/cmd/evals/namespace_replication.go
       - evals/config/namespace-replication.yaml
       - rust/crates/temporal-namespace-store/src/replication.rs

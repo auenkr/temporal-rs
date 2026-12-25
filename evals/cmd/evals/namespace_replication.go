@@ -96,8 +96,8 @@ func (c *workerCluster) describe(ctx context.Context, name string) (*wf.Describe
 }
 
 // deadLetters reads all messages with a page size of one, to cover the page tokens.
-func (c *workerCluster) deadLetters(ctx context.Context) ([]*replicationspb.ReplicationTask, error) {
-	admin := adminservice.NewAdminServiceClient(c.conn)
+func deadLetters(ctx context.Context, conn *grpc.ClientConn) ([]*replicationspb.ReplicationTask, error) {
+	admin := adminservice.NewAdminServiceClient(conn)
 	var tasks []*replicationspb.ReplicationTask
 	var token []byte
 	for {
@@ -114,12 +114,12 @@ func (c *workerCluster) deadLetters(ctx context.Context) ([]*replicationspb.Repl
 	}
 }
 
-func (c *workerCluster) mergeDeadLetters(ctx context.Context, end int64) error {
-	admin := adminservice.NewAdminServiceClient(c.conn)
+func mergeDeadLetters(ctx context.Context, conn *grpc.ClientConn, pageSize int32) error {
+	admin := adminservice.NewAdminServiceClient(conn)
 	var token []byte
 	for {
 		page, err := admin.MergeDLQMessages(ctx, &adminservice.MergeDLQMessagesRequest{
-			Type: enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE, InclusiveEndMessageId: end, MaximumPageSize: 1, NextPageToken: token,
+			Type: enumsspb.DEAD_LETTER_QUEUE_TYPE_NAMESPACE, MaximumPageSize: pageSize, NextPageToken: token,
 		})
 		if err != nil {
 			return err
@@ -197,6 +197,24 @@ func (p replicationPair) userData(ctx context.Context, from, to *workerCluster, 
 	})
 }
 
+// collide registers a local namespace, whose ID blocks the task of a replicated one for good.
+func (p replicationPair) collide(ctx context.Context) (string, *wf.DescribeNamespaceResponse, error) {
+	name := "clash-" + uuid.NewString()
+	if _, err := p.standby.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
+		Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
+	}); err != nil {
+		return "", nil, fmt.Errorf("local namespace: %w", err)
+	}
+	local, err := p.standby.describe(ctx, name)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := p.register(ctx, name, "clash"); err != nil {
+		return "", nil, fmt.Errorf("clashing namespace: %w", err)
+	}
+	return name, local, nil
+}
+
 // stage replaces both Workers and returns the replicated records and the name that ended in the DLQ.
 func (p replicationPair) stage(ctx context.Context, label, binary string, letters int) ([]proto.Message, string, error) {
 	fmt.Printf("== %s workers\n", label)
@@ -239,22 +257,12 @@ func (p replicationPair) stage(ctx context.Context, label, binary string, letter
 		return nil, "", err
 	}
 
-	// A local namespace with the same name but another ID blocks the task for good.
-	clash := "clash-" + uuid.NewString()
-	if _, err := p.standby.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{
-		Namespace: clash, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour),
-	}); err != nil {
-		return nil, "", fmt.Errorf("local namespace: %w", err)
-	}
-	local, err := p.standby.describe(ctx, clash)
+	clash, local, err := p.collide(ctx)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := p.register(ctx, clash, "clash"); err != nil {
-		return nil, "", fmt.Errorf("clashing namespace: %w", err)
-	}
 	if err := awaitRestore(ctx, label+": clash is in the DLQ", func(ctx context.Context) error {
-		tasks, err := p.standby.deadLetters(ctx)
+		tasks, err := deadLetters(ctx, p.standby.conn)
 		if err != nil {
 			return err
 		}
@@ -296,67 +304,8 @@ func (p replicationPair) stage(ctx context.Context, label, binary string, letter
 	return records, clash, nil
 }
 
-// merge frees the clashing names and applies the messages of both worker versions through both
-// frontend versions. The Workers must be Go, because they run the deletion workflow.
-func (p replicationPair) merge(ctx context.Context, clashes []string) error {
-	for _, name := range clashes {
-		wait, cancel := context.WithTimeout(ctx, time.Minute)
-		_, err := p.standby.operator.DeleteNamespace(wait, &op.DeleteNamespaceRequest{Namespace: name})
-		cancel()
-		if err != nil {
-			return fmt.Errorf("delete %s: %w", name, err)
-		}
-	}
-	before, err := p.standby.deadLetters(ctx)
-	if err != nil {
-		return err
-	}
-	last := len(clashes) - 1
-	if len(before) != len(clashes) {
-		return fmt.Errorf("expected %d messages, got %v", len(clashes), before)
-	}
-	if err := p.standby.mergeDeadLetters(ctx, before[last-1].SourceTaskId); err != nil {
-		return fmt.Errorf("merge through Go: %w", err)
-	}
-	for _, name := range clashes[:last] {
-		if _, err := p.same(ctx, name, "Go frontend merged "+name, 1); err != nil {
-			return err
-		}
-	}
-	if _, err := p.standby.describe(ctx, clashes[last]); err == nil {
-		return errors.New("the merge went past its last message")
-	}
-	rest, err := p.standby.deadLetters(ctx)
-	if err != nil {
-		return err
-	}
-	if err := p.standby.swap(ctx, os.Getenv("RUST_SERVER"), "frontend-rust"); err != nil {
-		return err
-	}
-	candidate, err := p.standby.deadLetters(ctx)
-	if err != nil {
-		return err
-	}
-	if len(rest) != 1 || len(candidate) != 1 || !proto.Equal(rest[0], before[last]) || !proto.Equal(rest[0], candidate[0]) {
-		return fmt.Errorf("DLQ differs: Go %v, Rust %v", rest, candidate)
-	}
-	if err := p.standby.mergeDeadLetters(ctx, 0); err != nil {
-		return fmt.Errorf("merge through Rust: %w", err)
-	}
-	if _, err := p.same(ctx, clashes[last], "Rust frontend merged "+clashes[last], 1); err != nil {
-		return err
-	}
-	if err := p.standby.swap(ctx, os.Getenv("GO_SERVER"), "frontend-go-return"); err != nil {
-		return err
-	}
-	if rest, err = p.standby.deadLetters(ctx); err != nil || len(rest) != 0 {
-		return fmt.Errorf("messages after the merge: %v, %v", rest, err)
-	}
-	return nil
-}
-
 func namespaceReplication() (err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 	if err := os.MkdirAll(filepath.Join(os.Getenv("RESULTS"), "namespace-logs"), 0755); err != nil {
 		return err
@@ -400,5 +349,5 @@ func namespaceReplication() (err error) {
 		}
 		fmt.Printf("%d records are the same as with Go workers\n", len(records))
 	}
-	return p.merge(ctx, clashes)
+	return p.deadLetterTakeover(ctx, clashes)
 }

@@ -410,3 +410,48 @@ async fn merges_the_dead_letter_queue_up_to_the_first_error() {
     assert_eq!(*error.kind(), ErrorKind::Internal);
     assert_eq!(read().await, 1);
 }
+
+#[tokio::test]
+async fn a_page_token_does_not_delete_tasks_of_a_refilled_queue() {
+    let standby = standby("replication-dlq-token").await;
+    let queue = standby.factory.namespace_replication_queue().await.unwrap();
+    let publish = async |task| {
+        let task = queued(Attributes::NamespaceTaskAttributes(task));
+        queue.publish_to_dlq(&task).await.unwrap()
+    };
+    let merge = async |token: Vec<u8>| {
+        let page = merge_dlq(&standby.executor, &queue, i64::MAX, 1, &token).await;
+        page.unwrap()
+    };
+
+    assert_eq!(publish(create(ID, "one")).await, 0);
+    let token = merge(Vec::new()).await;
+    assert!(!token.is_empty());
+    // The queue was empty, so the first task gets the ID that the token excludes.
+    assert_eq!(publish(create(OTHER_ID, "two")).await, 0);
+    assert_eq!(publish(update(ID, "one")).await, 1);
+    merge(token).await;
+    assert!(standby.read("two").await.is_none());
+    merge(Vec::new()).await;
+    assert!(standby.read("two").await.is_some());
+}
+
+/// Go leaves such an ack level behind. This is its behavior, and not a wanted one.
+#[tokio::test]
+async fn a_persisted_ack_level_hides_a_refilled_queue_but_deletes_nothing() {
+    let standby = standby("replication-dlq-ack").await;
+    let queue = standby.factory.namespace_replication_queue().await.unwrap();
+    queue.update_dlq_ack_level(0).await.unwrap();
+    for (id, task) in [(0, create(ID, "one")), (1, create(OTHER_ID, "two"))] {
+        let task = queued(Attributes::NamespaceTaskAttributes(task));
+        assert_eq!(queue.publish_to_dlq(&task).await.unwrap(), id);
+    }
+    for _ in 0..2 {
+        (merge_dlq(&standby.executor, &queue, i64::MAX, 10, &[]).await).unwrap();
+        assert!(standby.read("one").await.is_none());
+        assert!(standby.read("two").await.is_some());
+        let left = queue.get_messages_from_dlq(-1, i64::MAX, 10, &[]).await;
+        assert_eq!(left.unwrap().0.len(), 1);
+        assert_eq!(queue.get_dlq_ack_level().await.unwrap(), 0);
+    }
+}
