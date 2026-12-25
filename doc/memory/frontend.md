@@ -1210,3 +1210,37 @@ trust roots, forced session revocation, or recovery from partial writes.
 Full CI 51716451356 passed at c89f0c8a, including the Go comparison
 matrix in job 159878039011. This follow-up stays separate from the
 Worker recovery integration.
+
+### Separate callback and TLS rejection evidence
+
+On bd19278b, run 51786059283 exposed two different fixture failures.
+Matching job 160096343624 returned the expected 500 body to the Rust
+v11 probe but presented zero wrong certificates and received no HTTP
+requests. Earlier Rust callbacks had populated the standby HTTP/2 pool.
+Closing connections immediately before the probe can race pool cleanup.
+On d97a7f48 from cdbbe95a both Frontends now complete both wrong-name
+probes before their forwarded callbacks. The probe no longer closes
+connections. Require a fresh invalid certificate, the exact JSON 500
+body and zero HTTP requests, counting all requests before routing.
+
+The separate native Go failure in job 160096343651 was a client write
+reset. In artifact 17849458535 native-https-GO_SERVER.log at 12:53:10,
+peer 127.0.0.1:53302 failed client verification with an unknown authority.
+The reset alone cannot prove rejection. A TLS 1.3 client may start
+writing HTTP data before the server finishes verifying the client.
+
+5af354db includes d97a7f48 and changes the native test. Force the old
+certificate and read the remote unknown-CA alert before writing any HTTP
+data. A reset, EOF, timeout or another alert fails. The Go listener only
+advertises h2, so also check HTTP/1.1 without requiring ALPN negotiation.
+Actions 51788548625 (namespace-smoke.yml with nexus_tls alone) passed on
+Go and Rust for both protocols. Each kept the original session, accepted
+new identities, rejected stale trust and client credentials, and opened
+a fresh successful replacement connection after the rejected client.
+
+On d97a7f48, 51787835055 passed 8/8 and 51787835113 passed 7/8.
+Both matching jobs (160102013040 and 160102012769) saw four wrong
+certificates each, exact 500 responses, no HTTP delivery, and 12 matching
+callback responses with terminal histories. The one failure in the
+earlier fixture was the separate native Go write reset on port 49506
+in job 160102012857. It occurred before the forwarding comparison.
