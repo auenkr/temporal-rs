@@ -63,10 +63,13 @@ fn link_continuation(request: &mut UpdateWorkflowExecutionRequest<Task>) -> Resu
         .tasks
         .get_mut(&Category::REPLICATION)
         .and_then(|tasks| {
-            tasks.iter_mut().rev().find_map(|task| match &mut task.kind {
-                TaskKind::HistoryReplication(h) => Some(h),
-                _ => None,
-            })
+            tasks
+                .iter_mut()
+                .rev()
+                .find_map(|task| match &mut task.kind {
+                    TaskKind::HistoryReplication(h) => Some(h),
+                    _ => None,
+                })
         })
         .ok_or_else(|| Error::internal("missing continuation replication task"))?;
     if tasks.len() != 1
