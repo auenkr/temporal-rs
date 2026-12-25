@@ -37,6 +37,8 @@ type gapRelay struct {
 	blockAck          atomic.Bool
 	unsafeAck         atomic.Bool
 	checks            []func() error
+	conflictID        atomic.Pointer[string]
+	reapplications    atomic.Int32
 	source            *grpc.ClientConn
 	dropped, repaired atomic.Bool
 	resetDropped      atomic.Bool
@@ -64,6 +66,22 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(metadata.NewOutgoingContext(down.Context(), md))
 	defer cancel()
+	if method == adminservice.AdminService_ReapplyEvents_FullMethodName {
+		req := new(adminservice.ReapplyEventsRequest)
+		if err := down.RecvMsg(req); err != nil {
+			return err
+		}
+		resp, err := adminservice.NewAdminServiceClient(r.source).ReapplyEvents(ctx, req)
+		if err != nil {
+			return err
+		}
+		if id := r.conflictID.Load(); id != nil && req.GetWorkflowExecution().GetWorkflowId() == *id && r.reapplications.Add(1) == 1 {
+			// Lose the reply after the active owner has committed. Use a
+			// non-retryable status to expose the failure to the test caller.
+			return status.Error(codes.InvalidArgument, "injected lost reapply response")
+		}
+		return down.SendMsg(resp)
+	}
 	if method == adminservice.AdminService_GetWorkflowExecutionRawHistoryV2_FullMethodName {
 		req := new(adminservice.GetWorkflowExecutionRawHistoryV2Request)
 		if err := down.RecvMsg(req); err != nil {
@@ -180,6 +198,10 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 			keep := batch.ReplicationTasks[:0]
 			for _, task := range batch.ReplicationTasks {
 				a := task.GetHistoryTaskAttributes()
+				if id := r.conflictID.Load(); id != nil && a.GetWorkflowId() == *id {
+					// Keep the new active execution isolated from the old sibling.
+					continue
+				}
 				if strings.HasPrefix(a.GetWorkflowId(), "reset-gap-") {
 					if a.GetBaseExecutionInfo() == nil {
 						r.resetDropped.Store(true)

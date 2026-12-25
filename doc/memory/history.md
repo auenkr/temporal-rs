@@ -1506,3 +1506,23 @@ History and require the same task ID and exact histories again. Shard
 metadata persistence is throttled, so the durable cursor can trail the wire
 ack. In 51763654644 both sender variants passed with IDs 1048600 and
 1048643. Never advance a checkpoint to skip an unresolved earlier task.
+
+### Active signal reapplication
+
+The standby sibling probe at 6a81c19f used a synthetic workflow ID absent on the active cluster. Go returned NotFound before filtering same-cluster events. The active History ReapplyEvents receiver must load the current run by workflow ID, using the supplied run only for the in-memory (run, event ID, version) duplicate key. Go loses that set on cache eviction. A remote signal on a closed workflow can fork a reset, but a run without a workflow task stays closed. Non-signal remote batches remain guarded in Rust. This does not implement passive stale-branch dispatch or state-based replication.
+
+Run namespace-smoke with global_restore and history_backfill enabled. The gap cases call the active Admin endpoint with a distinct source run, local and remote versions, duplicate delivery, an absent workflow, a terminated workflow and a terminated delayed start. Rust also checks rejection of a mixed signal/cancellation batch before mutation.
+
+### Passive signal dispatch for suppressed resets
+
+Branch wip/m6-passive-reapply, runtime and eval head cfdc898f, extends 5b651828. Actions 51761408439 passed all four gap pairings. Each logged two Admin calls and one active signal. Run namespace-smoke.yml with global_restore=true and history_backfill=true.
+
+The live probe forks a losing sibling from a real version-1 reset. The winning reset is terminated at version 2, then ownership returns at version 11. The relay isolates a fresh active execution under that workflow ID so its start cannot overwrite the passive fixture. A direct History ReplicateEventsV2 call delivers the delayed version-2 signal to the suppressed sibling. The real passive service invokes the active Admin ReapplyEvents endpoint. The relay returns InvalidArgument after the first successful remote commit to expose the lost response without automatic transport retries. The failed delivery leaves both passive histories unchanged. Redelivery advances only the zombie, while the active cached run deduplicates the source event. A third delivery issues no RPC. This is a controlled delivery test, not a network outage or cache eviction test.
+
+Only signal-only extensions of an existing losing reset are supported. The history prefix must match, and historical versions must appear in the namespace failover history with matching reset metadata. Winning clocks, mixed batches, buffered or transition-history states and unrelated chains remain guarded. This does not add general historical replication, automatic promotion of suppressed siblings, or durable cross-eviction deduplication. Namespace ownership checks still precede event handling. M2 owns reverse ownership recovery separately.
+
+### Signal recovery with the failback receiver
+
+The 5805c36a and e27ea0e0 integration keeps stream origin checks separate from direct ReplicateEventsV2 delivery. A passive cluster can receive a direct signal redrive for its own recorded former epoch only on an existing suppressed reset with matching base and prefix. The stream never receives that exception. The live Rust receiver probes wrong-origin and future versions and mixed batches before the lost-response retry.
+
+Use namespace-smoke.yml with global_restore=true for all 28 cases including the four signal pairings. With history_backfill=true the ten reverse-stream controls run in isolation, including immediate failback, catch-up and restart. Use separate refs at the same commit for concurrent runs because the workflow cancels older runs on one ref. The reverse relay reserves the first gap task ID for its restart assertion, so it must not see the extra signal fixture.
