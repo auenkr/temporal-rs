@@ -476,3 +476,8 @@ restarts. The full isolated-worker matrix retains that separate check.
 The driver remains Go and this subset excludes restart, cancellation,
 updates, timers, child workflows, continue-as-new and retry parity.
 No service endpoint changed.
+
+[Full CI 51768115337](https://github.com/auenkr/temporal-rs/actions/runs/51768115337)
+also passed on b63189fc, including the general service swaps and isolated
+Rust Worker comparison against all eight Go Worker controls in job
+160048226901. Those general runs retain the Go SDK application worker.
