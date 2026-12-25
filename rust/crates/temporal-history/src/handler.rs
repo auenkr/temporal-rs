@@ -1,6 +1,7 @@
 //! History RPC dispatch. The shard owns one workflow cache and one queue
 //! engine. Dropping the engine on shard shutdown also drops its cached runs.
 pub mod concurrency;
+pub(crate) mod dlq;
 mod nexus;
 mod replication;
 use std::sync::Arc;
@@ -81,6 +82,7 @@ pub struct HistoryHandler {
     pub matching: Arc<dyn temporal_proto::temporal::server::api::matchingservice::v1::matching_service_server::MatchingService>,
     pub dynamic_config: Arc<temporal_dynamicconfig::Collection>,
     pub controller: Arc<Controller<ShardImplFactory>>,
+    pub task_queues: temporal_persistence::manager::HistoryTaskQueueManager,
     pub current_host: String,
     pub owner: Box<dyn Fn(i32) -> Option<String> + Send + Sync>,
 }
@@ -204,6 +206,23 @@ macro_rules! workflow_methods {
                 Ok(Response::new(CloseShardResponse {}))
             }
 
+            async fn get_dlq_tasks(&self, request: Request<GetDlqTasksRequest>) -> std::result::Result<Response<GetDlqTasksResponse>, Status> {
+                self.dlq_tasks(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn delete_dlq_tasks(&self, request: Request<DeleteDlqTasksRequest>) -> std::result::Result<Response<DeleteDlqTasksResponse>, Status> {
+                self.delete_from_dlq(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn list_queues(&self, request: Request<ListQueuesRequest>) -> std::result::Result<Response<ListQueuesResponse>, Status> {
+                self.queues(request.into_inner()).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
+            async fn add_tasks(&self, request: Request<AddTasksRequest>) -> std::result::Result<Response<AddTasksResponse>, Status> {
+                let (headers, _, input) = request.into_parts();
+                temporal_common::headers::scope::scope(headers, self.add_to_shard(input)).await.map(Response::new).map_err(|e| self.status(e))
+            }
+
             async fn get_mutable_state(&self, request: Request<GetMutableStateRequest>) -> std::result::Result<Response<GetMutableStateResponse>, Status> {
                 let deadline = crate::engine::query_deadline::deadline(request.metadata(), chrono::Utc::now());
                 self.mutable_state(request.into_inner(), deadline).await.map(Response::new)
@@ -273,11 +292,12 @@ macro_rules! workflow_methods {
             }
 
             async fn get_workflow_execution_history(&self, request: Request<GetWorkflowExecutionHistoryRequest>) -> std::result::Result<Response<GetWorkflowExecutionHistoryResponse>, Status> {
+                let headers = request.metadata().clone();
                 let input = request.into_inner();
                 let execution = input.request.as_ref().and_then(|r| r.execution.as_ref()).ok_or_else(|| Status::invalid_argument("WorkflowExecution not set on request."))?;
                 let engine = self.engine(&input.namespace_id, &execution.workflow_id).await.map_err(|e| self.status(e))?;
                 let api = engine.workflows().ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
-                api.get_workflow_execution_history(input).await.map(Response::new).map_err(|e| self.status(e))
+                temporal_common::headers::scope::scope(headers, api.get_workflow_execution_history(input)).await.map(Response::new).map_err(|e| self.status(e))
             }
 
             async fn record_activity_task_heartbeat(&self, request: Request<RecordActivityTaskHeartbeatRequest>) -> std::result::Result<Response<RecordActivityTaskHeartbeatResponse>, Status> {

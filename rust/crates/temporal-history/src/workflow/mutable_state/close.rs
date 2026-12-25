@@ -21,6 +21,7 @@ use temporal_proto::temporal::server::api::enums::v1::{
     WorkflowExecutionState as State, WorkflowTaskType,
 };
 use temporal_proto::temporal::server::api::historyservice::v1::RequestCancelWorkflowExecutionRequest;
+use temporal_proto::temporal::server::api::persistence::v1::ActivityInfo;
 use temporal_proto::temporal::server::api::token::v1::Task as TaskToken;
 
 use super::{MutableState, StickyClearReason, WorkflowTask, WorkflowTaskFailure, invalid_action};
@@ -330,37 +331,59 @@ impl MutableState {
         }
         let mut commands_by_queue = BTreeMap::<String, Vec<WorkerCommand>>::new();
         for ai in self.pending.activities().items().values() {
-            // Workers of older versions have no control queue. Without a clock, the activity does
-            // not run now.
-            if ai.worker_control_task_queue.is_empty() || ai.started_clock.is_none() {
-                continue;
+            if let Some((control_queue, command)) = self.cancel_activity_command(ai) {
+                commands_by_queue
+                    .entry(control_queue)
+                    .or_default()
+                    .push(command);
             }
-            let token = TaskToken {
-                namespace_id: self.namespace.id().to_owned(),
-                workflow_id: self.execution_info.workflow_id.clone(),
-                run_id: self.execution_state.run_id.clone(),
-                scheduled_event_id: ai.scheduled_event_id,
-                attempt: ai.attempt,
-                activity_id: ai.activity_id.clone(),
-                activity_type: ai
-                    .activity_type
-                    .as_ref()
-                    .map(|activity_type| activity_type.name.clone())
-                    .unwrap_or_default(),
-                clock: ai.started_clock,
-                version: ai.version,
-                start_version: ai.start_version,
-                ..Default::default()
-            };
-            let cancel = CancelActivityCommand {
-                task_token: token.encode_to_vec().into(),
-            };
-            commands_by_queue
-                .entry(ai.worker_control_task_queue.clone())
-                .or_default()
-                .push(WorkerCommand {
-                    r#type: Some(worker_command::Type::CancelActivity(cancel)),
-                });
+        }
+        self.add_worker_commands(commands_by_queue);
+    }
+
+    /// The command that asks the worker of the activity to cancel it, with the control queue of
+    /// the worker. Workers of older versions have no control queue. Without a clock, the activity
+    /// does not run now.
+    pub(crate) fn cancel_activity_command(
+        &self,
+        ai: &ActivityInfo,
+    ) -> Option<(String, WorkerCommand)> {
+        if ai.worker_control_task_queue.is_empty() || ai.started_clock.is_none() {
+            return None;
+        }
+        let token = TaskToken {
+            namespace_id: self.namespace.id().to_owned(),
+            workflow_id: self.execution_info.workflow_id.clone(),
+            run_id: self.execution_state.run_id.clone(),
+            scheduled_event_id: ai.scheduled_event_id,
+            attempt: ai.attempt,
+            activity_id: ai.activity_id.clone(),
+            activity_type: ai
+                .activity_type
+                .as_ref()
+                .map(|activity_type| activity_type.name.clone())
+                .unwrap_or_default(),
+            clock: ai.started_clock,
+            version: ai.version,
+            start_version: ai.start_version,
+            ..Default::default()
+        };
+        let cancel = CancelActivityCommand {
+            task_token: token.encode_to_vec().into(),
+        };
+        let command = WorkerCommand {
+            r#type: Some(worker_command::Type::CancelActivity(cancel)),
+        };
+        Some((ai.worker_control_task_queue.clone(), command))
+    }
+
+    /// Adds a task for each control queue.
+    pub(crate) fn add_worker_commands(
+        &mut self,
+        commands_by_queue: BTreeMap<String, Vec<WorkerCommand>>,
+    ) {
+        if !self.settings.enable_cancel_activity_worker_command {
+            return;
         }
         for (control_task_queue, commands) in commands_by_queue {
             let kind = TaskKind::WorkerCommands {

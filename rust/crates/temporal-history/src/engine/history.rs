@@ -1,9 +1,14 @@
 //! Read the current branch from a snapshot of the run, including closed runs.
 use super::*;
 use prost::Message;
+use temporal_common::headers::{self, client_name};
+use temporal_dynamicconfig::keys;
 use temporal_persistence::manager::history::ReadHistoryBranchRequest;
+use temporal_persistence::version_history;
 use temporal_proto::temporal::api::{
-    enums::v1::HistoryEventFilterType, history::v1::History, workflowservice::v1 as frontend,
+    enums::v1::{HistoryEventFilterType, WorkflowExecutionStatus},
+    history::v1::{History, HistoryEvent},
+    workflowservice::v1 as frontend,
 };
 use temporal_proto::temporal::server::api::token::v1::HistoryContinuation;
 
@@ -12,11 +17,11 @@ impl WorkflowApi {
         &self,
         input: api::GetWorkflowExecutionHistoryRequest,
     ) -> Result<api::GetWorkflowExecutionHistoryResponse> {
-        let req = input
+        let mut req = input
             .request
             .ok_or_else(|| Error::invalid_argument("Missing history request"))?;
         let close = req.history_event_filter_type() == HistoryEventFilterType::CloseEvent;
-        let mut key = key(input.namespace_id, req.execution)?;
+        let mut key = key(input.namespace_id, req.execution.take())?;
         let mut token = HistoryContinuation::decode(&req.next_page_token[..])
             .map_err(|_| Error::invalid_argument("Invalid history token"))?;
         let continuation = !req.next_page_token.is_empty();
@@ -45,7 +50,14 @@ impl WorkflowApi {
             let branch = state.current_branch_token()?.to_vec();
             let next = state.next_event_id();
             let running = state.is_running();
-            let last_batch = state.execution_info().last_first_event_id;
+            let info = state.execution_info();
+            let last_batch = info.last_first_event_id;
+            let histories = info
+                .version_histories
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing version histories"))?;
+            let item = version_history::last_item(version_history::current(histories)?)?;
+            let transition = info.transition_history.last().cloned();
             if continuation
                 && (token.branch_token[..] != branch[..]
                     || token.next_event_id > next
@@ -81,7 +93,7 @@ impl WorkflowApi {
                     .execution_manager
                     .read_history_branch(&ReadHistoryBranchRequest {
                         shard_id: shard.shard_id(),
-                        branch_token: branch,
+                        branch_token: branch.clone(),
                         min_event_id: if close {
                             last_batch
                         } else {
@@ -96,6 +108,20 @@ impl WorkflowApi {
                 token.persistence_token = page.next_page_token.into();
                 if close {
                     events = events.pop().into_iter().collect();
+                } else if token.persistence_token.is_empty() {
+                    let request = api::GetMutableStateRequest {
+                        namespace_id: key.namespace_id.clone(),
+                        execution: Some(WorkflowExecution {
+                            workflow_id: key.workflow_id.clone(),
+                            run_id: key.run_id.clone(),
+                        }),
+                        current_branch_token: branch.into(),
+                        version_history_item: Some(item),
+                        versioned_transition: transition,
+                        ..Default::default()
+                    };
+                    Box::pin(self.append_latest_events(&req, request, &mut token, &mut events))
+                        .await?;
                 }
             }
             let mut response = frontend::GetWorkflowExecutionHistoryResponse::default();
@@ -110,6 +136,56 @@ impl WorkflowApi {
             });
         }
     }
+
+    /// Completes the last page: with the events that were written while the client read the pages
+    /// before, and with those of a transient or speculative workflow task, which are not written.
+    async fn append_latest_events(
+        &self,
+        req: &frontend::GetWorkflowExecutionHistoryRequest,
+        request: api::GetMutableStateRequest,
+        token: &mut HistoryContinuation,
+        events: &mut Vec<HistoryEvent>,
+    ) -> Result<()> {
+        let branch_token = request.current_branch_token.to_vec();
+        let state = self.get_mutable_state(request, None).await?;
+        let running = state.workflow_status() == WorkflowExecutionStatus::Running;
+        if state.next_event_id > token.next_event_id {
+            let shard = self.shard()?;
+            let mut read = ReadHistoryBranchRequest {
+                shard_id: shard.shard_id(),
+                branch_token,
+                min_event_id: token.next_event_id,
+                max_event_id: state.next_event_id,
+                page_size: req.maximum_page_size.clamp(1, 1000),
+                next_page_token: Vec::new(),
+            };
+            loop {
+                let manager = &shard.services().execution_manager;
+                let page = manager.read_history_branch(&read).await?;
+                events.extend(page.history_events);
+                if page.next_page_token.is_empty() {
+                    break;
+                }
+                read.next_page_token = page.next_page_token;
+            }
+            token.next_event_id = state.next_event_id;
+            token.is_workflow_running = running;
+        }
+        let client = headers::get(&headers::scope::current(), headers::CLIENT_NAME);
+        let wanted = keys::SEND_TRANSIENT_OR_SPECULATIVE_WORKFLOW_TASK_EVENTS
+            .get(&self.dynamic)
+            .value(&req.namespace)
+            // As in Go, the CLI and the UI show only what is written.
+            && !matches!(&*client, client_name::CLI | client_name::UI);
+        let unwritten = state.transient_or_speculative_tasks.unwrap_or_default();
+        let follows = (token.next_event_id..)
+            .zip(&unwritten.history_suffix)
+            .all(|(id, event)| event.event_id == id);
+        if wanted && running && follows {
+            events.extend(unwritten.history_suffix);
+        }
+        Ok(())
+    }
 }
 
 impl WorkflowApi {
@@ -119,7 +195,6 @@ impl WorkflowApi {
         caller_deadline: Option<crate::time::Time>,
     ) -> Result<api::GetMutableStateResponse> {
         use temporal_chasm::transition_history::{StalenessError, check_staleness};
-        use temporal_persistence::version_history;
         use temporal_proto::temporal::api::{
             common::v1::WorkflowType, enums::v1::TaskQueueKind, taskqueue::v1::TaskQueue,
         };

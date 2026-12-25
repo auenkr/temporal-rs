@@ -29,7 +29,7 @@ jobs:
     needs: affected
     if: ${{ !cancelled() && (inputs.selected || needs.affected.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:17.5
@@ -54,6 +54,8 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       DRAINAGE_WORKER: ${{ github.workspace }}/rust/target/debug/examples/drainage
       SCHEDULER_WORKER: ${{ github.workspace }}/rust/target/debug/examples/scheduler
+      DLQ_WORKER: ${{ github.workspace }}/rust/target/debug/examples/dlq
+      CANCEL_WORKER: ${{ github.workspace }}/rust/target/debug/examples/activity_cancel
       DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/dynamicconfig.yaml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -67,7 +69,7 @@ jobs:
         working-directory: rust
         run: |
           rustup toolchain install --no-self-update
-          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler
+          cargo build -p temporal-worker --locked --features sdk --example drainage --example scheduler --example dlq --example activity_cancel
           cargo test -p temporal-worker --locked --features sdk --lib
           cargo build -p temporal-server --locked --features worker-batch
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
@@ -84,6 +86,38 @@ jobs:
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           ../evals/scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+      - name: Compare the cancellation of running activities on History in Go and Rust
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s"}}' "$PWD/cmd/evals/activity_cancel_test.go" "$PWD/worker/testdata/activity_cancel_test.go" > "$RUNNER_TEMP/cancel.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/cancel.json" -v -count=1 -timeout 15m -run '^TestActivityCancel$' ./cmd/evals | tee "$RUNNER_TEMP/cancel.log"
+          for name in history-go swap-go-rust history-rust swap-rust-go; do
+            grep -F -- "--- PASS: TestActivityCancel/$name (" "$RUNNER_TEMP/cancel.log"
+          done
+      - name: Compare the DLQ calls of History and Frontend, and purge and merge with workers that replace each other
+        working-directory: evals
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -o pipefail
+          printf '{"Replace":{"%s":"%s","%s":"%s","%s":"%s","%s":"%s"}}' \
+            "$PWD/cmd/evals/dlq_test.go" "$PWD/worker/testdata/dlq_test.go" \
+            "$PWD/cmd/evals/dlq_history_test.go" "$PWD/worker/testdata/dlq_history_test.go" \
+            "$PWD/cmd/evals/dlq_jobs_test.go" "$PWD/worker/testdata/dlq_jobs_test.go" \
+            "$GITHUB_WORKSPACE/go/service/worker/dlq/eval_dlq.go" "$PWD/worker/testdata/dlq.go" > "$RUNNER_TEMP/dlq.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQHistory$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-history.log"
+          grep -F -- '--- PASS: TestDLQHistory (' "$RUNNER_TEMP/dlq-history.log"
+          for history in go rust; do
+            DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/dlq.log"
+            for name in purge merge merge-retries merge-gives-up undialable cancel takeover-go-rust takeover-rust-go cancel-command; do
+              grep -F -- "--- PASS: TestDLQTakeover/$name (" "$RUNNER_TEMP/dlq.log"
+            done
+            DLQ_HISTORY=$history go test -mod=mod -overlay "$RUNNER_TEMP/dlq.json" -v -count=1 -timeout 15m -run '^TestDLQJobs$' ./cmd/evals | tee "$RUNNER_TEMP/dlq-jobs.log"
+            grep -F -- '--- PASS: TestDLQJobs (' "$RUNNER_TEMP/dlq-jobs.log"
+          done
       - name: Compare deployment drainage and schedule reservation timers on Go and Rust
         working-directory: evals
         env:

@@ -2,6 +2,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod batch;
+mod dlq;
 mod migration;
 mod replication;
 mod stream;
@@ -30,6 +31,7 @@ use temporal_proto::temporal::{
         namespace::v1::{NamespaceConfig, NamespaceInfo},
         operatorservice::v1::{self as operator, operator_service_server::OperatorService},
         replication::v1::{ClusterReplicationConfig, FailoverStatus, NamespaceReplicationConfig},
+        workflowservice::v1::workflow_service_server::WorkflowService,
     },
     server::api::{
         adminservice::v1::{get_namespace_request::Attributes, *},
@@ -95,6 +97,8 @@ pub struct Parts {
     pub scheduler: Arc<dyn SchedulerService>,
     /// The client of this cluster's OperatorService.
     pub operator: Arc<dyn OperatorService>,
+    /// The client of this cluster's WorkflowService.
+    pub frontend: Arc<dyn WorkflowService>,
     pub stores: Stores,
     pub hosts: Arc<dyn Hosts>,
     pub database: Arc<dyn Database>,
@@ -983,6 +987,10 @@ handlers! {
     sync_workflow_state: SyncWorkflowStateRequest => SyncWorkflowStateResponse,
     get_dlq_replication_messages: GetDlqReplicationMessagesRequest => GetDlqReplicationMessagesResponse,
     get_dlq_tasks: GetDlqTasksRequest => GetDlqTasksResponse,
+    purge_dlq_tasks: PurgeDlqTasksRequest => PurgeDlqTasksResponse,
+    merge_dlq_tasks: MergeDlqTasksRequest => MergeDlqTasksResponse,
+    describe_dlq_job: DescribeDlqJobRequest => DescribeDlqJobResponse,
+    cancel_dlq_job: CancelDlqJobRequest => CancelDlqJobResponse,
     close_namespace_restore: CloseNamespaceRestoreRequest => CloseNamespaceRestoreResponse,
     get_namespace: GetNamespaceRequest => GetNamespaceResponse,
     get_search_attributes: GetSearchAttributesRequest => GetSearchAttributesResponse,

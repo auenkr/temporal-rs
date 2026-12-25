@@ -64,3 +64,11 @@ required-features = ["sdk"]
 [[example]]
 name = "official_sdk"
 required-features = ["sdk"]
+
+[[example]]
+name = "dlq"
+required-features = ["sdk"]
+
+[[example]]
+name = "activity_cancel"
+required-features = ["sdk"]
