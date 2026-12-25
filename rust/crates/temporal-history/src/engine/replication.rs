@@ -260,12 +260,18 @@ impl WorkflowApi {
                 }
                 if first.event_id == 1 {
                     let incoming = WorkflowExecutionStartedEventAttributes::of(first)?;
-                    let stored = super::updates::loader(shard.as_ref()).start_event(state).await?;
+                    let stored = super::updates::loader(shard.as_ref())
+                        .start_event(state)
+                        .await?;
                     let original = WorkflowExecutionStartedEventAttributes::of(&stored)?;
                     if incoming.first_execution_run_id != original.first_execution_run_id
                         || incoming.original_execution_run_id != original.original_execution_run_id
-                        || incoming.continued_execution_run_id != original.continued_execution_run_id {
-                        return Err(Error::invalid_argument("conflicting continuation start replay"));
+                        || incoming.continued_execution_run_id
+                            != original.continued_execution_run_id
+                    {
+                        return Err(Error::invalid_argument(
+                            "conflicting continuation start replay",
+                        ));
                     }
                 }
                 if last.event_id < next {
@@ -273,7 +279,10 @@ impl WorkflowApi {
                     // current back to this successor on a delayed redelivery.
                     let linked = &state.execution_info().new_execution_run_id;
                     if (!successor.history.is_empty() && *linked != successor.run_id)
-                        || (last.event_id == next - 1 && !linked.is_empty() && successor_id(last,linked.clone()).is_err()) {
+                        || (last.event_id == next - 1
+                            && !linked.is_empty()
+                            && successor_id(last, linked.clone()).is_err())
+                    {
                         return Err(Error::invalid_argument("conflicting continuation replay"));
                     }
                     return lease.release();
@@ -306,8 +315,12 @@ impl WorkflowApi {
                 }
                 let start = WorkflowExecutionStartedEventAttributes::of(first)?;
                 let mut previous_run_id = start.continued_execution_run_id.clone();
-                if !previous_run_id.is_empty() && (uuid::Uuid::parse_str(&previous_run_id).is_err()
-                    || previous_run_id == key.run_id || start.original_execution_run_id != key.run_id || start.first_execution_run_id == key.run_id) {
+                if !previous_run_id.is_empty()
+                    && (uuid::Uuid::parse_str(&previous_run_id).is_err()
+                        || previous_run_id == key.run_id
+                        || start.original_execution_run_id != key.run_id
+                        || start.first_execution_run_id == key.run_id)
+                {
                     return Err(Error::invalid_argument("invalid successor predecessor"));
                 }
                 let time = crate::time::time_value(first.event_time.as_ref());
