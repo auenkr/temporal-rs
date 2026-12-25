@@ -92,3 +92,43 @@ workflow-task start. Both swap directions matched the pinned Go behavior.
 Default CI 51816570117 passed on 411a5f09738020f876074712b8f18b1b6932add4.
 Job 160197362599 logged 352 successful scenarios and eight replacement
 Workers. The optional SDK application matrix was skipped by default.
+
+## Delayed mixed events on the HistoryV2 stream
+
+`namespace-smoke.yml` with `global_restore=true` and `stream_mixed=true`
+runs the four sender/receiver pairs twice. The v2 owner starts a real shard 1
+execution and waits for the replica's exact two-event prefix. It signals the
+execution twice, polls the task, then terminates a separate shard 1 marker.
+The relay holds the first signal through failback to v11 and disconnects
+before forwarding it. The sender must present that same task ID again.
+The native cases forward the sender's frames unchanged. The grouped cases
+collect the actual two signals and task start in one blob under the start's
+task ID and watermark, withholding intermediate frames. This second layout
+is a relay control, not a claim about native sender batching.
+
+The initial five-event expectation failed in all four jobs of 51825233587.
+Go also produced seven events. The former passive owner now fails the v2
+in-flight task with FAILOVER_CLOSE_COMMAND and schedules its replacement
+at v11. Run 51826327857 on af587098178a65de8d8989e8996d4ba96fa17047 passed
+8/8 with the original five events compared exactly, including the two v2
+signals in order, both v11 events checked, and full histories equal on both
+clusters. Zero extra signal events appeared. The marker has three events.
+
+| Grouped control | Retried ID | Start ID | Marker ID | Final persisted / wire |
+| --- | --- | --- | --- | --- |
+| Go/Go 160224652600 | 1048594 | 1048602 | 1048606 | 1048609 / 1048609 |
+| Rust/Rust 160224652912 | 1048594 | 1048602 | 1048607 | 1048612 / 1048612 |
+
+Rust/Rust showed wire 1048612 with persisted 1048603 for three seconds.
+Require both to exceed the marker. Namespace routing probes check the old
+and new owners at both transfers. The source owns v2 and the receiver has
+the matching prefix. This is stream catch-up on one branch. It does not
+permit a peer to claim receiver-origin events, test a divergent reset via
+Admin, or establish exactly-once delivery after a post-commit disconnect.
+
+On that same commit, former-prefix controls 51827393226 passed 8/8 and
+backfill/restart 51828138065 passed 10/10, including the Rust rejection
+of forged local and future versions. CI 51826367010 passed 352 scenario
+runs and eight Worker replacements (job 160228688989). The separate
+application_worker matrix 51826370419 passed all 16 service combinations.
+No change to runtime ownership checks or event handling was needed.
