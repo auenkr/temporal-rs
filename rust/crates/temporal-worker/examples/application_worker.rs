@@ -7,7 +7,7 @@ use std::{env, process, time::Duration};
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, Runtime, SyncWorkflowContext, TimerResult, Worker, WorkerOptions,
+    ActivityCancellationType, ActivityExecutionError, ActivityOptions, Runtime, SyncWorkflowContext, TimerResult, Worker, WorkerOptions,
     WorkflowCancellationToken, WorkflowContext, WorkflowContextView, WorkflowResult,
     WorkflowTermination,
     activities::{ActivityContext, ActivityError},
@@ -28,6 +28,17 @@ impl Complete {
 pub struct EchoActivities;
 #[activities]
 impl EchoActivities {
+    #[activity(name = "heartbeatWork")]
+    pub async fn heartbeat_work(ctx: ActivityContext, marker: String) -> Result<String, ActivityError> {
+        loop {
+            ctx.record_heartbeat(marker.clone()).await?;
+            tokio::select! {
+                () = ctx.cancelled() => return Err(ActivityError::cancelled()),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    }
+
     #[activity(name = "echo")]
     pub async fn echo(_ctx: ActivityContext, value: String) -> Result<String, ActivityError> {
         Ok(value)
@@ -98,6 +109,27 @@ impl CancelWait {
     }
 }
 
+#[workflow]
+#[derive(Default)]
+pub struct HeartbeatCancel {}
+
+#[workflow_methods]
+impl HeartbeatCancel {
+    #[run(name = "heartbeatCancelWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<()> {
+        let options = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(60))
+            .heartbeat_timeout(Duration::from_secs(2))
+            .cancellation_type(ActivityCancellationType::WaitCancellationCompleted).build();
+        let result = ctx.execute_activity(EchoActivities::heartbeat_work, "ready".to_string(), options).await;
+        assert!(matches!(result, Err(ActivityExecutionError::Cancelled(_))), "expected canceled activity, got {result:?}");
+        let cleanup = ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10))
+            .cancellation_token(WorkflowCancellationToken::new()).build();
+        let value = ctx.execute_activity(EchoActivities::echo, "cleanup".to_string(), cleanup).await?;
+        assert_eq!(value, "cleanup");
+        Err(WorkflowTermination::cancelled())
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let namespace = env::var("TEMPORAL_NAMESPACE")?;
@@ -119,6 +151,7 @@ async fn main() -> Result<()> {
         .register_workflow::<WithActivity>()?
         .register_workflow::<Wait>()?
         .register_workflow::<CancelWait>()?
+        .register_workflow::<HeartbeatCancel>()?
         .register_activities(EchoActivities)
         .build();
     let mut worker = Worker::new(&runtime, client, options)?;

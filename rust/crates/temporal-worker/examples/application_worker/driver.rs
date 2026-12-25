@@ -1,6 +1,6 @@
-//! Drive the same seven scenarios as the Go control through the official SDK.
+//! Drive the same eight scenarios as the Go control through the official SDK.
 //! The harness starts the poller only after namespace registration succeeds.
-use super::{CancelWait, Complete, Wait, WithActivity};
+use super::{HeartbeatCancel, CancelWait, Complete, Wait, WithActivity};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -17,7 +17,7 @@ use temporalio_client::{
 };
 use temporalio_common::protos::temporal::api::{
     common::v1::WorkflowExecution,
-    enums::v1::EventType,
+    enums::v1::{EventType,PendingActivityState},
     history::v1::{HistoryEvent, history_event::Attributes},
     workflowservice::v1 as api,
 };
@@ -131,6 +131,7 @@ pub(super) async fn run(endpoint: Url, namespace: String) -> Result<()> {
         "visibility_list",
         "execution_timeout",
         "cancellation",
+        "heartbeat_cancel",
     ] {
         for _ in 0..iterations {
             let start = Instant::now();
@@ -231,6 +232,30 @@ impl Driver {
                         == format!("completed:{input}"),
                     "completion mismatch"
                 );
+                self.history(&id, handle.run_id(), name).await?;
+            }
+            "heartbeat_cancel" => {
+                let handle = self.client.start_workflow(HeartbeatCancel::run, (), options(&id)).await?;
+                let run_id = handle.run_id().context("missing run ID")?.to_owned();
+                let mut service = self.client.connection().workflow_service();
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let response = service.describe_workflow_execution(api::DescribeWorkflowExecutionRequest {
+                            namespace:self.namespace.clone(),execution:Some(WorkflowExecution{workflow_id:id.clone(),run_id:run_id.clone()}),..Default::default()
+                        }.into_request()).await?.into_inner();
+                        if let [a] = response.pending_activities.as_slice() {
+                            ensure!(a.attempt <= 1, "unexpected activity retry {a:?}");
+                            if a.state() == PendingActivityState::Started && a.attempt == 1 && a.last_heartbeat_time.is_some() && a.activity_type.as_ref().is_some_and(|ty| ty.name == "heartbeatWork") && a.heartbeat_details.as_ref().is_some_and(|d| d.payloads.len() == 1 && &d.payloads[0].data[..] == br#""ready""#) {
+                                ensure!(a.last_worker_identity == self.evidence.worker, "heartbeat worker mismatch");
+                                return Ok::<(),anyhow::Error>(());
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }).await.context("no persisted readiness heartbeat")??;
+                handle.cancel(WorkflowCancelOptions::default()).await?;
+                let result = handle.get_result(WorkflowGetResultOptions::default()).await;
+                ensure!(matches!(result, Err(WorkflowGetResultError::Cancelled { .. })), "expected cancellation, got {result:?}");
                 self.history(&id, handle.run_id(), name).await?;
             }
             "cancellation" => {
@@ -514,7 +539,7 @@ impl Driver {
                 _ => {}
             }
         }
-        let terminal = if name == "cancellation" {
+        let terminal = if matches!(name,"cancellation" | "heartbeat_cancel") {
             WorkflowExecutionCanceled
         } else if name == "execution_timeout" {
             WorkflowExecutionTimedOut
@@ -529,6 +554,17 @@ impl Driver {
         );
         let count = |kind: EventType| types.iter().filter(|&&t| t == kind).count();
         match name {
+            "heartbeat_cancel" => ensure!(types == [
+                WorkflowExecutionStarted,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                ActivityTaskScheduled, WorkflowExecutionCancelRequested,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                ActivityTaskCancelRequested,ActivityTaskStarted,ActivityTaskCanceled,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                ActivityTaskScheduled, ActivityTaskStarted,ActivityTaskCompleted,
+                WorkflowTaskScheduled,WorkflowTaskStarted,WorkflowTaskCompleted,
+                WorkflowExecutionCanceled,
+            ], "wrong heartbeat cancellation history {types:?}"),
             "cancellation" => ensure!(
                 types
                     == [
