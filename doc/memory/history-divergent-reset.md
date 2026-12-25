@@ -13,7 +13,7 @@ relay. Return ownership to A at version 11 and reset at completion 4 before
 release. A terminates the old run and forks after event 3. The winning prefix
 is the three shared events, reset failure, and task schedule. Require the
 current run ID, identical prefix, both original signal attributes in order at
-6 and 7 with version 11, and byte-equivalent decoded history after replay.
+6 and 7 with version 11, and protobuf-equal decoded history after replay.
 The relay withholds acknowledgments after commit, forces a replacement stream
 with or without restarting A's History, then checks both the wire watermark
 and persistent reader past an independent marker termination on shard 1.
@@ -33,3 +33,85 @@ Initial repair 4082b3e0 reached a debug stack overflow on the active History
 worker (51842693141, artifact 17871331876). The eventual frontend host error
 masked this. Inspect active-history-rust.log first. Isolate the nested commit
 instead of increasing runtime stack sizes.
+
+## Repair and limits
+
+M6 repeated the comparison on b925725a runtime (51843199353, 2b2ae121).
+All four Go winners passed and all four Rust winners hit the same guard.
+The gap predates the mixed-stream changes. Both warm and cold Rust-source
+controls with a Go winner passed on the follow-up 51842693141.
+
+Boxing just the handler and winner persistence (71789741) still overflowed.
+A scoped task for the two writes (0f0e9769) reached the exact seven-event
+commit but overflowed after replaying the first task. 6df7d39d also boxes
+stream delivery and ordinary passive persistence. The stream awaits completion
+before advancing. The transport and server endpoints are unchanged.
+
+The exception requires live replication, validated origin and namespace
+ownership, one former epoch, and a terminated base with a direct reset link.
+Recheck the current pointer under ordered run locks. The fork follows a
+completed task. Accept a signal and schedule, then single signals with request
+IDs. Require the active reset to have a pending unstarted task and the matching
+fork. Other shapes, unrelated branches, buffered state and transition histories
+remain guarded. This does not implement general conflict resolution.
+
+Write the winner first, then store the losing batch on a noncurrent branch of
+the terminated base. These are separate writes. A retry between them checks
+request ID, attributes and links on the winner. If the winner advances to an
+unsupported shape, stop before acknowledgment. Replay after both writes
+requires an exact stored batch. The test forces interruption after both writes,
+not between them. It checks the winning cluster and reverse stream progress,
+not convergence of every branch on the former owner.
+
+Actions 51848838476 passed 8/8 on 6df7d39d3422955dbf68fb5a07ddb4eb71a316cb.
+The four Rust-winner logs (17873690818, 17872534659, 17872433717, 17871959844)
+all recorded rejection before acknowledgment for a forged local version and
+an unrelated prefix. Cold Rust/Rust job 160296652223 rejected on streams 2
+and 3, then committed tasks 1048605 and 1048608 on stream 4 at 21:18:29 UTC.
+The held ack was 1048606, durable cursor 1048597 and wire cursor 1048601.
+Replacement History PID 7744 replayed on stream 5. At 21:18:36 both cursors
+were 1048615 past marker 1048613. The winning history remained exactly seven
+events with the two signals once each.
+
+## Interruption between writes
+
+Actions 51858553110 on 1be1f657 used a PostgreSQL trigger on the exact base
+execution, then killed active History while that transaction was blocked.
+The order below identifies the winning History process before and after the
+cut. Each pair used Go and Rust former owners respectively.
+
+| Winner restart | Go former owner | Rust former owner | Result |
+| --- | --- | --- | --- |
+| Rust → Rust | 160327878392 | 160327878785 | Exact events 6 and 7 |
+| Go → Rust | 160327878653 | 160327878658 | Exact events 6 and 7 |
+| Rust → Go | 160327878601 | 160327878598 | Duplicate first signal at 7, second at 8 |
+| Go → Go | 160327878537 | 160327878614 | Duplicate first signal at 7, second at 8 |
+
+In job 160327878598 the duplicate shared request ID
+`0d2e5e11-81c2-48f7-b7a9-3574740991dc`. Both cursors reached 1048615 past
+marker 1048613. Cursor progress alone would miss this integrity failure.
+Actions 51859915351 on eb3facf1 inspected the stopped database before restart.
+At 22:53:48 UTC job 160332249690 (Go writer) and 22:54:39 job 160332249901
+(Rust writer) both found one winning signal, zero base signals, the correct
+reset pointer, one branch per run and zero rows in `signals_requested_sets`
+for either run. The durable winner already contained event 6. Unpublished
+history nodes are distinct from published version histories.
+
+Pinned Go's `ndc/workflow_resetter.go` checks source run/event/version via
+`IsResourceDuplicated`. `workflow/mutable_state_impl.go` initializes the
+`appliedEvents` map empty on reload. Signal request sets do not participate
+in that check. Reversing the two writes risks skipping an uncommitted signal.
+
+## Atomic SQL follow-up
+
+The dedicated publication path requires an existing running reset winner,
+its completed base, one batch each, and both record versions. The normal
+conflict modes retain their validators. The shard allocates and tracks both
+task sets together. SQL fences the range, locks and checks the winner pointer,
+updates the winner and its tasks, writes both history nodes, then checks and
+updates the base in one transaction. Fork allocation can leave unused branch
+metadata on rollback. Neither execution references it. A Go-origin partial
+commit still needs exact history matching before publishing only the base.
+Non-SQL stores fail closed. Unmodified Go → Go remains a separate failing
+control under `reset_cut`. `reset_atomic` selects the six cases involving a
+Rust winner before or after the cut, retaining strict final history checks.
