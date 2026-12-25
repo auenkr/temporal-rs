@@ -35,6 +35,7 @@ import (
 // Each cluster owns a distinct database pair and membership ring. Keep the Go
 // workers running across swaps so replicated state comes from the real queue.
 type restoreCluster struct {
+	siblingCheck func() error
 	reverse               *gapRelay
 	gateway               *nexusTLSGateway
 	relayAddress          string
@@ -910,8 +911,13 @@ func compareFailover(ctx context.Context, active, standby *restoreCluster, goHTT
 			}
 		}
 	}
-	if fork != nil {
-		return fork.observe(ctx, active, standby, name, takeover)
+	if standby.siblingCheck != nil {
+        check := standby.siblingCheck
+        standby.siblingCheck = nil
+        return check()
+    }
+    if fork != nil {
+        return fork.observe(ctx, active, standby, name, takeover)
 	}
 	return nil
 }

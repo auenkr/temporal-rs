@@ -1,5 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
 mod reset;
+mod sibling;
 use super::*;
 mod backfill;
 use crate::history_builder::EventAttributes;
@@ -220,7 +221,8 @@ impl WorkflowApi {
             NewRun::default()
         };
         let first = &batches[0][0];
-        if former && ns.active_cluster_name() == source {
+        let reset_start = task.base_execution_info.is_some() && batches.len() == 1 && batches[0].len() == 1 && first.event_type() == EventType::WorkflowTaskStarted && successor.history.is_empty();
+        if former && ns.active_cluster_name() == source && !reset_start {
             // After A -> B -> A, restarting A may replay A's first epoch
             // from its persisted cursor. This path must never write history.
             return backfill::verify_replay(
@@ -233,7 +235,7 @@ impl WorkflowApi {
             )
             .await;
         }
-        if former && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
+        if former && (!reset_start || ns.active_cluster_name() != source) && (!successor.history.is_empty() || task.base_execution_info.is_some()) {
             return Err(Error::NotPorted("former-owner reset or continuation"));
         }
         if let Some(base) = &task.base_execution_info {
@@ -255,7 +257,15 @@ impl WorkflowApi {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
                 let next = state.next_event_id();
-                if former {
+                if reset_start && (former || first.event_id < next) {
+                    if first.event_id < next {
+                        return backfill::verify_replay(shard.as_ref(), &key, &history, &batches, &successor, task.base_execution_info.as_ref()).await;
+                    }
+                    if state.execution_state().state() != State::Zombie {
+                        return Err(Error::unavailable("earlier epoch reset is not suppressed"));
+                    }
+                }
+                if former && !reset_start {
                     let info = state.execution_info();
                     if state.has_buffered_events()
                         || !info.transition_history.is_empty()
@@ -399,6 +409,10 @@ impl WorkflowApi {
                     }
                     return lease.release();
                 }
+                if stale_reset && reset_start {
+                    lease.release()?;
+                    return self.advance_sibling(key, &history, task.base_execution_info.as_ref().expect("reset start"), batches).await;
+                }
                 if stale_reset {
                     return Err(Error::NotPorted("advancing a suppressed reset"));
                 }
@@ -423,7 +437,7 @@ impl WorkflowApi {
             Ok(Start::FlushBeforeUse) => {
                 return Err(Error::NotPorted("replication during failover"));
             }
-            Err(error) if is_not_found(&error) && task.base_execution_info.is_some() => {
+            Err(error) if is_not_found(&error) && !former && task.base_execution_info.is_some() => {
                 if !successor.history.is_empty() {
                     return Err(Error::NotPorted("reset with bundled successor"));
                 }
