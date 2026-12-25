@@ -80,3 +80,41 @@ passed on `13dfa91f`. Both History implementations used `history-service` at nin
 children and `temporal-sys-parent-close-policy-workflow` at ten. Both processors
 forwarded terminate and cancel together, omitted abandon and completed on attempt
 three after Unavailable and deadline expiry. Both live Worker handoffs passed.
+
+## Two-cluster comparison
+
+Dispatch namespace-smoke.yml with `parent_close=true` on the comparison branch.
+The four jobs use M6's global restore process launcher with separate PostgreSQL
+databases and membership rings. They cover Go and Rust History independently
+on active and standby. The matrix labels sender and receiver refer to HistoryV2
+replication from active to standby. The parent-close RPC goes the other way.
+Go Frontend, Matching and global Workers run in both clusters.
+
+The application creates a parent and three open children in a global namespace
+owned by active. The source processor runs on a private queue in a local namespace
+on standby. The source History must answer NamespaceNotActive with the active
+cluster even for a workflow which never existed. Termination must check namespace
+ownership before acquiring a workflow lease, as request-cancel does. Otherwise
+NotFound on a standby that has yet to replicate the run silently drops the action.
+
+Each source implementation runs during a real active Frontend outage. Restart the
+Frontend only after a transport or deadline failure appears in the pending activity.
+The replacement process must belong to the whole test context so it survives the
+first subtest. The Go activity needs a logger even for failures. A nil logger can
+turn an expected delivery error into a panic which the SDK also retries.
+
+Use one workflow slot on the source to make the real destination system workflow
+discoverable. Read both histories with redirection disabled. Require a retried
+source activity, one destination signal for the parent containing only terminate
+and cancel, successful processor completion, the processor identity on child
+termination and cancellation, and normal completion of the abandoned child on
+an explicit signal. This checks forwarding and recovery with real services.
+The source resolver uses the known loopback peer address. Dynamic remote cluster
+discovery and global Rust worker startup are covered separately.
+
+[Two-cluster Actions run 51721809785](https://github.com/auenkr/temporal-rs/actions/runs/51721809785)
+passed all four History pairings on `e6c72e62`. In all eight source trials the
+destination refused the first connection, both processors succeeded on attempt
+two, and the recorded child outcomes were terminated, canceled and completed.
+All four standby probes returned NamespaceNotActive for a never-started run.
+The comparison includes the M6 HistoryV2 base `75ab82f6`.
