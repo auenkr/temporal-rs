@@ -24,9 +24,13 @@ jobs:
   namespace-replication:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [postgres12, mysql8]
     services:
       postgres:
-        image: postgres:17.5
+        image: ${{ matrix.store == 'postgres12' && 'postgres:17.5' || '' }}
         env:
           POSTGRES_USER: temporal
           POSTGRES_PASSWORD: temporal
@@ -36,10 +40,22 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 30
+      mysql:
+        image: ${{ matrix.store == 'mysql8' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: temporal
+          MYSQL_ROOT_HOST: "%"
+        ports: ["33306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptemporal"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 40
     env:
+      SQL_PLUGIN: ${{ matrix.store }}
       SQL_HOST: 127.0.0.1
-      SQL_PORT: "5432"
-      SQL_USER: temporal
+      SQL_PORT: ${{ matrix.store == 'mysql8' && '33306' || '5432' }}
+      SQL_USER: ${{ matrix.store == 'mysql8' && 'root' || 'temporal' }}
       SQL_PASSWORD: temporal
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
@@ -81,18 +97,30 @@ jobs:
         run: cargo clippy --locked -p temporal-server --all-targets --features worker-batch -- -D warnings
       - name: Install separate active and standby databases
         run: |
-          evals/scripts/setup-postgres.sh global_active visibility_active
-          evals/scripts/setup-postgres.sh global_standby visibility_standby
+          for cluster in active standby; do
+            if [[ "$SQL_PLUGIN" == postgres12 ]]; then
+              evals/scripts/setup-postgres.sh "global_$cluster" "visibility_$cluster"
+              continue
+            fi
+            for kind in temporal visibility; do
+              db="visibility_$cluster"
+              if [[ "$kind" == temporal ]]; then db="global_$cluster"; fi
+              "$SQL_TOOL" --db "$db" create
+              "$SQL_TOOL" --db "$db" setup-schema -v 0.0
+              "$SQL_TOOL" --db "$db" update-schema -d "$PWD/go/schema/mysql/v8/$kind/versioned"
+            done
+          done
       - name: Swap the replication workers from Go to Rust and back
         working-directory: evals
         env:
           RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
           DYNAMIC_CONFIG: config/namespace-replication.yaml
+          NAMESPACE_DLQ_DISPOSABLE: "1"
         run: ../bin/evals namespace-replication
       - if: failure()
         run: tail -n 25 results/namespace-logs/*worker*.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: namespace-replication-logs
+          name: namespace-replication-logs-${{ matrix.store }}
           path: results/namespace-logs
