@@ -29,6 +29,7 @@ pub struct Global {
     config: Arc<Collection>,
     metrics: Handler,
     dlq: Arc<Dlq>,
+    forwarding: parent_close::Forwarding,
 }
 
 fn check_namespace(name: &str) -> Result<(), String> {
@@ -45,6 +46,7 @@ impl Global {
         config: Arc<Collection>,
         metrics: Handler,
         dlq: Arc<Dlq>,
+        forwarding: parent_close::Forwarding,
     ) -> Result<Self, String> {
         check_namespace(&namespace)?;
         Ok(Self {
@@ -53,6 +55,7 @@ impl Global {
             config,
             metrics,
             dlq,
+            forwarding,
         })
     }
 
@@ -71,10 +74,11 @@ impl Global {
         if parent_enabled {
             let mut parent = Registry::new();
             parent_close::register_workflow(&mut parent);
-            parent_close::register_activity(
+            parent_close::register_activity_with_forwarding(
                 &mut parent,
                 self.dlq.history.clone(),
                 self.metrics.clone(),
+                self.forwarding.clone(),
             );
             result.push((parent_close::TASK_QUEUE, parent));
         }

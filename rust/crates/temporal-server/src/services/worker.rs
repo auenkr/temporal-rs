@@ -63,12 +63,19 @@ pub async fn build_batch(shared: &Shared) -> Result<Box<dyn Service>, String> {
             history: clients.history(),
             admin: Arc::new(move |cluster| Ok(clients.admin(cluster)?)),
         };
+        let clients = shared.clients.clone();
+        let forwarding = temporal_worker::parent_close::Forwarding::new(
+            shared.cluster.current_cluster_name().to_owned(),
+            shared.dynamic_config.clone(),
+            move |name| Ok(clients.remote_frontend(name)?.client),
+        );
         let global = temporal_worker::global::Global::isolated(
             namespace,
             Frontend::new(shared.rpc.local_frontend()),
             shared.dynamic_config.clone(),
             shared.metrics.clone(),
             Arc::new(dlq),
+            forwarding,
         )?;
         return namespace_service(
             shared,
