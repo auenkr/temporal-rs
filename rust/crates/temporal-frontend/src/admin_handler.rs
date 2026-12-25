@@ -104,6 +104,7 @@ pub struct AdminHandler {
     streams: Option<Arc<dyn temporal_client::HistoryClient>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
+    namespace_executor: Option<temporal_namespace_store::replication::TaskExecutor>,
     parts: Parts,
     list_history_tasks: Property<bool, Global>,
     max_batches: Property<i64, Global>,
@@ -147,6 +148,7 @@ impl AdminHandler {
         Self {
             parts,
             namespace_queue: None,
+            namespace_executor: None,
             streams: None,
             namespaces: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),

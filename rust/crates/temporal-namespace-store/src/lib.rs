@@ -2,6 +2,8 @@
 //! `temporal-searchattribute` use the database. They are a crate of their own so that those two and the
 //! services that use them do not depend on persistence.
 
+pub mod replication;
+
 use async_trait::async_trait;
 use temporal_common::error::ServiceError;
 use temporal_common::headers::{CallerInfo, caller_type, scope};
@@ -155,7 +157,7 @@ mod tests {
 
     /// Records who calls what.
     #[derive(Default)]
-    struct Callers(Mutex<Vec<(&'static str, CallerInfo)>>);
+    pub(crate) struct Callers(Mutex<Vec<(&'static str, CallerInfo)>>);
 
     impl Callers {
         fn take(&self) -> Vec<(&'static str, CallerInfo)> {
@@ -170,7 +172,7 @@ mod tests {
         }
     }
 
-    async fn factory(database: &str) -> (Arc<Callers>, ManagerFactory) {
+    pub(crate) async fn factory(database: &str) -> (Arc<Callers>, ManagerFactory) {
         let config = Sql {
             plugin_name: "sqlite".into(),
             database_name: database.into(),

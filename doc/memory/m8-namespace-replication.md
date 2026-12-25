@@ -10,10 +10,10 @@ Rolling handoff. Codex M5 inherits this work if M8 stops.
 | Part | State |
 | --- | --- |
 | Go behaviour and Rust interfaces read | done |
-| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | not started |
-| Consumer, `temporal-worker/src/replicator.rs` | not started |
-| Opt-in wiring, `temporal-server/src/services/worker.rs` | not started |
-| Admin `MergeDLQMessages`, Namespace type | not started |
+| Task executor and DLQ merge, `temporal-namespace-store/src/replication.rs` | written, not compiled yet |
+| Consumer, `temporal-worker/src/replicator.rs` | written, not compiled yet |
+| Opt-in wiring, `temporal-server/src/services/worker.rs` | written, not compiled yet |
+| Admin `MergeDLQMessages`, Namespace type | written, not compiled yet |
 | Go/Rust comparison and live two-cluster eval | not started |
 
 No Actions runs yet.
@@ -46,6 +46,10 @@ No Actions runs yet.
   default) are not emitted; a warning is logged if one is enabled.
 - Operator repair and the CHASM transport of the Go executor are not ported.
 - `Stored` keeps unknown fields of a replaced config, which Go drops.
+- Merging an empty DLQ page changes nothing. Go moves the ack level to 0, which hides the first message that
+  arrives later (ID 0).
+- Tasks fetched over gRPC lose fields that this version does not know, also in the DLQ.
+- A missing client for a remote cluster is logged; Go panics.
 - A failed queue cleanup is repeated; Go skips to the next watermark.
 
 ## Next steps

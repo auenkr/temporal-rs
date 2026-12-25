@@ -51,6 +51,7 @@ impl AdminHandler {
     }
 }
 
+use temporal_namespace_store::replication::TaskExecutor;
 use temporal_persistence::manager::NamespaceReplicationQueue;
 use temporal_proto::temporal::server::api::{
     enums::v1::DeadLetterQueueType, replication::v1::ReplicationMessages,
@@ -67,6 +68,12 @@ fn unsupported() -> Status {
 impl AdminHandler {
     pub fn with_namespace_queue(mut self, queue: NamespaceReplicationQueue) -> Self {
         self.namespace_queue = Some(queue);
+        self
+    }
+
+    /// Without it, merging the dead letter queue of namespaces is not supported.
+    pub fn with_namespace_executor(mut self, executor: TaskExecutor) -> Self {
+        self.namespace_executor = Some(executor);
         self
     }
 
@@ -209,9 +216,21 @@ impl AdminHandler {
         match request.r#type() {
             DeadLetterQueueType::Replication => {}
             DeadLetterQueueType::Namespace => {
-                return Err(
-                    ServiceError::unimplemented("namespace replication task execution").into(),
-                );
+                let queue = self.queue()?;
+                let executor = self.namespace_executor.as_ref().ok_or_else(|| {
+                    ServiceError::unimplemented("namespace replication task execution")
+                })?;
+                let next_page_token = temporal_namespace_store::replication::merge_dlq(
+                    executor,
+                    queue,
+                    end(request.inclusive_end_message_id),
+                    request.maximum_page_size,
+                    &request.next_page_token,
+                )
+                .await?;
+                return Ok(MergeDlqMessagesResponse {
+                    next_page_token: next_page_token.into(),
+                });
             }
             _ => return Err(unsupported()),
         }
