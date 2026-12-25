@@ -343,7 +343,8 @@ impl WorkflowApi {
                             && !info.reset_run_id.is_empty()
                             && task.base_execution_info.is_none()
                         {
-                            return self.delayed_reset_signal(lease, history, batches).await;
+                            return Box::pin(self.delayed_reset_signal(lease, history, batches))
+                                .await;
                         }
                         return Err(Error::NotPorted("former-owner branch conflict"));
                     }

@@ -193,7 +193,7 @@ impl WorkflowApi {
             current.release()?;
         } else {
             run.reapply_event(first, &Default::default())?;
-            Self::persist_request(shard.as_ref(), current, false).await?;
+            Box::pin(Self::persist_request(shard.as_ref(), current, false)).await?;
         }
         if initial {
             branch.branch_token = manager
