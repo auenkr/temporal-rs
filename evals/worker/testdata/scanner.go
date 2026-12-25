@@ -55,7 +55,7 @@ func HistoryWorkerForEval(cli sdkclient.Client, db persistence.ExecutionManager,
 			HistoryScannerDataMinAge: func() time.Duration { return 48 * time.Hour }, HistoryScannerVerifyRetention: func() bool { return false }},
 		logger: log.NewNoopLogger(), metricsHandler: metrics.NoopMetricsHandler, serializer: serialization.NewSerializer(), executionManager: db, historyClient: history,
 	})
-	w := worker.New(cli, historyScannerTaskQueueName, worker.Options{Identity: "go", DisableWorkflowWorker: activityOnly, BackgroundActivityContext: ctx})
+	w := worker.New(cli, historyScannerTaskQueueName, worker.Options{Identity: "go", DisableWorkflowWorker: activityOnly, LocalActivityWorkerOnly: !activityOnly, BackgroundActivityContext: ctx})
 	if activityOnly {
 		w.RegisterActivityWithOptions(HistoryScavengerActivity, activity.RegisterOptions{Name: historyScavengerActivityName})
 	} else {
