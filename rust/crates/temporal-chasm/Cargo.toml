@@ -6,7 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Only the isolated active_schedule example dispatches starts.
+eval-scheduler-dispatch = ["dep:temporalio-client", "dep:temporalio-protos", "dep:tokio", "dep:tonic"]
+
 [dependencies]
+temporalio-client = { version = "=1.4.0", default-features = false, optional = true }
+temporalio-protos = { version = "=0.13.0", features = ["vendored-protox"], optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
+tonic = { workspace = true, optional = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 prost = { workspace = true }

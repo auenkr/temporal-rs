@@ -1,6 +1,7 @@
 //! Single-owner Actions fixture. One fixed-interval action, no production poller.
-//! The harness transports the emitted internal Frontend request and can lose
-//! its reply. A fresh process must recover solely from the persisted protobuf.
+//! The SDK dispatch path can discard a committed response before recording it.
+//! A fresh process recovers solely from the persisted protobuf. Without the
+//! eval feature the example only emits the request for the Go control.
 use prost::Message;
 use std::{fs, io::Write, path::Path};
 use temporal_common::{
@@ -85,7 +86,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let g = state.generator_state.as_mut().ok_or("missing generator")?;
     let watermark = g.last_processed_time.ok_or("missing watermark")?;
-    let reply = std::env::args().nth(2);
+    let mode = std::env::args().nth(2);
+    let reply = match mode.as_deref() {
+        #[cfg(feature = "eval-scheduler-dispatch")]
+        Some("--dispatch" | "--lose-reply") => None,
+        Some(arg) if arg.starts_with("--") => return Err("unsupported invocation mode".into()),
+        other => other,
+    };
     if inv.buffered_starts.is_empty() {
         if reply.is_some() {
             return Err("no durable start for reply".into());
@@ -140,35 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(path) = reply {
         let result = BufferedStart::decode(fs::read(path)?.as_slice())?;
-        if result.request_id != b.request_id
-            || result.workflow_id != b.workflow_id
-            || result.run_id.is_empty()
-            || result.start_time.is_none()
-        {
-            return Err("mismatched start result".into());
-        }
-        if !b.run_id.is_empty() {
-            return if b.run_id == result.run_id {
-                Ok(())
-            } else {
-                Err("conflicting run".into())
-            };
-        }
-        b.run_id = result.run_id;
-        b.start_time = result.start_time;
-        b.has_callback = true;
-        info.action_count = info
-            .action_count
-            .checked_add(1)
-            .ok_or("action count overflow")?;
-        if s.last_event_time.is_none()
-            || from_proto_timestamp(s.last_event_time.as_ref())
-                < from_proto_timestamp(b.start_time.as_ref())
-        {
-            s.last_event_time = b.start_time;
-        }
-        persist(&state)?;
-        return Ok(());
+        return acknowledge(&mut state, result);
     }
     if !b.run_id.is_empty() || b.completed.is_some() {
         return Ok(());
@@ -211,6 +190,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     persist(&state)?;
+    #[cfg(feature = "eval-scheduler-dispatch")]
+    if let Some(action @ ("--dispatch" | "--lose-reply")) = mode.as_deref() {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(dispatch(&request))?;
+        if action == "--dispatch" {
+            acknowledge(&mut state, result)?;
+        }
+    }
+    // In SDK mode this is an observation of the sent request, never a relay.
     std::io::stdout().write_all(&request.encode_to_vec())?;
     Ok(())
+}
+
+fn acknowledge(state: &mut SchedulerMigrationState, result: BufferedStart) -> Result<(), Box<dyn std::error::Error>> {
+    let s = state.scheduler_state.as_mut().ok_or("missing scheduler")?;
+    let info = s.info.as_mut().ok_or("missing info")?;
+    let inv = state.invoker_state.as_mut().ok_or("missing invoker")?;
+    let [b] = inv.buffered_starts.as_mut_slice() else { return Err("one durable start required".into()) };
+        if result.request_id != b.request_id
+            || result.workflow_id != b.workflow_id
+            || result.run_id.is_empty()
+            || result.start_time.is_none()
+        {
+            return Err("mismatched start result".into());
+        }
+        if !b.run_id.is_empty() {
+            return if b.run_id == result.run_id {
+                Ok(())
+            } else {
+                Err("conflicting run".into())
+            };
+        }
+        b.run_id = result.run_id;
+        b.start_time = result.start_time;
+        b.has_callback = true;
+        info.action_count = info
+            .action_count
+            .checked_add(1)
+            .ok_or("action count overflow")?;
+        if s.last_event_time.is_none()
+            || from_proto_timestamp(s.last_event_time.as_ref())
+                < from_proto_timestamp(b.start_time.as_ref())
+        {
+            s.last_event_time = b.start_time;
+        }
+    persist(state)?;
+    Ok(())
+}
+
+#[cfg(feature = "eval-scheduler-dispatch")]
+async fn dispatch(request: &StartWorkflowExecutionRequest) -> Result<BufferedStart, Box<dyn std::error::Error>> {
+    use temporalio_client::{Connection, ConnectionOptions, Url};
+    let address = std::env::var("TEMPORAL_ADDRESS")?;
+    if address != "http://127.0.0.1:7233" || !request.namespace.starts_with("evals-")
+        || request.task_queue.as_ref().is_none_or(|q|q.name!="sentinel-test") {
+        return Err("requires isolated scheduler fixture".into());
+    }
+    let options = ConnectionOptions::new(Url::parse(&address)?)
+        .identity(request.identity.clone()).build();
+    let connection = Connection::connect(options).await?;
+    let mut client = connection.workflow_service();
+    let response = client.start_workflow_execution(tonic::Request::new(
+        Message::decode(request.encode_to_vec().as_slice())?,
+    )).await?.into_inner();
+    if response.run_id.is_empty() { return Err("empty start run".into()); }
+    Ok(BufferedStart {
+        request_id: request.request_id.clone(),
+        workflow_id: request.workflow_id.clone(),
+        run_id: response.run_id,
+        start_time: Some(std::time::SystemTime::now().into()),
+        ..Default::default()
+    })
 }
