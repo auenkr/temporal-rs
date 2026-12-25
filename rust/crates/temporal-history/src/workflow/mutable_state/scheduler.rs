@@ -221,7 +221,9 @@ impl MutableState {
         if !self.is_running() {
             return Ok(None);
         }
-        if task.destination != scheduler::outbound::DESTINATION
+        let transfer=task.category==Category::TRANSFER && task.destination.is_empty();
+        let outbound=task.category==Category::OUTBOUND && task.destination==scheduler::outbound::DESTINATION;
+        if !(transfer || outbound)
             || task.info.type_id != temporal_chasm::type_id::generate_type_id("scheduler.execute")
             || task.info.path != ["Invoker"]
             || task.info.task_versioned_transition.is_none()
@@ -247,7 +249,7 @@ impl MutableState {
         Ok(Some(tree.read(
             &backend,
             &ComponentRef::default(),
-            scheduler::outbound::request,
+            |ctx,root|scheduler::outbound::request(ctx,root,transfer),
         )?))
     }
 

@@ -172,6 +172,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_reverse" {
+		selected = []scenarios.Scenario{scenarios.SchedulerReverse(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "scheduler_chain" {
 		selected = []scenarios.Scenario{scenarios.SchedulerChain(impl["history"])}
 	}

@@ -24,7 +24,7 @@ on:
       scenario:
         description: Scenarios for both baseline and candidate
         type: choice
-        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, concurrency_slots, limiter_dispatch, official_sdk, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
+        options: [all, restarts, restart_frontend, query, workflow_complete, matching_tasks, history_handoff, workflow_activity, update, child_workflow, signal_cancel, signal_timers, continue_as_new, callback_handoff, callback_start, callback_retry, callback_timer, callback_multi, scheduler_sentinel, scheduler_generator, scheduler_invoker, scheduler_completion, scheduler_visibility, scheduler_migration, scheduler_active, scheduler_delivery, scheduler_chain, scheduler_reverse, concurrency_slots, limiter_dispatch, official_sdk, reset_reactivation, reset_overrides, reset_options, nexus_completion, nexus_chasm, nexus_standalone, nexus_visibility, nexus_delivery, reset_legacy, reset_nexus, auto_reset, reset_handoff, pause_handoff, dlq_handoff, workflow_timeout_visibility, queue_executors, transfer_dispatch, retention]
       iterations:
         description: Iterations of each repeatable scenario
         default: "10"
@@ -95,7 +95,12 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          overlay=()
+          if [[ "$EVALS_SCENARIO" == scheduler_reverse ]]; then
+            python3 ../evals/scripts/scheduler-reverse-overlay.py "$RUNNER_TEMP"
+            overlay=(-overlay="$RUNNER_TEMP/scheduler-overlay.json")
+          fi
+          go build "${overlay[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the harness
         working-directory: evals
@@ -109,7 +114,7 @@ jobs:
       - name: Build the Rust server
         working-directory: rust
         run: |
-          if [[ "$EVALS_SCENARIO" == scheduler_chain ]]; then
+          if [[ "$EVALS_SCENARIO" == scheduler_chain || "$EVALS_SCENARIO" == scheduler_reverse ]]; then
             cargo build --release -p temporal-server --locked --features eval-scheduler-chain
           elif [[ "$EVALS_SCENARIO" == scheduler_delivery ]]; then
             cargo build --release -p temporal-server --locked --features temporal-history/eval-scheduler-delivery

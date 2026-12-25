@@ -71,7 +71,7 @@ type process struct {
 }
 
 type Cluster struct {
-	// DropSchedulerReply only affects the next opt-in Rust History process.
+	// DropSchedulerReply only affects the next opt-in History process.
 	DropSchedulerReply bool
 	cfg                Config
 	processes          map[string]*process
@@ -144,7 +144,7 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
-	if service == "history" && impl == Rust && c.DropSchedulerReply {
+	if service == "history" && c.DropSchedulerReply {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_DROP_SCHEDULER_REPLY=1")
 	}
 	cmd.Stdout = logFile
