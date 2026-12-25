@@ -1,5 +1,6 @@
 //! Apply same-branch HistoryV2 tasks using the passive transaction path.
 mod reset;
+mod reapply;
 use super::*;
 mod backfill;
 use crate::history_builder::EventAttributes;
@@ -118,7 +119,7 @@ impl WorkflowApi {
                 "replication source is not the active namespace owner",
             ));
         }
-        let version = ns.failover_version();
+        let active_version = ns.failover_version();
         let history = VersionHistory {
             items: task.version_history_items,
             ..Default::default()
@@ -132,12 +133,16 @@ impl WorkflowApi {
                 ));
             }
         };
+        let mut version = active_version;
         let mut batches = Vec::new();
         let mut expected = None;
         for blob in blobs {
             let batch = deserialize_stored_events(&blob.try_into()?)?;
             if batch.is_empty() {
                 return Err(Error::invalid_argument("empty replicated event batch"));
+            }
+            if batches.is_empty() {
+                version = batch[0].version;
             }
             for event in &batch {
                 if event.event_id <= 0
@@ -202,13 +207,34 @@ impl WorkflowApi {
                 batches.iter().flatten().nth(1).map(|e| &**e),
             )?;
         }
+        let historical = version != active_version;
+        if historical && (version >= active_version
+            || task.base_execution_info.is_none()
+            || !successor.history.is_empty()
+            || !ns.replication_config().failover_history.iter().any(|item| item.failover_version == version)
+            || batches.iter().flatten().any(|e| e.event_type() != EventType::WorkflowExecutionSignaled))
+        {
+            return Err(Error::invalid_argument("divergent replication version"));
+        }
         let settings = (self.settings)(&key.namespace_id);
         let mut late_for = None;
         let mut lease = self
             .cache
             .acquire(key.clone(), workflow_archetype_id(), Priority::High)
             .await?;
-        let write = match lease.load(shard.clone(), settings.clone()).await {
+        let loaded = lease.load(shard.clone(), settings.clone()).await;
+        if historical {
+            let Some(state) = lease.state() else {
+                return Err(Error::NotPorted("missing historical signal target"));
+            };
+            if !matches!(loaded, Ok(Start::Ready))
+                || state.execution_state().state() != State::Zombie
+                || state.execution_info().base_execution_info != task.base_execution_info
+            {
+                return Err(Error::NotPorted("historical signal outside suppressed reset"));
+            }
+        }
+        let write = match loaded {
             Ok(Start::Ready) => {
                 let state = lease.state().expect("loaded");
                 let next = state.next_event_id();
@@ -331,9 +357,6 @@ impl WorkflowApi {
                     }
                     return lease.release();
                 }
-                if stale_reset {
-                    return Err(Error::NotPorted("advancing a suppressed reset"));
-                }
                 batches.retain(|batch| batch.last().expect("nonempty").event_id >= next);
                 if batches[0][0].event_id != next || (!state.is_running() && late_for.is_none()) {
                     return Err(Error::NotPorted(
@@ -345,6 +368,9 @@ impl WorkflowApi {
                     && state.has_started_workflow_task()
                 {
                     reset::validate_failure(base, &key, &batches[0][0])?;
+                }
+                if stale_reset {
+                    return self.reapply_suppressed(lease, source, history, batches).await;
                 }
                 Write::Update(if late_for.is_some() {
                     UpdateWorkflowMode::BypassCurrent

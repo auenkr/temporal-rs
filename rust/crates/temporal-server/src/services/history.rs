@@ -166,6 +166,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             &shared.metrics,
         ),
     );
+    let replication_clients = shared.clients.clone();
     let factory = WorkflowEngineFactory {
         queues: engines,
         workflows: move |shard: &Arc<dyn ShardContext>| {
@@ -208,6 +209,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             })
             .with_search_attributes(search.clone())
             .with_reset_versions(reset_versions.clone())
+            .with_replication_clients(replication_clients.clone())
         },
     };
     let controller = shard_controller(shared, Arc::new(factory))?;
