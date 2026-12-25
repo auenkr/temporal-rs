@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      migration_only:
+        description: Run the scheduler Worker and History migration comparison only
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       selected:
@@ -152,6 +157,14 @@ jobs:
             "$GITHUB_WORKSPACE/go/service/worker/batcher/eval_batch.go" "$PWD/worker/testdata/batch.go" \
             "$GITHUB_WORKSPACE/go/service/worker/workerdeployment/eval_drainage.go" "$PWD/worker/testdata/drainage.go" \
             "$PWD/cmd/evals/drainage_test.go" "$PWD/worker/testdata/drainage_test.go" > "$RUNNER_TEMP/drainage.json"
+          jq --arg path "$PWD/cmd/evals/paused_migration_test.go" --arg fixture "$PWD/worker/testdata/paused_migration_test.go" '.Replace[$path] = $fixture' "$RUNNER_TEMP/drainage.json" > "$RUNNER_TEMP/paused.json"
+          go test -mod=mod -overlay "$RUNNER_TEMP/paused.json" -v -count=1 -timeout 10m -run '^TestPausedMigrationWorker$' ./cmd/evals | tee "$RUNNER_TEMP/paused.log"
+          for history in go rust; do
+            for worker in go rust; do
+              grep -F -- "--- PASS: TestPausedMigrationWorker/history-$history/worker-$worker (" "$RUNNER_TEMP/paused.log"
+            done
+          done
+          if [[ "${{ inputs.migration_only }}" == "true" ]]; then exit 0; fi
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestGlobalWorkerCLI$' ./cmd/evals | tee "$RUNNER_TEMP/global-worker.log"
           grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-worker.log"
           scripts/setup-postgres.sh temporal_global_scanner_eval temporal_global_scanner_visibility
@@ -161,6 +174,8 @@ jobs:
           grep -F -- '--- PASS: TestGlobalWorkerCLI' "$RUNNER_TEMP/global-scanner.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestScheduleTakeover$' ./cmd/evals | tee "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/chasm-migration/go-scheduler' "$RUNNER_TEMP/takeover.log"
+          grep -F -- '--- PASS: TestScheduleTakeover/chasm-migration/rust-scheduler' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-manager' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-version' "$RUNNER_TEMP/takeover.log"
           grep -F -- '--- PASS: TestScheduleTakeover/deployment-parent' "$RUNNER_TEMP/takeover.log"
@@ -179,6 +194,8 @@ jobs:
           grep -F -- '--- PASS: TestRustFrontendBatchReplay' "$RUNNER_TEMP/frontend-batch.log"
           go test -mod=mod -overlay "$RUNNER_TEMP/drainage.json" -v -count=1 -run '^TestDeploymentDrainage$' ./cmd/evals | tee "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/migration-errors-eval-go-drainage' "$RUNNER_TEMP/drainage.log"
+          grep -F -- '--- PASS: TestDeploymentDrainage/migration-errors-eval-rust-drainage' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/visibility' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/schedule-live-handoff' "$RUNNER_TEMP/drainage.log"
           grep -F -- '--- PASS: TestDeploymentDrainage/schedule-state-eval-go-drainage' "$RUNNER_TEMP/drainage.log"

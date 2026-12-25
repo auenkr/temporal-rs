@@ -332,9 +332,8 @@ successful sibling, transfers the retry to Go and reloads both outcomes.
 
 History owns HTTP invocation and backoff. These callbacks require no
 temporal-worker registration. The scheduler MigrateScheduleToChasm
-activity has a separate MigrationTarget dependency. The worker still
-registers it with no target. Keep shared polling guarded until the scheduler
-client and service are available. HSM fallback when CHASM callbacks are
+activity uses the scheduler service on History through HistoryMigrationTarget.
+Shared polling stays guarded while other worker registrations are incomplete. HSM fallback when CHASM callbacks are
 disabled, NexusHandler registration, subsequent attachment, update
 callbacks and non-successful workflow closes still need coverage.
 
@@ -489,3 +488,250 @@ The live case exercises a single external callback per operation.
 Handler callbacks, concurrent sibling delivery and recovery while a
 request is in flight still need separate comparisons. Running operation
 timeouts are outside the closed-root callback timer path.
+
+## V1 scheduler handoff into CHASM
+
+The scheduler service runs on History. The generated client in temporal-client
+already routes CreateFromMigrationState by the namespace ID and
+state.scheduler_state.schedule_id. Use the registered namespace to check
+the migration before dispatch. The live rollout switch must still allow it.
+Backfills defer migration, and the running workflow gate applies to automatic
+selection. The local activity and SDK activity share those checks and
+service error handling. AlreadyExists means the previous write won. An
+Unavailable sentinel keeps the workflow alive to retry on a later wake-up.
+
+The isolated takeover test starts a paused V1 schedule on Go, sends
+migrate-to-chasm through the official Rust SDK connection, and switches
+the worker that records the local activity. It reads the state through
+the Go History scheduler service. A second V1 execution targets the same
+business ID with different notes to check that the first write survives.
+The direct Go test client must restore service errors from gRPC status so
+the production activity can distinguish AlreadyExists from Unavailable.
+
+See the History reservation slice below for SchedulerService coverage.
+The live handoff uses Go History, with dedicated worker queues. It does
+not establish general shared polling, reverse migration or takeover with
+running workflows.
+
+Worker compatibility 51711765827 on 24d3658a passed initial and duplicate
+migration on both workers and the SDK namespace, backfill and sentinel
+error comparisons. The first fixture in 51709008800 omitted generator and
+invoker state. Both workers got Internal because Go History constructs the
+candidate before checking the sentinel. Build the request with Go's
+LegacyToCreateFromMigrationStateRequest to reach the collision and check
+the retryable serviceerror.Unavailable result. The three-host routing
+test also passed in job 159853580348. It checks 30 nested schedule IDs,
+which the single-host handoff cannot distinguish.
+
+## History scheduler reservations
+
+Rust History registers SchedulerService on the existing History endpoint.
+CreateSentinel reserves the schedule ID under the scheduler archetype.
+The current-run lock protects the decision and the run lock protects
+the tree. Record the prefixed request ID, schedule info, EventLog child
+and scheduler.idle task together. A duplicate reservation must not move
+the deadline. The idle task is due 15 minutes after creation. On expiry,
+close the sentinel, persist the event log and schedule retention. A new
+reservation after closure uses a conditional current-run replacement.
+
+CreateFromMigrationState distinguishes a running sentinel (Unavailable,
+the V1 workflow must keep running) from a running real schedule
+(AlreadyExists, the migration activity already succeeded). A mismatch
+between the outer and nested namespace IDs is InvalidArgument.
+DescribeSchedule hides sentinels behind the scheduler NotFound response.
+The scheduler_sentinel eval creates the real schedule and one reservation
+on Go, reserves another ID on the selected History owner, then restarts
+Go History for conflict checks and a read of the original real schedule.
+
+At the reservation checkpoint fresh migration returned Unimplemented.
+See the paused migration section below for the current creation boundary.
+Rust does not yet describe or update real
+schedules, create them through CreateSchedule or migrate them back to V1.
+The expiry test advances the CHASM test clock across the deadline. The
+live comparison does not wait 15 minutes or verify retention deletion.
+Shared worker polling remains guarded.
+
+At 612fe982, Actions 51720463755 passed all eight scheduler_sentinel
+comparisons, including four Rust History handoffs back to Go. CI
+51720428153 passed all 176 comparisons and the idle deadline reload
+test. Nexus delivery 51721787746 passed all eight comparisons after
+extracting the shared History CHASM persistence backend.
+
+## Paused generator handoff
+
+Go still runs scheduler.generate on a paused schedule. It advances the
+action cursor to the end of the skipped range, advances the independent
+task watermark and computes future actions. A paused tick must never
+buffer the skipped starts. Use the namespace ID and schedule ID joined
+with a hyphen for jitter. Compute from the latest of now, the action
+cursor and the update time. The next wake must be strictly later than
+both watermarks even after a clock rollback. The History physical timer
+is only a wakeup. Compare its visibility with the first logical task
+before processing the tree so an older duplicate cannot consume a
+later tick.
+
+At 263fd340 the scheduler_generator comparison (Actions 51726939833)
+passed all eight service combinations. Go migrated a paused five-second
+interval schedule. PostgreSQL reads checked both watermarks, the ten
+future actions and one logical timer at the first action. Each owner
+advanced the generator before and after restart. Go then advanced it
+again and described a paused schedule with zero actions. Four cases
+used Rust History for both middle steps. The CHASM test in job
+159906446889 reloaded the persisted nodes and replayed the same due
+time after each of two ticks. The live comparison does not inject a
+duplicate physical queue row.
+
+Only paused schedules with an empty start buffer and no backfill or
+migration in progress are supported here. Invoker registration lets
+History load Go trees. It does not implement workflow starts, cancellation
+or termination. Keep migration with pending work guarded until startup
+callback reconciliation and dispatch work together. Go starts
+the invoker as well as the generator because a migrated buffered action
+can already be behind the generator cursor. The live comparison covers
+a fixed interval, not jitter, calendar exclusions or clock rollback.
+
+The same revision passed all 176 comparisons in CI 51726862611 and all
+eight scheduler_sentinel regressions in 51728853375.
+
+## Scheduler invoker result replay
+
+The request ID selects an outstanding start. Its persisted RunId is the
+deduplication boundary. When a tracked start already has a run, replay
+must preserve the original run, timestamp, callback flag and ActionCount.
+ALLOW_ALL starts leave the invoker immediately. Their recent action is
+stored on the scheduler, sorted by actual start time and capped at ten.
+A repeated result with no matching entry cannot resurrect a start.
+Increment ActionCount only for newly recorded runs. Use the latest new
+start to advance LastEventTime without moving it backwards.
+
+The CHASM interop overlay uses Go's RecordExecuteResult and
+RecordStartOnlyActions on one tracked and twelve start-only successes.
+Rust records the same batch, closes the tree, reloads the persisted
+nodes, replays the batch and compares both scheduler and invoker
+messages with Go. Go then replays the responses against Rust's output.
+This verifies the state transition independently of the RPC dispatcher.
+
+The live scheduler_invoker comparison seeds one retained completion on
+Go. After each owner advances the paused generator, read the PostgreSQL
+Invoker node and compare its full protobuf with the original. After
+restart and Go takeover, DescribeSchedule must report the original
+completed run once, no running workflows and a zero buffer size.
+
+Paused generation accepts retained completions and runs with an attached
+callback. Pending starts, unattached running workflows, cancellation and
+termination still block generation. The result writer supports successful
+batches on paused schedules only. It is not wired to an outbound start
+RPC. Migration with pending starts still needs callback reconciliation,
+retry and deferred-start handling.
+
+Actions at 99440305 passed CHASM interop 51733896063, scheduler_invoker
+51734602460 (eight combinations, 24 persisted invoker comparisons),
+Worker components 51733896040 and CI 51733896079 (176 comparisons).
+
+## Scheduler completion callbacks
+
+CompleteNexusOperationChasm now accepts scheduler root references on the
+existing History endpoint. Keep the scheduler's run ID when relaxing
+reference consistency. Only workflow operations may fall back to another
+run after reset. A callback belongs to a buffered start by request ID.
+An unknown request (including an evicted start) succeeds without changing
+the invoker. A duplicate logs the ignored callback and preserves the
+original close time, status, action count and last result.
+
+The original start's overlap policy decides whether to track completion.
+For ALLOW_ALL a callback before the start response is ignored. A tracked
+completion can arrive first. Persist it, then allow the start response to
+fill in the run ID and start time exactly once. The CHASM overlay compares
+both cases with Go before and after the response, with a Rust tree reload
+between each step. A retained start-only run moves to recent actions
+without changing the last result. Tracked completions retain the ten
+newest by close time and rearm the generator. Failures preserve the last
+successful payload. A success clears the failure, and a zero-size success
+also clears the prior payload.
+
+The scheduler_completion scenario seeds already-attached starts on Go
+and constructs a root reference from the persisted run and archetype.
+It calls the internal History RPC, reads Invoker and LastCompletionResult
+from PostgreSQL after each delivery, restarts History and returns to Go
+for a final DescribeSchedule. It covers success, failure, cancellation,
+timeout, termination, empty success, conflicting duplicates and unknown
+request IDs. It does not dispatch outbound starts or attach callbacks to
+existing workflows. Migration with running workflows, backfills, pending/deferred work and
+active scheduling remain guarded. The live scenario uses paused schedules
+and does not establish visibility or pause-on-failure parity.
+
+Actions at 700a0dc1 passed scheduler_completion 51739976362 (8/8,
+including four Rust restarts and eight Go rereads), CHASM interop
+51739946897 (early callback and duplicate replay), nexus_chasm
+51741392419 (8/8) and CI 51739902751 (176/176).
+
+## CHASM scheduler visibility writes
+
+The root provides search attributes and a ScheduleListInfo memo. CHASM
+compares the loaded values with the closing transaction, and the existing
+Visibility child invalidates earlier queue tasks by transition count.
+Do not attach a Visibility child to a sentinel. The History visibility
+executor acquires the exact scheduler run and validates the task before
+reading the latest tree. It releases the lease before the store write.
+
+ExecutionStatus uses TemporalLowCardinalityKeyword01. The predefined
+TemporalSchedulePaused flag stays under its own name. The next action
+and idle deadline use TemporalDatetime01 and TemporalDatetime02. Write
+TemporalInt01 and TemporalInt02 even for zero running or buffered starts.
+A run with a completion is retained history. Only tracked, incomplete
+runs count as running. Starts without run IDs count as buffered.
+
+The combined visibility memo keeps user Memo under __user__ and
+ScheduleListInfo under __chasm__, both as JSON protobuf payloads.
+Merge stored start-only actions and recorded invoker runs, sort by actual
+start time, then retain the last five. Include the generator's full future
+list. Omit timezone data and cap interval, structured calendar and excluded
+structured calendar fields at ten each.
+
+The scheduler_visibility comparison uses a paused Go-created schedule
+with six callback-tracked runs. It filters ListSchedules on schedule ID,
+paused state, next action time, running count and zero buffered starts.
+Both Go and Rust Frontends must read the five expected workflows with
+their timestamps and statuses, ten future times and the original user
+memo. It observes counts of six, three and zero across two callback
+batches, a History restart and Go takeover. This covers upserts on an
+existing schedule. Fresh migration, outbound starts, backfill execution
+and closed-schedule deletion remain outside the comparison.
+
+At 7584b0d1, Actions scheduler_visibility 51746642761 passed 8/8 with
+48 listing checks. CHASM interop 51746646607, nexus_visibility
+51746713344 (8/8) and CI 51746603773 (176/176) also passed.
+
+## Fresh migration of paused schedules
+
+History can create a scheduler through CreateFromMigrationState if it
+is paused, has a spec, action, generator, info and invoker, and has no
+pending work. Retained completed entries with a recorded run ID and a
+positive attempt are history. Unfinished runs, buffered or deferred starts,
+cancel/terminate requests, backfills and reverse migration still require
+the Go owner. Reject them before committing any execution. An existing
+sentinel still yields Unavailable and an existing real schedule yields
+AlreadyExists. A retry cannot replace the first migration's data.
+
+Use the stable namespace ID to validate ownership and replace the V1
+namespace name with the current name. Preserve the conflict token and
+completion result. Create an empty LastCompletionResult when absent
+because Go dereferences that field. Initialize the scheduler and child
+event logs, invoker, generator and visibility child in one transaction.
+The immediate generator advances the paused cursor and arms its next
+wake. No invoker RPC or callback attachment is required in this subset.
+
+The scheduler_migration comparison submits V1 conversion output directly
+to the selected History owner. It retries with different notes and a
+different token, restarts that owner, then switches to Go and reads
+DescribeSchedule. Each phase waits for a five-second generator tick,
+checks the timer and ten projected actions, verifies the indexed paused
+schedule with zero running and buffered starts, and checks the original
+run, memo, invoker and conflict token. A unique workflow ID prefix lets
+the PostgreSQL check catch timestamp-suffixed target workflows too.
+The live fixture uses an empty invoker. It does not exercise a V1 worker
+signal, active scheduling, retained-action imports or outbound execution.
+
+Actions at babbdaa7 passed scheduler_migration 51752993236 (8/8,
+including four Rust creations and 24 checks for unintended starts),
+scheduler_sentinel 51753001321 (8/8) and CI 51752906857 (176/176).

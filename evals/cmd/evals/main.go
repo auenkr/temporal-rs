@@ -159,6 +159,24 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_migration" {
+		selected = []scenarios.Scenario{scenarios.SchedulerMigration(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_visibility" {
+		selected = []scenarios.Scenario{scenarios.SchedulerVisibility(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_completion" {
+		selected = []scenarios.Scenario{scenarios.SchedulerCompletion(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_invoker" {
+		selected = []scenarios.Scenario{scenarios.SchedulerInvoker(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_generator" {
+		selected = []scenarios.Scenario{scenarios.SchedulerGenerator(impl["history"])}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "scheduler_sentinel" {
+		selected = []scenarios.Scenario{scenarios.SchedulerSentinel(impl["history"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "concurrency_slots" {
 		selected = []scenarios.Scenario{scenarios.ConcurrencySlots(impl["history"])}
 	}

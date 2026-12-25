@@ -33,6 +33,7 @@ use temporal_proto::temporal::{
         },
         chasm::lib::scheduler::proto::v1::{
             CreateFromMigrationStateRequest, SchedulerMigrationState,
+            scheduler_service_server::SchedulerService,
         },
     },
 };
@@ -77,6 +78,22 @@ pub trait MigrationTarget: Send + Sync {
     ) -> Result<(), ServiceError>;
 }
 
+/// Uses the same History shard routing as the other CHASM clients.
+pub struct HistoryMigrationTarget(pub Arc<dyn SchedulerService>);
+
+#[async_trait]
+impl MigrationTarget for HistoryMigrationTarget {
+    async fn create_from_migration_state(
+        &self,
+        request: CreateFromMigrationStateRequest,
+    ) -> Result<(), ServiceError> {
+        let mut request = Request::new(request);
+        request.set_timeout(START_TO_CLOSE.to_std());
+        self.0.create_from_migration_state(request).await?;
+        Ok(())
+    }
+}
+
 pub struct Activities {
     pub namespace_id: String,
     pub settings: Settings,
@@ -84,8 +101,7 @@ pub struct Activities {
     pub start_limiter: Arc<dyn RateLimiter>,
     pub frontend: Frontend,
     pub history: Arc<dyn HistoryService>,
-    /// Migrations fail without it, and the schedule stays as it is.
-    pub migration: Option<Arc<dyn MigrationTarget>>,
+    pub migration: Arc<dyn MigrationTarget>,
 }
 
 /// Registers the activities under the names that Go gives them.
@@ -456,30 +472,36 @@ impl Activities {
 
     async fn migrate_schedule(
         &self,
-        _: ActivityContext,
+        context: ActivityContext,
         request: CreateFromMigrationStateRequest,
     ) -> ActivityResult {
-        if let Some(error) = migration_blocked(&self.namespace_id, &self.settings, &request) {
-            return Err(error);
+        tokio::select! {
+            () = context.cancel.cancelled() => Err(Error::canceled(None)),
+            result = migrate(&self.namespace_id,&self.settings,self.migration.as_ref(),request) => result.map(|()| None),
         }
-        let result = match &self.migration {
-            Some(target) => target.create_from_migration_state(request).await,
-            None => Err(ServiceError::unimplemented(
-                "this worker cannot reach the CHASM scheduler",
-            )),
-        };
-        match result {
-            Ok(()) => Ok(None),
-            Err(error) => match error.kind() {
-                // An attempt before this one got through.
-                ErrorKind::AlreadyExists => Ok(None),
-                ErrorKind::Unavailable => {
-                    let prefix = "MigrateScheduleToChasm: blocked by sentinel, will retry";
-                    Err(translate(error, prefix))
-                }
-                _ => Err(translate(error, MIGRATE_SCHEDULE)),
-            },
-        }
+    }
+}
+
+pub(crate) async fn migrate(
+    namespace_id: &str,
+    settings: &Settings,
+    target: &dyn MigrationTarget,
+    request: CreateFromMigrationStateRequest,
+) -> Result<(), Error> {
+    if let Some(error) = migration_blocked(namespace_id, settings, &request) {
+        return Err(error);
+    }
+    match target.create_from_migration_state(request).await {
+        Ok(()) => Ok(()),
+        Err(error) => match error.kind() {
+            // An attempt before this one got through.
+            ErrorKind::AlreadyExists => Ok(()),
+            ErrorKind::Unavailable => {
+                let prefix = "MigrateScheduleToChasm: blocked by sentinel, will retry";
+                Err(translate(error, prefix))
+            }
+            _ => Err(translate(error, MIGRATE_SCHEDULE)),
+        },
     }
 }
 

@@ -105,6 +105,8 @@ impl HistoryHandler {
             .ok_or_else(|| Status::unimplemented("workflow engine not configured"))?;
         let name = if reference.archetype_id == temporal_chasm::type_id::workflow_archetype_id() {
             "workflow"
+        } else if reference.archetype_id == temporal_chasm::scheduler::archetype() {
+            "scheduler"
         } else {
             "operation"
         };

@@ -67,8 +67,9 @@ choose behaviour by that name and version.
 - `evals/worker/testdata/takeover_test.go` moves a running schedule between Go and Rust workers, also with
   a killed worker, retried local activities and continue-as-new, and replays each run on both sides.
 - `temporal_worker::scheduler::list_info` is Go's `GetListInfoFromStartArgs`, for the frontend.
-- The migration to CHASM needs a `MigrationTarget`. Without one it fails, and the schedule stays in the
-  workflow.
+- The migration local activity requires a `MigrationTarget`. The namespace worker uses the History
+  client's scheduler service and retains the workflow when the target is unavailable. The
+  `chasm-migration` takeover case uses an isolated queue and a Go History owner.
 
 ## Worker handoff and workflow updates
 

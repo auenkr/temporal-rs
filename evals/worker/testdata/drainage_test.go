@@ -33,6 +33,8 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/chasm/lib/scheduler/migration"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
@@ -43,6 +45,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -128,6 +131,52 @@ func TestRustFrontendBatchReplay(t *testing.T) {
 		t.Fatalf("unexpected frontend start: %v", start)
 	}
 	replayHistory(t, ctx, full, "rust-frontend-go-worker")
+}
+
+// Exercise the SDK activity registration independently of the workflow's local marker path.
+func migrationErrors(ctx workflow.Context, queue, namespaceID, scheduleID string) error {
+	act := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{TaskQueue: queue, StartToCloseTimeout: 10 * time.Second, ScheduleToCloseTimeout: 25 * time.Second, RetryPolicy: &temporal.RetryPolicy{MaximumAttempts: 1}})
+	// History constructs the new scheduler before resolving a sentinel conflict.
+	// Give both workers a complete V1 conversion, including invoker and generator.
+	now := workflow.Now(ctx)
+	req := migration.LegacyToCreateFromMigrationStateRequest(
+		&schedulepb.Schedule{
+			Spec:     &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP},
+			State:    &schedulepb.ScheduleState{Paused: true},
+			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+					WorkflowId: scheduleID + "-target", WorkflowType: &commonpb.WorkflowType{Name: "waiting"},
+					TaskQueue: &taskqueuepb.TaskQueue{Name: queue},
+				},
+			}},
+		},
+		&schedulepb.ScheduleInfo{CreateTime: timestamppb.New(now)},
+		&schedulespb.InternalState{
+			Namespace: workflow.GetInfo(ctx).Namespace, NamespaceId: namespaceID, ScheduleId: scheduleID,
+			LastProcessedTime: timestamppb.New(now),
+		},
+		nil, nil, now,
+	)
+	req.NamespaceId = "wrong-namespace"
+	check := func(want string, permanent bool, reason string) error {
+		err := workflow.ExecuteActivity(act, "MigrateScheduleToChasm", req).Get(ctx, nil)
+		var failure *temporal.ApplicationError
+		if !errors.As(err, &failure) || failure.Type() != want || failure.NonRetryable() != permanent || !strings.Contains(failure.Message(), reason) {
+			return temporal.NewNonRetryableApplicationError("unexpected "+want+" response", "migration-check", err)
+		}
+		return nil
+	}
+	if err := check("namespace_mismatch", true, "does not match activity namespace ID"); err != nil {
+		return err
+	}
+	req.NamespaceId = namespaceID
+	req.State.Backfillers = map[string]*schedulerpb.BackfillerState{"busy": {BackfillId: "busy"}}
+	if err := check("migration_deferred_backfill", true, "backfill is in progress"); err != nil {
+		return err
+	}
+	req.State.Backfillers = nil
+	return check("serviceerror.Unavailable", false, "blocked by sentinel, will retry")
 }
 
 func exerciseSchedule(ctx workflow.Context, queue string) (*commonpb.WorkflowExecution, error) {
@@ -313,6 +362,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	}
 	defer historyConn.Close()
 	schedule := scheduler.ActivitiesForEval(env.Namespace, ns.NamespaceInfo.Id, cli.WorkflowService(), historyservice.NewHistoryServiceClient(historyConn))
+	schedule.SchedulerClient = scheduler.SchedulerForEval(historyConn)
 	t.Run("standalone", func(t *testing.T) { verifyStandalone(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id) })
 	startGo := func(t *testing.T) func() {
 		w := worker.New(cli, goQueue, worker.Options{Identity: identity})
@@ -320,6 +370,8 @@ func TestDeploymentDrainage(t *testing.T) {
 		w.RegisterWorkflowWithOptions(dummy.DummyWorkflow, workflow.RegisterOptions{Name: dummy.DummyWFTypeName})
 		w.RegisterWorkflow(compareMatching)
 		w.RegisterWorkflow(exerciseSchedule)
+		w.RegisterWorkflow(migrationErrors)
+		w.RegisterActivity(schedule.MigrateScheduleToChasm)
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
 		w.RegisterActivityWithOptions(func(ctx context.Context, input *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
 			info := activity.GetInfo(ctx)
@@ -350,7 +402,7 @@ func TestDeploymentDrainage(t *testing.T) {
 	startRust := func(t *testing.T) func() {
 		rust := exec.CommandContext(ctx, os.Getenv("DRAINAGE_WORKER"))
 		rust.Env = append(os.Environ(), "TEMPORAL_ADDRESS=http://"+cluster.FrontendAddress, "TEMPORAL_NAMESPACE="+env.Namespace, "DRAINAGE_QUEUE="+rustQueue, "TEMPORAL_IDENTITY="+identity)
-		rust.Env = append(rust.Env, "TEMPORAL_NAMESPACE_ID="+ns.NamespaceInfo.Id)
+		rust.Env = append(rust.Env, "TEMPORAL_NAMESPACE_ID="+ns.NamespaceInfo.Id, "EVAL_SCHEDULE_MIGRATION=1")
 		rust.Stdout, rust.Stderr = os.Stdout, os.Stderr
 		if err := rust.Start(); err != nil {
 			t.Fatal(err)
@@ -375,6 +427,19 @@ func TestDeploymentDrainage(t *testing.T) {
 		}()
 	}
 	for _, queue := range []string{goQueue, rustQueue} {
+		t.Run("migration-errors-"+queue, func(t *testing.T) {
+			id := "migration-sentinel-" + queue
+			if _, err := schedule.SchedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{Namespace: env.Namespace, NamespaceId: ns.NamespaceInfo.Id, ScheduleId: id, RequestId: id}); err != nil {
+				t.Fatal(err)
+			}
+			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "control-" + id, TaskQueue: goQueue}, migrationErrors, queue, ns.NamespaceInfo.Id, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = run.Get(ctx, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
 		t.Run("schedule-"+queue, func(t *testing.T) {
 			run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: "schedule-control-" + queue, TaskQueue: goQueue}, exerciseSchedule, queue)
 			if err != nil {

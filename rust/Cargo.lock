@@ -3390,6 +3390,7 @@ dependencies = [
  "temporal-nexus",
  "temporal-persistence",
  "temporal-proto",
+ "temporal-schedule",
  "temporal-searchattribute",
  "thiserror",
  "tracing",

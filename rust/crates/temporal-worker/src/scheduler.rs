@@ -18,7 +18,9 @@ mod time;
 mod tweakables;
 mod workflow;
 
-pub use activities::{Activities, MigrationTarget, register_activities};
+#[cfg(feature = "sdk")]
+pub(crate) use activities::migrate;
+pub use activities::{Activities, HistoryMigrationTarget, MigrationTarget, register_activities};
 pub use workflow::{Settings, WORKFLOW_TYPE, list_info, register_workflow};
 
 /// The versions of the workflow's logic. A run records its version, so that a new worker keeps the

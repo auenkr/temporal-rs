@@ -1,0 +1,124 @@
+package scheduler_test
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+    commonpb "go.temporal.io/api/common/v1"
+    persistencepb "go.temporal.io/server/api/persistence/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	schedulepb "go.temporal.io/api/schedule/v1"
+	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+func TestRustInvoker(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := env.MutableContext()
+	s := env.Scheduler
+	i := s.Invoker.Get(ctx)
+	path := os.Getenv("CHASM_IDS") + ".invoker."
+	write := func(name string, m proto.Message) {
+		data, err := proto.Marshal(m)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path+name, data, 0600))
+	}
+	read := func(name string, m proto.Message) {
+		data, err := os.ReadFile(path + name)
+		require.NoError(t, err)
+		require.NoError(t, proto.Unmarshal(data, m))
+	}
+	state := &schedulerpb.SchedulerMigrationState{}
+	results := &schedulerpb.InvokerState{}
+	if os.Getenv("INVOKER_RELOAD") == "1" {
+		read("rust", state)
+		read("results", results)
+		s.SchedulerState, i.InvokerState = state.SchedulerState, state.InvokerState
+		n, dropped, recent := i.RecordExecuteResult(ctx, results.BufferedStarts, nil)
+		require.Zero(t, n)
+		require.Equal(t, 1, dropped)
+		require.Empty(t, recent)
+		want := &schedulerpb.SchedulerMigrationState{}
+		read("expected", want)
+		require.True(t, proto.Equal(want, state), "replayed state %v, want %v", state, want)
+		return
+	}
+	s.Schedule.State.Paused = true
+	s.Info = &schedulepb.ScheduleInfo{ActionCount: 7}
+	s.LastEventTime = nil
+	i.BufferedStarts = nil
+	for j := 0; j < 13; j++ {
+		at := timestamppb.New(time.Unix(1699999900+int64(j), 42))
+		b := &schedulespb.BufferedStart{
+			ActualTime: at, RequestId: fmt.Sprintf("req-%d", j), WorkflowId: fmt.Sprintf("wf-%d", j),
+			Attempt: 1, OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+		}
+		if j == 0 {
+			b.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_SKIP
+		}
+		i.BufferedStarts = append(i.BufferedStarts, b)
+		result := proto.Clone(b).(*schedulespb.BufferedStart)
+		result.StartTime, result.RunId = at, fmt.Sprintf("run-%d", j)
+		results.BufferedStarts = append(results.BufferedStarts, result)
+	}
+	state.SchedulerState, state.InvokerState = s.SchedulerState, i.InvokerState
+	write("input", state)
+	write("results", results)
+	n, dropped, recent := i.RecordExecuteResult(ctx, results.BufferedStarts, nil)
+	require.Equal(t, 13, n)
+	require.Zero(t, dropped)
+	s.RecordStartOnlyActions(ctx, recent)
+	s.Info.ActionCount += int64(n)
+	require.Len(t, s.Info.RecentActions, 10)
+	require.Len(t, i.BufferedStarts, 1)
+	write("expected", state)
+}
+
+func TestRustEarlyCallback(t *testing.T) {
+	for _, policy := range []enumspb.ScheduleOverlapPolicy{enumspb.SCHEDULE_OVERLAP_POLICY_SKIP, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL} {
+		env := newTestEnv(t)
+		ctx := env.MutableContext()
+		s := env.Scheduler
+		i := s.Invoker.Get(ctx)
+		path := fmt.Sprintf("%s.early.%d.", os.Getenv("CHASM_IDS"), policy)
+		write := func(name string, m proto.Message) {
+			data, err := proto.Marshal(m)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path+name, data, 0600))
+		}
+		s.Schedule.State.Paused = true
+		s.Info = &schedulepb.ScheduleInfo{}
+		s.LastEventTime = nil
+		at := timestamppb.New(time.Unix(1699999900, 42))
+		b := &schedulespb.BufferedStart{RequestId: "early", WorkflowId: "target", ActualTime: at, Attempt: 1, OverlapPolicy: policy}
+		i.BufferedStarts = []*schedulespb.BufferedStart{b}
+		snapshot := func(name string) {
+			write(name, &schedulerpb.SchedulerMigrationState{
+				SchedulerState: s.SchedulerState, InvokerState: i.InvokerState, LastCompletionResult: s.LastCompletionResult.Get(ctx),
+			})
+		}
+		snapshot("input")
+		result := proto.Clone(b).(*schedulespb.BufferedStart)
+		result.StartTime, result.RunId = at, "run"
+		write("result", result)
+		cb := &persistencepb.ChasmNexusCompletion{
+			RequestId: "early", CloseTime: timestamppb.New(time.Unix(1699999910, 5)),
+			Outcome: &persistencepb.ChasmNexusCompletion_Success{Success: &commonpb.Payload{Data: []byte("early completion")}},
+		}
+		write("callback", cb)
+		require.NoError(t, s.HandleNexusCompletion(ctx, cb))
+		snapshot("early")
+		n, dropped, recent := i.RecordExecuteResult(ctx, []*schedulespb.BufferedStart{result}, nil)
+		require.Equal(t, 1, n)
+		require.Zero(t, dropped)
+		s.RecordStartOnlyActions(ctx, recent)
+		s.Info.ActionCount += int64(n)
+		require.NoError(t, s.HandleNexusCompletion(ctx, cb))
+		snapshot("final")
+	}
+}

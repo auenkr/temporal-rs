@@ -114,6 +114,37 @@ async fn routes_to_the_owner_of_the_shard() {
 }
 
 #[tokio::test]
+async fn migration_routes_to_the_shard_of_the_nested_schedule_id() {
+    use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
+        CreateFromMigrationStateRequest, SchedulerMigrationState, SchedulerState,
+        scheduler_service_server::SchedulerService,
+    };
+
+    let cluster = Cluster::start(3).await;
+    for i in 0..30 {
+        let id = format!("migrated-schedule-{i}");
+        let owner = cluster.owner(workflow_shard(NAMESPACE, &id, 128));
+        let request = CreateFromMigrationStateRequest {
+            namespace_id: NAMESPACE.into(),
+            state: Some(SchedulerMigrationState {
+                scheduler_state: Some(SchedulerState {
+                    namespace_id: NAMESPACE.into(),
+                    schedule_id: id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        cluster
+            .client
+            .create_from_migration_state(Request::new(request))
+            .await
+            .unwrap();
+        assert_eq!(owner.take_subjects(), [id]);
+    }
+}
+
+#[tokio::test]
 async fn limiters_belong_to_the_shard_of_their_key() {
     let cluster = Cluster::start(3).await;
     for i in 0..30 {

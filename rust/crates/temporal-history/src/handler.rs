@@ -4,6 +4,7 @@ pub mod concurrency;
 pub(crate) mod dlq;
 mod nexus;
 mod replication;
+mod scheduler;
 use std::sync::Arc;
 
 use async_trait::async_trait;

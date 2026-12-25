@@ -16,6 +16,7 @@ temporal-namespace = { path = "../temporal-namespace" }
 temporal-nexus = { path = "../temporal-nexus" }
 temporal-persistence = { path = "../temporal-persistence" }
 temporal-proto = { workspace = true }
+temporal-schedule = { path = "../temporal-schedule" }
 temporal-searchattribute = { path = "../temporal-searchattribute" }
 thiserror = { workspace = true }
 tracing = { workspace = true }

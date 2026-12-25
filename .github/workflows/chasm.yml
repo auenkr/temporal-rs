@@ -39,6 +39,7 @@ jobs:
             overlay chasm/lib/nexusoperation/rust_library.go chasm/nexus_operation_library.go.txt
             overlay chasm/lib/nexusoperation/rust_live_test.go chasm/nexus_operation_test.go.txt
             overlay chasm/lib/workflow/rust_live_test.go chasm/workflow_test.go.txt
+            overlay chasm/lib/scheduler/rust_invoker_test.go chasm/scheduler_invoker_test.go.txt
             overlay service/history/hsm/nexusoperations/rust_hsm_test.go chasm/hsm_test.go.txt
             overlay service/history/hsm/nexusoperations/rust_calls_test.go nexus/calls_test.go.txt
           } | jq -s '{Replace: add}' > "$RUNNER_TEMP/overlay.json"
@@ -46,6 +47,7 @@ jobs:
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm -run '^TestNodeSuite$/^(TestRustRequestIDs|TestRustLiveTree)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/nexusoperation -run '^TestRustNexusOperations$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/workflow -run '^TestRustWorkflows$' -count=1
+          go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run '^(TestRustInvoker|TestRustEarlyCallback)$' -count=1
           go test -overlay="$RUNNER_TEMP/overlay.json" ./service/history/hsm/nexusoperations -run '^(TestRustHSM|TestRustNexusCalls)$' -count=1
           test -s "$CHASM_IDS.live-tree"
           test -s "$CHASM_IDS.nexus-operations"
@@ -56,3 +58,6 @@ jobs:
       - name: Compare with the Rust tree
         working-directory: rust
         run: cargo test --locked -p temporal-chasm -p temporal-nexus --lib -- --include-ignored
+      - name: Replay duplicate invoker results on Go after Rust reload
+        working-directory: go
+        run: INVOKER_RELOAD=1 go test -overlay="$RUNNER_TEMP/overlay.json" ./chasm/lib/scheduler -run ^TestRustInvoker$ -count=1

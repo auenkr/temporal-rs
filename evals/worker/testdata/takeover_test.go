@@ -34,6 +34,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/service/worker/scheduler"
@@ -113,6 +114,8 @@ func TestScheduleTakeover(t *testing.T) {
 	matching := matchingservice.NewMatchingServiceClient(matchingConn)
 	versions, _ := workerdeployment.DrainageForEval(env.Namespace, namespaceID, cli, matching)
 	activities := scheduler.ActivitiesForEval(env.Namespace, namespaceID, cli.WorkflowService(), historyservice.NewHistoryServiceClient(conn))
+	chasmScheduler := scheduler.SchedulerForEval(conn)
+	activities.SchedulerClient = chasmScheduler
 	startGo := func() func() {
 		w := worker.New(cli, queue, worker.Options{Identity: goScheduler})
 		w.RegisterWorkflowWithOptions(scheduler.SchedulerWorkflow, workflow.RegisterOptions{Name: scheduler.WorkflowType})
@@ -129,6 +132,7 @@ func TestScheduleTakeover(t *testing.T) {
 			}
 			return activities.StartWorkflow(ctx, input)
 		}, activity.RegisterOptions{Name: "StartWorkflow"})
+		w.RegisterActivity(activities.MigrateScheduleToChasm)
 		w.RegisterActivity(activities.WatchWorkflow)
 		w.RegisterActivity(activities.CancelWorkflow)
 		w.RegisterActivity(activities.TerminateWorkflow)
@@ -384,6 +388,98 @@ func TestScheduleTakeover(t *testing.T) {
 		t.Errorf("%d workflows were started, but the schedule counts %d", len(started), last.Info.ActionCount)
 	}
 
+	t.Run("chasm-migration", func(t *testing.T) {
+		for _, owner := range []string{goScheduler, rustScheduler} {
+			t.Run(owner, func(t *testing.T) {
+				t.Setenv("EVAL_SCHEDULE_MIGRATION", "1")
+				scheduleID := "migrate-" + owner
+				expected := schedule(time.Hour, "original-"+owner)
+				expected.State.Paused = true
+				// The second V1 execution represents a retry after the first
+				// CreateFromMigrationState committed but its reply was lost.
+				for _, attempt := range []string{"initial", "duplicate"} {
+					next(startGo)
+					workflowID := scheduleID + "-" + attempt
+					spec := proto.Clone(expected).(*schedulepb.Schedule)
+					if attempt == "duplicate" {
+						spec.State.Notes = "must not overwrite"
+					}
+					legacy, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: workflowID, TaskQueue: queue}, scheduler.WorkflowType, &schedulespb.StartScheduleArgs{
+						State:    &schedulespb.InternalState{Namespace: env.Namespace, NamespaceId: namespaceID, ScheduleId: scheduleID},
+						Schedule: spec,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					before, err := cli.QueryWorkflow(ctx, workflowID, legacy.GetRunID(), scheduler.QueryNameDescribe)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var desc schedulespb.DescribeResponse
+					if err := before.Get(&desc); err != nil || desc.GetSchedule().GetState().GetNotes() != spec.State.Notes {
+						t.Fatalf("legacy schedule: %v %v", err, &desc)
+					}
+					next(func() func() { return func() {} })
+					cmd := rustCommand("--migrate", workflowID, legacy.GetRunID())
+					if output, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("SDK signal: %v %s", err, output)
+					}
+					if owner == rustScheduler {
+						next(rust)
+					} else {
+						next(startGo)
+					}
+					wait, cancel := context.WithTimeout(ctx, 35*time.Second)
+					err = legacy.Get(wait, nil)
+					cancel()
+					if err != nil {
+						t.Fatalf("%s migration did not finish: %v", attempt, err)
+					}
+					events := cli.GetWorkflowHistory(ctx, workflowID, legacy.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+					completedBy := ""
+					markers := 0
+					for events.HasNext() {
+						e, err := events.Next()
+						if err != nil {
+							t.Fatal(err)
+						}
+						if failed := e.GetWorkflowTaskFailedEventAttributes(); failed != nil {
+							t.Fatalf("failed migration task: %v", failed)
+						}
+						if a := e.GetWorkflowTaskCompletedEventAttributes(); a != nil {
+							completedBy = a.Identity
+						}
+						if marker := e.GetMarkerRecordedEventAttributes(); marker.GetMarkerName() == "LocalActivity" {
+							var data struct{ ActivityType string }
+							if err := sdk.PreferProtoDataConverter.FromPayloads(marker.Details["data"], &data); err != nil {
+								t.Fatal(err)
+							}
+							if data.ActivityType == "MigrateScheduleToChasm" {
+								if completedBy != owner || marker.Failure != nil {
+									t.Fatalf("migration owner %s: %v", completedBy, marker.Failure)
+								}
+								markers++
+							}
+						}
+					}
+					if markers != 1 {
+						t.Fatalf("got %d migration markers", markers)
+					}
+					result, err := chasmScheduler.DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{
+						NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: scheduleID},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					got := result.GetFrontendResponse().GetSchedule()
+					if !got.GetState().GetPaused() || got.GetState().GetNotes() != expected.State.Notes || !proto.Equal(got.GetAction(), expected.Action) || got.GetPolicies().GetOverlapPolicy() != expected.Policies.OverlapPolicy {
+						t.Fatalf("%s migrated schedule: %v", attempt, got)
+					}
+					t.Logf("%s %s migration preserved paused schedule %s", owner, attempt, scheduleID)
+				}
+			})
+		}
+	})
 	t.Run("deployment-manager", func(t *testing.T) {
 		const deploymentID = "deployment-takeover"
 		next(rust)

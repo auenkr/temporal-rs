@@ -15,6 +15,7 @@ pub mod nexus_operation;
 pub mod path;
 pub mod registry;
 pub mod request_ids;
+pub mod scheduler;
 pub mod search_attribute;
 pub mod task;
 mod transition;

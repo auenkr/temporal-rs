@@ -154,6 +154,10 @@ impl WorkflowApi {
     }
 
     pub async fn process_chasm_timer(&self, task: &crate::tasks::Task) -> Result<()> {
+        if matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id==temporal_chasm::scheduler::archetype())
+        {
+            return self.process_scheduler_timer(task).await;
+        }
         if !matches!(task.kind, crate::tasks::TaskKind::ChasmPure { archetype_id } if archetype_id == archetype())
         {
             return self.process_callback_backoff(task).await;

@@ -1,0 +1,203 @@
+//! Scheduler reservations, paused generators and completion callbacks.
+use super::chasm_backend::Backend;
+use super::*;
+use temporal_chasm::{
+    component_ref::ComponentRef, context::Intent, live::Tree, registry::Registry, scheduler,
+};
+use temporal_common::metrics::Handler;
+use temporal_proto::temporal::server::api::persistence::v1::chasm_node_metadata::Attributes;
+use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
+    CreateSentinelRequest, SchedulerState,
+};
+
+fn registry() -> Result<Arc<Registry>> {
+    let mut registry = Registry::default();
+    registry
+        .register(temporal_chasm::visibility::library())
+        .map_err(Error::internal)?;
+    registry
+        .register(scheduler::library())
+        .map_err(Error::internal)?;
+    Ok(Arc::new(registry))
+}
+
+impl MutableState {
+    pub(crate) fn scheduler_sentinel(&self) -> Result<bool> {
+        if self.root_archetype() != scheduler::archetype() {
+            return Err(Error::internal("unexpected scheduler archetype"));
+        }
+        let data = self
+            .chasm_nodes
+            .get("")
+            .and_then(|n| n.data.as_ref())
+            .ok_or_else(|| Error::internal("missing scheduler root"))?;
+        Ok(Stored::<SchedulerState>::from_blob(data)?.sentinel)
+    }
+
+    pub(crate) fn reserve_schedule(
+        &mut self,
+        req: &CreateSentinelRequest,
+        request_id: &str,
+        metrics: &Handler,
+    ) -> Result<()> {
+        self.attach_request_id(request_id, EventType::WorkflowExecutionStarted, 0);
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::create::<scheduler::Scheduler>(
+            registry()?,
+            &backend,
+            SchedulerState {
+                namespace: req.namespace.clone(),
+                namespace_id: req.namespace_id.clone(),
+                schedule_id: req.schedule_id.clone(),
+                sentinel: true,
+                conflict_token: 1,
+                ..Default::default()
+            },
+        )?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            scheduler::reserve,
+        )?;
+        Self::commit_tree(tree, &mut backend)
+    }
+
+    pub(crate) fn process_scheduler_timer(
+        &mut self,
+        visibility: Time,
+        metrics: &Handler,
+    ) -> Result<bool> {
+        if !self.is_running() {
+            return Ok(false);
+        }
+        let sentinel = self.scheduler_sentinel()?;
+        let (path, kind) = if sentinel {
+            ("", "scheduler.idle")
+        } else {
+            ("Generator", "scheduler.generate")
+        };
+        let mut due = None;
+        for (name, node) in &self.chasm_nodes {
+            if name.starts_with("Backfillers#") {
+                return Err(Error::NotPorted("scheduler backfills"));
+            }
+            let Some(Attributes::ComponentAttributes(component)) = &node.metadata.attributes else {
+                continue;
+            };
+            for task in &component.pure_tasks {
+                if name != path || task.type_id != temporal_chasm::type_id::generate_type_id(kind) {
+                    return Err(Error::NotPorted("scheduler timer"));
+                }
+                let at = time_value(task.scheduled_time.as_ref());
+                due = Some(due.map_or(at, |existing: Time| existing.min(at)));
+            }
+        }
+        let Some(due) = due else { return Ok(false) };
+        if due > visibility {
+            return Ok(false);
+        }
+        let now = self.now();
+        if due > now {
+            return Err(Error::unavailable("scheduler timer not due"));
+        }
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        if tree.run_due_pure_tasks(&mut backend, now)? == 0 {
+            return Ok(false);
+        }
+        Self::commit_tree(tree, &mut backend)?;
+        if !sentinel {
+            return Ok(true);
+        }
+        if self.execution_state.state() != State::Completed {
+            return Err(Error::internal(
+                "scheduler idle timer did not close sentinel",
+            ));
+        }
+        self.execution_info.close_time = Some(to_proto_timestamp(now));
+        self.add_task(self.delete_history_event_task(now, self.retention()?)?);
+        Ok(true)
+    }
+}
+
+impl MutableState {
+    pub(crate) fn complete_scheduler_action(
+        &mut self,
+        reference: &ComponentRef,
+        completion: temporal_proto::temporal::server::api::persistence::v1::ChasmNexusCompletion,
+        metrics: &Handler,
+    ) -> Result<bool> {
+        if !reference.path.is_empty() || !self.is_running() || self.scheduler_sentinel()? {
+            return Err(Error::not_found("scheduler not found"));
+        }
+        if self
+            .chasm_nodes
+            .keys()
+            .any(|path| path.starts_with("Backfillers#"))
+        {
+            return Err(Error::NotPorted("scheduler backfills"));
+        }
+        let nodes = self.chasm_nodes.clone();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        let changed = tree.update(&mut backend, reference, Intent::Progress, |ctx, root| {
+            scheduler::handle_completion(ctx, root, completion)
+        })?;
+        if changed {
+            Self::commit_tree(tree, &mut backend)?;
+        }
+        Ok(changed)
+    }
+}
+
+impl MutableState {
+    pub(crate) fn migrate_paused_schedule(
+        &mut self,
+        input:&temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::SchedulerMigrationState,
+        metrics: &Handler,
+    ) -> Result<()> {
+        if !scheduler::can_migrate(input) {
+            return Err(Error::NotPorted(
+                "scheduler migration requires a paused schedule without pending work",
+            ));
+        }
+        let mut state = input
+            .scheduler_state
+            .clone()
+            .ok_or_else(|| Error::invalid_argument("missing scheduler state"))?;
+        let key = self.workflow_key();
+        if state.namespace_id != key.namespace_id || state.schedule_id != key.workflow_id {
+            return Err(Error::invalid_argument(
+                "migration state does not match execution",
+            ));
+        }
+        state.namespace = self.namespace().name().to_owned();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::create::<scheduler::Scheduler>(registry()?, &backend, state)?;
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::initialize_migration(ctx, root, input),
+        )?;
+        Self::commit_tree(tree, &mut backend)
+    }
+}

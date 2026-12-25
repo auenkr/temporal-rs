@@ -56,6 +56,7 @@ pub struct Dependencies {
     pub frontend: Arc<dyn WorkflowService>,
     pub admin: Arc<dyn AdminService>,
     pub history: Arc<dyn HistoryService>,
+    pub migration: Arc<dyn scheduler::MigrationTarget>,
     pub admin_batch_limiter: Arc<dyn RateLimiter>,
     /// [`batcher::PAGE_SIZE`], except in tests.
     pub batch_page_size: i32,
@@ -118,7 +119,7 @@ impl Components {
             start_limiter: limiter,
             frontend: dependencies.local_frontend.clone(),
             history: dependencies.history.clone(),
-            migration: None,
+            migration: dependencies.migration.clone(),
         };
         scheduler::register_activities(registry, Arc::new(activities));
         subscription
