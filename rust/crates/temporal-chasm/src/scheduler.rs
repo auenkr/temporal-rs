@@ -1,4 +1,4 @@
-//! The scheduler reservation used while a V1 schedule owns the business ID.
+//! Scheduler components, reservations and guarded timer processing.
 use crate::component::{Component, ComponentField, Handle, LifecycleState};
 use crate::context::{Context, MutableContext};
 use crate::registry::{ComponentType, Library};
@@ -15,6 +15,7 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 };
 
 mod generator;
+pub mod invoker;
 
 pub fn archetype() -> u32 {
     generate_type_id("scheduler.scheduler")
@@ -24,7 +25,7 @@ pub fn library() -> Library {
         .component(ComponentType::new::<Scheduler>("scheduler"))
         .component(ComponentType::new::<Log>("eventlog"))
         .component(ComponentType::new::<generator::Generator>("generator"))
-        .component(ComponentType::new::<generator::Invoker>("invoker"))
+        .component(ComponentType::new::<invoker::Invoker>("invoker"))
         .task(crate::task::TaskType::pure("generate", generator::Generate))
         .task(crate::task::TaskType::pure("idle", Idle))
 }

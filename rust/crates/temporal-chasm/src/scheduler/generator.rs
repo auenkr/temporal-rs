@@ -1,22 +1,15 @@
 //! A paused generator advances time without buffering workflow starts.
 use super::*;
+use super::invoker::{INVOKER, settled};
 use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
-    GeneratorState, GeneratorTask, InvokerState,
+    GeneratorState, GeneratorTask,
 };
 use temporal_schedule::{DEFAULT_WARN_ITERATIONS, SpecBuilder};
 
 pub(super) struct Generator;
-pub(super) struct Invoker;
 pub(super) struct Generate;
 impl Component for Generator {
     type Data = GeneratorState;
-    const FIELDS: &'static [&'static str] = &[LOG.name()];
-    fn lifecycle_state(_: &Context<'_>, _: Handle<Self>) -> Result<LifecycleState, ServiceError> {
-        Ok(LifecycleState::Running)
-    }
-}
-impl Component for Invoker {
-    type Data = InvokerState;
     const FIELDS: &'static [&'static str] = &[LOG.name()];
     fn lifecycle_state(_: &Context<'_>, _: Handle<Self>) -> Result<LifecycleState, ServiceError> {
         Ok(LifecycleState::Running)
@@ -58,7 +51,7 @@ impl PureTaskHandler for Generate {
             .parent::<Scheduler, _>(h)?
             .ok_or_else(|| ServiceError::internal("generator without scheduler"))?;
         let invoker = ctx
-            .component(root, ComponentField::<Invoker>::new("Invoker"))?
+            .component(root, INVOKER)?
             .ok_or_else(|| ServiceError::internal("missing invoker"))?;
         let s = ctx.data(root)?;
         let schedule = s
@@ -73,7 +66,7 @@ impl PureTaskHandler for Generate {
             || s.sentinel
             || s.closed
             || s.workflow_migration.is_some()
-            || !ctx.data(invoker)?.buffered_starts.is_empty()
+            || !settled(ctx.data(invoker)?)
         {
             return Err(ServiceError::failed_precondition(
                 "unsupported scheduler execution",
@@ -120,7 +113,8 @@ impl PureTaskHandler for Generate {
             }
             after = fire;
         }
-        let latest = [s.last_event_time, info.create_time, info.update_time]
+        let retained=ctx.data(invoker)?.buffered_starts.iter().filter_map(|b|b.start_time).max_by_key(|t|(t.seconds,t.nanos));
+        let latest = [s.last_event_time, info.create_time, info.update_time, retained]
             .into_iter()
             .flatten()
             .max_by_key(|t| (t.seconds, t.nanos));
@@ -158,6 +152,7 @@ impl PureTaskHandler for Generate {
 
 #[cfg(test)]
 mod tests {
+    use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::InvokerState;
     use super::*;
     use crate::{
         component_ref::ComponentRef,
@@ -210,7 +205,7 @@ mod tests {
             |ctx, root| {
                 ctx.set_component(
                     root,
-                    ComponentField::<Invoker>::new("Invoker"),
+                    INVOKER,
                     InvokerState::default(),
                 )?;
                 let h = ctx.set_component(

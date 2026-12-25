@@ -27,13 +27,14 @@ import (
 func SchedulerSentinel(original string) Scenario {
 	return schedulerScenario(original, "scheduler_sentinel")
 }
+func SchedulerInvoker(original string) Scenario { return schedulerScenario(original,"scheduler_invoker") }
 func SchedulerGenerator(original string) Scenario {
 	return schedulerScenario(original, "scheduler_generator")
 }
 func schedulerScenario(original, name string) Scenario {
 	return Scenario{Name: name, Once: true, Run: func(ctx context.Context, env *Env) error {
 		interval := time.Hour
-		if name == "scheduler_generator" {
+		if name == "scheduler_generator" || name == "scheduler_invoker" {
 			interval = 5 * time.Second
 		}
 		ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
@@ -42,6 +43,7 @@ func schedulerScenario(original, name string) Scenario {
 		}
 		namespaceID := ns.NamespaceInfo.Id
 		seed, reserved, real := uuid.NewString(), uuid.NewString(), uuid.NewString()
+        var retained *schedulerpb.InvokerState
 		migrate := func(id string) *schedulerpb.CreateFromMigrationStateRequest {
 			now := time.Now()
 			return migration.LegacyToCreateFromMigrationStateRequest(&schedulepb.Schedule{
@@ -71,7 +73,11 @@ func schedulerScenario(original, name string) Scenario {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
 		if err := run(cluster.Go, func(c schedulerpb.SchedulerServiceClient) error {
-			if _, err := c.CreateFromMigrationState(ctx, migrate(real)); err != nil {
+            req:=migrate(real)
+            if name=="scheduler_invoker"{
+                retained=seedInvoker(req)
+            }
+            if _, err := c.CreateFromMigrationState(ctx, req); err != nil {
 				return err
 			}
 			_, err := c.CreateSentinel(ctx, reserve(seed))
@@ -79,8 +85,8 @@ func schedulerScenario(original, name string) Scenario {
 		}); err != nil {
 			return fmt.Errorf("seed schedules: %w", err)
 		}
-		if name == "scheduler_generator" {
-			return checkGenerator(ctx, env, namespaceID, real, original, run, describe(real), interval)
+		if name == "scheduler_generator" || name == "scheduler_invoker" {
+			return checkGenerator(ctx, env, namespaceID, real, original, run, describe(real), interval,retained)
 		}
 		check := func(c schedulerpb.SchedulerServiceClient) error {
 			for _, id := range []string{seed, reserved} {
