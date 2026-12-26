@@ -132,7 +132,11 @@ fn pages_are_ordered_by_key() {
     );
     params.next_page_token = br#"{"l":"d"}"#.to_vec();
     assert!(f.keys("ns", &params).is_empty());
-    for invalid in [&b"x"[..], b"[]", br#"{"l":1}"#] {
+    params.next_page_token = br#"{"L":"a","l":"b","l":null}"#.to_vec();
+    assert_eq!(f.keys("ns", &params), ["c", "d"]);
+    params.next_page_token = br#"{"l":"a","L":"c"}"#.to_vec();
+    assert_eq!(f.keys("ns", &params), ["d"]);
+    for invalid in [&b"x"[..], b"[]", br#"{"l":1}"#, br#"{"l":1,"l":"a"}"#] {
         params.next_page_token = invalid.to_vec();
         let error = f.workers.list("ns", &params).unwrap_err();
         assert_eq!(error.message(), "invalid next_page_token");

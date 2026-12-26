@@ -14,7 +14,8 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use temporal_common::go::{Duration, json};
 use temporal_common::metrics::{Handler, defs, tags};
 use temporal_common::primitives::is_internal_task_queue;
@@ -364,18 +365,39 @@ fn paginate(
     })
 }
 
-fn last_key(token: &[u8]) -> Option<String> {
-    let fields = match json::from_slice(token).ok()? {
-        Value::Null => return Some(String::new()),
-        Value::Object(fields) => fields,
-        _ => return None,
-    };
-    let key = fields
-        .into_iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("l"));
-    match key {
-        None | Some((_, Value::Null)) => Some(String::new()),
-        Some((_, Value::String(key))) => Some(key),
-        Some(_) => None,
+struct WorkerCursor(String);
+
+impl<'de> Deserialize<'de> for WorkerCursor {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct CursorVisitor;
+
+        impl<'de> Visitor<'de> for CursorVisitor {
+            type Value = WorkerCursor;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a worker page token object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut fields: M) -> Result<Self::Value, M::Error> {
+                let mut last = String::new();
+                while let Some(field) = fields.next_key::<String>()? {
+                    if field.eq_ignore_ascii_case("l") {
+                        if let Some(key) = fields.next_value::<Option<String>>()? {
+                            last = key;
+                        }
+                    } else {
+                        fields.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(WorkerCursor(last))
+            }
+        }
+
+        decoder.deserialize_map(CursorVisitor)
     }
+}
+
+fn last_key(token: &[u8]) -> Option<String> {
+    let cursor = json::from_slice::<Option<WorkerCursor>>(token).ok()?;
+    Some(cursor.map_or_else(String::new, |cursor| cursor.0))
 }

@@ -325,7 +325,7 @@ func TestMatchingDescribeParity(t *testing.T) {
 				list.NextPageToken = want[label].(*matching.ListWorkersResponse).NextPageToken
 			}
 		}
-		for _, token := range []string{`{"l":"bb"}`, `{"l":"z"}`, `null`, `{"L":"a","l":"b"}`, `{"l":42}`, `bad`} {
+		for _, token := range []string{`{"l":"bb"}`, `{"l":"z"}`, `null`, `{"L":"a","l":"b"}`, `{"l":"b","L":"a"}`, `{"l":"b","l":null}`, `{"l":42,"l":"a"}`, `{"l":42}`, `bad`} {
 			page, err := client.ListWorkers(ctx, &matching.ListWorkersRequest{
 				NamespaceId: id, ListRequest: &wf.ListWorkersRequest{Namespace: namespace, PageSize: 2, NextPageToken: []byte(token)},
 			})
