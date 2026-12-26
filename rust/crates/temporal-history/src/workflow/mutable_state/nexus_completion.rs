@@ -349,7 +349,7 @@ impl MutableState {
                 let variant = if starting {
                     let token = callback_token::encode(&NexusOperationCompletion {
                         request_id: operation.request_id.clone(),
-                        component_ref: ctx.reference(root)?.serialize(),
+                        component_ref: ctx.reference(root)?.serialize().into(),
                         ..Default::default()
                     });
                     Variant::StartOperation(StartOperationRequest {

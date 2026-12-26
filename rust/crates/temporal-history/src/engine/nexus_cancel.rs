@@ -11,7 +11,9 @@ use super::*;
 use crate::tasks::{Chasm, Task, TaskKind};
 use crate::time::Duration;
 
-pub use temporal_chasm::nexus_operation::{InvocationResult, cancellation::Outcome as CancelResult};
+pub use temporal_chasm::nexus_operation::{
+    InvocationResult, cancellation::Outcome as CancelResult,
+};
 use temporal_proto::temporal::api::nexus::v1::request;
 
 pub enum Outcome {
@@ -38,7 +40,9 @@ pub fn is_delivery(task: &Chasm) -> bool {
 fn outbound(task: &Task) -> Result<&Chasm> {
     match &task.kind {
         TaskKind::Chasm(task) if is_delivery(task) => Ok(task),
-        _ => Err(Error::invalid_argument("expected standalone Nexus delivery")),
+        _ => Err(Error::invalid_argument(
+            "expected standalone Nexus delivery",
+        )),
     }
 }
 

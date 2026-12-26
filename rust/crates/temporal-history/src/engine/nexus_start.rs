@@ -64,7 +64,11 @@ impl WorkflowApi {
         let archetype = generate_type_id("nexusoperation.operation");
         let pointer = self
             .cache
-            .acquire(WorkflowKey::new(namespace, id, ""), archetype, Priority::High)
+            .acquire(
+                WorkflowKey::new(namespace, id, ""),
+                archetype,
+                Priority::High,
+            )
             .await?;
         let current = shard
             .get_current_execution(WorkflowKeyRequest {
