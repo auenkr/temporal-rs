@@ -1,0 +1,100 @@
+package scenarios
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	tq "go.temporal.io/api/taskqueue/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	matching "go.temporal.io/server/api/matchingservice/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+// Address the non-root partition directly to exclude random Frontend selection.
+type redirectChild struct {
+	conn              *grpc.ClientConn
+	client            matching.MatchingServiceClient
+	namespaceID, name string
+	race              *assignmentRace
+}
+
+func openRedirectChild(ctx context.Context, e *Env, r *assignmentRace) (*redirectChild, error) {
+	ns, err := e.Client.WorkflowService().DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: e.Namespace})
+	if err != nil {
+		return nil, err
+	}
+	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, err
+	}
+	return &redirectChild{conn: conn, client: matching.NewMatchingServiceClient(conn), namespaceID: ns.GetNamespaceInfo().GetId(), name: "/_sys/" + r.queue + "/1", race: r}, nil
+}
+
+// Require propagation to the already loaded child on edits, including tombstones.
+func (c *redirectChild) propagated(ctx context.Context, version int64, loaded bool) error {
+	limited, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := eventually(limited, 18*time.Second, func() error {
+		read := func(name string, onlyLoaded bool) (*matching.GetTaskQueueUserDataResponse, error) {
+			return c.client.GetTaskQueueUserData(limited, &matching.GetTaskQueueUserDataRequest{NamespaceId: c.namespaceID, TaskQueue: name, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW, LastKnownEphemeralDataVersion: -1, OnlyIfLoaded: onlyLoaded})
+		}
+		root, err := read(c.race.queue, false)
+		if err != nil {
+			return err
+		}
+		child, err := read(c.name, loaded)
+		if err != nil {
+			return err
+		}
+		if root.GetUserData().GetVersion() != version || !proto.Equal(root.GetUserData(), child.GetUserData()) {
+			return fmt.Errorf("want identical version %d, root=%d child=%d", version, root.GetUserData().GetVersion(), child.GetUserData().GetVersion())
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("propagate to %s: %w", c.name, err)
+	}
+	fmt.Printf("redirect child=%s version=%d already_loaded=%t matches root\n", c.name, version, loaded)
+	return nil
+}
+
+// Match this workflow, not a completed task awaiting garbage collection.
+func (c *redirectChild) rootTask(ctx context.Context, id string) error {
+	key := "/_sys/" + c.race.queue + "/" + base64.URLEncoding.EncodeToString([]byte(c.race.winner)) + "#0"
+	err := eventually(ctx, 20*time.Second, func() error {
+		row, err := chainSQL(ctx, id, `SELECT encode(task_queue_id,'hex') FROM (
+ SELECT task_queue_id,data FROM tasks UNION ALL SELECT task_queue_id,data FROM tasks_v2
+ ) t WHERE position(convert_to(:'wid','UTF8') IN data)>0;`)
+		if err != nil {
+			return err
+		}
+		if strings.Contains(row, "\n") || !strings.Contains(row, fmt.Sprintf("%x", key)) {
+			return fmt.Errorf("workflow %s expected one root row %s, got %s", id, key, row)
+		}
+		return nil
+	})
+	if err == nil {
+		fmt.Printf("redirect workflow=%s persisted source=%s\n", id, key)
+	}
+	return err
+}
+
+func (c *redirectChild) poll(ctx context.Context, namespace, id string) (*wf.PollWorkflowTaskQueueResponse, error) {
+	req := &wf.PollWorkflowTaskQueueRequest{Namespace: namespace, TaskQueue: &tq.TaskQueue{Name: c.name, Kind: enums.TASK_QUEUE_KIND_NORMAL}, Identity: "compat-" + id, WorkerVersionCapabilities: &common.WorkerVersionCapabilities{BuildId: id, UseVersioning: true}}
+	task, err := c.client.PollWorkflowTaskQueue(ctx, &matching.PollWorkflowTaskQueueRequest{NamespaceId: c.namespaceID, PollerId: uuid.NewString(), PollRequest: req})
+	if err != nil {
+		return nil, serviceerror.FromStatus(status.Convert(err))
+	}
+	fmt.Printf("redirect child poll=%s build=%s workflow=%s\n", c.name, id, task.GetWorkflowExecution().GetWorkflowId())
+	return &wf.PollWorkflowTaskQueueResponse{TaskToken: task.GetTaskToken(), WorkflowExecution: task.GetWorkflowExecution(), Attempt: task.GetAttempt()}, nil
+}
