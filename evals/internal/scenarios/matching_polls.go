@@ -35,7 +35,11 @@ func MatchingPolls() Scenario {
 				service: matching.NewMatchingServiceClient(conn), namespace: env.Namespace, ns: ns.GetNamespaceInfo().GetId(),
 				queue: &tq.TaskQueue{Name: "poll-" + uuid.NewString(), Kind: enums.TASK_QUEUE_KIND_NORMAL}, kind: kind,
 			}
-			for _, check := range []func(context.Context) error{probe.deadlines, probe.cancellation, probe.disconnect} {
+			checks := []func(context.Context) error{probe.deadlines, probe.cancellation, probe.disconnect, probe.cancelPartition}
+			if kind == enums.TASK_QUEUE_TYPE_ACTIVITY {
+				checks = append(checks, probe.drain, probe.grants)
+			}
+			for _, check := range checks {
 				if err := check(ctx); err != nil {
 					failures = append(failures, fmt.Errorf("%s: %w", kind, err))
 				}
