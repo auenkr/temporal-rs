@@ -214,7 +214,15 @@ impl WorkflowHandler {
             max
         };
         let types = self.search_attributes.types().await?;
-        let page = provider.query(uri,id,size as usize,request.next_page_token.to_vec(),request.query).await?;
+        let page = provider
+            .query(
+                uri,
+                id,
+                size as usize,
+                request.next_page_token.to_vec(),
+                request.query,
+            )
+            .await?;
         let mut executions = Vec::with_capacity(page.records.len());
         for record in page.records {
             use temporal_proto::temporal::api::common::v1::{WorkflowExecution, WorkflowType};

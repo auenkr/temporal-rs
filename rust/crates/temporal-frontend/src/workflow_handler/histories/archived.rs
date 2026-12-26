@@ -62,15 +62,15 @@ impl ArchiveReads {
             ));
         }
         let first = request.next_page_token.is_empty();
-            let execution = request.execution.expect("validated execution");
-            let read = HistoryRequest {
-                namespace_id: &namespace_id,
-                workflow_id: &execution.workflow_id,
-                run_id: &execution.run_id,
-                close_failover_version: None,
-                next_page_token: (!first).then_some(request.next_page_token.as_ref()),
-                page_size: request.maximum_page_size.into(),
-            };
+        let execution = request.execution.expect("validated execution");
+        let read = HistoryRequest {
+            namespace_id: &namespace_id,
+            workflow_id: &execution.workflow_id,
+            run_id: &execution.run_id,
+            close_failover_version: None,
+            next_page_token: (!first).then_some(request.next_page_token.as_ref()),
+            page_size: request.maximum_page_size.into(),
+        };
         let page = self.provider.read(uri, read).await?;
         let history = History {
             events: page

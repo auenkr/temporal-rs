@@ -1,117 +1,319 @@
-use std::{env,time::Duration};
+use std::{env, time::Duration};
 
-use aws_sdk_s3::{Client,Config,config::{Credentials,Region,timeout::TimeoutConfig}};
-use serde::{Deserialize,Serialize};
-use temporal_common::{archival::{HistoryPage,HistoryRequest,VisibilityPage,decode_archive,visibility_prefix},error::ServiceError};
+use aws_sdk_s3::{
+    Client, Config,
+    config::{Credentials, Region, timeout::TimeoutConfig},
+};
+use serde::{Deserialize, Serialize};
+use temporal_common::{
+    archival::{HistoryPage, HistoryRequest, VisibilityPage, decode_archive, visibility_prefix},
+    error::ServiceError,
+};
 use temporal_config::S3Archiver;
-use temporal_proto::temporal::server::api::archiver::v1::{HistoryBlob,VisibilityRecord};
+use temporal_proto::temporal::server::api::archiver::v1::{HistoryBlob, VisibilityRecord};
 
-const MISSING:&str="requested workflow history does not exist";
-const BUCKET:&str="requested bucket does not exist";
-const CORRUPT:&str="next page token is corrupted";
+const MISSING: &str = "requested workflow history does not exist";
+const BUCKET: &str = "requested bucket does not exist";
+const CORRUPT: &str = "next page token is corrupted";
 
-pub(super) fn client(config:&S3Archiver)->Result<Client,ServiceError>{
-    let setting=|name:&str|env::var(name).ok().filter(|value| !value.is_empty()).ok_or_else(||ServiceError::invalid_argument(format!("S3 archival requires {name}")));
-    if config.region.is_empty(){return Err(ServiceError::invalid_argument("S3 archival requires region"));}
-    let credentials=Credentials::new(setting("AWS_ACCESS_KEY_ID")?,setting("AWS_SECRET_ACCESS_KEY")?,env::var("AWS_SESSION_TOKEN").ok(),None,"archive environment");
-    let mut builder=Config::builder().behavior_version_latest().region(Region::new(config.region.clone())).credentials_provider(credentials).force_path_style(config.s3_force_path_style).timeout_config(TimeoutConfig::builder().operation_timeout(Duration::from_secs(10)).build());
-    if let Some(endpoint)=&config.endpoint {
-        let url=url::Url::parse(endpoint).map_err(|_|ServiceError::invalid_argument("invalid S3 endpoint"))?;
-        if url.scheme()!="https" && !(url.scheme()=="http" && matches!(url.host_str(),Some("127.0.0.1"|"[::1]"|"localhost"))) {return Err(ServiceError::invalid_argument("S3 requires HTTPS outside loopback"));}
-        builder=builder.endpoint_url(endpoint);
+pub(super) fn client(config: &S3Archiver) -> Result<Client, ServiceError> {
+    let setting = |name: &str| {
+        env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ServiceError::invalid_argument(format!("S3 archival requires {name}")))
+    };
+    if config.region.is_empty() {
+        return Err(ServiceError::invalid_argument(
+            "S3 archival requires region",
+        ));
+    }
+    let credentials = Credentials::new(
+        setting("AWS_ACCESS_KEY_ID")?,
+        setting("AWS_SECRET_ACCESS_KEY")?,
+        env::var("AWS_SESSION_TOKEN").ok(),
+        None,
+        "archive environment",
+    );
+    let mut builder = Config::builder()
+        .behavior_version_latest()
+        .region(Region::new(config.region.clone()))
+        .credentials_provider(credentials)
+        .force_path_style(config.s3_force_path_style)
+        .timeout_config(
+            TimeoutConfig::builder()
+                .operation_timeout(Duration::from_secs(10))
+                .build(),
+        );
+    if let Some(endpoint) = &config.endpoint {
+        let url = url::Url::parse(endpoint)
+            .map_err(|_| ServiceError::invalid_argument("invalid S3 endpoint"))?;
+        if url.scheme() != "https"
+            && !(url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")))
+        {
+            return Err(ServiceError::invalid_argument(
+                "S3 requires HTTPS outside loopback",
+            ));
+        }
+        builder = builder.endpoint_url(endpoint);
     }
     Ok(Client::from_conf(builder.build()))
 }
 
-#[derive(Default,Serialize,Deserialize)]
-#[serde(default,rename_all="PascalCase")]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "PascalCase")]
 struct Token {
-    close_failover_version:i64,
-    batch_idx:usize,
+    close_failover_version: i64,
+    batch_idx: usize,
 }
 
-pub(super) struct Bucket<'a>{client:&'a Client,name:String,path:String}
+pub(super) struct Bucket<'a> {
+    client: &'a Client,
+    name: String,
+    path: String,
+}
 
-impl<'a> Bucket<'a>{
-    pub(super) fn new(client:&'a Client,uri:&str)->Result<Self,ServiceError>{
-        let invalid=||ServiceError::unknown("no bucket specified");
-        let url=url::Url::parse(uri).map_err(|_|invalid())?;
-        let name=url.host_str().ok_or_else(invalid)?;
-        if !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte,b'.'|b'-'|b'_')) || matches!(name,"."|"..") || !url.username().is_empty() || url.password().is_some() || url.port().is_some(){return Err(invalid());}
-        let path=percent_encoding::percent_decode_str(url.path()).decode_utf8().map_err(|_|invalid())?.into_owned();
-        Ok(Self{client,name:name.into(),path})
-    }
-
-    pub(super) async fn validate(&self)->Result<(),ServiceError>{
-        self.client.head_bucket().bucket(&self.name).send().await.map(|_|()).map_err(|error|{
-            if error.raw_response().is_some_and(|response| response.status().as_u16()==404){ServiceError::unknown(BUCKET)} else {ServiceError::unavailable("S3 bucket check failed")}
+impl<'a> Bucket<'a> {
+    pub(super) fn new(client: &'a Client, uri: &str) -> Result<Self, ServiceError> {
+        let invalid = || ServiceError::unknown("no bucket specified");
+        let url = url::Url::parse(uri).map_err(|_| invalid())?;
+        let name = url.host_str().ok_or_else(invalid)?;
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+            || matches!(name, "." | "..")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return Err(invalid());
+        }
+        let path = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .map_err(|_| invalid())?
+            .into_owned();
+        Ok(Self {
+            client,
+            name: name.into(),
+            path,
         })
     }
 
-    async fn download(&self,key:&str)->Result<Vec<u8>,ServiceError>{
-        let result=self.client.get_object().bucket(&self.name).key(key).send().await.map_err(|error|{
-            if error.as_service_error().is_some_and(|error|error.is_no_such_key()){ServiceError::not_found(MISSING)}else{ServiceError::unavailable("S3 archive download failed")}
-        })?;
-        Ok(result.body.collect().await.map_err(|_|ServiceError::unavailable("S3 body read failed"))?.into_bytes().to_vec())
+    pub(super) async fn validate(&self) -> Result<(), ServiceError> {
+        self.client
+            .head_bucket()
+            .bucket(&self.name)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                if error
+                    .raw_response()
+                    .is_some_and(|response| response.status().as_u16() == 404)
+                {
+                    ServiceError::unknown(BUCKET)
+                } else {
+                    ServiceError::unavailable("S3 bucket check failed")
+                }
+            })
     }
 
-    pub(super) async fn history(&self,request:&HistoryRequest<'_>)->Result<HistoryPage,ServiceError>{
-        let prefix=format!("{}/{}/history/{}/{}/",self.path,request.namespace_id,request.workflow_id,request.run_id);
-        let prefix=prefix.trim_start_matches('/');
-        let mut token=if let Some(bytes)=request.next_page_token {
-            serde_json::from_slice::<Token>(bytes).map_err(|_|ServiceError::invalid_argument(CORRUPT))?
-        }else{
-            let version=if let Some(version)=request.close_failover_version {version} else {
-                let listed=self.client.list_objects_v2().bucket(&self.name).prefix(prefix).delimiter("/").send().await.map_err(|error|{
-                    if error.as_service_error().is_some_and(|error| error.is_no_such_bucket()){ServiceError::invalid_argument(BUCKET)}else{ServiceError::unavailable("S3 history lookup failed")}
-                })?;
-                listed.common_prefixes().iter().filter_map(|item|item.prefix()?.strip_prefix(prefix)?.strip_suffix('/')?.parse::<i64>().ok()).max().ok_or_else(||ServiceError::not_found(MISSING))?
+    async fn download(&self, key: &str) -> Result<Vec<u8>, ServiceError> {
+        let result = self
+            .client
+            .get_object()
+            .bucket(&self.name)
+            .key(key)
+            .send()
+            .await
+            .map_err(|error| {
+                if error
+                    .as_service_error()
+                    .is_some_and(|error| error.is_no_such_key())
+                {
+                    ServiceError::not_found(MISSING)
+                } else {
+                    ServiceError::unavailable("S3 archive download failed")
+                }
+            })?;
+        Ok(result
+            .body
+            .collect()
+            .await
+            .map_err(|_| ServiceError::unavailable("S3 body read failed"))?
+            .into_bytes()
+            .to_vec())
+    }
+
+    pub(super) async fn history(
+        &self,
+        request: &HistoryRequest<'_>,
+    ) -> Result<HistoryPage, ServiceError> {
+        let prefix = format!(
+            "{}/{}/history/{}/{}/",
+            self.path, request.namespace_id, request.workflow_id, request.run_id
+        );
+        let prefix = prefix.trim_start_matches('/');
+        let mut token = if let Some(bytes) = request.next_page_token {
+            serde_json::from_slice::<Token>(bytes)
+                .map_err(|_| ServiceError::invalid_argument(CORRUPT))?
+        } else {
+            let version = if let Some(version) = request.close_failover_version {
+                version
+            } else {
+                let listed = self
+                    .client
+                    .list_objects_v2()
+                    .bucket(&self.name)
+                    .prefix(prefix)
+                    .delimiter("/")
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        if error
+                            .as_service_error()
+                            .is_some_and(|error| error.is_no_such_bucket())
+                        {
+                            ServiceError::invalid_argument(BUCKET)
+                        } else {
+                            ServiceError::unavailable("S3 history lookup failed")
+                        }
+                    })?;
+                listed
+                    .common_prefixes()
+                    .iter()
+                    .filter_map(|item| {
+                        item.prefix()?
+                            .strip_prefix(prefix)?
+                            .strip_suffix('/')?
+                            .parse::<i64>()
+                            .ok()
+                    })
+                    .max()
+                    .ok_or_else(|| ServiceError::not_found(MISSING))?
             };
-            Token{close_failover_version:version,batch_idx:0}
+            Token {
+                close_failover_version: version,
+                batch_idx: 0,
+            }
         };
-        let mut page=HistoryPage{batches:Vec::new(),next_page_token:None};
-        let mut remaining=request.page_size;
+        let mut page = HistoryPage {
+            batches: Vec::new(),
+            next_page_token: None,
+        };
+        let mut remaining = request.page_size;
         loop {
-            let key=format!("{prefix}{}/{}",token.close_failover_version,token.batch_idx);
-            let blob:HistoryBlob=decode_archive(&self.download(&key).await?)?;
-            let header=blob.header.ok_or_else(||ServiceError::internal("missing S3 history header"))?;
-            if header.namespace_id!=request.namespace_id || header.workflow_id!=request.workflow_id || header.run_id!=request.run_id {return Err(ServiceError::internal("S3 history identity mismatch"));}
-            let count=blob.body.iter().map(|batch|batch.events.len() as i64).sum::<i64>();
-            if count==0 && !header.is_last{return Err(ServiceError::internal("empty S3 history blob"));}
-            remaining=remaining.saturating_sub(count);
+            let key = format!(
+                "{prefix}{}/{}",
+                token.close_failover_version, token.batch_idx
+            );
+            let blob: HistoryBlob = decode_archive(&self.download(&key).await?)?;
+            let header = blob
+                .header
+                .ok_or_else(|| ServiceError::internal("missing S3 history header"))?;
+            if header.namespace_id != request.namespace_id
+                || header.workflow_id != request.workflow_id
+                || header.run_id != request.run_id
+            {
+                return Err(ServiceError::internal("S3 history identity mismatch"));
+            }
+            let count = blob
+                .body
+                .iter()
+                .map(|batch| batch.events.len() as i64)
+                .sum::<i64>();
+            if count == 0 && !header.is_last {
+                return Err(ServiceError::internal("empty S3 history blob"));
+            }
+            remaining = remaining.saturating_sub(count);
             page.batches.extend(blob.body);
-            if header.is_last {break;}
-            token.batch_idx=token.batch_idx.checked_add(1).ok_or_else(||ServiceError::invalid_argument(CORRUPT))?;
-            if remaining<=0 {
-                page.next_page_token=Some(serde_json::to_vec(&token).map_err(|error|ServiceError::internal(error.to_string()))?);
+            if header.is_last {
+                break;
+            }
+            token.batch_idx = token
+                .batch_idx
+                .checked_add(1)
+                .ok_or_else(|| ServiceError::invalid_argument(CORRUPT))?;
+            if remaining <= 0 {
+                page.next_page_token = Some(
+                    serde_json::to_vec(&token)
+                        .map_err(|error| ServiceError::internal(error.to_string()))?,
+                );
                 break;
             }
         }
         Ok(page)
     }
 
-    pub(super) async fn query(&self,namespace:&str,size:usize,token:&[u8],query:&str)->Result<VisibilityPage,ServiceError>{
-        let index=visibility_prefix(query).map_err(ServiceError::invalid_argument)?;
-        let prefix=format!("{}/{namespace}/visibility/{index}",self.path);
-        let all=query.trim().is_empty();
-        let mut page=VisibilityPage::default();
-        let mut cursor=if token.is_empty(){None}else{Some(String::from_utf8(token.to_vec()).map_err(|_|ServiceError::invalid_argument(CORRUPT))?)};
+    pub(super) async fn query(
+        &self,
+        namespace: &str,
+        size: usize,
+        token: &[u8],
+        query: &str,
+    ) -> Result<VisibilityPage, ServiceError> {
+        let index = visibility_prefix(query).map_err(ServiceError::invalid_argument)?;
+        let prefix = format!("{}/{namespace}/visibility/{index}", self.path);
+        let all = query.trim().is_empty();
+        let mut page = VisibilityPage::default();
+        let mut cursor = if token.is_empty() {
+            None
+        } else {
+            Some(
+                String::from_utf8(token.to_vec())
+                    .map_err(|_| ServiceError::invalid_argument(CORRUPT))?,
+            )
+        };
         loop {
-            let listed=self.client.list_objects_v2().bucket(&self.name).prefix(prefix.trim_start_matches('/')).max_keys((size-page.records.len()) as i32).set_continuation_token(cursor.clone()).send().await.map_err(|error|{
-                if error.raw_response().is_some_and(|response| response.status().is_client_error()){ServiceError::invalid_argument("invalid S3 visibility request")}else{ServiceError::unavailable("S3 visibility lookup failed")}
-            })?;
-            for object in listed.contents(){
-                let key=object.key().ok_or_else(||ServiceError::internal("missing S3 object key"))?;
-                if all && key.rsplit('/').nth(2)!=Some("closeTimeout"){continue;}
-                let data=self.download(key).await.map_err(|_|ServiceError::unavailable("S3 visibility download failed"))?;
-                let record:VisibilityRecord=decode_archive(&data)?;
-                if record.namespace_id!=namespace{return Err(ServiceError::internal("S3 visibility namespace mismatch"));}
+            let listed = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.name)
+                .prefix(prefix.trim_start_matches('/'))
+                .max_keys((size - page.records.len()) as i32)
+                .set_continuation_token(cursor.clone())
+                .send()
+                .await
+                .map_err(|error| {
+                    if error
+                        .raw_response()
+                        .is_some_and(|response| response.status().is_client_error())
+                    {
+                        ServiceError::invalid_argument("invalid S3 visibility request")
+                    } else {
+                        ServiceError::unavailable("S3 visibility lookup failed")
+                    }
+                })?;
+            for object in listed.contents() {
+                let key = object
+                    .key()
+                    .ok_or_else(|| ServiceError::internal("missing S3 object key"))?;
+                if all && key.rsplit('/').nth(2) != Some("closeTimeout") {
+                    continue;
+                }
+                let data = self
+                    .download(key)
+                    .await
+                    .map_err(|_| ServiceError::unavailable("S3 visibility download failed"))?;
+                let record: VisibilityRecord = decode_archive(&data)?;
+                if record.namespace_id != namespace {
+                    return Err(ServiceError::internal("S3 visibility namespace mismatch"));
+                }
                 page.records.push(record);
             }
-            if !listed.is_truncated().unwrap_or(false) || listed.contents().is_empty(){break;}
-            let next=listed.next_continuation_token().filter(|next|!next.is_empty() && Some(*next)!=cursor.as_deref()).ok_or_else(||ServiceError::internal("missing S3 continuation token"))?;
-            if !all || page.records.len()>=size {page.next_page_token=next.as_bytes().to_vec();break;}
-            cursor=Some(next.to_owned());
+            if !listed.is_truncated().unwrap_or(false) || listed.contents().is_empty() {
+                break;
+            }
+            let next = listed
+                .next_continuation_token()
+                .filter(|next| !next.is_empty() && Some(*next) != cursor.as_deref())
+                .ok_or_else(|| ServiceError::internal("missing S3 continuation token"))?;
+            if !all || page.records.len() >= size {
+                page.next_page_token = next.as_bytes().to_vec();
+                break;
+            }
+            cursor = Some(next.to_owned());
         }
         Ok(page)
     }

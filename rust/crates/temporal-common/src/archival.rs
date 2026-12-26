@@ -84,12 +84,16 @@ pub fn read_visibility(path: &Path) -> Result<VisibilityRecord, ServiceError> {
     decode_archive(&data)
 }
 
-pub fn decode_archive<Record: Message + Name + Default>(data: &[u8]) -> Result<Record, ServiceError> {
-    let descriptor = POOL.get_message_by_name(&Record::full_name()).ok_or_else(|| internal("missing archive descriptor"))?;
+pub fn decode_archive<Record: Message + Name + Default>(
+    data: &[u8],
+) -> Result<Record, ServiceError> {
+    let descriptor = POOL
+        .get_message_by_name(&Record::full_name())
+        .ok_or_else(|| internal("missing archive descriptor"))?;
     let value: Value = serde_json::from_slice(data).map_err(internal)?;
     let options = DeserializeOptions::new().deny_unknown_fields(false);
-    let message = DynamicMessage::deserialize_with_options(descriptor, value, &options)
-        .map_err(internal)?;
+    let message =
+        DynamicMessage::deserialize_with_options(descriptor, value, &options).map_err(internal)?;
     Record::decode(message.encode_to_vec().as_slice()).map_err(internal)
 }
 

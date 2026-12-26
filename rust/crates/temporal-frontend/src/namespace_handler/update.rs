@@ -118,7 +118,10 @@ impl NamespaceHandler {
                     if history {
                         self.parts.archival_uris.validate_history(&next.uri).await?;
                     } else {
-                        self.parts.archival_uris.validate_visibility(&next.uri).await?;
+                        self.parts
+                            .archival_uris
+                            .validate_visibility(&next.uri)
+                            .await?;
                     }
                 }
                 if modified {
