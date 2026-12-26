@@ -36,17 +36,20 @@ jobs:
           CASSANDRA: ${{ job.services.cassandra.id }}
         run: |
           docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+          docker exec "$CASSANDRA" cqlsh -k matching_test -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('matching_test','1.13');"
           sed -n -E '/^CREATE TABLE (tasks|tasks_v2|task_queue_user_data|queue|queue_metadata|nexus_endpoints)( |$)/,/^[[:space:]]*\};/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
           cargo fmt -p temporal-matching-cassandra
+          cargo metadata --format-version 1 >/dev/null
           gofmt -w ../evals/matching/testdata/cassandra
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: generated
           path: |
             rust/crates/temporal-matching-cassandra
+            rust/Cargo.lock
             evals/matching/testdata/cassandra
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:

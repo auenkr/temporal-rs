@@ -3,6 +3,8 @@
 mod nexus;
 mod factory;
 mod replication;
+mod connection;
+pub use connection::connect;
 pub use factory::CassandraFactory;
 
 use std::sync::Arc;
@@ -83,7 +85,7 @@ impl CassandraQueues {
     async fn page(&self,query:String,args:Vec<CqlValue>,size:i32,token:&[u8])->Result<(QueryResult,Vec<u8>)> {
         let mut statement=Statement::new(query);
         if size>0 { statement.set_page_size(size); }
-        let state=if token.is_empty(){PagingState::start()}else{PagingState::new_from_bytes(token.to_vec())};
+        let state=if token.is_empty(){PagingState::start()}else{PagingState::new_from_raw_bytes(token)};
         let (rows,next)=self.session.query_single_page(statement,args,state).await.map_err(unavailable)?;
         let token=match next {
             PagingStateResponse::HasMorePages{state}=>state.as_bytes_slice().map(|bytes|bytes.to_vec()).unwrap_or_default(),
@@ -98,7 +100,7 @@ impl CassandraQueues {
             args.extend([Blob(info.data.clone()),Text(info.encoding_type.as_str().into())]);
             ", task_queue = ?, task_queue_encoding = ?"
         }else{""};
-        batch.append_statement(format!("UPDATE {} SET range_id = ?{extra} WHERE {PARTITION} AND {} IF range_id = ?",self.table(),self.key()));
+        batch.append_statement(Statement::new(format!("UPDATE {} SET range_id = ?{extra} WHERE {PARTITION} AND {} IF range_id = ?",self.table(),self.key())));
         let Text(name)=&key[1] else {unreachable!()};
         args.extend_from_slice(&key);
         args.push(BigInt(range));
@@ -252,7 +254,7 @@ impl TaskStore for CassandraQueues {
                 let ttl=(remaining.num_seconds()+i64::from(remaining.subsec_nanos()>0)).max(1);
                 if ttl<=315_360_000 {query.push_str(" USING TTL ?");args.push(Int(ttl as i32));}
             }
-            batch.append_statement(query);
+            batch.append_statement(Statement::new(query));
             values.push(args);
         }
         self.fenced(batch,values,key,request.range_id,request.update_metadata.then_some(&request.task_queue_info),"CreateTasks").await?;
@@ -304,7 +306,7 @@ impl TaskStore for CassandraQueues {
             }
         }
         if request.condition_range_id==0 {self.session.query_unpaged(query,args).await.map_err(unavailable)?;}else{
-            let mut batch=Batch::default();batch.append_statement(query);
+            let mut batch=Batch::default();batch.append_statement(Statement::new(query));
             self.fenced(batch,vec![args],key,request.condition_range_id,None,"CompleteTasksLessThan").await?;
         }
         Ok(UNKNOWN_NUM_ROWS_AFFECTED)

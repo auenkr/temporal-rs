@@ -1,10 +1,8 @@
-use std::sync::Arc;
 use std::collections::BTreeMap;
 use temporal_persistence::manager::task::{NewTask,UserDataUpdate};
 use temporal_persistence::types::{CompleteTasksLessThanRequest,GetTasksRequest,ListTaskQueueUserDataEntriesRequest};
 use temporal_proto::temporal::server::api::persistence::v1::{AllocatedTaskInfo,TaskInfo};
 
-use scylla::client::session_builder::SessionBuilder;
 use temporal_matching_cassandra::{CassandraFactory, Schema};
 use temporal_persistence::store::DataStoreFactory;
 use temporal_persistence::types::{ListNexusEndpointsRequest,NAMESPACE_REPLICATION_QUEUE_TYPE};
@@ -19,12 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let namespace_id = std::env::args().nth(1).expect("namespace UUID");
     let dir=std::path::PathBuf::from(std::env::args().nth(2).expect("token directory"));
     let restart=std::env::args().nth(3).is_some();
-    let session = SessionBuilder::new()
-        .known_node("127.0.0.1:9042")
-        .build()
-        .await?;
-    session.use_keyspace("matching_test", false).await?;
-    let session = Arc::new(session);
+    let session=temporal_matching_cassandra::connect(&temporal_config::Cassandra{hosts:"127.0.0.1".into(),keyspace:"matching_test".into(),..Default::default()}).await?;
     let factory=CassandraFactory::new(session);
     let nexus=factory.new_nexus_endpoint_store()?;
     let mut endpoint=nexus.get_nexus_endpoint(&namespace_id).await?;
