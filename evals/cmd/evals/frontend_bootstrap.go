@@ -148,15 +148,21 @@ func frontendBootstrap(ctx context.Context, active, standby *restoreCluster) err
 			return err
 		}
 		ns, err := c.workflow.DescribeNamespace(ctx, &wf.DescribeNamespaceRequest{Namespace: name})
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		policy := ns.GetReplicationConfig()
-		if namespaceID == "" { namespaceID = ns.GetNamespaceInfo().GetId() }
+		if namespaceID == "" {
+			namespaceID = ns.GetNamespaceInfo().GetId()
+		}
 		members := map[string]bool{}
-		for _, member := range policy.GetClusters() { members[member.GetClusterName()] = true }
+		for _, member := range policy.GetClusters() {
+			members[member.GetClusterName()] = true
+		}
 		if uuid.Validate(namespaceID) != nil || namespaceID != ns.GetNamespaceInfo().GetId() || policy.GetActiveClusterName() != active.name || len(policy.GetClusters()) != 2 || !members[active.name] || !members[standby.name] {
 			return fmt.Errorf("%s namespace identity or replication policy mismatch: %v", c.name, ns)
 		}
-		fmt.Printf("%s namespace id=%s active=%s members=active,standby\n",c.name, namespaceID, policy.GetActiveClusterName())
+		fmt.Printf("%s namespace id=%s active=%s members=active,standby\n", c.name, namespaceID, policy.GetActiveClusterName())
 	}
 	for i, c := range pair {
 		for _, operator := range []bool{false, true} {
@@ -185,34 +191,40 @@ func (d *bootstrapDescriptor) DescribeCluster(context.Context, *admin.DescribeCl
 
 func bootstrapConflicts(ctx context.Context, local, remote *restoreCluster, id *admin.DescribeClusterResponse) error {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	server := grpc.NewServer()
 	defer server.Stop()
 	d := &bootstrapDescriptor{}
 	admin.RegisterAdminServiceServer(server, d)
 	go server.Serve(listener)
 	probe := &restoreCluster{address: listener.Addr().String()}
-	for _, test := range []struct{
-		name string
+	for _, test := range []struct {
+		name   string
 		change func(*admin.DescribeClusterResponse)
 	}{
-		{"immutable ID",func(r *admin.DescribeClusterResponse){ r.ClusterId = uuid.NewString() }},
-		{"increment",func(r *admin.DescribeClusterResponse){ r.FailoverVersionIncrement++ }},
-		{"zero shards",func(r *admin.DescribeClusterResponse){ r.HistoryShardCount = 0 }},
-		{"nonmultiple",func(r *admin.DescribeClusterResponse){ r.HistoryShardCount = 3 }},
-		{"global disabled",func(r *admin.DescribeClusterResponse){ r.IsGlobalNamespaceEnabled = false }},
-		{"local version",func(r *admin.DescribeClusterResponse){ r.InitialFailoverVersion = 1 }},
-		{"upper bound",func(r *admin.DescribeClusterResponse){ r.InitialFailoverVersion = r.FailoverVersionIncrement }},
-		{"empty name",func(r *admin.DescribeClusterResponse){ r.ClusterName = "" }},
+		{"immutable ID", func(r *admin.DescribeClusterResponse) { r.ClusterId = uuid.NewString() }},
+		{"increment", func(r *admin.DescribeClusterResponse) { r.FailoverVersionIncrement++ }},
+		{"zero shards", func(r *admin.DescribeClusterResponse) { r.HistoryShardCount = 0 }},
+		{"nonmultiple", func(r *admin.DescribeClusterResponse) { r.HistoryShardCount = 3 }},
+		{"global disabled", func(r *admin.DescribeClusterResponse) { r.IsGlobalNamespaceEnabled = false }},
+		{"local version", func(r *admin.DescribeClusterResponse) { r.InitialFailoverVersion = 1 }},
+		{"upper bound", func(r *admin.DescribeClusterResponse) { r.InitialFailoverVersion = r.FailoverVersionIncrement }},
+		{"empty name", func(r *admin.DescribeClusterResponse) { r.ClusterName = "" }},
 	} {
 		candidate := proto.Clone(id).(*admin.DescribeClusterResponse)
 		test.change(candidate)
 		d.response.Store(candidate)
-		for _, operator := range []bool{false,true} {
-			if err := bootstrapUpsert(ctx,local,probe,operator,false,false); status.Code(err) != codes.InvalidArgument { return fmt.Errorf("%s operator=%t: %v",test.name,operator,err) }
-			if err := bootstrapRows(ctx,local,remote,id,true,true,true); err != nil { return err }
+		for _, operator := range []bool{false, true} {
+			if err := bootstrapUpsert(ctx, local, probe, operator, false, false); status.Code(err) != codes.InvalidArgument {
+				return fmt.Errorf("%s operator=%t: %v", test.name, operator, err)
+			}
+			if err := bootstrapRows(ctx, local, remote, id, true, true, true); err != nil {
+				return err
+			}
 		}
-		fmt.Println("both APIs rejected and preserved original row:",test.name)
+		fmt.Println("both APIs rejected and preserved original row:", test.name)
 	}
 	return nil
 }
