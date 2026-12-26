@@ -141,6 +141,7 @@ pub struct Settings {
     /// Effective conjunction of EnableChasm and EnableCHASMWorkflowRootOnStart.
     pub chasm_workflow_root_on_start: bool,
     pub chasm_callbacks: bool,
+    pub workflow_update_callbacks: bool,
     pub callback_retry_initial: Duration,
     pub callback_retry_max: Duration,
     pub enable_activity_retry_stamp_increment: bool,
@@ -183,6 +184,7 @@ impl Default for Settings {
             enable_transition_history: true,
             chasm_workflow_root_on_start: true,
             chasm_callbacks: true,
+            workflow_update_callbacks: false,
             callback_retry_initial: Duration::from_secs(1),
             callback_retry_max: Duration::from_secs(3600),
             enable_activity_retry_stamp_increment: false,

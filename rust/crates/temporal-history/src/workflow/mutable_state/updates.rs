@@ -28,6 +28,10 @@ const ACCEPTED: &str = "add-workflow-update-accepted-event";
 const COMPLETED: &str = "add-workflow-update-completed-event";
 
 impl MutableState {
+    pub(crate) fn stores_update_callbacks(&self) -> bool {
+        self.settings.chasm_callbacks && self.settings.workflow_update_callbacks
+    }
+
     /// Only a reset and conflict resolution write this event, to keep updates that the worker has
     /// not seen yet.
     pub fn add_workflow_execution_update_admitted(
@@ -190,7 +194,7 @@ impl MutableState {
         request_id: &str,
         callbacks: &[Callback],
     ) -> Result<()> {
-        if !callbacks.is_empty() {
+        if !callbacks.is_empty() && self.stores_update_callbacks() {
             return Err(Error::NotPorted("completion callbacks of workflow updates"));
         }
         if !request_id.is_empty() {

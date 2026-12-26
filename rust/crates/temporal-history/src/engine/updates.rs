@@ -109,7 +109,7 @@ async fn admit(
         )
         .into());
     }
-    if !request.completion_callbacks.is_empty() {
+    if !request.completion_callbacks.is_empty() && state.stores_update_callbacks() {
         let update = registry.find(&StoredUpdates { state, events }, id).await;
         return match update {
             Some(update) if update.is_completed() => Ok((update, None)),

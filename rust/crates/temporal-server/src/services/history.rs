@@ -144,6 +144,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
     let (schedulers, engines) = transfer::build(shared, visibility.clone())?;
     let chasm = keys::ENABLE_CHASM.get(dynamic);
     let callbacks = keys::ENABLE_CHASM_CALLBACKS.get(dynamic);
+    let update_callbacks = keys::ENABLE_WORKFLOW_UPDATE_CALLBACKS.get(dynamic);
     let on_start = keys::ENABLE_CHASM_WORKFLOW_ROOT_ON_START.get(dynamic);
     let archive_delay = keys::ARCHIVAL_PROCESSOR_ARCHIVE_DELAY.get(dynamic);
     let retention_jitter = keys::RETENTION_TIMER_JITTER_DURATION.get(dynamic);
@@ -182,6 +183,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
             let namespaces = services.namespaces.clone();
             let chasm = chasm.clone();
             let callbacks = callbacks.clone();
+            let update_callbacks = update_callbacks.clone();
             let on_start = on_start.clone();
             let archival = archival.clone();
             let archive_delay = archive_delay.clone();
@@ -198,6 +200,7 @@ pub async fn build(shared: &Shared) -> Result<Box<dyn Service>, String> {
                     callback_retry_max: maximum.get(),
                     chasm_workflow_root_on_start: chasm.value(name) && on_start.value(name),
                     chasm_callbacks: callbacks.value(name),
+                    workflow_update_callbacks: chasm.value(name) && update_callbacks.value(name),
                     history_archival_configured: archival.history.is_enabled(),
                     visibility_archival_configured: archival.visibility.is_enabled(),
                     archival_processor_archive_delay: archive_delay.get(),

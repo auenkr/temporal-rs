@@ -529,6 +529,10 @@ func update(ctx context.Context, e *Env) error {
 }
 
 func retryCompletedUpdate(ctx context.Context, env *Env, run client.WorkflowRun, id string) error {
+	return callbackUpdate(ctx, env, run, id, uuid.NewString(), nil)
+}
+
+func callbackUpdate(ctx context.Context, env *Env, run client.WorkflowRun, id, requestID string, args *commonpb.Payloads) error {
 	ns, err := env.Client.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace})
 	if err != nil {
 		return err
@@ -546,8 +550,8 @@ func retryCompletedUpdate(ctx context.Context, env *Env, run client.WorkflowRun,
 			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
 			Request: &updatepb.Request{
 				Meta:      &updatepb.Meta{UpdateId: id},
-				Input:     &updatepb.Input{Name: addUpdate},
-				RequestId: uuid.NewString(),
+				Input:     &updatepb.Input{Name: addUpdate, Args: args},
+				RequestId: requestID,
 				CompletionCallbacks: []*commonpb.Callback{{Variant: &commonpb.Callback_Nexus_{
 					Nexus: &commonpb.Callback_Nexus{Url: "http://127.0.0.1:18988/unused"},
 				}}},
@@ -555,7 +559,7 @@ func retryCompletedUpdate(ctx context.Context, env *Env, run client.WorkflowRun,
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("retry completed update with callback: %w", err)
+		return fmt.Errorf("update with callback: %w", err)
 	}
 	result := response.GetResponse()
 	if result.GetStage() != enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED || result.GetUpdateRef().GetUpdateId() != id || result.GetUpdateRef().GetWorkflowExecution().GetRunId() != run.GetRunID() {

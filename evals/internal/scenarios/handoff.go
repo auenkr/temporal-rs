@@ -140,6 +140,14 @@ func HistoryHandoff(original string) Scenario {
 				return err
 			}
 			updateID := uuid.NewString()
+			args, err := converter.GetDefaultDataConverter().ToPayloads(2)
+			if err != nil {
+				return err
+			}
+			requestID := uuid.NewString()
+			if err := callbackUpdate(ctx, env, updated, updateID, requestID, args); err != nil {
+				return err
+			}
 			handle, err := env.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 				WorkflowID: updated.GetID(), RunID: updated.GetRunID(), UpdateID: updateID,
 				UpdateName: addUpdate, Args: []any{2}, WaitForStage: client.WorkflowUpdateStageCompleted,
@@ -170,6 +178,9 @@ func HistoryHandoff(original string) Scenario {
 			}
 			if err := retryCompletedUpdate(ctx, env, updated, updateID); err != nil {
 				return fmt.Errorf("%s History takeover: %w", impl, err)
+			}
+			if err := callbackUpdate(ctx, env, updated, updateID, requestID, args); err != nil {
+				return err
 			}
 			after, err := inspectRun(ctx, id, updated)
 			if err != nil {
