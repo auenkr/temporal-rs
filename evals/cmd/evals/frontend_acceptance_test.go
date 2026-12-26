@@ -90,6 +90,7 @@ func TestFrontendAcceptance(t *testing.T) {
 					check(byName[name], false)
 				}
 			}
+			pids = persistentFrontendSDK(t, ctx, e, impl, pids)
 			m := result.Services["frontend"]
 			m.ReplacementPID = pids["frontend"]
 			result.Services["frontend"] = m

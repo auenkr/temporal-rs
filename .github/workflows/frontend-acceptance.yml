@@ -1,7 +1,7 @@
 name: Frontend acceptance
 on:
   push:
-    branches: [wip/m4-frontend-acceptance]
+    branches: [wip/m4-frontend-acceptance, wip/m4-frontend-persistent]
   workflow_dispatch:
   workflow_call:
 
