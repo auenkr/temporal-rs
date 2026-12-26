@@ -21,16 +21,15 @@ v1.7.0 and Scylla 1.10.0. Matching-only startup and the schema gate remain.
   the WebPKI identity check, not the TLS SNI sent by the driver. DNS-SNI-based
   proxy routing is not supported. No insecure fallback or hot reload.
 - Go's `WriteTimeout` sets a network write deadline for **all** requests,
-  including reads (`conn.go`, `SetWriteDeadline`). Scylla's request timeout
-  covers the whole request; it exposes neither this deadline nor a custom
-  transport. Rust rejects a distinct positive write timeout instead of
-  approximating it with a mutation timeout. Even when equal, Rust does not
-  install a separate socket timer. Connect defaults to 10s; request inherits it.
+  including reads (`conn.go`, `SetWriteDeadline`). Matching uses the
+  [bounded driver](cassandra-bounded-writes.md) to separate this from the
+  post-flush response timer. Connect defaults to 10s; timeout inherits it,
+  and writeTimeout inherits timeout unless explicitly positive.
 
 The Actions `leases` job runs `config_test.go` against Cassandra 4.1 via a
 disposable mutual-TLS relay on 9142, with cleartext only on the local upstream
 leg. It compares schema access, DNS/IP identity, custom roots, client auth,
-unavailable RF1/TWO, absent DC and the write-timeout divergence. The `[cluster]`
-job uses plaintext, DC `datacenter1`, three connections and LOCAL_ONE/SERIAL
+unavailable RF1/TWO, absent DC and distinct write timeout. The `[cluster]`
+job uses plaintext, DC `datacenter1`, three connections, 3s write timeout and LOCAL_ONE/SERIAL
 for the real Go and mixed Matching processes. Neither fixture proves
 multi-DC failover, exact socket counts under load or stalled socket behavior.
