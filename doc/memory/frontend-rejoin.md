@@ -1,0 +1,11 @@
+# Frontend quota redistribution after peer exit
+
+Dispatch `frontend-trace.yml` with `scenario=frontend_rejoin` and `strict=false`. This long-running selector is separate from the default inventory suite. It runs four disposable PostgreSQL clusters with Go History, Matching and Worker. Primary/peer implementations are Go/Go, Rust/Rust, Go/Rust and Rust/Go. Mixed results live under `mixed/<primary>` and do not count toward homogeneous API coverage.
+
+For each cluster keep the namespace, primary process and port 7233 listener unchanged. Verify two members through both Admin DescribeCluster responses. Stop the peer on 7333 with SIGTERM and require a clean exit. Wait for the primary to see one member before probing the surviving host. Restart the same peer implementation on its original ports. Require a new PID, verify the expected binary owns the socket, and wait for both resolvers to report two Frontends. Compare the ordered public traces on each listener against Go/Go for scan, duplicate registration and workflow poll calls.
+
+Concurrent workflow polls use the current member count. While solo, the primary must hold two polls on distinct task queues simultaneously. With two members each host must hold one. Verify each held poll through Matching before probing the limit, then dispatch and recover with fresh workflow tasks. Visibility uses a cached rate limiter. After a membership change, wait 61 seconds, trigger its lazy refresh on the primary, then give the bucket 2.2 seconds to refill. Measure both hosts in one 900 ms window. Expect two admitted visibility scans per host, four on the survivor, then two per host after rejoin. The independent registration bucket must continue admitting two duplicate registrations per active host. Check the error cause, scope, message, initial headers and typed details in every phase.
+
+The measurements cover clean exit and restart on the same address. They do not measure abrupt process loss, network partitions, precise convergence latency or in-flight request migration.
+
+Actions 52015671604 passed at `fb1ec712cb4a12e12b7625363412e925cab37f3a` across all four topologies. Each matched ten typed rejections on the primary and six on the peer. Visibility and poll capacity returned to equal shares after rejoin. The missing-method negative control passed. No further production discrepancy was observed.
