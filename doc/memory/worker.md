@@ -721,3 +721,13 @@ and 128 durable activity starts. All 16 retries passed, as did the baseline,
 app_go and app_rust controls. This covers server timeout and redelivery
 within a running cluster. It does not exercise a process restart between
 heartbeats or a late completion by the original pending activity.
+
+The combined revision `fd70f565` has parents `5cba9a7f` and `f3063cd0`.
+Actions 51862994579 passed all 1,440 samples (16 combinations × nine
+scenarios × ten iterations). The artifacts report 1,760 workflow starts,
+1,280 durable activity starts and 160 successful heartbeat retries. The
+three controls each passed ten additional heartbeat retries. Full CI
+51862991567 passed including the isolated Worker against all eight Go
+controls. Atomic reset 51862997689 passed 6/6 and divergent reset
+51863000824 passed 8/8 on separate refs at the same commit. Standalone
+CI 51861676808 also passed on `f3063cd0`.
