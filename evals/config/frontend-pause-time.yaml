@@ -1,0 +1,8 @@
+frontend.WorkflowPauseEnabled:
+  - value: true
+    constraints:
+      namespace: frontend-pause-enabled
+system.workflowTimeSkippingEnabled:
+  - value: true
+    constraints:
+      namespace: frontend-pause-enabled
