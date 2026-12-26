@@ -24,6 +24,13 @@ func SchedulerBufferOne(original string) Scenario {
 func SchedulerMixed(original string) []Scenario {
 	return []Scenario{schedulerScenario(original, "scheduler_mixed_skip"), schedulerScenario(original, "scheduler_mixed_buffer")}
 }
+func SchedulerPublic(original string) []Scenario {
+ return []Scenario{schedulerScenario(original,"scheduler_public"), schedulerScenario(original,"scheduler_collision")}
+}
+func collisionWorkflow(ctx workflow.Context, input string) (string,error) {
+ result,err:=bufferedWorkflow(ctx,input)
+ return result+":"+workflow.GetInfo(ctx).WorkflowExecution.RunID,err
+}
 func bufferedWorkflow(ctx workflow.Context, input string) (string, error) {
 	return input + ":" + workflow.GetInfo(ctx).WorkflowExecution.ID, nil
 }
@@ -36,7 +43,9 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	policies := []enumspb.ScheduleOverlapPolicy{buffer, buffer, buffer}
 	deferredIndex := 1
 	switch name {
-	case "scheduler_mixed_skip", "scheduler_patch":
+	case "scheduler_collision":
+ policies=[]enumspb.ScheduleOverlapPolicy{skip,buffer,skip,skip,buffer}
+ case "scheduler_mixed_skip", "scheduler_patch", "scheduler_public":
 		// A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
 		policies = []enumspb.ScheduleOverlapPolicy{skip, skip, buffer, skip, buffer}
 		deferredIndex = 2
@@ -55,7 +64,16 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		return err
 	}
 	target.Input = input
-	live := name == "scheduler_patch"
+	collision:=name=="scheduler_collision"
+ public:=collision || name=="scheduler_public"
+ live := public || name == "scheduler_patch"
+ send := func(c schedulerpb.SchedulerServiceClient, req *schedulerpb.PatchScheduleRequest) error {
+ if public {
+ _,err:=env.Client.WorkflowService().PatchSchedule(ctx, req.FrontendRequest)
+ return err
+ }
+ return sendTrigger(ctx,c,req)
+ }
 	var patches []*schedulerpb.PatchScheduleRequest
 	var token int64
 	var batch []*schedulespb.BufferedStart
@@ -97,8 +115,11 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 			}
 			token = root.GetConflictToken()
 			for n, policy := range policies {
-				// The Go target ID truncates to a second. Ensure the two retained triggers have distinct IDs.
-				if n == deferredIndex {
+				// Align the first pair to a fresh second for the collision control.
+ if collision && n==0 {
+ select {case <-ctx.Done(): return ctx.Err();case <-time.After(time.Until(time.Now().Truncate(time.Second).Add(time.Second))):}
+ }
+ if !collision && n == deferredIndex {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
@@ -107,11 +128,11 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				}
 				req := triggerRequest(env, ns, id, policy)
 				patches = append(patches, req)
-				if err := sendTrigger(ctx, c, req); err != nil {
+				if err := send(c, req); err != nil {
 					return fmt.Errorf("trigger %d: %w", n, err)
 				}
 				token++
-				if err := sendTrigger(ctx, c, req); err != nil {
+				if err := send(c, req); err != nil {
 					return fmt.Errorf("repeat trigger %d: %w", n, err)
 				}
 				if err := eventually(ctx, 10*time.Second, func() error {
@@ -150,7 +171,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				}
 			}
 		}
-		var pending, waiting *schedulespb.BufferedStart
+		if live && (starts[0].WorkflowId==starts[1].WorkflowId)!=collision {return fmt.Errorf("unexpected target IDs %s %s",starts[0].WorkflowId,starts[1].WorkflowId)}
+ var pending, waiting *schedulespb.BufferedStart
 		if err := eventually(ctx, 40*time.Second, func() error {
 			_, i, _, err := schedulerCallbackRows(ctx, ns, id)
 			if err != nil {
@@ -209,12 +231,13 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		return err
 	}
 	env.Cluster.HoldSchedulerReply = false
-	result := func(n int) string { return id + ":" + starts[n].WorkflowId }
+	result := func(n int,runID string) string { value:=id+":"+starts[n].WorkflowId
+ if collision {value+=":"+runID};return value }
 	for phase, impl := range []string{recovery, recovery, cluster.Go} {
 		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
 			if live {
 				for _, req := range patches {
-					if err := sendTrigger(ctx, c, req); err != nil {
+					if err := send(c, req); err != nil {
 						return fmt.Errorf("replay after handoff: %w", err)
 					}
 				}
@@ -224,7 +247,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					}
 					for _, policy := range []enumspb.ScheduleOverlapPolicy{skip, buffer} {
 						req := triggerRequest(env, ns, id, policy)
-						if err := sendTrigger(ctx, c, req); err != nil {
+						if err := send(c, req); err != nil {
 							return err
 						}
 						patches = append(patches, req)
@@ -244,12 +267,14 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 					return err
 				}
 				w := worker.New(env.Client, target.TaskQueue.Name, worker.Options{})
-				w.RegisterWorkflowWithOptions(bufferedWorkflow, workflow.RegisterOptions{Name: "completeWorkflow"})
+				wf:=bufferedWorkflow
+ if collision {wf=collisionWorkflow}
+ w.RegisterWorkflowWithOptions(wf, workflow.RegisterOptions{Name: "completeWorkflow"})
 				if err := w.Start(); err != nil {
 					return err
 				}
 				defer w.Stop()
-				if err := wantResult(ctx, env.Client.GetWorkflow(ctx, starts[0].WorkflowId, first), result(0)); err != nil {
+				if err := wantResult(ctx, env.Client.GetWorkflow(ctx, starts[0].WorkflowId, first), result(0,first)); err != nil {
 					return err
 				}
 			}
@@ -258,7 +283,8 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				if err != nil {
 					return err
 				}
-				want, err := dc.ToPayload(result(1))
+				if len(i.BufferedStarts)!=2 {return fmt.Errorf("waiting for two actions %v",i)}
+ want, err := dc.ToPayload(result(1,i.GetBufferedStarts()[1].GetRunId()))
 				if err != nil {
 					return err
 				}
@@ -290,7 +316,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 				attrs := event.GetWorkflowExecutionStartedEventAttributes()
 				var last *commonpb.Payloads
 				if n == 1 {
-					last, err = dc.ToPayloads(result(0))
+					last, err = dc.ToPayloads(result(0,first))
 					if err != nil {
 						return err
 					}
