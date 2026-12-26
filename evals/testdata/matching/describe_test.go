@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,8 @@ func TestMatchingDescribeParity(t *testing.T) {
 		}
 		direct, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
 		check(err)
+		t.Setenv("MATCHING_TRACE_CALLER", "evals")
+		t.Setenv("MATCHING_TRACE_DIR", filepath.Join(os.Getenv("RESULTS"), "trace", owner))
 		client := matching.NewMatchingServiceClient(direct)
 		compare := func(label string, message proto.Message) {
 			t.Helper()
