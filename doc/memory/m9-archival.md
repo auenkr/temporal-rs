@@ -100,5 +100,29 @@ queued one timer. No mutable state was deleted. A second fixture exercised
 the same archive plan against SQLite with the pinned Go batches, repeated
 writes and changed snapshot fields; both Frontend handlers read this task's
 output and compared all seven responses. Server check and formatting passed.
-These fixtures do not cover queue restart, multi-host filesystem durability,
-or an end-to-end mixed cluster. Both services must see the same file URI.
+These fixtures do not cover queue restart; see the separate cluster eval below.
+
+## Crash and mixed History takeover
+
+Actions 51914477818 passed all three cases at 08f23023. The handler/SQLite
+cross-read workflow 51914477826 also passed. `archival-restart.yml` builds
+unmodified pinned Go and Rust server binaries. Each case has its own PostgreSQL
+service, four separate Temporal services and a private shared directory. The Go
+overlay is for the eval driver only. No production fault flags or defaults change.
+
+The driver registers a fresh namespace with a 12-second retention period,
+starts and terminates one run, and captures its live history. A PostgreSQL
+trigger rejects timer inserts containing this run ID. A sequence increments
+outside transaction rollback, so the driver can observe the rejected insert
+after publication, verify the file with Go's JSONPB codec and kill History.
+The execution must still exist. After resetting the file mtime and releasing
+the gate, the replacement replays the task against the same database. In both
+Go-to-Rust and Rust-to-Go runs the same file was rewritten, with no duplicate
+file and no changed events. After live history returned NotFound, first Go and
+then Rust Frontend paged through all three events with `archived=true`.
+
+With visibility required, Rust-to-Rust restart kept the run live and the
+history file readable, and never attempted a retention insert through the
+20-second post-restart window. This is a bounded negative check, not proof of
+permanent retention. Both services must see the same file URI. This does not
+simulate storage loss, cross-host mount behavior or a crash mid-rename.
