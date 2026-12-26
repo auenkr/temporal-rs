@@ -147,6 +147,10 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if isolated || (applicationCandidate && impl["worker"] == cluster.Rust) {
 		serverEnv = append(serverEnv, "TEMPORAL_WORKER_BATCH_NAMESPACE="+namespace)
 	}
+	replyLog := filepath.Join(logs, "history-start-replies.log")
+	if os.Getenv("EVALS_SCENARIO") == "frontend_start" {
+		serverEnv = append(serverEnv, "EVALS_FRONTEND_REPLY_LOG="+replyLog)
+	}
 	c, err := cluster.Start(ctx, cluster.Config{
 		Binaries: map[string]string{
 			cluster.Go:   os.Getenv("GO_SERVER"),
@@ -379,7 +383,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		selected = []scenarios.Scenario{scenarios.ResetNexus(impl["frontend"], impl["history"])}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_start" {
-		selected = []scenarios.Scenario{scenarios.FrontendStart()}
+		selected = []scenarios.Scenario{scenarios.FrontendStart(), scenarios.FrontendStartLost(replyLog)}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "official_sdk" {
 		selected = []scenarios.Scenario{scenarios.OfficialSDK()}
