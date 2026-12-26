@@ -63,8 +63,13 @@ func run() error {
 		if _, err := uuid.Parse(nsID); err != nil {
 			return err
 		}
-		_, err := store.GetNamespace(ctx, &p.GetNamespaceRequest{ID: nsID})
-		log.Printf("GetNamespace id=%s storage=%T %v", nsID, err, err)
+		for attempt := 1; attempt <= 3; attempt++ {
+			_, err = store.GetNamespace(ctx, &p.GetNamespaceRequest{ID: nsID})
+			log.Printf("GetNamespace id=%s attempt=%d storage=%T %v", nsID, attempt, err, err)
+			if !errors.As(err, new(*p.TimeoutError)) || ctx.Err() != nil {
+				break
+			}
+		}
 		if !errors.As(err, new(*serviceerror.Unavailable)) || !strings.Contains(err.Error(), "LOCAL_QUORUM") {
 			return fmt.Errorf("expected failed quorum read, got %v", err)
 		}

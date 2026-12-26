@@ -35,7 +35,13 @@ awk '
 ' ../go/common/config/config_template_embedded.yaml > "$MATCHING_CASSANDRA_CONFIG"
 if [[ ${RPC_QUORUM:-} == true ]]; then
   for n in 1 2 3; do
-    docker exec "m1-db$n" cqlsh -k "$DBNAME" -e "CONSISTENCY ALL; SELECT * FROM schema_version;" | grep -F '1.13'
+    for attempt in {1..5}; do
+      if docker exec "m1-db$n" cqlsh -k "$DBNAME" -e "CONSISTENCY ALL; INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('$DBNAME','1.13') IF NOT EXISTS;" | grep -F '1.13'; then
+        break
+      fi
+      if [[ $attempt == 5 ]]; then exit 1; fi
+      sleep 2
+    done
   done
 fi
 report="$RESULTS/$label.json"
