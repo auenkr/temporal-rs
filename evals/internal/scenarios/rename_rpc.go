@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
+	errordetailspb "go.temporal.io/api/errordetails/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
@@ -59,14 +61,42 @@ func RenameRPC(impl string) Scenario {
 			defer conn.Close()
 			call, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			_, err = matchingservice.NewMatchingServiceClient(conn).GetTaskQueueUserData(call, &matchingservice.GetTaskQueueUserDataRequest{
+			matching := matchingservice.NewMatchingServiceClient(conn)
+			check := func(method string, err error) error {
+				fmt.Printf("rename impl=%s phase=%s pid=%d id=%s %s=%s err=%v\n", impl, phase, e.Cluster.PIDs()["matching"], id, method, status.Code(err), err)
+				if status.Code(err) != want {
+					return fmt.Errorf("%s %s expected %s, got %v", phase, method, want, err)
+				}
+				if want == codes.NotFound {
+					st := status.Convert(err)
+					for _, detail := range st.Details() {
+						if d, ok := detail.(*errordetailspb.NamespaceNotFoundFailure); ok && d.GetNamespace() == id && st.Message() == "Namespace "+id+" is not found." {
+							return nil
+						}
+					}
+					return fmt.Errorf("missing namespace failure for %s: %v", id, st)
+				}
+				return nil
+			}
+			_, err = matching.GetTaskQueueUserData(call, &matchingservice.GetTaskQueueUserDataRequest{
 				NamespaceId: id, TaskQueue: "rename-" + uuid.NewString(), TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			})
-			fmt.Printf("rename impl=%s phase=%s pid=%d id=%s GetTaskQueueUserData=%s err=%v\n", impl, phase, e.Cluster.PIDs()["matching"], id, status.Code(err), err)
-			if status.Code(err) != want && !(phase == "cold" && status.Code(err) == codes.Unavailable) {
-				return fmt.Errorf("%s expected %s, got %v", phase, want, err)
+			if err := check("GetTaskQueueUserData", err); err != nil {
+				return err
 			}
-			return nil
+			name := old
+			if phase == "retry" || phase == "recovered-restart" {
+				name += "-new"
+			}
+			_, err = matching.DescribeTaskQueue(call, &matchingservice.DescribeTaskQueueRequest{
+				NamespaceId: id,
+				DescRequest: &workflowservice.DescribeTaskQueueRequest{
+					Namespace:     name,
+					TaskQueue:     &taskqueuepb.TaskQueue{Name: "describe-" + uuid.NewString()},
+					TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+				},
+			})
+			return check("DescribeTaskQueue", err)
 		}
 		if err := probe("cold", codes.NotFound); err != nil {
 			return err

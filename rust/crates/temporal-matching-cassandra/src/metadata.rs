@@ -8,6 +8,7 @@ use scylla::response::{PagingState, PagingStateResponse};
 use scylla::statement::batch::Batch;
 use scylla::statement::unprepared::Statement;
 use scylla::value::{CqlValue, Row};
+use temporal_persistence::manager::metadata::MISSING_INDEXED_NAMESPACE;
 use temporal_persistence::store::MetadataStore;
 use temporal_persistence::types::*;
 use temporal_persistence::{DataBlob, PersistenceError, Result};
@@ -197,7 +198,7 @@ impl MetadataStore for CassandraMetadata {
                 }
                 decode(row)
             }
-            _ if !r.id.is_empty() => Err(unavailable("namespace info temporarily unavailable")),
+            _ if !r.id.is_empty() => Err(unavailable(MISSING_INDEXED_NAMESPACE)),
             _ => Err(PersistenceError::NamespaceNotFound(name)),
         }
     }

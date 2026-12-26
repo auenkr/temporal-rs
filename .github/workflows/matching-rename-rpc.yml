@@ -79,7 +79,11 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo build --locked -p temporal-server
+        run: |
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-matching --lib partition_engine::tests
+          cargo fmt -p temporal-matching -p temporal-matching-cassandra -p temporal-persistence --check
+          test -z "$(gofmt -l ../evals/internal/scenarios/rename_rpc.go ../evals/matching/testdata/rename/main.go)"
       - name: Rust Matching with Go peers
         working-directory: evals
         env:
