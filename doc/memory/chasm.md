@@ -1095,3 +1095,30 @@ lines. Each regression passed eight combinations on the same code. Early
 completion 51851340556 covered 48 phases, pre-dispatch 51851343583 and chain
 51851346692 covered 36 each, and reverse 51851349837 covered 24. The separate
 closed-response diagnostics and their RPC instrumentation are excluded.
+
+### Concurrent scheduler ownership across History processes
+
+`worker/m1-scheduler-concurrent` combines d86c4fa1 and 6df7d39d. On 3a7a1aa6,
+Actions `scheduler_concurrent` 51864955531 passed all eight service combinations.
+Two History processes use distinct loopback addresses in the same membership
+ring. The original process stops after Frontend accepts the start. Its replacement
+must hold a successful response for the same request, workflow and run under a
+new shard range before the original resumes.
+
+All four Go→Go and four Go→Rust trials rejected range 2 against 3. All four
+Rust→Go trials rejected range 7 against 8. Before and after resumption, SQL
+showed one target execution and the same pending action. Only the replacement
+acknowledged the run. All 36 completion, restart and final Go read checks kept
+the original run and callback payload, including after conflicting late delivery.
+
+The Go overlay parks the acknowledgment before opening its SQL transaction.
+It gives that resumed write a fresh five-second I/O deadline while preserving
+the captured range and normal SQL lock check. Pausing earlier produced ownership
+routing, cancellation or deadline errors (51858687592, 51860392437, 51861926078),
+which cannot prove SQL fencing. Rust rejects the stale owner at the post-RPC
+storage ownership check before mutation. This exercises delayed acknowledgment
+under controlled process suspension. It does not simulate a dropped transport
+response or enable scheduler starts in production.
+
+Full CI 51864905895 passed on 3a7a1aa6, including the production service
+matrix, official SDK comparisons and isolated Worker controls.
