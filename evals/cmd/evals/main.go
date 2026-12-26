@@ -194,6 +194,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "build_handoff" {
 		selected = []scenarios.Scenario{scenarios.BuildHandoff(impl["matching"])}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_polls" {
+		selected = []scenarios.Scenario{scenarios.MatchingPolls()}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
 	}
