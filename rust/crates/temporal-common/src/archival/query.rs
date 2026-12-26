@@ -26,8 +26,9 @@ impl Filter {
             status: None,
         };
         if !query.trim().is_empty() {
-            let statement = temporal_sqlparser::parse(&format!("select * from dummy where {query}"))
-                .map_err(|error| error.to_string())?;
+            let statement =
+                temporal_sqlparser::parse(&format!("select * from dummy where {query}"))
+                    .map_err(|error| error.to_string())?;
             let expression = statement.filter.ok_or("where expression is nil")?;
             filter.apply(&expression)?;
         }

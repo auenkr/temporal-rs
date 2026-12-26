@@ -37,7 +37,9 @@ fn cross_read_visibility() {
 #[test]
 #[ignore = "requires pinned Go filestore fixtures"]
 fn cross_read_filters() {
-    use temporal_common::archival::{query_visibility_page, read_visibility_page, write_visibility};
+    use temporal_common::archival::{
+        query_visibility_page, read_visibility_page, write_visibility,
+    };
     use temporal_common::error::ErrorKind;
 
     #[derive(serde::Deserialize)]
@@ -64,7 +66,10 @@ fn cross_read_filters() {
         let result = query_visibility_page(&root, "filters", 2, case.input.as_bytes(), query);
         if !case.error.is_empty() {
             let error = result.expect_err(query);
-            assert!(matches!(error.kind(), ErrorKind::InvalidArgument), "{query}");
+            assert!(
+                matches!(error.kind(), ErrorKind::InvalidArgument),
+                "{query}"
+            );
             if query != "CloseTime = 'bad'" {
                 assert_eq!(error.message(), case.error, "{query}");
             }
