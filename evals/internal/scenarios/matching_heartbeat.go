@@ -30,6 +30,8 @@ func MatchingHeartbeat(ctx context.Context, e *Env) error {
 		return err
 	}
 	defer log.Close()
+	watchdog := time.AfterFunc(150*time.Second, func() { panic("heartbeat comparison exceeded 150 seconds") })
+	defer watchdog.Stop()
 	conn, err := grpc.NewClient("127.0.0.1:7235", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return err
@@ -76,6 +78,7 @@ func MatchingHeartbeat(ctx context.Context, e *Env) error {
 		return nil
 	}
 	probe := func(c context.Context, phase string, public bool, want codes.Code) error {
+		fmt.Printf("heartbeat starting %s public=%t\n", phase, public)
 		code := status.Code(record(c, phase, public))
 		if _, err := fmt.Fprintf(log, "%s\t%t\t%s\n", phase, public, code); err != nil {
 			return err

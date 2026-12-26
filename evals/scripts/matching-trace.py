@@ -64,7 +64,7 @@ def overlay(tmp):
             phase = items[0].GetTaskQueue()
         }
         finished = make(chan string, 1)
-        opts = append(opts, grpc.OnFinish(func(e error) { finished <- status.Code(e).String() }))
+        opts = append(opts, grpc.OnFinish(func(e error) { select { case finished <- status.Code(e).String(): default: } }))
     }
     err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
     if finished != nil {
@@ -72,6 +72,12 @@ def overlay(tmp):
         select {
         case wire = <-finished:
         default:
+        }
+        if key := ctx.Value(hbOrdinal{}); key != nil {
+            log, e := os.OpenFile(c.dir+"/heartbeat-attempts.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+            if e != nil { panic(e) }
+            if _, e := fmt.Fprintf(log, "%v\t%s\t%s\t%s\n", key, phase, status.Code(err), wire); e != nil { panic(e) }
+            if e := log.Close(); e != nil { panic(e) }
         }
         f, openErr := os.OpenFile(c.dir+"/heartbeat-wire.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
         if openErr != nil { panic(openErr) }
@@ -81,8 +87,35 @@ def overlay(tmp):
     if os.environ.get('EVALS_SCENARIO') == 'matching_hosts':
         from matching_routes import instrument
         text = instrument(text)
+    replacements = {str(source): str(copy)}
+    if os.environ.get('EVALS_SCENARIO') in {'matching_heartbeat', 'all'}:
+        front = ROOT / 'go/service/frontend/workflow_handler.go'
+        sig = ') (*workflowservice.RecordWorkerHeartbeatResponse, error) {'
+        original = front.read_text()
+        assert original.count(sig) == 1
+        target = tmp / front.name
+        target.write_text(original.replace(sig, r''') (_ *workflowservice.RecordWorkerHeartbeatResponse, resultErr error) {
+    ctx = matchingservice.BeginHeartbeat(ctx)
+    defer func() { matchingservice.EndHeartbeat(ctx, resultErr) }()'''))
+        replacements[str(front)] = str(target)
+        text = text.replace('import (', 'import (\n    "fmt"\n    "sync/atomic"', 1)
+        text += r'''
+type hbOrdinal struct{}
+var hbSequence atomic.Uint64
+func BeginHeartbeat(ctx context.Context) context.Context {
+    return context.WithValue(ctx, hbOrdinal{}, fmt.Sprintf("%d-%d", os.Getpid(), hbSequence.Add(1)))
+}
+func EndHeartbeat(ctx context.Context, err error) {
+    dir := os.Getenv("MATCHING_TRACE_DIR")
+    if dir == "" { return }
+    f, e := os.OpenFile(dir+"/heartbeat-handler.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+    if e != nil { panic(e) }
+    if _, e := fmt.Fprintf(f, "%v\t%T\n", ctx.Value(hbOrdinal{}), err); e != nil { panic(e) }
+    if e := f.Close(); e != nil { panic(e) }
+}
+'''
     copy.write_text(text)
-    (tmp / 'matching.json').write_text(json.dumps({'Replace': {str(source): str(copy)}}))
+    (tmp / 'matching.json').write_text(json.dumps({'Replace': replacements}))
 
 
 def report(results):
