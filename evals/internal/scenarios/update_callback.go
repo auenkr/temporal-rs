@@ -23,7 +23,7 @@ import (
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 )
 
-func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string) error {
+func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string, early bool) error {
 	run, err := env.start(ctx, blockedUpdateWorkflow)
 	if err != nil {
 		return err
@@ -33,11 +33,33 @@ func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string) error
 	delivered := make(chan error, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		attempt := deliveries.Add(1)
-		var value int
-		err := json.NewDecoder(req.Body).Decode(&value)
+		var err error
 		link := req.Header.Get("Nexus-Link")
-		if err == nil && (value != 2 || req.Method != http.MethodPost || req.URL.Path != "/"+id || req.Header.Get("Nexus-Operation-State") != "succeeded" || !strings.Contains(link, requestID) || !strings.Contains(link, run.GetRunID())) {
-			err = fmt.Errorf("unexpected update delivery %s value=%d link=%s", req.URL.Path, value, link)
+		if early {
+			var failure struct {
+				Message string
+				Details struct {
+					Source                 string
+					ApplicationFailureInfo struct {
+						Type         string
+						NonRetryable bool
+					}
+				}
+			}
+			err = json.NewDecoder(req.Body).Decode(&failure)
+			info := failure.Details.ApplicationFailureInfo
+			if err == nil && (req.Header.Get("Nexus-Operation-State") != "failed" || failure.Message != "Workflow Update failed because the Workflow completed before the Update completed." || failure.Details.Source != "Server" || info.Type != "AcceptedUpdateCompletedWorkflow" || !info.NonRetryable || req.Header.Get("Nexus-Operation-Close-Time") == "") {
+				err = fmt.Errorf("unexpected closure failure %+v headers %v", failure, req.Header)
+			}
+		} else {
+			var value int
+			err = json.NewDecoder(req.Body).Decode(&value)
+			if err == nil && (value != 2 || req.Header.Get("Nexus-Operation-State") != "succeeded") {
+				err = fmt.Errorf("unexpected update result %d", value)
+			}
+		}
+		if err == nil && (req.Method != http.MethodPost || req.URL.Path != "/"+id || !strings.Contains(link, requestID) || !strings.Contains(link, run.GetRunID())) {
+			err = fmt.Errorf("unexpected update delivery %s link=%s", req.URL.Path, link)
 		}
 		if attempt == 1 {
 			delivered <- err
@@ -92,7 +114,11 @@ func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string) error
 			}
 		}
 	}
-	if err := env.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "release", nil); err != nil {
+	signal := "release"
+	if early {
+		signal = finishSignal
+	}
+	if err := env.Client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), signal, nil); err != nil {
 		return err
 	}
 	select {
@@ -107,6 +133,16 @@ func updateCallbackHandoff(ctx context.Context, env *Env, ns, next string) error
 		return inspectUpdateCallback(ctx, ns, run, requestID, true)
 	}); err != nil {
 		return err
+	}
+	if early {
+		if err := wantResult(ctx, run, 0); err != nil {
+			return err
+		}
+		if err := env.wantEvents(ctx, run, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED, 0); err != nil {
+			return err
+		}
+		fmt.Printf("verified early closure callback on %s run=%s\n", next, run.GetRunID())
+		return equal("early closure deliveries", deliveries.Load(), int32(1))
 	}
 	if err := retryCompletedUpdate(ctx, env, run, id); err != nil {
 		return err
