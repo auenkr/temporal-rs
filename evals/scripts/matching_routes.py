@@ -71,10 +71,14 @@ def report(directory):
     from collections import Counter
     receipts = Counter(row.split('\t')[0] for row in (directory / 'receipts.tsv').read_text().splitlines())
     control = set()
+    ready = set()
     attempts, replies, statuses, peers = Counter(), Counter(), Counter(), Counter()
     with (directory / 'attempts.tsv').open('w') as out:
         for line in (directory / 'routes.tsv').read_text().splitlines():
             seq, _, wid, run, event, queue, target, peer, code, error, wire = line.split('\t')
+            if 'peer-ready-' in queue and code == 'OK':
+                assert peer == '127.0.0.1:7335' and receipts[seq] == 1
+                ready.add(run)
             if 'hosts-' not in queue:
                 continue
             key = wid, run, event
@@ -90,6 +94,7 @@ def report(directory):
     print(directory.name, 'status/receipt', statuses, 'successful destinations', peers,
           'retries', sum(attempts.values()) - len(attempts), 'distinct schedules', len(attempts),
           'duplicate OK for same schedule', sum(replies.values()) - len(replies))
+    assert len(ready) == 2
     assert set(peers) == {'127.0.0.1:7235', '127.0.0.1:7335'}
     assert len({(wid, run) for wid, run, _ in replies}) == 145
     assert len(control) == 2 and len({k[:2] for k in control}) == 1

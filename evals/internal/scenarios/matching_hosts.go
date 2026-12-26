@@ -295,7 +295,40 @@ func (e *Env) matchingHosts(ctx context.Context, peer *cluster.Cluster) error {
 	if err := inspect(-1); err != nil {
 		return err
 	}
-	return e.deliverMatchingRuns(ctx, name, transition)
+	if err := e.deliverMatchingRuns(ctx, name, transition); err != nil {
+		return err
+	}
+	// A refreshed resolver does not imply that History's cached connection
+	// has recovered. Use a fresh queue whose every write targets the peer.
+	// Keep the transition traffic above outside this readiness barrier.
+	for attempt := 0; attempt < 256; attempt++ {
+		probe := "peer-ready-" + uuid.NewString()
+		allPeer := true
+		for i := range owners {
+			got, err := route(probe, i)
+			if err != nil {
+				return err
+			}
+			if got != second {
+				allPeer = false
+				break
+			}
+		}
+		if !allPeer {
+			continue
+		}
+		wid := uuid.NewString()
+		run, err := e.Client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: wid, TaskQueue: probe, WorkflowExecutionTimeout: time.Minute}, completeWorkflow, wid)
+		if err != nil {
+			return err
+		}
+		if err := e.deliverMatchingRuns(ctx, probe, []client.WorkflowRun{run}); err != nil {
+			return err
+		}
+		fmt.Println("peer dispatch confirmed", name, time.Since(joined))
+		return nil
+	}
+	return fmt.Errorf("no all-peer queue found for readiness probe")
 }
 
 func (e *Env) deliverMatchingRuns(ctx context.Context, name string, runs []client.WorkflowRun) error {
