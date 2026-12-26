@@ -4,6 +4,7 @@
 mod batch;
 mod dlq;
 mod migration;
+mod remote_namespace;
 mod replication;
 mod stream;
 #[cfg(test)]
@@ -105,6 +106,7 @@ pub struct Parts {
 }
 
 pub struct AdminHandler {
+    remote: Option<remote_namespace::Peers>,
     streams: Option<Arc<dyn temporal_client::HistoryClient>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
@@ -153,6 +155,7 @@ impl AdminHandler {
             parts,
             namespace_queue: None,
             namespace_executor: None,
+            remote: None,
             streams: None,
             namespaces: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
@@ -994,6 +997,7 @@ handlers! {
     describe_dlq_job: DescribeDlqJobRequest => DescribeDlqJobResponse,
     cancel_dlq_job: CancelDlqJobRequest => CancelDlqJobResponse,
     close_namespace_restore: CloseNamespaceRestoreRequest => CloseNamespaceRestoreResponse,
+    get_remote_cluster_namespace: GetRemoteClusterNamespaceRequest => GetRemoteClusterNamespaceResponse,
     get_namespace: GetNamespaceRequest => GetNamespaceResponse,
     get_search_attributes: GetSearchAttributesRequest => GetSearchAttributesResponse,
     get_shard: GetShardRequest => GetShardResponse,

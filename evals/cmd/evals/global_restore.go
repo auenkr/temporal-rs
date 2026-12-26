@@ -344,6 +344,9 @@ func globalRestore() (err error) {
 	if err := standby.waitState(ctx, name, enumspb.NAMESPACE_STATE_REGISTERED, ""); err != nil {
 		return err
 	}
+	if os.Getenv("REMOTE_NAMESPACE") == "true" {
+		return compareRemoteNamespace(ctx, active, standby, name)
+	}
 	if os.Getenv("MIXED_REAPPLY") == "true" {
 		standby.conflict = &signalConflict{relay: relay}
 		return compareFailover(ctx, active, standby, nil, true, "reset-closed")
