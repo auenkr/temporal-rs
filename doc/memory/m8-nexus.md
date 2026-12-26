@@ -80,3 +80,32 @@ The only change between these revisions is the eval's bounded retry for
 refused connections observed in 51912825989. Production Rust is identical.
 Go still creates the asynchronous operation and serves public Frontend RPCs;
 this is not coverage of Rust start, describe, poll or unsupported destinations.
+
+## Standalone worker creation and ownership transfer
+
+History StartNexusOperation now locks the current operation ID in the Nexus
+archetype and persists a new CHASM tree with its visibility, deadline and
+outbound tasks. The public request ID belongs in the execution state, not
+the operation's generated invocation request ID. The latter and a serialized
+root reference go into the callback header. A duplicate start or USE_EXISTING
+returns the original run with Started=false; FAIL returns the typed existing
+run and original start request ID. Both creation and outbound delivery check
+the endpoint ID and same-namespace worker target. Neither external nor
+cross-namespace delivery is enabled.
+
+Focused Actions 51923812261 passed the Go baseline and Rust History but
+caught a Go History restart with Rust Matching while the last operation was
+still SCHEDULED. Capturing the callback in the worker does not prove that
+History committed its asynchronous start result. Poll for STARTED and check
+the token before stopping the worker or History. The Rust poll pins the run
+after resolving it, releases the lease between reads, and uses the configured
+long-poll timeout and caller deadline buffer. It rechecks at 100 ms intervals
+rather than subscribing to change notifications.
+
+The selected owner creates successful, reverse-canceled and timed-out runs.
+Go replays the starts, checks typed conflicts and USE_EXISTING, and describes
+RUNNING/STARTED with one attempt and the correct worker token. Go still
+creates the failed and forward-canceled controls and handles public Frontend
+RPCs and Describe. This does not test legacy worker errors, synchronous
+results, start retry/backoff, closed-ID reuse, or long-poll expiration.
+Creation with callbacks, links or failed-only reuse remains unsupported.
