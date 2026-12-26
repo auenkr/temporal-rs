@@ -37,19 +37,32 @@ func matchingForce(ctx context.Context, e *Env) error {
 			if err := forceTransitions(ctx, svc, ns.NamespaceInfo.Id, p); err != nil {
 				return fmt.Errorf("%s partition %d: %w", kind, part, err)
 			}
-			fmt.Printf("%s partition %d verified cold unload, load twice, unload twice, reload and unload\n", kind, part)
+			fmt.Printf("%s partition %d verified cold unload, load twice, unload twice, reload, partition unload and repeated legacy unload\n", kind, part)
 		}
 	}
 	return nil
 }
 
 func forceTransitions(ctx context.Context, svc matching.MatchingServiceClient, id string, p *queue.TaskQueuePartition) error {
+	rpcName := p.TaskQueue
+	if part := p.GetNormalPartitionId(); part != 0 {
+		rpcName = fmt.Sprintf("/_sys/%s/%d", rpcName, part)
+	}
 	loaded := false
-	for step, load := range []bool{false, true, true, false, false, true, false} {
+	for step, load := range []bool{false, true, true, false, false, true, false, true, false, false} {
 		if load {
 			r, err := svc.ForceLoadTaskQueuePartition(ctx, &matching.ForceLoadTaskQueuePartitionRequest{NamespaceId: id, TaskQueuePartition: p})
 			if err != nil || r.WasUnloaded != !loaded {
 				return fmt.Errorf("step %d load from loaded=%t: %v %v", step, loaded, r, err)
+			}
+		} else if step >= 8 {
+			// The legacy RPC takes the encoded queue name. Verify that it
+			// unloads the very same partition and reports a repeated miss.
+			r, err := svc.ForceUnloadTaskQueue(ctx, &matching.ForceUnloadTaskQueueRequest{
+				NamespaceId: id, TaskQueue: rpcName, TaskQueueType: p.TaskQueueType,
+			})
+			if err != nil || r.WasLoaded != loaded {
+				return fmt.Errorf("step %d legacy unload from loaded=%t: %v %v", step, loaded, r, err)
 			}
 		} else {
 			r, err := svc.ForceUnloadTaskQueuePartition(ctx, &matching.ForceUnloadTaskQueuePartitionRequest{NamespaceId: id, TaskQueuePartition: p})

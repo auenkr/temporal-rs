@@ -17,7 +17,7 @@ Count only the additional methods listed here when forming a union. Each run has
 | M9 | CountWorkers, DescribeTaskQueuePartition, DescribeVersionedTaskQueues, DescribeWorker, ListTaskQueuePartitions, ListWorkers | 51936952477 `94880773`, six OK pairs plus missing worker and invalid/unloaded partitions | Filtered heartbeat count/list, worker detail, versioned stats, ownership, priority stats and pollers |
 | M10 | CancelOutstandingWorkerPollsPartition, DrainSessionWorkerQueue, GrantEagerDispatch | 51936466222 `72349e0d`, 18, 6 and 3 OK per side plus 3 and 9 InvalidArgument for drain and grant | Cancellation counts and survivor, sticky unload, rejected normal drain, ordered eager grants and invalid counts |
 | M11 | UpdateFairnessState, UpdateTaskQueueConfig | 51936169243 `e06bd931`, six OK each per side | Empty legacy response, unchanged config, 27 to 9 weighted dispatch and 18 to 18 isolated budgets |
-| M6 | ForceLoadTaskQueuePartition, ForceUnloadTaskQueue | 51938655528 `fe3a8035`, paired 12 loads and 16 unloads after isolating auto-reload | Root and child transitions, repeated requests, flags and OnlyIfLoaded |
+| M6 | ForceLoadTaskQueuePartition (ForceUnloadTaskQueuePartition also appears in default) | 51938655528 `fe3a8035`, paired 12 loads and 16 unloads after isolating auto-reload | Root and child transitions, repeated requests, flags and OnlyIfLoaded |
 | M8 | CreateNexusEndpoint, DeleteNexusEndpoint, UpdateNexusEndpoint, DispatchNexusTask, RespondNexusTaskCompleted, RespondNexusTaskFailed | 51936758682 `d351a6e4`, 99 calls per side across nine methods, 16 equal status pairs | Versions, pages, task tokens, dispatch results, failures, timeout, cancellation and late errors |
 | M2 | ApplyTaskQueueUserDataReplicationEvent, CheckTaskQueueUserDataPropagation, CheckTaskQueueVersionMembership, GetBuildIdTaskQueueMapping, GetTaskQueueUserData, GetWorkerBuildIdCompatibility, GetWorkerVersioningRules, ReplicateTaskQueueUserData, SyncDeploymentUserData, UpdateTaskQueueUserData, UpdateWorkerBuildIdCompatibility, UpdateWorkerVersioningRules | 51938116851 `95649230`, identical sets and counts on all 12 | Deployment revisions 3,2,4 read as 3,3,4, stale CAS and rule token rejection, propagation, tombstone revival, routed poll after restart |
 
@@ -29,7 +29,7 @@ Attempt 2 ran job 160587291200 successfully. All 35 scanner jobs and all 13 main
 
 ## Transport diagnosis and total
 
-The seven distinct rows above (default plus six focused groups) cover **44 observed, 44 paired, 0 untested** across independent revisions. This is a union of client status evidence. The default 13 are not all individually asserted and a shared status does not close a behavioral gap. M9 follow-up 51939659973 covers exact pagination tokens and malformed cursors. M11 51938224861 covers 648 unique activity deliveries each during a live rate change. M6 51939264330 covers 192 successful handoffs after a crash. Those extend behavior without adding methods.
+The seven distinct rows above (default plus six focused groups) cover **43 observed, 43 paired, 1 untested** across independent revisions. This is a union of client status evidence. The default 13 are not all individually asserted and a shared status does not close a behavioral gap. M9 follow-up 51939659973 covers exact pagination tokens and malformed cursors. M11 51938224861 covers 648 unique activity deliveries each during a live rate change. M6 51939264330 covers 192 successful handoffs after a crash. Those extend behavior without adding methods.
 
 Go `common/rpc/grpc.go` converts errors through `serviceerrors.FromStatus` before generated callers regain control. Some appear as Unknown in the initial overlay. Diagnostic 51936700916 (`9891fcc2`) uses grpc.OnFinish to retain the transport code. Run 51939133593 (`f6d0e6a9`) additionally records the finish window and marks Matching StopService from immediately before SIGTERM until it returns. `completion.tsv` separates the two intervals. The normal phase includes downtime and reconnects. It cannot prove whether a call started after exit.
 
@@ -51,7 +51,7 @@ The M10 focused control 51940002755 on `d65fb4ea` checked six empty OK responses
 
 ## Combined candidate `16d877fc3efe2211df5d528a7e5c49ceca2276fe`
 
-All 44 distinct Matching methods were observed and paired on this one revision. Zero lacked a common window, role and status. Each row below identifies its own evidence. To reproduce the union, take the default 13 and the additional methods named in the six assignment rows above. A method appearing in several jobs counts once. Exact means identical sets within that job, regardless of retry multiplicity. A successful job can include partial background sets.
+Correction after checking exact names in the artifacts: 43 distinct methods were paired. `ForceUnloadTaskQueue` was absent. The earlier count mistakenly labeled `ForceUnloadTaskQueuePartition` as the legacy RPC. Each row below identifies its own evidence. To reproduce the union, take the default 13 and the additional methods named in the six assignment rows above. A method appearing in several jobs counts once. Exact means identical sets within that job, regardless of retry multiplicity. A successful job can include partial background sets.
 
 | Actions run | Selector | Paired / exact sets | Additional distinct methods |
 |---|---|---:|---:|
@@ -60,7 +60,7 @@ All 44 distinct Matching methods were observed and paired on this one revision. 
 | 51942898538 job 160597400414 | matching_nexus | 9 / 9, artifact 17910663002 | 6 |
 | 51943827950 | matching_polls | 11 / 11 | 3 |
 | 51943830434 | matching_dispatch | 9 / 8 | 2 |
-| 51943825457 | matching_force | 7 / 7 | 2 |
+| 51943825457 | matching_force | 7 / 7 | 1 |
 | 51943837728 | matching_replication | 18 / 18 | 12 |
 | 51943823178 | matching_poll_restart | 6 / 5 | 0 |
 | 51943832955 | matching_stream | 8 / 8 | 0 |
@@ -70,3 +70,27 @@ All 44 distinct Matching methods were observed and paired on this one revision. 
 The focused restart job required six empty OK returns on SIGTERM including forced grace and three Unavailable on SIGKILL per queue type per side. Direct controls passed for workflow, activity and Nexus. The default run had partial sets for those three polls and QueryWorkflow and RespondQueryTaskCompleted. Both query methods had ten OK in the dedicated query window per side and one additional successful pair on Rust in restart_history. The other partial rows were PollNexusTaskQueue in restart and hosts and PollWorkflowTaskQueue in dispatch. The combined four-field traces retain the service-error conversion limitation above. Do not infer transport failure categories from Unknown. The earlier six-field diagnostics are separate.
 
 Behavioral checks cover the operations described in the assignment table, including real worker and owner transitions. They do not exhaust the input space. This evidence does not clear the separate initial failures in CI 51942895654 (startup reports_what_is_missing) and Cassandra 51942871426 (all-Go control attempted psql). No main promotion follows from this report.
+
+## Paired revision `e5abe9821ec909398826fd17923bf1d006281eba`
+
+The union of exact names on this SHA was 43/44. The dedicated legacy unload fixture comes later. These Actions runs passed.
+
+| Selector | Run | Paired / identical status sets |
+|---|---|---|
+| all | 51949733764 | 13 / 9 |
+| matching_describe | 51949672506 | 9 / 9 |
+| matching_nexus | 51949710708 job 160618663955 | 9 / 9 |
+| matching_poll_restart | 51949736945 | 6 / 5 |
+| matching_force | 51949739337 | 7 / 7 |
+| matching_polls | 51949741616 | 11 / 11 |
+| matching_dispatch | 51949744363 | 9 / 9 |
+| matching_stream | 51949746785 | 8 / 8 |
+| matching_recovery | 51949748907 | 10 / 10 |
+| matching_replication | 51949750998 | 18 / 18 |
+| matching_hosts | 51949753144 | 9 / 8 |
+
+Default recorded one successful query pair per side in `restart_history`. Partial sets involved AddWorkflowTask, PollNexusTaskQueue, QueryWorkflow (one Go Unknown in restart_worker) and RecordWorkerHeartbeat. Focused workflow, activity and Nexus polls each produced six graceful empty OK and three forced Unavailable per side. Background workflow poll sets differed. The hosts receipt overlay found 146 successful schedules per pairing with one receipt per success and zero duplicate successes. Go/Go, Rust/Rust, Go/Rust and Rust/Go had 7, 0, 25 and 6 retries respectively, all wire Unavailable with zero receipts. Separate eviction 51949714269 and Nexus hosts 51949717593 failed and are outside this union.
+
+### Exact descriptor gate
+
+Dispatch Evals `scenario=matching_coverage` with `matching_runs` set to comma-separated successful run IDs from the **same SHA as the dispatch**. Supply the all, force, polls, dispatch and replication traced runs, matching-describe and matching_combined (Nexus). Include restart, stream, recovery and hosts as additional controls. The job checks the source repository, workflow, SHA and success before reading `calls.tsv`. It compares each side to the pinned `MatchingService_ServiceDesc` and requires a shared run, window, caller, exact RPC and status for every method. Multiple occurrences cannot fill another name. A regression replaces legacy unload with a second partition unload on either or both sides and checks the exact gap. This gate measures coverage and does not require identical multiplicity or every status to match.
