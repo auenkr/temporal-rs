@@ -60,14 +60,15 @@ def report(results):
     assert len(methods) == 44
     output = results / 'trace'
     force = os.environ.get('EVALS_SCENARIO') == 'matching_force'
+    hosts = os.environ.get('EVALS_SCENARIO') == 'matching_hosts'
     traces = []
     windows = []
-    for label in ['baseline', 'rust_matching']:
+    for label in ['baseline', 'rust_matching'] + (['go_rust', 'rust_go'] if hosts else []):
         run = json.loads((results / (label + '.json')).read_text())
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == len(run['scenarios']) == (1 if force else 22)
+        assert len(names) == len(run['scenarios']) == (1 if force or hosts else 22)
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
         for line in (output / label / 'calls.tsv').read_text().splitlines():
@@ -78,7 +79,7 @@ def report(results):
             calls[method][scenario, caller, code] += 1
         traces.append(calls)
     assert windows[0] == windows[1]
-    go, rust = traces
+    go, rust = traces[:2]
     observed = set(go) | set(rust)
     compared = {m for m in observed if go[m].keys() & rust[m].keys()}
     exact = {m for m in compared if go[m].keys() == rust[m].keys()}
@@ -102,6 +103,16 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if hosts:
+        for calls in traces:
+            for method, role, code in [('ListTaskQueuePartitions', 'evals', 'OK'),
+                                       ('DescribeTaskQueuePartition', 'evals', 'OK'),
+                                       ('DescribeTaskQueuePartition', 'evals', 'FailedPrecondition'),
+                                       ('DescribeTaskQueuePartition', 'frontend', 'OK'),
+                                       ('AddWorkflowTask', 'history', 'OK'),
+                                       ('PollWorkflowTaskQueue', 'frontend', 'OK')]:
+                assert calls[method]['matching_hosts', role, code] > 0, method
+        return
     if force:
         for calls in traces:
             for method, status, count in [('ForceLoadTaskQueuePartition', 'OK', 12),

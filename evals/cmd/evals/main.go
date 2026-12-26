@@ -191,6 +191,22 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if os.Getenv("EVALS_SCENARIO") == "matching_force" {
 		selected = []scenarios.Scenario{scenarios.MatchingForce()}
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_hosts" {
+		peerImpl := getenv("MATCHING_PEER", cluster.Go)
+		peer, err := c.StartMatchingPeer(peerImpl)
+		if err != nil {
+			return err
+		}
+		defer peer.Kill()
+		pid := peer.PIDs()["matching"]
+		path, err := verifiedExecutable(pid, peerImpl)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Matching primary=%s pid=%d peer=%s pid=%d executable=%s\n", impl["matching"], c.PIDs()["matching"], peerImpl, pid, path)
+		selected = []scenarios.Scenario{scenarios.MatchingHosts(peer)}
+		iterations = 1
+	}
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
