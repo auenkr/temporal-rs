@@ -122,14 +122,18 @@ def report(results):
                     assert code == 'Unavailable', code
                     offline += 1
                 elif code == 'OK':
-                    assert offline > 0, 'expected an unavailable dispatch before recovery'
+                    # Membership may defer History dispatch entirely while the only host is down.
                     retries.append(offline)
                     offline = 0
                 else:
                     assert code == 'Unavailable', code
         if focused:
             print(label, 'offline failures before each successful add', retries)
-            assert len(retries) == int(os.environ['ITERATIONS']) and not offline
+            iterations = int(os.environ['ITERATIONS'])
+            assert len(retries) == iterations and not offline
+            direct = calls['AddWorkflowTask']
+            assert direct['matching_post_exit', 'evals', 'Unavailable'] == iterations * 4
+            assert direct['matching_post_exit', 'evals', 'OK'] == iterations
         finishes.append(ends)
         traces.append(calls)
     with (output / 'completion.tsv').open('w') as f:
