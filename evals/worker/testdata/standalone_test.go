@@ -60,10 +60,15 @@ func TestBatchRestartOwner(t *testing.T) {
 	}
 }
 
-func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns, id, owners string) {
+func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns, id, owners string, concurrency int64) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	queue := "eval-batch-restart-" + owners
+	crashTarget := 3
+	if concurrency == 2 {
+		queue += "-concurrent"
+		crashTarget = 4
+	}
 	var targets []*workflowpb.WorkflowExecutionInfo
 	for index := range 5 {
 		target, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue + "-" + strconv.Itoa(index), TaskQueue: "batch-unpolled"}, pinnedExecution)
@@ -79,10 +84,11 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	}
 	token := []byte{0xff, 0, 1}
 	blocked := make(chan struct{})
+	held := make(chan struct{})
 	var lock sync.Mutex
 	var counts int
 	var pages []string
-	var calls []*api.SignalWorkflowExecutionRequest
+	calls := make(map[string][]*api.SignalWorkflowExecutionRequest)
 	server := grpc.NewServer(grpc.UnaryInterceptor(func(callCtx context.Context, request any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
 		switch req := request.(type) {
 		case *api.GetSystemInfoRequest:
@@ -103,13 +109,28 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 				return &api.ListWorkflowExecutionsResponse{Executions: targets[2:]}, nil
 			}
 		case *api.SignalWorkflowExecutionRequest:
+			workflowID := req.GetWorkflowExecution().GetWorkflowId()
 			lock.Lock()
-			calls = append(calls, proto.Clone(req).(*api.SignalWorkflowExecutionRequest))
-			ordinal := len(calls)
+			calls[workflowID] = append(calls[workflowID], proto.Clone(req).(*api.SignalWorkflowExecutionRequest))
+			initial := len(calls[workflowID]) == 1
 			lock.Unlock()
+			if initial && concurrency == 2 && workflowID == targets[3].Execution.WorkflowId {
+				select {
+				case <-held:
+				case <-callCtx.Done():
+					return nil, callCtx.Err()
+				}
+			}
 			response, err := cli.WorkflowService().SignalWorkflowExecution(callCtx, req)
-			if ordinal == 4 && err == nil {
-				close(blocked)
+			if initial && err == nil {
+				switch {
+				case concurrency == 2 && workflowID == targets[2].Execution.WorkflowId:
+					close(held)
+				case workflowID == targets[crashTarget].Execution.WorkflowId:
+					close(blocked)
+				default:
+					return response, nil
+				}
 				<-callCtx.Done()
 				return nil, callCtx.Err()
 			}
@@ -140,7 +161,7 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	stop := start(first)
 	defer stop()
 	input := &batchspb.BatchOperationInput{
-		NamespaceId: id, BatchType: enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW, Concurrency: 1, ActivityHeartbeatTimeout: durationpb.New(4 * time.Second),
+		NamespaceId: id, BatchType: enumspb.BATCH_OPERATION_TYPE_SIGNAL_WORKFLOW, Concurrency: concurrency, ActivityHeartbeatTimeout: durationpb.New(4 * time.Second),
 		Request: &api.StartBatchOperationRequest{
 			Namespace: ns, JobId: queue, Reason: "restart", VisibilityQuery: "WorkflowId STARTS_WITH '" + queue + "-'",
 			Operation: &api.StartBatchOperationRequest_SignalOperation{SignalOperation: &batchpb.BatchOperationSignal{Signal: "restart", Identity: identity}},
@@ -153,7 +174,7 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	select {
 	case <-blocked:
 	case <-ctx.Done():
-		t.Fatal("fourth signal never reached the target")
+		t.Fatal("signal processing never reached the crash barrier")
 	}
 	for {
 		desc, err := cli.DescribeWorkflowExecution(ctx, queue, run.GetRunID())
@@ -169,10 +190,16 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 			if pending.Attempt != 1 || progress.CurrentPage != 1 || !bytes.Equal(progress.PageToken, token) || progress.SuccessCount != 2 || progress.ErrorCount != 0 || progress.TotalEstimate != 5 {
 				t.Fatalf("unexpected persisted checkpoint: attempt %d %+v", pending.Attempt, progress)
 			}
-			t.Logf("%s checkpoint %+v", owners, progress)
+			t.Logf("%s checkpoint %+v", queue, progress)
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	lock.Lock()
+	beforeCrash := len(calls)
+	lock.Unlock()
+	if beforeCrash != crashTarget+1 {
+		t.Fatalf("reached crash barrier with %d distinct targets", beforeCrash)
 	}
 	stop()
 	defer start(second)()
@@ -185,12 +212,17 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 	}
 	lock.Lock()
 	defer lock.Unlock()
-	if counts != 1 || !reflect.DeepEqual(pages, []string{"", string(token), string(token)}) || len(calls) != 7 {
-		t.Fatalf("counts=%d pages=%q signals=%d", counts, pages, len(calls))
+	if counts != 1 || !reflect.DeepEqual(pages, []string{"", string(token), string(token)}) || len(calls) != len(targets) {
+		t.Fatalf("counts=%d pages=%q distinct targets=%d", counts, pages, len(calls))
 	}
-	for ordinal, index := range []int{0, 1, 2, 3, 2, 3, 4} {
-		if !proto.Equal(calls[ordinal].WorkflowExecution, targets[index].Execution) || calls[ordinal].RequestId == "" || (ordinal == 4 || ordinal == 5) && !proto.Equal(calls[ordinal], calls[index]) {
-			t.Fatalf("unexpected signal %d: %v", ordinal, calls[ordinal])
+	for index, target := range targets {
+		requests := calls[target.Execution.WorkflowId]
+		want := 1
+		if index >= 2 && index <= crashTarget {
+			want = 2
+		}
+		if len(requests) != want || !proto.Equal(requests[0].WorkflowExecution, target.Execution) || requests[0].RequestId == "" || want == 2 && !proto.Equal(requests[0], requests[1]) {
+			t.Fatalf("target %d: want %d stable requests, got %v", index, want, requests)
 		}
 	}
 	for _, target := range targets {
@@ -201,7 +233,10 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 			if err != nil {
 				t.Fatal(err)
 			}
-			if event.GetWorkflowExecutionSignaledEventAttributes() != nil {
+			if signal := event.GetWorkflowExecutionSignaledEventAttributes(); signal != nil {
+				if signal.SignalName != "restart" || signal.Identity != identity {
+					t.Fatalf("unexpected signal: %v", signal)
+				}
 				signals++
 			}
 		}
@@ -209,6 +244,7 @@ func verifyBatchRestart(t *testing.T, ctx context.Context, cli client.Client, ns
 			t.Fatalf("%s received %d signals", target.Execution.WorkflowId, signals)
 		}
 	}
+	t.Logf("%s: %d targets before crash, five unique effects, final %+v", queue, beforeCrash, result)
 	full := &historypb.History{}
 	events := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 	for events.HasNext() {
