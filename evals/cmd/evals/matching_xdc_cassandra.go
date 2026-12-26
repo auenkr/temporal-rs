@@ -168,7 +168,7 @@ func verifyReturnedReplica(ctx context.Context, a, b queueReplica, name string, 
 			return err
 		}
 	}
-t// Go can unload idle Activity partitions during failover and ring startup.
+	// Go can unload idle Activity partitions during failover and ring startup.
 	// Establish the old snapshot again before measuring live reverse propagation.
 	for _, c := range []queueReplica{a, b} {
 		if err := awaitRestore(ctx, c.name+" green before reverse publication at ALL", func(ctx context.Context) error {
