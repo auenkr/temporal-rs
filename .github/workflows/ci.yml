@@ -8,6 +8,11 @@ on:
   pull_request:
     paths-ignore: ["doc/**", "**.md"]
   workflow_dispatch:
+    inputs:
+      full:
+        description: Check all workspace packages and evaluate the full branch
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,7 +47,7 @@ jobs:
         id: affected
         working-directory: .
         env:
-          LIMITED: ${{ github.ref != 'refs/heads/main' }}
+          LIMITED: ${{ github.ref != 'refs/heads/main' && !inputs.full }}
         run: |
           set -o pipefail
           base=

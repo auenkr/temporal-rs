@@ -1,60 +1,77 @@
-name: Frontend same-revision evidence
+name: Frontend strict acceptance
 on:
-  push:
-    branches: ['wip/m5-aggregate/**']
   workflow_dispatch:
-    inputs:
-      runs:
-        description: 'Local inventory, remote Admin and bootstrap run IDs separated by /'
-        required: true
-        type: string
+  push:
+    branches: [wip/m5-frontend-strict]
+    paths: ['.github/workflows/**', 'evals/**', 'rust/**', 'go']
 permissions:
   contents: read
   actions: read
 jobs:
+  local:
+    uses: ./.github/workflows/frontend-trace.yml
+    with:
+      local_suite: true
+  admin:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: admin
+      global_restore: true
+      remote_namespace: true
+  bootstrap:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: bootstrap
+      global_restore: true
+      frontend_bootstrap: true
+  tls:
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: tls
+      nexus_tls: true
+  nexus:
+    strategy:
+      fail-fast: false
+      matrix:
+        filter: [false, true]
+    uses: ./.github/workflows/namespace-smoke.yml
+    with:
+      fixture: nexus-${{ matrix.filter }}
+      nexus_history: true
+      keep_go_history: true
+      nexus_header_filter: ${{ matrix.filter }}
+  sdk:
+    uses: ./.github/workflows/frontend-acceptance.yml
+  internal:
+    uses: ./.github/workflows/internal-frontend.yml
+  config:
+    uses: ./.github/workflows/frontend-config.yml
+  s3:
+    uses: ./.github/workflows/frontend-s3.yml
+  gcs:
+    uses: ./.github/workflows/frontend-gcs.yml
   aggregate:
+    needs: [local, admin, bootstrap, tls, nexus, sdk, internal, config, s3, gcs]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Validate source runs and download proof
+        with:
+          persist-credentials: false
+      - name: Download this run's verified fixture artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          RUNS: ${{ inputs.runs }}
         run: |
-          set -euo pipefail
-          runs=${RUNS:-${GITHUB_REF_NAME#wip/m5-aggregate/}}
-          [[ $runs =~ ^[0-9]+/[0-9]+/[0-9]+$ ]]
-          IFS=/ read -r local_id remote bootstrap <<< "$runs"
           mkdir evidence
-          for id in "$local_id" "$remote" "$bootstrap"; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" > "$id.json"
-            sha=$(jq -er '.head_sha' "$id.json")
-            [[ $sha == "${source_sha:-$sha}" ]]
-            source_sha=$sha
-            jq -e --arg repo "$GITHUB_REPOSITORY" '.status=="completed" and .head_repository.full_name==$repo' "$id.json"
-            jq -c '{id,head_sha,path,conclusion,run_attempt}' "$id.json" >> evidence/runs.jsonl
-            if [[ $id == "$local_id" ]]; then
-              jq -e '.path==".github/workflows/frontend-trace.yml"' "$id.json"
-              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" | jq -e '
-                [.jobs[] | select(.name=="trace") | .steps[]] as $steps |
-                any($steps[]; .name=="Compare exact method sets and run negative controls" and .conclusion=="success") and
-                any($steps[]; .name=="Swap only Frontend on separate databases" and .conclusion=="success") and
-                all($steps[]; .conclusion!="failure" or .name=="Require complete paired coverage of every pinned public method")'
-            else
-              jq -e '.path==".github/workflows/namespace-smoke.yml" and .conclusion=="success"' "$id.json"
-            fi
-          done
-          gh run download "$local_id" -n frontend-trace -D local
-          gh run download "$remote" -n admin-trace -D admin
-          for side in go rust; do gh run download "$bootstrap" -n "bootstrap-trace-bootstrap-$side" -D "bootstrap/$side"; done
-          echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
-      - name: Pair exact methods within source windows
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" | jq -e --arg sha "$GITHUB_SHA" 'select(.head_sha==$sha) | {id,head_sha,path,run_attempt}' > evidence/run.json
+          gh run download "$GITHUB_RUN_ID" -n frontend-trace -D local
+          gh run download "$GITHUB_RUN_ID" -n admin-trace -D admin
+          for side in go rust; do gh run download "$GITHUB_RUN_ID" -n "bootstrap-trace-bootstrap-$side" -D "bootstrap/$side"; done
+      - name: Require all 190 exact methods and replay fixture controls
         env:
           GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
           RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
         run: |
           set -eo pipefail
-          export GITHUB_SHA="$SOURCE_SHA"
           python3 evals/scripts/frontend-coverage.py local/inventory.tsv local/pairs/* --report-only > evidence/local.txt
           diff -u local/coverage.txt evidence/local.txt
           cp -r admin admin-recheck

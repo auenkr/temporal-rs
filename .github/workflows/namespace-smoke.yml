@@ -1,5 +1,24 @@
 name: Frontend namespace and workflow interoperability
 on:
+  workflow_call:
+    inputs:
+      fixture:
+        type: string
+        required: true
+      global_restore:
+        type: boolean
+      remote_namespace:
+        type: boolean
+      frontend_bootstrap:
+        type: boolean
+      nexus_tls:
+        type: boolean
+      nexus_history:
+        type: boolean
+      keep_go_history:
+        type: boolean
+      nexus_header_filter:
+        type: boolean
   workflow_dispatch:
     inputs:
       nexus_header_filter:
@@ -122,7 +141,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: namespace-smoke-${{ github.ref }}
+  group: namespace-smoke-${{ github.ref }}-${{ inputs.fixture || 'standalone' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -501,7 +520,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: namespace-frontend-logs${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}
+          name: namespace-frontend-logs${{ inputs.fixture && format('-{0}', inputs.fixture) || '' }}${{ matrix.peers != 'go' && format('-{0}', matrix.peers) || '' }}
           path: results/namespace-logs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: inputs.global_restore && inputs.frontend_bootstrap

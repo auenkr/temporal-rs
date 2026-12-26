@@ -1,5 +1,10 @@
 name: Frontend paired RPC inventory
 on:
+  workflow_call:
+    inputs:
+      local_suite:
+        type: boolean
+        required: true
   push:
     branches: [wip/m3-pause-time, wip/m5-frontend-trace, wip/m5-frontend-candidate]
     paths: ['evals/**', '.github/workflows/frontend-trace.yml', 'rust/**', 'go']
@@ -178,6 +183,9 @@ jobs:
             python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{all,frontend_start,frontend_updates,frontend_nexus,frontend_archive,frontend_roles,frontend_batch,frontend_lifecycle,frontend_execution,frontend_history} --report-only > "$RESULTS/matrix.txt"
           fi
           python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/* --report-only | tee "$RESULTS/coverage.txt"
+      - name: Require all single-cluster successes and exact rejection controls
+        if: inputs.local_suite
+        run: python3 evals/scripts/frontend-aggregate.py --local-only "$RESULTS"
       - name: Require complete paired coverage of every pinned public method
         if: inputs.strict || (github.event_name == 'push' && github.ref_name == 'wip/m5-frontend-candidate')
         run: python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/*
