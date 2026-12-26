@@ -1,7 +1,7 @@
 //! Applies namespace changes of other clusters (`go/common/namespace/nsreplication`). The worker does
 //! it with tasks that it fetches, the admin service with those in the dead letter queue.
 //!
-//! The parts of Go's executor for repairs by an operator and for the CHASM transport are not ported.
+//! Operator repairs preserve receiver-local configuration.
 
 use std::time::SystemTime;
 
@@ -135,7 +135,7 @@ fn info(task: &NamespaceTaskAttributes) -> NamespaceInfo {
 }
 
 /// Without the fields that are not replicated, such as workflow rules.
-fn config(task: &NamespaceTaskAttributes) -> NamespaceConfig {
+fn config(task: &NamespaceTaskAttributes, local: NamespaceConfig) -> NamespaceConfig {
     let config = task.config.clone().unwrap_or_default();
     NamespaceConfig {
         retention: config.workflow_execution_retention_ttl,
@@ -145,7 +145,7 @@ fn config(task: &NamespaceTaskAttributes) -> NamespaceConfig {
         visibility_archival_state: config.visibility_archival_state,
         visibility_archival_uri: config.visibility_archival_uri,
         custom_search_attribute_aliases: config.custom_search_attribute_aliases,
-        ..Default::default()
+        ..local
     }
 }
 
@@ -173,13 +173,15 @@ fn merge(
     detail: &mut NamespaceDetail,
     task: &NamespaceTaskAttributes,
     notification_version: i64,
+    repair: bool,
 ) -> bool {
     let new = replication_config(task);
     let mut changed = false;
     if detail.config_version < task.config_version {
         changed = true;
         detail.info = Some(info(task));
-        detail.config = Some(config(task));
+        let local = if repair { detail.config.take().unwrap_or_default() } else { NamespaceConfig::default() };
+        detail.config = Some(config(task, local));
         let replication = detail.replication_config.get_or_insert_default();
         replication.clusters = new.clusters;
         detail.config_version = task.config_version;
@@ -270,12 +272,22 @@ impl TaskExecutor {
     }
 
     async fn apply(&self, task: &NamespaceTaskAttributes) -> Result<ApplyOutcome, ServiceError> {
-        if !self.is_admitted(task).await? {
+        self.apply_mutation(task, false, false).await
+    }
+
+    /// Apply an authoritative delivery. A removed peer must persist the new version
+    /// even if the earlier addition has not arrived yet.
+    pub async fn apply_mutation(&self, task: &NamespaceTaskAttributes, repair: bool, removed: bool) -> Result<ApplyOutcome, ServiceError> {
+        validate(task)?;
+        if removed && (task.namespace_operation() != NamespaceOperation::Update || replication_config(task).clusters.is_empty() || replication_config(task).clusters.contains(&self.current_cluster)) {
+            return Err(ServiceError::invalid_argument("removed_peer requires an update whose cluster list excludes the receiver"));
+        }
+        if !self.is_admitted(task, removed).await? {
             return Ok(ApplyOutcome::NotAdmitted);
         }
         match NamespaceOperation::try_from(task.namespace_operation) {
             Ok(NamespaceOperation::Create) => self.create(task).await,
-            Ok(NamespaceOperation::Update) => self.update(task).await,
+            Ok(NamespaceOperation::Update) => self.update(task, repair).await,
             _ => Err(ServiceError::invalid_argument(
                 "invalid namespace operation attribute",
             )),
@@ -303,10 +315,10 @@ impl TaskExecutor {
     }
 
     /// `shouldProcessTask`
-    async fn is_admitted(&self, task: &NamespaceTaskAttributes) -> Result<bool, ServiceError> {
+    async fn is_admitted(&self, task: &NamespaceTaskAttributes, removed: bool) -> Result<bool, ServiceError> {
         let Some(stored) = self.by_name(name(task)).await? else {
             let clusters = replication_config(task).clusters;
-            return Ok(clusters.contains(&self.current_cluster));
+            return Ok(removed || clusters.contains(&self.current_cluster));
         };
         let id = self::stored(&stored).id;
         if id != task.id {
@@ -331,7 +343,7 @@ impl TaskExecutor {
         validate_state(task)?;
         let detail = Stored::new(NamespaceDetail {
             info: Some(info(task)),
-            config: Some(config(task)),
+            config: Some(config(task, NamespaceConfig::default())),
             replication_config: Some(replication_config(task)),
             config_version: task.config_version,
             failover_version: task.failover_version,
@@ -368,7 +380,7 @@ impl TaskExecutor {
         }
     }
 
-    async fn update(&self, task: &NamespaceTaskAttributes) -> Result<ApplyOutcome, ServiceError> {
+    async fn update(&self, task: &NamespaceTaskAttributes, repair: bool) -> Result<ApplyOutcome, ServiceError> {
         validate_state(task)?;
         // Read before the namespace, so that the write fails if anything changes in between.
         let notification_version = self.metadata.get_metadata().await?;
@@ -376,7 +388,9 @@ impl TaskExecutor {
             // The task that creates it may come later, or never to a new cluster.
             return self.create(task).await;
         };
-        if !merge(&mut namespace.detail, task, notification_version) {
+        if stored(&namespace).id != task.id { return Err(collision()); }
+        if !namespace.is_global { return Ok(ApplyOutcome::NotAdmitted); }
+        if !merge(&mut namespace.detail, task, notification_version, repair) {
             return Ok(ApplyOutcome::NoOpStale);
         }
         namespace.notification_version = notification_version;

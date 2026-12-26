@@ -63,6 +63,7 @@ pub async fn workflow_service(
     );
     let admin = Arc::new(
         admin::handler(shared, stores.clone())?
+            .with_import_validator(workflow.clone())
             .with_remote_clusters(shared.cluster.clone(), shared.clients.clone())
             .with_namespace_queue(queue)
             .with_namespace_executor(executor)

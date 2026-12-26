@@ -2,6 +2,7 @@
 //! `UNIMPLEMENTED`; `doc/memory/frontend.md` lists them.
 
 mod batch;
+mod checks;
 mod dlq;
 mod migration;
 mod remote_namespace;
@@ -54,6 +55,10 @@ pub(crate) const LIST_CLUSTERS_PAGE_SIZE: i32 = 100;
 
 /// What the handlers need to know about the hosts of this cluster.
 pub trait Hosts: Send + Sync {
+    fn available_history(&self) -> Result<Vec<String>, ServiceError> {
+        Ok(self.membership()?.rings.into_iter().filter(|r| r.role == "history").flat_map(|r| r.members).map(|h| h.identity).collect())
+    }
+
     fn membership(&self) -> Result<MembershipInfo, ServiceError>;
 
     /// The address of the history host that owns a shard.
@@ -107,6 +112,8 @@ pub struct Parts {
 
 pub struct AdminHandler {
     remote: Option<remote_namespace::Peers>,
+    health_threshold: Property<f64, Global>,
+    import_validator: Option<Arc<crate::workflow_handler::WorkflowHandler>>,
     streams: Option<Arc<dyn temporal_client::HistoryClient>>,
     namespaces: Option<Arc<crate::namespace_handler::NamespaceHandler>>,
     namespace_queue: Option<temporal_persistence::manager::NamespaceReplicationQueue>,
@@ -156,6 +163,8 @@ impl AdminHandler {
             namespace_queue: None,
             namespace_executor: None,
             remote: None,
+            health_threshold: keys::HISTORY_HOST_ERROR_PERCENTAGE.get(config),
+            import_validator: None,
             streams: None,
             namespaces: None,
             list_history_tasks: keys::ADMIN_ENABLE_LIST_HISTORY_TASKS.get(config),
@@ -973,6 +982,11 @@ macro_rules! handlers {
 }
 
 handlers! {
+    deep_health_check: DeepHealthCheckRequest => DeepHealthCheckResponse,
+    import_workflow_execution: ImportWorkflowExecutionRequest => ImportWorkflowExecutionResponse,
+    apply_namespace_mutation: ApplyNamespaceMutationRequest => ApplyNamespaceMutationResponse,
+    apply_remote_cluster_namespace_repair: ApplyRemoteClusterNamespaceRepairRequest => ApplyRemoteClusterNamespaceRepairResponse,
+    resend_replication_tasks: ResendReplicationTasksRequest => ResendReplicationTasksResponse,
     add_search_attributes: AddSearchAttributesRequest => AddSearchAttributesResponse,
     add_tasks: AddTasksRequest => AddTasksResponse,
     close_shard: CloseShardRequest => CloseShardResponse,

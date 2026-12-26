@@ -148,7 +148,7 @@ async fn creates_a_complete_namespace_once() {
             data: [("key".to_owned(), "value".to_owned())].into(),
             ..Default::default()
         }),
-        config: Some(config(&create(ID, "one"))),
+        config: Some(config(&create(ID, "one"), NamespaceConfig::default())),
         replication_config: Some(NamespaceReplicationConfig {
             active_cluster_name: "active".into(),
             clusters: vec!["active".into(), "standby".into()],
