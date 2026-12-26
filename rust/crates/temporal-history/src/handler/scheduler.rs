@@ -95,7 +95,10 @@ impl SchedulerService for HistoryHandler {
                 != (SchedulePatch {
                     trigger_immediately: Some(TriggerImmediatelyRequest {
                         // Both Frontends stamp immediate triggers. Go generates the start from History time.
-                        scheduled_time: patch.trigger_immediately.as_ref().and_then(|t| t.scheduled_time),
+                        scheduled_time: patch
+                            .trigger_immediately
+                            .as_ref()
+                            .and_then(|t| t.scheduled_time),
                         overlap_policy: policy,
                         ..Default::default()
                     }),
