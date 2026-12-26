@@ -176,7 +176,11 @@ impl Engine {
                 Err(error) if self.partitions.poll_ended_by_shutdown(&error) => {
                     tokio::select! {
                         () = self.stopping.wait() => {},
-                        () = call.canceled.cancelled() => {},
+                        error = call.ended() => {
+                            if !call.canceled.is_cancelled() {
+                                return Err(error);
+                            }
+                        }
                     }
                     return Ok(None);
                 }

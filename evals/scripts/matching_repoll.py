@@ -50,7 +50,7 @@ def report(directory):
           [ms(value) if value else None for value in (draining, last, closed, exit_at)])
     attempts = [row.split('\t') for row in (directory / 'attempts.tsv').read_text().splitlines()]
     with (directory / 'repoll.tsv').open('w') as output:
-        print('worker kind pending open boundary closed survivor_ms intervals_ms attempts', file=output)
+        print('worker\tkind\tpending\topen\tboundary\tclosed\tsurvivor_ms\tintervals_ms\tattempts', file=output)
         for index in range(1, 5):
             worker = f'repoll-{index:02}'
             rows = [row.split('\t') for row in (directory / f'{worker}.tsv').read_text().splitlines()]
@@ -70,5 +70,9 @@ def report(directory):
                 print(*result, sep='\t', file=output)
                 if kind == 'activity':
                     assert pending == 1 and recovered, polls
+                    if directory.name in ('rust_matching', 'go_rust'):
+                        stale = {poller for start, end, code, addr, poller in wire
+                                 if signal <= start < last and addr.endswith(':7335') and code == 'OK'}
+                        assert len(stale) <= 1, (worker, stale, intervals)
                     assert any(start < signal <= end and addr.endswith(':7335') for start, end, _, addr, _ in wire), wire
                     assert any(start < min(recovered) and end >= exit_at and addr.endswith(':7235') and code == 'OK' for start, end, code, addr, _ in wire), wire
