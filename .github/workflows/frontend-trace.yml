@@ -7,7 +7,7 @@ on:
     inputs:
       scenario:
         type: choice
-        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time]
+        options: [suite, all, frontend_start, frontend_updates, frontend_reporting, frontend_rollout, frontend_nexus, frontend_archive, frontend_roles, operator_lifecycle, frontend_batch, frontend_activity, frontend_lifecycle, frontend_config, frontend_pause_time, frontend_execution]
         default: suite
       strict:
         type: boolean
@@ -103,7 +103,7 @@ jobs:
           set -eo pipefail
           source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
-          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time); fi
+          if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config frontend_pause_time frontend_execution); fi
           for scenario in "${scenarios[@]}"; do
             export EVALS_SCENARIO="$scenario" DYNAMIC_CONFIG="$PWD/config/matrix.yaml"
             if [[ $scenario == frontend_pause_time ]]; then export DYNAMIC_CONFIG="$PWD/config/frontend-pause-time.yaml"; fi
@@ -157,7 +157,15 @@ jobs:
           done
       - name: Compare exact method sets and run negative controls
         shell: bash
-        run: python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/* --report-only | tee "$RESULTS/coverage.txt"
+        run: |
+          set -eo pipefail
+          if [[ $SELECTOR == suite ]]; then
+            pairs="$RESULTS/pairs"
+            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs/all" --report-only > "$RESULTS/default.txt"
+            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{frontend_activity,frontend_reporting,frontend_rollout,frontend_config,frontend_pause_time,operator_lifecycle} --report-only > "$RESULTS/configured.txt"
+            python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$pairs"/{all,frontend_start,frontend_updates,frontend_nexus,frontend_archive,frontend_roles,frontend_batch,frontend_lifecycle,frontend_execution} --report-only > "$RESULTS/matrix.txt"
+          fi
+          python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/* --report-only | tee "$RESULTS/coverage.txt"
       - name: Require complete paired coverage of every pinned public method
         if: inputs.strict || (github.event_name == 'push' && github.ref_name == 'wip/m5-frontend-candidate')
         run: python3 evals/scripts/frontend-coverage.py "$RESULTS/inventory.tsv" "$RESULTS"/pairs/*

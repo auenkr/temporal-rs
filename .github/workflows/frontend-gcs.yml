@@ -1,7 +1,7 @@
 name: Frontend GCS archive
 on:
   push:
-    branches: [t3/m5-gcs-archive]
+    branches: [t3/m5-gcs-archive, wip/m5-frontend-candidate]
     paths: ['rust/**', 'evals/**', '.github/workflows/frontend-gcs.yml']
   workflow_dispatch:
 permissions:
