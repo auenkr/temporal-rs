@@ -61,3 +61,7 @@ retried 1048594 on a replacement stream and ended at persisted and wire
 | Rust to Rust | 160401743157 | 1048609 | 1048615 | 1048582 / 1048592 |
 
 The original signal and task-start commit controls passed 8/8 in 51882307861.
+Former-owner prefix and absent-reader controls passed 8/8 in 51882310729.
+CI 51881523877 passed including the rejection tests and 352 scenario passes
+with eight Rust Worker replacements in job 160404630421. All four runs on
+5789d031 succeeded on attempt one. The optional SDK grid was skipped by CI.
