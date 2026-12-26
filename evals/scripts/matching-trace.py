@@ -88,7 +88,7 @@ def report(results):
             assert path.startswith(PREFIX) and method in methods and scenario in names
             assert caller in {'evals', 'history', 'frontend', 'worker'} and code.isalpha()
             calls[method][scenario, caller, code] += 1
-        if hosts:
+        if focus == 'matching_hosts':
             from matching_routes import report as route_report
             route_report(output / label)
         traces.append(calls)

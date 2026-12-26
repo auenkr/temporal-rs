@@ -249,6 +249,8 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_nexus_hosts" {
 		selected = []scenarios.Scenario{scenarios.MatchingNexusHosts(impl["matching"], getenv("MATCHING_PEER", cluster.Go), verifiedExecutable)}
+		// The endpoint owner is killed permanently for this process pairing.
+		iterations = 1
 	}
 	if os.Getenv("EVALS_SCENARIO") == "callback_start" {
 		selected = []scenarios.Scenario{scenarios.CallbackStart(impl["history"])}
