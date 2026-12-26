@@ -33,7 +33,7 @@ func frontendGateway(ctx context.Context, services *cluster.Cluster, impl string
 		if err != nil {
 			return err
 		}
-		if err := services.GatewayFrontend(ctx, config, auth); err != nil {
+		if err := services.GatewayFrontend(ctx, config, auth, ""); err != nil {
 			return err
 		}
 		_, err = verifiedExecutable(services.PIDs()["frontend"], impl)
