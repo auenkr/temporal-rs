@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -15,6 +16,7 @@ import (
 	workflow "go.temporal.io/api/workflow/v1"
 	wf "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -47,8 +49,21 @@ func frontendReporting(ctx context.Context, env *scenarios.Env) error {
 			unexpected = fmt.Errorf("unexpected success: %s", label)
 			return
 		}
-		fmt.Printf("REPORT %s %s %q\n", label, status.Code(err), status.Convert(err).Message())
-		if err := record(label+"-status", status.Convert(err).Proto()); err != nil {
+		expected := codes.InvalidArgument
+		if strings.HasPrefix(label, "disabled-") {
+			expected = codes.PermissionDenied
+		} else if label == "worker-missing" {
+			expected = codes.NotFound
+		}
+		if status.Code(err) != expected {
+			unexpected = fmt.Errorf("%s: expected %s: %w", label, expected, err)
+		}
+		detail := status.Convert(err).Proto()
+		if label == "schedule-invalid-time" {
+			detail.Message = strings.Join(strings.Fields(detail.Message), " ")
+		}
+		fmt.Printf("REPORT %s %s %q\n", label, status.Code(err), detail.Message)
+		if err := record(label+"-status", detail); err != nil {
 			unexpected = err
 		}
 	}
@@ -93,7 +108,10 @@ func frontendReporting(ctx context.Context, env *scenarios.Env) error {
 		return err
 	}
 	rules, err := client.GetWorkerVersioningRules(ctx, get)
-	if err != nil || len(rules.GetAssignmentRules()) != 1 || len(updated.GetAssignmentRules()) != 1 || !proto.Equal(rules.AssignmentRules[0], updated.AssignmentRules[0]) || rules.AssignmentRules[0].GetRule().GetTargetBuildId() != rule.TargetBuildId || rules.AssignmentRules[0].GetRule().GetPercentageRamp().GetRampPercentage() != 100 || !bytes.Equal(updated.ConflictToken, rules.ConflictToken) || bytes.Equal(initial.ConflictToken, rules.ConflictToken) {
+	if err != nil || len(rules.GetAssignmentRules()) != 1 || len(updated.GetAssignmentRules()) != 1 ||
+		!proto.Equal(rules.AssignmentRules[0], updated.AssignmentRules[0]) || rules.AssignmentRules[0].GetRule().GetTargetBuildId() != rule.TargetBuildId ||
+		rules.AssignmentRules[0].GetRule().GetPercentageRamp().GetRampPercentage() != 100 ||
+		!bytes.Equal(updated.ConflictToken, rules.ConflictToken) || bytes.Equal(initial.ConflictToken, rules.ConflictToken) {
 		return fmt.Errorf("rule readback: %v %v", rules, err)
 	}
 	if err := record("assignment", rules.AssignmentRules[0].Rule); err != nil {
@@ -105,6 +123,21 @@ func frontendReporting(ctx context.Context, env *scenarios.Env) error {
 	}
 	if err := record("deployment-version", state.version.WorkerDeploymentVersionInfo.DeploymentVersion); err != nil {
 		return err
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		page, err := client.ListWorkerDeployments(ctx, &wf.ListWorkerDeploymentsRequest{Namespace: ns, PageSize: 10})
+		if err != nil {
+			return err
+		}
+		if len(page.WorkerDeployments) == 1 && page.WorkerDeployments[0].Name == "evals-deployment" {
+			fmt.Printf("REPORT deployment-list %s\n", page.WorkerDeployments[0].Name)
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("deployment not visible: %v", page)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 	_, err = client.SetWorkerDeploymentRampingVersion(ctx, &wf.SetWorkerDeploymentRampingVersionRequest{Namespace: ns, DeploymentName: "evals-deployment", Percentage: 101})
 	reject("invalid-ramp", err)
