@@ -107,7 +107,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "retry" => {
                 let (version, port) = observed.take().expect("snapshot before retry");
-                eprintln!("Rust retry CAS={} membership={}", version == 1, port == 4201);
+                eprintln!(
+                    "Rust retry CAS={} membership={}",
+                    version == 1,
+                    port == 4201
+                );
                 if version == 1 {
                     assert!(store.save_cluster_metadata(&save(1)).await?);
                 }

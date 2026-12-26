@@ -120,8 +120,14 @@ func TestQuorum(t *testing.T) {
 		err error
 	}
 	pending := make(chan outcome, 2)
-	go func() { started <- struct{}{}; pending <- outcome{"CAS", cas(1)} }()
-	go func() { started <- struct{}{}; pending <- outcome{"membership", member(4102)} }()
+	go func() {
+		started <- struct{}{}
+		pending <- outcome{"CAS", cas(1)}
+	}()
+	go func() {
+		started <- struct{}{}
+		pending <- outcome{"membership", member(4102)}
+	}()
 	<-started
 	<-started
 	select {
