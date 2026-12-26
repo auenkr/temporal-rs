@@ -1173,3 +1173,33 @@ backfiller generation, automatic overlap, retry/backoff, mixed policies and
 arbitrary manual request IDs remain uncovered. The controlled Go SQL deadline
 and delayed acknowledgment are unchanged. Dropped-response instrumentation
 remains on its own branch.
+
+### Mixed SKIP and BUFFER_ONE manual batches
+
+`worker/m1-scheduler-mixed` extends a1a6236f. Pinned Go selects the first
+non-overlapping trigger when idle, even when its policy is SKIP. Once busy,
+the incoming trigger's own policy determines whether to defer it. SKIP cannot
+claim the waiting slot. A later BUFFER_ONE cannot replace an earlier one.
+Rust now applies that rule to explicitly tagged manual entries in the guarded
+BUFFER_ONE migration fixture.
+
+Actions 51908263739 on 21fba972c2f3b24ae1c2373bb674a3446c589bf2 exercised
+two batches (S = SKIP, B = BUFFER_ONE, positions counted from one):
+
+| Input | Started in order | OverlapSkipped |
+| --- | --- | --- |
+| S S B S B | 1, 3 | 3 |
+| B S S B B S | 1, 4 | 4 |
+
+Each batch passed four trials per Go→Go, Go→Rust, Rust→Go and Rust→Rust
+handoff. The 32 stale rejections left the same pending and deferred requests.
+SQL root reads showed the same skip count before and after stale resumption,
+with zero actions acknowledged, one after restart and two after completion.
+All 96 completion, restart and final Go checks preserved both completed entries,
+run order, payloads and two physical executions. Final Go Describe confirmed
+no remaining buffer or running workflows. CI 51908241326, BUFFER_ONE regression
+51908269701 and SKIP regression 51908272480 passed on the same revision.
+
+This covers explicit per-trigger overrides in migrated batches on a paused
+schedule with BUFFER_ONE default. Live patching, unspecified policies, active
+automatic overlap and retry backoff remain outside this comparison.
