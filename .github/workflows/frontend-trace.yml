@@ -49,6 +49,20 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Preflight disposable databases before building
+        shell: bash
+        run: |
+          source evals/scripts/frontend-databases.sh
+          frontend_databases operator_lifecycle go
+          [[ $DBNAME == operator_go && $VISIBILITY_DBNAME == operator_go_visibility ]]
+          frontend_databases operator_lifecycle rust
+          [[ $DBNAME == operator_rust && $VISIBILITY_DBNAME == operator_rust_visibility ]]
+          for side in go rust; do
+            frontend_databases frontend_lifecycle "$side"
+            [[ $DBNAME == temporal_frontend_lifecycle_$side && $VISIBILITY_DBNAME == visibility_frontend_lifecycle_$side ]]
+          done
+          if SQL_HOST=example.invalid frontend_databases operator_lifecycle go; then exit 1; fi
+          if frontend_databases operator_lifecycle other; then exit 1; fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go/go.mod
@@ -87,6 +101,7 @@ jobs:
         run: |
           export HISTORY_IMPL=go MATCHING_IMPL=go WORKER_IMPL=go
           set -eo pipefail
+          source scripts/frontend-databases.sh
           scenarios=("$SELECTOR")
           if [[ $SELECTOR == suite ]]; then scenarios=(all frontend_start frontend_updates frontend_reporting frontend_rollout frontend_nexus frontend_archive frontend_roles operator_lifecycle frontend_batch frontend_activity frontend_lifecycle frontend_config); fi
           for scenario in "${scenarios[@]}"; do
@@ -105,7 +120,7 @@ jobs:
             for side in go rust; do
               export FRONTEND_IMPL="$side" FRONTEND_TRACE_DIR="$dir/$side"
               mkdir -p "$FRONTEND_TRACE_DIR"
-              export DBNAME="temporal_${scenario}_$side" VISIBILITY_DBNAME="visibility_${scenario}_$side"
+              frontend_databases "$scenario" "$side"
               bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
               log="$RUNNER_TEMP/$scenario-$side"
               ../bin/evals run -label "$side" -iterations 1 -out "$FRONTEND_TRACE_DIR/result.json" -logs "$log" | tee "$log.txt"
