@@ -40,6 +40,96 @@ func (c tracedMatchingConn) Invoke(ctx context.Context, method string, args, rep
 '''
 
 
+QUERY_HELPER = r'''
+func QueryMarker() string {
+	dir := os.Getenv("MATCHING_TRACE_DIR")
+	if dir == "" {
+		return ""
+	}
+	key, err := os.ReadFile(dir + "/query-window")
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		panic(err)
+	}
+	return string(key)
+}
+
+func QueryEvent(key, event string) {
+	if key == "" {
+		return
+	}
+	f, err := os.OpenFile(os.Getenv("MATCHING_TRACE_DIR")+"/queries.tsv", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := f.WriteString(key+"\t"+event+"\n"); err != nil {
+		panic(err)
+	}
+	if err := f.Close(); err != nil {
+		panic(err)
+	}
+}
+'''
+
+
+def query_overlay(tmp, replacements, wrapper):
+    frontend = ROOT / 'go/service/frontend/workflow_handler.go'
+    history = ROOT / 'go/service/history/api/queryworkflow/api.go'
+    for source, anchors in [(frontend, [('if wh.config.DisallowQuery(request.GetNamespace()) {', 'frontend')]),
+                            (history, [('scope := shardContext.GetMetricsHandler().WithTags(metrics.OperationTag(metrics.HistoryQueryWorkflowScope))', 'history'),
+                                       ('defer queryReg.RemoveQuery(queryID)', 'buffered'),
+                                       ('case enumspb.QUERY_RESULT_TYPE_ANSWERED:', 'answered'),
+                                       ('case workflow.QueryCompletionTypeUnblocked:', 'unblocked'),
+                                       ('if safeToDispatchDirectly {', 'direct')])]:
+        text = source.read_text()
+        for anchor, event in anchors:
+            assert text.count(anchor) == 1, anchor
+            hook = f'matchingservice.QueryEvent(queryMarker, "{event}")'
+            if event in ('frontend', 'history'):
+                insertion = 'queryMarker := matchingservice.QueryMarker()\n\t' + hook + '\n\t' + anchor
+            else:
+                insertion = anchor + '\n\t' + hook
+            text = text.replace(anchor, insertion)
+        copy = tmp / source.name
+        copy.write_text(text)
+        replacements[str(source)] = str(copy)
+    invoke = 'err = c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)'
+    return wrapper.replace(invoke, '''key := ""
+	if method == MatchingService_QueryWorkflow_FullMethodName || method == MatchingService_RespondQueryTaskCompleted_FullMethodName {
+		key = QueryMarker()
+	}
+	''' + invoke + '''
+	if key != "" {
+		QueryEvent(key, method+"/"+status.Code(err).String())
+	}''') + QUERY_HELPER
+
+
+def check_queries(output, traces):
+    for label, calls in zip(['baseline', 'rust_matching'], traces):
+        directory = output / label
+        events = collections.defaultdict(collections.Counter)
+        for line in (directory / 'queries.tsv').read_text().splitlines():
+            key, event = line.split('\t')
+            events[key][event.removeprefix(PREFIX)] += 1
+        states = {p.name[4:]: p.read_text() for p in directory.glob('sdk-*')}
+        assert events.keys() == states.keys(), (events, states)
+        for key, counts in sorted(events.items()):
+            print(label, key, states[key], dict(counts))
+        for i in range(1, int(os.environ['ITERATIONS']) + 1):
+            natural = [key for key in states if key.startswith(f'{i}-natural-')]
+            assert natural and states[f'{i}-natural-{len(natural)}'] == 'waiting'
+            assert states[f'{i}-buffered'] == 'starting' and events[f'{i}-buffered']['answered'] == 1
+            assert states[f'{i}-direct'] == 'waiting' and events[f'{i}-direct']['direct'] == 1
+        for key, c in events.items():
+            assert states[key] in ('starting', 'waiting') and c['frontend'] == c['history'] == 1, key
+            assert c['buffered'] == c['answered'] + c['unblocked'] and c['buffered'] + c['direct'] == 1, key
+            assert c['QueryWorkflow/OK'] == c['RespondQueryTaskCompleted/OK'] == c['direct'] + c['unblocked'], key
+        for method in ('QueryWorkflow', 'RespondQueryTaskCompleted'):
+            assert sum(c[method + '/OK'] for c in events.values()) == sum(calls[method].values())
+
+
 def overlay(tmp):
     source = ROOT / 'go/api/matchingservice/v1/service_grpc.pb.go'
     text = source.read_text()
@@ -50,8 +140,12 @@ def overlay(tmp):
 	}
 	''' + constructor)
     copy = tmp / source.name
-    copy.write_text(text + WRAPPER)
-    (tmp / 'matching.json').write_text(json.dumps({'Replace': {str(source): str(copy)}}))
+    replacements = {str(source): str(copy)}
+    wrapper = WRAPPER
+    if os.environ.get('EVALS_SCENARIO') == 'matching_query_history':
+        wrapper = query_overlay(tmp, replacements, wrapper)
+    copy.write_text(text + wrapper)
+    (tmp / 'matching.json').write_text(json.dumps({'Replace': replacements}))
 
 
 def report(results):
@@ -72,7 +166,7 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        if polls or restart or dispatch or force or hosts or focus == 'matching_replication':
+        if polls or restart or dispatch or force or hosts or focus in {'matching_replication', 'matching_query_history'}:
             assert names == {os.environ['EVALS_SCENARIO']} and len(run['scenarios']) == 1
         else:
             assert len(names) == len(run['scenarios']) == 22
@@ -110,6 +204,8 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if focus == 'matching_query_history':
+        return check_queries(output, traces)
     if windows[0] == {'matching_replication'}:
         for method in ('UpdateWorkerBuildIdCompatibility GetWorkerBuildIdCompatibility GetTaskQueueUserData '
                        'UpdateWorkerVersioningRules GetWorkerVersioningRules SyncDeploymentUserData '
