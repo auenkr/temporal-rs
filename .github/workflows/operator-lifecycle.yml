@@ -51,17 +51,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: rust
-      - name: Prepare fixture and format patch
+      - name: Prepare fixture and check formatting
         run: |
           mkdir -p "$RESULTS"
-          cat evals/config/matrix.yaml evals/config/global-restore.yaml > "$DYNAMIC_CONFIG"
-          gofmt -w evals/internal/scenarios/operator_lifecycle.go
-          (cd rust && cargo fmt -p temporal-frontend -p temporal-server)
-          git diff > "$RUNNER_TEMP/format.patch"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: formatting
-          path: ${{ runner.temp }}/format.patch
+          cat evals/config/matrix.yaml evals/config/operator-lifecycle.yaml > "$DYNAMIC_CONFIG"
+          gofmt -d evals/internal/scenarios/operator_lifecycle.go evals/cmd/evals/main.go | tee "$RUNNER_TEMP/go.diff"
+          test ! -s "$RUNNER_TEMP/go.diff"
+          (cd rust && cargo fmt -p temporal-frontend -p temporal-server --check)
       - name: Build pinned Go and create independent databases
         working-directory: go
         run: |

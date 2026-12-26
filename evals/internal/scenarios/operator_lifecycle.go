@@ -2,11 +2,13 @@ package scenarios
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
 	op "go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
@@ -173,5 +175,59 @@ func operatorLifecycle(ctx context.Context, e *Env) error {
 	if serviceerror.ToStatus(err).Code() != codes.NotFound {
 		return fmt.Errorf("original name after deletion: %v", err)
 	}
+	if err := verifyDeleteInput(ctx, svc, name, "", time.Hour); err != nil {
+		return err
+	}
+	other := name + "-by-id"
+	if err := e.registerNamespace(ctx, other); err != nil {
+		return err
+	}
+	second, err := describe(other)
+	if err != nil {
+		return err
+	}
+	otherID := second.GetNamespaceInfo().GetId()
+	if len(otherID) < 5 {
+		return fmt.Errorf("missing second namespace ID")
+	}
+	byID, err := api.DeleteNamespace(ctx, &op.DeleteNamespaceRequest{NamespaceId: otherID})
+	if err != nil || byID.GetDeletedNamespace() != other+"-deleted-"+otherID[:5] {
+		return fmt.Errorf("delete by ID returned %v %v", byID, err)
+	}
+	return verifyDeleteInput(ctx, svc, "", otherID, 2*time.Hour)
+}
+
+func verifyDeleteInput(ctx context.Context, svc wf.WorkflowServiceClient, name, id string, delay time.Duration) error {
+	const workflow = "temporal-sys-delete-namespace-workflow"
+	r, err := svc.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{
+		Namespace: "temporal-system", Execution: &common.WorkflowExecution{WorkflowId: workflow + "/" + name}, MaximumPageSize: 1,
+	})
+	if err != nil {
+		return err
+	}
+	events := r.GetHistory().GetEvents()
+	if len(events) == 0 {
+		return fmt.Errorf("missing delete history")
+	}
+	started := events[0].GetWorkflowExecutionStartedEventAttributes()
+	input := started.GetInput().GetPayloads()
+	if started.GetWorkflowType().GetName() != workflow || started.GetTaskQueue().GetName() != "default-worker-tq" || len(input) != 1 {
+		return fmt.Errorf("unexpected delete start %v", started)
+	}
+	var params struct {
+		Namespace, NamespaceID string
+		NamespaceDeleteDelay   time.Duration
+		DeleteExecutionsConfig struct {
+			DeleteActivityRPS, PageSize, PagesPerExecution, ConcurrentDeleteExecutionsActivities int
+		}
+	}
+	if err := json.Unmarshal(input[0].Data, &params); err != nil {
+		return err
+	}
+	cfg := params.DeleteExecutionsConfig
+	if params.Namespace != name || params.NamespaceID != id || params.NamespaceDeleteDelay != delay || cfg.DeleteActivityRPS != 37 || cfg.PageSize != 81 || cfg.PagesPerExecution != 16 || cfg.ConcurrentDeleteExecutionsActivities != 2 {
+		return fmt.Errorf("unexpected delete parameters %+v", params)
+	}
+	fmt.Printf("operator_lifecycle verified Worker input %+v\n", params)
 	return nil
 }
