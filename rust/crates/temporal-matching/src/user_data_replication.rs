@@ -60,14 +60,10 @@ impl Engine {
         request: ApplyTaskQueueUserDataReplicationEventRequest,
         call: CallContext,
     ) -> Result<ApplyTaskQueueUserDataReplicationEventResponse> {
-        let mut observation = keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&self.config).get().then(|| {
-            let mut info = request.replication_info.clone().unwrap_or_else(|| temporal_proto::temporal::server::api::matchingservice::v1::TaskQueueUserDataReplicationInfo {
-                target_cluster: self.services.queues.current_cluster.to_string(), ..Default::default()
-            });
-            info.call_id = uuid::Uuid::new_v4().to_string();
-            info.root_host.clone_from(&self.services.local_host);
-            info
-        });
+        let mut observation = crate::replication_events::root_info(
+            keys::TASK_QUEUE_USER_DATA_REPLICATION_EVENTS.get(&self.config).get(),
+            request.replication_info.as_ref(), &self.services.queues.current_cluster, &self.services.local_host,
+        );
         let mut stage = "namespace_lookup";
         let result: Result<_> = async {
         let namespaces = &self.services.queues.namespaces;
@@ -147,12 +143,7 @@ impl Engine {
         }
         }.await;
         if let Some(info) = observation {
-            tracing::info!(namespace_id = request.namespace_id, task_queue = request.task_queue,
-                call_id = info.call_id, root_host = info.root_host, namespace = info.namespace,
-                source_cluster = info.source_cluster, target_cluster = info.target_cluster,
-                source_task_id = info.source_task_id, delivery_id = info.delivery_id, worker_attempt = info.worker_attempt,
-                outcome = if result.is_ok() { "acknowledged" } else { "failed" }, failure_stage = result.as_ref().err().map(|_| stage),
-                error = ?result.as_ref().err(), "task_queue_user_data_root_apply");
+            crate::replication_events::root_apply(&info, &request.namespace_id, &request.task_queue, stage, result.as_ref().err());
         }
         result
     }

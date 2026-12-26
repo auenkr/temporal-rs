@@ -84,20 +84,9 @@ async fn write_batch(
     for (index, info, expected_storage_version) in observations {
         let task_queue = &task_queues[index];
         let status = outcomes.get(task_queue).cloned().unwrap_or_default();
-        let outcome = write_outcome(task_queues[index+1..].contains(task_queue), &status);
-        tracing::info!(namespace_id, task_queue, call_id = info.call_id, namespace = info.namespace,
-            source_cluster = info.source_cluster, target_cluster = info.target_cluster, root_host = info.root_host,
-            source_task_id = info.source_task_id, delivery_id = info.delivery_id, worker_attempt = info.worker_attempt,
-            expected_storage_version, outcome,
-            committed_storage_version = (outcome == "committed").then(|| expected_storage_version.wrapping_add(1)),
-            observed_storage_version = status.conflict_version.filter(|v| *v >= 0 && outcome == "conditional_write_conflict"),
-            "task_queue_user_data_target_write");
+        crate::replication_events::target_write(&info, &namespace_id, task_queue, expected_storage_version, task_queues[index + 1..].contains(task_queue), &status);
     }
     batch_results(&task_queues, &result, &outcomes)
-}
-
-fn write_outcome(overwritten: bool, status: &UserDataUpdateOutcome) -> &'static str {
-    if overwritten { "overwritten_in_batch" } else if status.applied { "committed" } else if status.conflicting { "conditional_write_conflict" } else { "unknown" }
 }
 
 enum WriteError {

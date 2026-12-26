@@ -63,6 +63,7 @@ mod testing;
 pub mod unload;
 pub mod user_data;
 pub mod user_data_merge;
+mod replication_events;
 mod user_data_replication;
 mod user_data_rpc;
 pub mod validator;
