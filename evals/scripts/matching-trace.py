@@ -54,6 +54,9 @@ def overlay(tmp):
     if os.environ.get('EVALS_SCENARIO') == 'matching_hosts':
         from matching_routes import instrument
         text = instrument(text)
+    if os.environ.get('EVALS_SCENARIO') == 'all':
+        from matching_shutdown import instrument
+        text = instrument(text)
     copy.write_text(text)
     (tmp / 'matching.json').write_text(json.dumps({'Replace': {str(source): str(copy)}}))
 
@@ -91,6 +94,9 @@ def report(results):
         if hosts:
             from matching_routes import report as route_report
             route_report(output / label)
+        if focus == 'all':
+            from matching_shutdown import report as shutdown_report
+            shutdown_report(output / label)
         traces.append(calls)
     assert windows[0] == windows[1]
     go, rust = traces[:2]
