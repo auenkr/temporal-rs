@@ -184,7 +184,7 @@ impl WorkflowHandler {
                 let response = self.history.get_workflow_execution_history(context.call_within(timeout, request)).await?.into_inner();
                 let page = response.response.unwrap_or_default();
                 poll.next_page_token = page.next_page_token;
-                let Some(event) = page.history.and_then(|mut h| h.events.pop()) else { continue };
+                let Some(event) = response.history.or(page.history).and_then(|mut batch| batch.events.pop()) else { continue };
                 let kind = event.event_type();
                 let message = match event.attributes {
                     Some(Attributes::WorkflowExecutionCompletedEventAttributes(_)) => return Ok(()),

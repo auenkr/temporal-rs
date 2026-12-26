@@ -6,6 +6,7 @@ on:
       - .github/workflows/frontend-config.yml
       - evals/cmd/evals/frontend_config.go
       - evals/testdata/frontend-config/main.go
+      - rust/crates/temporal-frontend/src/workflow_handler/deployment_updates/compute.rs
       - evals/config/frontend-reporting.yaml
 permissions:
   contents: read
@@ -87,6 +88,7 @@ jobs:
             for rpc in CreateSchedule UpdateSchedule DescribeSchedule CountSchedules ListSchedules DeleteSchedule CreateWorkerDeployment CreateWorkerDeploymentVersion SetWorkerDeploymentManager UpdateWorkerDeploymentVersionMetadata ValidateWorkerDeploymentVersionComputeConfig UpdateWorkerDeploymentVersionComputeConfig DeleteWorkerDeploymentVersion DeleteWorkerDeployment ListTaskQueuePartitions ResetStickyTaskQueue UpdateTaskQueueConfig; do
               grep -Fx $'frontend_config\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/calls.tsv" >> "$FRONTEND_TRACE_DIR/statuses.tsv"
             done
+            test "$(grep -Fc $'frontend_config\t/temporal.api.workflowservice.v1.WorkflowService/ValidateWorkerDeploymentVersionComputeConfig\tOK' "$FRONTEND_TRACE_DIR/calls.tsv")" -eq 3
             sort -u -o "$FRONTEND_TRACE_DIR/statuses.tsv" "$FRONTEND_TRACE_DIR/statuses.tsv"
             test "$(wc -l < "$FRONTEND_TRACE_DIR/proof.tsv")" -eq 2
           done
@@ -98,6 +100,7 @@ jobs:
       - working-directory: rust
         run: |
           cargo fmt -p temporal-frontend --check
+          cargo test --locked -p temporal-frontend deployments
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
