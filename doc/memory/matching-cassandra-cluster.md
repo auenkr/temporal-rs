@@ -24,3 +24,32 @@ in both directions and exercises Rust member paging. It checks calculated
 expiry, without waiting for physical TTL eviction. This is a single Cassandra
 4.1 node with replication factor one. Multi-node failures and clock skew
 remain untested. The separate service startup integration belongs to M7.
+
+## Membership expiry and three-node recovery
+
+Actions 51940556585 and 51941530653 passed on disposable Cassandra 4.1
+rings. The latter tested 56b7f7c8f, including format checks, Clippy and
+reads before each new round of writes. The recovery workflow installs the
+pinned Go cluster tables on three nodes in one DC with replication factor
+three. Both clients keep their sessions open, using a surviving seed,
+LOCAL_QUORUM and LOCAL_SERIAL. Rust uses the store directly.
+
+Each implementation wrote two Matching members with a 10-second TTL. After
+four seconds each renewed one of the other implementation's members for
+16 seconds and changed its port. Both readers saw all four rows, then only
+ports 12 and 13 after the initial TTL, then no rows after the renewed TTL.
+No pruning or deletion ran. This demonstrates query-visible expiry and
+renewal across the original deadline. It does not measure tombstone removal.
+
+Go wrote odd versions and Rust wrote even versions. Both rejected stale
+writes as Unavailable in all three states. After node three was killed and
+nodetool reported two up and one down, both clients still read version 2
+and ports 5001/6001. They advanced to version 4 and ports 5003/6003 during
+the outage. Restarting the same container preserved its disk. With three
+nodes up again both clients read the outage state before advancing to
+version 6 and ports 5005/6005. No store change was needed.
+
+This tests quorum availability after ring convergence. It does not establish
+individual replica convergence, uninterrupted in-flight RPCs, behavior after
+loss of quorum or recovery across data centers. Run recovery_test.go only
+via matching-cassandra-recovery.yml on its own disposable runner.
