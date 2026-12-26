@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
 	deployment "go.temporal.io/api/deployment/v1"
 	enums "go.temporal.io/api/enums/v1"
 	tq "go.temporal.io/api/taskqueue/v1"
@@ -31,6 +32,7 @@ func MatchingReplication(owner string) Scenario {
 		defer conn.Close()
 		m := matching.NewMatchingServiceClient(conn)
 		id, q := ns.NamespaceInfo.Id, "replica-"+uuid.NewString()
+		if err := replicatedRevival(ctx, e, m, id); err != nil { return fmt.Errorf("revival: %w", err) }
 		const kind = enums.TASK_QUEUE_TYPE_WORKFLOW
 		const name = "fleet"
 		stamp := func(n int64) *clock.HybridLogicalClock { return &clock.HybridLogicalClock{WallClock: 1700000000000+n, ClusterId: 2} }
@@ -83,4 +85,45 @@ func MatchingReplication(owner string) Scenario {
 		if len(task.TaskToken)==0||task.GetWorkflowExecution().GetRunId()!=run.GetRunID(){return fmt.Errorf("wrong deployment dispatch %v",task)}
 		return e.Client.TerminateWorkflow(ctx,run.GetID(),run.GetRunID(),"routing verified")
 	}}
+}
+
+// Only the older compatible build has a workflow. Both builds must return,
+// but the default's derived revival does not win the queue's parent clock.
+func replicatedRevival(ctx context.Context,e *Env,m matching.MatchingServiceClient,id string) error {
+	q:="revive-"+uuid.NewString()
+	svc:=e.Client.WorkflowService()
+	add:=func(newer bool)error{
+		request:=&wf.UpdateWorkerBuildIdCompatibilityRequest{Namespace:e.Namespace,TaskQueue:q}
+		if newer {request.Operation=&wf.UpdateWorkerBuildIdCompatibilityRequest_AddNewCompatibleBuildId{AddNewCompatibleBuildId:&wf.UpdateWorkerBuildIdCompatibilityRequest_AddNewCompatibleVersion{ExistingCompatibleBuildId:"old",NewBuildId:"default"}}}else{request.Operation=&wf.UpdateWorkerBuildIdCompatibilityRequest_AddNewBuildIdInNewDefaultSet{AddNewBuildIdInNewDefaultSet:"old"}}
+		_,err:=svc.UpdateWorkerBuildIdCompatibility(ctx,request)
+		return err
+	}
+	if err:=add(false);err!=nil{return err}
+	run,err:=e.Client.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:uuid.NewString(),TaskQueue:q},"revival")
+	if err!=nil{return err}
+	poll,cancel:=context.WithTimeout(ctx,25*time.Second)
+	defer cancel()
+	task,err:=svc.PollWorkflowTaskQueue(poll,&wf.PollWorkflowTaskQueueRequest{Namespace:e.Namespace,TaskQueue:&tq.TaskQueue{Name:q,Kind:enums.TASK_QUEUE_KIND_NORMAL},Identity:"old",WorkerVersionCapabilities:&common.WorkerVersionCapabilities{BuildId:"old",UseVersioning:true}})
+	if err!=nil{return err}
+	if err:=e.isFirstDelivery(run,task.GetWorkflowExecution(),task.GetAttempt());err!=nil{return err}
+	if _,err:=svc.RespondWorkflowTaskCompleted(ctx,&wf.RespondWorkflowTaskCompletedRequest{Namespace:e.Namespace,Identity:"old",TaskToken:task.TaskToken,WorkerVersionStamp:&common.WorkerVersionStamp{BuildId:"old",UseVersioning:true}});err!=nil{return err}
+	if err:=eventually(ctx,30*time.Second,func()error{
+		v,err:=svc.CountWorkflowExecutions(ctx,&wf.CountWorkflowExecutionsRequest{Namespace:e.Namespace,Query:fmt.Sprintf("TaskQueue = '%s' AND BuildIds = 'versioned:old'",q)})
+		if err!=nil{return err};if v.Count!=1{return fmt.Errorf("old build visibility count %d",v.Count)};return nil
+	});err!=nil{return err}
+	if err:=add(true);err!=nil{return err}
+	read:=func()(*p.TaskQueueUserData,error){
+		r,err:=m.GetTaskQueueUserData(ctx,&matching.GetTaskQueueUserDataRequest{NamespaceId:id,TaskQueue:q,TaskQueueType:enums.TASK_QUEUE_TYPE_WORKFLOW})
+		if err!=nil{return nil,err};d:=r.GetUserData().GetData();if len(d.GetVersioningData().GetVersionSets())!=1||len(d.VersioningData.VersionSets[0].BuildIds)!=2{return nil,fmt.Errorf("expected compatible pair %v",d)};return d,nil
+	}
+	d,err:=read();if err!=nil{return err}
+	// Put both tombstones ahead of wall time to make logical ticks deterministic.
+	at:=time.Now().Add(time.Hour).UnixMilli()
+	for i,b:=range d.VersioningData.VersionSets[0].BuildIds{b.State=p.STATE_DELETED;b.StateUpdateTimestamp=&clock.HybridLogicalClock{WallClock:at+int64(i),ClusterId:2}}
+	d.Clock=d.VersioningData.VersionSets[0].BuildIds[1].StateUpdateTimestamp
+	if _,err:=m.ApplyTaskQueueUserDataReplicationEvent(ctx,&matching.ApplyTaskQueueUserDataReplicationEventRequest{NamespaceId:id,TaskQueue:q,UserData:d});err!=nil{return err}
+	got,err:=read();if err!=nil{return err}
+	for i,b:=range got.VersioningData.VersionSets[0].BuildIds{if b.Id!=[]string{"old","default"}[i]||b.State!=p.STATE_ACTIVE||b.StateUpdateTimestamp.WallClock!=at+int64(i)||b.StateUpdateTimestamp.Version!=1{return fmt.Errorf("unexpected revived pair %v",got)}}
+	if !proto.Equal(got.Clock,d.Clock){return fmt.Errorf("derived revival advanced parent clock: got %v want %v",got.Clock,d.Clock)}
+	return e.Client.TerminateWorkflow(ctx,run.GetID(),run.GetRunID(),"revival verified")
 }
