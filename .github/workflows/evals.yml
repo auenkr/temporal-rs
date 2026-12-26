@@ -42,7 +42,8 @@ permissions:
 
 concurrency:
   # The workflow is CI when that has started the run, so runs by hand are independent of it.
-  group: evals-${{ github.workflow }}-${{ github.ref }}
+  # Independent focused comparisons can share a frozen SHA without cancelling each other.
+  group: evals-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && (inputs.matching_trace || startsWith(inputs.scenario, 'matching_')) && format('{0}-{1}', inputs.scenario, inputs.matching_trace) || 'default' }}
   # Let runs on main finish: with several workers pushing, main would otherwise never get a result.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
