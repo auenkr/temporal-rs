@@ -1,0 +1,9 @@
+# Frontend start request identity
+
+Pinned Go defaults request IDs in `prepareStartWorkflowRequest` and `ValidateSignalWithStartRequest`. Rust Frontend's `Typed::local` clones the admission message on every handler attempt. Defaulting empty IDs only in validation would generate a different UUID on each attempt. Assign once after authorization, before redirection and handler retries. Leave supplied IDs unchanged. Separate client RPCs with empty IDs are independent. Retrying clients must provide their own stable IDs.
+
+The Rust chain test `start_ids_survive_handler_retries` injects `Unavailable` on the first attempt of each start and signal-with-start call. It checks generated ID shape, separation between calls, identical IDs within a retry pair, and preservation of caller IDs. This is a handler test. It does not simulate a transport failure after a History commit.
+
+Run the `frontend_start` selector in Evals. The harness uses port 7233, an unpolled queue, and the existing callback loopback allowlist. It compares all Go against Rust Frontend with Go History, Matching and Worker. Raw requests avoid SDK request-ID generation. SDK history reads count starts and signals after explicit replay, a fresh ID and two calls without IDs. The callback checks cover invalid conflict options, unknown variant, missing internal token, oversized URL and headers, absent host, unsupported scheme, header normalization and repeated attachment to an existing run. These workflows stay open on the disposable cluster, so callback delivery is outside this comparison.
+
+Actions 51992445066 at `ce075c9bb` passed formatting, the Rust retry test and both live deployments. All nine validation errors matched by code and exact message. Both deployments reported one workflow start and four signals after five signal-with-start calls. Replaying the attachment left two normalized callback registrations. No History changes were needed.
