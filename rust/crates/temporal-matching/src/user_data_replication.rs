@@ -414,9 +414,13 @@ mod tests {
         let mut default = build_id("default", State::Deleted, 20);
         default.became_default_timestamp = clock(2);
         let incoming = data(clock(20), vec![used, default]);
-        let merged = merge(&Default::default(), &incoming, &["used".into()], true, |b| {
-            build_id(&b.id, State::Active, if b.id == "used" { 11 } else { 21 })
-        });
+        let merged = merge(
+            &Default::default(),
+            &incoming,
+            &["used".into()],
+            true,
+            |b| build_id(&b.id, State::Active, if b.id == "used" { 11 } else { 21 }),
+        );
         assert_eq!(merged.data.clock, clock(20));
         let sets = merged.data.versioning_data.unwrap().version_sets;
         assert_eq!(sets[0].build_ids[1].state_update_timestamp, clock(21));
