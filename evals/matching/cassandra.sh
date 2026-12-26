@@ -9,7 +9,13 @@ label="${EVALS_SCENARIO}_$MATCHING_IMPL"
 export DBNAME="temporal_$label" VISIBILITY_DBNAME="visibility_$label"
 export MATCHING_CASSANDRA_CONFIG="$RUNNER_TEMP/$label.yaml"
 mkdir -p "$RESULTS"
-docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE $DBNAME WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
+rf=1
+export CQL_HOST=127.0.0.1
+if [[ ${RPC_QUORUM:-} == true ]]; then
+  rf=3
+  export CQL_HOST="$SEED"
+fi
+docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE $DBNAME WITH replication = {'class':'SimpleStrategy','replication_factor':$rf};"
 docker exec -i "$CASSANDRA" cqlsh -k "$DBNAME" < ../go/schema/cassandra/temporal/schema.cql
 docker exec "$CASSANDRA" cqlsh -k "$DBNAME" -e "CREATE TABLE schema_version (keyspace_name text PRIMARY KEY, curr_version text); INSERT INTO schema_version (keyspace_name,curr_version) VALUES ('$DBNAME','1.13');"
 "$SQL_TOOL" --db "$VISIBILITY_DBNAME" create
@@ -20,7 +26,7 @@ awk '
   postgres && /^        default:/ {
     print "        default:"
     print "            cassandra:"
-    print "                hosts: 127.0.0.1"
+    print "                hosts: " ENVIRON["CQL_HOST"]
     print "                keyspace: " ENVIRON["DBNAME"]
     skip=1
   }
@@ -31,6 +37,7 @@ report="$RESULTS/$label.json"
 ../bin/evals run -label "$label" -iterations 1 -out "$report" -logs "$RESULTS/$label-logs"
 count=4
 if [[ "$EVALS_SCENARIO" == build_handoff || "$EVALS_SCENARIO" == rename_rpc ]]; then count=1; fi
+if [[ ${RPC_QUORUM:-} == true ]]; then count=2; fi
 jq -e --arg impl "$MATCHING_IMPL" --argjson count "$count" '.services.matching.impl == $impl and .services.matching.pid > 0 and (.scenarios | length == $count)' "$report"
 docker exec "$CASSANDRA" cqlsh -k "$DBNAME" -e 'SELECT COUNT(*) FROM tasks WHERE type=1 ALLOW FILTERING;' | tee "$RESULTS/$label-leases.txt"
 grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' "$RESULTS/$label-leases.txt"

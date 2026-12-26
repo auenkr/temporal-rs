@@ -1,0 +1,95 @@
+name: Matching Cassandra quorum RPC
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [t3/m1-rename-quorum]
+
+permissions:
+  contents: read
+
+jobs:
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U temporal"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      SEED: 172.29.48.11
+      RPC_QUORUM: "true"
+      CASSANDRA: m1-db1
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: "5432"
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_PLUGIN: postgres12
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      RESULTS: ${{ github.workspace }}/results
+      EVALS_SCENARIO: rename_rpc
+      RENAME_CONFIG: ${{ github.workspace }}/rename.yaml
+      DYNAMIC_CONFIG: config/matrix.yaml
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          gofmt -w ../evals/internal/scenarios/quorum_rpc.go ../evals/matching/testdata/rename/main.go ../evals/cmd/evals/main.go
+          git -C .. diff > "$RUNNER_TEMP/format.patch"
+          cp ../evals/config/matrix.yaml "$RENAME_CONFIG"
+          printf '\nsystem.namespaceCacheRefreshInterval:\n  - value: 1h\n' >> "$RENAME_CONFIG"
+          go build -o ../bin/rename-fixture ../evals/matching/testdata/rename/main.go
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+          (cd ../evals && go build -o ../bin/evals ./cmd/evals)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: rpc-format
+          path: ${{ runner.temp }}/format.patch
+      - run: bash evals/matching/testdata/cassandra/ring.sh healthy
+      - name: All-Go Cassandra baseline
+        working-directory: evals
+        run: |
+          bash matching/cassandra.sh go
+      - working-directory: rust
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: rust
+        run: |
+          cargo build --locked -p temporal-server
+          cargo test --locked -p temporal-matching --lib partition_engine::tests
+          cargo fmt -p temporal-matching -p temporal-matching-cassandra -p temporal-persistence --check
+          test -z "$(gofmt -l ../evals/internal/scenarios/rename_rpc.go ../evals/matching/testdata/rename/main.go)"
+      - name: Rust Matching with Go peers
+        working-directory: evals
+        run: |
+          bash matching/cassandra.sh rust
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: quorum-rpc
+          path: results

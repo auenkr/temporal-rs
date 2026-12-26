@@ -39,9 +39,11 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	logger := serverlog.NewNoopLogger()
+	hosts:="127.0.0.1"
+ if os.Getenv("RPC_QUORUM")=="true" {hosts=os.Getenv("SEED")}
+ logger := serverlog.NewNoopLogger()
 	session, err := cg.NewSession(func() (*gocql.ClusterConfig, error) {
-		return cg.NewCassandraCluster(config.Cassandra{Hosts: "127.0.0.1", Port: 9042, Keyspace: keyspace}, resolver.NewNoopResolver())
+		return cg.NewCassandraCluster(config.Cassandra{Hosts: hosts, Port: 9042, Keyspace: keyspace}, resolver.NewNoopResolver())
 	}, logger, metrics.NoopMetricsHandler)
 	if err != nil {
 		return err
@@ -60,7 +62,9 @@ func run() error {
 	next := old + "-new"
 	nsID := row.Namespace.Info.Id
 	switch mode {
-	case "interrupt":
+	case "healthy":
+ byID,err:=manager.GetNamespace(ctx,&p.GetNamespaceRequest{ID:nsID});if err!=nil{return err};if byID.Namespace.Info.Name!=old||byID.Namespace.Info.Id!=nsID{return errors.New("bad index")};fmt.Print(nsID);return nil
+ case "interrupt":
 		meta, err := store.GetMetadata(ctx)
 		if err != nil {
 			return err
