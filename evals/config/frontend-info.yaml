@@ -1,0 +1,4 @@
+frontend.workflowRulesAPIsEnabled:
+  - value: true
+    constraints:
+      namespace: rules-enabled
