@@ -32,6 +32,9 @@ func BuildHandoff(original, focus string) Scenario {
 }
 
 func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
+	if focus == "build_child" {
+		return childTakeover(ctx, e, next)
+	}
 	queue := "compat-" + uuid.NewString()
 	service := e.Client.WorkflowService()
 	var child *redirectChild

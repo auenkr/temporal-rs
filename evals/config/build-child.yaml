@@ -1,0 +1,11 @@
+# Allow real History writes to either partition. Verify physical keys in PostgreSQL.
+frontend.workerVersioningDataAPIs:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - value: 2
+matching.numTaskqueueWritePartitions:
+  - value: 2
+frontend.workerVersioningRuleAPIs:
+  - value: true
+matching.updateAckInterval:
+  - value: 1s
