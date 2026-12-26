@@ -177,3 +177,21 @@ two runs with identical close timestamps and checks binary memo, Unicode
 keyword, nanoseconds and idempotent replacement. The shard test bumps the
 persisted record version during history I/O: even when both writes succeed,
 the stale plan schedules no retention until a fresh retry succeeds.
+
+## Filestore query filters (after 6f1efc5d)
+
+The Go filter grammar now replaces the unfiltered-only limit above. Use
+case-sensitive WorkflowId, RunId, WorkflowType and ExecutionStatus equality,
+CloseTime numeric Unix nanoseconds or quoted RFC3339 bounds, parentheses
+and AND. Conflicting equalities short circuit before token decoding. Bounds
+are inclusive internally; strict operators adjust by one nanosecond. Count
+only matches toward a page and resume using the last match's time and run ID.
+Defaults, provider selection and retention guards were not changed.
+
+Actions 51927429645 at f55d17b8 passed pinned Go/Rust comparisons over ten
+records including timestamp ties, mixed statuses, interleaved nonmatches,
+token handoff both ways, typed record equality and invalid filters. Bad
+RFC3339 input checks InvalidArgument, not identical Go parser text. Actions
+51925604460 passed all three filtered restart cases at 79ddde6b (before
+formatting only). Full CI 51927428924 passed its check job; service evals
+were still running when work paused for Matching.
