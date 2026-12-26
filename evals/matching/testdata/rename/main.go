@@ -46,7 +46,7 @@ func run() error {
 	}
 	logger := serverlog.NewNoopLogger()
 	session, err := cg.NewSession(func() (*gocql.ClusterConfig, error) {
-		return cg.NewCassandraCluster(config.Cassandra{Hosts: hosts, Port: 9042, Keyspace: keyspace}, resolver.NewNoopResolver())
+		return cg.NewCassandraCluster(config.Cassandra{Hosts: hosts, Port: 9042, Keyspace: keyspace, DisableInitialHostLookup: mode == "outage"}, resolver.NewNoopResolver())
 	}, logger, metrics.NoopMetricsHandler)
 	if err != nil {
 		return err
