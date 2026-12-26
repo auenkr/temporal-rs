@@ -130,13 +130,57 @@ func HistoryHandoff(original string) Scenario {
 			}
 			return after, nil
 		}
-		for _, impl := range []string{original, cluster.Go} {
+		for _, impl := range []string{cluster.Go, original, cluster.Go} {
+			updated, err := env.start(ctx, updateWorkflow)
+			if err != nil {
+				return err
+			}
+			updateID := uuid.NewString()
+			handle, err := env.Client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+				WorkflowID: updated.GetID(), RunID: updated.GetRunID(), UpdateID: updateID,
+				UpdateName: addUpdate, Args: []any{2}, WaitForStage: client.WorkflowUpdateStageCompleted,
+			})
+			if err != nil {
+				return err
+			}
+			var total int
+			if err := handle.Get(ctx, &total); err != nil {
+				return err
+			}
+			if err := equal("original update outcome", total, 2); err != nil {
+				return err
+			}
+			before, err := inspectRun(ctx, id, updated)
+			if err != nil {
+				return err
+			}
 			row, err := swap(impl, run)
 			if err != nil {
 				return err
 			}
 			if err := reread(ctx, env.Namespace, id, run, impl, row, result); err != nil {
 				return err
+			}
+			if err := retryCompletedUpdate(ctx, env, updated, updateID); err != nil {
+				return fmt.Errorf("%s History takeover: %w", impl, err)
+			}
+			after, err := inspectRun(ctx, id, updated)
+			if err != nil {
+				return err
+			}
+			if before.shard != after.shard || after.epoch <= before.epoch || before.next != after.next {
+				return fmt.Errorf("%s update takeover: range %d -> %d, next event %d -> %d", impl, before.epoch, after.epoch, before.next, after.next)
+			}
+			if err := env.Client.SignalWorkflow(ctx, updated.GetID(), updated.GetRunID(), finishSignal, nil); err != nil {
+				return err
+			}
+			if err := wantResult(ctx, updated, 2); err != nil {
+				return err
+			}
+			for _, kind := range []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED} {
+				if err := env.wantEvents(ctx, updated, kind, 1); err != nil {
+					return err
+				}
 			}
 		}
 		// Go owns the shard now. Each pass starts a run without a worker,
