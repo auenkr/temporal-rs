@@ -386,6 +386,35 @@ func (r *gapRelay) forward(_ any, down grpc.ServerStream) error {
 				}
 				batch.ReplicationTasks, pending = pending, nil
 			}
+		} else if batch != nil && os.Getenv("RESET_REPLAY") == "true" {
+			for _, task := range batch.ReplicationTasks {
+				a := task.GetHistoryTaskAttributes()
+				if a.GetBaseExecutionInfo() == nil {
+					continue
+				}
+				if strings.HasPrefix(a.WorkflowId, "reset-closed-") {
+					blob := a.Events
+					if blob == nil && len(a.EventsBatches) == 1 {
+						blob = a.EventsBatches[0]
+					}
+					var h historypb.History
+					if proto.Unmarshal(blob.GetData(), &h) != nil || len(h.Events) != 1 || h.Events[0].EventId != 7 || h.Events[0].Version != 2 || h.Events[0].GetWorkflowExecutionTerminatedEventAttributes() == nil {
+						return fmt.Errorf("unexpected reset termination %v", a)
+					}
+					r.early.CompareAndSwap(nil, proto.Clone(task).(*replicationspb.ReplicationTask))
+				}
+				if strings.HasPrefix(a.WorkflowId, "reset-running-") {
+					early := r.early.Load()
+					if early == nil || early.SourceTaskId >= task.SourceTaskId || strings.Join(md.Get("temporal-server-shard-id"), "") != "1" {
+						return fmt.Errorf("missing earlier shard 1 reset termination")
+					}
+					// Preserve real task IDs and watermarks on every retry.
+					batch.ReplicationTasks = append([]*replicationspb.ReplicationTask{proto.Clone(early).(*replicationspb.ReplicationTask)}, batch.ReplicationTasks...)
+					fmt.Printf("replay reset termination run=%s id=%d before=%d exclusive=%d\n", early.GetHistoryTaskAttributes().RunId, early.SourceTaskId, task.SourceTaskId, batch.ExclusiveHighWatermark)
+					r.replayed.Store(true)
+					break
+				}
+			}
 		} else if batch != nil {
 			if os.Getenv("GAP_ORDER") == "restart" {
 				for _, task := range batch.ReplicationTasks {
