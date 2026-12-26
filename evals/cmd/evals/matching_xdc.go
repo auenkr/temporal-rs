@@ -184,6 +184,13 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 		return err
 	}
 	rf3 := os.Getenv("MATCHING_RF3") == "true"
+	if os.Getenv("MATCHING_DEST_QUORUM") == "true" {
+		green, err := destinationQuorum(ctx, a, b, blue)
+		if err != nil {
+			return err
+		}
+		return promoteQueue(ctx, a, b, name, green, false)
+	}
 	if rf3 {
 		if err := changeQueueRing(ctx, "loss"); err != nil {
 			return err
@@ -266,6 +273,11 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 		return err
 	}
 	fmt.Println("standby propagation recovered on all six loaded partitions and disk")
+	return promoteQueue(ctx, a, b, name, green, rf3)
+}
+
+func promoteQueue(ctx context.Context, a, b queueReplica, name string, green *p.TaskQueueUserData, restoreReplica bool) error {
+	active, standby := a.restoreCluster, b.restoreCluster
 	if _, err := active.workflow.UpdateNamespace(ctx, &wf.UpdateNamespaceRequest{Namespace: name, ReplicationConfig: &replication.NamespaceReplicationConfig{ActiveClusterName: standby.name}}); err != nil {
 		return err
 	}
@@ -281,7 +293,7 @@ func matchingXDC(ctx context.Context, active, standby *restoreCluster, name stri
 	if err := b.dispatchGreen(ctx, name); err != nil {
 		return err
 	}
-	if !rf3 {
+	if !restoreReplica {
 		return nil
 	}
 	if err := changeQueueRing(ctx, "recovery"); err != nil {

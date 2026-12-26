@@ -62,6 +62,10 @@ on:
         description: Limit global restore to delayed predecessor and stream gap comparisons
         type: boolean
         default: false
+      matching_quorum:
+        description: Pause two destination replicas during publication (requires global_restore and matching_rf3)
+        type: boolean
+        default: false
       matching_rf3:
         description: Lose and restore one of three Cassandra replicas (requires global_restore)
         type: boolean
@@ -248,6 +252,7 @@ jobs:
         env:
           CASSANDRA: ${{ job.services.cassandra.id }}
           SEED: 172.29.48.11
+          DEST_QUORUM: ${{ inputs.matching_quorum }}
           RPC_QUORUM: ${{ inputs.matching_rf3 }}
         run: |
           rf=1
@@ -257,6 +262,20 @@ jobs:
             rf=3
           fi
           for cluster in active standby; do
+            if [[ "$DEST_QUORUM" == true && "$cluster" == active ]]; then
+              CASSANDRA=m2-source
+              rf=1
+              docker run -d --name m2-source --network m1-ring --ip 172.29.48.14 \
+                -e CASSANDRA_CLUSTER_NAME=source -e CASSANDRA_SEEDS=172.29.48.14 \
+                -e MAX_HEAP_SIZE=768M -e HEAP_NEWSIZE=128M cassandra:4.1
+              for _ in {1..40}; do
+                if docker exec m2-source cqlsh -e 'describe cluster'; then break; fi
+                sleep 2
+              done
+            elif [[ "$DEST_QUORUM" == true ]]; then
+              CASSANDRA=m1-db1
+              rf=3
+            fi
             db="global_$cluster"
             docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE $db WITH replication = {'class':'SimpleStrategy','replication_factor':$rf};"
             docker exec -i "$CASSANDRA" cqlsh -k "$db" < go/schema/cassandra/temporal/schema.cql
@@ -320,6 +339,7 @@ jobs:
           DYNAMIC_CONFIG: config/global-restore.yaml
           RESTORE_RUST_PEERS: ${{ matrix.peers }}
           MATCHING_XDC_CASSANDRA: ${{ inputs.matching_cassandra || inputs.matching_rf3 }}
+          MATCHING_DEST_QUORUM: ${{ inputs.matching_quorum }}
           MATCHING_RF3: ${{ inputs.matching_rf3 }}
           DIVERGENT_RESET: ${{ inputs.divergent_reset || inputs.reset_cut || inputs.reset_atomic }}
           RESET_CUT: ${{ inputs.reset_cut || inputs.reset_atomic }}

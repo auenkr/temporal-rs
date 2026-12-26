@@ -24,7 +24,10 @@ type queueCassandra struct {
 	consistency gocql.Consistency
 }
 
-func queueCassandraSeed() string {
+func queueCassandraSeed(name string) string {
+	if os.Getenv("MATCHING_DEST_QUORUM") == "true" && name == "active" {
+		return "172.29.48.14"
+	}
 	if os.Getenv("MATCHING_RF3") == "true" {
 		return "172.29.48.11"
 	}
@@ -32,7 +35,7 @@ func queueCassandraSeed() string {
 }
 
 func openQueueCassandra(name string) (*queueCassandra, error) {
-	config := gocql.NewCluster(queueCassandraSeed())
+	config := gocql.NewCluster(queueCassandraSeed(name))
 	config.Keyspace = "global_" + name
 	config.NumConns = 1
 	config.Consistency = gocql.LocalQuorum
@@ -41,13 +44,17 @@ func openQueueCassandra(name string) (*queueCassandra, error) {
 		return nil, err
 	}
 	if os.Getenv("MATCHING_RF3") == "true" {
+		rf := "3"
+		if os.Getenv("MATCHING_DEST_QUORUM") == "true" && name == "active" {
+			rf = "1"
+		}
 		var replication map[string]string
 		err := session.Query(`SELECT replication FROM system_schema.keyspaces WHERE keyspace_name=?`, config.Keyspace).Consistency(gocql.One).Scan(&replication)
-		if err != nil || replication["replication_factor"] != "3" {
+		if err != nil || replication["replication_factor"] != rf {
 			session.Close()
-			return nil, fmt.Errorf("%s expected RF3, got %v: %v", config.Keyspace, replication, err)
+			return nil, fmt.Errorf("%s expected RF%s, got %v: %v", config.Keyspace, rf, replication, err)
 		}
-		fmt.Printf("%s Cassandra RF3 verified\n", config.Keyspace)
+		fmt.Printf("%s Cassandra RF%s verified\n", config.Keyspace, rf)
 	}
 	return &queueCassandra{session: session, lastID: -1, consistency: gocql.LocalQuorum}, nil
 }
