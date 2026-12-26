@@ -66,7 +66,10 @@ def report(results):
         assert run['status'] == 'passed' and run['commit'] == os.environ['GITHUB_SHA']
         assert len({s['pid'] for s in run['services'].values()}) == 4
         names = {s['name'] for s in run['scenarios'] if s['status'] == 'passed'}
-        assert len(names) == len(run['scenarios']) == 22
+        if os.environ.get('EVALS_SCENARIO') == 'matching_replication':
+            assert names == {'matching_replication'} and len(run['scenarios']) == 1
+        else:
+            assert len(names) == len(run['scenarios']) == 22
         windows.append(names)
         calls = collections.defaultdict(collections.Counter)
         for line in (output / label / 'calls.tsv').read_text().splitlines():
@@ -101,6 +104,15 @@ def report(results):
     print(summary)
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
         f.write(summary)
+    if windows[0] == {'matching_replication'}:
+        for method in ('UpdateWorkerBuildIdCompatibility GetWorkerBuildIdCompatibility GetTaskQueueUserData '
+                       'UpdateWorkerVersioningRules GetWorkerVersioningRules SyncDeploymentUserData '
+                       'ApplyTaskQueueUserDataReplicationEvent GetBuildIdTaskQueueMapping UpdateTaskQueueUserData '
+                       'ReplicateTaskQueueUserData CheckTaskQueueUserDataPropagation CheckTaskQueueVersionMembership').split():
+            assert ('matching_replication', 'evals', 'OK') in go[method].keys() & rust[method].keys(), method
+        for method, code in [('UpdateTaskQueueUserData', 'InvalidArgument'), ('UpdateWorkerVersioningRules', 'FailedPrecondition')]:
+            assert ('matching_replication', 'evals', code) in go[method].keys() & rust[method].keys(), method
+        return
     for task, window in [('Workflow', 'workflow_complete'), ('Activity', 'transfer_dispatch')]:
         for method, role in [(f'Add{task}Task', 'history'), (f'Poll{task}TaskQueue', 'frontend')]:
             assert (window, role, 'OK') in go[method].keys() & rust[method].keys(), method
