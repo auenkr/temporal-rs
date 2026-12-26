@@ -191,6 +191,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	if application {
 		selected = scenarios.ApplicationSubset()
 	}
+	if os.Getenv("EVALS_SCENARIO") == "matching_replication" {
+		selected = []scenarios.Scenario{scenarios.MatchingReplication(impl["matching"])}
+	}
 	if os.Getenv("EVALS_SCENARIO") == "matching_query" {
 		selected = []scenarios.Scenario{scenarios.MatchingQuery}
 	}
@@ -396,7 +399,7 @@ func serverEnvironment() ([]string, error) {
 	if os.Getenv("EVALS_SCENARIO") == "build_forward" {
 		dynamicConfig, err = filepath.Abs("config/build-forward.yaml")
 	}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus == "build_handoff" || focus == "build_crash" || focus == "build_ack" || focus == "build_redirect" || focus == "matching_replication" {
 		dynamicConfig, err = filepath.Abs("config/build-handoff.yaml")
 	}
 	if os.Getenv("EVALS_SCENARIO") == "nexus_delivery" {

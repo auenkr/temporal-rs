@@ -246,16 +246,17 @@ fn revive_build_id(
         return;
     };
     let build_ids = &mut data.version_sets[set].build_ids;
-    let mut revive = |build_id: &mut BuildId| {
-        *build_id = revived(build_id);
-        *clock = hlc::max_optional(clock.as_ref(), build_id.state_update_timestamp.as_ref());
-    };
-    revive(&mut build_ids[index]);
+    let used = &mut build_ids[index];
+    *used = revived(used);
+    *clock = hlc::max_optional(clock.as_ref(), used.state_update_timestamp.as_ref());
     // If the default was deleted too, the set would now get a wrong one.
     if let Some(default) = build_ids.last_mut()
         && default.state == State::Deleted as i32
     {
-        revive(default);
+        // Go advances the queue clock with the original default tombstone.
+        // Its replacement gets a newer build clock only, unless itself in use.
+        *clock = hlc::max_optional(clock.as_ref(), default.state_update_timestamp.as_ref());
+        *default = revived(default);
     }
 }
 
@@ -370,6 +371,20 @@ mod tests {
         let merged = merge(&current, &incoming, &[], true, revive_at(30)).data;
         assert!(merged.versioning_data.unwrap().version_sets.is_empty());
         assert_eq!(merged.clock, clock(20));
+    }
+
+    #[test]
+    fn derived_default_revival_keeps_the_tombstone_clock_on_the_queue() {
+        let used = build_id("used", State::Deleted, 10);
+        let mut default = build_id("default", State::Deleted, 20);
+        default.became_default_timestamp = clock(2);
+        let incoming = data(clock(20), vec![used, default]);
+        let merged = merge(&Default::default(), &incoming, &["used".into()], true, |b| {
+            build_id(&b.id, State::Active, if b.id == "used" { 11 } else { 21 })
+        });
+        assert_eq!(merged.data.clock, clock(20));
+        let sets = merged.data.versioning_data.unwrap().version_sets;
+        assert_eq!(sets[0].build_ids[1].state_update_timestamp, clock(21));
     }
 
     #[test]
