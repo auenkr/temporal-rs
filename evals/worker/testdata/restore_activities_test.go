@@ -1,180 +1,332 @@
 package main
 
 import (
- "bytes"
- "context"
- "errors"
- "fmt"
- "net"
- "os"
- "os/exec"
- "strings"
- "sync"
- "testing"
- "time"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 
- commonpb "go.temporal.io/api/common/v1"
- enumspb "go.temporal.io/api/enums/v1"
- historypb "go.temporal.io/api/history/v1"
- namespacepb "go.temporal.io/api/namespace/v1"
- replicationpb "go.temporal.io/api/replication/v1"
- "go.temporal.io/api/serviceerror"
- workflowpb "go.temporal.io/api/workflow/v1"
- "go.temporal.io/api/workflowservice/v1"
- "go.temporal.io/sdk/activity"
- "go.temporal.io/sdk/client"
- "go.temporal.io/sdk/temporal"
- "go.temporal.io/sdk/worker"
- "go.temporal.io/sdk/workflow"
- "go.temporal.io/server/api/adminservice/v1"
- persistencespb "go.temporal.io/server/api/persistence/v1"
- "go.temporal.io/server/chasm"
- serverclient "go.temporal.io/server/client"
- "go.temporal.io/server/common/dynamicconfig"
- "go.temporal.io/server/common/log"
- "go.temporal.io/server/common/metrics"
- "go.temporal.io/server/common/namespace"
- "go.temporal.io/server/common/persistence/visibility/manager"
- "go.temporal.io/server/common/sdk"
- "go.temporal.io/server/common/searchattribute/sadefs"
- restore "go.temporal.io/server/service/worker/restorenamespace"
- "google.golang.org/grpc"
- "google.golang.org/protobuf/proto"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	namespacepb "go.temporal.io/api/namespace/v1"
+	replicationpb "go.temporal.io/api/replication/v1"
+	"go.temporal.io/api/serviceerror"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	serverclient "go.temporal.io/server/client"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/persistence/visibility/manager"
+	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/searchattribute/sadefs"
+	restore "go.temporal.io/server/service/worker/restorenamespace"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 // These loopback services cannot read or change a real namespace. Go's
 // activities use the corresponding in-process interfaces over the same data.
 type restoreFixture struct {
- workflowservice.UnimplementedWorkflowServiceServer
- mu sync.Mutex
- scenario string
- calls []string
- attempts int
+	workflowservice.UnimplementedWorkflowServiceServer
+	mu       sync.Mutex
+	scenario string
+	calls    []string
+	attempts int
 }
 
 const restoreID = "fixture-job"
 const restoreNS = "fixture-id"
 
 func (f *restoreFixture) record(s string) {
- f.mu.Lock()
- defer f.mu.Unlock()
- f.calls = append(f.calls,s)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, s)
 }
 
 func (f *restoreFixture) detail() *persistencespb.NamespaceDetail {
- id,active := restoreID,"active"
- if f.scenario=="superseded" {id="new-job"}
- if f.scenario=="failover" {active="standby"}
- return &persistencespb.NamespaceDetail{
- Info:&persistencespb.NamespaceInfo{Id:restoreNS,Name:"fixture",State:enumspb.NAMESPACE_STATE_REGISTERED,RestoreInfo:&persistencespb.NamespaceRestoreInfo{RestoreId:id,HostCluster:"active",State:enumspb.NAMESPACE_RESTORE_STATE_RUNNING}},
- Config:&persistencespb.NamespaceConfig{},ConfigVersion:47,FailoverVersion:1,
- ReplicationConfig:&persistencespb.NamespaceReplicationConfig{ActiveClusterName:active,Clusters:[]string{"standby","active"}},
- }
+	id, active := restoreID, "active"
+	if f.scenario == "superseded" {
+		id = "new-job"
+	}
+	if f.scenario == "failover" {
+		active = "standby"
+	}
+	return &persistencespb.NamespaceDetail{
+		Info:   &persistencespb.NamespaceInfo{Id: restoreNS, Name: "fixture", State: enumspb.NAMESPACE_STATE_REGISTERED, RestoreInfo: &persistencespb.NamespaceRestoreInfo{RestoreId: id, HostCluster: "active", State: enumspb.NAMESPACE_RESTORE_STATE_RUNNING}},
+		Config: &persistencespb.NamespaceConfig{}, ConfigVersion: 47, FailoverVersion: 1,
+		ReplicationConfig: &persistencespb.NamespaceReplicationConfig{ActiveClusterName: active, Clusters: []string{"standby", "active"}},
+	}
 }
 
-func (f *restoreFixture) CountWorkflowExecutions(_ context.Context,r *workflowservice.CountWorkflowExecutionsRequest)(*workflowservice.CountWorkflowExecutionsResponse,error){
- if r.Namespace!="fixture" || r.Query!=sadefs.QueryWithAnyNamespaceDivision(""){return nil,fmt.Errorf("unexpected count %v",r)}
- f.record("count")
- return &workflowservice.CountWorkflowExecutionsResponse{Count:4},nil
+func (f *restoreFixture) CountWorkflowExecutions(_ context.Context, r *workflowservice.CountWorkflowExecutionsRequest) (*workflowservice.CountWorkflowExecutionsResponse, error) {
+	if r.Namespace != "fixture" || r.Query != sadefs.QueryWithAnyNamespaceDivision("") {
+		return nil, fmt.Errorf("unexpected count %v", r)
+	}
+	f.record("count")
+	return &workflowservice.CountWorkflowExecutionsResponse{Count: 4}, nil
 }
-func (f *restoreFixture) ListWorkflowExecutions(_ context.Context,r *workflowservice.ListWorkflowExecutionsRequest)(*workflowservice.ListWorkflowExecutionsResponse,error){
- if r.Namespace!="fixture" || r.Query!=sadefs.QueryWithAnyNamespaceDivision("") || r.PageSize!=1000{return nil,fmt.Errorf("unexpected list %v",r)}
- page:=&workflowservice.ListWorkflowExecutionsResponse{}
- names:=[]string{"transient","gone"}
- switch {
- case len(r.NextPageToken)==0: f.record("first");page.NextPageToken=[]byte{0,255,3}
- case bytes.Equal(r.NextPageToken,[]byte{0,255,3}): f.record("second");names=[]string{"corrupt","division"}
- default:return nil,fmt.Errorf("bad token %x",r.NextPageToken)
- }
- for _,name:=range names {
- info:=&workflowpb.WorkflowExecutionInfo{Execution:&commonpb.WorkflowExecution{WorkflowId:name,RunId:name+"-run"}}
- if name=="division" {p,err:=sdk.PreferProtoDataConverter.ToPayload("123");if err!=nil{return nil,err};info.SearchAttributes=&commonpb.SearchAttributes{IndexedFields:map[string]*commonpb.Payload{sadefs.TemporalNamespaceDivision:p}}}
- page.Executions=append(page.Executions,info)
- }
- return page,nil
+func (f *restoreFixture) ListWorkflowExecutions(_ context.Context, r *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+	if r.Namespace != "fixture" || r.Query != sadefs.QueryWithAnyNamespaceDivision("") || r.PageSize != 1000 {
+		return nil, fmt.Errorf("unexpected list %v", r)
+	}
+	page := &workflowservice.ListWorkflowExecutionsResponse{}
+	names := []string{"transient", "gone"}
+	switch {
+	case len(r.NextPageToken) == 0:
+		f.record("first")
+		page.NextPageToken = []byte{0, 255, 3}
+	case bytes.Equal(r.NextPageToken, []byte{0, 255, 3}):
+		f.record("second")
+		names = []string{"corrupt", "division"}
+	default:
+		return nil, fmt.Errorf("bad token %x", r.NextPageToken)
+	}
+	for _, name := range names {
+		info := &workflowpb.WorkflowExecutionInfo{Execution: &commonpb.WorkflowExecution{WorkflowId: name, RunId: name + "-run"}}
+		if name == "division" {
+			p, err := sdk.PreferProtoDataConverter.ToPayload("123")
+			if err != nil {
+				return nil, err
+			}
+			info.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{sadefs.TemporalNamespaceDivision: p}}
+		}
+		page.Executions = append(page.Executions, info)
+	}
+	return page, nil
 }
 
-type restorePeer struct { adminservice.UnimplementedAdminServiceServer; f *restoreFixture; cluster string }
-func (p *restorePeer) GetNamespace(_ context.Context, r *adminservice.GetNamespaceRequest)(*adminservice.GetNamespaceResponse,error){
- if r.GetId()!=restoreNS {return nil,fmt.Errorf("bad id %s",r.GetId())}
- d:=p.f.detail()
- return &adminservice.GetNamespaceResponse{Info:&namespacepb.NamespaceInfo{Id:restoreNS,Name:"fixture",State:d.Info.State},ConfigVersion:d.ConfigVersion,RestoreInfo:d.Info.RestoreInfo,ReplicationConfig:&replicationpb.NamespaceReplicationConfig{ActiveClusterName:d.ReplicationConfig.ActiveClusterName,Clusters:[]*replicationpb.ClusterReplicationConfig{{ClusterName:"standby"},{ClusterName:"active"}}}},nil
+type restorePeer struct {
+	adminservice.UnimplementedAdminServiceServer
+	f       *restoreFixture
+	cluster string
+}
+
+func (p *restorePeer) GetNamespace(_ context.Context, r *adminservice.GetNamespaceRequest) (*adminservice.GetNamespaceResponse, error) {
+	if r.GetId() != restoreNS {
+		return nil, fmt.Errorf("bad id %s", r.GetId())
+	}
+	d := p.f.detail()
+	return &adminservice.GetNamespaceResponse{Info: &namespacepb.NamespaceInfo{Id: restoreNS, Name: "fixture", State: d.Info.State}, ConfigVersion: d.ConfigVersion, RestoreInfo: d.Info.RestoreInfo, ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: d.ReplicationConfig.ActiveClusterName, Clusters: []*replicationpb.ClusterReplicationConfig{{ClusterName: "standby"}, {ClusterName: "active"}}}}, nil
 }
 func (p *restorePeer) refresh(r *adminservice.RefreshWorkflowTasksRequest) error {
- id:=r.GetExecution().GetWorkflowId()
- archetype:=chasm.WorkflowArchetypeID
- if id=="division" {archetype=123}
- if r.NamespaceId!=restoreNS || r.MinNamespaceConfigVersion!=47 || r.ArchetypeId!=archetype || r.Execution.GetRunId()!=id+"-run" {p.f.record("invalid");return serviceerror.NewInvalidArgument("bad refresh")}
- p.f.record(p.cluster+"/"+id)
- switch id {
- case "transient": if p.cluster=="active" {p.f.mu.Lock();p.f.attempts++;n:=p.f.attempts;p.f.mu.Unlock();if n==1{return serviceerror.NewUnavailable("retry")}}
- case "gone":return serviceerror.NewNotFound("removed")
- case "corrupt":if p.cluster=="active" {return serviceerror.NewDataLoss("corrupt")};return serviceerror.NewInvalidArgument("bad")
- }
- return nil
+	id := r.GetExecution().GetWorkflowId()
+	archetype := chasm.WorkflowArchetypeID
+	if id == "division" {
+		archetype = 123
+	}
+	if r.NamespaceId != restoreNS || r.MinNamespaceConfigVersion != 47 || r.ArchetypeId != archetype || r.Execution.GetRunId() != id+"-run" {
+		p.f.record("invalid")
+		return serviceerror.NewInvalidArgument("bad refresh")
+	}
+	p.f.record(p.cluster + "/" + id)
+	switch id {
+	case "transient":
+		if p.cluster == "active" {
+			p.f.mu.Lock()
+			p.f.attempts++
+			n := p.f.attempts
+			p.f.mu.Unlock()
+			if n == 1 {
+				return serviceerror.NewUnavailable("retry")
+			}
+		}
+	case "gone":
+		return serviceerror.NewNotFound("removed")
+	case "corrupt":
+		if p.cluster == "active" {
+			return serviceerror.NewDataLoss("corrupt")
+		}
+		return serviceerror.NewInvalidArgument("bad")
+	}
+	return nil
 }
-func (p *restorePeer) RefreshWorkflowTasks(_ context.Context,r *adminservice.RefreshWorkflowTasksRequest)(*adminservice.RefreshWorkflowTasksResponse,error){
- if err:=p.refresh(r);err!=nil{return nil,serviceerror.ToStatus(err).Err()};return &adminservice.RefreshWorkflowTasksResponse{},nil
+func (p *restorePeer) RefreshWorkflowTasks(_ context.Context, r *adminservice.RefreshWorkflowTasksRequest) (*adminservice.RefreshWorkflowTasksResponse, error) {
+	if err := p.refresh(r); err != nil {
+		return nil, serviceerror.ToStatus(err).Err()
+	}
+	return &adminservice.RefreshWorkflowTasksResponse{}, nil
 }
-func (p *restorePeer) CloseNamespaceRestore(_ context.Context,r *adminservice.CloseNamespaceRestoreRequest)(*adminservice.CloseNamespaceRestoreResponse,error){
- if r.NamespaceId!=restoreNS || r.RestoreId!=restoreID {return nil,fmt.Errorf("bad close %v",r)}
- p.f.record(p.cluster+"/"+r.State.String());return &adminservice.CloseNamespaceRestoreResponse{},nil
+func (p *restorePeer) CloseNamespaceRestore(_ context.Context, r *adminservice.CloseNamespaceRestoreRequest) (*adminservice.CloseNamespaceRestoreResponse, error) {
+	if r.NamespaceId != restoreNS || r.RestoreId != restoreID {
+		return nil, fmt.Errorf("bad close %v", r)
+	}
+	p.f.record(p.cluster + "/" + r.State.String())
+	return &adminservice.CloseNamespaceRestoreResponse{}, nil
 }
 
-type restoreRegistry struct {namespace.Registry; f *restoreFixture}
-func (r restoreRegistry) GetNamespaceByID(id namespace.ID)(*namespace.Namespace,error){
- if string(id)!=restoreNS{return nil,fmt.Errorf("bad id %s",id)}
- d:=r.f.detail();return namespace.FromPersistentState(d,namespace.NewDefaultReplicationResolverFactory()(d),namespace.WithGlobalFlag(true))
+type restoreRegistry struct {
+	namespace.Registry
+	f *restoreFixture
 }
-type restoreVisibility struct {manager.VisibilityManager; f *restoreFixture}
-func (v restoreVisibility) CountWorkflowExecutions(ctx context.Context,r *manager.CountWorkflowExecutionsRequest)(*manager.CountWorkflowExecutionsResponse,error){
- out,err:=v.f.CountWorkflowExecutions(ctx,&workflowservice.CountWorkflowExecutionsRequest{Namespace:string(r.Namespace),Query:r.Query});if err!=nil{return nil,err};return &manager.CountWorkflowExecutionsResponse{Count:out.Count},nil
-}
-func (v restoreVisibility) ListWorkflowExecutions(ctx context.Context,r *manager.ListWorkflowExecutionsRequestV2)(*manager.ListWorkflowExecutionsResponse,error){
- out,err:=v.f.ListWorkflowExecutions(ctx,&workflowservice.ListWorkflowExecutionsRequest{Namespace:string(r.Namespace),Query:r.Query,PageSize:int32(r.PageSize),NextPageToken:r.NextPageToken});if err!=nil{return nil,err};return &manager.ListWorkflowExecutionsResponse{Executions:out.Executions,NextPageToken:out.NextPageToken},nil
-}
-type restoreBean struct {serverclient.Bean; f *restoreFixture}
-func (b restoreBean) GetRemoteAdminClient(cluster string)(adminservice.AdminServiceClient,error){return restoreAdmin{peer:&restorePeer{f:b.f,cluster:cluster}},nil}
-type restoreAdmin struct {adminservice.AdminServiceClient;peer *restorePeer}
-func (a restoreAdmin) RefreshWorkflowTasks(_ context.Context,r *adminservice.RefreshWorkflowTasksRequest,_ ...grpc.CallOption)(*adminservice.RefreshWorkflowTasksResponse,error){return &adminservice.RefreshWorkflowTasksResponse{},a.peer.refresh(r)}
-func (a restoreAdmin) CloseNamespaceRestore(ctx context.Context,r *adminservice.CloseNamespaceRestoreRequest,_ ...grpc.CallOption)(*adminservice.CloseNamespaceRestoreResponse,error){return a.peer.CloseNamespaceRestore(ctx,r)}
 
-func verifyRestoreActivities(t *testing.T,ctx context.Context,cli client.Client,command func(...string)*exec.Cmd){
- if os.Getenv("GITHUB_ACTIONS")!="true" {t.Fatal("requires disposable Actions server")}
- for _,scenario:=range []string{"success","superseded","failover"}{
- for _,rust:=range []bool{false,true}{
- queue:=fmt.Sprintf("restore-fixture-%s-rust-activities-%t",scenario,rust)
- t.Run(queue,func(t *testing.T){
- ctx,cancel:=context.WithTimeout(ctx,45*time.Second);defer cancel()
- f:=&restoreFixture{scenario:scenario}
- mode:="--restore-only";if rust{mode="--restore-activities"}
- cmd:=command(mode);cmd.Env=append(cmd.Env,"TASK_QUEUE="+queue);cmd.Stdout,cmd.Stderr=os.Stdout,os.Stderr
- for _,name:=range []string{"active","standby"}{
- l,err:=net.Listen("tcp4","127.0.0.1:0");if err!=nil{t.Fatal(err)}
- s:=grpc.NewServer();defer s.Stop();adminservice.RegisterAdminServiceServer(s,&restorePeer{f:f,cluster:name});workflowservice.RegisterWorkflowServiceServer(s,f)
- go func(){_ = s.Serve(l)}();cmd.Env=append(cmd.Env,fmt.Sprintf("RESTORE_%s=%d",name,l.Addr().(*net.TCPAddr).Port))
- }
- w:=worker.New(cli,queue,worker.Options{Identity:"go-restore",LocalActivityWorkerOnly:rust,DisableWorkflowWorker:!rust})
- if rust {w.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow,workflow.RegisterOptions{Name:restore.WorkflowName})}else{
- a:=restore.NewActivities(restoreVisibility{f:f},restoreRegistry{f:f},restoreBean{f:f},"active",dynamicconfig.GetIntPropertyFnFilteredByNamespace(100),dynamicconfig.GetIntPropertyFn(1),metrics.NoopMetricsHandler,log.NewNoopLogger(),log.NewNoopLogger())
- w.RegisterActivityWithOptions(a.RefreshExecutions,activity.RegisterOptions{Name:restore.RefreshExecutionsActivityName});w.RegisterActivityWithOptions(a.CompleteRestore,activity.RegisterOptions{Name:restore.CompleteRestoreActivityName})
- }
- if err:=w.Start();err!=nil{t.Fatal(err)};defer w.Stop()
- if err:=cmd.Start();err!=nil{t.Fatal(err)};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
- run,err:=cli.ExecuteWorkflow(ctx,client.StartWorkflowOptions{ID:queue,TaskQueue:queue},restore.WorkflowName,restore.RestoreJobInput{NamespaceID:restoreNS,RestoreID:restoreID,RestoreVersion:47});if err!=nil{t.Fatal(err)}
- var stats restore.RefreshStats;err=run.Get(ctx,&stats)
- want:="count first active/transient active/transient standby/transient active/gone standby/gone second active/corrupt standby/corrupt active/division standby/division active/"+enumspb.NAMESPACE_RESTORE_STATE_COMPLETED.String()
- if scenario=="success" {if err!=nil || stats.TotalEstimate!=4 || stats.ProcessedCount!=4 || stats.SkippedCount!=1 || stats.RefreshStartTime.IsZero(){t.Fatalf("stats %+v err %v",stats,err)}}else{
- var app *temporal.ApplicationError;if !errors.As(err,&app)||app.Type()!="NamespaceRestoreStopped"||!app.NonRetryable(){t.Fatalf("stop: %v",err)}
- want="";if scenario=="failover"{want="standby/"+enumspb.NAMESPACE_RESTORE_STATE_FAILED.String()}
- }
- f.mu.Lock();got:=strings.Join(f.calls," ");f.mu.Unlock();if got!=want{t.Fatalf("got %q want %q",got,want)}
- h:=&historypb.History{};it:=cli.GetWorkflowHistory(ctx,queue,run.GetRunID(),false,enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
- for it.HasNext(){e,err:=it.Next();if err!=nil{t.Fatal(err)};if e.GetWorkflowTaskFailedEventAttributes()!=nil{t.Fatal(e)};h.Events=append(h.Events,e)}
- replayer:=worker.NewWorkflowReplayer();replayer.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow,workflow.RegisterOptions{Name:restore.WorkflowName});if err:=replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()),h);err!=nil{t.Fatal(err)}
- data,err:=proto.Marshal(h);if err!=nil{t.Fatal(err)};replay:=command("--replay");replay.Stdin=bytes.NewReader(data);if out,err:=replay.CombinedOutput();err!=nil{t.Fatalf("replay %v %s",err,out)}
- t.Logf("restore calls %s",got)
- })
- }
- }
+func (r restoreRegistry) GetNamespaceByID(id namespace.ID) (*namespace.Namespace, error) {
+	if string(id) != restoreNS {
+		return nil, fmt.Errorf("bad id %s", id)
+	}
+	d := r.f.detail()
+	return namespace.FromPersistentState(d, namespace.NewDefaultReplicationResolverFactory()(d), namespace.WithGlobalFlag(true))
+}
+
+type restoreVisibility struct {
+	manager.VisibilityManager
+	f *restoreFixture
+}
+
+func (v restoreVisibility) CountWorkflowExecutions(ctx context.Context, r *manager.CountWorkflowExecutionsRequest) (*manager.CountWorkflowExecutionsResponse, error) {
+	out, err := v.f.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{Namespace: string(r.Namespace), Query: r.Query})
+	if err != nil {
+		return nil, err
+	}
+	return &manager.CountWorkflowExecutionsResponse{Count: out.Count}, nil
+}
+func (v restoreVisibility) ListWorkflowExecutions(ctx context.Context, r *manager.ListWorkflowExecutionsRequestV2) (*manager.ListWorkflowExecutionsResponse, error) {
+	out, err := v.f.ListWorkflowExecutions(ctx, &workflowservice.ListWorkflowExecutionsRequest{Namespace: string(r.Namespace), Query: r.Query, PageSize: int32(r.PageSize), NextPageToken: r.NextPageToken})
+	if err != nil {
+		return nil, err
+	}
+	return &manager.ListWorkflowExecutionsResponse{Executions: out.Executions, NextPageToken: out.NextPageToken}, nil
+}
+
+type restoreBean struct {
+	serverclient.Bean
+	f *restoreFixture
+}
+
+func (b restoreBean) GetRemoteAdminClient(cluster string) (adminservice.AdminServiceClient, error) {
+	return restoreAdmin{peer: &restorePeer{f: b.f, cluster: cluster}}, nil
+}
+
+type restoreAdmin struct {
+	adminservice.AdminServiceClient
+	peer *restorePeer
+}
+
+func (a restoreAdmin) RefreshWorkflowTasks(_ context.Context, r *adminservice.RefreshWorkflowTasksRequest, _ ...grpc.CallOption) (*adminservice.RefreshWorkflowTasksResponse, error) {
+	return &adminservice.RefreshWorkflowTasksResponse{}, a.peer.refresh(r)
+}
+func (a restoreAdmin) CloseNamespaceRestore(ctx context.Context, r *adminservice.CloseNamespaceRestoreRequest, _ ...grpc.CallOption) (*adminservice.CloseNamespaceRestoreResponse, error) {
+	return a.peer.CloseNamespaceRestore(ctx, r)
+}
+
+func verifyRestoreActivities(t *testing.T, ctx context.Context, cli client.Client, command func(...string) *exec.Cmd) {
+	if os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Fatal("requires disposable Actions server")
+	}
+	for _, scenario := range []string{"success", "superseded", "failover"} {
+		for _, rust := range []bool{false, true} {
+			queue := fmt.Sprintf("restore-fixture-%s-rust-activities-%t", scenario, rust)
+			t.Run(queue, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer cancel()
+				f := &restoreFixture{scenario: scenario}
+				mode := "--restore-only"
+				if rust {
+					mode = "--restore-activities"
+				}
+				cmd := command(mode)
+				cmd.Env = append(cmd.Env, "TASK_QUEUE="+queue)
+				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				for _, name := range []string{"active", "standby"} {
+					l, err := net.Listen("tcp4", "127.0.0.1:0")
+					if err != nil {
+						t.Fatal(err)
+					}
+					s := grpc.NewServer()
+					defer s.Stop()
+					adminservice.RegisterAdminServiceServer(s, &restorePeer{f: f, cluster: name})
+					workflowservice.RegisterWorkflowServiceServer(s, f)
+					go func() { _ = s.Serve(l) }()
+					cmd.Env = append(cmd.Env, fmt.Sprintf("RESTORE_%s=%d", name, l.Addr().(*net.TCPAddr).Port))
+				}
+				w := worker.New(cli, queue, worker.Options{Identity: "go-restore", LocalActivityWorkerOnly: rust, DisableWorkflowWorker: !rust})
+				if rust {
+					w.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restore.WorkflowName})
+				} else {
+					a := restore.NewActivities(restoreVisibility{f: f}, restoreRegistry{f: f}, restoreBean{f: f}, "active", dynamicconfig.GetIntPropertyFnFilteredByNamespace(100), dynamicconfig.GetIntPropertyFn(1), metrics.NoopMetricsHandler, log.NewNoopLogger(), log.NewNoopLogger())
+					w.RegisterActivityWithOptions(a.RefreshExecutions, activity.RegisterOptions{Name: restore.RefreshExecutionsActivityName})
+					w.RegisterActivityWithOptions(a.CompleteRestore, activity.RegisterOptions{Name: restore.CompleteRestoreActivityName})
+				}
+				if err := w.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer w.Stop()
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+				run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: queue, TaskQueue: queue}, restore.WorkflowName, restore.RestoreJobInput{NamespaceID: restoreNS, RestoreID: restoreID, RestoreVersion: 47})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var stats restore.RefreshStats
+				err = run.Get(ctx, &stats)
+				want := "count first active/transient active/transient standby/transient active/gone standby/gone second active/corrupt standby/corrupt active/division standby/division active/" + enumspb.NAMESPACE_RESTORE_STATE_COMPLETED.String()
+				if scenario == "success" {
+					if err != nil || stats.TotalEstimate != 4 || stats.ProcessedCount != 4 || stats.SkippedCount != 1 || stats.RefreshStartTime.IsZero() {
+						t.Fatalf("stats %+v err %v", stats, err)
+					}
+				} else {
+					var app *temporal.ApplicationError
+					if !errors.As(err, &app) || app.Type() != "NamespaceRestoreStopped" || !app.NonRetryable() {
+						t.Fatalf("stop: %v", err)
+					}
+					want = ""
+					if scenario == "failover" {
+						want = "standby/" + enumspb.NAMESPACE_RESTORE_STATE_FAILED.String()
+					}
+				}
+				f.mu.Lock()
+				got := strings.Join(f.calls, " ")
+				f.mu.Unlock()
+				if got != want {
+					t.Fatalf("got %q want %q", got, want)
+				}
+				h := &historypb.History{}
+				it := cli.GetWorkflowHistory(ctx, queue, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+				for it.HasNext() {
+					e, err := it.Next()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if e.GetWorkflowTaskFailedEventAttributes() != nil {
+						t.Fatal(e)
+					}
+					h.Events = append(h.Events, e)
+				}
+				replayer := worker.NewWorkflowReplayer()
+				replayer.RegisterWorkflowWithOptions(restore.RestoreNamespaceWorkflow, workflow.RegisterOptions{Name: restore.WorkflowName})
+				if err := replayer.ReplayWorkflowHistory(log.NewSdkLogger(log.NewNoopLogger()), h); err != nil {
+					t.Fatal(err)
+				}
+				data, err := proto.Marshal(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				replay := command("--replay")
+				replay.Stdin = bytes.NewReader(data)
+				if out, err := replay.CombinedOutput(); err != nil {
+					t.Fatalf("replay %v %s", err, out)
+				}
+				t.Logf("restore calls %s", got)
+			})
+		}
+	}
 }

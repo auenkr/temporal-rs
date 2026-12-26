@@ -196,19 +196,37 @@ async fn main() -> anyhow::Result<()> {
     let connection = Connection::new(Target::Host(address.clone()), Options::default());
     let frontend = worker::Frontend::new(connection.map_err(anyhow::Error::msg)?);
     if env::args().nth(1).as_deref() == Some("--restore-activities") {
-        use temporal_proto::temporal::{api::workflowservice::v1::workflow_service_client::WorkflowServiceClient, server::api::adminservice::v1::admin_service_client::AdminServiceClient};
+        use temporal_proto::temporal::{
+            api::workflowservice::v1::workflow_service_client::WorkflowServiceClient,
+            server::api::adminservice::v1::admin_service_client::AdminServiceClient,
+        };
         use temporal_worker::restore_namespace::activities::{self, Activities};
-        anyhow::ensure!(env::var("GITHUB_ACTIONS")? == "true" && namespace.starts_with("evals-") && env::var("TASK_QUEUE")?.starts_with("restore-fixture-") && address.starts_with("127.0.0.1:"));
+        anyhow::ensure!(
+            env::var("GITHUB_ACTIONS")? == "true"
+                && namespace.starts_with("evals-")
+                && env::var("TASK_QUEUE")?.starts_with("restore-fixture-")
+                && address.starts_with("127.0.0.1:")
+        );
         let mut admins = std::collections::HashMap::new();
         for cluster in ["active", "standby"] {
             let port: std::num::NonZeroU16 = env::var(format!("RESTORE_{cluster}"))?.parse()?;
-            let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))?.connect().await?;
+            let channel = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
+                .connect()
+                .await?;
             admins.insert(cluster.to_owned(), AdminServiceClient::new(channel));
         }
         let port: std::num::NonZeroU16 = env::var("RESTORE_active")?.parse()?;
         let visibility = WorkflowServiceClient::connect(format!("http://127.0.0.1:{port}")).await?;
         let mut restore = Registry::new();
-        activities::register(&mut restore, Arc::new(Activities {current: "active".into(), admins, visibility, requests_per_second: 100u32.try_into()?}));
+        activities::register(
+            &mut restore,
+            Arc::new(Activities {
+                current: "active".into(),
+                admins,
+                visibility,
+                requests_per_second: 100u32.try_into()?,
+            }),
+        );
         return serve(frontend, &namespace, restore).await;
     }
     if env::args().nth(1).as_deref() == Some("--restore-only") {

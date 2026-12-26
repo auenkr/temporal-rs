@@ -96,15 +96,23 @@ impl Activities {
             )));
         }
         if restore.state() != State::Running {
-            return Err(stopped(format!("restore {} is {:?}", job.restore_id, restore.state())));
+            return Err(stopped(format!(
+                "restore {} is {:?}",
+                job.restore_id,
+                restore.state()
+            )));
         }
         let info = ns.info.as_ref().ok_or_else(|| retry("missing namespace"))?;
         if info.id != job.namespace_id || info.name.is_empty() {
             return Err(retry("restore namespace identity mismatch"));
         }
-        let routing = ns.replication_config.as_ref().ok_or_else(|| retry("missing routing"))?;
+        let routing = ns
+            .replication_config
+            .as_ref()
+            .ok_or_else(|| retry("missing routing"))?;
         if routing.active_cluster_name != self.current {
-            self.close(job, &routing.active_cluster_name, State::Failed).await?;
+            self.close(job, &routing.active_cluster_name, State::Failed)
+                .await?;
             return Err(stopped(format!(
                 "cluster {} is no longer active for namespace {}",
                 self.current, info.name
@@ -117,8 +125,8 @@ impl Activities {
     }
 
     async fn refresh(&self, ctx: &ActivityContext, job: &Job) -> Result<Stats, Error> {
-        let mut hb: Checkpoint = value::from_json(value::first(ctx.info.heartbeat_details.as_ref()))
-            .unwrap_or_default();
+        let mut hb: Checkpoint =
+            value::from_json(value::first(ctx.info.heartbeat_details.as_ref())).unwrap_or_default();
         let ns = self.check(job, false).await?;
         let namespace = ns.info.unwrap_or_default().name;
         let mut visibility = self.visibility.clone();
@@ -127,22 +135,41 @@ impl Activities {
                 namespace: namespace.clone(),
                 query: QUERY.into(),
             };
-            hb.stats.total_estimate = visibility.count_workflow_executions(request).await.map_err(retry)?.into_inner().count;
-            hb.stats.refresh_start_time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+            hb.stats.total_estimate = visibility
+                .count_workflow_executions(request)
+                .await
+                .map_err(retry)?
+                .into_inner()
+                .count;
+            hb.stats.refresh_start_time =
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
         }
-        let mut limiter = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(self.requests_per_second.get())).max(Duration::from_nanos(1)));
+        let mut limiter = tokio::time::interval(
+            Duration::from_secs_f64(1.0 / f64::from(self.requests_per_second.get()))
+                .max(Duration::from_nanos(1)),
+        );
         limiter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while !hb.listing_done {
             let request = ListWorkflowExecutionsRequest {
                 namespace: namespace.clone(),
                 page_size: 1000,
                 query: QUERY.into(),
-                next_page_token: STANDARD.decode(hb.page_token.as_deref().unwrap_or_default()).map_err(retry)?.into(),
+                next_page_token: STANDARD
+                    .decode(hb.page_token.as_deref().unwrap_or_default())
+                    .map_err(retry)?
+                    .into(),
             };
-            let page = visibility.list_workflow_executions(request).await.map_err(retry)?.into_inner();
+            let page = visibility
+                .list_workflow_executions(request)
+                .await
+                .map_err(retry)?
+                .into_inner();
             let mut requests = Vec::new();
             for info in page.executions {
-                let division = info.search_attributes.as_ref().and_then(|a| a.indexed_fields.get("TemporalNamespaceDivision"));
+                let division = info
+                    .search_attributes
+                    .as_ref()
+                    .and_then(|a| a.indexed_fields.get("TemporalNamespaceDivision"));
                 requests.push(RefreshWorkflowTasksRequest {
                     namespace_id: job.namespace_id.clone(),
                     execution: Some(info.execution.ok_or_else(|| retry("missing execution"))?),
@@ -153,7 +180,11 @@ impl Activities {
             }
             let mut skipped = 0;
             for request in &requests {
-                let routing = self.check(job, false).await?.replication_config.unwrap_or_default();
+                let routing = self
+                    .check(job, false)
+                    .await?
+                    .replication_config
+                    .unwrap_or_default();
                 let mut clusters = vec![self.current.clone()];
                 for cluster in routing.clusters {
                     if !clusters.contains(&cluster.cluster_name) {
@@ -165,11 +196,16 @@ impl Activities {
                     let mut delay = 1;
                     loop {
                         limiter.tick().await;
-                        let result = self.admin(&cluster)?.refresh_workflow_tasks(request.clone()).await;
+                        let result = self
+                            .admin(&cluster)?
+                            .refresh_workflow_tasks(request.clone())
+                            .await;
                         match result {
                             Ok(_) => break,
                             Err(err) if err.code() == Code::NotFound => break,
-                            Err(err) if matches!(err.code(), Code::DataLoss | Code::InvalidArgument) => {
+                            Err(err)
+                                if matches!(err.code(), Code::DataLoss | Code::InvalidArgument) =>
+                            {
                                 skip = true;
                                 break;
                             }
