@@ -124,6 +124,7 @@ func bootstrapTrust(ctx context.Context, local, remote *restoreCluster, id *admi
 			return err
 		}
 		server := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)))
+		admin.RegisterAdminServiceServer(server, gateway)
 		defer server.Stop()
 		go server.Serve(listener)
 		proxy := &restoreCluster{name: remote.name, address: listener.Addr().String()}
