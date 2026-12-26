@@ -1,8 +1,10 @@
 package scenarios
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,7 +19,9 @@ import (
 	matching "go.temporal.io/server/api/matchingservice/v1"
 	p "go.temporal.io/server/api/persistence/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -36,6 +40,9 @@ func MatchingReplication(owner string) Scenario {
 		defer conn.Close()
 		m := matching.NewMatchingServiceClient(conn)
 		id, q := ns.NamespaceInfo.Id, "replica-"+uuid.NewString()
+		if err := matchingQueueWrites(ctx, e, m, id); err != nil {
+			return fmt.Errorf("queue writes: %w", err)
+		}
 		if err := replicatedRevival(ctx, e, m, id); err != nil {
 			return fmt.Errorf("revival: %w", err)
 		}
@@ -213,4 +220,88 @@ func replicatedRevival(ctx context.Context, e *Env, m matching.MatchingServiceCl
 		return fmt.Errorf("derived revival advanced parent clock: got %v want %v", got.Clock, d.Clock)
 	}
 	return e.Client.TerminateWorkflow(ctx, run.GetID(), run.GetRunID(), "revival verified")
+}
+
+func matchingQueueWrites(ctx context.Context, e *Env, m matching.MatchingServiceClient, id string) error {
+	q := "writes-" + uuid.NewString()
+	build := "build-" + uuid.NewString()
+	add := &wf.UpdateWorkerBuildIdCompatibilityRequest{Namespace: e.Namespace, TaskQueue: q, Operation: &wf.UpdateWorkerBuildIdCompatibilityRequest_AddNewBuildIdInNewDefaultSet{AddNewBuildIdInNewDefaultSet: build}}
+	_, err := m.UpdateWorkerBuildIdCompatibility(ctx, &matching.UpdateWorkerBuildIdCompatibilityRequest{NamespaceId: id, TaskQueue: q, Operation: &matching.UpdateWorkerBuildIdCompatibilityRequest_ApplyPublicRequest_{ApplyPublicRequest: &matching.UpdateWorkerBuildIdCompatibilityRequest_ApplyPublicRequest{Request: add}}})
+	if err != nil {
+		return err
+	}
+	compat, err := m.GetWorkerBuildIdCompatibility(ctx, &matching.GetWorkerBuildIdCompatibilityRequest{NamespaceId: id, Request: &wf.GetWorkerBuildIdCompatibilityRequest{Namespace: e.Namespace, TaskQueue: q}})
+	sets := compat.GetResponse().GetMajorVersionSets()
+	if err != nil || len(sets) != 1 || !slices.Equal(sets[0].GetBuildIds(), []string{build}) {
+		return fmt.Errorf("compatibility %v: %v", sets, err)
+	}
+	mapping, err := m.GetBuildIdTaskQueueMapping(ctx, &matching.GetBuildIdTaskQueueMappingRequest{NamespaceId: id, BuildId: build})
+	if err != nil || !slices.Equal(mapping.GetTaskQueues(), []string{q}) {
+		return fmt.Errorf("mapping %v: %v", mapping, err)
+	}
+
+	// Write through the namespace owner before loading this queue into the root cache.
+	q = "cas-" + uuid.NewString()
+	data := &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 1700000000000, ClusterId: 1}}
+	write := &matching.UpdateTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, UserData: &p.VersionedTaskQueueUserData{Data: data}}
+	if _, err := m.UpdateTaskQueueUserData(ctx, write); err != nil {
+		return err
+	}
+	write.UserData = &p.VersionedTaskQueueUserData{Data: &p.TaskQueueUserData{Clock: &clock.HybridLogicalClock{WallClock: 1700000000001, ClusterId: 1}}}
+	if _, err := m.UpdateTaskQueueUserData(ctx, write); status.Code(err) != codes.InvalidArgument {
+		return fmt.Errorf("stale create: %v", err)
+	}
+	if _, err := m.ReplicateTaskQueueUserData(ctx, &matching.ReplicateTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, UserData: write.UserData.Data}); err != nil {
+		return err
+	}
+	read, err := m.GetTaskQueueUserData(ctx, &matching.GetTaskQueueUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: enums.TASK_QUEUE_TYPE_WORKFLOW})
+	if err != nil || read.GetUserData().GetVersion() != 1 || !proto.Equal(read.GetUserData().GetData(), data) {
+		return fmt.Errorf("stale write or publication changed local data %v: %v", read, err)
+	}
+
+	q = "rules-" + uuid.NewString()
+	get := &matching.GetWorkerVersioningRulesRequest{NamespaceId: id, TaskQueue: q, Command: &matching.GetWorkerVersioningRulesRequest_Request{Request: &wf.GetWorkerVersioningRulesRequest{Namespace: e.Namespace, TaskQueue: q}}}
+	before, err := m.GetWorkerVersioningRules(ctx, get)
+	if err != nil {
+		return err
+	}
+	token := before.GetResponse().GetConflictToken()
+	rule := &tq.BuildIdAssignmentRule{TargetBuildId: build}
+	insert := &wf.UpdateWorkerVersioningRulesRequest{Namespace: e.Namespace, TaskQueue: q, ConflictToken: token, Operation: &wf.UpdateWorkerVersioningRulesRequest_InsertAssignmentRule{InsertAssignmentRule: &wf.UpdateWorkerVersioningRulesRequest_InsertBuildIdAssignmentRule{Rule: rule}}}
+	update := &matching.UpdateWorkerVersioningRulesRequest{NamespaceId: id, TaskQueue: q, Command: &matching.UpdateWorkerVersioningRulesRequest_Request{Request: insert}}
+	changed, err := m.UpdateWorkerVersioningRules(ctx, update)
+	if err != nil || len(changed.GetResponse().GetAssignmentRules()) != 1 || bytes.Equal(token, changed.GetResponse().GetConflictToken()) {
+		return fmt.Errorf("insert %v: %v", changed, err)
+	}
+	if _, err := m.UpdateWorkerVersioningRules(ctx, update); status.Code(err) != codes.FailedPrecondition {
+		return fmt.Errorf("stale token: %v", err)
+	}
+	after, err := m.GetWorkerVersioningRules(ctx, get)
+	rules := after.GetResponse().GetAssignmentRules()
+	if err != nil || !bytes.Equal(changed.Response.ConflictToken, after.GetResponse().GetConflictToken()) || len(rules) != 1 || rules[0].GetRule().GetTargetBuildId() != build || rules[0].GetRule().GetPercentageRamp().GetRampPercentage() != 100 || !proto.Equal(rules[0], changed.Response.GetAssignmentRules()[0]) {
+		return fmt.Errorf("rules after stale update %v: %v", after, err)
+	}
+
+	q = "sync-" + uuid.NewString()
+	const kind = enums.TASK_QUEUE_TYPE_WORKFLOW
+	for _, rev := range []int64{3, 2, 4} {
+		v := &dep.WorkerDeploymentVersionData{RevisionNumber: rev, Status: enums.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT}
+		synced, err := m.SyncDeploymentUserData(ctx, &matching.SyncDeploymentUserDataRequest{NamespaceId: id, TaskQueue: q, TaskQueueTypes: []enums.TaskQueueType{kind}, DeploymentName: "fleet", UpsertVersionsData: map[string]*dep.WorkerDeploymentVersionData{build: v}})
+		if err != nil {
+			return err
+		}
+		if rev != 2 {
+			if synced.Version <= 0 {
+				return fmt.Errorf("missing propagation version %v", synced)
+			}
+			if _, err := m.CheckTaskQueueUserDataPropagation(ctx, &matching.CheckTaskQueueUserDataPropagationRequest{NamespaceId: id, TaskQueue: q, Version: synced.Version}); err != nil {
+				return err
+			}
+		}
+		member, err := m.CheckTaskQueueVersionMembership(ctx, &matching.CheckTaskQueueVersionMembershipRequest{NamespaceId: id, TaskQueue: q, TaskQueueType: kind, Version: &dep.WorkerDeploymentVersion{DeploymentName: "fleet", BuildId: build}})
+		if err != nil || !member.IsMember || !member.ShouldSkipReactivation || member.RevisionNumber != max(3, rev) {
+			return fmt.Errorf("sync revision %d membership %v: %v", rev, member, err)
+		}
+	}
+	return nil
 }
