@@ -43,12 +43,17 @@ func frontendWindow() string {
     return string(b)
 }
 func traceFrontend(cs *clientStream, err error) {
-    if cs.evalPeer.Addr == nil || cs.evalPeer.Addr.String() != "127.0.0.1:7233" { return }
+    if cs.evalPeer.Addr == nil { return }
+    file := "/calls.tsv"
+    if cs.evalPeer.Addr.String() != "127.0.0.1:7233" {
+        if cs.evalWindow != "frontend_quota" || cs.evalPeer.Addr.String() != "127.0.0.1:7333" { return }
+        file = "/peer-calls.tsv"
+    }
     method := cs.callHdr.Method
     if !strings.HasPrefix(method, "/temporal.api.workflowservice.v1.WorkflowService/") &&
        !strings.HasPrefix(method, "/temporal.api.operatorservice.v1.OperatorService/") &&
        !strings.HasPrefix(method, "/temporal.server.api.adminservice.v1.AdminService/") { return }
-    f, e := os.OpenFile(os.Getenv("FRONTEND_TRACE_DIR")+"/calls.tsv", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+    f, e := os.OpenFile(os.Getenv("FRONTEND_TRACE_DIR")+file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
     if e != nil { panic(e) }
     if _, e = f.WriteString(cs.evalWindow+"\t"+method+"\t"+status.Code(err).String()+"\n"); e != nil { panic(e) }
     if e = f.Close(); e != nil { panic(e) }

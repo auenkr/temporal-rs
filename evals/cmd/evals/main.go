@@ -197,7 +197,7 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 		return runRustApplication(ctx, c, namespace, result, iterations)
 	}
 	env := &scenarios.Env{Cluster: c}
-	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_gateway" && focus != "frontend_roles" && focus != "frontend_lifecycle" {
+	if focus := os.Getenv("EVALS_SCENARIO"); focus != "frontend_quota" && focus != "frontend_gateway" && focus != "frontend_roles" && focus != "frontend_lifecycle" {
 		env, err = scenarios.SetupNamespace(ctx, c, namespace)
 		if err != nil {
 			return fmt.Errorf("set up scenarios: %w", err)
@@ -364,6 +364,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_archive" {
 		selected = []scenarios.Scenario{scenarios.FrontendArchive}
+	}
+	if os.Getenv("EVALS_SCENARIO") == "frontend_quota" {
+		selected = []scenarios.Scenario{scenarios.FrontendQuota}
 	}
 	if os.Getenv("EVALS_SCENARIO") == "frontend_throttle" {
 		selected = []scenarios.Scenario{scenarios.FrontendThrottle}
