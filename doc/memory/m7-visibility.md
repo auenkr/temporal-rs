@@ -26,6 +26,9 @@ Follow-up from `385fdee3`: time fields use Go's RFC3339 parsing rules rather
 than chrono's permissive leap seconds and space separator. The controls cover
 invalid dates, missing zones, malformed components, and wrong JSON types for
 RunID and each time field. Not exhaustive for malformed offsets or escapes.
+PostgreSQL control run 51922562656 showed that wrong-type errors preserve the
+input spelling (`.runId`, not `VisibilityPageToken.RunID`), with `time.Time`
+as the target for all three timestamps, including the nullable QueryTime.
 
 `visibility-east` and `visibility-west` map the same physical `Keyword01` to
 different names. The control uses a real Go namespace mapper. Supply the name

@@ -47,28 +47,22 @@ impl<'de> Visitor<'de> for PageTokenVisitor {
             field.make_ascii_lowercase();
             match field.as_str() {
                 "closetime" | "starttime" | "querytime" => {
-                    let value = cursor_time(map.next_value()?).map_err(serde::de::Error::custom)?;
+                    let value = cursor_string(map.next_value()?, &key, "time.Time")
+                        .and_then(|text| text.map(cursor_time).transpose())
+                        .map_err(serde::de::Error::custom)?;
                     match field.as_str() {
                         "closetime" => token.close_time = value.unwrap_or(token.close_time),
                         "starttime" => token.start_time = value.unwrap_or(token.start_time),
                         _ => token.query_time = value,
                     }
                 }
-                "runid" => match map.next_value()? {
-                    Value::Null => {}
-                    Value::String(value) => token.run_id = value,
-                    other => {
-                        let kind = match other {
-                            Value::Array(_) => "array",
-                            Value::Object(_) => "object",
-                            Value::Bool(_) => "bool",
-                            _ => "number",
-                        };
-                        return Err(serde::de::Error::custom(format!(
-                            "json: cannot unmarshal {kind} into Go struct field VisibilityPageToken.RunID of type string"
-                        )));
+                "runid" => {
+                    if let Some(value) = cursor_string(map.next_value()?, &key, "string")
+                        .map_err(serde::de::Error::custom)?
+                    {
+                        token.run_id = value;
                     }
-                },
+                }
                 _ => map.next_value::<IgnoredAny>().map(|_| ())?,
             }
         }
@@ -76,14 +70,23 @@ impl<'de> Visitor<'de> for PageTokenVisitor {
     }
 }
 
-fn cursor_time(value: Value) -> Result<Option<Time>, String> {
-    let text = match value {
+fn cursor_string(value: Value, key: &str, target: &str) -> Result<Option<String>, String> {
+    let kind = match value {
         Value::Null => return Ok(None),
-        Value::String(text) => text,
-        _ => return Err("Time.UnmarshalJSON: input is not a JSON string".into()),
+        Value::String(text) => return Ok(Some(text)),
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
     };
+    Err(format!(
+        "json: cannot unmarshal {kind} into Go struct field .{key} of type {target}"
+    ))
+}
+
+fn cursor_time(text: String) -> Result<Time, String> {
     if let Some(time) = crate::query::datetime(&text) {
-        return Ok(Some(time));
+        return Ok(time);
     }
     let quoted = strconv::quote(&text);
     let layout = "2006-01-02T15:04:05Z07:00";
