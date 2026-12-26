@@ -46,6 +46,7 @@ func FrontendUpdates(impl string) Scenario {
 
 func frontendPair(namespace, id string) *wf.ExecuteMultiOperationRequest {
 	start := &wf.StartWorkflowExecutionRequest{
+		Namespace: namespace,
 		WorkflowId: id, RequestId: uuid.NewString(), WorkflowType: &common.WorkflowType{Name: "updateWorkflow"},
 		TaskQueue: &tq.TaskQueue{Name: taskQueue}, WorkflowIdConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 	}
@@ -111,6 +112,9 @@ func frontendUpdateErrors(ctx context.Context, conn *grpc.ClientConn, namespace,
 	check("update-admitted", "UpdateWorkflowExecution", request, codes.PermissionDenied)
 	check("pair-empty", "ExecuteMultiOperation", &wf.ExecuteMultiOperationRequest{Namespace: namespace}, codes.InvalidArgument)
 	pair := frontendPair(namespace, "validation")
+	pair.Operations[0].GetStartWorkflow().Namespace = ""
+	check("pair-no-namespace", "ExecuteMultiOperation", pair, codes.InvalidArgument)
+	pair.Operations[0].GetStartWorkflow().Namespace = namespace
 	pair.Operations[1].GetUpdateWorkflow().WorkflowExecution.WorkflowId = "different"
 	check("pair-id", "ExecuteMultiOperation", pair, codes.InvalidArgument)
 	pair.Operations[0].GetStartWorkflow().RequestEagerExecution = true
