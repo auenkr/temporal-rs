@@ -275,3 +275,29 @@ pub fn request(
     let reference = ComponentRef::root(ctx.execution_key().clone(), archetype());
     start_request(s, b, reference.serialize()).map_err(|e| ServiceError::internal(e.to_string()))
 }
+
+// Go uses sched-<backfiller UUID>-<time-derived UUID> for manual starts.
+pub fn manual_request_id(id:&str)->bool {
+    id.starts_with("sched-buffer-") || id.strip_prefix("sched-").is_some_and(|ids| ids.len()==73 && ids.is_ascii() && ids.as_bytes()[36]==b'-' && Uuid::parse_str(&ids[..36]).is_ok() && Uuid::parse_str(&ids[37..]).is_ok())
+}
+
+/// An immediate backfill has no range or progress cursor. Materialize its one
+/// trigger in the patch transaction and run the normal invoker pure task.
+pub fn trigger(ctx:&mut MutableContext<'_>,root:Handle<Scheduler>,policy:i32)->Result<(),ServiceError>{
+    let invalid=||ServiceError::failed_precondition("unsupported immediate scheduler trigger");
+    let inv=ctx.component(root,INVOKER)?.ok_or_else(invalid)?;
+    let g=ctx.component(root,ComponentField::<Generator>::new("Generator"))?.ok_or_else(invalid)?;
+    let now=ctx.now();
+    let at=Some(to_proto_timestamp(now));
+    let s=ctx.data_mut(root)?;
+    if !s.schedule_id.starts_with("chain-buffer-") || !supported(s,3600) || !s.schedule.as_ref().and_then(|v|v.state.as_ref()).is_some_and(|v|v.paused) || !matches!(ScheduleOverlapPolicy::try_from(policy),Ok(ScheduleOverlapPolicy::Skip | ScheduleOverlapPolicy::BufferOne)){return Err(invalid());}
+    s.conflict_token=s.conflict_token.wrapping_add(1);
+    s.info.as_mut().ok_or_else(invalid)?.update_time=at;
+    let ms=now.timestamp_millis();
+    let key=format!("{}-{}-{}-{ms}-{ms}",strconv::quote(&s.namespace_id),strconv::quote(&s.schedule_id),s.conflict_token);
+    let start=BufferedStart{manual:true,overlap_policy:policy,nominal_time:at,actual_time:at,desired_time:at,request_id:format!("sched-{}-{}",Uuid::new_v4(),Uuid::new_v5(&Uuid::nil(),key.as_bytes())),workflow_id:format!("{}-target-{}",s.schedule_id,now.format("%Y-%m-%dT%H:%M:%SZ")),..Default::default()};
+    ctx.data_mut(inv)?.buffered_starts.push(start);
+    if !buffer::supported(ctx.data(root)?,ctx.data(inv)?){return Err(invalid());}
+    buffer::schedule(ctx,inv)?;
+    ctx.add_task::<generator::Generate>(g,TaskAttributes::immediate(),temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::GeneratorTask::default())
+}

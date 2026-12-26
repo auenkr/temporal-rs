@@ -14,7 +14,7 @@ pub(super) fn manual(b: &BufferedStart) -> bool {
     b.manual
         && (b.overlap_policy == ScheduleOverlapPolicy::BufferOne as i32
             || b.overlap_policy == ScheduleOverlapPolicy::Skip as i32)
-        && b.request_id.starts_with("sched-buffer-")
+        && super::outbound::manual_request_id(&b.request_id)
         && b.nominal_time.is_some()
         && b.actual_time == b.nominal_time
         && b.backoff_time.is_none()

@@ -36,7 +36,7 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	policies := []enumspb.ScheduleOverlapPolicy{buffer, buffer, buffer}
 	deferredIndex := 1
 	switch name {
-	case "scheduler_mixed_skip":
+	case "scheduler_mixed_skip", "scheduler_patch":
 		// A SKIP trigger can lead, but the next SKIP cannot occupy the deferred slot.
 		policies = []enumspb.ScheduleOverlapPolicy{skip, skip, buffer, skip, buffer}
 		deferredIndex = 2
@@ -55,21 +55,25 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		return err
 	}
 	target.Input = input
-	var batch []*schedulespb.BufferedStart
+	live:=name=="scheduler_patch"
+var patches []*schedulerpb.PatchScheduleRequest
+var token int64
+var batch []*schedulespb.BufferedStart
 	now := time.Now().UTC().Truncate(time.Second)
 	for n, policy := range policies {
 		t := now.Add(time.Duration(n-len(policies)) * time.Second)
 		at := timestamppb.New(t)
 		batch = append(batch, &schedulespb.BufferedStart{Manual: true, OverlapPolicy: policy, ActualTime: at, NominalTime: at, DesiredTime: at, RequestId: "sched-buffer-" + uuid.NewString(), WorkflowId: target.WorkflowId + "-" + t.Format(time.RFC3339)})
 	}
-	seed.State.InvokerState.BufferedStarts = batch
+	if !live {seed.State.InvokerState.BufferedStarts = batch}
 	starts := []*schedulespb.BufferedStart{batch[0], batch[deferredIndex]}
 	counts := func(actions int64) error {
 		_, root, err := schedulerRoot(ctx, ns, id, true)
 		if err != nil {
 			return err
 		}
-		if root.GetInfo().GetActionCount() != actions || root.GetInfo().GetOverlapSkipped() != skipped {
+		if live && root.GetConflictToken()!=token{return fmt.Errorf("patch token %d want %d",root.GetConflictToken(),token)}
+if root.GetInfo().GetActionCount() != actions || root.GetInfo().GetOverlapSkipped() != skipped {
 			return fmt.Errorf("persisted counts want actions=%d skipped=%d got %v", actions, skipped, root.GetInfo())
 		}
 		return nil
@@ -82,7 +86,27 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 		if _, err := c.CreateFromMigrationState(ctx, seed); err != nil {
 			return err
 		}
-		var pending, waiting *schedulespb.BufferedStart
+		if live {
+ _,root,err:=schedulerRoot(ctx,ns,id,true);if err!=nil{return err};token=root.GetConflictToken()
+ for n,policy:=range policies {
+ // The Go target ID truncates to a second. Ensure the two retained triggers have distinct IDs.
+ if n==deferredIndex {select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Second):}}
+ req:=triggerRequest(env,ns,id,policy);patches=append(patches,req)
+ if err:=sendTrigger(ctx,c,req);err!=nil{return fmt.Errorf("trigger %d: %w",n,err)};token++
+ if err:=sendTrigger(ctx,c,req);err!=nil{return fmt.Errorf("repeat trigger %d: %w",n,err)}
+ if err:=eventually(ctx,10*time.Second,func()error{
+ _,i,_,err:=schedulerCallbackRows(ctx,ns,id);if err!=nil{return err}
+ retained:=1;if n>=deferredIndex{retained++}
+ if len(i.BufferedStarts)!=retained{return fmt.Errorf("trigger %d: %v",n,i)}
+ for k,b:=range i.BufferedStarts{
+ if k==0 && n==0 || k==1 && n==deferredIndex {if err:=verifyTrigger(b,ns,id,token,policies[n]);err!=nil{return err};starts[k]=b}
+ if b.RequestId!=starts[k].RequestId || b.Attempt!=[]int32{1,-1}[k]{return fmt.Errorf("trigger %d ordering %v",n,i)}
+ }
+ _,root,err:=schedulerRoot(ctx,ns,id,true);if err!=nil{return err};if root.GetConflictToken()!=token || root.GetInfo().GetOverlapSkipped()!=int64(n+1-retained) || root.GetInfo().GetActionCount()!=0{return fmt.Errorf("trigger %d counts %v",n,root)};return nil
+ });err!=nil{return err}
+ }
+}
+var pending, waiting *schedulespb.BufferedStart
 		if err := eventually(ctx, 40*time.Second, func() error {
 			_, i, _, err := schedulerCallbackRows(ctx, ns, id)
 			if err != nil {
@@ -144,8 +168,16 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	result := func(n int) string { return id + ":" + starts[n].WorkflowId }
 	for phase, impl := range []string{recovery, recovery, cluster.Go} {
 		err = run(impl, func(c schedulerpb.SchedulerServiceClient) error {
-			if phase == 0 {
-				if err := counts(1); err != nil {
+			if live {
+ for _,req:=range patches {if err:=sendTrigger(ctx,c,req);err!=nil{return fmt.Errorf("replay after handoff: %w",err)}}
+ if phase==0 {
+ if err:=counts(1);err!=nil{return err}
+ for _,policy:=range []enumspb.ScheduleOverlapPolicy{skip,buffer}{req:=triggerRequest(env,ns,id,policy);if err:=sendTrigger(ctx,c,req);err!=nil{return err};patches=append(patches,req);token++;skipped++}
+ if err:=eventually(ctx,10*time.Second,func()error{return counts(1)});err!=nil{return err}
+ }
+}
+if phase == 0 {
+                if err := counts(1); err != nil {
 					return err
 				}
 				if err := singleSchedulerTarget(ctx, ns, id); err != nil {

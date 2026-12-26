@@ -74,7 +74,7 @@ func schedulerScenario(original, name string) Scenario {
 		describe := func(id string) *schedulerpb.DescribeScheduleRequest {
 			return &schedulerpb.DescribeScheduleRequest{NamespaceId: namespaceID, FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace, ScheduleId: id}}
 		}
-		if name == "scheduler_buffer_one" || name == "scheduler_mixed_skip" || name == "scheduler_mixed_buffer" {
+		if name == "scheduler_patch" || name == "scheduler_buffer_one" || name == "scheduler_mixed_skip" || name == "scheduler_mixed_buffer" {
 			pairs := [][2]string{{cluster.Go, cluster.Go}}
 			if original == cluster.Rust {
 				pairs = [][2]string{{cluster.Go, cluster.Rust}, {cluster.Rust, cluster.Go}, {cluster.Rust, cluster.Rust}}
