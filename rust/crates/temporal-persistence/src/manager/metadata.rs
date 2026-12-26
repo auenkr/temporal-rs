@@ -16,6 +16,9 @@ use crate::types::{self, GetNamespaceRequest, PageRequest};
 /// Cassandra resolved an ID but its indexed name has no row yet.
 pub const MISSING_INDEXED_NAMESPACE: &str = "namespace info temporarily unavailable";
 
+/// Context on a failed Cassandra ID index query. The underlying error stays Unavailable.
+pub const NAMESPACE_ID_QUERY: &str = "Cassandra namespaces_by_id read: ";
+
 /// `go/common/primitives/namespaces.go`.
 pub const SYSTEM_LOCAL_NAMESPACE: &str = "temporal-system";
 pub const SYSTEM_NAMESPACE_ID: &str = "32049b68-7872-4094-8e63-d0dd59896a83";

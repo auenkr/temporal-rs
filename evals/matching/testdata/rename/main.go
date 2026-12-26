@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gocql/gocql"
@@ -39,9 +40,13 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	hosts := "127.0.0.1"
+	if os.Getenv("RPC_QUORUM") == "true" {
+		hosts = os.Getenv("SEED")
+	}
 	logger := serverlog.NewNoopLogger()
 	session, err := cg.NewSession(func() (*gocql.ClusterConfig, error) {
-		return cg.NewCassandraCluster(config.Cassandra{Hosts: "127.0.0.1", Port: 9042, Keyspace: keyspace}, resolver.NewNoopResolver())
+		return cg.NewCassandraCluster(config.Cassandra{Hosts: hosts, Port: 9042, Keyspace: keyspace, DisableInitialHostLookup: mode == "outage"}, resolver.NewNoopResolver())
 	}, logger, metrics.NoopMetricsHandler)
 	if err != nil {
 		return err
@@ -53,6 +58,23 @@ func run() error {
 	defer store.Close()
 	serializer := serialization.NewSerializer()
 	manager := p.NewMetadataManagerImpl(store, serializer, logger, "active")
+	if mode == "outage" && os.Getenv("RPC_QUORUM") == "true" {
+		nsID := os.Getenv("PROBE_ID")
+		if _, err := uuid.Parse(nsID); err != nil {
+			return err
+		}
+		for attempt := 1; attempt <= 3; attempt++ {
+			_, err = store.GetNamespace(ctx, &p.GetNamespaceRequest{ID: nsID})
+			log.Printf("GetNamespace id=%s attempt=%d storage=%T %v", nsID, attempt, err, err)
+			if !errors.As(err, new(*p.TimeoutError)) || ctx.Err() != nil {
+				break
+			}
+		}
+		if !errors.As(err, new(*serviceerror.Unavailable)) || !strings.Contains(err.Error(), "LOCAL_QUORUM") {
+			return fmt.Errorf("expected failed quorum read, got %v", err)
+		}
+		return nil
+	}
 	row, err := manager.GetNamespace(ctx, &p.GetNamespaceRequest{Name: old})
 	if err != nil {
 		return err
@@ -60,6 +82,16 @@ func run() error {
 	next := old + "-new"
 	nsID := row.Namespace.Info.Id
 	switch mode {
+	case "healthy":
+		byID, err := manager.GetNamespace(ctx, &p.GetNamespaceRequest{ID: nsID})
+		if err != nil {
+			return err
+		}
+		if byID.Namespace.Info.Name != old || byID.Namespace.Info.Id != nsID {
+			return errors.New("bad index")
+		}
+		fmt.Print(nsID)
+		return nil
 	case "interrupt":
 		meta, err := store.GetMetadata(ctx)
 		if err != nil {
