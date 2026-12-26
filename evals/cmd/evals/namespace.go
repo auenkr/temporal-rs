@@ -234,7 +234,13 @@ func namespaceSmoke() (err error) {
 					return err
 				}
 				admin = adminTarget{standalone: goName, namespace: rustName, namespaceID: rustID, execution: execution}
+				if err := adminWindow("admin_local", "rust", c.PIDs()["frontend"], "", true); err != nil {
+					return err
+				}
 				rustAdmin = admin.answers(ctx, adminservice.NewAdminServiceClient(conn))
+				if err := adminWindow("admin_local", "rust", c.PIDs()["frontend"], "", false); err != nil {
+					return err
+				}
 				rustEndpoints = endpointAnswers(ctx, operatorservice.NewOperatorServiceClient(conn), rustName, "-first")
 				_, err = client.DeprecateNamespace(ctx, &workflowservice.DeprecateNamespaceRequest{Namespace: deprecatedName})
 				return err
@@ -248,7 +254,13 @@ func namespaceSmoke() (err error) {
 					return fmt.Errorf("deployment changed across frontend swap: Rust %v %v, Go %v %v", deployment.parent, deployment.version, replayed.parent, replayed.version)
 				}
 				fmt.Println("Go replayed Rust deployment creation and returned the same state")
+				if err := adminWindow("admin_local", "go", c.PIDs()["frontend"], "", true); err != nil {
+					return err
+				}
 				if err := compareAnswers("Admin", 25, admin.answers(ctx, adminservice.NewAdminServiceClient(conn)), rustAdmin); err != nil {
+					return err
+				}
+				if err := adminWindow("admin_local", "go", c.PIDs()["frontend"], "", false); err != nil {
 					return err
 				}
 				// Two endpoints are created, updated and deleted.

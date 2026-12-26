@@ -45,6 +45,9 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 				return err
 			}
 		}
+		if err := adminWindow("admin_remote", impl, local.frontend.Process.Pid, local.config, true); err != nil {
+			return err
+		}
 		client := admin.NewAdminServiceClient(local.conn)
 		for j, tc := range cases {
 			got, err := client.GetRemoteClusterNamespace(ctx, tc.req)
@@ -64,6 +67,12 @@ func compareRemoteNamespace(ctx context.Context, local, peer *restoreCluster, na
 		}
 		if err := adminParity(ctx, local, peer, want, impl); err != nil {
 			return fmt.Errorf("%s Admin parity: %w", impl, err)
+		}
+		if err := adminGuards(ctx, client); err != nil {
+			return fmt.Errorf("%s: %w", impl, err)
+		}
+		if err := adminWindow("admin_remote", impl, local.frontend.Process.Pid, local.config, false); err != nil {
+			return err
 		}
 	}
 	return nil

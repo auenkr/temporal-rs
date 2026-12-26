@@ -87,7 +87,7 @@ on:
         type: boolean
         default: false
       remote_namespace:
-        description: Limit global restore to verified remote namespace reads
+        description: Compare Admin reads, repairs, imports, health and traced guards
         type: boolean
         default: false
       global_restore:
@@ -199,7 +199,18 @@ jobs:
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Build the harness
         working-directory: evals
-        run: go build -o ../bin/evals ./cmd/evals
+        run: |
+          if [[ '${{ inputs.remote_namespace }}' == true ]]; then
+            dir="$RESULTS/admin-trace"
+            mkdir -p "$dir"
+            go run ./cmd/frontend-descriptors > "$dir/inventory.tsv"
+            go mod download google.golang.org/grpc
+            python3 scripts/frontend-overlay.py "$RUNNER_TEMP/admin-client"
+            go build -modfile="$RUNNER_TEMP/admin-client/trace.mod" -overlay="$RUNNER_TEMP/admin-client/overlay.json" -o ../bin/evals ./cmd/evals
+            echo "FRONTEND_TRACE_DIR=$dir" >> "$GITHUB_ENV"
+          else
+            go build -o ../bin/evals ./cmd/evals
+          fi
       - name: Install the Rust toolchain
         working-directory: rust
         run: rustup toolchain install --no-self-update
@@ -428,6 +439,15 @@ jobs:
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
           ../bin/evals global-restore
+      - name: Verify paired Admin methods and listener ownership
+        shell: bash
+        if: inputs.global_restore && inputs.remote_namespace
+        run: python3 evals/scripts/admin-coverage.py "$FRONTEND_TRACE_DIR" | tee "$FRONTEND_TRACE_DIR/report.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always() && inputs.remote_namespace
+        with:
+          name: admin-trace
+          path: results/admin-trace
       - if: failure() && inputs.global_restore
         run: grep -rhE "replication sender stopped|replication stream stopped|replication requires equal" results/namespace-logs | tail -20
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
