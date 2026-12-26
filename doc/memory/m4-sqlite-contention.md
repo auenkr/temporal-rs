@@ -1,0 +1,5 @@
+# SQLite backlog owner startup on December 26, 2026
+
+Before rerun, saved the complete original Actions logs for jobs `160536662943` and `160509956959`. Matching `51923683200` attempt 1 at `150e81c0` failed only SQLite Classic/Contention. At 08:54:52.552 UTC the test started. At 08:55:30.424 `backlog_interop_test.go:443` reported `context deadline exceeded` from `go owner`. The test reported 10,330 tasks, 5,824 Go deliveries, 5,136 Rust deliveries and 710 repeats at cleanup after 37.88s. These are interrupted totals. Fair/Contention passed in 21.92s. No SQLite error or goroutine dump was emitted.
+
+Green `385fdee3` Matching `51915385250` SQLite job `160509956959` passed Classic/Contention in 21.71s with 27,990 tasks, 19,290 Go deliveries, 10,935 Rust deliveries and 2,295 repeats. No changes to Matching, persistence, pinned Go or Matching workflow between those commits. The lockfile delta adds flate2 to temporal-server. The Go owner waits up to 30s in `WaitUntilInitialized` while three producers still target the existing owner. SQLite uses shared cache, WAL and a 30s busy timeout. The first failure alone cannot identify the blocking operation.
