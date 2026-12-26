@@ -378,6 +378,6 @@ async fn reports_what_is_missing() {
     };
     assert_eq!(
         start(cassandra).await,
-        "Unable to create server. Error: not implemented in the Rust server: Cassandra."
+        "Unable to create server. Error: Empty known nodes list."
     );
 }

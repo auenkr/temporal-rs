@@ -114,7 +114,7 @@ func buildTakeover(ctx context.Context, e *Env, next, focus string) error {
 	if err != nil {
 		return err
 	}
-	if err := wantStoredTask(ctx, race.queue); err != nil {
+	if err := wantStoredAssignment(ctx, race.queue, queued.GetID(), queued.GetRunID()); err != nil {
 		return fmt.Errorf("persist winner backlog: %w", err)
 	}
 	var version int64
