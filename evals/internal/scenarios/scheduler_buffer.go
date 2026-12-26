@@ -3,6 +3,7 @@ package scenarios
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -69,8 +70,20 @@ func checkBufferOne(ctx context.Context, env *Env, run func(string, func(schedul
 	live := public || name == "scheduler_patch"
 	send := func(c schedulerpb.SchedulerServiceClient, req *schedulerpb.PatchScheduleRequest) error {
 		if public {
-			_, err := env.Client.WorkflowService().PatchSchedule(ctx, req.FrontendRequest)
-			return err
+			// The Frontend channel can still be reconnecting after a History swap.
+			deadline := time.Now().Add(8 * time.Second)
+			for {
+				_, err := env.Client.WorkflowService().PatchSchedule(ctx, req.FrontendRequest)
+				if err == nil || !strings.Contains(err.Error(), "connection refused") || time.Now().After(deadline) {
+					return err
+				}
+				fmt.Printf("retry patch %s after History swap: %v\n", req.FrontendRequest.RequestId, err)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
 		}
 		return sendTrigger(ctx, c, req)
 	}
