@@ -29,7 +29,8 @@ jobs:
           name: driver-tests
           path: rust/vendor/scylla/src/network/connection/bounded/tests.rs
       - working-directory: rust/vendor/scylla
-        run: cargo test --locked --features rustls-023 --lib -- network::connection::bounded:: network::connection::stream_slots::
+        run: |
+          cargo test --locked --features rustls-023 --lib -- network::connection::bounded:: network::connection::stream_slots::
   blocked:
     runs-on: ubuntu-24.04
     timeout-minutes: 35
