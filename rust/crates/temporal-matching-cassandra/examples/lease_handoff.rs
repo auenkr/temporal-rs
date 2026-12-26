@@ -5,7 +5,10 @@ use temporal_persistence::types::{CompleteTasksLessThanRequest,GetTasksRequest,L
 use temporal_proto::temporal::server::api::persistence::v1::{AllocatedTaskInfo,TaskInfo};
 
 use scylla::client::session_builder::SessionBuilder;
-use temporal_matching_cassandra::{CassandraQueues, Schema};
+use temporal_matching_cassandra::{CassandraFactory, Schema};
+use temporal_persistence::store::DataStoreFactory;
+use temporal_persistence::types::{ListNexusEndpointsRequest,NAMESPACE_REPLICATION_QUEUE_TYPE};
+use temporal_persistence::DataBlob;
 use temporal_persistence::manager::{Calls, task::TaskManager};
 use temporal_persistence::types::{DeleteTaskQueueRequest, GetTaskQueueRequest};
 use temporal_persistence::{PersistenceError, time};
@@ -22,8 +25,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     session.use_keyspace("matching_test", false).await?;
     let session = Arc::new(session);
+    let factory=CassandraFactory::new(session);
+    let nexus=factory.new_nexus_endpoint_store()?;
+    let mut endpoint=nexus.get_nexus_endpoint(&namespace_id).await?;
+    if restart {
+        nexus.delete_nexus_endpoint(2,&namespace_id).await?;
+        assert!(matches!(nexus.get_nexus_endpoint(&namespace_id).await,Err(PersistenceError::NotFound(_))));
+    }else{
+        assert_eq!(endpoint.data.data,b"go");
+        let request=ListNexusEndpointsRequest{page_size:10,..Default::default()};
+        let first=nexus.list_nexus_endpoints(&request).await?;
+        assert_eq!(first.endpoints,[endpoint.clone()]);
+        assert_eq!(first.table_version,1);
+        endpoint.data=DataBlob::proto3(b"rust".to_vec());
+        nexus.create_or_update_nexus_endpoint(1,&endpoint).await?;
+        assert_eq!(nexus.create_or_update_nexus_endpoint(2,&endpoint).await,Err(PersistenceError::nexus_endpoint_version_conflict()));
+        assert_eq!(nexus.delete_nexus_endpoint(1,&namespace_id).await,Err(PersistenceError::nexus_table_version_conflict()));
+        let queue=factory.new_queue(NAMESPACE_REPLICATION_QUEUE_TYPE)?;
+        assert_eq!(queue.read_messages(-1,10).await?[0].data,b"go");
+        queue.enqueue_message(&endpoint.data).await?;
+        let mut metadata=queue.get_ack_levels().await?;
+        metadata.blob=DataBlob::from_row(br#"{"clusterAckLevels":{"west":"42"}}"#.to_vec(),"Json");
+        queue.update_ack_level(&metadata).await?;
+        assert!(matches!(queue.update_ack_level(&metadata).await,Err(PersistenceError::ConditionFailed(_))));
+        let (dead,_)=queue.read_messages_from_dlq(-1,10,10,&[]).await?;
+        assert_eq!(dead[0].data,b"go");
+        assert_eq!(queue.delete_unchanged_messages_from_dlq(&dead).await?,1);
+        assert_eq!(queue.enqueue_message_to_dlq(&endpoint.data).await?,0);
+        assert_eq!(queue.delete_unchanged_messages_from_dlq(&dead).await?,0);
+    }
     for (schema, initial) in [(Schema::Classic, 10), (Schema::Fair, 20)] {
-        let store = Arc::new(CassandraQueues::new(session.clone(), schema));
+        let store = match schema {Schema::Classic=>factory.new_task_store()?,Schema::Fair=>factory.new_fair_task_store()?};
         let manager = TaskManager::new(store, Calls::default());
         let fair=schema==Schema::Fair;
         let pass=i64::from(fair);

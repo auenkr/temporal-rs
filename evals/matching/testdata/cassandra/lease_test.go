@@ -12,6 +12,7 @@ import (
 	"github.com/gocql/gocql"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -47,6 +48,13 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 		20: persistence.NewTaskManager(fair, serializer),
 	}
 	id := uuid.NewString()
+	nexus,err:=factory.NewNexusEndpointStore();require.NoError(t,err)
+	payload:=&commonpb.DataBlob{EncodingType:enumspb.ENCODING_TYPE_PROTO3,Data:[]byte("go")}
+	require.NoError(t,nexus.CreateOrUpdateNexusEndpoint(ctx,&persistence.InternalCreateOrUpdateNexusEndpointRequest{Endpoint:persistence.InternalNexusEndpoint{ID:id,Data:payload}}))
+	replication,err:=factory.NewQueue(persistence.NamespaceReplicationQueueType);require.NoError(t,err)
+	metadata,err:=serializer.QueueMetadataToBlob(&persistencespb.QueueMetadata{});require.NoError(t,err)
+	require.NoError(t,replication.Init(ctx,metadata));require.NoError(t,replication.EnqueueMessage(ctx,payload))
+	_,err=replication.EnqueueMessageToDLQ(ctx,payload);require.NoError(t,err)
 	dir:=t.TempDir()
 	users:=&persistence.UpdateTaskQueueUserDataRequest{NamespaceID:id,Updates:map[string]*persistence.SingleTaskQueueUserDataUpdate{}}
 	for _,name:=range []string{"alpha","beta"}{
@@ -110,6 +118,11 @@ func TestMatchingLeaseHandoff(t *testing.T) {
 	output, err := exec.CommandContext(ctx, os.Getenv("RUST_HANDOFF"), id,dir).CombinedOutput()
 	require.NoError(t, err, "%s", output)
 	user,err:=managers[20].GetTaskQueueUserData(ctx,&persistence.GetTaskQueueUserDataRequest{NamespaceID:id,TaskQueue:"alpha"});require.NoError(t,err);require.EqualValues(t,2,user.UserData.Version)
+	endpoint,err:=nexus.GetNexusEndpoint(ctx,&persistence.GetNexusEndpointRequest{ID:id});require.NoError(t,err);require.EqualValues(t,2,endpoint.Version);require.Equal(t,[]byte("rust"),endpoint.Data.Data)
+	messages,err:=replication.ReadMessages(ctx,-1,10);require.NoError(t,err);require.Len(t,messages,2);require.Equal(t,[]byte("rust"),messages[1].Data)
+	acks,err:=replication.GetAckLevels(ctx);require.NoError(t,err);require.EqualValues(t,1,acks.Version)
+	levels,err:=serializer.QueueMetadataFromBlob(acks.Blob);require.NoError(t,err);require.EqualValues(t,42,levels.ClusterAckLevels["west"])
+	dead,_,err:=replication.ReadMessagesFromDLQ(ctx,-1,10,10,nil);require.NoError(t,err);require.Len(t,dead,1);require.Equal(t,[]byte("rust"),dead[0].Data)
 	for build,name:=range map[string]string{"old":"beta","new":"alpha"}{
 		queues,err:=managers[10].GetTaskQueuesByBuildId(ctx,&persistence.GetTaskQueuesByBuildIdRequest{NamespaceID:id,BuildID:build});require.NoError(t,err);require.Equal(t,[]string{name},queues)
 	}

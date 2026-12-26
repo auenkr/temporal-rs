@@ -1,4 +1,4 @@
-name: Matching Cassandra leases
+name: Matching Cassandra stores
 
 on:
   workflow_dispatch:
@@ -36,7 +36,7 @@ jobs:
           CASSANDRA: ${{ job.services.cassandra.id }}
         run: |
           docker exec "$CASSANDRA" cqlsh -e "CREATE KEYSPACE matching_test WITH replication = {'class':'SimpleStrategy','replication_factor':1};"
-          sed -n '/^CREATE TABLE tasks (/,/^};\|^  };/p; /^CREATE TABLE tasks_v2 (/,/^};\|^  };/p; /^CREATE TABLE task_queue_user_data (/,/^};\|^  };/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
+          sed -n -E '/^CREATE TABLE (tasks|tasks_v2|task_queue_user_data|queue|queue_metadata|nexus_endpoints)( |$)/,/^[[:space:]]*\};/p' go/schema/cassandra/temporal/schema.cql | docker exec -i "$CASSANDRA" cqlsh -k matching_test
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -53,7 +53,7 @@ jobs:
           workspaces: rust
       - working-directory: rust
         run: cargo build --locked -p temporal-matching-cassandra --example lease_handoff
-      - name: Cross-read classic and fairness leases
+      - name: Cross-read Matching tasks, user data, Nexus and replication
         working-directory: go
         env:
           RUST_HANDOFF: ${{ github.workspace }}/rust/target/debug/examples/lease_handoff

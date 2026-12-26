@@ -1,4 +1,9 @@
-//! Matching queue leases in the Cassandra `tasks` and `tasks_v2` partitions.
+//! Cassandra persistence for Matching.
+
+mod nexus;
+mod factory;
+mod replication;
+pub use factory::CassandraFactory;
 
 use std::sync::Arc;
 
