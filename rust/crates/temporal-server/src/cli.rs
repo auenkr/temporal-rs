@@ -464,7 +464,8 @@ mod tests {
             &["start", "--svc=internal-frontend"],
             &["start", "-svc", "internal-frontend"],
         ] {
-            assert_missing(&run_with(args, INTERNAL_FRONTEND), "internal-frontend");
+            let outcome = run_with(args, &[]);
+            assert!(outcome.stderr.contains("\"internal-frontend\" service is missing"));
         }
         assert_missing(
             &run_with(
@@ -476,7 +477,7 @@ mod tests {
                 ],
                 INTERNAL_FRONTEND,
             ),
-            "internal-frontend, worker",
+            "worker",
         );
     }
 
@@ -486,7 +487,8 @@ mod tests {
             ("TEMPORAL_SERVICES", "internal-frontend,matching"),
             INTERNAL_FRONTEND[0],
         ];
-        assert_missing(&run_with(&["start"], &env), "internal-frontend");
+        let outcome = run_with(&["start"], &env[..1]);
+        assert!(outcome.stderr.contains("\"internal-frontend\" service is missing"));
         assert_missing(&run_with(&["start", "--service", "worker"], &env), "worker");
     }
 
@@ -500,14 +502,14 @@ mod tests {
                 "--services",
                 "frontend,internal-frontend",
             ],
-            INTERNAL_FRONTEND,
+            &[],
         );
         assert!(
             outcome
                 .stderr
                 .starts_with("WARNING: --services flag is deprecated.")
         );
-        assert_missing(&outcome, "internal-frontend");
+        assert!(outcome.stderr.contains("\"internal-frontend\" service is missing"));
     }
 
     #[test]

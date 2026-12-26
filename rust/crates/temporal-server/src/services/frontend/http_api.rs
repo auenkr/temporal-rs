@@ -131,10 +131,14 @@ impl Server {
         chain: Arc<temporal_frontend::chain::Chain>,
     ) -> Result<(), String> {
         let rpc = shared.rpc_settings();
-        if shared.name != ServiceName::Frontend || rpc.http_port == 0 {
+        if rpc.http_port == 0 {
             return Ok(());
         }
-        let tls = shared.tls.frontend_server()?;
+        let tls = match shared.name {
+            ServiceName::Frontend => shared.tls.frontend_server()?,
+            ServiceName::InternalFrontend => shared.tls.internode_server()?,
+            _ => return Err("unexpected HTTP frontend role".into()),
+        };
         let port = u16::try_from(rpc.http_port).map_err(|e| e.to_string())?;
         let address = temporal_rpc::server::listen_ip(rpc)?;
         let listener = TcpListener::bind((address, port))

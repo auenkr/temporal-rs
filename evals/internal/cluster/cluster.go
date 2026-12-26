@@ -36,6 +36,7 @@ var Services = []string{"matching", "history", "frontend", "worker"}
 // Default ports from go/common/config/config_template_embedded.yaml and the health check names the
 // Go services register, which are not their gRPC service names for history, matching and worker.
 var health = map[string]struct{ address, name string }{
+	"internal-frontend": {"127.0.0.1:7236", "temporal.api.workflowservice.v1.WorkflowService"},
 	"frontend": {FrontendAddress, "temporal.api.workflowservice.v1.WorkflowService"},
 	"history":  {"127.0.0.1:7234", "temporal.api.workflowservice.v1.HistoryService"},
 	"matching": {"127.0.0.1:7235", "temporal.api.workflowservice.v1.MatchingService"},

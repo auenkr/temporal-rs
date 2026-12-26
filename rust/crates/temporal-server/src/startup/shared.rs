@@ -1,7 +1,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use temporal_common::authorization::{Authorizer, ClaimMapper};
+use temporal_common::authorization::{Authorizer, ClaimMapper, InternalClaimMapper};
 use temporal_common::metrics::{Handler, tags};
 use temporal_config::{Config, FORCE_TLS_CONFIG_FRONTEND, FORCE_TLS_CONFIG_INTERNODE, Rpc};
 use temporal_dynamicconfig::{Collection, keys};
@@ -113,7 +113,13 @@ impl Shared {
             rpc,
             clients: Arc::new(clients),
             authorizer: access.authorizer.clone(),
-            claim_mapper: access.claim_mapper.clone(),
+            // The internal listener authenticates peers at the transport boundary.
+            // Never replace the process-wide mapper used by the public frontend.
+            claim_mapper: if name == ServiceName::InternalFrontend {
+                Arc::new(InternalClaimMapper)
+            } else {
+                access.claim_mapper.clone()
+            },
             allow_no_auth: access.allow_no_auth,
             channel,
         })
