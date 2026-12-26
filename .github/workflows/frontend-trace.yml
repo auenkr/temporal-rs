@@ -1,7 +1,7 @@
 name: Frontend paired RPC inventory
 on:
   push:
-    branches: [wip/m5-frontend-trace, wip/m5-frontend-candidate]
+    branches: [t3/m5-archive-trace]
     paths: ['evals/**', '.github/workflows/frontend-trace.yml', 'rust/**', 'go']
   workflow_dispatch:
     inputs:
@@ -33,7 +33,7 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/release/temporal-server
-      EVALS_SCENARIO: ${{ inputs.scenario || 'all' }}
+      EVALS_SCENARIO: frontend_archive
       DYNAMIC_CONFIG: config/matrix.yaml
       RESULTS: ${{ github.workspace }}/results/frontend
     steps:
