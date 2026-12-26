@@ -197,7 +197,9 @@ func runScenarios(result *report.Result, impl map[string]string, logs string, it
 	selected := scenarios.All
 	if os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
 		selected = []scenarios.Scenario{scenarios.RenameRPC(impl["matching"])}
- if os.Getenv("RPC_QUORUM")=="true" {selected=append(selected,scenarios.QuorumRPC(impl["matching"]))}
+		if os.Getenv("RPC_QUORUM") == "true" {
+			selected = append(selected, scenarios.QuorumRPC(impl["matching"]))
+		}
 	}
 	if application {
 		selected = scenarios.ApplicationSubset()

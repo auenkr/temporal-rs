@@ -55,19 +55,13 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          gofmt -w ../evals/internal/scenarios/quorum_rpc.go ../evals/matching/testdata/rename/main.go ../evals/cmd/evals/main.go
-          git -C .. diff > "$RUNNER_TEMP/format.patch"
+          test -z "$(gofmt -l ../evals/internal/scenarios/quorum_rpc.go ../evals/matching/testdata/rename/main.go ../evals/cmd/evals/main.go)"
           cp ../evals/config/matrix.yaml "$RENAME_CONFIG"
           printf '\nsystem.namespaceCacheRefreshInterval:\n  - value: 1h\n' >> "$RENAME_CONFIG"
           go build -o ../bin/rename-fixture ../evals/matching/testdata/rename/main.go
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
           (cd ../evals && go build -o ../bin/evals ./cmd/evals)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: always()
-        with:
-          name: rpc-format
-          path: ${{ runner.temp }}/format.patch
       - run: bash evals/matching/testdata/cassandra/ring.sh healthy
       - name: All-Go Cassandra baseline
         working-directory: evals
