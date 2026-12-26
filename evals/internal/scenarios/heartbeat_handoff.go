@@ -41,7 +41,7 @@ func HeartbeatHandoff(original string, baseline bool) Scenario {
 				return fmt.Errorf("History %s -> %s: %w", original, next, err)
 			}
 		}
-		return e.Cluster.SwapHistory(ctx, original)
+		return e.Cluster.CrashHistory(ctx, original)
 	}}
 }
 
@@ -111,7 +111,7 @@ func heartbeatTakeover(ctx context.Context, e *Env, next string) error {
 		return err
 	}
 	pid := e.Cluster.PIDs()["history"]
-	if err := e.Cluster.SwapHistory(ctx, next); err != nil {
+	if err := e.Cluster.CrashHistory(ctx, next); err != nil {
 		return err
 	}
 	retry, err := poll(2)

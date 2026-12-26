@@ -407,6 +407,19 @@ func (c *Cluster) SwapHistory(ctx context.Context, impl string) error {
 	}); err != nil {
 		return err
 	}
+	return c.startHistory(ctx, impl)
+}
+
+// CrashHistory reaps the owner without flushing in-memory state. The replacement
+// binds the same address, so the caller must also verify a new shard range.
+func (c *Cluster) CrashHistory(ctx context.Context, impl string) error {
+	if err := c.CrashService("history"); err != nil {
+		return err
+	}
+	return c.startHistory(ctx, impl)
+}
+
+func (c *Cluster) startHistory(ctx context.Context, impl string) error {
 	c.cfg.Impl["history"] = impl
 	if err := c.StartService(ctx, "history"); err != nil {
 		return err
