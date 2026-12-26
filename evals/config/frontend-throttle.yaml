@@ -1,0 +1,7 @@
+# Single disposable Frontend per run. Two initial reads, then one token per second.
+frontend.namespaceRPS.visibility:
+  - value: 1
+frontend.namespaceBurstRatio.visibility:
+  - value: 2.0
+frontend.globalNamespaceRPS.visibility:
+  - value: 0
