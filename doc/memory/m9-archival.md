@@ -27,6 +27,7 @@ Go `proto.Equal`, including marker oneofs, timestamps, maps and binary payloads.
 Run 51902068297 on 23337458 passed both Go invocations and the Rust test,
 including rejection of an incorrect next event ID without replacing the file.
 The subsequent rustfmt assertion layout check failed; 3a6268ae applies its diff.
+Run 51903512766 on 3a6268ae passed both cross-reads and both formatting checks.
 
 This is a blocking file API, not a persistence iterator. Per-blob mutation
 checks, configurable file modes, legacy JSON enum aliases, URI resolution,
