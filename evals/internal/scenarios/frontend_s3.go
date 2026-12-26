@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/auenkr/temporal-rs/evals/internal/cluster"
@@ -42,11 +43,17 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 	}
 	invalidURIs := map[string]string{"s3:///missing": "78caa285", "s3://absent-bucket/prefix": "4db73244"}
 	payloadSize := 800000
+	multipart := gcs && os.Getenv("GCS_PUBLICATION") == "multipart"
+	signals := 3
 	if gcs {
 		register.HistoryArchivalUri = "gs://archive-fixture/root_with_under/history"
 		register.VisibilityArchivalUri = "gs://archive-fixture/root_with_under/visibility"
 		invalidURIs = map[string]string{"gs:///missing": "57a76856", "gs://archive-fixture": "57a76856", "gs://absent-bucket/prefix": ""}
 		payloadSize = 64000
+		if multipart {
+			payloadSize = 800000
+			signals = 5
+		}
 	}
 	for uri, hash := range invalidURIs {
 		for _, history := range []bool{true, false} {
@@ -87,7 +94,12 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 			}
 			if archived {
 				expected := fmt.Sprintf(`{"CloseFailoverVersion":0,"BatchIdx":%d}`, index+1)
-				if gcs {
+				if multipart {
+					if index >= len(partBoundaries) {
+						return nil, fmt.Errorf("extra multipart page %d", index)
+					}
+					expected = partBoundaries[index]
+				} else if gcs {
 					expected = fmt.Sprintf(`{"CloseFailoverVersion":0,"HighestPart":0,"CurrentPart":0,"BatchIdxOffset":%d}`, index+1)
 				}
 				if string(page.NextPageToken) != expected {
@@ -111,7 +123,7 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 		if err != nil {
 			return err
 		}
-		for range 3 {
+		for range signals {
 			_, err := service.SignalWorkflowExecution(ctx, &wf.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, SignalName: "payload", RequestId: uuid.NewString(), Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: bytes.Repeat([]byte("x"), payloadSize)}}}})
 			if err != nil {
 				return err
@@ -134,6 +146,11 @@ func frontendCloud(ctx context.Context, env *Env, gcs bool) error {
 		archive, err := read(execution, true)
 		if err != nil || !proto.Equal(archive, live[id]) {
 			return fmt.Errorf("history mismatch: %v", err)
+		}
+		if multipart {
+			if err := checkGCSParts(ctx, service, ns, execution, live[id]); err != nil {
+				return err
+			}
 		}
 		missingPart := []byte(`{"CloseFailoverVersion":0,"BatchIdx":99}`)
 		if gcs {

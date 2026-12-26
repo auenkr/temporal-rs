@@ -1,13 +1,17 @@
 name: Frontend GCS archive
 on:
   push:
-    branches: [t3/m5-gcs-archive, wip/m5-frontend-candidate]
+    branches: [t3/m5-gcs-archive, t3/m5-gcs-multipart, wip/m5-frontend-candidate]
     paths: ['rust/**', 'evals/**', '.github/workflows/frontend-gcs.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        publication: [stock, multipart]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     services:
@@ -28,6 +32,7 @@ jobs:
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
       ARCHIVE_GCS_CONFIG: ${{ github.workspace }}/bin/gcs.yaml
       EVALS_SCENARIO: frontend_gcs
+      GCS_PUBLICATION: ${{ matrix.publication }}
       HISTORY_IMPL: go
       WORKER_IMPL: go
       MATCHING_IMPL: go
@@ -59,7 +64,12 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          go build -o "$GO_SERVER" ./cmd/server
+          flags=()
+          if [[ "$GCS_PUBLICATION" == multipart ]]; then
+            python3 ../evals/scripts/gcs-progress.py "$RUNNER_TEMP"
+            flags=(-overlay="$RUNNER_TEMP/gcs-overlay.json")
+          fi
+          go build "${flags[@]}" -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
       - name: Go Frontend with Go History publication
         working-directory: evals
@@ -88,8 +98,8 @@ jobs:
           bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
           ../bin/evals run -label rust -iterations 1 -out ../results/rust.json -logs ../results/rust
           grep -q 'POST /token HTTP/1.1" 200' "$RUNNER_TEMP/token.log"
-          curl -fsS 'http://127.0.0.1:4443/storage/v1/b/archive-fixture/o' | jq -e '
-            ([.items[].name | select(endswith(".history"))] | length) == 4 and
+          curl -fsS 'http://127.0.0.1:4443/storage/v1/b/archive-fixture/o' | jq -e --arg mode "$GCS_PUBLICATION" '
+            ([.items[].name | select(endswith(".history"))] | length) == (if $mode == "multipart" then 8 else 4 end) and
             ([.items[].name | select(endswith(".visibility"))] | length) == 8'
           ../bin/evals compare ../results/go.json ../results/rust.json
           for side in go rust; do
@@ -108,5 +118,5 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: frontend-gcs
+          name: frontend-gcs-${{ matrix.publication }}
           path: results/*.json
