@@ -442,6 +442,7 @@ jobs:
               printf '  - value: true\n    constraints:\n      namespace: admin-lifecycle-%s\n' "$phase" >> "$DYNAMIC_CONFIG"
             done
             printf '\nhistory.enableCHASMSchedulerCreation:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+            printf 'history.enableCHASMSchedulerSentinels:\n  - value: false\nhistory.enableCHASMSchedulerMigration:\n  - value: true\nhistory.chasmSchedulerMigrationRolloutPercent:\n  - value: 0\n' >> "$DYNAMIC_CONFIG"
             gofmt -d cmd/evals/admin_lifecycle.go
             test -z "$(gofmt -l cmd/evals/admin_lifecycle.go)"
           fi
