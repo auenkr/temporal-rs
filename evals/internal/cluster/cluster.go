@@ -146,6 +146,10 @@ func (c *Cluster) launch(service string) error {
 
 	cmd := exec.Command(binary, "--allow-no-auth", "start", "--service", service)
 	cmd.Env = c.cfg.Env
+	// Keep the new namespace cold until Matching reloads the list on restart.
+	if service == "matching" && os.Getenv("EVALS_SCENARIO") == "rename_rpc" {
+		cmd.Env = append(append([]string{}, cmd.Env...), "DYNAMIC_CONFIG_FILE_PATH="+os.Getenv("RENAME_CONFIG"))
+	}
 	if service == "history" && c.BlockSchedulerDispatch {
 		cmd.Env = append(append([]string{}, cmd.Env...), "EVALS_BLOCK_SCHEDULER_DISPATCH=1")
 	}
