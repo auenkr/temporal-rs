@@ -13,8 +13,8 @@ use temporal_proto::temporal::server::chasm::lib::scheduler::proto::v1::{
 pub(crate) enum Operation<'a> {
     Reserve(&'a CreateSentinelRequest),
     Migrate(&'a SchedulerMigrationState),
-    #[cfg(feature="eval-scheduler-chain")]
-    Trigger(&'a str,i32),
+    #[cfg(feature = "eval-scheduler-chain")]
+    Trigger(&'a str, i32),
     Describe,
 }
 
@@ -70,13 +70,28 @@ impl WorkflowApi {
                 let state = lease.state().expect("loaded scheduler");
                 let sentinel = state.scheduler_sentinel()?;
                 let running = state.is_running();
-                #[cfg(feature="eval-scheduler-chain")]
-                if let Operation::Trigger(request_id,policy)=op {
-                    if !running || sentinel {return Err(Error::not_found(format!("scheduler not found for ID: {id}")));}
-                    super::child::require_active(state,shard.as_ref())?;
-                    if state.trigger_schedule(request_id,policy,&shard.services().metrics)? {
-                        lease.persist(shard.as_ref(),Write::Update(UpdateWorkflowMode::UpdateCurrent),TransactionPolicy::Active,None,WriteEffects::default()).await?.release()?;
-                    }else{lease.release()?;}
+                #[cfg(feature = "eval-scheduler-chain")]
+                if let Operation::Trigger(request_id, policy) = op {
+                    if !running || sentinel {
+                        return Err(Error::not_found(format!(
+                            "scheduler not found for ID: {id}"
+                        )));
+                    }
+                    super::child::require_active(state, shard.as_ref())?;
+                    if state.trigger_schedule(request_id, policy, &shard.services().metrics)? {
+                        lease
+                            .persist(
+                                shard.as_ref(),
+                                Write::Update(UpdateWorkflowMode::UpdateCurrent),
+                                TransactionPolicy::Active,
+                                None,
+                                WriteEffects::default(),
+                            )
+                            .await?
+                            .release()?;
+                    } else {
+                        lease.release()?;
+                    }
                     return pointer.release();
                 }
                 let repeated = state.has_request_id(&request_id);
@@ -123,8 +138,12 @@ impl WorkflowApi {
             Operation::Migrate(input) => {
                 state.migrate_paused_schedule(input, &shard.services().metrics)?
             }
-            #[cfg(feature="eval-scheduler-chain")]
-            Operation::Trigger(..)=>return Err(Error::not_found(format!("scheduler not found for ID: {id}"))),
+            #[cfg(feature = "eval-scheduler-chain")]
+            Operation::Trigger(..) => {
+                return Err(Error::not_found(format!(
+                    "scheduler not found for ID: {id}"
+                )));
+            }
             Operation::Describe => {
                 return Err(Error::not_found(format!(
                     "scheduler not found for ID: {id}"

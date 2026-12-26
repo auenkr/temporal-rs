@@ -39,16 +39,15 @@ fn unsupported() -> Error {
 }
 
 pub(in crate::workflow::mutable_state) fn destination(state: &CallbackState) -> Result<String> {
-    #[cfg(feature="eval-scheduler-chain")]
-    let manual=temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
-    #[cfg(not(feature="eval-scheduler-chain"))]
-    let manual=false;
+    #[cfg(feature = "eval-scheduler-chain")]
+    let manual = temporal_chasm::scheduler::outbound::manual_request_id(&state.request_id);
+    #[cfg(not(feature = "eval-scheduler-chain"))]
+    let manual = false;
     match state.callback.as_ref().and_then(|cb| cb.variant.as_ref()) {
         Some(Variant::Nexus(nexus)) => {
             if cfg!(feature = "eval-scheduler-delivery")
                 && nexus.url == temporal_chasm::nexus::NEXUS_COMPLETION_HANDLER_URL
-                && (state.request_id.starts_with("sched-auto-")
-                    || manual)
+                && (state.request_id.starts_with("sched-auto-") || manual)
             {
                 return Ok(nexus.url.clone());
             }

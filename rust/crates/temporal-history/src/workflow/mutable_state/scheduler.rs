@@ -279,20 +279,42 @@ impl MutableState {
     }
 }
 
-#[cfg(feature="eval-scheduler-chain")]
+#[cfg(feature = "eval-scheduler-chain")]
 impl MutableState {
- pub(crate) fn trigger_schedule(&mut self,request_id:&str,policy:i32,metrics:&Handler)->Result<bool>{
-    // Match the pinned Go defaults for the CHASM update request IDs node.
-    const MAX_AGE_NS:i64=7*24*60*60*1_000_000_000;
-    if self.chasm_nodes.keys().any(|p|p.starts_with("Backfillers#")){return Err(Error::NotPorted("scheduler backfills"));}
-    let nodes=self.chasm_nodes.clone();
-    let now=self.now();
-    let mut backend=Backend{state:self,metrics,tasks:Vec::new()};
-    let mut tree=Tree::load(registry()?,&backend,nodes)?;
-    if tree.has_request_id(request_id,now,MAX_AGE_NS)?{return Ok(false);}
-    tree.update(&mut backend,&ComponentRef::default(),Intent::Progress,|ctx,root| scheduler::outbound::trigger(ctx,root,policy))?;
-    tree.attach_request_id(&backend,request_id.into(),50,MAX_AGE_NS)?;
-    Self::commit_tree(tree,&mut backend)?;
-    Ok(true)
- }
+    pub(crate) fn trigger_schedule(
+        &mut self,
+        request_id: &str,
+        policy: i32,
+        metrics: &Handler,
+    ) -> Result<bool> {
+        // Match the pinned Go defaults for the CHASM update request IDs node.
+        const MAX_AGE_NS: i64 = 7 * 24 * 60 * 60 * 1_000_000_000;
+        if self
+            .chasm_nodes
+            .keys()
+            .any(|p| p.starts_with("Backfillers#"))
+        {
+            return Err(Error::NotPorted("scheduler backfills"));
+        }
+        let nodes = self.chasm_nodes.clone();
+        let now = self.now();
+        let mut backend = Backend {
+            state: self,
+            metrics,
+            tasks: Vec::new(),
+        };
+        let mut tree = Tree::load(registry()?, &backend, nodes)?;
+        if tree.has_request_id(request_id, now, MAX_AGE_NS)? {
+            return Ok(false);
+        }
+        tree.update(
+            &mut backend,
+            &ComponentRef::default(),
+            Intent::Progress,
+            |ctx, root| scheduler::outbound::trigger(ctx, root, policy),
+        )?;
+        tree.attach_request_id(&backend, request_id.into(), 50, MAX_AGE_NS)?;
+        Self::commit_tree(tree, &mut backend)?;
+        Ok(true)
+    }
 }
