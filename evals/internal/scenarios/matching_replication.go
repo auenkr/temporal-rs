@@ -270,7 +270,7 @@ func matchingQueueWrites(ctx context.Context, e *Env, m matching.MatchingService
 	insert := &wf.UpdateWorkerVersioningRulesRequest{Namespace: e.Namespace, TaskQueue: q, ConflictToken: token, Operation: &wf.UpdateWorkerVersioningRulesRequest_InsertAssignmentRule{InsertAssignmentRule: &wf.UpdateWorkerVersioningRulesRequest_InsertBuildIdAssignmentRule{Rule: rule}}}
 	update := &matching.UpdateWorkerVersioningRulesRequest{NamespaceId: id, TaskQueue: q, Command: &matching.UpdateWorkerVersioningRulesRequest_Request{Request: insert}}
 	changed, err := m.UpdateWorkerVersioningRules(ctx, update)
-	if err != nil || bytes.Equal(token, changed.GetResponse().GetConflictToken()) {
+	if err != nil || len(changed.GetResponse().GetAssignmentRules()) != 1 || bytes.Equal(token, changed.GetResponse().GetConflictToken()) {
 		return fmt.Errorf("insert %v: %v", changed, err)
 	}
 	if _, err := m.UpdateWorkerVersioningRules(ctx, update); status.Code(err) != codes.FailedPrecondition {
@@ -278,7 +278,7 @@ func matchingQueueWrites(ctx context.Context, e *Env, m matching.MatchingService
 	}
 	after, err := m.GetWorkerVersioningRules(ctx, get)
 	rules := after.GetResponse().GetAssignmentRules()
-	if err != nil || !bytes.Equal(changed.Response.ConflictToken, after.GetResponse().GetConflictToken()) || len(rules) != 1 || !proto.Equal(rules[0].Rule, rule) {
+	if err != nil || !bytes.Equal(changed.Response.ConflictToken, after.GetResponse().GetConflictToken()) || len(rules) != 1 || rules[0].GetRule().GetTargetBuildId() != build || rules[0].GetRule().GetPercentageRamp().GetRampPercentage() != 100 || !proto.Equal(rules[0], changed.Response.GetAssignmentRules()[0]) {
 		return fmt.Errorf("rules after stale update %v: %v", after, err)
 	}
 
