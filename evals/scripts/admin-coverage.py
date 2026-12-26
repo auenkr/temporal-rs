@@ -33,6 +33,10 @@ for scenario, phases in windows.items():
         processes.add(pid)
         if scenario == 'admin_remote' and calls[name][prefix + 'StreamWorkflowReplicationMessages', 'OK'] != 2:
             raise ValueError('missing clean stream reconnect in ' + name)
+        if scenario == 'admin_remote':
+            for method in ('AddSearchAttributes', 'CloseNamespaceRestore', 'MigrateSchedule', 'StartAdminBatchOperation'):
+                if not calls[name][prefix + method, 'OK']:
+                    raise ValueError(f'missing {method} success in {name}')
         folder = root / scenario / phase
         folder.mkdir(parents=True, exist_ok=True)
         metadata = dict(commit=os.environ['GITHUB_SHA'], phase=phase, scenario=scenario, pid=pid,

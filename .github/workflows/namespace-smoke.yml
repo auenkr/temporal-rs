@@ -437,6 +437,11 @@ jobs:
           if [[ "$REMOTE_NAMESPACE" == true || -n "$FORMER_PREFIX" || "$HISTORY_RESET" == true || "$HISTORY_CONTINUE" == true || "$HISTORY_FORK" == true || "$RESTORE_RUST_PEERS" == receiver* || "$RESTORE_RUST_PEERS" == sender* ]]; then
             printf "\nhistory.enableTransitionHistory:\n  - value: false\n" >> "$DYNAMIC_CONFIG"
           fi
+          if [[ "$REMOTE_NAMESPACE" == true ]]; then
+            printf '\nhistory.enableCHASMSchedulerCreation:\n  - value: false\n' >> "$DYNAMIC_CONFIG"
+            gofmt -d cmd/evals/admin_lifecycle.go
+            test -z "$(gofmt -l cmd/evals/admin_lifecycle.go)"
+          fi
           ../bin/evals global-restore
       - name: Verify paired Admin methods and listener ownership
         shell: bash

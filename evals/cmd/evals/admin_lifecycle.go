@@ -1,0 +1,111 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	common "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
+	op "go.temporal.io/api/operatorservice/v1"
+	schedule "go.temporal.io/api/schedule/v1"
+	queue "go.temporal.io/api/taskqueue/v1"
+	workflow "go.temporal.io/api/workflow/v1"
+	wf "go.temporal.io/api/workflowservice/v1"
+	admin "go.temporal.io/server/api/adminservice/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+func adminLifecyclePositives(ctx context.Context, local *restoreCluster, client admin.AdminServiceClient, phase string) error {
+	name := "admin-lifecycle-" + phase
+	_, err := local.workflow.RegisterNamespace(ctx, &wf.RegisterNamespaceRequest{Namespace: name, WorkflowExecutionRetentionPeriod: durationpb.New(72 * time.Hour)})
+	if err != nil {
+		return fmt.Errorf("register: %w", err)
+	}
+	get := &admin.GetNamespaceRequest{Attributes: &admin.GetNamespaceRequest_Namespace{Namespace: name}}
+	if _, err := local.operator.SoftDeleteNamespace(ctx, &op.SoftDeleteNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("soft delete: %w", err)
+	}
+	if _, err := local.operator.RestoreNamespace(ctx, &op.RestoreNamespaceRequest{Namespace: name}); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	before, err := client.GetNamespace(ctx, get)
+	restore := before.GetRestoreInfo()
+	if err != nil || restore.GetRestoreId() == "" || restore.GetState() != enums.NAMESPACE_RESTORE_STATE_RUNNING {
+		return fmt.Errorf("running restore: %v %v", restore, err)
+	}
+	closeRequest := &admin.CloseNamespaceRestoreRequest{NamespaceId: before.Info.Id, RestoreId: restore.RestoreId, State: enums.NAMESPACE_RESTORE_STATE_COMPLETED}
+	if _, err := client.CloseNamespaceRestore(ctx, closeRequest); err != nil {
+		return fmt.Errorf("close restore: %w", err)
+	}
+	after, err := client.GetNamespace(ctx, get)
+	closed := after.GetRestoreInfo()
+	if err != nil || closed.GetRestoreId() != restore.RestoreId || closed.GetState() != closeRequest.State || closed.GetCloseTime() == nil || after.ConfigVersion <= before.ConfigVersion {
+		return fmt.Errorf("closed restore: %v %v", after, err)
+	}
+	const alias = "AdminLifecycleKeyword"
+	_, err = client.AddSearchAttributes(ctx, &admin.AddSearchAttributesRequest{Namespace: name, SearchAttributes: map[string]enums.IndexedValueType{alias: enums.INDEXED_VALUE_TYPE_KEYWORD}})
+	if err != nil {
+		return fmt.Errorf("add alias: %w", err)
+	}
+	stored, err := client.GetNamespace(ctx, get)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, value := range stored.GetConfig().GetCustomSearchAttributeAliases() {
+		found = found || value == alias
+	}
+	if !found {
+		return fmt.Errorf("missing persisted alias: %v", stored.Config)
+	}
+	const sid, identity = "paused", "admin-proof"
+	taskQueue := &queue.TaskQueue{Name: "admin-proof"}
+	kind := &common.WorkflowType{Name: "AdminProof"}
+	_, err = local.workflow.CreateSchedule(ctx, &wf.CreateScheduleRequest{Namespace: name, ScheduleId: sid, RequestId: uuid.NewString(), Schedule: &schedule.Schedule{
+		Spec:  &schedule.ScheduleSpec{Interval: []*schedule.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+		State: &schedule.ScheduleState{Paused: true},
+		Action: &schedule.ScheduleAction{Action: &schedule.ScheduleAction_StartWorkflow{StartWorkflow: &workflow.NewWorkflowExecutionInfo{
+			WorkflowId: "scheduled", WorkflowType: kind, TaskQueue: taskQueue,
+		}}},
+	}})
+	if err != nil {
+		return fmt.Errorf("create schedule: %w", err)
+	}
+	_, err = client.MigrateSchedule(ctx, &admin.MigrateScheduleRequest{Namespace: name, ScheduleId: sid, Target: admin.MigrateScheduleRequest_SCHEDULER_TARGET_CHASM, Identity: identity, RequestId: uuid.NewString()})
+	if err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	page, err := local.workflow.GetWorkflowExecutionHistory(ctx, &wf.GetWorkflowExecutionHistoryRequest{Namespace: name, Execution: &common.WorkflowExecution{WorkflowId: "temporal-sys-scheduler:" + sid}})
+	if err != nil {
+		return fmt.Errorf("scheduler history: %w", err)
+	}
+	signaled := false
+	for _, event := range page.GetHistory().GetEvents() {
+		signal := event.GetWorkflowExecutionSignaledEventAttributes()
+		if signal.GetSignalName() == "migrate-to-chasm" && signal.GetIdentity() == identity {
+			signaled = true
+		}
+	}
+	if !signaled {
+		return fmt.Errorf("migration signal missing: %v", page)
+	}
+	start, err := local.workflow.StartWorkflowExecution(ctx, &wf.StartWorkflowExecutionRequest{Namespace: name, WorkflowId: "refresh", WorkflowType: kind, TaskQueue: taskQueue, RequestId: uuid.NewString()})
+	if err != nil {
+		return fmt.Errorf("refresh target: %w", err)
+	}
+	batch, err := client.StartAdminBatchOperation(ctx, &admin.StartAdminBatchOperationRequest{Namespace: name, JobId: "job", Reason: "admin-proof", Identity: identity,
+		Executions: []*common.WorkflowExecution{{WorkflowId: "refresh", RunId: start.RunId}},
+		Operation:  &admin.StartAdminBatchOperationRequest_RefreshTasksOperation{RefreshTasksOperation: &admin.BatchOperationRefreshTasks{}},
+	})
+	if err != nil || batch.GetWorkflowId() != name+":job" {
+		return fmt.Errorf("start batch: %v %v", batch, err)
+	}
+	job, err := local.workflow.DescribeWorkflowExecution(ctx, &wf.DescribeWorkflowExecutionRequest{Namespace: "temporal-system", Execution: &common.WorkflowExecution{WorkflowId: batch.WorkflowId}})
+	if err != nil || job.GetWorkflowExecutionInfo().GetType().GetName() != "temporal-sys-batch-workflow-protobuf" {
+		return fmt.Errorf("system batch: %v %v", job, err)
+	}
+	fmt.Printf("%s Admin lifecycle: completed restore, keyword alias, migration signal and system refresh job verified\n", phase)
+	return nil
+}
