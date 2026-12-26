@@ -1,0 +1,100 @@
+name: Frontend configuration parity
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/frontend-config.yml
+      - evals/cmd/evals/frontend_config.go
+      - evals/config/frontend-reporting.yaml
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17.5
+        env:
+          POSTGRES_USER: temporal
+          POSTGRES_PASSWORD: temporal
+        ports: [5432:5432]
+        options: --health-cmd "pg_isready -U temporal" --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      SQL_HOST: 127.0.0.1
+      SQL_PORT: 5432
+      SQL_USER: temporal
+      SQL_PASSWORD: temporal
+      SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
+      GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
+      RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
+      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/frontend-reporting.yaml
+      RESULTS: ${{ github.workspace }}/logs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            evals/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: rust
+      - working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -o "$GO_SERVER" ./cmd/server
+          go build -o "$SQL_TOOL" ./cmd/tools/sql
+      - working-directory: rust
+        run: |
+          rustup toolchain install --no-self-update
+          cargo build --locked -p temporal-server
+      - working-directory: evals
+        shell: bash
+        env:
+          EVALS_SCENARIO: frontend_config
+          HISTORY_IMPL: go
+          MATCHING_IMPL: go
+          WORKER_IMPL: go
+        run: |
+          mkdir -p "$RESULTS"
+          gofmt -d cmd/evals/frontend_config.go
+          go mod download google.golang.org/grpc
+          python3 scripts/frontend-overlay.py "$RUNNER_TEMP/client"
+          go build -modfile="$RUNNER_TEMP/client/trace.mod" -overlay="$RUNNER_TEMP/client/overlay.json" -o ../bin/evals ./cmd/evals
+          for label in baseline rust_frontend; do
+            export FRONTEND_IMPL=go
+            if [[ $label == rust_frontend ]]; then export FRONTEND_IMPL=rust; fi
+            export FRONTEND_TRACE_DIR="$RESULTS/$FRONTEND_IMPL"
+            mkdir -p "$FRONTEND_TRACE_DIR"
+            export DBNAME="temporal_$label" VISIBILITY_DBNAME="visibility_$label"
+            bash scripts/setup-postgres.sh "$DBNAME" "$VISIBILITY_DBNAME"
+            ../bin/evals run -label "$label" -iterations 1 -out "$RESULTS/$label.json" -logs "$RESULTS/$label-logs" | tee "$RESULTS/$label.log"
+            jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_config"]' "$RESULTS/$label.json"
+            grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
+            : > "$FRONTEND_TRACE_DIR/statuses.tsv"
+            for rpc in CreateSchedule UpdateSchedule DescribeSchedule CountSchedules ListSchedules DeleteSchedule CreateWorkerDeployment CreateWorkerDeploymentVersion SetWorkerDeploymentManager UpdateWorkerDeploymentVersionMetadata DeleteWorkerDeploymentVersion DeleteWorkerDeployment ListTaskQueuePartitions ResetStickyTaskQueue UpdateTaskQueueConfig; do
+              grep -Fx $'frontend_config\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/calls.tsv" >> "$FRONTEND_TRACE_DIR/statuses.tsv"
+            done
+            sort -u -o "$FRONTEND_TRACE_DIR/statuses.tsv" "$FRONTEND_TRACE_DIR/statuses.tsv"
+            test "$(wc -l < "$FRONTEND_TRACE_DIR/proof.tsv")" -eq 2
+          done
+          ../bin/evals compare "$RESULTS/baseline.json" "$RESULTS/rust_frontend.json"
+          diff -u "$RESULTS/"{baseline,rust_frontend}.txt
+          diff -u "$RESULTS/"{go,rust}/statuses.tsv
+          gofmt -d cmd/evals/frontend_config.go
+          test -z "$(gofmt -l cmd/evals/frontend_config.go)"
+      - working-directory: rust
+        run: |
+          cargo fmt -p temporal-frontend --check
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: frontend-config
+          path: logs
+          retention-days: 3
