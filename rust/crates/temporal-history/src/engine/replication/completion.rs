@@ -9,7 +9,25 @@ use temporal_proto::temporal::api::history::v1::{
 };
 
 // A marker is internal to its task. Never discard or reapply adjacent external inputs.
-pub(super) fn closing_task(events: &[HistoryEvent]) -> bool {
+pub(super) fn superseded(events: &[HistoryEvent], batches: &[Vec<Stored<HistoryEvent>>]) -> bool {
+    if !closing_task(events) || batches.len() != 1 {
+        return false;
+    }
+    let [failed, scheduled] = batches[0].as_slice() else {
+        return false;
+    };
+    let done = WorkflowTaskCompletedEventAttributes::get(&events[0]).unwrap();
+    failed.event_type() == EventType::WorkflowTaskFailed
+        && scheduled.event_type() == EventType::WorkflowTaskScheduled
+        && WorkflowTaskScheduledEventAttributes::get(scheduled).is_some()
+        && WorkflowTaskFailedEventAttributes::get(failed).is_some_and(|failure| {
+            failure.cause() == WorkflowTaskFailedCause::FailoverCloseCommand
+                && failure.started_event_id == done.started_event_id
+                && failure.scheduled_event_id == done.scheduled_event_id
+        })
+}
+
+fn closing_task(events: &[HistoryEvent]) -> bool {
     let [done, marker, close] = events else {
         return false;
     };
@@ -117,7 +135,7 @@ pub(super) async fn retain(
     if !events.is_empty() {
         return Err(Error::internal("unexpected current history write"));
     }
-    version_history::add(snapshot.execution_info.version_histories.as_mut().unwrap(), version_history::new_history(token.clone().into(), remote.items))?;
+    version_history::add(snapshot.execution_info.version_histories.as_mut().unwrap(), version_history::new_history(token.clone(), remote.items))?;
     let transaction_id = shard.generate_task_ids(1)?.into_iter().next().ok_or_else(|| Error::internal("missing transaction ID"))?;
     shard.conflict_resolve_workflow_execution(ConflictResolveWorkflowExecutionRequest {
         shard_id: shard.shard_id(),

@@ -788,7 +788,7 @@ impl WorkflowApi {
         let mut expected = first.event_id;
         loop {
             let page = manager.read_history_branch(&read).await?;
-            let closing = expected == first.event_id && page.next_page_token.is_empty() && completion::closing_task(&page.history_events);
+            let closing = expected == first.event_id && page.next_page_token.is_empty() && completion::superseded(&page.history_events, &batches);
             for event in page.history_events {
                 if event.event_id != expected
                     || (!closing && !matches!(

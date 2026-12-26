@@ -151,6 +151,21 @@ func formerPrefix(ctx context.Context, a, b *restoreCluster, name, mode string) 
 			if !proto.Equal(&historypb.History{Events: committed.Events[:5]}, &historypb.History{Events: source.Events[:5]}) || failed.GetCause() != enumspb.WORKFLOW_TASK_FAILED_CAUSE_FAILOVER_CLOSE_COMMAND || failed.GetStartedEventId() != 5 || failed.GetScheduledEventId() != 2 || source.Events[5].Version != 11 || source.Events[6].Version != 11 || source.Events[6].GetWorkflowTaskScheduledEventAttributes() == nil {
 				return fmt.Errorf("unexpected failover history %v", source)
 			}
+			if completion {
+				for _, peer := range []*restoreCluster{a, b} {
+					state, err := adminservice.NewAdminServiceClient(peer.conn).DescribeMutableState(local, &adminservice.DescribeMutableStateRequest{Namespace: name, Execution: run})
+					branches := state.GetDatabaseMutableState().GetExecutionInfo().GetVersionHistories()
+					if err != nil || len(branches.GetHistories()) != 2 || branches.CurrentVersionHistoryIndex < 0 || branches.CurrentVersionHistoryIndex > 1 {
+						return fmt.Errorf("%s missing completion fork %v: %v", peer.name, branches, err)
+					}
+					winning := branches.Histories[branches.CurrentVersionHistoryIndex].Items
+					losing := branches.Histories[1-branches.CurrentVersionHistoryIndex].Items
+					if len(winning) != 2 || winning[0].EventId != 5 || winning[0].Version != 2 || winning[1].EventId != 7 || winning[1].Version != 11 || len(losing) != 1 || losing[0].EventId != 8 || losing[0].Version != 2 {
+						return fmt.Errorf("%s wrong completion branches %v", peer.name, branches)
+					}
+					fmt.Printf("%s winner=5@2,7@11 retained=8@2\n", peer.name)
+				}
+			}
 			if r.disconnect != nil && beforeDisconnect == nil {
 				beforeDisconnect = replica
 			}
