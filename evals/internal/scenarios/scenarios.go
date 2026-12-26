@@ -549,6 +549,9 @@ func childWorkflow(ctx context.Context, e *Env) error {
 	if err := verifyChildHistory(ctx, e, run); err != nil {
 		return err
 	}
+	if err := verifyCronChild(ctx, e); err != nil {
+		return err
+	}
 	return verifyChildPolicies(ctx, e)
 }
 
