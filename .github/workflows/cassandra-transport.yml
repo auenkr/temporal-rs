@@ -2,7 +2,7 @@ name: Cassandra bounded transport controls
 on:
   workflow_dispatch:
   push:
-    branches: [t3/cassandra-bounded-writes, wip/m4-matching-driver, wip/m4-matching-shutdown]
+    branches: [t3/cassandra-bounded-writes, wip/m4-matching-driver, wip/m4-matching-shutdown, wip/m4-matching-drain-final]
 permissions:
   contents: read
 jobs:

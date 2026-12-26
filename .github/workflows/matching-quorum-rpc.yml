@@ -3,7 +3,7 @@ name: Matching Cassandra quorum RPC
 on:
   workflow_dispatch:
   push:
-    branches: [t3/m1-rename-quorum, wip/m4-matching-quorum, wip/m4-matching-driver, wip/m4-matching-shutdown]
+    branches: [t3/m1-rename-quorum, wip/m4-matching-quorum, wip/m4-matching-driver, wip/m4-matching-shutdown, wip/m4-matching-drain-final]
 
 permissions:
   contents: read

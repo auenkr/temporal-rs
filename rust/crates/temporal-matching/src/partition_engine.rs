@@ -316,7 +316,10 @@ mod tests {
             TaskQueueFamily::unchecked("active", "orders").task_queue(TaskQueueType::Workflow);
         let p = queue.sticky_partition("worker");
         let fail = Manager::new(&p, true);
-        let error = engine.load(&p, true, |_| Ok(fail.clone())).await.unwrap_err();
+        let error = engine
+            .load(&p, true, |_| Ok(fail.clone()))
+            .await
+            .unwrap_err();
         assert!(!engine.poll_ended_by_shutdown(&error));
         assert_eq!(*lock(&fail.stops), [UnloadCause::InitError]);
         assert!(engine.lookup(&p).is_none());
