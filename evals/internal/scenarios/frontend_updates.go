@@ -46,7 +46,7 @@ func FrontendUpdates(impl string) Scenario {
 
 func frontendPair(namespace, id string) *wf.ExecuteMultiOperationRequest {
 	start := &wf.StartWorkflowExecutionRequest{
-		Namespace: namespace,
+		Namespace:  namespace,
 		WorkflowId: id, RequestId: uuid.NewString(), WorkflowType: &common.WorkflowType{Name: "updateWorkflow"},
 		TaskQueue: &tq.TaskQueue{Name: taskQueue}, WorkflowIdConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 	}
