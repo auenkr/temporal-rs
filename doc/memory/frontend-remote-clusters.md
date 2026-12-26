@@ -62,3 +62,27 @@ while trusting the new server produced the unknown-CA alert. Read the TLS
 alert before sending application data to avoid masking a TLS 1.3 rejection.
 No production change was required. This covers complete valid replacements,
 not partial key writes or long-lived streaming RPCs.
+
+## Staged public listener replacement and in-flight RPC
+
+Actions 52004765270 job 160793057093 passed first attempt on
+`cdff075caef8ad88aa82478ff140291b5724c0ed` with the same `namespace-smoke.yml`
+selector (`nexus_tls=true`, `global_restore=false`) against pinned Go
+`6f1263af4e13f70502187053004d4680d582e043` and production Rust Frontend.
+The disposable replacement leaf and CA were published with the previous
+key, then the key was truncated halfway. Each stage required two new
+server log entries reporting failed certificate loads before fresh gRPC
+clients on 7233 verified the original leaf and cluster ID. Both listeners
+rejected the replacement client with unknown CA throughout these failures.
+Completing the generation restored fresh mTLS with the replacement leaf
+and rejected the previous client. Established sockets retained the old
+leaf (Go 56548, Rust 56658) with reconnect disabled. HTTPS checks on 7243
+also passed after recovery. No runtime change was needed.
+
+A single grpc.health.v1.Health/Watch for WorkflowService received SERVING
+before staging, stayed open through both failed stages and recovery, then
+ended with Canceled only after explicit client cancellation (Go 3.044s,
+Rust 3.126s). This checks an outstanding server stream and concurrent
+GetClusterInfo calls on the same connection. It does not measure extended
+idle expiry or replication stream behavior. Keep the invalid generations
+under RUNNER_TEMP and out of the uploaded logs directory.
