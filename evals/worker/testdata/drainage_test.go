@@ -416,6 +416,9 @@ func TestDeploymentDrainage(t *testing.T) {
 			}
 		}
 	}
+	t.Run("batch-empty-handoff", func(t *testing.T) {
+		verifyEmptyBatchHandoff(t, ctx, cli, env.Namespace, ns.NamespaceInfo.Id, startGo, startRust)
+	})
 	start := map[string]func(*testing.T) func(){goQueue: startGo, rustQueue: startRust}
 	stop := make(map[string]func())
 	for _, queue := range []string{goQueue, rustQueue} {
@@ -1047,6 +1050,67 @@ func replayHistory(t *testing.T, ctx context.Context, full *historypb.History, q
 		t.Errorf("Rust replay: %v: %s", err, output)
 	} else {
 		t.Logf("Rust replayed %d events from %s", len(full.Events), queue)
+	}
+}
+
+func verifyEmptyBatchHandoff(t *testing.T, ctx context.Context, cli client.Client, namespace, id string, startGo, startRust func(*testing.T) func()) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for _, queue := range []string{goQueue, rustQueue} {
+		job := "empty-batch-" + queue
+		input := &batchspb.BatchOperationInput{
+			NamespaceId: id, BatchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
+			Request: &workflowservice.StartBatchOperationRequest{
+				Namespace: namespace, JobId: job, Reason: "empty visibility page", VisibilityQuery: "WorkflowId = '" + job + "-absent'",
+				Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+					TerminationOperation: &batchpb.BatchOperationTermination{Identity: identity},
+				},
+			},
+		}
+		run, err := cli.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: job, TaskQueue: queue}, batcher.BatchWFTypeProtobufName, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if queue == rustQueue {
+			func() {
+				owner := worker.New(cli, queue, worker.Options{Identity: "go-batch-owner", DisableActivityWorker: true})
+				owner.RegisterWorkflowWithOptions(batcher.BatchWorkflowProtobuf, workflow.RegisterOptions{Name: batcher.BatchWFTypeProtobufName})
+				if err := owner.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer owner.Stop()
+				for {
+					desc, err := cli.DescribeWorkflowExecution(ctx, job, run.GetRunID())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(desc.PendingActivities) == 1 {
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}()
+			defer startRust(t)()
+		} else {
+			defer startGo(t)()
+		}
+		var result batcher.HeartBeatDetails
+		if err := run.Get(ctx, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.CurrentPage != 0 || result.PageToken != nil || result.TotalEstimate != 0 || result.SuccessCount != 0 || result.ErrorCount != 0 {
+			t.Fatalf("%s advanced an empty checkpoint: %+v", queue, result)
+		}
+		full := &historypb.History{}
+		events := cli.GetWorkflowHistory(ctx, job, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for events.HasNext() {
+			event, err := events.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			full.Events = append(full.Events, event)
+		}
+		replayHistory(t, ctx, full, queue)
 	}
 }
 

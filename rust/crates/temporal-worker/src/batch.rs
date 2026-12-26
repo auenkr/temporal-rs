@@ -577,6 +577,9 @@ pub async fn execute(
             let token = (!response.1.is_empty()).then(|| STANDARD.encode(response.1));
             (response.0, token)
         };
+        if targets.is_empty() && next_token.is_none() {
+            return Ok(progress);
+        }
         let mut pending = stream::iter(targets)
             .map(|execution| {
                 let client = frontend.clone();
