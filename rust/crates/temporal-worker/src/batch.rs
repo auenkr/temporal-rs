@@ -548,9 +548,13 @@ pub(crate) async fn execute(
     heartbeat.tick().await;
     let list = |token| target_kind.list(frontend.clone(), namespace, &query, page_size, token);
     let mut listing = (!query.is_empty()).then(|| Box::pin(list(progress.page_token.to_vec())));
-    let mut pages = query
-        .is_empty()
-        .then(|| Pages::new(Page::new(progress.current_page, explicit, Default::default())));
+    let mut pages = query.is_empty().then(|| {
+        Pages::new(Page::new(
+            progress.current_page,
+            explicit,
+            Default::default(),
+        ))
+    });
     let mut pending = FuturesUnordered::new();
     loop {
         if let Some(pages) = &mut pages {
