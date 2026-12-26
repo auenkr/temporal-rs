@@ -51,6 +51,7 @@ mod query;
 pub mod queue_key;
 pub mod rate_limits;
 mod reachability;
+mod replication_events;
 pub mod scale_manager;
 mod scaling;
 pub mod services;

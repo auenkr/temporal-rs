@@ -4,6 +4,7 @@
 //! The heartbeats are only in memory. After a namespace moved to another node, its workers appear
 //! there with their next heartbeat, and here they expire.
 
+mod events;
 mod metrics;
 mod query;
 #[cfg(test)]
@@ -36,6 +37,7 @@ const INTERNAL_PRINCIPAL_TYPE: &str = "temporal";
 struct Entry {
     heartbeat: Arc<WorkerHeartbeat>,
     last_seen: i64,
+    last_metrics: Option<i64>,
     /// Position in `Bucket::order`.
     position: u64,
     is_system: bool,
@@ -71,6 +73,7 @@ impl Bucket {
         principal: Option<&Principal>,
         heartbeats: &[Arc<WorkerHeartbeat>],
         now: i64,
+        events: &mut events::Batch,
     ) -> (i64, i64) {
         let entries = self.namespaces.entry(namespace_id.to_owned()).or_default();
         namespace.clone_into(&mut entries.name);
@@ -93,6 +96,7 @@ impl Bucket {
             let entry = Entry {
                 heartbeat: heartbeat.clone(),
                 last_seen: now,
+                last_metrics: events.observe(heartbeat, old.as_ref(), now),
                 position,
                 is_system: is_system_worker(principal, &heartbeat.task_queue),
             };
@@ -151,6 +155,7 @@ pub struct Workers {
     eviction_interval: Property<Duration, Global>,
     metrics: Handler,
     emitter: Emitter,
+    events: events::Settings,
     time: Arc<dyn TimeSource>,
 }
 
@@ -165,6 +170,7 @@ impl Workers {
             ttl: keys::MATCHING_WORKER_REGISTRY_ENTRY_TTL.get(config),
             min_evict_age: keys::MATCHING_WORKER_REGISTRY_MIN_EVICT_AGE.get(config),
             eviction_interval: keys::MATCHING_WORKER_REGISTRY_EVICTION_INTERVAL.get(config),
+            events: events::Settings::new(config),
             emitter: Emitter::new(config, metrics.clone()),
             metrics,
             time,
@@ -185,12 +191,14 @@ impl Workers {
     ) {
         let heartbeats: Vec<_> = heartbeats.into_iter().map(Arc::new).collect();
         let now = unix_nanos(&*self.time);
+        let mut events = self.events.batch(namespace);
         let (added, removed) = lock(self.bucket(namespace_id)).upsert(
             namespace_id,
             namespace,
             principal,
             &heartbeats,
             now,
+            &mut events,
         );
         self.total.fetch_add(added - removed, Ordering::Relaxed);
         if added > 0 {
@@ -200,6 +208,7 @@ impl Workers {
         }
         self.record_removed(removed);
         self.record_utilization();
+        events.emit(namespace);
         self.emitter.emit(namespace_id, namespace, &heartbeats);
     }
 
