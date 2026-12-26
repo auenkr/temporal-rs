@@ -96,7 +96,7 @@ jobs:
       fail-fast: false
       matrix:
         database: ${{ fromJSON(inputs.sqlite_probe && '["sqlite"]' || '["postgresql","mysql","sqlite"]') }}
-        trial: ${{ fromJSON(inputs.sqlite_probe && '[1,2,3]' || '[1]') }}
+        trial: ${{ fromJSON(inputs.sqlite_probe && '[1,2]' || '[1]') }}
     env:
       COMPOSE_FILE: go/develop/github/docker-compose.yml
     steps:
@@ -125,6 +125,7 @@ jobs:
       - name: Test
         env:
           SQLITE_PROBE: ${{ inputs.sqlite_probe }}
+          GO_CONTROL: ${{ inputs.sqlite_probe && matrix.trial == 1 }}
         run: |
           set -o pipefail
           rust/crates/temporal-matching/reference/backlog_interop.sh ${{ matrix.database }} \

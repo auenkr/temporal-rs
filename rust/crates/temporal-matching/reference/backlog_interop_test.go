@@ -115,6 +115,9 @@ const (
 )
 
 func randomOwner() ownerKind {
+	if os.Getenv("GO_CONTROL") == "true" {
+		return goOwner
+	}
 	return []ownerKind{goOwner, rustOwner}[rand.Intn(2)]
 }
 
@@ -352,7 +355,11 @@ func (q *interopQueue) eventually(what string, condition func() bool) {
 
 // checkEmpty finishes with an owner of each kind, which must find nothing.
 func (q *interopQueue) checkEmpty() {
-	for _, kind := range []ownerKind{goOwner, rustOwner} {
+	checks := []ownerKind{goOwner, rustOwner}
+	if os.Getenv("GO_CONTROL") == "true" {
+		checks[1] = goOwner
+	}
+	for _, kind := range checks {
 		owner := q.start(kind)
 		time.Sleep(500 * time.Millisecond)
 		n, err := q.finish(kind, owner, 1000)
@@ -502,6 +509,34 @@ func testContention(q *interopQueue) {
 	q.NoError(last.start())
 	q.finishDraining(kind, last)
 	q.checkEmpty()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var written, unique, ambiguous, missing, sameOwner int
+	for _, task := range q.tasks {
+		if task.written {
+			written++
+			if !task.finished {
+				missing++
+			}
+		}
+		if task.finished {
+			unique++
+			if !task.written {
+				ambiguous++
+			}
+		}
+		for i, owner := range task.finishedBy {
+			if slices.Contains(task.finishedBy[:i], owner) {
+				sameOwner++
+			}
+		}
+	}
+	q.t.Logf("ACCOUNT control=%s attempts=%d accepted=%d refused=%d unique=%d refusedDelivered=%d missing=%d sameOwner=%d go=%d rust=%d repeats=%d", os.Getenv("GO_CONTROL"), len(q.tasks), written, refused, unique, ambiguous, missing, sameOwner, q.delivered[goOwner], q.delivered[rustOwner], q.repeated)
+	q.Equal(len(q.tasks), written+refused)
+	q.Zero(missing)
+	q.Zero(sameOwner)
+	q.Equal(written+ambiguous, unique)
+	q.Equal(unique+q.repeated, q.delivered[goOwner]+q.delivered[rustOwner])
 }
 
 // testNewerMetadata checks that Rust keeps fields of a newer server, and what Go reads after it.
@@ -551,7 +586,11 @@ func testNewerMetadata(q *interopQueue) {
 		q.Equal(subqueue.Key.Priority, info.Subqueues[i].Key.Priority)
 	}
 
-	for _, kind := range []ownerKind{goOwner, rustOwner} {
+	checks := []ownerKind{goOwner, rustOwner}
+	if os.Getenv("GO_CONTROL") == "true" {
+		checks[1] = goOwner
+	}
+	for _, kind := range checks {
 		owner = q.start(kind)
 		q.Equal("workflow", q.status(owner).AssignedTo)
 		q.NoError(owner.assign("workflow"))
