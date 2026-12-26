@@ -1,0 +1,59 @@
+"""Pair public Admin completions within a verified namespace fixture window."""
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+prefix = '/temporal.server.api.adminservice.v1.AdminService/'
+inventory = dict(line.split('\t') for line in (root / 'inventory.tsv').read_text().splitlines() if line.startswith(prefix))
+windows = {'admin_local': ('go', 'rust'), 'admin_remote': ('go', 'rust', 'go-return')}
+proofs = defaultdict(list)
+for line in (root / 'proof.tsv').read_text().splitlines():
+    name, pid, exe, inode = line.split('\t')
+    proofs[name].append((int(pid), exe, int(inode)))
+calls = defaultdict(Counter)
+for row in (root / 'calls.tsv').read_text().splitlines():
+    name, path, code = row.split('\t')
+    if path.startswith(prefix):
+        if path not in inventory or name not in proofs:
+            raise ValueError(row)
+        calls[name][path, code] += 1
+
+paired = set()
+processes = set()
+for scenario, phases in windows.items():
+    for phase in phases:
+        name = scenario + '/' + phase
+        before, after = proofs[name]
+        pid, exe, inode = before
+        if before != after or pid <= 0 or inode <= 0 or pid in processes or not calls[name]:
+            raise ValueError((name, proofs[name]))
+        processes.add(pid)
+        folder = root / scenario / phase
+        folder.mkdir(parents=True, exist_ok=True)
+        metadata = dict(commit=os.environ['GITHUB_SHA'], phase=phase, scenario=scenario, pid=pid,
+                        executable=exe, inode=inode, address='127.0.0.1:7233',
+                        clusters=2 if scenario == 'admin_remote' else 1, other_services='go')
+        (folder / 'target.json').write_text(json.dumps(metadata, indent=2))
+        with (folder / 'calls.tsv').open('w') as out:
+            for path, code in sorted(calls[name].elements()):
+                print(scenario, path, code, sep='\t', file=out)
+        print(name, 'calls', calls[name].total(), 'pid', pid, exe)
+        if calls[name] != calls[scenario + '/go']:
+            raise ValueError((name, calls[name] - calls[scenario + '/go'], calls[scenario + '/go'] - calls[name]))
+    paired.update(calls[scenario + '/go'].keys() & calls[scenario + '/rust'].keys())
+
+seen = {path for path, code in paired}
+ok = {path for path, code in paired if code == 'OK'}
+for label, paths in [('paired', seen), ('OK', ok), ('error only', seen - ok),
+                     ('streams', {p for p in seen if inventory[p] == 'stream'}),
+                     ('unobserved', inventory.keys() - seen)]:
+    print(label, len(paths), '/', len(inventory), ' '.join(sorted(p.removeprefix(prefix) for p in paths)))
+for path, code in sorted(paired):
+    print(inventory[path], path, code)
+# The cluster lifecycle pair belongs to a separate destructive fixture.
+expected = set(inventory) - {prefix + m for m in ('AddOrUpdateRemoteCluster', 'RemoveRemoteCluster')}
+if not expected <= seen or (prefix + 'StreamWorkflowReplicationMessages', 'InvalidArgument') not in paired:
+    raise ValueError(sorted(expected - seen))

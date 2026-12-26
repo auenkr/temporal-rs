@@ -8,7 +8,10 @@ proc = Path('/proc') / pid
 exe = (proc / 'exe').resolve(strict=True)
 expected = Path(os.environ[os.environ['FRONTEND_IMPL'].upper() + '_SERVER'])
 args = (proc / 'cmdline').read_bytes().split(b'\0')
-if not exe.samefile(expected) or args[1:] != [b'--allow-no-auth', b'start', b'--service', b'frontend', b'']:
+expected_args = [b'--allow-no-auth', b'start', b'--service', b'frontend', b'']
+if scenario.startswith('admin_remote/') and os.getenv('ADMIN_TRACE_CONFIG'):
+    expected_args[:0] = [b'--config-file', os.fsencode(os.environ['ADMIN_TRACE_CONFIG'])]
+if not exe.samefile(expected) or args[1:] != expected_args:
     raise RuntimeError((pid, exe, args))
 listeners = []
 for table in ('tcp', 'tcp6'):
