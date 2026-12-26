@@ -97,11 +97,13 @@ func openAPIMethods(ctx context.Context, impl, path string) error {
 // At one request per second, the incoming burst admits two requests.
 // Alternating documents checks both consume the same host bucket.
 func openAPIQuota(ctx context.Context, c *cluster.Cluster) error {
-	for i, impl := range []string{cluster.Go, cluster.Rust} {
-		if i > 0 {
-			if err := c.SwapNamespaceFrontend(ctx, impl); err != nil {
-				return err
-			}
+	// System Worker polls also consume host tokens, including during shutdown.
+	if err := c.StopService("worker"); err != nil {
+		return err
+	}
+	for _, impl := range []string{cluster.Go, cluster.Rust} {
+		if err := c.SwapQuotaFrontend(ctx, impl); err != nil {
+			return err
 		}
 		time.Sleep(2200 * time.Millisecond)
 		for j, want := range []int{200, 200, 429, 429, 200} {

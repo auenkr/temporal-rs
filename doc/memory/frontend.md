@@ -1225,3 +1225,8 @@ In Actions 51908342760 the pinned Go gateway returned 404 with a literal
 namespace smoke compares both documents through Go → Rust → Go and checks
 unsupported methods. Its separate disposable quota fixture sets frontend.rps
 to one, alternates the two documents and checks refill after exhaustion.
+Run 51909166049 passed all 36 alternate-method and 18 GET checks, then the
+first Go quota request hit 429. System Worker logs showed competing RPCs
+hitting the host limit. Stop the Worker and replace even the initial Go
+Frontend before sampling so each limiter starts without Worker traffic or
+reservations left by shutdown. Keep the ordinary swap checks separate.
