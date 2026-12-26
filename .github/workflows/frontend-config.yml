@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/frontend-config.yml
       - evals/cmd/evals/frontend_config.go
+      - evals/testdata/frontend-config/main.go
       - evals/config/frontend-reporting.yaml
 permissions:
   contents: read
@@ -28,7 +29,8 @@ jobs:
       SQL_TOOL: ${{ github.workspace }}/bin/temporal-sql-tool
       GO_SERVER: ${{ github.workspace }}/bin/temporal-server-go
       RUST_SERVER: ${{ github.workspace }}/rust/target/debug/temporal-server
-      DYNAMIC_CONFIG: ${{ github.workspace }}/evals/config/frontend-reporting.yaml
+      DYNAMIC_CONFIG: ${{ github.workspace }}/bin/frontend-config.yaml
+      CONFIG_PROVIDER: ${{ github.workspace }}/bin/provider.pb
       RESULTS: ${{ github.workspace }}/logs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -50,6 +52,10 @@ jobs:
         run: |
           go build -o "$GO_SERVER" ./cmd/server
           go build -o "$SQL_TOOL" ./cmd/tools/sql
+          cp ../evals/config/frontend-reporting.yaml "$DYNAMIC_CONFIG"
+          go run ../evals/testdata/frontend-config/main.go >> "$DYNAMIC_CONFIG"
+          cat "$DYNAMIC_CONFIG"
+          test -z "$(gofmt -l ../evals/testdata/frontend-config/main.go)"
       - working-directory: rust
         run: |
           rustup toolchain install --no-self-update
@@ -78,7 +84,7 @@ jobs:
             jq -e --arg impl "$FRONTEND_IMPL" '.services.frontend.impl==$impl and .services.history.impl=="go" and .services.matching.impl=="go" and .services.worker.impl=="go" and [.scenarios[].name]==["frontend_config"]' "$RESULTS/$label.json"
             grep '^REPORT ' "$RESULTS/$label.log" > "$RESULTS/$label.txt"
             : > "$FRONTEND_TRACE_DIR/statuses.tsv"
-            for rpc in CreateSchedule UpdateSchedule DescribeSchedule CountSchedules ListSchedules DeleteSchedule CreateWorkerDeployment CreateWorkerDeploymentVersion SetWorkerDeploymentManager UpdateWorkerDeploymentVersionMetadata DeleteWorkerDeploymentVersion DeleteWorkerDeployment ListTaskQueuePartitions ResetStickyTaskQueue UpdateTaskQueueConfig; do
+            for rpc in CreateSchedule UpdateSchedule DescribeSchedule CountSchedules ListSchedules DeleteSchedule CreateWorkerDeployment CreateWorkerDeploymentVersion SetWorkerDeploymentManager UpdateWorkerDeploymentVersionMetadata ValidateWorkerDeploymentVersionComputeConfig UpdateWorkerDeploymentVersionComputeConfig DeleteWorkerDeploymentVersion DeleteWorkerDeployment ListTaskQueuePartitions ResetStickyTaskQueue UpdateTaskQueueConfig; do
               grep -Fx $'frontend_config\t/temporal.api.workflowservice.v1.WorkflowService/'"$rpc"$'\tOK' "$FRONTEND_TRACE_DIR/calls.tsv" >> "$FRONTEND_TRACE_DIR/statuses.tsv"
             done
             sort -u -o "$FRONTEND_TRACE_DIR/statuses.tsv" "$FRONTEND_TRACE_DIR/statuses.tsv"

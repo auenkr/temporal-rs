@@ -1,0 +1,22 @@
+package main
+
+import (
+	"fmt"
+	"os"
+
+	wci "go.temporal.io/auto-scaled-workers/wci/client"
+	provider "go.temporal.io/auto-scaled-workers/wci/workflow/compute_provider"
+	"google.golang.org/protobuf/proto"
+)
+
+func main() {
+	fixture := provider.TestInvokeComputeProviderValidComputeProvider()
+	data, err := proto.Marshal(fixture)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(os.Getenv("CONFIG_PROVIDER"), data, 0600); err != nil {
+		panic(err)
+	}
+	fmt.Printf("\n%s:\n  - value: true\n%s:\n  - value: [%q]\n", wci.WorkerControllerEnabled.Key(), wci.WorkerControllerEnabledComputeProviders.Key(), fixture.GetType())
+}
