@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use temporal_client::MatchingClient;
 use temporal_dynamicconfig::{Collection, keys::nexus_operation};
 use temporal_history::engine::nexus_cancel::{Cancellation, Outcome};
@@ -34,7 +36,7 @@ fn failed(error: CallError) -> Result<Outcome, TaskError> {
 pub(super) async fn dispatch(
     matching: &dyn MatchingClient,
     endpoints: &NexusEndpointManager,
-    config: &Collection,
+    config: &Arc<Collection>,
     namespace: &str,
     namespace_id: &str,
     cancel: Cancellation,
